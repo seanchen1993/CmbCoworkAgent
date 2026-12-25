@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import type { Worker } from "node:worker_threads"
 import {
   attachmentFileLimitError,
+  attachmentTotalLimitMessage,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_TOTAL_BYTES
 } from "../../shared/file-attachment"
@@ -36,7 +37,7 @@ function validate(files: readonly File[]) {
     const limit = attachmentFileLimitError(name, bytes.byteLength)
     if (limit) throw new Error(limit)
     if ((total += bytes.byteLength) > MAX_ATTACHMENT_TOTAL_BYTES)
-      throw new Error("附件原始大小合计超过 100 MiB")
+      throw new Error(attachmentTotalLimitMessage)
   }
 }
 

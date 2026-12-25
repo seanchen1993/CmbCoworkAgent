@@ -12,7 +12,8 @@ import sharp from "sharp"
 import AdmZip from "adm-zip"
 import { mixedWordDrawings, visualPdf } from "../../../tests/support/document-attachment-fixtures.mjs"
 import { HumanMessage } from "@langchain/core/messages"
-import { createAgent } from "langchain"
+import { createAgent, tool } from "langchain"
+import { z } from "zod"
 import { afterEach, expect, it, vi } from "vitest"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import * as chatImages from "../chat-images"
@@ -20,6 +21,7 @@ import { createChatImageMiddleware } from "./chat-image-middleware"
 import { createInlineDocuments, type InlineDocuments } from "../desktop-reader/inline"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import type { ResolvedModelConfig } from "../models/registry"
+import { canProgramReview } from "../desktop-reader/review-pages"
 import { bindInlineDocuments } from "./inline-documents"
 import { getModelInstance, type CreateAgentRuntimeOptions } from "./runtime"
 import { prepareStandardThreadRuntimeFactory } from "./standard-thread-turn"
@@ -913,6 +915,52 @@ it.each(["budget", "textOnly"] as const)("does not suggest unavailable PDF page 
   await graph(f, 12000).invoke({ messages: [new HumanMessage("分析扫描件")] })
   if (reason === "budget") expect(requests[0].tools.map(t => t.function.name)).not.toContain(viewImage)
   const raw = JSON.stringify(requests[0].messages)
-  expect(raw).toContain("pagesWithText=0")
+  expect(raw).toContain("scan.pdf")
   expect(raw).not.toContain(viewImage)
+})
+
+it.each(["direct", "review", "unavailable"])("leaves full-document method to the primary model (%s)",async method=>{
+ const sweep=method!=="direct"
+ const f=setup()
+ const review=vi.fn(async()=>[{position:2,first:1,last:1,total:1,text:"SCOPE_TEXT",continuation:false}])
+ if(method==="unavailable")review.mockRejectedValue(new Error("private detail"))
+ f.options.inlineDocuments={...f.documents,fullReview:true,review,authorizedOriginal:async()=>Buffer.from("ok"),
+   files:[{name:"report.docx",unscanned:true,imageCount:0,position:2,size:2}]}
+ const reader=f.bind()!
+ const requests=mockResponses(sweep ? {name:readText,args:{op:"review",position:2}} : {name:"run_file_program",args:{}})
+ const model=getModelInstance(f.config,undefined,1,"agent","fixture",reader.check)
+ const program=tool(async()=>"program done",{name:"run_file_program",description:"test",schema:z.strictObject({})})
+ const result=await createAgent({model,tools:[program],middleware:[reader.middleware(16000)]})
+   .invoke({messages:[new HumanMessage("完整阅读这份文件")]})
+ expect(review).toHaveBeenCalledTimes(sweep?1:0)
+ expect(JSON.stringify(requests[0].messages)).not.toContain("SCOPE_TEXT")
+ expect(JSON.stringify(requests[1].messages)).toContain(method==="unavailable"?"全文读取未完成":sweep?"SCOPE_TEXT":"program done")
+ expect(JSON.stringify(requests)).not.toContain("private detail")
+ expect(JSON.stringify(result.messages)).not.toContain("SCOPE_TEXT")
+})
+
+it("requires a complete desktop original grant before choosing full review by program", () => {
+  const { documents } = setup()
+  const docs = { ...documents, authorizedOriginal: async () => Buffer.from("x"),
+    files: [{ name: "report.pdf", position: 1, imageCount: 0, unscanned: true as const }] }
+  expect(canProgramReview(docs)).toBe(true)
+  expect(canProgramReview({ ...docs, source: "bot" })).toBe(false)
+  expect(canProgramReview({ ...docs, incompleteBatch: true })).toBe(false)
+  expect(canProgramReview({ ...docs, files: [...docs.files, ...documents.files] })).toBe(false)
+  expect(canProgramReview({ ...docs, files: [{ ...docs.files[0], textOnly: true }] })).toBe(false)
+})
+
+it("reuses an automatic review if the programming tool is unavailable", async () => {
+  const f = setup()
+  const review = vi.fn(async () => [{position: 2, first: 1, last: 1, total: 1, text: "AUTO_SCOPE", continuation: false}])
+  f.options.inlineDocuments = {
+    ...f.documents, fullReview: true, review, authorizedOriginal: async () => Buffer.from("ok"),
+    files: [{name: "report.docx", unscanned: true, imageCount: 0, position: 2, size: 2}]
+  }
+  const requests = mockResponses({ name: readText, args: { op: "review", position: 2 } })
+  const state = await graph(f).invoke({messages: [new HumanMessage("完整阅读这份文件")]})
+  expect(review).toHaveBeenCalledOnce()
+  expect(JSON.stringify(requests[0].messages)).toContain("AUTO_SCOPE")
+  expect(JSON.stringify(requests[1].messages)).toContain("本轮已提供全文核对结果")
+  expect(JSON.stringify(state.messages)).not.toContain("AUTO_SCOPE")
 })

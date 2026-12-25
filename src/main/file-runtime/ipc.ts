@@ -21,7 +21,7 @@ import { getModelConfigByRef } from "../models/registry"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { documentToolsFor } from "../models/document-tools"
 import { runFileProgram, canRunFileProgram } from "./runner"
-import { createRuntimeDiscovery } from "./environment"
+import { createRuntimeDiscovery, moduleGuide } from "./environment"
 import { readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
 import { privateCompletion } from "./transport"
@@ -81,6 +81,10 @@ function runtimeRoot() {
   return app?.isPackaged === false && typeof __CMB_DEV_RUNTIME_ROOT__ === "string"
     ? __CMB_DEV_RUNTIME_ROOT__
     : ""
+}
+
+export async function runtimeGuide() {
+  return moduleGuide(runtimeRoot()).catch(() => "模块清单暂不可用，执行时将重新校验。")
 }
 
 export function runtimeAvailable() {
@@ -251,7 +255,10 @@ export async function executeTask(
       turn?.direct.progress("等待另存确认")
       stage = "另存文件，请确认目标路径可写且文件不存在"
       const target = await dialog.showSaveDialog(win, {
-        title: "另存模型生成的文件（不覆盖已有文件）",
+        title:
+          item.format === "pdf"
+            ? "另存静态 PDF（仅页面图像，不保留文字层、批注或表单）"
+            : "另存模型生成的文件（不覆盖已有文件）",
         defaultPath: key + "." + item.format,
         filters: [{ name: item.format, extensions: [item.format] }]
       })

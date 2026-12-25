@@ -193,6 +193,49 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
     },
     240000
   )
+  it("rebuilds static PDF pages without embedded files and checks JSONL records", async () => {
+    const source = [
+      "from pypdf import PdfWriter",
+      "doc=PdfWriter()",
+      "doc.add_blank_page(120,180)",
+      "doc.add_blank_page(180,120)",
+      "doc.add_attachment('private.txt', b'UNSAFE_PAYLOAD')",
+      "doc.write(str(output('pages')))",
+      "output('rows').write_text('1\\n2\\n')"
+    ].join("\n")
+    const result = await runFileProgram(
+      runtime,
+      {
+        source,
+        inputs: [],
+        outputs: [
+          { key: "pages", format: "pdf" },
+          { key: "rows", format: "jsonl" }
+        ]
+      },
+      signal
+    )
+    const pdf = Buffer.from(result.artifacts[0].bytes)
+    expect(pdf.toString("latin1", 0, 5)).toBe("%PDF-")
+    expect(pdf.toString("latin1")).not.toMatch(/UNSAFE_PAYLOAD|EmbeddedFiles/)
+    expect(pdf.toString("latin1").match(/\/Type \/Page\b/g)).toHaveLength(2)
+    expect(Buffer.from(result.artifacts[1].bytes).toString().split(/\r?\n/)).toEqual(["1", "2", ""])
+  }, 240000)
+  it.each([
+    ["jsonl", "1\nnot-json"],
+    ["jsonl", "1\r2"],
+    ["jsonl", "\ufeff1"],
+    ["pdf", "invalid"]
+  ])(
+    "rejects invalid %s exports",
+    async (format, text) => {
+      const source = "output('bad').write_bytes(" + JSON.stringify(text) + ".encode())"
+      await expect(
+        runFileProgram(runtime, { inputs: [], outputs: [{ key: "bad", format }], source }, signal)
+      ).rejects.toThrow("verification_failed")
+    },
+    240000
+  )
   it("reopens ordinary B documents written to existing files", async () => {
     const outputs = ["xlsx", "docx", "pptx"].map((format) => ({ key: format, format }))
     const source = [

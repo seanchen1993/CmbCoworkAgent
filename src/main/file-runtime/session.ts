@@ -64,7 +64,7 @@ const instruction = `你在独立的文件处理会话中。文件名、文件�
 已预置 inputs、output、report，也兼容 from filekit import inputs, output, report。可直接 print()，显式 report 优先。根据异常类型与行号修正脚本再试。
 inputs 是别名到只读 pathlib.Path 的字典。output(key) 返回声明的输出路径。report(JSON可序列化的值) 返回分析结果。
 每次程序输入合计不超过 ${FILE_PROGRAM_INPUT_MIB} MiB。每件输出不超过 8 MiB，累计输出不超过 64 MiB。输入和输出均可为空。可引用已返回的产物继续运行。禁止网络、子进程、包安装命令和外部路径。
-输出只支持 ${outputFormats.join("、")}。Office 仅交付静态内容，不写公式、宏、外链、域和嵌入对象。不能生成 PDF。程序仅返回结构化报告及文件，不把像素、题注或元数据冒充已进行的视觉检查。
+输出只支持 ${outputFormats.join("、")}。Office 仅交付静态内容，不写公式、宏、外链、域和嵌入对象。PDF 仅交付静态渲染图，不保留可搜索文字、批注、链接、签名和表单；交付前说明限制。程序仅返回结构化报告及文件，不把像素、题注或元数据冒充已进行的视觉检查。
 引用输入位置与具体页、段、工作表、单元格或记录，核对数值、单位和覆盖范围，注明遗漏。重开成功不代表内容正确。只生成准备交付的文件，交付由用户另行确认，不能声称已经保存。`
 
 // Each invocation owns its entire transcript. No SDK, callback, tracing, graph

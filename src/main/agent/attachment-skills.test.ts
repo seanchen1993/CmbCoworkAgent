@@ -40,6 +40,7 @@ it("loads each selected built-in once via the current skill backend", async () =
   )
   for (const label of ["Excel 和 CSV", "Word", "PDF", "PPT"])
     expect(guides.split("# " + label + " 附件核对")).toHaveLength(2)
+  expect(guides).toContain("pagesWithText=0")
   expect(guides).toContain("wordImages")
   expect(guides).toContain("formatCounts")
   expect(guides).toContain("textOnly")
@@ -48,6 +49,7 @@ it("loads each selected built-in once via the current skill backend", async () =
   const filtered = await loadAttachmentSkills(files, backend, builtin, [builtin], [book])
   expect(filtered).toContain("批量查询")
   expect(filtered).not.toContain("Word")
+  expect(filtered).not.toContain("pagesWithText=0")
   expect(tracker.getPendingPostSkillUses()).toHaveLength(4)
 })
 

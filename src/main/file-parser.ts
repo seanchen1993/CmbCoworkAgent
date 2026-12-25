@@ -1,3 +1,4 @@
+import { captionStart, captionLabels, captionKey } from "./word-caption"
 import type { WordTextLayer } from "./word-emf-text"
 import type { TableCollector } from "./desktop-reader/table"
 import * as path from "path"
@@ -540,7 +541,7 @@ async function parseDocx(
     // An intervening heading can belong to either adjacent drawing. A line
     // break before a picture also prevents assigning the heading to it alone.
     const sample = prefix.trim()
-    const startOfLabel = sample.search(/^[^\S\r\n]*图[^\S\r\n]*\d/mu)
+    const startOfLabel = captionStart(sample)
     const current = startOfLabel > 0 ? sample.slice(startOfLabel).trimStart() : sample
     // A standalone heading can precede even the very first drawing. When it
     // also follows another drawing, both are candidates. Preserve uncertainty
@@ -548,15 +549,15 @@ async function parseDocx(
     const previousLine = count && !beforeImage.trim() ? above : undefined
     const headings = previousLine ? [previousLine.heading, current] : [current]
     const clipped = prefix.length === 160
-    above = !count && (clipped || /^图\s*\d/u.test(current)) ? { heading: current, clipped } : undefined
+    above = !count && (clipped || captionKey(current)) ? { heading: current, clipped } : undefined
     const targets = count && /[\r\n]/u.test(beforeImage) ? preceding + count : count || preceding
     if ((targets && clipped) || previousLine?.clipped) incompleteCaptions = true
     for (const heading of headings) {
-      if (!targets || !/^图\s*\d/u.test(heading)) continue
-      const labels = [...heading.matchAll(/图[^\S\r\n]*\d+(?:[^\S\r\n]*[-－–][^\S\r\n]*\d+)*(?!\d|[^\S\r\n]*[-－–.．][^\S\r\n]*\d)/gu)]
+      if (!targets || !captionKey(heading)) continue
+      const labels = [...captionLabels(heading)]
       const group = positions.slice(-targets)
       for (const [index, label] of labels.entries()) {
-        const key = label[0].replace(/\s+/gu, "").replace(/[－–]/gu, "-")
+        const key = captionKey(label[0])!
         const start = label.index + label[0].length
         const end = Math.min(labels[index + 1]?.index ?? heading.length, start + 100)
         const caption = label[0] + heading.slice(start, end).split(/[\r\n]/u, 1)[0].trimEnd()

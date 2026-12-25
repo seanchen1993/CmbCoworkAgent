@@ -3,7 +3,7 @@ import { readFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { createRuntimeDiscovery, resolveRuntime } from "./environment"
+import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
 import { TurnSnapshots, withRuntimeSnapshot } from "./trust"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -221,4 +221,21 @@ it("checks the signed inventory and authenticates the copied bytes before launch
   await writeFile(join(root, "python"), "changed")
   await expect(withRuntimeSnapshot(await resolveForCopy(), signal, run)).rejects.toThrow()
   expect(run).toHaveBeenCalledOnce()
+})
+
+it("lists only modules from a valid signed catalog without probing Python", async () => {
+  const m = fixture()
+  await save({
+    ...m,
+    modules: { base_custom: "1" },
+    c: { ...m.c, modules: { numpy: "2", extra_custom: "1" } }
+  })
+  const guide = await moduleGuide(root)
+  expect(guide).toContain("base_custom")
+  expect(guide).toContain("enhanced=true")
+  expect(guide).toContain("extra_custom")
+  expect(guide).not.toContain("docx")
+  expect(probe).not.toHaveBeenCalled()
+  await writeFile(join(root, "manifest.sig"), "bad")
+  await expect(moduleGuide(root)).rejects.toThrow()
 })

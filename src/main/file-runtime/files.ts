@@ -4,6 +4,27 @@ import { open, lstat } from "node:fs/promises"
 import { extname } from "node:path"
 import type { Material } from "./session"
 
+// Only sniff bytes already released to the program. Never open a file to
+// choose a skill or infer permission from an extension. A ZIP local header
+// is a hint only; never unpack untrusted content in the host.
+export function materialFormat(format: string, bytes: Uint8Array) {
+  const head = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(512, bytes.byteLength))
+  const prefix = head.toString("latin1")
+  if (/^%PDF-\d\.\d/.test(prefix)) return "pdf"
+  if (prefix.startsWith("\x89PNG\r\n\x1a\n")) return "png"
+  if (prefix.startsWith("\xff\xd8\xff")) return format === "jpeg" ? "jpeg" : "jpg"
+  if (/^GIF8[79]a/.test(prefix)) return "gif"
+  if (prefix.startsWith("RIFF") && prefix.slice(8, 12) === "WEBP") return "webp"
+  if (prefix.startsWith("PK\x03\x04")) {
+    // Preserve named ZIP-based formats (ODF, EPUB, OOXML, etc.) for
+    // libraries which dispatch by suffix.
+    return ["bin", "txt", "json", "csv", "tsv"].includes(format) ? "zip" : format
+  }
+  if (format === "bin" && /^\s*(?:\[|\{)/.test(head.toString("utf8")) && !head.includes(0))
+    return "txt"
+  return format
+}
+
 // Sandbox names are generated. Unknown inputs remain opaque bytes.
 export function inputFormat(name: string) {
   const suffix = extname(name).slice(1).toLowerCase()
@@ -54,7 +75,7 @@ export async function readSelection(paths: string[], check: () => void): Promise
         offset += bytesRead
       }
       if (!matchesSelection(original, await fd.stat({ bigint: true }))) throw Error("file_changed")
-      items.push({ format, bytes })
+      items.push({ format: materialFormat(format, bytes), bytes })
     } finally {
       await fd.close()
     }

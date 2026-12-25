@@ -45,7 +45,7 @@ export function projectionDigest(source: Projection) {
   const append = (...fields: unknown[]) => hash.update(JSON.stringify(fields)).update("\n")
   append(source.name, source.sha256, source.completeTail, source.missing)
   if (source.structure)
-    append("deferred-1", source.candidates, source.structurePartial, source.structure)
+    append("deferred-2", source.candidates, source.structurePartial, source.structure)
   if (source.pageStarts) append("page-map-1", source.pageCount, source.pageStarts)
   if (source.visibleSheetCount) append("sheets", source.visibleSheetCount)
   // Only deferred grants receive this additional in-memory projection. The

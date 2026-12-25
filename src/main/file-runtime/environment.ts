@@ -78,7 +78,7 @@ export async function signedGeneration(root: string, extra: boolean) {
   return extra ? digest(generation + ":extra") : generation
 }
 
-async function readBase(root: string, mode: "full" | "snapshot") {
+async function catalog(root: string) {
   const { raw, generation } = await signedManifest(root)
   const m: Manifest = JSON.parse(raw.toString("utf8"))
   check(
@@ -91,6 +91,27 @@ async function readBase(root: string, mode: "full" | "snapshot") {
   validateCatalog(m.files, true)
   validateCatalog(m.modules)
   check(typeof m.python === "string" && Object.hasOwn(m.files, m.python))
+  return { m, generation }
+}
+
+// Advertise signed module names without reading attachment bytes, probing
+// Python or copying a runtime. Launch still validates the executable tree.
+export async function moduleGuide(root: string) {
+  const { m } = await catalog(root)
+  const base = "签名清单中的基础模块：" + Object.keys(m.modules).join("、") + "。"
+  if (!m.c) return base
+  try {
+    validatePack(m.c, m.modules)
+    return (
+      base + "使用以下增强模块时传 enhanced=true：" + Object.keys(m.c.modules).join("、") + "。"
+    )
+  } catch {
+    return base
+  }
+}
+
+async function readBase(root: string, mode: "full" | "snapshot") {
+  const { m, generation } = await catalog(root)
   await verify(root, m.files, true, mode)
   return {
     generation,

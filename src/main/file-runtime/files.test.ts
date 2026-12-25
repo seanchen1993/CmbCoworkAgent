@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { inputFormat, readSelection } from "./files"
+import { inputFormat, materialFormat, readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
 
 it("does not silently treat empty or failed selections as zero input", async () => {
@@ -113,4 +113,14 @@ it("refuses a same-length replacement after the batch was preflighted", async ()
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+it("selects input formats from authorized signatures without extracting containers", () => {
+  expect(materialFormat("txt", Buffer.from("%PDF-1.7"))).toBe("pdf")
+  expect(materialFormat("bin", Buffer.from("GIF89a"))).toBe("gif")
+  expect(materialFormat("bin", Buffer.from('{"amount":1}'))).toBe("txt")
+  expect(materialFormat("bin", Buffer.from([0, 255]))).toBe("bin")
+  for (const format of ["docx", "pptx", "xlsm", "ods", "odt", "epub"])
+    expect(materialFormat(format, Buffer.from([80, 75, 3, 4]))).toBe(format)
+  expect(materialFormat("txt", Buffer.from([80, 75, 3, 4]))).toBe("zip")
 })

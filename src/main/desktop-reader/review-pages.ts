@@ -2,6 +2,13 @@ import { botImageMime } from "../../shared/bots/input-files"
 import { attachmentLabelName, readableAttachmentName, type FileAttachment } from "../../shared/file-attachment"
 import { continuesRecord, type GrantedDocument } from "../attachment-reader/round"
 
+// Only desktop original grants can substitute a program for a full-text
+// review. A selection or Bot grant retains the original coverage contract.
+export function canProgramReview(docs: import("./inline").InlineDocuments) {
+  return docs.source === "desktop" && !!docs.authorizedOriginal && !docs.incompleteBatch &&
+    docs.files.length > 0 && docs.files.every(file => file.unscanned && !file.textOnly)
+}
+
 export const unavailableText = "无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。"
 
 type Target = { kind: "current" | "document" | "all" } |

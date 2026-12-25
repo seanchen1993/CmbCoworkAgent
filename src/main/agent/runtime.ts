@@ -8258,6 +8258,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     fileProgramMiddleware: fileProgram
       ? (await import("../file-runtime/graph")).fileProgramMiddleware({
           turn:fileProgram, docs:options.inlineDocuments, scope:inline?.programScope, skills:attachmentGuides,
+          moduleGuide:await (await import("../file-runtime/ipc")).runtimeGuide(),
           signal:options.abortSignal, model:customConfig, check:validateProgram, approve:requestApproval
         })
       : undefined,

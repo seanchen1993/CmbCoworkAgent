@@ -10,7 +10,7 @@ import { tableSchema } from "../desktop-reader/table"
 import { MAX_CHAT_IMAGE_REFERENCES, readableAttachmentName } from "../../shared/file-attachment"
 import { resolveImageInputLimits } from "../../shared/chat-image-budget"
 import { reviewInContext, type ReviewChapter } from "./document-chapters"
-import { incompleteReview, NoPageText, reviewPageUnits, unavailableText } from "../desktop-reader/review-pages"
+import { canProgramReview, incompleteReview, NoPageText, reviewPageUnits, unavailableText } from "../desktop-reader/review-pages"
 import type { InlineDocuments } from "../desktop-reader/inline"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { createModelImageBlock, inspectImageRequest } from "../models/image-request"
@@ -187,8 +187,26 @@ export function bindInlineDocuments(
   const pdfPage = docs.files.some(file => file.unscanned && /\.pdf$/i.test(file.name))
   const hasTable = /\.(?:xls[xmb]|csv|tsv)$/i
   const tables = docs.files.some(file => file.unscanned && hasTable.test(file.name))
+  const baseSchema = paged ? (tables ? mixedTextSchema : pagedTextSchema) : (tables ? tableTextSchema : textSchema)
+  // Scope is still resolved by the host. For a whole-document request the
+  // primary model can opt into the existing sweep or inspect originals itself.
+  const canChooseReview = docs.fullReview && canProgramReview(docs)
+  let manualReview: boolean | undefined
+  let requested = false
   const textTool = tool(
-    (args: z.infer<typeof mixedTextSchema>, config) => {
+    (args: z.infer<typeof mixedTextSchema> | { op: "review"; position: number }, config) => {
+      if (args.op === "review") {
+        const id = config?.toolCall?.id
+        const grant = id && issued.get(id)
+        if (!id || !grant || grant.name !== readText || !canChooseReview ||
+            !grant.files.some(file => file.position === args.position) || Object.keys(args).length !== 2) return denied
+        issued.delete(id)
+        check()
+        if (sweep) return "本轮已提供全文核对结果或覆盖限制，请复用已有信息。"
+        if (!manualReview) return denied
+        requested = true
+        return "本轮已选范围的全文核对结果随下一次请求提供。"
+      }
       if ((args.op === "page") !== (args.page !== undefined))
         return "按文件页序读取时用 op=page 和 page 数字，0 表示末页。"
       const { range, ...rest } = args
@@ -206,7 +224,9 @@ export function bindInlineDocuments(
     },
     {
       name: readText,
-      schema: paged ? (tables ? mixedTextSchema : pagedTextSchema) : (tables ? tableTextSchema : textSchema),
+      schema: canChooseReview
+        ? baseSchema.extend({ op: z.enum([...baseSchema.shape.op.options, "review"] as const) })
+        : baseSchema,
       description:
         "按 position 读取附件。directory 列段落，structure 查结构或图注，search 按 query 检索，range 取首尾段号（从 1 开始），tail 读末段。续读保留参数并传回 cursor。" +
         (paged ? "page 按文件页序读取，1 为首页，0 为末页。" : "") +
@@ -238,7 +258,8 @@ export function bindInlineDocuments(
     (docs.files.some(file => file.batch) ? "position 以本轮目录为准，batch 从 0（最近一批）向前递增，reference 标识同一份文件。" : "") +
     (files.length < docs.files.length ? "另有 " + (docs.files.length - files.length) +
       " 份文档未列出，可在问题中写出完整文件名。" : "") +
-    (pdf ? "PDF 整页渲染候选数不代表图片数。若 pagesWithText=0，无需反复测试文字提取或搜索。" +
+    (canChooseReview && program ? "用户要求全文核对。按需编程、分段读取或用 read_attachment_text(op=review,position=目录中任一编号) 一次核对本轮已选全部文件。说明实际覆盖范围，不能把抽样当成全文。" : "") +
+    (pdf ? "PDF 整页渲染候选数不代表图片数。" +
       (allowImages && files.some(file => file.unscanned && !file.textOnly && /\.pdf$/i.test(file.name))
         ? "仅对可看图的 PDF 按需用 view_attachment_image 的 page 看图，复用已看页面。" : "") : "") +
     (!allowImages ? "本轮无法查看文档画面。" : "") +
@@ -422,9 +443,18 @@ export function bindInlineDocuments(
           // is not a reason to discard the active file's reading instructions.
           if (guide && project(false).tokens + 512 > inputBudget) guide = ""
           // Preserve directly submitted images. The final fetch guard also checks the exact body.
-          if (docs.fullReview) {
+          if (docs.fullReview) manualReview ??= program && canChooseReview
+          if (docs.fullReview && (!manualReview || requested)) {
             const remaining = inputBudget - project(false).tokens - 128
-            reviewContext = await (sweep ??= review(inputBudget, remaining, run))
+            try {
+              reviewContext = await (sweep ??= review(inputBudget, remaining, run))
+            } catch (error) {
+              options.abortSignal?.throwIfAborted()
+              check()
+              if (!manualReview || !(error instanceof Error) || error.message !== incompleteReview) throw error
+              reviewContext = "\n全文读取未完成。请在已授权范围内选择其他方法，说明实际覆盖范围。"
+              sweep = Promise.resolve(reviewContext)
+            }
             check()
           }
           // Test the smallest possible additional WebP against this request's direct
@@ -457,7 +487,7 @@ export function bindInlineDocuments(
           // discard current results, user input or the separate full-review scope.
           const retire = (until: number, reserve = 0, pageRoom = 0) => {
             const free = () => inputBudget - projected.tokens - reserve
-            if (docs.fullReview || free() >= Math.max(pageRoom, inputBudget * 0.15)) return
+            if (reviewContext || free() >= Math.max(pageRoom, inputBudget * 0.15)) return
             for (const message of request.messages.slice(anchor + 1, until)) {
               if (ToolMessage.isInstance(message) && receipts.delete(message.tool_call_id)) {
                 projected = project(projected.hasImages)
@@ -466,7 +496,7 @@ export function bindInlineDocuments(
             }
           }
           retire(latest)
-          if (docs.fullReview && projected.tokens > inputBudget) throw new Error(incompleteReview)
+          if (reviewContext && projected.tokens > inputBudget) throw new Error(incompleteReview)
           if (projected.tokens > inputBudget)
             throw new Error("附件读取后超出模型上下文（context_length_exceeded），请缩小读取范围")
           const result = await projectingImage.run(projected.hasImages, () =>

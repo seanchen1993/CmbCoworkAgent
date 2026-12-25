@@ -17,7 +17,7 @@ describe("attachment source allocation budget", () => {
       const limit = mib * 1024 * 1024
       expect(attachmentFileLimitError(name, limit)).toBeUndefined()
       expect(attachmentFileLimitError(name, limit + 1)).toContain(mib + " MiB")
-      expect(attachmentFileLimitError(name, limit + 1)).toContain("文件编程")
+      expect(attachmentFileLimitError(name, limit + 1)).toMatch(/100 MiB.*文件编程.*512 MiB/)
       expect(attachmentFileLimitError(name, NaN)).toContain("无效")
     }
   )

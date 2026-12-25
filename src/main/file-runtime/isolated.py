@@ -126,14 +126,24 @@ def verify(path):
     fmt = path.suffix[1:]
     if fmt in ("png","jpg","jpeg"):
         check_image(path, fmt)
+    elif fmt == "pdf":
+        import pypdfium2 as pdfium
+        with pdfium.PdfDocument(path) as doc:
+            if not 1 <= len(doc) <= 64:
+                raise ValueError()
     elif fmt in ("xlsx","docx","pptx"):
         check_office(path, fmt)
     else:
-        text = path.read_text("utf-8-sig")
+        text = path.read_bytes().decode("utf-8") if fmt == "jsonl" else path.read_text("utf-8-sig")
         if "\0" in text:
             raise ValueError()
         if fmt == "json":
             json.dumps(json.loads(text), allow_nan=False)
+        elif fmt == "jsonl":
+            if "\r" in text.replace("\r\n", ""):
+                raise ValueError()
+            for line in text.removesuffix("\n").split("\n"):
+                json.dumps(json.loads(line), allow_nan=False)
         elif fmt in ("csv","tsv"):
             check_delimited(text, "," if fmt == "csv" else "\t")
 

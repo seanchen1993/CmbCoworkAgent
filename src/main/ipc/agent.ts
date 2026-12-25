@@ -9853,7 +9853,8 @@ export function registerAgentHandlers(
               !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
               !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay && !approvedImages.length &&
               !request.chatImages?.length && question.trim() && question.length <= 8000 && effectiveModelId &&
-              !inlineDocuments?.incompleteBatch && !inlineDocuments?.fullReview && !clipped.some(file=>!file.inlineKey) &&
+              !inlineDocuments?.incompleteBatch && !clipped.some(file=>!file.inlineKey) &&
+              (!inlineDocuments?.fullReview || (await import("../desktop-reader/review-pages")).canProgramReview(inlineDocuments)) &&
               ((allowDesktopImages && originalUserRequest && !!runExecutionContext.validateChatDocument) ||
                 (runExecutionContext.source==="bot" && !!inlineDocuments && !!runExecutionContext.botDocumentQuestion))) {
             const runtime = await import("../file-runtime/ipc")

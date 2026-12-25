@@ -1964,3 +1964,15 @@ it("answers text queries on scans without inventing a failed read or missing key
     expect(result.note).not.toContain("view_attachment_image")
   }
 })
+
+it("uses the same multilingual labels for Word matching, grouping and counting", async () => {
+  const zip = new AdmZip(visualDocx([await png("red"), await png("blue"), await png("green")]))
+  const part = "word/document.xml"
+  zip.updateFile(part, Buffer.from(zip.readAsText(part)
+    .replace("Row 1", "Figure 2.1 Results").replace("Row 2", "图一 结构").replace("Row 3", "Illustration A Red")))
+  const { structure } = unscanned("multilingual.docx", zip.toBuffer())
+  expect((await structure()).wordImages.distinctCaptionNumberCount).toBe(3)
+  for (const [i, query] of ["Fig. 2．1","圖一","illustration A"].entries())
+    expect(await structure(query)).toMatchObject({matchCount:1,records:[{figureId:i+1}]})
+  expect((await structure("Fig 2")).matchCount).toBe(0)
+})

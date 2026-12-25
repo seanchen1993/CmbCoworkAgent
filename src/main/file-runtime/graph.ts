@@ -2,7 +2,7 @@ import { programSchema as schema, programDescription } from "./direct"
 import { TurnSnapshots } from "./trust"
 import { checkFileInputBytes, FileInputLimitError } from "../../shared/file-program-limits"
 import { randomUUID } from "node:crypto"
-import { inputFormat } from "./files"
+import { inputFormat, materialFormat } from "./files"
 import type { BrowserWindow } from "electron"
 import { AIMessage, ToolMessage } from "@langchain/core/messages"
 import { createMiddleware, tool } from "langchain"
@@ -27,6 +27,7 @@ export type FileTurn = {
 }
 type Scope = { listed: Set<number>; projections: { position: number; text: string }[] }
 type Binding = {
+  moduleGuide?: string
   turn: FileTurn
   docs?: InlineDocuments
   scope?: () => Scope
@@ -108,7 +109,7 @@ export function planMaterials(
         docs.assertCurrent()
         turn.check()
         signal.throwIfAborted()
-        inputs.push({ format: e.format, bytes })
+        inputs.push({ format: e.original ? materialFormat(e.format, bytes) : e.format, bytes })
       }
       return inputs
     }
@@ -224,7 +225,7 @@ export function fileProgramMiddleware(binding: Binding) {
     {
       name,
       schema,
-      description: programDescription
+      description: programDescription + (binding.moduleGuide ?? "")
     }
   )
   return createMiddleware({

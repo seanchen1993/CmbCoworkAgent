@@ -1,3 +1,4 @@
+import { captionKey } from "../word-caption"
 import { checkFileInputBytes } from "../../shared/file-program-limits"
 import { createHash, randomUUID } from "node:crypto"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
@@ -79,8 +80,6 @@ const invalid = "无法核对附件来源或读取权限，请重新添加文件
 const noRoom = "当前上下文放不下这段内容，请检索关键字或缩小范围"
 // A bound on a single in-memory tool message. It is not a turn counter.
 const maxMessage = 256 * 1024
-const normalizeCaption = (text: string) =>
-  text.trim().replace(/^图\s*/u, "图").replace(/\s*[-－–]\s*/gu, "-")
 
 // Count original references once, independently of pagination and deduplicated media.
 // A caption between two drawings is one number, not proof of either association.
@@ -93,8 +92,8 @@ function wordImageSummary(rows: FigureRecord[], inspected: Map<number, string>) 
   for (const row of rows) {
     formats.set(row.format, (formats.get(row.format) ?? 0) + 1)
     for (const caption of row.captions ?? (row.caption ? [row.caption] : [])) {
-      const number = /^图\d+(?:-\d+)*/u.exec(normalizeCaption(caption))
-      if (number) numbers.add(number[0])
+      const number = captionKey(caption)
+      if (number) numbers.add(number)
     }
     const observed = inspected.get(row.figureId)
     const group = row.textRange && (row.unavailable || observed) ? "textOnly" : row.unavailable || observed ? "unavailable"
@@ -368,8 +367,8 @@ function openDirectory(input: Input): InlineDocuments {
     const rows = document.structure
     if (!rows) throw new Error(invalid)
     const { ref, cursors } = state
-    const query = args.query && normalizeCaption(args.query)
-    if (query !== undefined && !/^图\d+(?:-\d+)*$/u.test(query)) throw new Error(invalid)
+    const query = args.query && captionKey(args.query, true)
+    if (args.query !== undefined && !query) throw new Error(invalid)
     const key = JSON.stringify([ref, "structure", query])
     const from = args.cursor ? cursors.get(args.cursor) : undefined
     if (args.cursor && (!from || from.key !== key)) throw new Error(invalid)
@@ -380,7 +379,7 @@ function openDirectory(input: Input): InlineDocuments {
       ? rows.flatMap((row) => {
           const candidates = row.captions ?? (row.caption ? [row.caption] : [])
           const caption = candidates.find(
-            (value) => /^图\d+(?:-\d+)*/u.exec(normalizeCaption(value))?.[0] === query
+            (value) => captionKey(value) === query
           )
           return caption ? [{ ...row, caption }] : []
         })

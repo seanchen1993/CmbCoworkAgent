@@ -16,11 +16,14 @@ import fsp, {
 } from "node:fs/promises"
 import { join, relative, isAbsolute } from "node:path"
 import launcher from "./isolated.py?raw"
+import staticPdf from "./static-pdf.py?raw"
 
 export const outputFormats = [
   "csv",
   "tsv",
   "json",
+  "jsonl",
+  "pdf",
   "txt",
   "png",
   "jpg",
@@ -65,7 +68,7 @@ const hints: Record<string, string> = {
   KeyError: "键不存在，请核对字典键或 inputs 的 r1、r2 等别名",
   IndexError: "索引越界，请检查长度与从零开始的下标",
   AttributeError: "对象缺少该属性，请核对对象类型和库接口",
-  ModuleNotFoundError: "模块不存在，使用内置库；pandas、numpy 需 enhanced=true",
+  ModuleNotFoundError: "检查已列模块和名称，增强模块需 enhanced=true",
   ImportError: "检查内置库名称及导入的成员",
   FileNotFoundError: "文件不存在，请使用 inputs 中的路径",
   PermissionError: "只能读取授权输入，写入已声明的 output 路径",
@@ -257,7 +260,32 @@ export async function runFileProgram(
           ? runMacosProgram
           : runLinuxProgram
     try {
-      return await run(sealed, request, signal)
+      const result = await run(sealed, request, signal)
+      const pdfs = result.artifacts.filter((item) => item.format === "pdf")
+      if (pdfs.length) {
+        signal.throwIfAborted()
+        // Do not deliver arbitrary PDF objects, scripts or attachments. A
+        // separate job sees only the PDFs and cannot import the user's script.
+        try {
+          const exported = await run(
+            sealed,
+            {
+              source: staticPdf,
+              inputs: pdfs.map((item) => ({
+                as: item.key,
+                format: item.format,
+                bytes: item.bytes
+              })),
+              outputs: pdfs.map(({ key, format }) => ({ key, format }))
+            },
+            signal
+          )
+          for (const [i, pdf] of pdfs.entries()) pdf.bytes = exported.artifacts[i].bytes
+        } catch {
+          throw new ProgramFailure(signal.aborted ? "cancelled" : "verification_failed")
+        }
+      }
+      return result
     } catch (error) {
       // A script error does not invalidate the runtime. The next launch
       // still authenticates the whole sealed tree before running any code.

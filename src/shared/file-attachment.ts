@@ -195,8 +195,8 @@ export function attachmentFileByteLimit(filename: string) {
   return isChatImagePath(filename) ? MAX_ATTACHMENT_IMAGE_BYTES : MAX_ATTACHMENT_DOCUMENT_BYTES
 }
 
-const largeFileHint = `。如普通聊天提供“文件编程”，可在那里另选原件，每批最多 ${FILE_PROGRAM_INPUT_MIB} MiB。`
-export const attachmentTotalLimitMessage = `附件原始大小合计超过 ${MAX_ATTACHMENT_TOTAL_BYTES / MIB} MiB` + largeFileHint
+const largeFileHint = `。普通附件每批最多 ${MAX_ATTACHMENT_TOTAL_BYTES / MIB} MiB；如聊天提供“文件编程”，可在那里另选原件，每批最多 ${FILE_PROGRAM_INPUT_MIB} MiB。`
+export const attachmentTotalLimitMessage = `附件原始大小合计超限` + largeFileHint
 
 export function attachmentFileLimitError(filename: string, size: number): string | undefined {
   if (!Number.isSafeInteger(size) || size < 0) return "附件大小无效"

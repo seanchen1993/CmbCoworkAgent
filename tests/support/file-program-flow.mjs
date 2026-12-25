@@ -2,7 +2,7 @@
 // After npm run dev has prepared B/C, in a separate checkout run:
 // npx electron-vite build --config electron.file-flow.config.mjs --outDir out3
 // Set CMB_E2E_OUT to the absolute out3 directory. Run:
-// node tests/support/file-program-flow.mjs [--yolo] [--twice]
+// node tests/support/file-program-flow.mjs [--yolo] [--twice] [--whole]
 // Optional CMB_E2E_DOCX supplies an existing local DOCX for mixed reader/Python verification.
 // CMB_E2E_SCAN supplies a PDF with no text for search/image/error-recovery checks.
 // TLS is scoped to this fixture. Local model responses only. The optional source is read-only.
@@ -49,11 +49,14 @@ try {
   let runs = 0
   let program
   let report
-  const tag = scan
-    ? "FLOW_SCAN 核对扫描件的页数和文字层"
-    : word
-      ? "FLOW_WORD 核对 Word XML 与媒体数量并导出 JSON"
-      : "FLOW_11 合计并导出 JSON"
+  const whole = !!word && process.argv.includes("--whole")
+  const tag = whole
+    ? "完整阅读这份Word"
+    : scan
+      ? "FLOW_SCAN 核对扫描件的页数和文字层"
+      : word
+        ? "FLOW_WORD 核对 Word XML 与媒体数量并导出 JSON"
+        : "FLOW_11 合计并导出 JSON"
   const errors = []
   const yolo = process.argv.includes("--yolo")
   let sent = 0,
@@ -78,7 +81,7 @@ try {
       switch (++sent) {
         case 1:
           assert.ok(JSON.stringify(question).includes(guide))
-          return call("read_attachment_text", { position: 1, op: "search", query: "DevClaw" })
+          return call("read_attachment_text", { position: 1, op: "search", query: "sample" })
         case 2:
           assert.ok(raw.includes("未提取到可检索文字"))
           return call("view_attachment_image", { position: 1, page: 1 })
@@ -114,7 +117,14 @@ try {
       assert.ok(JSON.stringify(question).includes("无需先读文本"))
       assert.ok(JSON.stringify(question).includes(guide))
       assert.ok(body.tools.some((t) => t.function.name === "run_file_program"))
-      if (word)
+      const spec = body.tools.find((t) => t.function.name === "run_file_program").function
+      assert.ok(
+        spec.description.includes("pypdf") &&
+          spec.description.includes("pandas") &&
+          spec.description.includes("enhanced=true")
+      )
+      if (whole) assert.ok(JSON.stringify(question).includes("op=review"))
+      if (word && !whole)
         return reply(
           body,
           res,
@@ -125,8 +135,8 @@ try {
           }))
         )
     }
-    if ((!word && sent === 1) || (word && sent === 2)) {
-      if (word)
+    if (sent === (word && !whole ? 2 : 1)) {
+      if (word && !whole)
         assert.ok(
           raw.includes("wordImages") && raw.includes("formatCounts"),
           "missing Word structure"
