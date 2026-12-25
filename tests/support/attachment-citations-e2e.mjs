@@ -14,21 +14,24 @@ try {
   await writeFile(file, visualPdf(3))
   for (const route of ["ordinary", "project", "feature", "private", "group"]) {
     const room = route === "group"
+    const bot = room || route === "private"
     const errors = []
     const done = new Set()
     async function respond(body, response) {
       const last = body.messages.findLastIndex(m => m.role === "user" &&
         JSON.stringify(m.content).includes(question))
-      if (last < 0 || done.has(body.model) || !body.tools?.some(t => t.function.name === "read_attachment_text"))
+      if (last < 0 || done.has(body.model) || !body.tools?.some(t => t.function.name === (bot ? "read_attachment_text" : "view_attachment_image")))
         return reply(body, response, room ? "(pass)" : "Fixture ready")
+      if (!bot) assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
       const request = JSON.stringify(body.messages[last].content)
       assert.doesNotMatch(request, /\[原文\]\(cite\)/)
       assert.doesNotMatch(request, /附件出处|#doc-/)
       const record = body.messages.slice(last + 1).find(m => m.role === "tool")
       if (!record) return reply(body, response, null, [
-        { name: "read_attachment_text", args: { position: 1, op: "page", page: 0 } }
+        bot ? { name: "read_attachment_text", args: { position: 1, op: "page", page: 0 } }
+            : { name: "view_attachment_image", args: { position: 1, page: 0 } }
       ])
-      assert.match(record.content, /D3_PAGE_3/)
+      assert.match(record.content, bot ? /D3_PAGE_3/ : /PDF 文件第 3 页/)
       assert.doesNotMatch(record.content, /"cite"|#doc-/)
       done.add(body.model)
       // Reproduce the literal placeholder, including inside a list, plus a legitimate link.

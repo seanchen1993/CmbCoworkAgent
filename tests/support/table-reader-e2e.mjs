@@ -1,6 +1,6 @@
 /**
  * Set CMB_E2E_OUT to a test build and QA_EXCEL to the single authorized workbook.
- * node tests/support/table-reader-e2e.mjs [ordinary project feature private group] [--live] [--multi]
+ * node tests/support/table-reader-e2e.mjs [private group] [--live] [--multi]
  * --multi uses only a generated workbook, no QA_EXCEL needed.
  * Loopback only by default. --live needs READER_KEY in this Node process only.
  * The remote model chooses the operation. Only a static question, the reader tool
@@ -17,7 +17,8 @@ import { pickFile, reply, withFormatSession } from "./format-session.mjs"
 const live = process.argv.includes("--live")
 const key = live ? process.env.READER_KEY : undefined
 delete process.env.READER_KEY
-const routes = ["ordinary", "project", "feature", "private", "group"]
+// Structured table operations are Bot-only. Desktop exercises Python in session-attachments-e2e.mjs.
+const routes = ["private", "group"]
 const multi = process.argv.includes("--multi")
 const selected = process.argv.slice(2).filter((arg) => arg !== "--live" && arg !== "--multi")
 const name = "read_attachment_text"

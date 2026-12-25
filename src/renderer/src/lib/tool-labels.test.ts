@@ -7,6 +7,7 @@ it("labels attachment actions without exposing model arguments", () => {
     expect(getToolLabel("read_attachment_text", { args: { op, query: "private" }, showToolName: false }))
       .toBe(label)
   }
+  expect(getToolLabel("run_file_program", { showToolName: false })).toBe("处理文件")
   expect(getToolLabel("view_attachment_image", { showToolName: false })).toBe("查看附件图片")
 })
 

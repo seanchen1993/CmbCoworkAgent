@@ -333,7 +333,7 @@ export function fileProgramMiddleware(binding: Binding) {
           programs.length === 1 &&
           calls.every(
             (c) =>
-              c === call || c.name === "read_attachment_text" || c.name === "view_attachment_image"
+              c === call || (turn.source === "bot" && c.name === "read_attachment_text") || c.name === "view_attachment_image"
           ) &&
           new Set(calls.map((c) => c.id)).size === calls.length &&
           call &&

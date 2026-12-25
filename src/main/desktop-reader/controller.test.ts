@@ -222,7 +222,7 @@ describe("ordinary chat attachments", () => {
   })
   describe("on-demand delivery", () => {
     const key = randomUUID()
-    const send = (route = "r", messageId = "m") => desktopTurnDocuments({
+    const send = (route = "r", messageId = "m", direct: Partial<FileAttachment> = {}) => desktopTurnDocuments({
       ...turn, messageId,
       delivery: {
         modelId: "mock", mode: "text", capability: "vision", version: 1, omittedImages: 0,
@@ -230,7 +230,7 @@ describe("ordinary chat attachments", () => {
       },
       files: [{ ...file, onDemand: true, inlineKey: key, deferredRoute: route,
         selection: { ...file.selection!, inline: true } },
-        { ...file, attachmentId: "short", content: "small" }],
+        { ...file, attachmentId: "short", content: "small", ...direct }],
       parts: [{ type: "attachment", attachmentId: "short" }, { type: "attachment", attachmentId: "123" }]
     })
     const preview = (position = 2, name = "a.txt", input = "hello") =>
@@ -246,6 +246,24 @@ describe("ordinary chat attachments", () => {
       qa.accept([ticket])
       qa.bind(new Map([[file.draftTextToken!, key]]))
     })
+
+    it.each([{}, {truncated: true}, {fileInfoOnly: true}] as const)(
+      "grants only the retained original alongside complete direct text (%o)", async extra => {
+        const current = await send("r", "m", {deferredDelivery: "batch", ...extra})
+        confirm()
+        const resumed = await qa.documents(turn)
+        const complete = !Object.keys(extra).length
+        for (const docs of [current, resumed]) {
+          expect(docs?.files.map(f => f.position)).toEqual([2])
+          expect(docs?.incompleteBatch).toBe(!complete)
+          expect(!!docs?.hasDirectText).toBe(complete)
+          const load = (n: number) => docs!.authorizedOriginal!(n, new AbortController().signal)
+          await expect(load(1)).rejects.toThrow()
+          if (complete) expect(Buffer.from(await load(2)).toString()).toBe("hello")
+          else await expect(load(2)).rejects.toThrow()
+        }
+      }
+    )
 
     it.each([false, true])("reserves trailing slots across restart and rechecks deletion (image=%s)", async image => {
       const first = await send()

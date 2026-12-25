@@ -349,11 +349,8 @@ async function verifyDelivery(context, word) {
       const first = JSON.stringify(turns[0].messages)
       assert.doesNotMatch(first, /Row [1-4]|data:image|\.emf|p0\.png|word\/media\//i)
       assert.match(first, /mixed\.docx/)
-      assert.equal(turns.length, 2)
-      const structure = JSON.stringify(turns[1].messages.filter(m => m.role === "tool"))
-      assert.match(structure, /originalImageCount\\?":4/)
-      assert.match(structure, /EMF/i)
-      assert.doesNotMatch(structure, /data:image/)
+      assert.equal(turns.length, 1)
+      assert.doesNotMatch(JSON.stringify(turns[0].tools), /read_attachment_text/)
       await verifySent(chat)
       const view = await send(editor, "D6_FOURTH", "看原文第四张 D6_FOURTH")
       assert.equal(view.length, 2)
@@ -378,8 +375,8 @@ async function verifyDelivery(context, word) {
     console.log("Verified local original after restart and blocked same-size replacement and deletion")
     const editor = restored.locator("textarea.composer-textarea")
     const read = await send(editor, "D6_TAIL", "最后一行 D6_TAIL")
-    assert.equal(read.length, 2)
-    assert.match(JSON.stringify(read[1].messages.filter(m => m.role === "tool")), /Row 4/)
+    assert.equal(read.length, 1)
+    assert.doesNotMatch(JSON.stringify(read[0]), /read_attachment_text|Row 4/)
     const marker = "TINY_DOCUMENT_3721"
     const beforeTiny = requests.length
     await page.evaluate(() => {
@@ -418,7 +415,7 @@ async function verifyDelivery(context, word) {
     assert.equal(tiny.length, 1)
     assert.equal(JSON.stringify(tiny[0].messages).split(marker).length, 2)
     assert.ok(!tiny[0].tools?.some(t => t.function.name.includes("attachment")))
-    console.log("R2 after restart: preview and tail read, complete short text once")
+    console.log("R2 after restart: preview and follow-up scope, complete short text once")
     await verifyPolicies({ ...context, app: next, page })
   } catch (error) {
     console.log("R2 last screen", (await page.locator("body").innerText()).slice(-600))
@@ -434,7 +431,8 @@ async function verifyDelivery(context, word) {
     const tools = await setupChatFiles(resumed, "R2 text tools", "custom:qa-text")
     await add(tools.editor, tools.chat, "mixed.docx", word)
     const textOnly = await send(tools.editor, "D6_STRUCTURE")
-    assert.equal(textOnly.length, 2)
+    assert.equal(textOnly.length, 1)
+    assert.doesNotMatch(JSON.stringify(textOnly[0].tools), /read_attachment_text/)
     assert.equal(textOnly[0].model, "qa-text")
     assert.ok(!textOnly[0].tools?.some(t => t.function.name === "view_attachment_image"))
     assert.doesNotMatch(JSON.stringify(textOnly[0].messages), /Row [1-4]|data:image/)
@@ -519,7 +517,8 @@ async function verifyDelivery(context, word) {
         assert.ok(!sent[0].tools?.some(t => t.function.name.includes("attachment")))
       } else {
         assert.doesNotMatch(body, /VERIFY_HEAD|MATCH_🌐/)
-        assert.ok(sent[0].tools?.some(t => t.function.name === "read_attachment_text"))
+        assert.ok(!sent[0].tools?.some(t => t.function.name === "read_attachment_text"))
+        assert.match(body, /附件目录/)
       }
     }
   }

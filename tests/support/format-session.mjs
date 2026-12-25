@@ -1,7 +1,8 @@
+import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { createServer } from "node:http"
 import {createServer as httpsServer} from "node:https"
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -248,4 +249,31 @@ export function reply(body, response, content, calls = []) {
       })
     )
   }
+}
+
+export async function loopbackTls(dir) {
+  const caPath = join(dir, "local.pem"),
+    privatePath = join(dir, "private.pem")
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-keyout",
+      privatePath,
+      "-out",
+      caPath,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=localhost",
+      "-addext",
+      "subjectAltName=IP:127.0.0.1"
+    ],
+    { stdio: "ignore" }
+  )
+  return { caPath, cert: await readFile(caPath), key: await readFile(privatePath) }
 }

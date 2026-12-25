@@ -12,6 +12,7 @@ type Db = NativeSqliteAdapter
 export type QaEntry = {
   /** Sealed on the first entry, including any trailing direct files and standalone images. */
   batchSize?: number
+  hasDirectText?: true
   position: number
   imageCount: number
   wordDrawingOrder?: FileAttachment["wordDrawingOrder"]

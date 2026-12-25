@@ -2,11 +2,10 @@ import { botImageMime } from "../../shared/bots/input-files"
 import { attachmentLabelName, readableAttachmentName, type FileAttachment } from "../../shared/file-attachment"
 import { continuesRecord, type GrantedDocument } from "../attachment-reader/round"
 
-// Only desktop original grants can substitute a program for a full-text
-// review. A selection or Bot grant retains the original coverage contract.
+// textOnly limits image delivery, not access to an otherwise authorized original.
 export function canProgramReview(docs: import("./inline").InlineDocuments) {
   return docs.source === "desktop" && !!docs.authorizedOriginal && !docs.incompleteBatch &&
-    docs.files.length > 0 && docs.files.every(file => file.unscanned && !file.textOnly)
+    docs.files.length > 0 && docs.files.every(file => file.unscanned)
 }
 
 export const unavailableText = "无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。"
@@ -157,6 +156,12 @@ export function reviewFiles<T extends { name: string; position: number }>(
   throw new Error(clarify)
 }
 
+export function completeDirectText(file: FileAttachment) {
+  return !!(file.deferredDelivery || file.botDocumentVersion === 2) && !file.fileInfoOnly &&
+    !file.onDemand && !file.inlineKey && !file.truncated &&
+    !!file.content.trim() && (file.selection?.text === "auto" || file.selection?.text === "all")
+}
+
 /** Resolve the question against all current document positions. A short,
  * complete document is already in the verified user message. It participates
  * in name disambiguation but must not get an original-file tool or a new grant.
@@ -176,9 +181,7 @@ export function reviewCurrentBatch<T extends { name: string; position: number; b
     if (file.image || directory.has(position)) return
     if (file.botInputId && !file.fileInfoOnly && file.mimeType &&
         botImageMime(file.filename, file.size) === file.mimeType) return
-    if ((file.deferredDelivery || file.botDocumentVersion === 2) && !file.fileInfoOnly &&
-        !file.onDemand && !file.inlineKey && !file.truncated &&
-        file.content.trim() && (file.selection?.text === "auto" || file.selection?.text === "all"))
+    if (completeDirectText(file))
       direct.push({ position, name: attachmentLabelName(file) })
     else missing = true
   })

@@ -4,12 +4,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import XLSX from "xlsx"
+import { visualPdf } from "./document-attachment-fixtures.mjs"
 import { withFormatSession, pickFile, reply } from "./format-session.mjs"
 
 const route = process.argv[2] ?? "ordinary"
 assert.ok(["ordinary", "project", "feature"].includes(route))
-const folder = await mkdtemp(join(tmpdir(), "stop-xlsx-"))
+const folder = await mkdtemp(join(tmpdir(), "stop-pdf-"))
 let requests = 0
 let closed = false
 let nextCalls = 0
@@ -25,12 +25,12 @@ async function respond(body, response) {
   }
   if (!raw.includes(tag)) return reply(body, response, "Fixture ready")
   requests++
-  assert.ok(body.stream && raw.includes("# Excel 和 CSV 附件核对"))
+  assert.ok(body.stream && raw.includes("# PDF 附件核对"))
   // Deliberately reproduce historical repeated reads, independent of model choice.
   if (requests <= 7) {
-    const table = { columns: ["A", "B"], startRow: 20 * requests - 19, endRow: 20 * requests }
+    assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
     return reply(body, response, null, [
-      { name: "read_attachment_text", args: { position: 1, op: "table", table } }
+      { name: "view_attachment_image", args: { position: 1, page: requests } }
     ])
   }
   response.writeHead(200, { "Content-Type": "text/event-stream" })
@@ -55,20 +55,17 @@ async function respond(body, response) {
   if (!response.destroyed) response.end("data: [DONE]\n\n")
 }
 try {
-  const file = join(folder, "data.xlsx")
-  const book = XLSX.utils.book_new()
-  const rows = Array.from({ length: 143 }, (_, i) => ["point-" + i, "field-" + i])
-  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), "Data")
-  await writeFile(file, XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+  const file = join(folder, "data.pdf")
+  await writeFile(file, visualPdf(7))
   await withFormatSession({ route, respond, onError: e => errors.push(e) }, async ({
     app, page, chat, editor
   }) => {
     page.on("pageerror", error => errors.push(error))
     await pickFile(app, chat, false, file)
-    await chat.getByRole("button", { name: "移除附件 data.xlsx", exact: true }).waitFor()
-    await editor.fill(tag + " 读取 Excel 并生成 JSON")
+    await chat.getByRole("button", { name: "移除附件 data.pdf", exact: true }).waitFor()
+    await editor.fill(tag + " 读取 PDF 并生成 JSON")
     await editor.press("Enter")
-    for (let i = 0; i < 200 && requests < 8 && !errors.length; i++) {
+    for (let i = 0; i < 600 && requests < 8 && !errors.length; i++) {
       const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
       if (await confirm.isVisible()) await confirm.click()
       await delay(100)

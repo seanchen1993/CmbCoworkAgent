@@ -43,6 +43,7 @@ type Input = {
   vision: boolean
   currentSlots?: number
   incompleteBatch?: boolean
+  hasDirectText?: boolean
   /** Host-only current projections. Never restore direct text on follow-up. */
   botCurrentBatch?: readonly import("../../shared/file-attachment").FileAttachment[]
   files: readonly InlineSource[]
@@ -357,7 +358,7 @@ function openDirectory(input: Input): InlineDocuments {
       figureId,
       unavailable,
       textRange,
-      note: textRange ? "用 read_attachment_text 的 range 读取所在段落，不能据此推测画面。"
+      note: textRange ? "仅有所在段落的文字线索，不能据此推测画面。"
         : "该图未读取，不能用其他图片代替或推测其内容。"
     })
     return { text }
@@ -749,6 +750,7 @@ function openDirectory(input: Input): InlineDocuments {
     read,
     review,
     incompleteBatch: input.incompleteBatch,
+    hasDirectText: input.hasDirectText,
     botCurrentBatch: input.botCurrentBatch,
     assertCurrent
   }

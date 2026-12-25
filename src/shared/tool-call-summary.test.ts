@@ -2,6 +2,15 @@ import { describe, expect, it } from "vitest"
 import { getCollapsedToolCallSummary } from "./tool-call-summary"
 
 describe("collapsed tool-call search summary", () => {
+  it("names file steps by task without showing code in the summary", () => {
+    const name = "run_file_program"
+    expect(getCollapsedToolCallSummary({ name, args: { title: " 核对工作表 ", source: "private" } }))
+      .toBe("处理文件 · 核对工作表")
+    for (const title of ["", undefined, "处理文件"]) {
+      expect(getCollapsedToolCallSummary({ name, args: { title } })).toBe("处理文件")
+    }
+  })
+
   it("matches the mounted localized title and visible primary parameter", () => {
     expect(
       getCollapsedToolCallSummary({ name: "read_file", args: { path: "src/main/index.ts" } })

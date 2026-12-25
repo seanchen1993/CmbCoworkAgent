@@ -9,7 +9,7 @@ import sharp from "sharp"
 import AdmZip from "adm-zip"
 import XLSX from "xlsx"
 import { visualDocx } from "./document-attachment-fixtures.mjs"
-import { pickFile, reply, withFormatSession } from "./format-session.mjs"
+import { pickFile, reply, withFormatSession, loopbackTls } from "./format-session.mjs"
 
 const live = process.argv.includes("--live")
 const key = live && process.env.READER_KEY
@@ -36,6 +36,8 @@ async function ask(messages, tool) {
 }
 
 async function run(route, folder) {
+  const desktop = route !== "group" && route !== "private"
+  const tls = desktop ? await loopbackTls(folder) : undefined
   const room = route === "group"
   let turn, failure
   const onError = e => { failure ??= e }
@@ -43,9 +45,10 @@ async function run(route, folder) {
     const state = turn?.states.get(body.model)
     const at = body.messages.findLastIndex(m =>
       m.role === "user" && turn && JSON.stringify(m.content).includes(turn.tag))
-    const tool = body.tools?.find(t => t.function?.name === name)
+    const tool = body.tools?.find(t => t.function?.name === (desktop ? "run_file_program" : name))
     if (!state || state.done || failure || at < 0 || !tool)
       return reply(body, response, room ? "(pass)" : "Fixture ready")
+    if (desktop) assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
     const message = body.messages[at]
     const content = typeof message.content === "string" ? message.content :
       message.content.filter(p => p.type === "text").map(p => p.text).join("\n")
@@ -73,7 +76,18 @@ async function run(route, folder) {
     }
     if (index === 3) {
       state.positions ??= new Set()
-      if (live) {
+      if (desktop) {
+        if (!records.length) {
+          state.positions = new Set([2, 1])
+          return send([{ name:"run_file_program", args:{
+            title:"读取两份已上传原件", positions:[2, 1],
+            source:`import zipfile, re, openpyxl
+with zipfile.ZipFile(inputs['r1']) as z:
+    print(re.search(r'CODE [0-9]+', z.read('word/document.xml').decode()).group())
+print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
+          }}])
+        }
+      } else if (live) {
         state.messages ??= [{ role: "user", content: question + "\n1 audit.xlsx\n2 manual.docx" }]
         for (const record of records.slice(state.count ?? 0)) {
           const code = /CODE\s+(317|528)/.exec(JSON.stringify(record.content))
@@ -111,7 +125,11 @@ async function run(route, folder) {
       ? send([{ name: "bot_send_message", args: { content: state.marker } }])
       : reply(body, response, state.marker)
   }
-  await withFormatSession({ route, respond, onError }, async ({ app, chat, page, editor, models }) => {
+  await withFormatSession({ route, respond, onError, tls }, async ({ app, chat, page, editor, models }) => {
+    if (desktop) await page.evaluate(async () => {
+      await window.api.sandbox.setMode("none")
+      await window.api.sandbox.setYoloMode(true)
+    })
     for (const [index, prompt] of ["记录文档", "记录表格", "查看之前 Word 第五张配图", question, "你好"].entries()) {
       const start = Date.now()
       if (index < 2) {
@@ -129,7 +147,7 @@ async function run(route, folder) {
       const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
       while (![...states.values()].every(s => s.done)) {
         if (failure) throw failure
-        assert.ok(Date.now() - start < (live ? 150000 : 35000), "turn timeout " + index)
+        assert.ok(Date.now() - start < (live || desktop ? 150000 : 35000), "turn timeout " + index)
         if (await confirm.isVisible()) await confirm.click()
         await page.waitForTimeout(100)
       }
@@ -150,8 +168,9 @@ try {
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["Item"], ["CODE 528"]]), "Summary")
   XLSX.writeFile(book, join(folder, sheet))
-  for (const route of selected.length ? selected : routes) {
+  for (const route of selected.length ? selected : live ? ["private", "group"] : routes) {
     assert.ok(routes.includes(route))
+    assert.ok(!live || route === "private" || route === "group", "--live tests the Bot text reader only")
     await run(route, folder)
   }
 } finally {

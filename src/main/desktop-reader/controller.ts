@@ -17,6 +17,7 @@ import { captureMessageImageHistory, captureOrdinaryImageDraft } from "../worksp
 import { DESKTOP_PROJECTION_VERSION } from "./indexer"
 import { wordTextVersion } from "./index-projection"
 import { createSessionDocuments, type SessionBatch, type InlineDocuments } from "./inline"
+import { completeDirectText } from "./review-pages"
 import { documentToolsFor } from "../models/document-tools"
 import { getDb } from "../db"
 import { fileJobReceiptScope } from "../db/file-job-receipts"
@@ -752,7 +753,11 @@ export class DesktopQuestions {
       const images = delivery.capability === "vision" && !delivery.omittedImages &&
         (!onDemand || documentToolsFor(modelId) === "image")
       if (onDemand) entries[0].batchSize = ordered.length
-      const incompleteBatch = ordered.some(file => !file.image && !file.selection?.inline)
+      // Direct text participates in this message only. Seal its presence without
+      // archiving its bytes or preventing access to separately granted originals.
+      const outside = ordered.filter(file => !file.image && !file.selection?.inline)
+      const incompleteBatch = outside.some(file => !onDemand || !file.deferredDelivery || !completeDirectText(file))
+      if (!incompleteBatch && outside.length) entries[0].hasDirectText = true
       const details = {
         incompleteBatch,
         inline: true as const,
@@ -814,6 +819,7 @@ export class DesktopQuestions {
       source: "desktop",
       vision: item.images,
       incompleteBatch: item.incompleteBatch,
+      hasDirectText: item.entries[0]?.hasDirectText,
       assertCurrent: verify,
       files: item.entries.map((e, i) => ({
         position: e.position,

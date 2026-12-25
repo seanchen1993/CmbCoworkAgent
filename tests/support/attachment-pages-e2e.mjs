@@ -16,14 +16,16 @@ try {
   await writeFile(file, visualPdf(17))
   for (const route of routes) {
     const room = route === "group"
+    const bot = room || route === "private"
     const errors = []
     const finished = new Set()
     async function respond(body, response) {
       const message = body.messages.findLast(
         (m) => m.role === "user" && JSON.stringify(m.content).includes(question)
       )
-      if (!message || !body.tools?.some(t => t.function.name === "read_attachment_text"))
+      if (!message || !body.tools?.some(t => t.function.name === (bot ? "read_attachment_text" : "view_attachment_image")))
         return reply(body, response, room ? "(pass)" : "Fixture ready")
+      if (!bot) assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
       const raw = JSON.stringify(message)
       assert.match(raw, /# PDF 附件核对/)
       assert.doesNotMatch(raw, /D3_HIDDEN|D3_PAGE_|## 按页核对/)
@@ -33,12 +35,13 @@ try {
       if (!tools.length) {
         assert.equal(images.length, 0)
         return reply(body, response, null, [
-          { name: "read_attachment_text", args: { position: 1, op: "page", page: 0 } }
+          bot ? { name: "read_attachment_text", args: { position: 1, op: "page", page: 0 } }
+            : { name: "view_attachment_image", args: { position: 1, page: 0 } }
         ])
       }
-      assert.match(tools[0].content, /D3_PAGE_17/)
+      assert.match(tools[0].content, bot ? /D3_PAGE_17/ : /PDF 文件第 17 页/)
       assert.doesNotMatch(tools[0].content, /D3_HIDDEN|#doc-|"cite"/)
-      if (body.model !== "qa-text" && tools.length === 1)
+      if (bot && body.model !== "qa-text" && tools.length === 1)
         return reply(body, response, null, [
           { name: "view_attachment_image", args: { position: 1, page: 0 } }
         ])

@@ -31,7 +31,7 @@ const COLLAPSED_TOOL_LABELS: Record<string, string> = {
   read_file: "读取文件",
   read_attachment_text: "读取附件",
   view_attachment_image: "查看附件图片",
-  run_file_program: "运行 Python",
+  run_file_program: "处理文件",
   write_file: "写入文件",
   edit_file: "编辑文件",
   execute: "执行命令",
@@ -101,6 +101,10 @@ export function getCollapsedToolCallSummary(toolCall: CollapsedToolCallLike): st
     ? COLLAPSED_TOOL_LABELS[toolCall.name]
     : toolCall.name
   const args = toolCall.args ?? {}
+  if (toolCall.name === "run_file_program") {
+    const title = typeof args.title === "string" ? args.title.trim() : ""
+    return title && title !== label ? `${label} · ${title}` : label
+  }
   let parameter = ""
   const rawPath = args.path ?? args.file_path
   if (toolCall.name === "task" && "taskParentId" in toolCall && typeof args.description === "string") {

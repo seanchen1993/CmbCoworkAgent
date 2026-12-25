@@ -9843,7 +9843,7 @@ export function registerAgentHandlers(
               const current = review && requiredDocuments.length && desktopInputs?.partsV2
                 ? orderedAttachmentFiles(desktopInputs.partsV2, desktopInputs.files) : inlineDocuments.botCurrentBatch
               const files = review ? reviewCurrentBatch(inlineDocuments.files, review,
-                !!(inlineDocuments.incompleteBatch || missingText), current) : inlineDocuments.files
+                !!(inlineDocuments.incompleteBatch || inlineDocuments.hasDirectText || missingText), current) : inlineDocuments.files
               inlineDocuments = files.length ? { ...inlineDocuments, files, fullReview: !!review,
                 reviewQuestion: review ? question : undefined, notice: sendHookNotice } : undefined
             } else if (expectedReader) sendHookNotice(unavailableText)
@@ -9851,8 +9851,10 @@ export function registerAgentHandlers(
           // Never infer "no inputs" from a failed or partial document binding.
           if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && !isManagedTransportWindow(window) &&
               !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
-              !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay && !approvedImages.length &&
-              !request.chatImages?.length && question.trim() && question.length <= 8000 && effectiveModelId &&
+              !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay &&
+              // Standalone chat images stay outside the program's numbered input scope.
+              ((!approvedImages.length && !request.chatImages?.length) || inlineDocuments?.source === "desktop") &&
+              question.trim() && (inlineDocuments?.source === "desktop" || question.length <= 8000) && effectiveModelId &&
               !inlineDocuments?.incompleteBatch && !clipped.some(file=>!file.inlineKey) &&
               (!inlineDocuments?.fullReview || (await import("../desktop-reader/review-pages")).canProgramReview(inlineDocuments)) &&
               ((allowDesktopImages && originalUserRequest && !!runExecutionContext.validateChatDocument) ||

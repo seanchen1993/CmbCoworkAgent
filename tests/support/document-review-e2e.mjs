@@ -111,7 +111,7 @@ export async function replyToReview(body, response) {
   try {
     if (await chapter(body, response)) return true
     // Summary and discussion calls may quote a user turn but have no document tools.
-    if (!body.tools?.some(tool => tool.function?.name === "read_attachment_text")) return false
+    const hasReader = body.tools?.some(tool => tool.function?.name === "read_attachment_text")
     const last = body.messages.findLastIndex(m => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>"))
     if (last < 0) return false
     const content = body.messages[last].content
@@ -122,11 +122,17 @@ export async function replyToReview(body, response) {
     const surface = current.includes(review) && text.match(/probe-(ordinary|project|private|group)\.txt/)?.[1]
     const tag = surface ? "D7_" + surface.toUpperCase() + "FULL" : current.match(/D[67]_[A-Z]+/g)?.at(-1)
     if (!tag?.startsWith("D7_") || !current.includes(probe(tag.endsWith("TAIL") ? tail : review, tag))) return false
+    const desktop = /^D7_(ORDINARY|PROJECT)/.test(tag)
+    if (desktop ? !text.includes("附件目录") : !hasReader) return false
+    if (desktop) {
+      assert.ok(!hasReader)
+      assert.doesNotMatch(text, /按段核对记录|END_QA_B924|op=review/)
+    }
     const follow = tag.endsWith("TAIL")
     const group = tag.startsWith("D7_GROUP")
     const records = body.messages.slice(last + 1).filter(m => m.role === "tool")
     const done = group && records.length > (follow ? 1 : 0)
-    if (!done && !follow) {
+    if (!desktop && !done && !follow) {
       if (mixed) assert.equal(text.split("FULL_DIRECT_TOKEN").length, 2)
       assert.ok(text.includes("按段核对记录"))
       assert.ok(chapters.get(body.model)?.text === source)
@@ -134,8 +140,8 @@ export async function replyToReview(body, response) {
       assert.equal(chapters.get(body.model)?.through, 369)
     }
     if (!done && follow && records.length) assert.ok(records.at(-1).content.includes("END_QA_B924"))
-    const read = follow && !records.length
-    const result = live && !done ? await verifyWithModel(body, text, tag, follow, records) :
+    const read = !desktop && follow && !records.length
+    const result = desktop ? "NO_AUTO_READ" : live && !done ? await verifyWithModel(body, text, tag, follow, records) :
       read ? { name: "read_attachment_text", arguments: '{"position":1,"op":"tail"}' } :
       follow ? "B924" : "K572 H838 B924"
     if (!done && !follow) chapters.delete(body.model)

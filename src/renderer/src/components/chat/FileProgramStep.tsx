@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react"
-import { ChevronRight, Terminal } from "lucide-react"
+import { ChevronRight, FileText } from "lucide-react"
+import { getCollapsedToolCallSummary } from "../../../../shared/tool-call-summary"
 import type { ToolCall, ToolCallStatus } from "@/types"
 
 export function FileSkillSteps({ result }: { result: unknown }) {
@@ -51,7 +52,7 @@ export function FileProgramStep({
   result: unknown
 }) {
   const running = status === "running" || status === "queued"
-  const [phase, setPhase] = useState(() => ({ step: "准备执行", started: Date.now() }))
+  const [phase, setPhase] = useState(() => ({ step: "准备中", started: Date.now() }))
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!running) return
@@ -64,9 +65,18 @@ export function FileProgramStep({
       off?.()
     }
   }, [threadId, call.id, running])
-  const title = typeof call.args?.title === "string" ? call.args.title : "文件分析"
+  const title = getCollapsedToolCallSummary(call)
   const code = typeof call.args?.source === "string" ? call.args.source : ""
   const text = typeof result === "string" ? result : ""
+  // Keep original receipts (including older sessions) available to the model and status parser.
+  const details = text
+    .replace(/^可下载 .+$/gm, "")
+    .replace(/^已执行 Python/, "文件处理完成")
+    .replace(/^Python 执行失败/, "文件处理失败")
+    .replace("请根据错误修正后重新调用 run_file_program，勿重复原脚本。", "请修正脚本后重试。")
+    .replace("执行 Python 并复核产物", "处理并检查输出文件")
+    .replace("执行 Python", "处理文件")
+    .replace("Python 步骤", "“处理文件”步骤")
   const downloads = [...text.matchAll(/^可下载 ([\w-]+\.[a-z0-9]+) ([a-f0-9-]{36})$/gm)]
   const milliseconds = text.match(/\n耗时 (\d+) ms/)?.[1]
   const elapsed = running ? now - phase.started : milliseconds ? Number(milliseconds) : undefined
@@ -91,8 +101,8 @@ export function FileProgramStep({
       >
         <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2">
           <ChevronRight aria-hidden className="size-3 shrink-0 group-open:rotate-90" />
-          <Terminal aria-hidden className="size-4 shrink-0 text-status-info" />
-          <span className="truncate font-medium">Python · {title}</span>
+          <FileText aria-hidden className="size-4 shrink-0 text-status-info" />
+          <span className="truncate font-medium">{title}</span>
           <span className="ml-auto shrink-0 text-muted-foreground">{outcome}</span>
           {elapsed !== undefined && (
             <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -104,9 +114,7 @@ export function FileProgramStep({
           <pre className="max-h-64 overflow-auto rounded bg-muted p-2 font-mono">
             <code>{code}</code>
           </pre>
-          {text && (
-            <p className="whitespace-pre-wrap break-words">{text.replace(/^可下载 .+$/gm, "")}</p>
-          )}
+          {details && <p className="whitespace-pre-wrap break-words">{details}</p>}
         </div>
       </details>
     </>

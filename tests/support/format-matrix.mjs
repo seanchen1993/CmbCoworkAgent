@@ -63,6 +63,7 @@ async function respond(body, response) {
     const result = turn.results[body.model]
     const available = (name) => !!body.tools?.some((t) => t.function.name === name)
     const text = available("read_attachment_text")
+    if (!room && route !== "private") assert.equal(text, false)
     const image = available("view_attachment_image")
     const request = body.messages.slice(at).filter((m) => ["user", "tool"].includes(m.role))
     const raw = JSON.stringify(request)
@@ -75,7 +76,7 @@ async function respond(body, response) {
       ]
       for (const [pattern, label] of skills) {
         const count = raw.split("# " + label + " 附件核对").length - 1
-        assert.equal(count, text && pattern.test(turn.name) && !direct &&
+        assert.equal(count, (text || raw.includes("附件目录（文件内容")) && pattern.test(turn.name) && !direct &&
           (!turn.follow || request.some(m => m.role === "tool")) ? 1 : 0,
           [route, turn.name, body.model, label, "guide count", count].join(" "))
       }
@@ -315,7 +316,12 @@ async function run(name, row) {
       assert.ok(!http[0].leak && !http[0].colors.length)
     }
   }
-  if (name === emfCase && !direct) {
+  if (name === emfCase && !direct && !room && route !== "private") {
+    assert.equal(requests.length, 1)
+    assert.deepEqual(requests[0].snippets, [])
+    assert.ok(!requests[0].leak && !requests[0].colors.length)
+  }
+  if (name === emfCase && !direct && (room || route === "private")) {
     for (const id of models) {
       for (const turn of [row.first, row.follow]) {
         const http = turn[id].http

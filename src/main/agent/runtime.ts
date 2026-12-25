@@ -6005,7 +6005,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // to this submission. Only the primary response acknowledges the whole turn.
   const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
   const receipt = chapterReceipt(options)
-  const reviewChapter = options.inlineDocuments?.fullReview && inline
+  const reviewChapter = options.inlineDocuments?.source === "bot" && options.inlineDocuments.fullReview && inline
     ? async (prompt: string, signal: AbortSignal) => {
         const reader = getModelInstance({
           ...customConfig, maxOutputTokens: Math.min(customConfig.maxOutputTokens ?? 1024, 1024)

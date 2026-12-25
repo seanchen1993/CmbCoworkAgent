@@ -132,22 +132,24 @@ it.each(["bot", "desktop"] as const)(
   "bounds a 64-batch %s directory and grants only visible positions", async source => {
     const fixture = setup(source)
     fixture.options.attachmentDelivery = undefined
+    fixture.config.imageInputLimits = { estimatedTokensPerImage: 128 }
+    fixture.documents.routeFingerprint = attachmentRouteFingerprint(fixture.config)
     fixture.documents.files = Array.from({ length: 512 }, (_, i) => ({
       position: i + 1, name: "audit-" + (i + 1) + ".xlsx", imageCount: 0,
       batch: Math.floor(i / 8), reference: String(i).padStart(16, "0"), unscanned: true
     }))
-    const requests = mockResponses({ name: readText, args: { position: 512, op: "tail" } })
+    const requests = mockResponses({ name: viewImage, args: { position: 512, figureId: 1 } })
     await graph(fixture, 3000).invoke({ messages: [new HumanMessage("你好")] })
     const initial = JSON.stringify(requests[0].messages)
     expect(initial).toContain("audit-1.xlsx")
     expect(initial).toContain("未列出")
     expect(initial).not.toContain("audit-512.xlsx")
     expect(fixture.documents.read).not.toHaveBeenCalled()
-    const query = mockResponses({ name: readText, args: { position: 512, op: "tail" } })
+    const query = mockResponses({ name: viewImage, args: { position: 512, figureId: 1 } })
     await graph(fixture, 3000).invoke({ messages: [new HumanMessage("核对 audit-512.xlsx")] })
     expect(JSON.stringify(query[0].messages)).toContain("audit-512.xlsx")
     expect(fixture.documents.read).toHaveBeenCalledTimes(1)
-    expect(JSON.stringify(query[1].messages)).toContain("PRIVATE EXCERPT")
+    expect(JSON.stringify(query[1].messages)).toContain("FIGURE")
   }
 )
 
@@ -189,8 +191,8 @@ it.each(["desktop", "bot"] as const)(
     const firstRead = vi.fn(async () => ({ text: tracker.getUsedSkillNames().join() }))
     fixture.documents.read = firstRead
     const requests = responseFixture("done", [
-      { name: readText, args: { position: 2, op: "structure" } },
-      { name: readText, args: { position: 2, op: "tail" } }
+      { name: viewImage, args: { position: 2, figureId: 1 } },
+      { name: viewImage, args: { position: 2, figureId: 2 } }
     ])
     await graph(fixture, 16000, skills).invoke({ messages: [new HumanMessage("查看上份文档")] })
     expect(requests).toHaveLength(2)
@@ -207,75 +209,72 @@ it.each(["desktop", "bot"] as const)(
   }
 )
 
-it.each(["desktop", "bot"] as const)(
-  "reads all visible %s rows and uses a general column projection in a follow-up",
-  async (source) => {
-    const fixture = setup(source)
-    const book = XLSX.utils.book_new()
-    const rows = Array.from({ length: 144 }, (_, n) => [
-      String(n),
-      "01**",
-      "*12*",
-      "***3",
-      null,
-      "right"
-    ])
-    XLSX.utils.book_append_sheet(
-      book,
-      XLSX.utils.aoa_to_sheet([["id", "a", "b", "c", null, "name"], ...rows]),
-      "Data"
-    )
-    const load = vi.fn(async () => XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
-    const files = [
-      { name: "test.xlsx", position: 1, imageCount: 0, unscanned: true as const, load }
-    ]
-    const builtin = resolve("skills")
-    const guide = await loadAttachmentSkills(
-      files,
-      new LocalSandbox({
-        rootDir: builtin,
-        windowsSandbox: "none",
-        skillLifecycleRegistry: new SkillLifecycleRegistry([builtin])
-      }),
-      builtin,
-      [builtin]
-    )
-    const op = { position: 1, op: "table" }
-    const columns = ["B", "C", "D"]
-    const table = { startRow: 2, columns, fields: [{ key: "code", columns, separator: "/" }] }
-    const requests = responseFixture("done", { name: readText, args: op }, () => undefined, {
-      name: readText,
-      args: { ...op, table }
-    })
-    const turn = () => {
-      fixture.options.inlineDocuments = createInlineDocuments({ ...fixture.documents, files })
-      return graph(fixture, 16000, guide)
-    }
-    const state = await turn().invoke({ messages: [new HumanMessage("表格转 JSON")] })
-    expect(requests).toHaveLength(2)
-    const auto = JSON.parse(String(requests[1].messages.at(-1)?.content))
-    expect(auto.rowFormat).toEqual(["原行号", "A", "B", "C", "D", "E", "F"])
-    expect(auto.end).toBe(true)
-    expect(auto.rows.at(-1)).toEqual([145, "143", "01**", "*12*", "***3", "", "right"])
-    const result = await turn().invoke({
-      messages: [...state.messages, new HumanMessage("用斜线拼接三列")]
-    })
-    expect(requests).toHaveLength(4)
-    const projected = JSON.parse(String(requests[3].messages.at(-1)?.content))
-    expect(projected.rows).toHaveLength(144)
-    expect(projected.rows.at(-1)).toEqual({ row: 145, values: { code: "01**/*12*/***3" } })
-    expect(load).toHaveBeenCalledTimes(2)
-    for (const request of [requests[0], requests[2]]) {
-      const body = JSON.stringify(request.messages)
-      expect(body).toContain("# Excel 和 CSV 附件核对")
-      expect(JSON.stringify(request.tools)).not.toContain("mask")
-      expect(body).not.toContain("先用 range 核对开头几段")
-      expect(JSON.stringify(request.tools)).toContain("allSheets=true")
-      expect(body).not.toContain("01**")
-    }
-    expect(JSON.stringify(result.messages)).not.toMatch(/附件核对|01\*\*|0123/)
+it("reads all visible Bot rows and uses a general column projection in a follow-up", async () => {
+  const fixture = setup("bot")
+  const book = XLSX.utils.book_new()
+  const rows = Array.from({ length: 144 }, (_, n) => [
+    String(n),
+    "01**",
+    "*12*",
+    "***3",
+    null,
+    "right"
+  ])
+  XLSX.utils.book_append_sheet(
+    book,
+    XLSX.utils.aoa_to_sheet([["id", "a", "b", "c", null, "name"], ...rows]),
+    "Data"
+  )
+  const load = vi.fn(async () => XLSX.write(book, { type: "buffer", bookType: "xlsx" }))
+  const files = [
+    { name: "test.xlsx", position: 1, imageCount: 0, unscanned: true as const, load }
+  ]
+  const builtin = resolve("skills")
+  const guide = await loadAttachmentSkills(
+    files,
+    new LocalSandbox({
+      rootDir: builtin,
+      windowsSandbox: "none",
+      skillLifecycleRegistry: new SkillLifecycleRegistry([builtin])
+    }),
+    builtin,
+    [builtin]
+  )
+  const op = { position: 1, op: "table" }
+  const columns = ["B", "C", "D"]
+  const table = { startRow: 2, columns, fields: [{ key: "code", columns, separator: "/" }] }
+  const requests = responseFixture("done", { name: readText, args: op }, () => undefined, {
+    name: readText,
+    args: { ...op, table }
+  })
+  const turn = () => {
+    fixture.options.inlineDocuments = createInlineDocuments({ ...fixture.documents, files })
+    return graph(fixture, 16000, guide)
   }
-)
+  const state = await turn().invoke({ messages: [new HumanMessage("表格转 JSON")] })
+  expect(requests).toHaveLength(2)
+  const auto = JSON.parse(String(requests[1].messages.at(-1)?.content))
+  expect(auto.rowFormat).toEqual(["原行号", "A", "B", "C", "D", "E", "F"])
+  expect(auto.end).toBe(true)
+  expect(auto.rows.at(-1)).toEqual([145, "143", "01**", "*12*", "***3", "", "right"])
+  const result = await turn().invoke({
+    messages: [...state.messages, new HumanMessage("用斜线拼接三列")]
+  })
+  expect(requests).toHaveLength(4)
+  const projected = JSON.parse(String(requests[3].messages.at(-1)?.content))
+  expect(projected.rows).toHaveLength(144)
+  expect(projected.rows.at(-1)).toEqual({ row: 145, values: { code: "01**/*12*/***3" } })
+  expect(load).toHaveBeenCalledTimes(2)
+  for (const request of [requests[0], requests[2]]) {
+    const body = JSON.stringify(request.messages)
+    expect(body).toContain("# Excel 和 CSV 附件核对")
+    expect(JSON.stringify(request.tools)).not.toContain("mask")
+    expect(body).not.toContain("先用 range 核对开头几段")
+    expect(JSON.stringify(request.tools)).toContain("allSheets=true")
+    expect(body).not.toContain("01**")
+  }
+  expect(JSON.stringify(result.messages)).not.toMatch(/附件核对|01\*\*|0123/)
+})
 
 it.each(["desktop", "bot"] as const)(
   "keeps %s grants on their originating root and thread",
@@ -333,8 +332,8 @@ it("uses plain schemas and projects only current tool receipts into the regular 
   expect(replay.documents.read).not.toHaveBeenCalled()
 })
 
-it.each(["desktop", "bot"] as const)("shares %s reads across model requests without a fixed allowance", async source => {
-  const f = setup(source)
+it("shares Bot reads across model requests without a fixed allowance", async () => {
+  const f = setup("bot")
   f.documents.files = [{ name: "data.xlsx", position: 2, imageCount: 0, unscanned: true }]
   const sizes: number[] = []
   f.documents.read = vi.fn(async (args, _, room) => {
@@ -354,7 +353,7 @@ it.each(["desktop", "bot"] as const)("shares %s reads across model requests with
 })
 
 it("divides remaining space across sibling calls and retires only previously seen payloads", async () => {
-  const f = setup()
+  const f = setup("bot")
   const rooms: number[] = []
   f.documents.read = vi.fn(async (args, _, room) => {
     rooms.push(room!)
@@ -373,8 +372,8 @@ it("divides remaining space across sibling calls and retires only previously see
   expect(JSON.stringify(output.messages)).not.toContain("READ_")
 })
 
-it.each(["desktop", "bot"] as const)("uses only available operations for %s legacy spreadsheets", async source => {
-  const f = setup(source)
+it("uses only available operations for Bot legacy spreadsheets", async () => {
+  const f = setup("bot")
   f.documents.files = [{ name: "old.xls", position: 2, imageCount: 0, unscanned: true }]
   const requests = mockResponses({ name: readText, args: { position: 2, op: "search", query: "value" } })
   await graph(f).invoke({ messages: [new HumanMessage("查询旧表")] })
@@ -399,7 +398,7 @@ it("keeps Bot attachment context on the user turn after an internal reminder", a
 })
 
 it("charges every projected Chinese page without reserving space for links before admitting another call", async () => {
-  const f = setup()
+  const f = setup("bot")
   const rooms: number[] = []
   f.documents.read = vi.fn(async (args, _, room) => {
     rooms.push(room!)
@@ -421,7 +420,7 @@ it("charges every projected Chinese page without reserving space for links befor
 })
 
 it.each([12000, 16000])("resumes fixed-size Chinese passages with real cursors in a %i window", async budget => {
-  const f = setup()
+  const f = setup("bot")
   f.config.inputModalities = ["text"]
   const lines = Array.from({ length: 80 }, (_, i) => "汉".repeat(430) + i)
   const load = vi.fn(async () => Buffer.from(lines.join("\n")))
@@ -449,7 +448,7 @@ it.each([12000, 16000])("resumes fixed-size Chinese passages with real cursors i
 })
 
 it("breaks an identical no-progress loop but still allows a different request", async () => {
-  const f = setup()
+  const f = setup("bot")
   const tail = { name: readText, args: { position: 2, op: "tail" } }
   const requests = mockResponses(tail, tail, tail, tail,
     { name: readText, args: { position: 2, op: "directory" } })
@@ -464,7 +463,7 @@ it("can answer counts on text models without reading or registering a pixel tool
   f.config.inputModalities = ["text"]
   const requests = mockResponses()
   await graph(f).invoke({ messages: [new HumanMessage("how many")] })
-  expect(requests[0].tools.map((t) => t.function.name)).toEqual([readText])
+  expect(requests[0].tools ?? []).toEqual([])
   expect(requests[0].messages[0].content).toContain('"imageCount":7')
   expect(requests[0].messages[0].content).not.toContain("view_attachment_image")
   expect(f.documents.read).not.toHaveBeenCalled()
@@ -562,7 +561,7 @@ it("does not grant images omitted at admission", async () => {
   f.options.attachmentDelivery!.omittedImages = 1
   const requests = mockResponses()
   await graph(f).invoke({ messages: [new HumanMessage("read")] })
-  expect(requests[0].tools.map((tool) => tool.function.name)).toEqual([readText])
+  expect(requests[0].tools ?? []).toEqual([])
 })
 
 it("enforces model token limits before projecting pixels", async () => {
@@ -574,8 +573,8 @@ it("enforces model token limits before projecting pixels", async () => {
   expect(requests[1].messages.at(-1)?.content).toContain("未发送图片")
 })
 
-it.each(["desktop", "bot"] as const)("verifies %s full text before projection and keeps raw pages out of history", async source => {
-  const f = setup(source)
+it("verifies Bot full text before projection and keeps raw pages out of history", async () => {
+  const f = setup("bot")
   const requests = mockResponses()
   f.documents.fullReview = true
   f.documents.review = vi.fn(async () => [
@@ -589,7 +588,7 @@ it.each(["desktop", "bot"] as const)("verifies %s full text before projection an
 })
 
 it.each(["gap", "over-budget", "missing"] as const)("never sends an unverified sweep (%s)", async mode => {
-  const f = setup()
+  const f = setup("bot")
   const requests = mockResponses()
   f.documents.fullReview = true
   f.documents.review = async () => mode === "missing" ? [] : [
@@ -599,8 +598,8 @@ it.each(["gap", "over-budget", "missing"] as const)("never sends an unverified s
   expect(requests).toHaveLength(0)
 })
 
-it.each(["desktop","bot"] as const)("preserves %s answers without attaching citations or persisting a raw passage", async source => {
-  const f = setup(source)
+it("preserves Bot answers without attaching citations or persisting a raw passage", async () => {
+  const f = setup("bot")
   f.documents.read = vi.fn(async () => ({
     text: JSON.stringify({ records: [{ number: 42, text: "PRIVATE-EXCERPT" }] })
   }))
@@ -613,7 +612,7 @@ it.each(["desktop","bot"] as const)("preserves %s answers without attaching cita
 })
 
 it.each(["[1,2]", "[]", "[false]", '{"answer":1}', "123"])("keeps structured evidence answers intact (%s)", async answer => {
-  const f = setup()
+  const f = setup("bot")
   f.documents.read = async () => ({ text: '{"records":[{"number":1,"text":"data"}]}' })
   responseFixture(answer, { name: readText, args: { position: 2, op: "tail" } })
   const result = await graph(f).invoke({ messages: [new HumanMessage("tail")] })
@@ -621,7 +620,7 @@ it.each(["[1,2]", "[]", "[false]", '{"answer":1}', "123"])("keeps structured evi
 })
 
 it("does not attach evidence for an empty result", async () => {
-  const f = setup()
+  const f = setup("bot")
   f.documents.read = async () => ({ text: '{"records":[]}' })
   mockResponses({ name: readText, args: { position: 2, op: "search", query: "unknown" } })
   const result = await graph(f).invoke({ messages: [new HumanMessage("search")] })
@@ -647,7 +646,7 @@ it.each([
   { vision: true, budget: 3000 },
   { vision: true, budget: 32000 }
 ])("projects only the requested structure and figure (vision $vision, window $budget)", async ({ vision, budget }) => {
-  const f = setup()
+  const f = setup("bot")
   if (budget === 3000) f.config.imageInputLimits = { estimatedTokensPerImage: 128 }
   if (budget === 32000) f.config.imageInputLimits = { estimatedTokensPerImage: 17000 }
   const png = (background: string) =>
@@ -710,12 +709,16 @@ it.each(["too-small", "no-room", "direct-limit", "byte-limit", "image-limit"] as
     ] }) : new HumanMessage("image")
     const budget = reason === "too-small" ? 2500 : reason === "no-room" ? 4100 : 16000
     await graph(f, budget).invoke({ messages: [message] })
-    expect(requests[0].tools.map(t => t.function.name)).toEqual([readText])
+    expect(requests[0].tools ?? []).toEqual([])
     expect(JSON.stringify(requests[0].messages)).not.toContain(viewImage)
-    expect(JSON.stringify(requests[0].messages)).toContain("structure")
+    expect(JSON.stringify(requests[0].messages)).not.toContain("structure")
     expect(load).not.toHaveBeenCalled()
-    expect(requests[1].tools.map(t => t.function.name)).toEqual([readText])
-    expect(JSON.stringify(requests[1].messages)).not.toContain("never load")
+    // With zero registered tools LangChain ends immediately, even on a forged call.
+    expect(requests).toHaveLength(reason === "too-small" ? 1 : 2)
+    for (const request of requests) {
+      expect(request.tools ?? []).toEqual([])
+      expect(JSON.stringify(request.messages)).not.toContain("never load")
+    }
   }
 )
 
@@ -769,7 +772,7 @@ it.each(["disabled", "incomplete", "budget", "revoke"] as const)(
       files: [{ position: 1, name: "read.pdf", unscanned: true, imageCount: 0 }]
     }
     const requests = reason === "revoke"
-      ? mockResponses({ name: readText, args: { position: 1, op: "page", page: 1 } })
+      ? mockResponses({ name: viewImage, args: { position: 1, page: 1 } })
       : mockResponses()
     const run = graph(f, reason === "budget" ? 3200 : 20000, reason === "disabled" ? "" : "# PDF 附件核对")
       .invoke({ messages: [new HumanMessage(question)] })
@@ -796,13 +799,13 @@ it("keeps the actual PDF image tool available when a whole-file request has no t
   f.options.inlineDocuments = { ...docs, fullReview: true }
   const requests = mockResponses({ name: viewImage, args: { position: 1, page: 3 } })
   const result = await graph(f).invoke({ messages: [new HumanMessage("请完整阅读这份 PDF")] })
-  expect(JSON.stringify(requests[0].messages)).toContain("索引前 3 页未提取到正文")
+  expect(JSON.stringify(requests[0])).not.toMatch(/索引前|read_attachment_text/)
   expect(JSON.stringify(requests[1].messages)).toContain("data:image/webp")
   expect(JSON.stringify(result.messages)).not.toContain("data:image/")
 }, 15000)
 
 it("reports the actual text scope of a mixed-page review", async () => {
-  const f = setup()
+  const f = setup("bot")
   const requests = mockResponses()
   f.documents.fullReview = true
   f.documents.review = async () => [{
@@ -815,7 +818,7 @@ it("reports the actual text scope of a mixed-page review", async () => {
 })
 
 it("lets the model request the physical last page of a text-only PDF with no graphic candidates", async () => {
-  const f = setup()
+  const f = setup("bot")
   const bytes = Buffer.from(visualPdf(2).toString("latin1")
     .replaceAll("1 0 0 rg 20 20 100 100 re f", value => " ".repeat(value.length)), "latin1")
   f.options.inlineDocuments = createInlineDocuments({
@@ -838,7 +841,7 @@ it("lets the model request the physical last page of a text-only PDF with no gra
 }, 15000)
 
 it("describes an actual PDF page render without claiming an embedded picture count", async () => {
-  const f = setup()
+  const f = setup("bot")
   const bytes = visualPdf(2)
   f.options.inlineDocuments = createInlineDocuments({
     ...f.documents,
@@ -860,7 +863,7 @@ it("describes an actual PDF page render without claiming an embedded picture cou
 }, 15000)
 
 it("routes a listed projection to Python, exposing the report only to the current model", async () => {
-  const f = setup()
+  const f = setup("bot")
   const reader = f.bind()!
   const ipc = await import("../file-runtime/ipc")
   const { fileProgramMiddleware } = await import("../file-runtime/graph")
@@ -883,7 +886,7 @@ it("routes a listed projection to Python, exposing the report only to the curren
     const program = fileProgramMiddleware({
       model: f.config, check: reader.check, scope: reader.programScope, docs: f.documents,
       turn: { owner: {webContents:{id:42},isDestroyed:()=>false} as never, threadId:"t",
-        modelId:f.config.ref, question:"count", source:"desktop", hasInputs:true, check:vi.fn() },
+        modelId:f.config.ref, question:"count", source:"bot", hasInputs:true, check:vi.fn() },
       approve: async (req, _abort, owner) => {
         expect(owner).toBe(42)
         return {type:"approve", tool_call_id:req.id}
@@ -913,31 +916,34 @@ it.each(["budget", "textOnly"] as const)("does not suggest unavailable PDF page 
   }
   const requests = mockResponses()
   await graph(f, 12000).invoke({ messages: [new HumanMessage("分析扫描件")] })
-  if (reason === "budget") expect(requests[0].tools.map(t => t.function.name)).not.toContain(viewImage)
+  expect(requests[0].tools ?? []).toEqual([])
   const raw = JSON.stringify(requests[0].messages)
   expect(raw).toContain("scan.pdf")
   expect(raw).not.toContain(viewImage)
 })
 
-it.each(["direct", "review", "unavailable"])("leaves full-document method to the primary model (%s)",async method=>{
- const sweep=method!=="direct"
- const f=setup()
- const review=vi.fn(async()=>[{position:2,first:1,last:1,total:1,text:"SCOPE_TEXT",continuation:false}])
- if(method==="unavailable")review.mockRejectedValue(new Error("private detail"))
- f.options.inlineDocuments={...f.documents,fullReview:true,review,authorizedOriginal:async()=>Buffer.from("ok"),
-   files:[{name:"report.docx",unscanned:true,imageCount:0,position:2,size:2}]}
- const reader=f.bind()!
- const requests=mockResponses(sweep ? {name:readText,args:{op:"review",position:2}} : {name:"run_file_program",args:{}})
- const model=getModelInstance(f.config,undefined,1,"agent","fixture",reader.check)
- const program=tool(async()=>"program done",{name:"run_file_program",description:"test",schema:z.strictObject({})})
- const result=await createAgent({model,tools:[program],middleware:[reader.middleware(16000)]})
-   .invoke({messages:[new HumanMessage("完整阅读这份文件")]})
- expect(review).toHaveBeenCalledTimes(sweep?1:0)
- expect(JSON.stringify(requests[0].messages)).not.toContain("SCOPE_TEXT")
- expect(JSON.stringify(requests[1].messages)).toContain(method==="unavailable"?"全文读取未完成":sweep?"SCOPE_TEXT":"program done")
- expect(JSON.stringify(requests)).not.toContain("private detail")
- expect(JSON.stringify(result.messages)).not.toContain("SCOPE_TEXT")
-})
+it.each(["docx", "xlsx", "csv", "pdf", "pptx", "svg", "txt", "zip", "bin"])(
+  "offers the desktop original directly without text tools or a hidden sweep (%s)", async ext => {
+    const f = setup()
+    const review = vi.fn()
+    f.options.inlineDocuments = {
+      ...f.documents, fullReview: true, review, authorizedOriginal: async () => Buffer.from("ok"),
+      files: [{name: "sample." + ext, unscanned: true, imageCount: 0, position: 2, size: 2}]
+    }
+    const reader = f.bind()!
+    const requests = mockResponses({ name: "run_file_program", args: {} })
+    const model = getModelInstance(f.config, undefined, 1, "agent", "fixture", reader.check)
+    const program = tool(async () => "program done", {name:"run_file_program", description:"test", schema:z.strictObject({})})
+    await createAgent({model, tools:[program], middleware:[reader.middleware(16000)]})
+      .invoke({messages:[new HumanMessage("完整阅读这份文件")]})
+    expect(review).not.toHaveBeenCalled()
+    expect(f.documents.read).not.toHaveBeenCalled()
+    expect(JSON.stringify(requests)).not.toMatch(/read_attachment_text|operations|op=review/)
+    expect(requests[0].messages[0].content).toContain('"original":true')
+    expect(requests[0].messages[0].content).toContain("实际覆盖范围")
+    expect(JSON.stringify(requests[1].messages)).toContain("program done")
+  }
+)
 
 it("requires a complete desktop original grant before choosing full review by program", () => {
   const { documents } = setup()
@@ -947,22 +953,20 @@ it("requires a complete desktop original grant before choosing full review by pr
   expect(canProgramReview({ ...docs, source: "bot" })).toBe(false)
   expect(canProgramReview({ ...docs, incompleteBatch: true })).toBe(false)
   expect(canProgramReview({ ...docs, files: [...docs.files, ...documents.files] })).toBe(false)
-  expect(canProgramReview({ ...docs, files: [{ ...docs.files[0], textOnly: true }] })).toBe(false)
+  expect(canProgramReview({ ...docs, files: [{ ...docs.files[0], textOnly: true }] })).toBe(true)
 })
 
-it("reuses an automatic review if the programming tool is unavailable", async () => {
+it("does not grant a stale desktop text call or sweep when programming is unavailable", async () => {
   const f = setup()
-  const review = vi.fn(async () => [{position: 2, first: 1, last: 1, total: 1, text: "AUTO_SCOPE", continuation: false}])
-  f.options.inlineDocuments = {
-    ...f.documents, fullReview: true, review, authorizedOriginal: async () => Buffer.from("ok"),
-    files: [{name: "report.docx", unscanned: true, imageCount: 0, position: 2, size: 2}]
-  }
-  const requests = mockResponses({ name: readText, args: { op: "review", position: 2 } })
-  const state = await graph(f).invoke({messages: [new HumanMessage("完整阅读这份文件")]})
-  expect(review).toHaveBeenCalledOnce()
-  expect(JSON.stringify(requests[0].messages)).toContain("AUTO_SCOPE")
-  expect(JSON.stringify(requests[1].messages)).toContain("本轮已提供全文核对结果")
-  expect(JSON.stringify(state.messages)).not.toContain("AUTO_SCOPE")
+  const review = vi.fn()
+  f.documents.fullReview = true
+  f.documents.review = review
+  const requests = mockResponses({name: readText, args: {op:"review", position:2}})
+  await graph(f).invoke({messages:[new HumanMessage("核对全文")]})
+  expect(requests[0].tools.map(t => t.function.name)).toEqual([viewImage])
+  expect(JSON.stringify(requests[0].messages)).toContain("请重新添加文件")
+  expect(review).not.toHaveBeenCalled()
+  expect(f.documents.read).not.toHaveBeenCalled()
 })
 
 it.each([0,30])("keeps verified previews and reports private even at quota (prior runs %i)",async(runs)=>{
@@ -976,7 +980,7 @@ it.each([0,30])("keeps verified previews and reports private even at quota (prio
   const name="run_file_program"
   const script={title:"inspect",positions:[2],source:"pass"}
   const requests=responseFixture("done",[
-    {name:readText,args:{op:"structure",position:2}},
+    {name:viewImage,args:{figureId:1,position:2}},
     {name,args:{...script,outputs:[{key:"page",format:"png"}]}}
   ],{name,args:script})
   vi.spyOn(ipc,"runtimeAvailable").mockReturnValue(true)

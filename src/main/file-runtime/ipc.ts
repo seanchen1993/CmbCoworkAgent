@@ -299,7 +299,7 @@ export async function executeTask(
     if (
       !autoApproved &&
       !(await confirm(
-        turn ? "允许运行这段 Python 并将报告返回当前模型？" : "允许模型编写并运行本次文件程序？",
+        turn ? "允许运行这段文件处理脚本并将报告返回当前模型？" : "允许模型编写并运行本次文件程序？",
         [
           "接收模型 " + model.model + " · " + new URL(model.baseUrl).origin,
           turn
@@ -373,7 +373,7 @@ export async function executeTask(
       if (!pending.length) return status
       return (
         status +
-        "文件可在当前窗口的 Python 步骤中下载（最多保留30分钟）。" +
+        "文件可在当前窗口的“处理文件”步骤中下载（最多保留30分钟）。" +
         pending.map(({ name, item }) => offer(sender, name, item)).join("")
       )
     }

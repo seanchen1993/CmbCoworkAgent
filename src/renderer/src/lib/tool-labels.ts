@@ -46,6 +46,7 @@ export const IN_APP_BROWSER_TOOL_LABELS: Record<string, string> = {
 
 const TOOL_LABELS: Record<string, string> = {
   read_file: "读取文件",
+  run_file_program: "处理文件",
   write_file: "写入文件",
   edit_file: "编辑文件",
   canvas_batch_edit: "批量编辑画布",
