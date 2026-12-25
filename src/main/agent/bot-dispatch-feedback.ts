@@ -45,9 +45,9 @@ function acceptedConfirmation(
   let kind: HandoffKind | undefined
   if (schedule) kind = "scheduled"
   else if (call.name === "bot_work_send" || origin?.dispatch === "follow_up" ||
-      (call.name === "bot_feature_update" && call.args.action === "send")) kind = "continue"
+      (call.name === "bot_feature_update" && (receipt.action === "send" || receipt.sessionMode === "existing"))) kind = "continue"
   else if (call.name === "bot_work_create" || origin?.dispatch === "create" ||
-      call.name === "bot_feature_update") kind = "new"
+      (call.name === "bot_feature_update" && receipt.sessionMode === "new")) kind = "new"
 
   let next = schedule?.nextRunAt
   if (schedule) {
@@ -70,6 +70,15 @@ function acceptedConfirmation(
   }
   if (schedule) return english ? `Scheduled “${schedule.name}”. Next run: ${next}.` :
     `已安排「${schedule.name}」，下次执行时间是 ${next}。`
+  if (call.name === "bot_feature_update") {
+    const feature = english ? `“${receipt.slug}”` : `「${receipt.slug}」`
+    if (receipt.action === "send") return english ? `Passed the update to ${feature}.` : `已将补充要求交给${feature}的当前会话。`
+    if (receipt.sessionMode === "existing") return english
+      ? `Resumed management of ${feature} in the selected session.` : `已在所选会话中继续托管${feature}。`
+    if (receipt.sessionMode === "new") return english
+      ? `Started management of ${feature} in a new session.` : `已在新会话中开启${feature}的托管。`
+    return english ? `Accepted the request to manage ${feature}.` : `已接受${feature}的托管请求。`
+  }
   const subject = record(receipt.work) ? shortHandoffText(receipt.work.title, 64) : undefined
   if (kind === "continue") return english
     ? "I'll update the original task and send the result here."

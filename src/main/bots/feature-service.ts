@@ -17,6 +17,7 @@ import {
   type ThreadSummaryRow
 } from "../db"
 import { captureThreadIncarnation } from "../services/thread-incarnation"
+import type { BotStopSource } from "../harness-board/auto-mode-controller"
 import { managedRunStore } from "../harness-board/managed-run-store"
 import { requireIdleManagedSession } from "../harness-board/managed-run-existing-session"
 import { inspectHarnessManagedFeatureStatus, readHarnessFeatureMetadata, resolveHarnessFeatureCurrentStage } from "../harness-board/service"
@@ -501,7 +502,8 @@ function notice(
   source: ExecutionOwnerContext,
   key: string,
   text: string,
-  workspace?: string
+  workspace?: string,
+  stopSource?: BotStopSource
 ) {
   const { owner, task, work, replyThreadId } = source
   if (featureWorkDispatchStopped(host, owner.workId)) return
@@ -510,7 +512,9 @@ function notice(
     .digest("hex")
   const body = `【${owner.title}】${text}`.slice(0, 30000)
   const publicText = botImReplyText(body, [], workspace ? [workspace] : [])
-  if (task && (!task.mockSource || featureImBinding(host, source))) {
+  // The originating Bot replies from the stop receipt. Keep other audiences informed.
+  if (task && (!task.mockSource ||
+    (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))) {
     host.imChannel.featureNotice(task, id, publicText)
   }
   if (
@@ -520,6 +524,7 @@ function notice(
     typeof host.spaceImTargets === "function"
   ) {
     for (const route of host.spaceImTargets(work.spaceId, owner.botId)) {
+      if (route.id === stopSource?.bindingId) continue
       const payload =
         route.binding.kind === "dm"
           ? `[${host.projectName?.(owner.projectId) ?? owner.projectName}] ${publicText}`
@@ -534,7 +539,7 @@ function notice(
       )
     }
   }
-  if (replyThreadId && getThreadCore(replyThreadId))
+  if (replyThreadId && replyThreadId !== stopSource?.threadId && getThreadCore(replyThreadId))
     upsertThreadMessages(replyThreadId, [
       {
         id: `feature-${id}`,
@@ -553,7 +558,7 @@ export function notifyDiscardedFeatureInput(host: LocalBotHost, operationId: str
   notice(host, source, operationId + "/discarded", "补充要求未送达原执行轮次，请核对当前会话。")
 }
 
-export function publishFeatureRun(run: ManagedRunSummary) {
+export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSource) {
   const host = currentLocalBotHost()
   if (!host) return
   setFeatureRun(host, run.projectId, run.featureId, run)
@@ -578,7 +583,8 @@ export function publishFeatureRun(run: ManagedRunSummary) {
   }
   const message =
     MANAGED_RUN_STATUS_LABELS[run.status] + (run.failureReason ? "。" + run.failureReason : "")
-  notice(host, source, [run.runId, run.status].join("/"), message, run.workspacePath)
+  notice(host, source, [run.runId, run.status].join("/"), message, run.workspacePath,
+    run.status === "cancelled" ? stopSource : undefined)
   host.featureStore.finish(
     op.id,
     run.status === "failed" || run.status === "corrupt" ? message : undefined,
@@ -978,6 +984,8 @@ export async function startFeatureTurn(
   const settle = (failure?: unknown) => {
     try {
       verify()
+      // A cancelled managed run has its own terminal notice or Bot stop receipt.
+      if (cancelled && op.runId && store.receipt(op.id).terminalPhase === "stopped") return
       const error = cancelled
         ? "本轮会话已停止"
         : failure instanceof Error

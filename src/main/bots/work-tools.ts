@@ -71,11 +71,12 @@ export function createBotWorkTools(
     kind: z.enum(["answer", "other_destination"]),
     quote: z.string().trim().min(1)
   }).optional().catch(undefined).describe("Only for a separate immediate answer or another destination still owed after this assignment. Quote that instruction verbatim. Omit for returning the result or files to this chat.")
-  const confirmation = z.object({
+  const confirmationSchema = z.object({
     kind: z.enum(["new", "continue", "scheduled"]),
     language: z.enum(["zh", "en"]).optional().describe("Language for host-rendered times and fallback receipts."),
     text: z.string()
-  }).optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
+  })
+  const confirmation = confirmationSchema.optional().catch(undefined).describe("One short sentence as this Bot would say it to the user, honoring its configured tone and form of address and the user's requested language. Say what business outcome you will provide. A revision identifies the original item; for a schedule include {nextRun} for the host-confirmed time. No process narration, execution claims or technical controls. Published only on matching acceptance.")
   const deliveryChange = z.object({
     kind: z.enum(["blocker", "deadline"]),
     fact: z.string().trim().min(1).max(300),
@@ -208,7 +209,7 @@ export function createBotWorkTools(
               name: "bot_feature_list",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "从项目模式查找特性，包括以特性卡呈现在看板上的项目特性。项目对话默认当前项目，私人对话须指定有权访问的项目。用返回的 projectId 和 slug 调用 bot_feature_read 或 bot_feature_update。activeOnly=true 筛选托管、预约、已知运行和待办。每页 30 项，按 nextOffset 翻页。核实实时状态请用 bot_feature_read。",
+                "列出项目特性或查找 slug。项目对话默认当前项目，私人对话须指定 projectId。已知 slug 直接用 bot_feature_read。activeOnly=true 包含托管、预约、有运行会话或待办的特性，只有 managed=true 表示正在托管。按 nextOffset 翻页。",
               schema: z.object({
                 projectId: id.optional(),
                 activeOnly: z.boolean().optional(),
@@ -228,8 +229,14 @@ export function createBotWorkTools(
               name: "bot_feature_read",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "使用 projectId 和 slug 查询项目特性的当前阶段、托管状态、预约、待办和项目会话。项目对话默认当前项目，私人对话须指定项目。普通 Bot 任务的会话和状态用 bot_work_read。传 threadId 可读该特性会话的最近正文。特性 managed 表示正在托管，会话 managed 表示由当前托管驱动。特性 availableActions 对应省略 threadId，会话 availableActions 对应传入该 threadId。",
-              schema: z.object({ projectId: id.optional(), slug: id, threadId: id.optional() }).strict()
+                "查询项目特性，项目对话默认当前项目，私人对话须指定 projectId。不传 threadId 查阶段、预约、待办、会话和可用操作。managedRunStatus 为当前或最近一次托管状态，none 表示无记录，managedThreadId 为其可见会话。会话 managed 表示当前由托管驱动。时间为北京时间。加 threadId 只读该会话正文，按用户问题从 sessions 选择，已知 ID 可直接读。用 nextCursor 取更早消息，truncated 表示正文已截断。",
+              schema: z.object({
+                projectId: id.optional(),
+                slug: id,
+                threadId: id.optional(),
+                cursor: z.string().trim().min(1).max(2048).optional()
+                  .describe("仅用于同一 threadId 的上一页 nextCursor")
+              }).strict().refine(input => !input.cursor || !!input.threadId, "分页须指定 threadId")
             }
           ),
           ...(canUpdateFeature ? [tool(
@@ -244,16 +251,19 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "在项目主对话用 projectId 和 slug 操作项目特性，以 bot_feature_read 的 availableActions 为准。start 新建会话开启托管，指定 threadId 则复用空闲会话。若启动返回 completed 或 stopped，按结果告知用户。默认 default 默认模型，仅用户指定时选 ultra 码豆模型PRO 或 idle-ultra 闲时模型 Ultra。send 必传 message，省略 threadId 时补充给当前托管会话，queued 尚未送达。stop 省略 threadId 时停止托管及关联轮次，传 threadId 时停止指定会话的执行。按 outcome 和 verifiedIdle 报告停止结果。人工决策引导至「收件箱」或招乎卡片。重试复用原 requestKey。",
+                "在项目主对话操作特性。以特性详情的 availableActions 为准，指定 threadId 时以该会话的可用操作为准。start 开启托管，省略 threadId 新建，传入则复用所选会话。返回 completed 或 stopped 时按实际结果报告。send 仅向运行中的会话补充 message，默认当前托管会话，queued 表示尚未送达。stop 默认停止托管及关联轮次，指定会话时若由当前托管驱动会一并停止托管，否则只中断该会话。按 outcome 和 verifiedIdle 报告结果。人工待办请引导至「收件箱」或招乎卡片。",
               schema: z.object({
                 action: z.enum(["start", "send", "stop"]),
                 remainingRequest,
                 finding,
-                confirmation,
+                confirmation: confirmationSchema.extend({ kind: z.enum(["new", "continue"]) })
+                  .optional().catch(undefined)
+                  .describe("仅 start 和 send 可填一句确认语。新建会话用 new，复用会话或补充要求用 continue。"),
                 projectId: id.optional(),
                 slug: id,
-                requestKey: key,
-                modelSelection: z.enum(["default", "ultra", "idle-ultra"]).optional(),
+                requestKey: key.describe("每次操作使用新标识，同一操作重试沿用原标识"),
+                modelSelection: z.enum(["default", "ultra", "idle-ultra"]).optional()
+                  .describe("仅 start 可用。使用默认模型，用户指定时选 ultra 码豆模型PRO 或 idle-ultra 闲时模型 Ultra"),
                 message: z.string().trim().min(1).max(30000).optional(),
                 threadId: id.optional()
               }).strict().superRefine((input, ctx) => {

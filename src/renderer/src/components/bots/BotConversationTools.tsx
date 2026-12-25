@@ -51,8 +51,6 @@ import {
   ChatToolPresentationContext
 } from "../chat/chat-presentation-context"
 import { botWorkCardIds, botWorkReceipt, loadBotWorkCards, type BotWorkCard } from "@/lib/bot-work-receipt"
-import { parseBotFeatureStopReceipt } from "@/lib/bot-feature-receipt"
-import { openBoardFeature } from "../task-board/TaskFeatureSection"
 import { botWorkResultLabel } from "../../../../shared/bots/work-result"
 import { delegatedTaskReceipt } from "@/lib/bot-exchange-view"
 import { BotExchangePanel } from "./BotExchangePanel"
@@ -667,15 +665,6 @@ export function BotConversationTools({
       const workReceipt = botWorkReceipt(tool, result, botId)
       if (workReceipt && (onPreviewWork || onOpenWork))
         return workLink(workReceipt.id, workReceipt.label, workReceipt.title)
-      const featureStop = parseBotFeatureStopReceipt(tool, result)
-      if (featureStop && client.hostId === "local")
-        return (
-          <button type="button" className="bot-exchange-link"
-            onClick={() => openBoardFeature(featureStop.projectId, featureStop.slug)}>
-            <span>{featureStop.label} · {featureStop.slug}</span>
-            <ChevronRight size={14} />
-          </button>
-        )
       const scheduleReceipt = !showExecutionDetails ? botScheduleReceipt(tool, result) : null
       if (scheduleReceipt && scheduleReceipt.action !== "list") {
         if (scheduleReceipt.action === "remove")

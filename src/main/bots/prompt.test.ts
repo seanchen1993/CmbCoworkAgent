@@ -138,6 +138,10 @@ describe("Bot asynchronous assignment guidance", () => {
     const projectMainPrompt = buildBotPrompt(bot, projectMain, "/workspace")
     expect(projectMainPrompt).toContain("Project-mode Feature rules")
     expect(projectMainPrompt).toContain("bot_feature_update")
+    expect(projectMainPrompt).not.toContain("owner's private conversation")
+    expect(projectMainPrompt).not.toContain("bot_thread_link")
+    expect(projectMainPrompt).toContain("managedThreadId")
+    expect(projectMainPrompt).toContain("use request_user_input")
     expect(projectMainPrompt).toContain("NEVER implement Feature code or PRDs yourself")
     expect(projectMainPrompt).toContain("request_user_input, human_gate, biz_retry, approval, or git_commit")
     expect(projectMainPrompt).toContain("「收件箱」")
@@ -146,6 +150,7 @@ describe("Bot asynchronous assignment guidance", () => {
     const projectWork: BotTask = { ...task, spaceId: "space-1", workId: "w-1" }
     const projectWorkPrompt = buildBotPrompt(bot, projectWork, "/workspace")
     expect(projectWorkPrompt).toContain("Project-mode Feature boundary")
+    expect(projectWorkPrompt).not.toContain("bot_feature_update")
     expect(projectWorkPrompt).toContain("never make human decisions")
     expect(projectWorkPrompt).toContain("「收件箱」")
     expect(projectWorkPrompt).not.toContain("「待我介入」")

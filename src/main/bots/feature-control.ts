@@ -1,3 +1,4 @@
+import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import type { BotFeatureSession } from "../../shared/bots/feature"
 import type { BotWorkFeatureAttention } from "../../shared/bots/work"
 import {
@@ -7,7 +8,7 @@ import {
 } from "../agent/agent-run-service"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { readThreadBackgroundActivity } from "../agent/thread-background-activity"
-import { stopManagedRun } from "../harness-board/auto-mode-controller"
+import { stopManagedRun, type BotStopSource } from "../harness-board/auto-mode-controller"
 import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
 import { managedRunStore } from "../harness-board/managed-run-store"
 import {
@@ -39,7 +40,7 @@ function statusOf(session: BotFeatureSession, waiting: boolean, backgroundShell:
   if (session.phase === "unavailable") return "unknown"
   if (waiting || ["question", "approval", "decision"].includes(session.phase)) return "waiting"
   if (session.phase === "running" || backgroundShell) return "running"
-  return session.phase === "unknown" ? "unknown" : "idle"
+  return session.phase
 }
 
 export async function readFeatureControl(
@@ -83,7 +84,7 @@ export async function readFeatureControl(
       threadId,
       title,
       nodeId,
-      updatedAt,
+      updatedAt: updatedAt == null ? undefined : formatGmt8Timestamp(new Date(updatedAt)),
       status,
       managed,
       activity,
@@ -91,18 +92,18 @@ export async function readFeatureControl(
       availableActions
     }
   })
-  let blockedReason: string | undefined
-  if (snapshot.featureStatus === "archived") blockedReason = "该特性已归档"
-  else if (terminal) blockedReason = "该特性已完成"
-  else if (schedule) blockedReason = `已预约托管，启动时间为 ${schedule.scheduledAt}（北京时间）`
-  else if (waiting) blockedReason = "请先处理该特性的人工待办"
-  else if (sessions.some((s) => s.status === "unknown")) blockedReason = "部分会话状态无法核实"
-  else if (run) blockedReason = "该特性已在托管中"
-  else if (snapshot.sessionRunning || sessions.some((s) => s.status !== "idle"))
-    blockedReason = "已有运行中的会话或待汇总结果"
+  let startBlockedReason: string | undefined
+  if (snapshot.featureStatus === "archived") startBlockedReason = "该特性已归档"
+  else if (terminal) startBlockedReason = "该特性已完成"
+  else if (schedule) startBlockedReason = `已预约托管，启动时间为 ${schedule.scheduledAt}（北京时间）`
+  else if (waiting) startBlockedReason = "请先处理该特性的人工待办"
+  else if (sessions.some((s) => s.status === "unknown")) startBlockedReason = "部分会话状态无法核实"
+  else if (run) startBlockedReason = "该特性已在托管中"
+  else if (snapshot.sessionRunning || sessions.some((s) => s.status === "running" || s.status === "waiting"))
+    startBlockedReason = "已有运行中的会话或待汇总结果"
 
   const availableActions: Action[] = []
-  if (writable && !blockedReason) {
+  if (writable && !startBlockedReason) {
     availableActions.push("start")
     for (const session of sessions) session.availableActions.push("start")
   }
@@ -122,17 +123,22 @@ export async function readFeatureControl(
       detail: projectAccess ? detail : undefined,
       threadId
     }))
+  // A previous managed session may be outside this conversation's access.
+  const previous = !run && snapshot.managedRun?.status !== "running" ? snapshot.managedRun : undefined
+  const managedThreadId = run ? run.currentSession?.threadId : previous?.currentThreadId
   return {
     projectId,
     slug,
     title: snapshot.title,
     stageName: snapshot.stageName ?? null,
     stageStatus: snapshot.stageStatus ?? null,
-    managed: !!run,
+    managedRunStatus: run ? "running" : previous?.status ?? "none",
+    managedThreadId: snapshot.sessions.some(s => s.threadId === managedThreadId && s.phase !== "unavailable")
+      ? managedThreadId : undefined,
     schedule,
     attentions,
-    blockedReason,
-    checkedAt: Date.now(),
+    startBlockedReason,
+    checkedAt: formatGmt8Timestamp(),
     availableActions,
     sessions
   }
@@ -161,7 +167,8 @@ export async function stopFeatureTarget(
   projectId: string,
   slug: string,
   threadId: string | undefined,
-  authorize: () => void
+  authorize: () => void,
+  stopSource: BotStopSource
 ) {
   const run = runningFeature(projectId, slug)
   const managed =
@@ -221,7 +228,8 @@ export async function stopFeatureTarget(
         }
         if (threadId) throw new Error("托管已经切换会话，请重新确认停止目标")
         target = capture(id)
-      }
+      },
+      stopSource
     )
     if (!autoAdvanceStopped) return receipt("unverified", "原托管状态已变化，请重新核实")
   }
