@@ -13,6 +13,11 @@ export const DEFAULT_BUSINESS_ROLES = ["产品", "开发", "测试", "设计", "
 export const MAX_BUSINESS_ROLES = 8
 export const MAX_BUSINESS_ROLE_LENGTH = 20
 
+export function validBusinessRole(value: unknown): value is string {
+  return typeof value === "string" && !!value.trim() && value.trim().length <= MAX_BUSINESS_ROLE_LENGTH &&
+    !/[\p{Cc}\p{Cf}<>]/u.test(value)
+}
+
 export interface BotImSpeaker {
   kind: "member" | "app"
   name: string

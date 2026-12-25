@@ -50,3 +50,18 @@
 .directory-picked button { font-size: 12px; padding: 3px 8px; max-width: 100%; gap: 5px; background: var(--dir-hover); border-radius: 14px; }
 .directory-picked button svg { flex-shrink: 0; color: var(--dir-muted); }
 .directory-picked button:hover svg { color: var(--foreground); }
+
+.directory-selected { margin-top: 6px; max-height: min(152px, 25vh); overflow-y: auto; overscroll-behavior: contain; }
+.directory-selected-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.directory-selected > .directory-selected-row { padding: 5px 4px; }
+.directory-selected > .directory-selected-row + .directory-selected-row { border-top: 1px solid var(--dir-line); }
+.directory-selected-row button[role=option] { flex: 1; min-width: 0; }
+.directory-selected-row .directory-add-role {
+  font-size: 12px; flex: none; max-width: 50%; padding: 4px 8px; border-radius: 7px;
+  color: var(--dir-muted); gap: 4px; min-height: 26px;
+}
+.directory-add-role > span:first-of-type { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.directory-add-role svg, .directory-add-role > span + span { flex: none; }
+.directory-selected-row .directory-remove { padding: 6px; color: var(--dir-muted); border-radius: 6px; flex: none; }
+.directory-selected-row .directory-add-role[data-assigned=true],
+.directory-selected-row button:is(:hover, :focus-visible, [data-state=open]) { background: var(--dir-hover); color: var(--foreground); }

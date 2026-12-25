@@ -1,3 +1,4 @@
+import { MAX_BUSINESS_ROLES, validBusinessRole } from "../../shared/bots/im-mentions"
 import { z } from "zod"
 import { BotError } from "../../shared/bots/contracts"
 import { botIdentifier } from "../../shared/bots/validation"
@@ -117,7 +118,12 @@ const groupRequest = z
     botId: z.string(),
     groupName: label,
     members: z
-      .array(z.object({ openId: z.string().trim().regex(GROUP_OPEN_ID), name: label }).strict())
+      .array(z.object({
+        openId: z.string().trim().regex(GROUP_OPEN_ID),
+        name: label,
+        businessRoles: z.array(z.string().refine(validBusinessRole).transform(role => role.trim()))
+          .max(MAX_BUSINESS_ROLES).transform(roles => [...new Set(roles)]).optional()
+      }).strict())
       .max(MAX_GROUP_INVITEES),
     selection: z.unknown(),
     openingMessage: body(MAX_GROUP_OPENING).optional(),
@@ -151,7 +157,7 @@ export function parseCreateZhaohuGroup(raw: unknown): CreateZhaohuGroupInput {
     const path = parsed.error.issues[0]?.path[0]
     const message =
       path === "members"
-        ? "请检查群成员的姓名和招乎 OpenID。"
+        ? "请检查群成员的姓名、招乎 OpenID 和业务角色。"
         : path === "businessContext"
           ? "请检查业务背景内容和链接。"
           : path === "openingMessage"

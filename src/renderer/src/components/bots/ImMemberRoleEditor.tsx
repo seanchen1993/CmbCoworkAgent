@@ -1,25 +1,40 @@
 import { type ReactElement, useState } from "react"
 import { Check, Plus } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import { DEFAULT_BUSINESS_ROLES, MAX_BUSINESS_ROLES, MAX_BUSINESS_ROLE_LENGTH } from "../../../../shared/bots/im-mentions"
+import { DEFAULT_BUSINESS_ROLES, MAX_BUSINESS_ROLES, MAX_BUSINESS_ROLE_LENGTH, validBusinessRole } from "../../../../shared/bots/im-mentions"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { notifyImMemberRoles } from "@/lib/bot-im-speakers"
 
-interface Props {
+interface EditorProps {
+  name: string
+  businessRoles?: string[]
+  availableRoles?: string[]
+  onSave(roles: string[]): void | Promise<void>
+  children: ReactElement
+}
+
+interface Props extends Omit<EditorProps, "onSave"> {
   client: BotClient
   bindingId: string
   bindingVersion: number
   memberRef: string
-  name: string
-  businessRoles?: string[]
-  availableRoles?: string[]
   onSaved?(roles: string[], availableRoles?: string[]): void
-  children: ReactElement
 }
 
 /** The directory owns identity. This editor only saves this binding's local labels. */
-export function ImMemberRoleEditor({ children, ...props }: Props) {
+export function ImMemberRoleEditor({ client, bindingId, bindingVersion, memberRef, onSaved, ...props }: Props) {
+  const save = async (next: string[]) => {
+    if (!client.im?.setMemberRoles) throw new Error("当前版本不支持编辑群角色。")
+    const result = await client.im.setMemberRoles(bindingId, bindingVersion, memberRef, next)
+    const saved = Array.isArray(result) ? result : result.businessRoles
+    notifyImMemberRoles(bindingId, bindingVersion, memberRef, saved)
+    onSaved?.(saved, Array.isArray(result) ? undefined : result.availableRoles)
+  }
+  return <MemberRolePicker {...props} onSave={save} />
+}
+
+export function MemberRolePicker({ children, ...props }: EditorProps) {
   const [open, setOpen] = useState(false)
   return <Popover modal open={open} onOpenChange={setOpen}>
     <PopoverTrigger asChild>{children}</PopoverTrigger>
@@ -28,8 +43,8 @@ export function ImMemberRoleEditor({ children, ...props }: Props) {
 }
 
 function RoleOptions({
-  client, bindingId, bindingVersion, memberRef, name, businessRoles = [], availableRoles = [], onSaved, close
-}: Omit<Props, "children"> & { close(): void }) {
+  name, businessRoles = [], availableRoles = [], onSave, close
+}: Omit<EditorProps, "children"> & { close(): void }) {
   const [roles, setRoles] = useState(businessRoles)
   const [custom, setCustom] = useState("")
   const [error, setError] = useState("")
@@ -39,19 +54,18 @@ function RoleOptions({
   const value = custom.trim()
   const add = () => {
     if (!value || full || busy) return
+    if (!validBusinessRole(value)) return setError("角色名称不能含控制字符或尖括号。")
     if (!roles.includes(value)) setRoles([...roles, value])
     setCustom("")
     setError("")
   }
   const save = async () => {
-    if (!client.im?.setMemberRoles || busy) return
+    if (busy) return
     const next = value && !roles.includes(value) ? [...roles, value] : roles
+    if (!next.every(validBusinessRole)) return setError("角色名称不能含控制字符或尖括号。")
     setBusy(true)
     try {
-      const result = await client.im.setMemberRoles(bindingId, bindingVersion, memberRef, next)
-      const saved = Array.isArray(result) ? result : result.businessRoles
-      notifyImMemberRoles(bindingId, bindingVersion, memberRef, saved)
-      onSaved?.(saved, Array.isArray(result) ? undefined : result.availableRoles)
+      await onSave(next)
       close()
     } catch (cause) {
       setError(botErrorMessage(cause, "角色未保存，请重试。"))
@@ -67,7 +81,8 @@ function RoleOptions({
       }
     }}
     onInteractOutside={event => { if (busy) event.preventDefault() }}
-    className="z-[80] bg-[var(--bot-elevated)] text-foreground border-foreground/10 max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto overscroll-contain rounded-2xl p-3.5 text-[13px]">
+    style={{ backgroundColor: "var(--bot-elevated, var(--background-elevated, var(--background)))" }}
+    className="z-[80] text-foreground border-foreground/10 max-h-[var(--radix-popover-content-available-height)] w-[min(280px,calc(100vw-24px))] overflow-y-auto overscroll-contain rounded-2xl p-3.5 text-[13px]">
     <div className="flex items-center justify-between gap-2">
       <strong className="truncate text-sm font-semibold" title={name}>{name}</strong>
       <span className="shrink-0 text-xs tabular-nums text-muted-foreground">业务角色 · {roles.length}/{MAX_BUSINESS_ROLES}</span>

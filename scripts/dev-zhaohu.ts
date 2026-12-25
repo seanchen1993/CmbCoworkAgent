@@ -1,3 +1,5 @@
+import { invitedMemberRef } from "../src/main/services/im/group-member-ref"
+import { BOT_GROUP_MENTIONS_EXTENSION, validMentionRefs } from "../src/shared/bots/im-mentions"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { createServer } from "node:http"
 import { mkdirSync, readFileSync } from "node:fs"
@@ -34,6 +36,7 @@ export async function startDevZhaohu(root: string) {
   const db = new DatabaseSync(join(root, "simulated-zhaohu.sqlite"))
   db.exec(`CREATE TABLE IF NOT EXISTS bindings(seq INTEGER PRIMARY KEY, operation TEXT UNIQUE, id TEXT UNIQUE, bot TEXT, data TEXT);
     CREATE INDEX IF NOT EXISTS bindings_bot ON bindings(bot,seq);
+    CREATE TABLE IF NOT EXISTS group_members(binding TEXT, ref TEXT, name TEXT, PRIMARY KEY(binding,ref));
     CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY, room TEXT, sender TEXT, text TEXT, receipt TEXT UNIQUE);
     CREATE TABLE IF NOT EXISTS files(receipt TEXT PRIMARY KEY, room TEXT NOT NULL, name TEXT NOT NULL, bytes BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS messages_room ON messages(room,seq);`)
@@ -122,7 +125,18 @@ export async function startDevZhaohu(root: string) {
       const room = "dev-group-" + b.id
       const name = c.groupName.trim()
       const group: BotImBinding = { ...b, state: "active", conversationKey: room, peerLabel: name }
-      save(group)
+      // Only opaque group references are retained for local member search.
+      const add = db.prepare("INSERT OR IGNORE INTO group_members(binding,ref,name) VALUES(?,?,?)")
+      db.exec("BEGIN")
+      try {
+        for (const person of c.members)
+          add.run(group.id, invitedMemberRef(group.id, person.openId), person.name)
+        save(group)
+        db.exec("COMMIT")
+      } catch (error) {
+        db.exec("ROLLBACK")
+        throw error
+      }
       rooms.set(room, name)
       return group
     }
@@ -134,6 +148,11 @@ export async function startDevZhaohu(root: string) {
     b.version++
     save(b)
     return b
+  }
+  function roster(binding: BotImBinding) {
+    const owner = { memberRef: invitedMemberRef(binding.id, principal), name: "测试群主", role: "owner" }
+    const people = db.prepare("SELECT ref,name FROM group_members WHERE binding=? ORDER BY rowid").all(binding.id)
+    return [owner, ...people.map(row => ({ memberRef: String(row.ref), name: String(row.name), role: "member" }))]
   }
   function send(peer: WebSocket, type: string, payload: unknown, commandId?: string) {
     peer.send(
@@ -168,7 +187,7 @@ export async function startDevZhaohu(root: string) {
           botId: b.botId,
           label: b.label,
           version: b.version,
-          senderId: principal
+          senderId: b.kind === "group" ? invitedMemberRef(b.id, principal) : principal
         }
       })
     }
@@ -289,11 +308,22 @@ export async function startDevZhaohu(root: string) {
               serverTime: new Date().toISOString(),
               heartbeatIntervalSeconds: 30,
               protocolExtensions: [BOT_IM_EXTENSION, "markdown-reply-v1", BOT_IM_FILE_EXTENSION,
+                ...(p.protocolExtensions?.includes(BOT_GROUP_MENTIONS_EXTENSION) ? [BOT_GROUP_MENTIONS_EXTENSION] : []),
                 ...(canCreateGroup ? [BOT_GROUP_CREATE_EXTENSION] : [])]
             })
           case "SYNC_REQUEST":
             result("SYNC_STATE", { routes: [] })
             return flushInbound()
+          case "BOT_GROUP_MEMBER_SEARCH": {
+            const binding = lookup(p.bindingId)
+            if (binding?.kind !== "group" || binding.state !== "active" || binding.version !== p.expectedVersion ||
+                typeof p.keyword !== "string" || !Number.isSafeInteger(p.offset) || p.offset < 0)
+              throw new Error("群聊或成员查询条件无效")
+            const matches = roster(binding).filter(person => person.name.toLowerCase().includes(p.keyword.trim().toLowerCase()))
+            return result("BOT_GROUP_MEMBER_SEARCH_RESULT", {
+              schemaVersion: 1, members: matches.slice(p.offset, p.offset + 20), hasMore: p.offset + 20 < matches.length
+            })
+          }
           case "BOT_BINDING_COMMAND":
             if (!canCreateGroup && (p.action === "create_group" || p.provision !== undefined))
               return result("ERROR", { reasonCode: "BOT_GROUP_CREATE_DISABLED", message: "未协商建群能力" })
@@ -334,10 +364,19 @@ export async function startDevZhaohu(root: string) {
           }
           case "REMOTE_REPLY": {
             assertRemoteImReplyV1(p)
-            if (!byRoom(p.conversationKey)) throw new Error("这个会话尚未绑定 Bot")
+            const binding = byRoom(p.conversationKey)
+            if (!binding) throw new Error("这个会话尚未绑定 Bot")
+            const refs = p.message.mentionMemberRefs
+            let text = p.message.content
+            if (refs) {
+              const members = new Map(roster(binding).map(member => [member.memberRef, member.name]))
+              if (binding.kind !== "group" || !validMentionRefs(refs) || refs.some(ref => !members.has(ref)))
+                return result("ERROR", { reasonCode: "GROUP_MEMBER_NOT_FOUND", message: "成员已变化" })
+              text += " " + refs.map(ref => "@" + members.get(ref)).join(" ")
+            }
             db.prepare(
               "INSERT OR IGNORE INTO messages(room,sender,text,receipt) VALUES(?,?,?,?)"
-            ).run(p.conversationKey, "Bot", p.message.content, p.idempotencyKey)
+            ).run(p.conversationKey, "Bot", text, p.idempotencyKey)
             return result("REPLY_ACCEPTED", {
               deliveryId: p.deliveryId,
               idempotencyKey: p.idempotencyKey,

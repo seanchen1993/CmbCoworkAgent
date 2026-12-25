@@ -1,7 +1,8 @@
+import { invitedMemberRef } from "./group-member-ref"
 import { groupCreationMessages, type CreateZhaohuGroupInput, type CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
 import {
   IM_GROUP_MENTIONS_UNAVAILABLE, MAX_GROUP_MENTIONS, MAX_BUSINESS_ROLE_LENGTH, MAX_BUSINESS_ROLES,
-  validMentionRefs, isMemberRef, type BotImGroupMemberPage
+  validMentionRefs, isMemberRef, validBusinessRole, type BotImGroupMemberPage
 } from "../../../shared/bots/im-mentions"
 import { GroupMemberWarmup } from "./group-member-warmup"
 import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
@@ -53,8 +54,7 @@ export type BotImGatewayClient = Pick<
   >
 
 function roleLabel(value: string): string {
-  if (typeof value !== "string" || !value.trim() || value.trim().length > MAX_BUSINESS_ROLE_LENGTH ||
-      /[\p{Cc}\p{Cf}<>]/u.test(value))
+  if (!validBusinessRole(value))
     throw new BotError("INVALID_INPUT", `请输入 1 至 ${MAX_BUSINESS_ROLE_LENGTH} 字的角色名称，不含换行或尖括号。`)
   return value.trim()
 }
@@ -592,7 +592,8 @@ export class BotImChannelService {
 
       stage = "create"
       const active = await this.client.botBindingCommand({
-        action: "create_group", bindingId: pending.id, expectedVersion: pending.version, groupName, members
+        action: "create_group", bindingId: pending.id, expectedVersion: pending.version, groupName,
+        members: members.map(({ openId, name }) => ({ openId, name }))
       })
       stage = "activate"
       if (!current() || "items" in active || active.id !== pending.id || active.botId !== botId ||
@@ -602,11 +603,23 @@ export class BotImChannelService {
       if (!current() || registered.state !== "active" || !host.threadContexts.intent(conversationId)?.ready)
         throw new Error("群接入状态已变化")
       const result = { ...receipt, status: "connected" as const, bindingId: active.id, conversationId }
-      if (input.openingMessage) {
-        const sent = await this.sendGroupOpening(conversationId, active, input.openingMessage)
-        if (!sent) return { ...result, message: "群聊已创建并接入，开场白未确认送达，请在招乎查看。" }
+      const notices: string[] = []
+      const tagged = members.flatMap(({ openId, name, businessRoles }) => businessRoles?.length
+        ? [{ memberRef: invitedMemberRef(active.id, openId), name, roles: businessRoles }] : [])
+      if (tagged.length) {
+        // The remote group already exists. A local role failure must never cause a second creation.
+        try {
+          host.updateImDirectory(() => host.imGateway.seedInvitedRoles(conversationId, active.version, tagged))
+          this.warmGroupMembers(conversationId, active.version, tagged.map(item => item.memberRef))
+          if (!this.client.supportsGroupMentions?.())
+            notices.push("角色已保存在本机，当前网关暂不支持查询群成员。")
+        } catch {
+          notices.push("角色未保存，请在「招乎群设置 → 群成员」中重新设置。")
+        }
       }
-      return result
+      if (input.openingMessage && !await this.sendGroupOpening(conversationId, active, input.openingMessage))
+        notices.push("开场白未确认送达，请在招乎查看。")
+      return notices.length ? { ...result, message: "群聊已创建并接入，" + notices.join("") } : result
     } catch (error) {
       if (reservation && current()) {
         const id = botImScopeId(this.realm, principal, reservation.id)

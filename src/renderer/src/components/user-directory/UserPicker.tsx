@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react"
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from "react"
 import { ChevronLeft, ChevronRight, Loader2, Search, X } from "lucide-react"
 import {
   DIRECTORY_KEY_LIMIT, DIRECTORY_PAGE_SIZE, validDirectoryKey,
@@ -25,6 +25,8 @@ interface Props {
   excludeSelf?: boolean
   excludeRobot?: boolean
   multiple?: boolean
+  clearOnSelect?: boolean
+  selectedAction?(user: UserOption): ReactNode
   max?: number
   label?: string
   hint?: string
@@ -84,11 +86,16 @@ function useDirectory(key: string, search: Props["search"]) {
 /** Controlled picker. Only confirmed options survive changes to the remote search. */
 export function UserPicker({
   value, onChange, candidates = none, excludeOpenIds = none, excludeSelf, excludeRobot,
-  multiple = true, max = Infinity, label = "成员", hint, disabled,
+  multiple = true, clearOnSelect, selectedAction, max = Infinity, label = "成员", hint, disabled,
   search = typeof window === "undefined" ? undefined : window.api?.userDirectory?.search
 }: Props) {
   const id = useId()
   const field = useRef<HTMLInputElement>(null)
+  const picked = useRef<HTMLDivElement>(null)
+  const lastPicked = value.at(-1)?.openId
+  useEffect(() => {
+    if (picked.current) picked.current.scrollTop = picked.current.scrollHeight
+  }, [lastPicked])
   const [query, setQuery] = useState("")
   const [composing, setComposing] = useState(false)
   const [onlySelected, setOnlySelected] = useState(false)
@@ -133,7 +140,7 @@ export function UserPicker({
     if (!multiple) next.clear()
     for (const user of items) {
       if (!checked) next.delete(user.openId)
-      else if (next.size < max) next.set(user.openId, user)
+      else if (next.size < max && (!selectedAction || !next.has(user.openId))) next.set(user.openId, user)
     }
     onChange([...next.values()])
     setHighlight(-1)
@@ -144,6 +151,12 @@ export function UserPicker({
     setPage(0)
   }
   const clear = () => { changeQuery(""); field.current?.focus() }
+  const choose = (user: UserOption) => {
+    const adding = !selected.has(user.openId)
+    if (disabled || !canToggle(user)) return
+    toggle([user], adding)
+    if (clearOnSelect && adding && multiple && !onlySelected) clear()
+  }
   const offline = remote && !search
   const error = result?.error || (offline ? "当前版本仅支持从已有候选人中选择。" : "")
   const showList = !!(key || candidates.length || onlySelected)
@@ -188,7 +201,7 @@ export function UserPicker({
               } else if (event.key === "Enter") {
                 event.preventDefault()
                 const user = rows[highlight]
-                if (user && canToggle(user)) toggle([user], !selected.has(user.openId))
+                if (user) choose(user)
               }
             }} />
           {query && <button type="button" aria-label="清空搜索" onClick={clear} disabled={disabled}><X size={14} /></button>}
@@ -204,10 +217,10 @@ export function UserPicker({
             {rows.map((user, i) => {
               const path = user.pathName?.split("/").filter(Boolean).slice(-2).join(" / ") || user.orgName
               const checked = selected.has(user.openId)
-              return (
+              const option = (
                 <button key={user.openId} id={rowId(i)} type="button" role="option"
                   aria-selected={checked} data-highlight={highlight === i || undefined}
-                  disabled={disabled || !canToggle(user)} onClick={() => toggle([user], !checked)}>
+                  disabled={disabled || !canToggle(user)} onClick={() => choose(user)}>
                   <span className="directory-choice" data-radio={!multiple || undefined} aria-hidden="true" />
                   <span className="directory-info" title={[user.name, user.employeeId, user.pathName].filter(Boolean).join(" · ")}>
                     <span className="directory-name"><span>{user.name}</span>
@@ -217,6 +230,9 @@ export function UserPicker({
                   {user.role && <small className="directory-role" title={user.role}>{user.role}</small>}
                 </button>
               )
+              return onlySelected && selectedAction ? (
+                <div key={user.openId} className="directory-selected-row">{option}{selectedAction(user)}</div>
+              ) : option
             })}
           </div>
         </div>
@@ -242,7 +258,25 @@ export function UserPicker({
           </nav>
         )}
       </div>
-      {!onlySelected && value.length > 0 && (
+      {!onlySelected && value.length > 0 && selectedAction && (
+        <div ref={picked} className="directory-selected" role="group" aria-label="已选成员">
+          {value.map(user => (
+            <div className="directory-selected-row" key={user.openId}>
+              <span className="directory-info" title={[user.name, user.employeeId, user.pathName].filter(Boolean).join(" · ")}>
+                <span className="directory-name">
+                  <span>{user.name}</span>
+                  <small>{user.employeeId || user.ystId || user.orgName}</small>
+                </span>
+              </span>
+              {selectedAction(user)}
+              <button className="directory-remove" type="button" disabled={disabled}
+                aria-label={"移除 " + user.name + (user.employeeId ? " " + user.employeeId : "")}
+                onClick={() => toggle([user], false)}><X size={14} /></button>
+            </div>
+          ))}
+        </div>
+      )}
+      {!onlySelected && value.length > 0 && !selectedAction && (
         <div className="directory-picked">
           {value.slice(0, 4).map(user => <button type="button" key={user.openId}
             title={[user.name, user.employeeId, user.pathName].filter(Boolean).join(" · ")}
