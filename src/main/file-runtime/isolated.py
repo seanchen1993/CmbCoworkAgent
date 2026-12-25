@@ -9,10 +9,15 @@ import types
 # clone, exec, ptrace, mount, io_uring and changes to hard limits.
 def restrict():
     import resource
-    for limit, value in [(resource.RLIMIT_AS, 1024**3), (resource.RLIMIT_CPU, 15),
+    if sys.platform != "darwin":
+        resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+    for limit, value in [(resource.RLIMIT_CPU, 15),
                          (resource.RLIMIT_FSIZE, 8*1024**2), (resource.RLIMIT_NOFILE, 96),
                          (resource.RLIMIT_CORE, 0)]:
         resource.setrlimit(limit, (value, value))
+    if sys.platform == "darwin":
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+        return
     lib = c.CDLL("libseccomp.so.2")
     lib.seccomp_init.restype = c.c_void_p
     ctx = c.c_void_p(lib.seccomp_init(0x50001))
@@ -158,17 +163,25 @@ def report(value):
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     if len(data) > 65536:
         raise OverflowError()
-    Path("/report").write_bytes(data)
+    (job_dir / "report").write_bytes(data)
 
 
 if __name__ == "__main__":
     try:
-        restrict()
+        if sys.platform != "win32":
+            restrict()
     except BaseException:
         sys.exit(70)
     import site
-    sys.path.extend(["/base/vendor", *site.getsitepackages(), "/extra"])
-    config = json.loads(Path("/job").read_bytes())
+    if sys.platform in ("win32", "darwin"):
+        work, base, extra = sys.argv[2:5]
+    else:
+        work, base, extra = "/", "/base", "/extra"
+    job_dir = Path(work)
+    sys.path.extend([str(Path(base) / "vendor"), *site.getsitepackages()])
+    if extra not in ("-", ""):
+        sys.path.append(extra)
+    config = json.loads((job_dir / "job").read_bytes())
     outputs = {key: Path(path) for key,path in config["outputs"].items()}
     if sys.argv[1] == "check":
         for path in outputs.values():

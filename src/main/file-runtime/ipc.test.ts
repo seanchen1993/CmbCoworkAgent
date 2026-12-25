@@ -8,12 +8,13 @@ const f = vi.hoisted(() => ({
   pick: vi.fn(),
   send: vi.fn(),
   run: vi.fn(),
+  mode: "none",
   policy: {},
   model: { model: "x", ref: "ref", baseUrl: "https://example.invalid" }
 }))
 vi.mock("electron", () => ({
   app: { isPackaged: true, getPath: () => "profile" },
-  BrowserWindow: { fromWebContents: () => ({}) },
+  BrowserWindow: { fromWebContents: (webContents: unknown) => ({ webContents }) },
   dialog: { showMessageBox: f.confirm, showOpenDialog: f.pick }
 }))
 vi.mock("node:fs", async (original) => ({
@@ -21,6 +22,7 @@ vi.mock("node:fs", async (original) => ({
   existsSync: () => true
 }))
 vi.mock("../storage", () => ({
+  getWindowsSandboxMode: () => f.mode,
   getUserInfo: () => null,
   getDisabledSkillRuntimePolicy: () => f.policy,
   getSkillsDir: () => "builtin",
@@ -35,14 +37,19 @@ vi.mock("./runner", () => ({
   outputFormats: ["txt"]
 }))
 vi.mock("./environment", () => ({
-  createRuntimeDiscovery: () => async () => ({ modules: {}, generation: "v1" })
+  createRuntimeDiscovery: () => ({
+    discover: async () => ({ modules: {}, generation: "v1", available: {} }),
+    enable: vi.fn()
+  })
 }))
+vi.mock("./delivery", () => ({ recoverDeliveries: async () => {} }))
 vi.mock("./skills", () => ({ fileSkills: async () => ({ text: "", load: async () => {} }) }))
 vi.mock("./transport", () => ({ privateCompletion: () => f.send }))
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
   vi.resetAllMocks()
+  f.mode = "none"
   f.model.baseUrl = "https://example.invalid"
 })
 function setup() {
@@ -108,4 +115,22 @@ it("returns only the final answer to the calling UI and discards a cancelled res
     return reply
   })
   expect(await h.invoke("generate")).not.toMatch(/final|secret/)
+})
+
+it("blocks Windows readonly both at entry and after approval", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  Object.defineProperty(process, "platform", { value: "win32" })
+  f.mode = "readonly"
+  expect(h.available()).toBe(false)
+  await h.invoke("generate")
+  expect(f.confirm).not.toHaveBeenCalled()
+  f.mode = "none"
+  f.confirm.mockImplementation(() => {
+    f.mode = "readonly"
+    return { response: 1 }
+  })
+  await h.invoke("generate")
+  expect(f.confirm).toHaveBeenCalledOnce()
+  expect(f.send).not.toHaveBeenCalled()
 })

@@ -20,7 +20,7 @@ export function FileProgram({ model }: { model: string }) {
     return cancel
   }, [])
   if (!ready) return null
-  const send = async (op: "select" | "generate" | "uninstall") => {
+  const send = async (op: "select" | "generate") => {
     if (active.current) return
     active.current = crypto.randomUUID()
     setBusy(true)
@@ -93,9 +93,6 @@ export function FileProgram({ model }: { model: string }) {
             onClick={() => void send("generate")}
           >
             无附件生成
-          </button>
-          <button type="button" disabled={busy} onClick={() => void send("uninstall")}>
-            卸载增强包
           </button>
           <button
             type="button"

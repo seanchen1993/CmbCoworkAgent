@@ -562,6 +562,21 @@ jobs:
             exit 1
           fi
 
+      - name: Install Linux isolation dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap libseccomp2
+
+      - name: Bundle built-in Python and file libraries
+        env:
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ secrets.CMB_FILE_RUNTIME_SIGNING_KEY }}
+        run: npm run bundle:file-runtime
+
+      - name: Verify isolated Python and on-demand libraries
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
       - name: Build
         run: npm run build
 
@@ -764,6 +779,53 @@ jobs:
         run: node scripts/env-crypt.mjs decrypt-file .env
         env:
           ENV_ENCRYPTION_KEY: ${{ secrets.ENV_ENCRYPTION_KEY }}
+
+      - name: Import macOS identity for native file dependencies
+        if: vars.MACOS_SIGN_AND_NOTARIZE == 'true'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/file-runtime.p12"
+          keychain="$RUNNER_TEMP/file-runtime.keychain-db"
+          password="$(openssl rand -hex 32)"
+          trap 'rm -f "$cert"' EXIT
+          case "$CSC_LINK" in
+            https://*) curl -fsS --proto '=https' "$CSC_LINK" -o "$cert" ;;
+            *) printf '%s' "$CSC_LINK" | base64 -D > "$cert" ;;
+          esac
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$cert" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/ {print $2;exit}')"
+          [[ "$identity" =~ ^[A-F0-9]{40}$ ]]
+          echo "CMB_FILE_RUNTIME_MAC_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Use ad-hoc signing for development images
+        if: vars.MACOS_SIGN_AND_NOTARIZE != 'true'
+        run: echo 'CMB_FILE_RUNTIME_MAC_IDENTITY=-' >> "$GITHUB_ENV"
+
+      - name: Bundle built-in Python and file libraries
+        env:
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ secrets.CMB_FILE_RUNTIME_SIGNING_KEY }}
+        run: npm run bundle:file-runtime
+
+      - name: Verify isolated Python and on-demand libraries
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
+      - name: Remove temporary runtime signing keychain
+        if: always() && vars.MACOS_SIGN_AND_NOTARIZE == 'true'
+        run: |
+          security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+          if [ -f "$RUNNER_TEMP/file-runtime.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/file-runtime.keychain-db"; fi
 
       - name: Build
         run: npm run build

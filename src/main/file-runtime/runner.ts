@@ -1,3 +1,6 @@
+import { withRuntimeSnapshot } from "./trust"
+import { windowsSandboxAvailable, runWindowsProgram } from "./windows"
+import { macosSandboxAvailable, runMacosProgram } from "./macos"
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import fsp, {
@@ -25,8 +28,8 @@ export const outputFormats = [
   "docx",
   "pptx"
 ] as const
-type Runtime = { generation: string; root: string; python: string; extra?: string }
-type Program = {
+export type Runtime = { generation: string; root: string; python: string; extra?: string }
+export type Program = {
   source: string
   inputs: { as: string; bytes: Uint8Array; format: string }[]
   outputs: { key: string; format: string }[]
@@ -37,6 +40,8 @@ const libs = "/lib/x86_64-linux-gnu"
 const mib = 1024 ** 2
 
 export function canRunFileProgram(): boolean {
+  if (process.platform === "win32") return windowsSandboxAvailable()
+  if (process.platform === "darwin") return macosSandboxAvailable()
   return (
     process.platform === "linux" &&
     process.arch === "x64" &&
@@ -45,12 +50,12 @@ export function canRunFileProgram(): boolean {
   )
 }
 
-class ProgramFailure extends Error {}
+export class ProgramFailure extends Error {}
 export function programErrorCode(error: unknown): string {
   return error instanceof ProgramFailure ? error.message : "runtime_unavailable"
 }
 
-function requireValid(ok: unknown, code = "invalid_request"): asserts ok {
+export function requireValid(ok: unknown, code = "invalid_request"): asserts ok {
   if (!ok) throw new ProgramFailure(code)
 }
 
@@ -175,8 +180,13 @@ export async function reclaimFileJobs(base: string, namespace: string, uid: numb
       const info = await fsp.lstat(dir)
       if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) continue
       const entries = await readdir(dir)
-      if (!entries.includes(".owner") || entries.length > 39) continue
+      if (!entries.includes(".owner") || entries.length > 40) continue
       for (const entry of entries) {
+        if (entry === "scratch" && namespace.startsWith("macos")) {
+          const scratch = await fsp.lstat(join(dir, entry))
+          if (!scratch.isDirectory() || scratch.uid !== uid) throw Error()
+          continue
+        }
         if (!/^(?:\.owner|job|report|(?:in|out)\d{1,2}\.[a-zA-Z0-9]{1,16})$/.test(entry))
           throw Error()
         const file = await fsp.lstat(join(dir, entry))
@@ -189,7 +199,10 @@ export async function reclaimFileJobs(base: string, namespace: string, uid: numb
           throw Error()
       }
       if ((await readFile(join(dir, ".owner"), "utf8")) !== name) continue
-      for (const entry of entries) if (entry !== ".owner") await unlink(join(dir, entry))
+      for (const entry of entries) {
+        if (entry === "scratch") await rm(join(dir, entry), { recursive: true, force: true })
+        else if (entry !== ".owner") await unlink(join(dir, entry))
+      }
       await unlink(join(dir, ".owner"))
       await rmdir(dir)
     } catch {
@@ -208,54 +221,78 @@ export async function runFileProgram(
   validate(request)
   requireValid(!signal.aborted, "cancelled")
   requireValid(canRunFileProgram(), "runtime_unavailable")
+  return withRuntimeSnapshot(runtime, signal, async (sealed) => {
+    signal.throwIfAborted()
+    if (process.platform === "win32") return runWindowsProgram(sealed, request, signal)
+    if (process.platform === "darwin") return runMacosProgram(sealed, request, signal)
+    return runLinuxProgram(sealed, request, signal)
+  }).catch((error) => {
+    if (signal.aborted) throw new ProgramFailure("cancelled")
+    throw error
+  })
+}
+
+async function runLinuxProgram(runtime: Runtime, request: Program, signal: AbortSignal) {
   const namespace = /^pid:\[(\d+)\]$/.exec(await readlink("/proc/self/ns/pid"))?.[1]
   requireValid(namespace && process.getuid, "runtime_unavailable")
   await reclaimFileJobs("/dev/shm", namespace, process.getuid())
   const dir = await mkdtemp("/dev/shm/cmb-file-v1-" + namespace + "-" + process.pid + "-")
   try {
     await writeFile(join(dir, ".owner"), dir.slice("/dev/shm/".length), { flag: "wx" })
-    const inputs = request.inputs.map((v, i) => "in" + i + "." + v.format)
-    const outputs = request.outputs.map((v, i) => "out" + i + "." + v.format)
-    const job = {
-      source: request.source,
-      inputs: Object.fromEntries(request.inputs.map((v, i) => [v.as, "/" + inputs[i]])),
-      outputs: Object.fromEntries(request.outputs.map((v, i) => [v.key, "/" + outputs[i]]))
-    }
-    for (const [i, file] of inputs.entries())
-      await writeFile(join(dir, file), request.inputs[i].bytes)
-    for (const file of outputs) await writeFile(join(dir, file), "")
-    await writeFile(join(dir, "job"), JSON.stringify(job))
-    await writeFile(join(dir, "report"), "null")
-    await launch(runtime, dir, inputs, outputs, false, signal)
-    async function collect(name: string, max: number) {
-      const path = join(dir, name)
-      const stat = await fsp.lstat(path)
-      requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
-      requireValid(stat.size <= max, "limit_exceeded")
-      return readFile(path)
-    }
-    const data = await collect("report", 65536)
-    let report: unknown
-    try {
-      report = JSON.parse(data.toString("utf8"))
-      JSON.stringify(report)
-    } catch {
-      throw new ProgramFailure("verification_failed")
-    }
-    const artifacts: { key: string; format: string; bytes: Buffer }[] = []
-    for (const [i, file] of outputs.entries()) {
-      artifacts.push({ ...request.outputs[i], bytes: await collect(file, 8 * mib) })
-    }
-    if (outputs.length) {
-      await writeFile(join(dir, "job"), JSON.stringify({ outputs: job.outputs }))
-      await launch(runtime, dir, [], outputs, true, signal)
-      for (const [i, file] of outputs.entries()) {
-        requireValid(artifacts[i].bytes.equals(await collect(file, 8 * mib)), "verification_failed")
-      }
-    }
-    requireValid(!signal.aborted, "cancelled")
-    return { report, artifacts }
+    return await runPreparedProgram(runtime, request, signal, dir, launch, (name) => "/" + name)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+export type Launcher = typeof launch
+export async function runPreparedProgram(
+  runtime: Runtime,
+  request: Program,
+  signal: AbortSignal,
+  dir: string,
+  launch: Launcher,
+  absolutePath: (name: string) => string
+) {
+  const inputs = request.inputs.map((v, i) => "in" + i + "." + v.format)
+  const outputs = request.outputs.map((v, i) => "out" + i + "." + v.format)
+  const job = {
+    source: request.source,
+    inputs: Object.fromEntries(request.inputs.map((v, i) => [v.as, absolutePath(inputs[i])])),
+    outputs: Object.fromEntries(request.outputs.map((v, i) => [v.key, absolutePath(outputs[i])]))
+  }
+  for (const [i, file] of inputs.entries())
+    await writeFile(join(dir, file), request.inputs[i].bytes)
+  for (const file of outputs) await writeFile(join(dir, file), "")
+  await writeFile(join(dir, "job"), JSON.stringify(job))
+  await writeFile(join(dir, "report"), "null")
+  await launch(runtime, dir, inputs, outputs, false, signal)
+  async function collect(name: string, max: number) {
+    const path = join(dir, name)
+    const stat = await fsp.lstat(path)
+    requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
+    requireValid(stat.size <= max, "limit_exceeded")
+    return readFile(path)
+  }
+  const data = await collect("report", 65536)
+  let report: unknown
+  try {
+    report = JSON.parse(data.toString("utf8"))
+    JSON.stringify(report)
+  } catch {
+    throw new ProgramFailure("verification_failed")
+  }
+  const artifacts: { key: string; format: string; bytes: Buffer }[] = []
+  for (const [i, file] of outputs.entries()) {
+    artifacts.push({ ...request.outputs[i], bytes: await collect(file, 8 * mib) })
+  }
+  if (outputs.length) {
+    await writeFile(join(dir, "job"), JSON.stringify({ outputs: job.outputs }))
+    await launch(runtime, dir, [], outputs, true, signal)
+    for (const [i, file] of outputs.entries()) {
+      requireValid(artifacts[i].bytes.equals(await collect(file, 8 * mib)), "verification_failed")
+    }
+  }
+  requireValid(!signal.aborted, "cancelled")
+  return { report, artifacts }
 }

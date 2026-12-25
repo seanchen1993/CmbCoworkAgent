@@ -1,6 +1,6 @@
-import { constants, linkSync } from "node:fs"
-import { open, unlink, lstat, mkdtemp, rmdir } from "node:fs/promises"
-import { dirname, extname, join } from "node:path"
+import { constants } from "node:fs"
+import { open, lstat } from "node:fs/promises"
+import { extname } from "node:path"
 import type { Material } from "./session"
 
 export async function readSelection(paths: string[], check: () => void): Promise<Material[]> {
@@ -33,27 +33,4 @@ export async function readSelection(paths: string[], check: () => void): Promise
   }
   check()
   return items
-}
-
-// Atomic no-replace publish on a local Linux filesystem. Link is the commit
-// point. Cleanup never removes a user's destination, including after failure.
-export async function publish(path: string, item: Material, check: () => void) {
-  if (extname(path).slice(1).toLowerCase() !== item.format) throw Error("format")
-  check()
-  const dir = await mkdtemp(join(dirname(path), ".cmb-file-"))
-  const stage = join(dir, "result")
-  try {
-    const fd = await open(stage, "wx", 0o600)
-    try {
-      await fd.writeFile(item.bytes)
-      await fd.sync()
-    } finally {
-      await fd.close()
-    }
-    check()
-    linkSync(stage, path)
-  } finally {
-    await unlink(stage).catch(() => {})
-    await rmdir(dir).catch(() => {})
-  }
 }

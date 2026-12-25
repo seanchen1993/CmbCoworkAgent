@@ -1,13 +1,19 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const assert = require("node:assert/strict")
 const childProcess = require("node:child_process")
-const { createHash } = require("node:crypto")
+const { createHash, createPublicKey, createPrivateKey, sign, verify } = require("node:crypto")
 const fs = require("node:fs")
 const path = require("node:path")
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex")
 const readJSON = (name) => JSON.parse(fs.readFileSync(name, "utf8"))
 const modules = (packages) => Object.fromEntries(Object.values(packages))
+
+function targetLock(dir, target) {
+  const lock = readJSON(path.join(dir, "lock.json"))
+  if (target === "darwin-arm64") Object.assign(lock.b, lock[target])
+  return lock
+}
 
 function inventory(root, blocked) {
   const files = new Map()
@@ -44,10 +50,12 @@ function inventory(root, blocked) {
 
 // Only execute the approved input during explicit preparation, never in afterPack.
 const probe = String.raw`
-import importlib, importlib.metadata, json, pathlib, platform, site, sys, zipfile
-base, arch, extra, output = sys.argv[1:]
+import importlib, importlib.metadata, json, pathlib, platform, site, sys
+base, arch, extra, packages = sys.argv[1:]
 base = pathlib.Path(base).resolve()
-lock = json.load(open(base.parent / "lock.json", encoding="utf-8"))
+lock = json.loads(packages)
+if getattr(sys, "abiflags", ""):
+    raise RuntimeError("Expected standard CPython ABI")
 if platform.python_implementation() != "CPython" or platform.python_version() != lock["python"]:
     raise RuntimeError("Expected CPython " + lock["python"])
 if platform.machine().lower() not in {"x64": ("amd64", "x86_64"), "arm64": ("arm64", "aarch64")}[arch] or sys.maxsize < 2**32:
@@ -67,108 +75,259 @@ if extra:
     folder = pathlib.Path(extra).resolve()
     sys.path.append(str(folder))
     check("c", folder)
-    with zipfile.ZipFile(output, "x", zipfile.ZIP_DEFLATED) as archive:
-        for p in sorted(folder.rglob("*")):
-            if p.is_file():
-                archive.write(p, p.relative_to(folder).as_posix())
 `
 
-function prepare(dir, source, python, extra, url) {
-  assert(
-    source && python && !!extra === !!url,
-    "Usage: npm run prepare:file-runtime -- B_DIR RELATIVE_PYTHON [C_DIR HTTPS_URL]"
-  )
-  const lock = readJSON(path.join(dir, "lock.json"))
-  let cFiles
-  if (url) {
-    const parsed = new URL(url)
-    assert(parsed.protocol === "https:" && !parsed.username && !parsed.password, "Expected HTTPS")
-    cFiles = inventory(
-      extra,
-      new Set([
-        "filekit",
-        "sitecustomize",
-        "usercustomize",
-        ...Object.keys(modules(lock.b)).map((name) => name.toLowerCase())
-      ])
-    )
+function signMachO(root, files, identity) {
+  for (const name of Object.keys(files)) {
+    const file = path.join(root, name)
+    const magic = fs.readFileSync(file).subarray(0, 4).toString("hex")
+    if (!["cffaedfe", "cefaedfe", "cafebabe", "cafebabf", "feedface", "feedfacf"].includes(magic))
+      continue
+    const args = identity === "-" ? [] : ["--timestamp", "--options", "runtime"]
+    childProcess.execFileSync("/usr/bin/codesign", ["--force", "--sign", identity, ...args, file])
+    childProcess.execFileSync("/usr/bin/codesign", ["--verify", "--strict", file])
+    files[name] = sha(fs.readFileSync(file))
   }
-  const stage = path.join(dir, "stage")
-  const zip = path.join(dir, "c.zip")
-  python = python.replaceAll("\\", "/")
-  const files = inventory(source)
-  assert(Object.hasOwn(files, python) && !Object.hasOwn(files, "manifest.json"), "Invalid B layout")
+}
+
+function prepare(dir, source, python, extra, options = {}) {
   assert(
-    !fs.existsSync(stage) && !fs.existsSync(zip),
-    "Move previous stage and c.zip before preparing"
+    source && python && extra,
+    "Usage: npm run prepare:file-runtime -- B_DIR RELATIVE_PYTHON C_DIR"
   )
+  const lock = targetLock(dir, process.platform + "-" + process.arch)
+  const cFiles = inventory(
+    extra,
+    new Set([
+      "filekit",
+      "sitecustomize",
+      "usercustomize",
+      ...Object.keys(modules(lock.b)).map((name) => name.toLowerCase())
+    ])
+  )
+  const stage = path.join(dir, "stage")
+  python = python.replaceAll("\\", "/")
+  assert(!fs.existsSync(path.join(source, "extra")), "Reserved B directory: extra")
+  const files = inventory(source)
+  assert(
+    Object.hasOwn(files, python) &&
+      !Object.keys(files).some((name) => /^manifest\.(json|sig)$/i.test(name)),
+    "Invalid B layout"
+  )
+  assert(!fs.existsSync(stage), "Move previous stage before preparing")
   fs.mkdirSync(stage)
   try {
     fs.cpSync(source, stage, { recursive: true })
     childProcess.execFileSync(
       path.join(stage, python),
-      ["-I", "-B", "-S", "-c", probe, stage, process.arch, extra || "", zip],
+      ["-I", "-B", "-S", "-c", probe, stage, process.arch, extra, JSON.stringify(lock)],
       { stdio: "inherit" }
     )
     assert.deepEqual(inventory(stage), files, "Python changed staged files")
     const manifest = {
-      schema: 1,
+      schema: 2,
+      abi: "cp" + lock.python.split(".").slice(0, 2).join(""),
       target: process.platform + "-" + process.arch,
       python,
       files,
       modules: modules(lock.b)
     }
-    if (extra) {
-      assert(fs.statSync(zip).size <= 256 * 1024 ** 2, "C zip exceeds 256 MiB")
-      assert.deepEqual(inventory(extra), cFiles, "Python changed C files")
-      manifest.c = {
-        url,
-        sha256: sha(fs.readFileSync(zip)),
-        modules: modules(lock.c),
-        files: cFiles
-      }
+    fs.cpSync(extra, path.join(stage, "extra"), { recursive: true })
+    assert.deepEqual(inventory(path.join(stage, "extra")), cFiles)
+    if (options.signer) manifest.signer = options.signer
+    if (options.development) manifest.development = true
+    if (options.macIdentity) {
+      signMachO(stage, files, options.macIdentity)
+      signMachO(path.join(stage, "extra"), cFiles, options.macIdentity)
     }
+    manifest.c = { modules: modules(lock.c), files: cFiles }
     manifest.id = sha(JSON.stringify([lock.python, manifest]))
     const raw = JSON.stringify(manifest, null, 2)
     fs.writeFileSync(path.join(stage, "manifest.json"), raw)
     return { target: manifest.target, fileRuntimeSha256: sha(raw) }
   } catch (error) {
     fs.rmSync(stage, { recursive: true, force: true })
-    if (extra) fs.rmSync(zip, { force: true })
+
     throw error
   }
 }
 
-function verifyRuntime(dir, destination, target, required) {
+function mergedFiles(manifest) {
+  return {
+    ...manifest.files,
+    ...Object.fromEntries(
+      Object.entries(manifest.c.files).map(([name, hash]) => ["extra/" + name, hash])
+    )
+  }
+}
+
+// Run in an isolated signing job. Never expose a private key to the probe or packager.
+function signRuntime(dir, pem) {
+  const key = createPrivateKey(pem)
+  assert.equal(key.asymmetricKeyType, "ed25519")
+  const stage = path.join(dir, "stage")
+  const raw = fs.readFileSync(path.join(stage, "manifest.json"))
+  const manifest = JSON.parse(raw)
+  assert.deepEqual(inventory(stage), { ...mergedFiles(manifest), "manifest.json": sha(raw) })
+  fs.writeFileSync(path.join(stage, "manifest.sig"), sign(null, raw, key), { flag: "wx" })
+}
+
+function publicKey(dir = path.resolve("resources/file-runtime")) {
+  const pem = fs.readFileSync(
+    process.env.CMB_FILE_RUNTIME_PUBLIC_KEY || path.join(dir, "runtime-public.pem"),
+    "utf8"
+  )
+  assert(pem.startsWith("-----BEGIN PUBLIC KEY-----"), "Expected public key PEM")
+  const key = createPublicKey(pem)
+  assert.equal(key.asymmetricKeyType, "ed25519")
+  return key.export({ format: "pem", type: "spki" })
+}
+
+function runtimeRequired() {
+  return (
+    process.env.CMB_REQUIRE_FILE_RUNTIME === "1" ||
+    process.env.CMB_ALLOW_MISSING_FILE_RUNTIME !== "1"
+  )
+}
+
+function verifyRuntime(dir, destination, target, required, allowCopy = true) {
   const source = path.join(dir, "stage", "manifest.json")
   if (!required && !fs.existsSync(path.dirname(source)) && !fs.existsSync(destination)) return
-  const lock = readJSON(path.join(dir, "lock.json"))
-  const { id, ...manifest } = readJSON(source)
-  assert.equal(manifest.schema, 1)
+  const lock = targetLock(dir, target)
+  const raw = fs.readFileSync(source)
+  const signature = fs.readFileSync(path.join(dir, "stage", "manifest.sig"))
+  assert(verify(null, raw, publicKey(dir), signature), "Invalid runtime signature")
+  const { id, ...manifest } = JSON.parse(raw)
+  if (process.env.CI || process.env.CMB_REQUIRE_FILE_RUNTIME === "1")
+    assert(!manifest.development, "Development runtime is not a release artifact")
+  assert.equal(manifest.schema, 2)
+  assert.equal(manifest.abi, "cp" + lock.python.split(".").slice(0, 2).join(""))
   assert.equal(manifest.target, target, "Wrong file runtime target")
   assert.equal(id, sha(JSON.stringify([lock.python, manifest])), "Invalid file runtime ID")
   assert.deepEqual(manifest.modules, modules(lock.b))
-  if (manifest.c) assert.deepEqual(manifest.c.modules, modules(lock.c))
+  assert.deepEqual(manifest.c.modules, modules(lock.c))
   assert(Object.hasOwn(manifest.files, manifest.python))
   // Copy approved, pre-signed binaries after extraResources transformations.
   // Re-signing the interpreter here would invalidate the digest embedded in ASAR.
-  if (!fs.existsSync(destination)) fs.cpSync(path.dirname(source), destination, { recursive: true })
-  const fileRuntimeSha256 = sha(fs.readFileSync(source))
+  if (allowCopy && !fs.existsSync(destination))
+    fs.cpSync(path.dirname(source), destination, { recursive: true })
+  const fileRuntimeSha256 = sha(raw)
   assert.deepEqual(
     inventory(destination),
     {
-      ...manifest.files,
-      "manifest.json": fileRuntimeSha256
+      ...mergedFiles(manifest),
+      "manifest.json": fileRuntimeSha256,
+      "manifest.sig": sha(signature)
     },
     "Packaged runtime differs from staged inventory"
   )
   return { target, fileRuntimeSha256 }
 }
 
+function provision(dir, options) {
+  assert(!fs.existsSync(path.join(dir, "stage")), "Move previous stage before preparing")
+  const temp = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "cmb-provision-"))
+  try {
+    const base = path.join(temp, "B")
+    const extra = path.join(temp, "C")
+    const python = require("./file-runtime-python.cjs").preparePython(base)
+    for (const [group, target] of [
+      ["b", path.join(base, "vendor")],
+      ["c", extra]
+    ]) {
+      childProcess.execFileSync(
+        path.join(base, python),
+        [
+          "-I",
+          "-B",
+          path.join(__dirname, "file-runtime-wheels.py"),
+          group,
+          path.join(dir, group + ".txt"),
+          "--install",
+          target
+        ],
+        { stdio: "inherit", windowsHide: true }
+      )
+    }
+    return prepare(dir, base, python, extra, options)
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
+function bundle(dir, target, build = provision) {
+  // Never put a signing credential on the command line or pass it to subprocesses.
+  const pem = process.env.CMB_FILE_RUNTIME_SIGNING_KEY
+  delete process.env.CMB_FILE_RUNTIME_SIGNING_KEY
+  const production = !!process.env.CI || process.env.CMB_REQUIRE_FILE_RUNTIME === "1"
+  assert(!production || pem, "CMB_FILE_RUNTIME_SIGNING_KEY required for CI and release")
+  const key = pem ? createPrivateKey(pem) : undefined
+  if (key) assert.equal(key.asymmetricKeyType, "ed25519")
+  const stage = path.join(dir, "stage")
+  const publicPath = path.join(dir, "runtime-public.pem")
+  if (fs.existsSync(stage)) {
+    if (key)
+      assert.equal(
+        publicKey(dir),
+        createPublicKey(key).export({ format: "pem", type: "spki" }),
+        "Wrong runtime signing identity"
+      )
+    return verifyRuntime(dir, stage, target, true, false)
+  }
+  assert(
+    target === process.platform + "-" + process.arch,
+    "Cross-build requires a signed stage from " + target
+  )
+  const macIdentity =
+    process.platform === "darwin"
+      ? process.env.CMB_FILE_RUNTIME_MAC_IDENTITY || (!production ? "-" : undefined)
+      : undefined
+  if (process.platform === "darwin")
+    assert(macIdentity, "Set CMB_FILE_RUNTIME_MAC_IDENTITY to the installed signing identity")
+  const privateKey = key || require("node:crypto").generateKeyPairSync("ed25519").privateKey
+  const pub = createPublicKey(privateKey).export({ type: "spki", format: "pem" })
+  if (process.env.CMB_FILE_RUNTIME_PUBLIC_KEY)
+    assert.equal(publicKey(dir), pub, "Wrong runtime verification key")
+  if (!key) console.warn("Local development runtime only. Do not distribute.")
+  build(dir, { development: !key, macIdentity, signer: sha(pub) })
+  try {
+    signRuntime(dir, privateKey.export({ type: "pkcs8", format: "pem" }))
+    fs.writeFileSync(publicPath, pub)
+    return verifyRuntime(dir, stage, target, true, false)
+  } catch (error) {
+    fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 })
+    throw error
+  }
+}
+
 if (require.main === module) {
+  if (process.argv[2] === "--bundle") {
+    console.log(
+      JSON.stringify(
+        bundle(
+          path.resolve("resources/file-runtime"),
+          process.argv[3] || process.platform + "-" + process.arch
+        )
+      )
+    )
+    return
+  }
+  delete process.env.CMB_FILE_RUNTIME_SIGNING_KEY
+  if (process.argv[2] === "--sign")
+    return signRuntime(path.resolve("resources/file-runtime"), fs.readFileSync(0))
   // The external channel publisher must use each artifact's own digest for asar
   // and platforms[platform].full, including intermediate full packages.
-  const release = prepare(path.resolve("resources/file-runtime"), ...process.argv.slice(2))
+  const dir = path.resolve("resources/file-runtime")
+  const release =
+    process.argv.length === 2 ? provision(dir) : prepare(dir, ...process.argv.slice(2))
   console.log(JSON.stringify(release))
 }
-module.exports = { inventory, prepare, verifyRuntime }
+module.exports = {
+  bundle,
+  inventory,
+  prepare,
+  signRuntime,
+  publicKey,
+  runtimeRequired,
+  verifyRuntime
+}

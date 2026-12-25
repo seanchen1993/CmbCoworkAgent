@@ -1,3 +1,4 @@
+import { installedRuntimeIntact } from "./update-chain"
 import { beginRuntimeUpdate, runtimeUpdateFailed } from "../file-runtime/lifecycle"
 import { updaterLog } from "./logger"
 import { ipcMain, BrowserWindow } from "electron"
@@ -290,7 +291,10 @@ export function registerUpdaterHandlers(): void {
         downloadedFilePath
       })
       if (lastCheckResult.updateType === "asar") {
-        installAsarUpdate(downloadedFilePath, lastCheckResult.version)
+        const payload = lastCheckResult
+        if (!(await installedRuntimeIntact()) || payload !== lastCheckResult || !downloadedFilePath)
+          throw new Error("Runtime or update changed, please recheck for updates")
+        installAsarUpdate(downloadedFilePath, payload.version)
       } else {
         await installFullUpdate(
           downloadedFilePath,
@@ -298,7 +302,8 @@ export function registerUpdaterHandlers(): void {
           lastCheckResult.targetVersion,
           lastCheckResult.channel,
           lastCheckResult.minVersion,
-          lastCheckResult.downloadSha256
+          lastCheckResult.downloadSha256,
+          lastCheckResult.fileRuntimeSha256
         )
       }
     } catch (err) {
@@ -332,7 +337,7 @@ export function registerUpdaterHandlers(): void {
     const source = lastUpdateSource ?? getActiveUpdateSource()
     beginRuntimeUpdate()
     try {
-      await rollbackToPrevious(source.baseUrl)
+      await rollbackToPrevious(source.baseUrl, source.manifestFile)
     } catch (error) {
       runtimeUpdateFailed()
       throw error

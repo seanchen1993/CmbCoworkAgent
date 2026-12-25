@@ -1051,6 +1051,8 @@ export function prepareStandardThreadRuntimeFactory(
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
+      fileTurn: callerOptions.fileTurn?.source === input.source && callerOptions.fileTurn.threadId === callerOptions.threadId &&
+        !callerOptions.selectedTurnId && callerOptions.fileTurn.modelId === modelId ? callerOptions.fileTurn : undefined,
       // A host-provided document grant cannot cross transport or thread boundaries.
       inlineDocuments: callerOptions.inlineDocuments?.source === input.source &&
         callerOptions.inlineDocuments.threadId === callerOptions.threadId &&

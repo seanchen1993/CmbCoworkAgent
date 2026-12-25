@@ -106,6 +106,9 @@ const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minify
 export default defineConfig(({ command }) => ({
   main: {
     define: {
+      __CMB_RUNTIME_PUBLIC_KEY__: JSON.stringify(
+        existsSync(runtimeManifest) ? requireDependency("./scripts/file-runtime.cjs").publicKey() : ""
+      ),
       __CMB_RUNTIME_SHA256__: JSON.stringify(
         existsSync(runtimeManifest)
           ? createHash("sha256").update(readFileSync(runtimeManifest)).digest("hex")

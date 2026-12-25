@@ -470,7 +470,7 @@ const electronAPI = {
     return () => ipcRenderer.removeListener(WINDOW_CLOSE_BEHAVIOR_CHANGED_CHANNEL, handler)
   },
   fileProgramAvailable: (): Promise<boolean> => ipcRenderer.invoke("file-runtime:available"),
-  fileProgram: (id: string, op: "cancel" | "select" | "generate" | "uninstall", model: string, prompt: string): Promise<string> =>
+  fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string): Promise<string> =>
     ipcRenderer.invoke("file-runtime:action", { id, op, model, prompt }),
   getStartupView: (): Promise<StartupView> =>
     ipcRenderer.invoke(STARTUP_VIEW_GET_CHANNEL) as Promise<StartupView>,

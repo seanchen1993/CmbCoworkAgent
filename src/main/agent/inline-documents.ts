@@ -46,7 +46,7 @@ const mixedTextSchema = tableTextSchema.extend({
 const imageSchema = z.strictObject({ position: number, figureId: number })
 const pdfImageSchema = z.strictObject({ position: number, figureId: number.optional(), page })
 type ReadArgs = Parameters<InlineDocuments["read"]>[0]
-type Receipt = Awaited<ReturnType<InlineDocuments["read"]>> & { marker: string }
+type Receipt = Awaited<ReturnType<InlineDocuments["read"]>> & { marker: string; position:number }
 const denied = "附件读取请求已失效，或超出当前授权范围。"
 
 /** A runtime-local capability. Only the main graph registers these tools.
@@ -162,7 +162,7 @@ export function bindInlineDocuments(
           : (/\.pdf$/i.test(file.name) ? "PDF 整页渲染候选 " : "文档内嵌图 ") + args.figureId
         text = `按需读取的${label}（${JSON.stringify(file.unscanned ? readableAttachmentName(file.name) : file.name)}，position=${file.position}）\n` + text
       }
-      receipts.set(id, { ...result, text, marker })
+      receipts.set(id, { ...result, text, marker,position:args.position })
       return marker
     } catch (error) {
       cancellation.throwIfAborted()
@@ -257,6 +257,7 @@ export function bindInlineDocuments(
       }))
     )
 
+  let listedPositions=new Set<number>()
   let sweep: Promise<string> | undefined
   async function review(inputBudget: number, remaining: number, run?: ReviewChapter) {
     if (!docs?.review) throw new Error(incompleteReview)
@@ -283,6 +284,10 @@ export function bindInlineDocuments(
 
   return {
     check,
+    programScope: () => ({
+      listed: new Set(listedPositions),
+      projections: [...receipts.values()].map(({position,text})=>({position,text}))
+    }),
     projectingImage: () => projectingImage.getStore() === true,
     hasPendingImage: (messages: BaseMessage[]) => {
       const latest = messages.findLastIndex((message) => AIMessage.isInstance(message))
@@ -300,6 +305,7 @@ export function bindInlineDocuments(
         wrapModelCall: async (request, handler) => {
           check()
           const visible = new Set(request.tools.map((tool) => tool.name))
+          listedPositions.clear()
           if (!visible.has(readText)) {
             if (docs.files.some(file => file.unscanned)) throw new Error(unavailableText)
             if (docs.fullReview) throw new Error(incompleteReview)
@@ -464,6 +470,7 @@ export function bindInlineDocuments(
             if (!present.has(id)) receipts.delete(id)
             else delete receipt.image
           }
+          listedPositions = new Set(listed.map(f=>f.position))
           issued.clear()
           if (AIMessage.isInstance(result)) {
             // The next request includes the model reply and all sibling tool

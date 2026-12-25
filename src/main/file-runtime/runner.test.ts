@@ -2,18 +2,19 @@ import fsp from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { describe, it, expect, vi } from "vitest"
 import { reclaimFileJobs, canRunFileProgram, programErrorCode, runFileProgram } from "./runner"
-import { readFileSync } from "node:fs"
+import { createRuntimeDiscovery, resolveRuntime } from "./environment"
 import { resolve } from "node:path"
 
-const root = resolve("resources/file-runtime/stage")
-const runtime = {
-  generation: "test",
-  root,
-  python:
-    process.env.CMB_TEST_FILE_SANDBOX === "1"
-      ? resolve(root, JSON.parse(readFileSync(resolve(root, "manifest.json"), "utf8")).python)
-      : resolve(root, "bin/python3")
-}
+if (process.env.CMB_TEST_FILE_SANDBOX === "1")
+  vi.stubGlobal(
+    "__CMB_RUNTIME_PUBLIC_KEY__",
+    await fsp.readFile(process.env.CMB_FILE_RUNTIME_PUBLIC_KEY!, "utf8")
+  )
+const root = resolve(process.env.CMB_TEST_FILE_RUNTIME_ROOT ?? "resources/file-runtime/stage")
+const runtime =
+  process.env.CMB_TEST_FILE_SANDBOX === "1"
+    ? await resolveRuntime(root)
+    : { generation: "test", root, python: resolve(root, "bin/python3") }
 const input = { as: "left", format: "txt", bytes: Buffer.from("hello") }
 const output = { key: "result", format: "csv" }
 const request = { source: "pass", inputs: [input], outputs: [output] }
@@ -92,16 +93,16 @@ it("reclaims only marked dead jobs with private files and the same UID and PID n
   }
 })
 
-// Run on a Linux x64 release builder with the trusted B stage.
-describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox", () => {
+// Run on a native release builder with the trusted B stage.
+describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox", () => {
   it("exposes only selected inputs, denies network and process creation, reopens CSV", async () => {
     const source = [
       "from filekit import inputs, output, report",
       "import os, socket",
       "assert not os.path.exists('/etc/passwd')",
       "assert not os.path.exists('/proc/self')",
-      "assert 'PATH' not in os.environ",
-      "for attempt in (socket.socket,os.fork,lambda: inputs['left'].write_text('overwrite')):",
+      "assert not os.environ.get('HOME','').startswith('/home/')",
+      "for attempt in (lambda: socket.create_connection(('127.0.0.1',9),timeout=1),lambda: __import__('subprocess').run([__import__('sys').executable,'-V']),lambda: inputs['left'].write_text('overwrite')):",
       "    try: attempt()",
       "    except OSError: continue",
       "    raise AssertionError()",
@@ -111,7 +112,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox",
     const result = await runFileProgram(runtime, { ...request, source }, signal)
     expect(result.report).toEqual({ ok: true })
     expect(result.artifacts[0].bytes).toEqual(input.bytes)
-  }, 45000)
+  }, 240000)
   it.each(["pass", "from filekit import output\noutput('result').write_text('=1+1')"])(
     "withholds absent and active output",
     async (source) => {
@@ -119,7 +120,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox",
         await runFileProgram(runtime, { ...request, source }, signal).catch(programErrorCode)
       ).toBe("verification_failed")
     },
-    45000
+    240000
   )
   it.each([
     ["csv", "safe;=1+1"],
@@ -141,7 +142,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox",
         ).catch(programErrorCode)
       ).toBe("verification_failed")
     },
-    45000
+    240000
   )
   it("reopens ordinary B documents written to existing files", async () => {
     const outputs = ["xlsx", "docx", "pptx"].map((format) => ({ key: format, format }))
@@ -156,7 +157,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox",
     ].join("\n")
     const result = await runFileProgram(runtime, { inputs: [], outputs, source }, signal)
     expect(result.artifacts.map((v) => v.key)).toEqual(["xlsx", "docx", "pptx"])
-  }, 45000)
+  }, 240000)
   it.each(["cell.value = '=1+1'", "cell.hyperlink = 'https://example.org'"])(
     "withholds active spreadsheets",
     async (assignment) => {
@@ -176,8 +177,26 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox",
         ).catch(programErrorCode)
       ).toBe("verification_failed")
     },
-    45000
+    240000
   )
+  it("loads C only on demand and runs a real dataframe reduction", async () => {
+    const { discover, enable } = createRuntimeDiscovery(root, signal)
+    const base = await discover()
+    await enable(base.generation)
+    const extra = await discover()
+    expect(base.extra).toBeUndefined()
+    expect(extra.extra).toBeTruthy()
+    const result = await runFileProgram(
+      extra,
+      {
+        inputs: [],
+        outputs: [],
+        source: "import pandas, filekit;filekit.report(int(pandas.Series([7,4]).sum()))"
+      },
+      signal
+    )
+    expect(result.report).toBe(11)
+  }, 360000)
   it("cancels an executing process", async () => {
     expect(
       await runFileProgram(

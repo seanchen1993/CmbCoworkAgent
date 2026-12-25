@@ -23,6 +23,7 @@ export function isSameStagingPayload(
     next.targetVersion === prev.targetVersion &&
     next.updateType === prev.updateType &&
     next.downloadFile === prev.downloadFile &&
+    next.fileRuntimeSha256 === prev.fileRuntimeSha256 &&
     next.downloadSha256 === prev.downloadSha256 &&
     next.downloadSize === prev.downloadSize &&
     isSameRollback(prev.rollback, next.rollback)
@@ -41,7 +42,10 @@ function isSameRollback(
 ): boolean {
   if (a === undefined && b === undefined) return true
   if (a === undefined || b === undefined) return false
-  return a.version === b.version && a.file === b.file && a.sha256 === b.sha256
+  return (
+    a.version === b.version && a.file === b.file && a.sha256 === b.sha256 &&
+    a.fileRuntimeSha256 === b.fileRuntimeSha256
+  )
 }
 
 export interface StagingDecisionInput {

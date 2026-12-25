@@ -99,16 +99,18 @@
     "predist": "npm run clean:win-code-exe",
     "predist:win": "npm run clean:win-code-exe",
     "prepare:task-commit-git": "node scripts/prepare-task-commit-git.mjs",
+    "bundle:file-runtime": "node scripts/file-runtime.cjs --bundle",
+    "sign:file-runtime": "node scripts/file-runtime.cjs --sign",
     "prepare:file-runtime": "node scripts/file-runtime.cjs",
     "predist:mac": "npm run clean:win-code-exe",
-    "dist": "npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
-    "dist:win": "npm run build && electron-builder --win",
-    "dist:win:local": "node scripts/build-win-local.mjs",
-    "dist:mac": "npm run build && npm run package:mac",
+    "dist": "npm run bundle:file-runtime && npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
+    "dist:win": "npm run bundle:file-runtime -- win32-x64 && npm run build && electron-builder --win",
+    "dist:win:local": "npm run bundle:file-runtime -- win32-x64 && node scripts/build-win-local.mjs",
+    "dist:mac": "npm run bundle:file-runtime -- darwin-arm64 && npm run build && npm run package:mac",
     "package:mac": "node scripts/with-macos-deployment-target.mjs electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
-    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/file-runtime.test.mjs",
+    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/file-runtime.test.mjs scripts/file-runtime-python.test.mjs",
     "test:mac-package": "node scripts/smoke-macos-package.mjs",
-    "dist:linux": "npm run build && electron-builder --linux --x64 --publish=never",
+    "dist:linux": "npm run bundle:file-runtime -- linux-x64 && npm run build && electron-builder --linux --x64 --publish=never",
     "server:cache": "node scripts/server-cache.js",
     "postinstall": "node scripts/with-macos-deployment-target.mjs electron-rebuild -f -w node-pty",
     "env:filter:setup": "node scripts/setup-env-filter.mjs",
@@ -120,6 +122,7 @@
   },
   "build": {
     "appId": "com.cmbdevclaw.com",
+    "afterSign": "scripts/after-sign.js",
     "afterPack": "scripts/after-pack.js",
     "productName": "CMBDevClaw",
     "directories": {
@@ -160,6 +163,22 @@
     "win": {
       "target": "nsis",
       "icon": "build/icon.ico"
+    },
+    "deb": {
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "libc6 >= 2.28",
+        "bubblewrap >= 0.6.2",
+        "libseccomp2"
+      ]
     },
     "linux": {
       "icon": "build/icon.png",

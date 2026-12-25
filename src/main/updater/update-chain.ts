@@ -5,6 +5,7 @@ import { getUpdatesDir } from "./downloader"
 import type { UpdateMarker } from "./update-marker"
 
 export interface PendingUpdateChain {
+  fileRuntimeSha256?: string
   intermediateVersion: string
   targetVersion: string
   channel: "stable" | "staging"
@@ -23,6 +24,8 @@ function isNonEmptyString(value: unknown): value is string {
 export function parsePendingUpdateChain(value: unknown): PendingUpdateChain | null {
   if (!value || typeof value !== "object") return null
   const candidate = value as Partial<PendingUpdateChain>
+  if (candidate.fileRuntimeSha256 !== undefined && !validRuntimePin(candidate.fileRuntimeSha256))
+    return null
   if (!isNonEmptyString(candidate.intermediateVersion)) return null
   if (!isNonEmptyString(candidate.targetVersion)) return null
   if (candidate.channel !== "stable" && candidate.channel !== "staging") return null
@@ -82,3 +85,26 @@ export function readLegacyUpdateMarker(): UpdateMarker | null {
     return null
   }
 }
+
+export function validRuntimePin(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
+}
+
+export function compatibleRuntime(actual?: string, expected?: string) {
+  return actual === undefined
+    ? expected === undefined
+    : validRuntimePin(actual) && actual === expected
+}
+
+// Recheck actual files after an intermediate full install and before ASAR installation.
+export async function installedRuntimeIntact(): Promise<boolean> {
+  if (typeof __CMB_RUNTIME_SHA256__ !== "string" || !__CMB_RUNTIME_SHA256__) return true
+  try {
+    const { resolveRuntime } = await import("../file-runtime/environment")
+    const base = await resolveRuntime(join(process.resourcesPath, "file-runtime"))
+    return base.generation === __CMB_RUNTIME_SHA256__ && Object.hasOwn(base.available, "numpy")
+  } catch {
+    return false
+  }
+}
+declare const __CMB_RUNTIME_SHA256__: string

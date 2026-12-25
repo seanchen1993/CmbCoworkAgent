@@ -341,7 +341,7 @@ interface ElectronAPI {
   setWindowCloseBehavior: (behavior: WindowCloseBehavior) => Promise<WindowCloseBehavior>
   onWindowCloseBehaviorChanged: (callback: (behavior: WindowCloseBehavior) => void) => () => void
   fileProgramAvailable: () => Promise<boolean>
-  fileProgram: (id: string, op: "cancel" | "select" | "generate" | "uninstall", model: string, prompt: string) => Promise<string>
+  fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string) => Promise<string>
   getStartupView: () => Promise<StartupView>
   setStartupView: (view: StartupView) => Promise<StartupView>
   getGitChangeNoticeEnabled: () => Promise<boolean>

@@ -74,6 +74,8 @@ function stageSources(host) {
     copyFileSync(join(root, name), dest, constants.COPYFILE_FICLONE)
   }
   copyFileSync(join(root, ".env"), join(host, ".env"))
+  const pub="resources/file-runtime/runtime-public.pem"
+  if(existsSync(join(root,pub)))copyFileSync(join(root,pub),join(host,pub))
   const stage = "resources/file-runtime/stage"
   if (existsSync(join(root, stage))) cpSync(join(root, stage), join(host, stage), { recursive: true })
   run(host, process.execPath, ["scripts/env-crypt.mjs", "decrypt-file", ".env"])
@@ -212,6 +214,15 @@ async function build(work) {
   const output = join(runtime, "dist")
   const unpacked = join(output, "win-unpacked")
   verifyPackage(load, unpacked)
+  const verifier = load("./scripts/file-runtime.cjs")
+  const b = join(unpacked, "resources", "file-runtime")
+  if (verifier.verifyRuntime(join(runtime, "resources", "file-runtime"), b, target, verifier.runtimeRequired(), false)) {
+    const { files, python } = JSON.parse(readFileSync(join(b, "manifest.json"), "utf8"))
+    verifyX64(join(b, python))
+    for (const name of Object.keys(files)) {
+      if (/\.(dll|pyd)$/i.test(name)) verifyX64(join(b, name))
+    }
+  }
 
   console.log("[5/5] Creating and testing ZIP")
   const zip = join(output, name + ".zip")

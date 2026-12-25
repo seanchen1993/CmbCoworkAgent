@@ -856,3 +856,44 @@ it("describes an actual PDF page render without claiming an embedded picture cou
   expect(final).toContain("第 2 页（整页渲染）")
   expect(final).not.toContain("按需读取的文档内嵌图")
 }, 15000)
+
+it("routes a listed, read projection through the root file tool and removes the tool after approval", async () => {
+  const f = setup()
+  const reader = f.bind()!
+  const ipc = await import("../file-runtime/ipc")
+  const { fileProgramMiddleware } = await import("../file-runtime/graph")
+  const name = "load_workspace_dependencies"
+  const sent = mockResponses(
+    { name: readText, args: { position: 2, op: "structure" } },
+    { name, args: { positions: [2], start: true } }
+  )
+  const allowed = vi.spyOn(ipc, "runtimeAvailable").mockReturnValue(true)
+  const execute = vi.spyOn(ipc, "executeTask").mockImplementation(async (_win, _req, _valid, task) => {
+    if (!await task!.confirm("allow", task!.scope, task!.signal)) throw Error()
+    const [input] = await task!.inputs(task!.signal)
+    expect(input.format).toBe("json")
+    expect(Buffer.from(input.bytes).toString()).toContain("PRIVATE EXCERPT")
+    return "fixture-receipt"
+  })
+  try {
+    const model = getModelInstance(f.config, undefined, 1, "agent", "fixture", reader.check)
+    const program = fileProgramMiddleware({
+      model: f.config, check: reader.check, scope: reader.programScope, docs: f.documents,
+      turn: { owner: {webContents:{id:42},isDestroyed:()=>false} as never, threadId:"t",
+        modelId:f.config.ref, question:"count", source:"desktop", hasInputs:true, check:vi.fn() },
+      approve: async (req, _abort, owner) => {
+        expect(owner).toBe(42)
+        return {type:"approve", tool_call_id:req.id}
+      }
+    })
+    const state = await createAgent({ model, tools: [], middleware: [program, reader.middleware(16000)] })
+      .invoke({ messages: [new HumanMessage("count")] })
+    expect(execute).toHaveBeenCalledOnce()
+    expect(JSON.stringify(state.messages)).toContain("fixture-receipt")
+    expect(JSON.stringify(state.messages)).not.toContain("PRIVATE EXCERPT")
+    expect(sent.map(r => r.tools.some(t => t.function.name === name))).toEqual([true, true, false])
+  } finally {
+    execute.mockRestore()
+    allowed.mockRestore()
+  }
+})

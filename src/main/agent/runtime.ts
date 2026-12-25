@@ -2749,6 +2749,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onBotDispatchFeedback,
     chatImageMessageScope,
     chatImageBudget,
+    fileProgramMiddleware,
     inlineDocumentMiddleware,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
@@ -2767,6 +2768,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
     chatImageBudget?: ChatImageBudgetOptions
+    fileProgramMiddleware?: ReturnType<typeof createMiddleware>
     inlineDocumentMiddleware?: ReturnType<typeof createMiddleware>
     onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
     openingReplyReminder?: boolean
@@ -3703,6 +3705,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
       ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      ...(fileProgramMiddleware ? [fileProgramMiddleware] : []),
       ...(inlineDocumentMiddleware ? [inlineDocumentMiddleware] : []),
       // Last model wrapper: resends never re-enter the graph, preparation,
       // compaction, approval, or user-input middleware.
@@ -5438,6 +5441,7 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  fileTurn?: import("../file-runtime/graph").FileTurn
   inlineDocuments?: import("../desktop-reader/inline").InlineDocuments
   attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onAttachmentDeliveryAttempt?: () => void
@@ -5917,6 +5921,25 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     if (options.inlineDocuments.fullReview) throw new Error(incompleteReview)
     options.inlineDocuments.notice?.(unavailableText)
   }
+  const fileTurn = options.fileTurn
+  const fileProgram = fileTurn && fileTurn.modelId === customConfig.ref && fileTurn.threadId === threadId &&
+    !fileTurn.started && !sideConversationLifetime && !isCoordinatorMode && !managedExecution && !options.agentId &&
+    !options.selectedTurnId && !options.worktreeIsolation && !options.botSkillDispatch && !options.botResultReport &&
+    !options.botResultReview && !options.canvasContext && !options.filesystemAccess &&
+    !["load_workspace_dependencies","run_file_program"].some(name=>runtimeBlockedToolNames.has(name) ||
+      (options.allowedToolNames!==undefined && !options.allowedToolNames.includes(name))) &&
+    (process.platform!=="win32" || getWindowsSandboxMode()!=="readonly") &&
+    (inline ? options.inlineDocuments?.source===fileTurn.source : !fileTurn.hasInputs && !options.inlineDocuments && !options.attachmentDelivery) &&
+    (await import("../models/document-tools")).documentToolsFor(customConfig.ref)!=="none" &&
+    (await import("../file-runtime/ipc")).runtimeAvailable() ? fileTurn : undefined
+  const programFingerprint=fileProgram && attachmentRouteFingerprint(customConfig)
+  const validateProgram=(headers?:Headers)=>{
+    if(!fileProgram)return
+    fileProgram.check()
+    const current=getModelConfigByRef(customConfig.ref)
+    if(!current || current.ref!==customConfig.ref || attachmentRouteFingerprint(current)!==programFingerprint ||
+       (headers && attachmentRouteFingerprint(current,headers)!==programFingerprint))throw Error("文件任务接收端已改变")
+  }
   const activeImageScope = options.chatImageMessageScope
   const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
@@ -5928,7 +5951,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
   // The model ref alone survives edits to the endpoint and credentials.
-  const validateImageAccess = options.attachmentDelivery || inline ? (headers: Headers) => {
+  const validateImageAccess = options.attachmentDelivery || inline || fileProgram ? (headers: Headers) => {
+    validateProgram(headers)
     validateMedia?.()
     inline?.check(headers)
     if (!options.attachmentDelivery) return
@@ -5943,7 +5967,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       throw new Error("附件接收端发生变化，请重新确认")
   } : validateMedia
   // A restricted turn cannot continue the gateway's cached full-document session.
-  const modelSession = options.selectedTurnId || inline ? randomUUID() : threadId
+  const modelSession = options.selectedTurnId || inline || fileProgram ? randomUUID() : threadId
   // A chapter has its own isolated text-only request, but its receipt belongs
   // to this submission. Only the primary response acknowledges the whole turn.
   const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
@@ -5964,14 +5988,14 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         return result.content
       } : undefined
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
-    validateImageAccess, options.attachmentDelivery || inline ? {
+    validateImageAccess, options.attachmentDelivery || inline || fileProgram ? {
       mode: requestImageMode,
       projectingImage: inline?.projectingImage,
       previouslyConfirmed,
       ...receipt.primary
     } : undefined)
   // Compaction is never proof that the user's primary request was delivered.
-  const summaryGuard = options.attachmentDelivery || inline
+  const summaryGuard = options.attachmentDelivery || inline || fileProgram
     ? { mode: "text" as const, previouslyConfirmed: true } : undefined
   const contextCompactionModel = getModelInstance(
     customConfig,
@@ -6237,7 +6261,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const APPROVAL_TIMEOUT_MS: number | null = null
   const requestApproval = async (
     req: ApprovalRequest,
-    signal = options.abortSignal
+    signal = options.abortSignal,
+    desktopOwnerId?:number
   ): Promise<ApprovalDecision> => {
     // IPC fires immediately; the renderer owns the queue (pendingApprovals[]).
     // Multiple concurrent tool calls each register their own resolver here —
@@ -6322,10 +6347,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         // The runtime's own thread (subagent `__wf_…` for a workflow leaf), so
         // hasPendingWorkflowApproval can tell which workflow run is blocked.
         runtimeThreadId: threadId,
-        targetWebContentsIds: BrowserWindow.getAllWindows().map((w) => w.webContents.id)
+        targetWebContentsIds: desktopOwnerId === undefined ? BrowserWindow.getAllWindows().map((w) => w.webContents.id) : [desktopOwnerId]
       })
       approvalDecisionBroker.register({
-        request: req,
+        request: req, desktopOwnerId,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
         resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
@@ -6381,7 +6406,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         onHookResult
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
       for (const win of BrowserWindow.getAllWindows()) {
-        win.webContents.send(`approval:request:${approvalThreadId}`, req)
+        if(desktopOwnerId===undefined || win.webContents.id===desktopOwnerId) win.webContents.send(`approval:request:${approvalThreadId}`, req)
       }
     })
     if (!options.abortSignal?.aborted) {
@@ -8106,6 +8131,12 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     : combinedAgentsPrompt
 
   const inherited = getSideThreadContext(threadId)
+  const attachmentGuides=(inline || fileProgram) && mainSkillSources && sessionAllowedSkillNames?.length!==0
+    ? await loadAttachmentSkills(
+      options.inlineDocuments?.fullReview ? options.inlineDocuments.files :
+        options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
+      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,options.onSkillActivated)
+    : undefined
   const agent = createDeepAgent({
     middleware: [
       ...(traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : []),
@@ -8222,24 +8253,13 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
-    inlineDocumentMiddleware: inline?.middleware(
-      mainModelInputBudget,
-      reviewChapter,
-      mainSkillSources && options.inlineDocuments && sessionAllowedSkillNames?.length !== 0
-        ? await loadAttachmentSkills(
-            options.inlineDocuments.fullReview
-              ? options.inlineDocuments.files
-              : options.attachmentDelivery
-                ? options.inlineDocuments.files.filter((file) => !file.batch)
-                : [],
-            backend,
-            getSkillsDir(),
-            mainSkillSources,
-            allowedSkillRootDirs,
-            options.onSkillActivated
-          )
-        : undefined
-    ),
+    fileProgramMiddleware: fileProgram
+      ? (await import("../file-runtime/graph")).fileProgramMiddleware({
+          turn:fileProgram, docs:options.inlineDocuments, scope:inline?.programScope, skills:attachmentGuides,
+          signal:options.abortSignal, model:customConfig, check:validateProgram, approve:requestApproval
+        })
+      : undefined,
+    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget,reviewChapter,attachmentGuides),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,

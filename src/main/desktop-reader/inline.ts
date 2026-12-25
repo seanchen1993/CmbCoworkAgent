@@ -67,6 +67,8 @@ export interface InlineDocuments extends Omit<Input, "files"> {
     positions?: readonly number[],
     pageUnits?: number
   ): Promise<ReviewPage[]>
+  /** Host-only, after fresh whole-file consent. Never serialize this capability. */
+  authorizedOriginal?(position:number,signal:AbortSignal):Promise<Uint8Array>
   read(
     args: InlineRead, signal: AbortSignal, room?: number, limits?: ImageInputLimits
   ): Promise<{ text: string; image?: string }>
@@ -721,6 +723,18 @@ function openDirectory(input: Input): InlineDocuments {
     routeFingerprint,
     vision,
     files,
+    async authorizedOriginal(position,signal){
+      signal.throwIfAborted()
+      assertCurrent()
+      const index=files.findIndex(f=>f.position===position)
+      const file=files[index]
+      if(!file?.unscanned || file.size===undefined || file.size>32*1024*1024 || input.incompleteBatch || source!=="desktop") throw Error(invalid)
+      const bytes=await loaders[index](signal)
+      signal.throwIfAborted()
+      assertCurrent()
+      if(bytes.length!==file.size)throw Error(invalid)
+      return bytes
+    },
     read,
     review,
     incompleteBatch: input.incompleteBatch,

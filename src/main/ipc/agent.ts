@@ -9847,6 +9847,33 @@ export function registerAgentHandlers(
                 reviewQuestion: review ? question : undefined, notice: sendHookNotice } : undefined
             } else if (expectedReader) sendHookNotice(unavailableText)
           }
+          // Never infer "no inputs" from a failed or partial document binding.
+          let fileTurn: import("../file-runtime/graph").FileTurn | undefined
+          if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && !isManagedTransportWindow(window) &&
+              !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
+              !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay && !approvedImages.length &&
+              !request.chatImages?.length && question.trim() && question.length <= 8000 && effectiveModelId &&
+              !inlineDocuments?.incompleteBatch && !inlineDocuments?.fullReview && !clipped.some(file=>!file.inlineKey) &&
+              ((allowDesktopImages && originalUserRequest && !!runExecutionContext.validateChatDocument) ||
+                (runExecutionContext.source==="bot" && !!inlineDocuments && !!runExecutionContext.botDocumentQuestion))) {
+            const runtime = await import("../file-runtime/ipc")
+            const owner=runtime.runtimeAvailable() ? getChatWindow() : undefined
+            if(owner && owner===window && !owner.isDestroyed() && (inlineDocuments || (!attached &&
+                !request.attachmentInputs && !request.attachmentDelivery && !frozenAttachment && !expectedReader &&
+                !getDb().exec("SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1",[threadId])[0]?.values.length))) {
+              const frame=owner.webContents.mainFrame
+              const account=runtime.fileAccount()
+              fileTurn={owner,threadId,modelId:effectiveModelId,question,source:runExecutionContext.source==="bot"?"bot":"desktop",
+                hasInputs:attached||!!inlineDocuments,
+                check(){
+                  throwIfInvokeAborted()
+                  if(account!==runtime.fileAccount()||owner!==getChatWindow()||owner.isDestroyed()||owner.webContents.isDestroyed()||
+                     owner.webContents.mainFrame!==frame)throw Error("文件任务接收窗口已变更")
+                  runExecutionContext.validateChatDocument?.()
+                  inlineDocuments?.assertCurrent()
+                }}
+            }
+          }
           repetitionRun = desktopRepetitionRun(
             turnState.repetition, window, channel, threadId, runToken, abortController.signal,
             tracer, runGoalId, effectiveAgentMode
@@ -9863,7 +9890,7 @@ export function registerAgentHandlers(
               repetitionRun,
               threadId,
               attachmentDelivery: frozenAttachment,
-              inlineDocuments,
+              inlineDocuments, fileTurn,
               botHistory: {
                 currentId: runExecutionContext.source === "bot" ? userMessageId : undefined,
                 projections: botInputProjections

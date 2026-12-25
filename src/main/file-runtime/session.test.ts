@@ -6,8 +6,7 @@ const runtime = {
   python: "/private/bin",
   modules: { docx: "1" },
   available: { numpy: "2" },
-  extra: undefined,
-  cOrigin: "https://private.invalid"
+  extra: undefined as string | undefined
 }
 const source = "sensitive script"
 const args = { generation: "v1", source, inputs: [], outputs: [] }
@@ -35,7 +34,7 @@ function setup(...replies: unknown[]) {
     signal: new AbortController().signal,
     check: vi.fn(),
     skills: vi.fn(async () => ""),
-    grant: vi.fn(async () => false),
+    enable: vi.fn(async () => {}),
     deliver: vi.fn(async () => true),
     complete: vi.fn(async () => replies.shift()),
     run: vi.fn(async () => ({ report: 1, artifacts: [] as (typeof data & { key: string })[] }))
@@ -69,7 +68,7 @@ it("keeps the isolated protocol private, supports zero-input creation and iterat
     "private.invalid"
   ])
     expect(sent).not.toContain(s)
-  expect(sent).toContain("requires:C")
+  expect(host.enable).toHaveBeenCalledWith("v1")
 })
 it("only selects the granted inputs, in model order", async () => {
   const host = setup(
@@ -117,16 +116,25 @@ it("never replays a consumed tool id", async () => {
   await expect(processFiles(host, "p", [])).rejects.toThrow()
   expect(host.run).toHaveBeenCalledTimes(1)
 })
-it("does not retry denied C or accept custom URLs", async () => {
-  const pack = { pack: "C", generation: "v1" }
+it("only activates local C when its modules are requested, then rejects stale code", async () => {
   const host = setup(
-    ...[{ ...pack, url: "file:" }, pack, pack].map((p, i) =>
-      call("id" + i, p, "request_runtime_pack")
-    ),
+    call("one", { modules: ["docx"] }, "load_workspace_dependencies"),
+    call("two", { modules: ["numpy"] }, "load_workspace_dependencies"),
+    call("old", args),
     done
   )
+  host.enable.mockImplementation(async () => {
+    host.resolve.mockResolvedValue({
+      ...runtime,
+      generation: "v2",
+      extra: "/private/extra",
+      modules: { ...runtime.modules, ...runtime.available }
+    })
+  })
   await processFiles(host, "p", [])
-  expect(host.grant).toHaveBeenCalledTimes(1)
+  expect(host.enable).toHaveBeenCalledTimes(1)
+  expect(host.run).not.toHaveBeenCalled()
+  expect(JSON.stringify(host.complete.mock.calls)).not.toContain("/private")
 })
 it("drops the entire response when revoked mid-call or malformed", async () => {
   const bad = call("a", args)

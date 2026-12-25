@@ -18,6 +18,9 @@
     "cffi": ["cffi", "2.1.1"],
     "pycparser": ["pycparser", "3.12"]
   },
+  "darwin-arm64": {
+    "pypdfium2": ["pypdfium2", "5.11.0"]
+  },
   "c": {
     "pandas": ["pandas", "3.0.1"],
     "numpy": ["numpy", "2.3.5"],

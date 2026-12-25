@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import fs from "node:fs"
 import { test } from "node:test"
 import { createHash } from "node:crypto"
 import {
@@ -18,6 +19,8 @@ import canvasManifest from "./design-canvas-manifest.cjs"
 import { makeMachO, writeBundlePlist, writeBundleRuntime } from "./test-helpers/macos.mjs"
 
 const { Arch } = builder
+process.env.CMB_ALLOW_MISSING_FILE_RUNTIME = "1"
+delete process.env.CMB_REQUIRE_FILE_RUNTIME
 
 function fixture(t, platform = "darwin") {
   const root = mkdtempSync(join(tmpdir(), "after-pack-"))
@@ -66,14 +69,25 @@ function fixture(t, platform = "darwin") {
     electronPlatformName: platform,
     packager: { projectDir: root, appInfo: { productFilename: "CMBDevClaw" } }
   }
-  return { root, pty, put, native, rg, context, canvas, wasm }
+  // NTFS does not expose Unix execute bits. On Windows, observe the actual
+  // chmod calls as well as file existence. POSIX still checks the final mode.
+  const chmod = process.platform === "win32" ? t.mock.method(fs, "chmodSync") : undefined
+  const checkMode = (file, mode) => {
+    const stat = statSync(file)
+    if (!chmod) return assert.equal(stat.mode & 0o777, mode)
+    assert.ok(stat.isFile())
+    const calls = chmod.mock.calls.filter(call => call.arguments[0] === file)
+    if (mode === 0o644) assert.equal(calls.length, 0)
+    else assert.equal(calls.at(-1)?.arguments[1], mode)
+  }
+  return { root, pty, put, native, rg, context, canvas, wasm, checkMode }
 }
 
 test("makes ARM64 prebuilt helper and ripgrep executable", async (t) => {
   const f = fixture(t)
   const helper = f.native("prebuilds/darwin-arm64")
   await afterPack(f.context)
-  for (const binary of [helper, f.rg]) assert.equal(statSync(binary).mode & 0o777, 0o755)
+  for (const binary of [helper, f.rg]) f.checkMode(binary, 0o755)
 })
 
 test("repairs rebuilt, debug and prebuilt helpers before signing", async (t) => {
@@ -82,7 +96,7 @@ test("repairs rebuilt, debug and prebuilt helpers before signing", async (t) => 
     f.native(dir)
   )
   await afterPack(f.context)
-  for (const helper of helpers) assert.equal(statSync(helper).mode & 0o777, 0o755)
+  for (const helper of helpers) f.checkMode(helper, 0o755)
 })
 
 test("rejects a missing helper beside the module node-pty actually selects", async (t) => {
@@ -117,7 +131,7 @@ test("routes a Windows target to the task-commit Git installer", async (t) => {
   f.context.arch = -1
   await assert.rejects(afterPack(f.context), /No MinGit package/)
   assert.equal(existsSync(join(f.root, "CMBDevClaw")), false)
-  assert.equal(statSync(f.rg).mode & 0o777, 0o644)
+  f.checkMode(f.rg, 0o644)
 })
 
 for (const target of ["darwin", "win32", "linux"]) {

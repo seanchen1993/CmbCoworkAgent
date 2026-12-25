@@ -10,6 +10,7 @@ export type ApprovalDecisionSource =
 
 export interface ApprovalBrokerRegistration {
   request: ApprovalRequest
+  desktopOwnerId?: number
   threadId: string
   runtimeThreadId: string
   resolve: (decision: ApprovalDecision) => void
@@ -96,6 +97,9 @@ export class ApprovalDecisionBroker {
   }): ApprovalBrokerDecisionResult {
     const registration = this.pending.get(input.requestId)
     if (!registration) return { accepted: false, reasonCode: "APPROVAL_NOT_FOUND" }
+    if (registration.desktopOwnerId !== undefined && (input.source.kind !== "desktop" ||
+      registration.desktopOwnerId !== input.source.webContentsId))
+      return { accepted:false,reasonCode:"APPROVAL_NOT_FOUND" }
     const decision = input.decision
     if (!decision || !DESKTOP_DECISION_TYPES.has(decision.type)) {
       return { accepted: false, reasonCode: "APPROVAL_DECISION_INVALID" }

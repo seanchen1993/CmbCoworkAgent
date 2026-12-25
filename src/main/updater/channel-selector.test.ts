@@ -39,8 +39,14 @@ describe("selectChannelTarget — stable channel basics", () => {
     expect(selectChannelTarget(latest, "1.2.1", user, "linux")?.updateType).toBe("full")
     const full = { ...stableManifest.full!, version: "1.2.2" }
     expect(() => selectChannelTarget({ ...latest, full }, "1.2.1", user, "linux")).toThrow()
-    expect(selectChannelTarget({ ...latest, full: { ...full, fileRuntimeSha256: asar.fileRuntimeSha256 } },
-      "1.2.1", user, "linux")?.updateType).toBe("full")
+    expect(
+      selectChannelTarget(
+        { ...latest, full: { ...full, fileRuntimeSha256: asar.fileRuntimeSha256 } },
+        "1.2.1",
+        user,
+        "linux"
+      )?.updateType
+    ).toBe("full")
     vi.stubGlobal("__CMB_RUNTIME_SHA256__", asar.fileRuntimeSha256)
     try {
       expect(selectChannelTarget(latest, "1.2.1", user, "linux")?.updateType).toBe("asar")
@@ -51,22 +57,12 @@ describe("selectChannelTarget — stable channel basics", () => {
   })
 
   it("returns null when current is already at the stable version", () => {
-    const r = selectChannelTarget(
-      { ...stableManifest, version: "1.2.3" },
-      "1.2.3",
-      user,
-      "win32"
-    )
+    const r = selectChannelTarget({ ...stableManifest, version: "1.2.3" }, "1.2.3", user, "win32")
     expect(r).toBeNull()
   })
 
   it("returns stable update when newer", () => {
-    const r = selectChannelTarget(
-      { ...stableManifest, version: "1.2.4" },
-      "1.2.3",
-      user,
-      "win32"
-    )
+    const r = selectChannelTarget({ ...stableManifest, version: "1.2.4" }, "1.2.3", user, "win32")
     expect(r).not.toBeNull()
     expect(r!.channel).toBe("stable")
     expect(r!.version).toBe("1.2.4")
@@ -371,4 +367,38 @@ describe("selectChannelTarget — platform routing", () => {
     const lin = selectChannelTarget(latest, "1.2.3", user, "linux")
     expect(lin!.downloadFile).toBe("linux-full.deb")
   })
+})
+
+it("forces full when installed files or the persisted intermediate digest disagree", () => {
+  const pin = "a".repeat(64)
+  vi.stubGlobal("__CMB_RUNTIME_SHA256__", pin)
+  try {
+    const latest = {
+      ...stableManifest,
+      platforms: { linux: { asar: { ...stableManifest.asar!, fileRuntimeSha256: pin } } }
+    }
+    const pending = {
+      intermediateVersion: "1.2.1",
+      targetVersion: "1.2.3",
+      channel: "stable" as const,
+      minVersion: "1.2.1",
+      createdAt: "now",
+      fileRuntimeSha256: pin
+    }
+    const select = (fileRuntimeSha256: string, intact = true) =>
+      selectChannelTarget(
+        latest,
+        "1.2.1",
+        user,
+        "linux",
+        { ...pending, fileRuntimeSha256 },
+        "x64",
+        intact
+      )
+    expect(select(pin)).toMatchObject({ updateType: "asar", fileRuntimeSha256: pin })
+    expect(select("b".repeat(64))?.updateType).toBe("full")
+    expect(select(pin, false)?.updateType).toBe("full")
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

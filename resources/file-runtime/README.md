@@ -1,0 +1,24 @@
+# 文件运行时制备与签名
+
+Windows x64、Linux x64、macOS arm64 分别在对应平台运行 `npm run bundle:file-runtime`。该命令按 `scripts/file-runtime-python.cjs` 固定的发行版和 SHA256 校验独立 CPython，使用它自带的 pip 按 `b.txt` 和 `c.txt` 校验公开 wheel，离线安装并逐个检查模块版本和来源。B 位于 `stage/`，C 位于 `stage/extra/`。应用仅在请求 C 时将它复制到独立的执行目录并加入 Python 搜索路径。
+
+macOS arm64 的依赖按 macOS 12 选择。为兼容该系统，pypdfium2 单独锁定 5.11.0，哈希保存在 `darwin-arm64.txt` 中。Windows 和 Linux 使用 5.13.0。
+
+Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28 及以上、bubblewrap 0.6.2 及以上和 libseccomp2。运行时沿用附件按需读取开关 `CMB_ATTACHMENT_ON_DEMAND=1`。
+
+## 发布
+
+1. 仅在制备步骤注入 `CMB_FILE_RUNTIME_SIGNING_KEY`，值为多行 Ed25519 PKCS8 PEM。CI 和设置了 `CMB_REQUIRE_FILE_RUNTIME=1` 的构建需要该密钥。macOS 还要设置已安装的 `CMB_FILE_RUNTIME_MAC_IDENTITY`，内层 Mach-O 签名后才会生成最终摘要。开发镜像可用 `-` 做 ad-hoc 签名，禁止用于公证发行。
+2. 运行 `npm run bundle:file-runtime`。保存输出的 `fileRuntimeSha256` 以及 `stage/`、`runtime-public.pem`。已有制品仅在验证通过后复用。更换平台、依赖或密钥时先移走旧制品和公钥。
+3. 在没有私钥的后续步骤运行 `npm run build` 与对应平台的 electron-builder。Vite 嵌入清单 SHA256 和公钥。打包后检查应用、清单和实际文件，外层签名后复核。跨平台本地 Windows 构建需先从 Windows x64 制备作业复制相应制品和公钥。
+4. 发布器在每个平台的 `asar` 和 `full` 条目分别填写该制品的 `fileRuntimeSha256`。首次引入或改变运行时时同步提高 `minVersion`，使旧客户端走全量更新。中间全量包必须与后续 ASAR 使用相同摘要。
+
+本地无密钥运行 dist 系列命令会自动使用一次性密钥。此时清单带有 `development` 标记，禁止发布。若确需开发空包，直接调用 electron-builder 并显式设置 `CMB_ALLOW_MISSING_FILE_RUNTIME=1`。涉及生产的 CI 请保持默认强制检查。
+
+## 远程回退
+
+Windows 和 Linux 的远程 ASAR 回退按当前更新源查询，优先读取 `platforms[平台-架构].rollback`，其次读取平台配置和顶层 `rollback`。每项需提供版本、以 `.asar`、`.asar.gz`、`-asar` 或 `-asar.gz` 结尾的文件名、下载文件的 `sha256` 以及该 ASAR 对应的 `fileRuntimeSha256`。客户端在下载前核对运行时摘要并验证本地文件，下载后再次验证。仅双方均无运行时的旧版本允许省略运行时摘要。跨运行时版本回退须使用完整安装包或已有的本地完整备份。
+
+## 更新依赖
+
+在 `lock.json` 中更新版本，再用 `python scripts/file-runtime-wheels.py b NEW_B.txt` 和 `python scripts/file-runtime-wheels.py c NEW_C.txt` 取得指定版本公开 wheel 的哈希。核对来源与差异后替换对应的哈希清单。构建仅接受已列出的哈希，不会自动更新版本或回退到源码包。

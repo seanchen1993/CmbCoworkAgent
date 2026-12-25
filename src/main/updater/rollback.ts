@@ -22,13 +22,22 @@ import {
   isLegacyIntermediateFullCandidate,
   type UpdateMarker
 } from "./update-marker"
-import { clearPendingUpdateChain, writePendingUpdateChain } from "./update-chain"
+import {
+  clearPendingUpdateChain,
+  compatibleRuntime,
+  installedRuntimeIntact,
+  readPendingUpdateChain,
+  writePendingUpdateChain
+} from "./update-chain"
+
 import {
   checkMacAppUpdateStartup,
   hasMacAppBackup,
   markMacAppUpdateReady,
   rollbackMacAppUpdate
 } from "./macos-app-update"
+
+declare const __CMB_RUNTIME_SHA256__: string
 
 const ROLLBACK_ATTEMPT_MARKER_TTL_MS = 30 * 60 * 1000
 const FULL_BACKUP_CLEANUP_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000
@@ -205,7 +214,13 @@ export async function runStartupSelfCheck(): Promise<StartupCheckResult> {
         marker.minVersion &&
         canCompleteWithAsar(installedVersion, marker.releaseVersion, marker.minVersion)
       ) {
+        const pending = readPendingUpdateChain()
+        const sameChain =
+          pending?.intermediateVersion === installedVersion &&
+          pending.targetVersion === marker.releaseVersion &&
+          pending.channel === marker.channel
         writePendingUpdateChain({
+          fileRuntimeSha256: sameChain ? pending.fileRuntimeSha256 : undefined,
           intermediateVersion: installedVersion,
           targetVersion: marker.releaseVersion,
           channel: marker.channel,
@@ -1099,46 +1114,63 @@ function executeRollback(backupAsarPath: string): void {
  * Manually rollback to previous version.
  * Tries local backup first, then downloads from server if needed.
  */
-export async function rollbackToPrevious(baseUrl: string): Promise<void> {
+export async function rollbackToPrevious(baseUrl: string, manifestFile?: string): Promise<void> {
   if (process.platform === "darwin") return rollbackMacAppUpdate()
-  clearPendingUpdateChain()
   const backupPath = getBackupPath()
   const fullBackupDir = getFullBackupDir()
 
   if (hasFullBackup() && fullBackupBelongsToCurrentVersionOrUnknown()) {
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
+    clearPendingUpdateChain()
     executeFullRollback(fullBackupDir)
     return
   }
 
   if (existsSync(backupPath)) {
     updaterLog.log("[Updater] Rolling back using local backup:", backupPath)
+    clearPendingUpdateChain()
     executeRollback(backupPath)
     return
   }
 
   if (hasFullBackup()) {
     updaterLog.log("[Updater] Rolling back using local full backup:", fullBackupDir)
+    clearPendingUpdateChain()
     executeFullRollback(fullBackupDir)
     return
   }
 
   // No local backup - try to download from server
   updaterLog.log("[Updater] No local backup, checking server for rollback version...")
-  const latest = await fetchLatestJson(baseUrl)
+  const latest = await fetchLatestJson(baseUrl, manifestFile)
+  const rollback =
+    latest.platforms?.[process.platform + "-" + process.arch]?.rollback ??
+    latest.platforms?.[process.platform]?.rollback ??
+    latest.rollback
+  if (!rollback) throw new Error("服务器未提供回退版本信息")
+  if (
+    typeof rollback.version !== "string" || !rollback.version ||
+    typeof rollback.file !== "string" ||
+    !/^[^\\/:*?"<>|\p{Cc}]+[.-]asar(?:\.gz)?$/u.test(rollback.file) ||
+    typeof rollback.sha256 !== "string" ||
+    !/^[a-f0-9]{64}$/i.test(rollback.sha256)
+  ) throw new Error("服务器回退包信息无效")
 
-  if (!latest.rollback) {
-    throw new Error("服务器未提供回退版本信息")
-  }
+  const installed = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
+  if (
+    !compatibleRuntime(installed || undefined, rollback.fileRuntimeSha256) ||
+    !(await installedRuntimeIntact())
+  ) throw new Error("回退包与当前文件运行时不兼容，请使用完整安装包")
 
-  updaterLog.log(`[Updater] Downloading rollback version ${latest.rollback.version}...`)
+  updaterLog.log(`[Updater] Downloading rollback version ${rollback.version}...`)
   const downloadedPath = await downloadUpdate(
     baseUrl,
-    latest.rollback.file,
-    latest.rollback.sha256,
+    rollback.file,
+    rollback.sha256.toLowerCase(),
     0
   )
-
+  if (!(await installedRuntimeIntact())) throw new Error("文件运行时已变化，已取消回退")
+  clearPendingUpdateChain()
   executeRollback(downloadedPath)
 }
 

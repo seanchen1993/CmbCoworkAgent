@@ -14,14 +14,7 @@ module.exports = async function (context) {
         ? path.join(appOutDir, `${productName}.app`, "Contents", "Resources")
         : path.join(appOutDir, "resources")
     verifyDesignCanvasResources(resourcesDir)
-    const arch = typeof context?.arch === "number" ? require("builder-util").Arch[context.arch] : context?.arch
-    const release = require("./file-runtime.cjs").verifyRuntime(
-      path.resolve(context?.packager?.projectDir || process.cwd(), "resources/file-runtime"),
-      path.join(resourcesDir, "file-runtime"),
-      platform + "-" + (arch || process.arch),
-      process.env.CMB_REQUIRE_FILE_RUNTIME === "1"
-    )
-    if (release) console.log(JSON.stringify(release))
+    require("./after-sign.js").checkRuntime(context, true)
   }
   if (context?.electronPlatformName === "win32") {
     const { Arch } = require("builder-util")
