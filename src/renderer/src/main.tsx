@@ -1,3 +1,4 @@
+import "./lib/start-window-health"
 import "./lib/console-gate"
 import ReactDOM from "react-dom/client"
 import App from "./App"
@@ -14,7 +15,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <AppErrorBoundary>
       <App />
     </AppErrorBoundary>
-    <CloseToTrayDialog />
+    <AppErrorBoundary fallbackHidden>
+      <CloseToTrayDialog />
+    </AppErrorBoundary>
   </>
   // </React.StrictMode>
 )
