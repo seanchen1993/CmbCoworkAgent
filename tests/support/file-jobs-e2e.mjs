@@ -565,7 +565,7 @@ async function verifyJobLifetime({ page, app, workspacePath }) {
     return result.content
   }, retry), "replacement source")
   const bytes = { kind: "bytes", filename: "limit.txt", size: 1 }
-  await assert.rejects(() => reserve(bytes, { ...budget, bytes: 100 * 1024 * 1024 }), /额度|超过/)
+  await assert.rejects(() => reserve(bytes, { ...budget, bytes: 100 * 1024 * 1024 }), /附件原始大小合计超限.*100 MiB/)
   const oldWorkspace = await reserve({ kind: "workspace", filePath: "b-changing.txt" })
   await page.evaluate(({ scope, other }) => window.api.workspace.set(scope.threadId, other), { scope, other })
   await assert.rejects(() => page.evaluate(ticket => window.api.file.runJob(ticket), oldWorkspace), /变更|失效|工作区/)

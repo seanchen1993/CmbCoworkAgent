@@ -183,6 +183,22 @@ function publicKey(dir = path.resolve("resources/file-runtime")) {
   return key.export({ format: "pem", type: "spki" })
 }
 
+function developmentDispatch() {
+  return (
+    process.env.GITHUB_ACTIONS === "true" &&
+    process.env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+    process.env.GITHUB_REF?.startsWith("refs/heads/codex/") &&
+    process.env.CMB_REQUIRE_FILE_RUNTIME !== "1"
+  )
+}
+
+function requiresReleaseSignature() {
+  return (
+    process.env.CMB_REQUIRE_FILE_RUNTIME === "1" ||
+    (!!(process.env.CI || process.env.GITHUB_ACTIONS) && !developmentDispatch())
+  )
+}
+
 function runtimeRequired() {
   return (
     process.env.CMB_REQUIRE_FILE_RUNTIME === "1" ||
@@ -198,7 +214,7 @@ function verifyRuntime(dir, destination, target, required, allowCopy = true) {
   const signature = fs.readFileSync(path.join(dir, "stage", "manifest.sig"))
   assert(verify(null, raw, publicKey(dir), signature), "Invalid runtime signature")
   const { id, ...manifest } = JSON.parse(raw)
-  if (process.env.CI || process.env.CMB_REQUIRE_FILE_RUNTIME === "1")
+  if (requiresReleaseSignature())
     assert(!manifest.development, "Development runtime is not a release artifact")
   assert.equal(manifest.schema, 2)
   assert.equal(manifest.abi, "cp" + lock.python.split(".").slice(0, 2).join(""))
@@ -257,9 +273,9 @@ function provision(dir, options) {
 
 function bundle(dir, target, build = provision) {
   // Never put a signing credential on the command line or pass it to subprocesses.
-  const pem = process.env.CMB_FILE_RUNTIME_SIGNING_KEY
+  const pem = developmentDispatch() ? undefined : process.env.CMB_FILE_RUNTIME_SIGNING_KEY
   delete process.env.CMB_FILE_RUNTIME_SIGNING_KEY
-  const production = !!process.env.CI || process.env.CMB_REQUIRE_FILE_RUNTIME === "1"
+  const production = requiresReleaseSignature()
   assert(!production || pem, "CMB_FILE_RUNTIME_SIGNING_KEY required for CI and release")
   const key = pem ? createPrivateKey(pem) : undefined
   if (key) assert.equal(key.asymmetricKeyType, "ed25519")
@@ -288,7 +304,7 @@ function bundle(dir, target, build = provision) {
   const pub = createPublicKey(privateKey).export({ type: "spki", format: "pem" })
   if (process.env.CMB_FILE_RUNTIME_PUBLIC_KEY)
     assert.equal(publicKey(dir), pub, "Wrong runtime verification key")
-  if (!key) console.warn("Local development runtime only. Do not distribute.")
+  if (!key) console.warn("Development runtime only. Do not distribute.")
   build(dir, { development: !key, macIdentity, signer: sha(pub) })
   try {
     signRuntime(dir, privateKey.export({ type: "pkcs8", format: "pem" }))

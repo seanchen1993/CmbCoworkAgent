@@ -128,9 +128,12 @@ test("requires B by default and gives the strict flag precedence", () => {
   }
 })
 
-test("bundles offline inputs with isolated signing, reuses matching trees and refuses test keys in CI", (t) => {
+test("isolates signing, permits temporary keys only for manual codex builds in CI, and protects releases", (t) => {
   const keys = [
     "CI",
+    "GITHUB_ACTIONS",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_REF",
     "CMB_FILE_RUNTIME_SIGNING_KEY",
     "CMB_FILE_RUNTIME_PUBLIC_KEY",
     "CMB_REQUIRE_FILE_RUNTIME",
@@ -159,6 +162,33 @@ test("bundles offline inputs with isolated signing, reuses matching trees and re
     () => runtime.verifyRuntime(local.root, local.stage, target, true, false),
     /Development/
   )
+  process.env.GITHUB_ACTIONS = "true"
+  process.env.GITHUB_EVENT_NAME = "workflow_dispatch"
+  process.env.GITHUB_REF = "refs/heads/codex/feature"
+  process.env.CMB_FILE_RUNTIME_SIGNING_KEY = "not a release key"
+  const manual = fixture(t)
+  const result = build(manual)
+  assert.equal(JSON.parse(fs.readFileSync(join(manual.stage, "manifest.json"))).development, true)
+  assert.deepEqual(runtime.verifyRuntime(manual.root, manual.dest, target, true), result)
+  fs.writeFileSync(join(manual.dest, "python"), "changed")
+  assert.throws(() => runtime.verifyRuntime(manual.root, manual.dest, target, true), /inventory/)
+  process.env.CMB_REQUIRE_FILE_RUNTIME = "1"
+  assert.throws(() => build(manual), /required/)
+  delete process.env.CMB_REQUIRE_FILE_RUNTIME
+  for (const [event, ref] of [
+    ["push", "refs/heads/codex/feature"],
+    ["workflow_dispatch", "refs/heads/main"],
+    ["workflow_dispatch", "refs/tags/v1"],
+    ["push", "refs/tags/v1"]
+  ]) {
+    process.env.GITHUB_EVENT_NAME = event
+    process.env.GITHUB_REF = ref
+    assert.throws(() => build(manual), /required/)
+    assert.throws(
+      () => runtime.verifyRuntime(manual.root, manual.stage, target, true, false),
+      /Development/
+    )
+  }
   const production = fixture(t)
   const key = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" })
   process.env.CMB_FILE_RUNTIME_SIGNING_KEY = key
@@ -204,6 +234,9 @@ test("dev prepares both packs once, verifies reuse and keeps failed builds out o
   })
   for (const key of [
     "CI",
+    "GITHUB_ACTIONS",
+    "GITHUB_EVENT_NAME",
+    "GITHUB_REF",
     "CMB_REQUIRE_FILE_RUNTIME",
     "CMB_FILE_RUNTIME_PUBLIC_KEY",
     "CMB_FILE_RUNTIME_SIGNING_KEY",

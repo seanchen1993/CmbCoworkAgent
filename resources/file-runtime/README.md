@@ -12,9 +12,13 @@ Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28
 
 开发时默认启用 `CMB_ATTACHMENT_ON_DEMAND`。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。使用支持文档工具的模型进行测试，C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
 
+## 开发分支手动构建
+
+在 GitHub Actions 的 Build Electron App 选择 `codex/*` 分支并手动运行。每个平台在内存中生成临时 Ed25519 密钥对，私钥不写入制品，清单带有 `development` 标记。打包时仍检查签名和文件哈希。制品仅用于开发验证，不能用来发布。标签构建、其他 CI 和显式指定 `CMB_REQUIRE_FILE_RUNTIME=1` 的构建仍要求正式密钥并拒绝开发制品。
+
 ## 发布
 
-1. 仅在制备步骤注入 `CMB_FILE_RUNTIME_SIGNING_KEY`，值为多行 Ed25519 PKCS8 PEM。CI 和设置了 `CMB_REQUIRE_FILE_RUNTIME=1` 的构建需要该密钥。macOS 还要设置已安装的 `CMB_FILE_RUNTIME_MAC_IDENTITY`，内层 Mach-O 签名后才会生成最终摘要。开发镜像可用 `-` 做 ad-hoc 签名，禁止用于公证发行。
+1. 仅在制备步骤注入 `CMB_FILE_RUNTIME_SIGNING_KEY`，值为多行 Ed25519 PKCS8 PEM。除上述开发分支手动构建外，CI 和设置了 `CMB_REQUIRE_FILE_RUNTIME=1` 的构建需要该密钥。macOS 还要设置已安装的 `CMB_FILE_RUNTIME_MAC_IDENTITY`，内层 Mach-O 签名后才会生成最终摘要。开发镜像可用 `-` 做 ad-hoc 签名，禁止用于公证发行。
 2. 运行 `npm run bundle:file-runtime`。保存输出的 `fileRuntimeSha256` 以及 `stage/`、`runtime-public.pem`。已有制品仅在验证通过后复用。更换平台、依赖或密钥时先移走旧制品和公钥。
 3. 在没有私钥的后续步骤运行 `npm run build` 与对应平台的 electron-builder。Vite 嵌入清单 SHA256 和公钥。打包后检查应用、清单和实际文件，外层签名后复核。跨平台本地 Windows 构建需先从 Windows x64 制备作业复制相应制品和公钥。
 4. 发布器在每个平台的 `asar` 和 `full` 条目分别填写该制品的 `fileRuntimeSha256`。首次引入或改变运行时时同步提高 `minVersion`，使旧客户端走全量更新。中间全量包必须与后续 ASAR 使用相同摘要。

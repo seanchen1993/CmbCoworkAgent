@@ -568,7 +568,7 @@ jobs:
 
       - name: Bundle built-in Python and file libraries
         env:
-          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ secrets.CMB_FILE_RUNTIME_SIGNING_KEY }}
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ !(github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/codex/')) && secrets.CMB_FILE_RUNTIME_SIGNING_KEY || '' }}
         run: npm run bundle:file-runtime
 
       - name: Verify isolated Python and on-demand libraries
@@ -812,7 +812,7 @@ jobs:
 
       - name: Bundle built-in Python and file libraries
         env:
-          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ secrets.CMB_FILE_RUNTIME_SIGNING_KEY }}
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ !(github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/codex/')) && secrets.CMB_FILE_RUNTIME_SIGNING_KEY || '' }}
         run: npm run bundle:file-runtime
 
       - name: Verify isolated Python and on-demand libraries
