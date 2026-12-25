@@ -1,11 +1,12 @@
 import { useRef, useState } from "react"
-import { Ellipsis, RefreshCw, RotateCcw, Palette, type LucideIcon } from "lucide-react"
+import { Ellipsis, RefreshCw, RotateCcw, Palette, Users, type LucideIcon } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { findRequirementDevelopmentThreads, findRequirementDevelopmentAssociation, removeRequirementDevelopmentAssociation } from "@/lib/requirement-development"
 import { listAllRequirementDesignEntries } from "@/lib/requirement-design-entry"
 import { useAppStore } from "@/lib/store"
 import { cn } from "@/lib/utils"
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { RequirementResetDialog } from "./RequirementResetDialog"
 import type { RequirementRecord, RequirementPrdManifest } from "./requirement-data"
 
@@ -50,6 +51,7 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
   const [available, setAvailable] = useState({ design: false, development: false })
   const request = useRef(0)
   const [resetKind, setResetKind] = useState<"development" | "design" | null>(null)
+  const [groupHintOpen, setGroupHintOpen] = useState(false)
 
   const checkAvailability = (open: boolean): void => {
     const token = ++request.current
@@ -81,6 +83,15 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
         <DropdownMenuItem disabled={!available.design} onSelect={() => setResetKind("design")}>
           <Palette />重置设计
         </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <Popover open={groupHintOpen} onOpenChange={setGroupHintOpen}>
+          <PopoverAnchor asChild>
+            <div onMouseEnter={() => setGroupHintOpen(true)} onMouseLeave={() => setGroupHintOpen(false)}>
+              <DropdownMenuItem disabled><Users />一键拉群</DropdownMenuItem>
+            </div>
+          </PopoverAnchor>
+          <PopoverContent side="left" className="w-auto text-xs">正在火速开发中，敬请期待～～</PopoverContent>
+        </Popover>
       </DropdownMenuContent>
     </DropdownMenu>
     <RequirementResetDialog

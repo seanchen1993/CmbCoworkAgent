@@ -2299,7 +2299,7 @@ export function RightPanel({
           onApplyPreview={applyStreamPreview}
         />
       )}
-      {onClosePanel && <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-background px-3">
+      {onClosePanel && <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-white px-3 dark:bg-background">
         <span className="text-sm font-medium">{moduleMode === "browser" ? "内置浏览器" : "文件预览"}</span>
         <Button type="button" variant="ghost" size="icon" className="size-7"
           aria-label={moduleMode === "browser" ? "关闭浏览器面板" : "关闭文件预览面板"} onClick={onClosePanel}>
@@ -3238,7 +3238,7 @@ export function FilesContent({
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border/50 bg-background/30">
+      <div className="flex items-center justify-between px-3 py-2 border-b border-border/50 bg-white dark:bg-background/30">
         <span
           className="text-[10px] text-muted-foreground truncate flex-1"
           title={workspaceTitle}

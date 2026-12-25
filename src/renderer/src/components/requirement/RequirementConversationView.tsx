@@ -5,7 +5,7 @@ import type {
   RequirementDesignSourceStatusResult
 } from "../../../../shared/requirement-design-source"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { Bot, Check, Code2, Eye, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
+import { Bot, Check, Code2, Eye, EyeOff, FileText, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
 import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
 import { toast } from "sonner"
 import { ChatContainer } from "@/components/chat/ChatContainer"
@@ -1340,7 +1340,7 @@ function RequirementConversationSession({
   const draftActions: DraftRequirementAction[] = []
   if (!showPrdPanel) {
     if (hasArtifacts) draftActions.push({
-      id: "artifacts", label: "查看产物", icon: FolderOpen, expanded: draftArtifactsOpen,
+      id: "artifacts", label: draftArtifactsOpen ? "隐藏产物" : "查看产物", icon: draftArtifactsOpen ? EyeOff : Eye, expanded: draftArtifactsOpen,
       onSelect: () => {
         if (!draftArtifactsOpen && threadId) closeDraftResourcePanel(threadId)
         setDraftArtifactsOpen(!draftArtifactsOpen)
@@ -1459,8 +1459,8 @@ function RequirementConversationSession({
             )}
           </main>
 
-          {showDraftArtifacts && <aside className="flex min-h-0 min-w-0 flex-col border-l border-border/60 bg-background">
-            <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 px-3">
+          {showDraftArtifacts && <aside className="flex min-h-0 min-w-0 flex-col border-l border-border/60 bg-white dark:bg-background">
+            <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-white px-3 dark:bg-background">
               <span className="text-sm font-medium">产物文件</span>
               <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="关闭产物面板" onClick={closeDraftArtifacts}><X className="size-4" /></Button>
             </div>
