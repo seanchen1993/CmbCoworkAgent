@@ -2,9 +2,11 @@ import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 
 export function SystemConstraintsGuideButton({
-  disabled
+  disabled,
+  label = "系统约束使用指引"
 }: {
   disabled?: boolean
+  label?: string
 }): React.JSX.Element {
   return (
     <Button
@@ -15,11 +17,11 @@ export function SystemConstraintsGuideButton({
       disabled={disabled}
       onClick={() => {
         void window.electron.openExternal("https://doc.cmbchina.com/f/v?id=_4bbPdp").catch(() => {
-          toast.error("无法打开系统约束使用指引，请稍后重试")
+          toast.error("无法打开使用指引，请稍后重试")
         })
       }}
     >
-      系统约束使用指引
+      {label}
     </Button>
   )
 }
