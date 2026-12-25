@@ -16,10 +16,9 @@ import { AlertCircle } from "lucide-react"
  * what went wrong.
  */
 
-function describeError(error: unknown, includeStack = false): string {
+function describeError(error: unknown): string {
   try {
     if (error instanceof Error) {
-      if (includeStack && typeof error.stack === "string") return error.stack
       if (typeof error.message === "string" && error.message) return error.message
     }
     if (typeof error === "string" && error) return error
@@ -49,17 +48,8 @@ export class AppErrorBoundary extends React.Component<Props, State> {
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
     reportWindowFault("react", error)
-    const stack = info.componentStack ?? null
-    this.setState({ componentStack: stack })
-    // Goes through console so the main process picks it up on console-message
-    // and writes it to renderer.log — the boundary must not need its own IPC
-    // channel to be useful in a packaged build.
-    console.error(
-      "[AppErrorBoundary] The renderer tree failed to render:",
-      describeError(error, true),
-      "\nComponent stack:",
-      stack ?? "unavailable"
-    )
+    // Keep details in the local fallback only. Never log a second raw copy.
+    this.setState({ componentStack: info.componentStack ?? null })
   }
 
   private handleReload = (): void => {

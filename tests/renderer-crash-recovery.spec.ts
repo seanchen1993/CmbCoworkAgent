@@ -39,14 +39,15 @@ function testTheWholeTreeSitsInsideABoundary(): void {
   )
   assert(
     boundary.includes("componentStack"),
-    "the component stack is the part console output does not carry; keep reporting it"
+    "keep the component stack available in the local fallback"
   )
   assert(
-    boundary.includes("console.error"),
-    "the failure must reach renderer.log through console, with no IPC channel of its own"
+    boundary.includes('reportWindowFault("react", error)') && !boundary.includes("console.error("),
+    "report the fault through the safe diagnostic channel without a raw error or component stack"
   )
+  const catchBody = boundary.match(/componentDidCatch\([^)]*\): void \{([\s\S]*?)\n {2}\}/)?.[1]
   assert(
-    !/componentDidCatch[\s\S]{0,400}location\.reload/.test(boundary),
+    catchBody && !catchBody.includes("location.reload"),
     "reloading automatically on a render error loops forever when the error recurs"
   )
   console.log("PASS testTheWholeTreeSitsInsideABoundary")
