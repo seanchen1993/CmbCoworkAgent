@@ -173,3 +173,23 @@ it("lets a model request non-Office skills and supplies new output guidance for 
   expect(host.complete).toHaveBeenNthCalledWith(3, withGuide("\ntxt\n"))
   expect(host.deliver).toHaveBeenCalledOnce()
 })
+
+it("accounts for outputs separately when originals exceed 64 MiB", async () => {
+  const host = setup(call("compute", args), done)
+  const bytes = Buffer.alloc(65 * 1024 ** 2)
+  const result = await processFiles(host, "count", [{ format: "csv", bytes }])
+  expect(result.runs).toBe(1)
+})
+
+it("retains the total output cap even for small inputs", async () => {
+  const outputs = Array.from({ length: 4 }, (_, i) => ({ key: "k" + i, format: "txt" }))
+  const host = setup(...["one", "two", "three"].map((id) => call(id, { ...args, outputs })), done)
+  const bytes = Buffer.alloc(8 * 1024 ** 2)
+  host.run.mockResolvedValue({
+    report: 1,
+    artifacts: outputs.map((output) => ({ ...output, bytes }))
+  })
+  await expect(processFiles(host, "write", [data])).rejects.toThrow("output_limit")
+  expect(host.run).toHaveBeenCalledTimes(3)
+  expect(host.deliver).not.toHaveBeenCalled()
+})

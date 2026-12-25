@@ -1,3 +1,4 @@
+import { FileInputLimitError } from "../../shared/file-program-limits"
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isDeepStrictEqual } from "node:util"
 import { isSkillCatalogTopologyMutationBusy } from "../skill-plugin-catalog/topology-mutation-gate"
@@ -124,6 +125,7 @@ export async function executeTask(
     .once("did-start-navigation", abort)
     .once("render-process-gone", abort)
   let saved = 0
+  let stage = "验证任务授权"
   try {
     const owner = fileAccount()
     // Only a local request can inherit desktop YOLO. A later preference
@@ -210,8 +212,7 @@ export async function executeTask(
     )
       return "已取消。"
     check()
-    await discover()
-    check()
+    stage = "读取所选文件，请确认文件仍可访问且未被修改"
     const picked =
       !turn && select
         ? await dialog.showOpenDialog(win, {
@@ -226,7 +227,12 @@ export async function executeTask(
         ? await readSelection(picked!.filePaths, check)
         : []
     check()
+    stage = "初始化内置文件运行环境，请检查 B/C 环境和可用资源"
+    await discover()
+    check()
+    stage = "加载文件技能"
     const skills = turn ? turn.skills : await fileSkills(policy, signal)
+    stage = "执行文件任务"
     const result = await processFiles(
       {
         signal,
@@ -247,6 +253,7 @@ export async function executeTask(
         },
         enable,
         deliver: async (key, item) => {
+          stage = "另存文件，请确认目标路径可写且文件不存在"
           const target = await dialog.showSaveDialog(win, {
             title: "另存模型生成的文件（不覆盖已有文件）",
             defaultPath: key + "." + item.format,
@@ -268,6 +275,7 @@ export async function executeTask(
       inputs
     )
     check()
+    stage = "显示结果"
     const status = "已运行 " + result.runs + " 次，已保存 " + saved + " 份。"
     if (turn) {
       await dialog.showMessageBox(win, {
@@ -281,13 +289,24 @@ export async function executeTask(
       return status + "处理结果已在本机展示；不要推断结果内容或保存路径。"
     }
     return status + "\n" + result.answer
-  } catch {
-    return (
-      (signal.aborted ? "已取消或超时。" : "处理未完成，请核对环境、模型、权限和保存位置。") +
-      "已保存 " +
-      saved +
-      " 份。"
-    )
+  } catch (error) {
+    if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
+    if (error instanceof FileInputLimitError) return error.message
+    // Only return fixed messages. Never forward local paths, HTTP bodies or script output.
+    const code = error instanceof Error ? error.message : ""
+    const reason =
+      code === "changed"
+        ? "任务授权、接收窗口或模型配置已变化，请重新发起。"
+        : code === "budget"
+          ? "文件会话超出模型上下文预算，请缩小任务范围。"
+          : code === "output_limit"
+            ? "累计输出超过 64 MiB，请分批生成。"
+            : code === "model" || code === "route"
+              ? "文件会话的模型请求失败，请检查模型连接与配置。"
+              : code === "selection"
+                ? "请一次选择 1 至 32 个文件。"
+                : "失败阶段：" + stage + "。"
+    return "处理未完成。" + reason + "已保存 " + saved + " 份。"
   } finally {
     sender
       .off("destroyed", abort)

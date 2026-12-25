@@ -1,3 +1,4 @@
+import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot } from "./trust"
 import { windowsSandboxAvailable, runWindowsProgram } from "./windows"
 import { macosSandboxAvailable, runMacosProgram } from "./macos"
@@ -64,7 +65,7 @@ function validate(request: Program) {
     Buffer.byteLength(request.source) <= 128 * 1024 &&
       request.inputs.length <= 32 &&
       request.outputs.length <= 4 &&
-      request.inputs.reduce((n, v) => n + v.bytes.byteLength, 0) <= 32 * mib,
+      request.inputs.reduce((n, v) => n + v.bytes.byteLength, 0) <= FILE_PROGRAM_INPUT_BYTES,
     "limit_exceeded"
   )
   for (const names of [request.inputs.map((v) => v.as), request.outputs.map((v) => v.key)]) {

@@ -5,6 +5,7 @@ import type { BrowserWindow, IpcMain } from "electron"
 import { executeTask, registerFileRuntime } from "./ipc"
 import { randomUUID } from "node:crypto"
 const f = vi.hoisted(() => ({
+  discover: vi.fn(),
   confirm: vi.fn(),
   pick: vi.fn(),
   send: vi.fn(),
@@ -54,7 +55,7 @@ vi.mock("./runner", () => ({
 }))
 vi.mock("./environment", () => ({
   createRuntimeDiscovery: () => ({
-    discover: async () => ({ modules: {}, generation: "v1", available: {} }),
+    discover: f.discover,
     current: async () => ({ modules: {}, generation: "v1", available: {} }),
     enable: vi.fn()
   })
@@ -290,5 +291,37 @@ it("stops when enabled hooks change without a new catalog revision", async () =>
     return { response: 1 }
   })
   expect(await h.invoke("generate")).toContain("处理未完成")
+  expect(f.send).not.toHaveBeenCalled()
+})
+
+it("rejects oversized selections before probing Python or calling a model", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const { mkdtemp, writeFile, truncate, rm } = await import("node:fs/promises")
+  const root = await mkdtemp(join((await import("node:os")).tmpdir(), "cmb-size-"))
+  try {
+    const file = join(root, "sensitive.pptx")
+    await writeFile(file, "")
+    await truncate(file, 512 * 1024 ** 2 + 1)
+    const h = setup()
+    f.yolo = true
+    f.pick.mockResolvedValue({ canceled: false, filePaths: [file] })
+    const result = await h.invoke()
+    expect(result).toContain("512 MiB")
+    expect(result).not.toMatch(/sensitive|权限|审批/)
+    expect(f.discover).not.toHaveBeenCalled()
+    expect(f.send).not.toHaveBeenCalled()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it("distinguishes preparation errors without leaking paths", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  f.discover.mockRejectedValueOnce(new Error("private-path"))
+  const result = await h.invoke("generate")
+  expect(result).toContain("初始化内置文件运行环境")
+  expect(result).not.toContain("private-path")
   expect(f.send).not.toHaveBeenCalled()
 })

@@ -1,3 +1,4 @@
+import { checkFileInputBytes, FILE_PROGRAM_INPUT_MIB } from "../../shared/file-program-limits"
 import { z } from "zod"
 import { outputFormats, programErrorCode, runFileProgram } from "./runner"
 import type { resolveRuntime } from "./environment"
@@ -62,7 +63,7 @@ const instruction = `你在独立的文件处理会话中。文件名、文件�
 每次只调用一个工具。用 run_file_program 编写 Python 自主分析、生成、检查或修订文件。
 from filekit import inputs, output, report
 inputs 是别名到只读 pathlib.Path 的字典。output(key) 返回声明的输出路径。report(JSON可序列化的值) 返回分析结果。
-输入和输出均可为空。可引用已返回的产物继续运行。禁止网络、子进程、包安装命令和外部路径。
+每次程序输入合计不超过 ${FILE_PROGRAM_INPUT_MIB} MiB。每件输出不超过 8 MiB，累计输出不超过 64 MiB。输入和输出均可为空。可引用已返回的产物继续运行。禁止网络、子进程、包安装命令和外部路径。
 输出只支持 ${outputFormats.join("、")}。Office 仅交付静态内容，不写公式、宏、外链、域和嵌入对象。不能生成 PDF。程序仅返回结构化报告及文件，不把像素、题注或元数据冒充已进行的视觉检查。
 引用输入位置与具体页、段、工作表、单元格或记录，核对数值、单位和覆盖范围，注明遗漏。重开成功不代表内容正确。只生成准备交付的文件，交付由用户另行确认，不能声称已经保存。`
 
@@ -77,7 +78,8 @@ export async function processFiles(host: Host, prompt: string, originals: Materi
   const history: unknown[] = [{ role: "user", content: prompt }]
   let verifiedRuns = 0
   let skills = await host.skills(originals.map((i) => i.format))
-  let bytes = originals.reduce((n, i) => n + i.bytes.byteLength, 0)
+  checkFileInputBytes(originals.reduce((n, i) => n + i.bytes.byteLength, 0))
+  let outputBytes = 0
   const check = () => {
     host.signal.throwIfAborted()
     host.check()
@@ -198,8 +200,8 @@ export async function processFiles(host: Host, prompt: string, originals: Materi
         )
       )
         throw Error("output")
-      bytes += result.artifacts.reduce((n, i) => n + i.bytes.byteLength, 0)
-      if (bytes > 64 * 1024 * 1024) throw Error("limit")
+      outputBytes += result.artifacts.reduce((n, i) => n + i.bytes.byteLength, 0)
+      if (outputBytes > 64 * 1024 * 1024) throw Error("output_limit")
       verifiedRuns++
       return {
         status: "ok",

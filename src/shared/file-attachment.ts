@@ -1,3 +1,5 @@
+import { FILE_PROGRAM_INPUT_MIB } from "./file-program-limits"
+
 export const attachmentMimeTypes: Readonly<Record<string, string>> = {
   ".txt": "text/plain",
   ".md": "text/markdown",
@@ -193,11 +195,14 @@ export function attachmentFileByteLimit(filename: string) {
   return isChatImagePath(filename) ? MAX_ATTACHMENT_IMAGE_BYTES : MAX_ATTACHMENT_DOCUMENT_BYTES
 }
 
+const largeFileHint = `。如普通聊天提供“文件编程”，可在那里另选原件，每批最多 ${FILE_PROGRAM_INPUT_MIB} MiB。`
+export const attachmentTotalLimitMessage = `附件原始大小合计超过 ${MAX_ATTACHMENT_TOTAL_BYTES / MIB} MiB` + largeFileHint
+
 export function attachmentFileLimitError(filename: string, size: number): string | undefined {
   if (!Number.isSafeInteger(size) || size < 0) return "附件大小无效"
   const limit = attachmentFileByteLimit(filename)
   if (size > limit)
-    return (isChatImagePath(filename) ? "单张图片" : "单个文档") + "不能超过 " + limit / MIB + " MiB"
+    return (isChatImagePath(filename) ? "单张图片" : "单个文档") + "不能超过 " + limit / MIB + " MiB" + largeFileHint
   return undefined
 }
 
@@ -388,11 +393,11 @@ export function attachmentFallbackText(files: readonly FileAttachment[]): string
 export function attachmentSourceBudgetError(files: readonly { size: number }[], existingBytes = 0): string | undefined {
   if (!Number.isSafeInteger(existingBytes) || existingBytes < 0) return "附件大小无效"
   let total = existingBytes
-  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
+  if (total > MAX_ATTACHMENT_TOTAL_BYTES) return attachmentTotalLimitMessage
   for (const file of files) {
     if (!Number.isSafeInteger(file.size) || file.size < 0) return "附件大小无效"
     total += file.size
-    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return "附件原始大小合计超过 100 MiB"
+    if (total > MAX_ATTACHMENT_TOTAL_BYTES) return attachmentTotalLimitMessage
   }
   return undefined
 }

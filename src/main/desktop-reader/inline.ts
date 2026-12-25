@@ -1,3 +1,4 @@
+import { checkFileInputBytes } from "../../shared/file-program-limits"
 import { createHash, randomUUID } from "node:crypto"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { readTable, type TableRequest } from "./table"
@@ -728,7 +729,8 @@ function openDirectory(input: Input): InlineDocuments {
       assertCurrent()
       const index=files.findIndex(f=>f.position===position)
       const file=files[index]
-      if(!file?.unscanned || file.size===undefined || file.size>32*1024*1024 || input.incompleteBatch || source!=="desktop") throw Error(invalid)
+      if(!file?.unscanned || file.size===undefined || input.incompleteBatch || source!=="desktop") throw Error(invalid)
+      checkFileInputBytes(file.size)
       const bytes=await loaders[index](signal)
       signal.throwIfAborted()
       assertCurrent()

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../shared/chat-image-budget"
 import type { FileAttachment } from "../shared/file-attachment"
-import { MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
+import { attachmentTotalLimitMessage, MAX_ATTACHMENT_TOTAL_BYTES, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES } from "../shared/file-attachment"
 import { attachmentVisualCount } from "../shared/attachment-delivery"
 import type { FileJobBudget, FileJobItem, FileJobTicket } from "../shared/file-jobs"
@@ -70,7 +70,7 @@ export function validateFileJobBudget(budget: FileJobBudget) {
   const imageBytes = budget?.imageBytes ?? 0
   if (!Number.isSafeInteger(imageBytes) || imageBytes < 0 || imageBytes > MAX_MODEL_REQUEST_IMAGE_BYTES)
     throw new Error("草稿图片累计超过 24 MiB")
-  if (budget?.bytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error("附件原始大小合计超过 100 MiB")
+  if (budget?.bytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error(attachmentTotalLimitMessage)
   for (const key of ["count", "bytes", "chars", "images"] as const) {
     if (!Number.isSafeInteger(budget?.[key]) || budget[key] < 0 || budget[key] > budgetLimits[key])
       throw new Error("附件数量、原始大小、正文或图片超过草稿额度")

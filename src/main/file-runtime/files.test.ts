@@ -1,3 +1,4 @@
+import { renameSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { it, expect } from "vitest"
 import {
@@ -93,5 +94,23 @@ it("preserves safe suffixes and passes unknown formats as opaque bytes", () => {
   expect(inputFormat("work.XLSM")).toBe("xlsm")
   for (const name of ["README", "sample.abc-def", "file.abcdefghijklmnopqrstuvwxyz"]) {
     expect(inputFormat(name)).toBe("bin")
+  }
+})
+
+it("refuses a same-length replacement after the batch was preflighted", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cmb-input-"))
+  try {
+    const file = join(dir, "selected.csv")
+    const replacement = join(dir, "other.csv")
+    await writeFile(file, "one")
+    await writeFile(replacement, "two")
+    let checks = 0
+    await expect(
+      readSelection([file], () => {
+        if (++checks === 2) renameSync(replacement, file)
+      })
+    ).rejects.toThrow("file_changed")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
   }
 })

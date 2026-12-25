@@ -763,6 +763,8 @@ const EXCLUSIVE_TOOL_NAMES = new Set([
  */
 const SHARED_TOOL_NAMES = new Set([
   // True read-only
+  "read_attachment_text",
+  "view_attachment_image",
   "read_file",
   "ls",
   "glob",

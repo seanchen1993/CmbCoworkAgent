@@ -32,6 +32,13 @@ describe("file program boundary", () => {
       "invalid_request"
     )
   })
+  it("checks combined input bytes including repeated references before staging", async () => {
+    const bytes = Buffer.alloc(17 * 1024 ** 2)
+    const inputs = Array.from({ length: 31 }, (_, i) => ({ ...input, bytes, as: "in" + i }))
+    expect(
+      await runFileProgram(runtime, { ...request, inputs }, signal).catch(programErrorCode)
+    ).toBe("limit_exceeded")
+  })
   it("rejects excess before staging", async () => {
     expect(
       await runFileProgram(runtime, { ...request, source: "一".repeat(50000) }, signal).catch(

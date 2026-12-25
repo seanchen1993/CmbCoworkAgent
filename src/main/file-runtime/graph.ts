@@ -1,3 +1,4 @@
+import { checkFileInputBytes, FileInputLimitError } from "../../shared/file-program-limits"
 import { randomUUID } from "node:crypto"
 import { inputFormat } from "./files"
 import type { BrowserWindow } from "electron"
@@ -41,7 +42,8 @@ const schema = z.strictObject({
   positions: z.array(z.int().positive()).max(32),
   start: z.boolean()
 })
-const denied = "未获准处理文件。不要改用 shell 或其他工具重试。"
+const denied =
+  "文件请求与本轮可用范围不匹配或已失效，请核对位置和当前选区。不要改用 shell 或其他工具重试。"
 
 // Never accept a path, script, user prompt or delivery address from graph state.
 // Original loaders are sealed by QaHistory. All other sources get only the
@@ -72,8 +74,16 @@ export function planMaterials(
     const records = scope.projections.filter((p) => p.position === position).map((p) => p.text)
     if (!original && !records.length) throw Error("projection")
     const format = original ? inputFormat(file.name) : "json"
-    return { position, format, original, records }
+    const projection = original ? undefined : JSON.stringify(records)
+    return {
+      position,
+      format,
+      original,
+      projection,
+      size: original ? file.size : Buffer.byteLength(projection!)
+    }
   })
+  checkFileInputBytes(entries.reduce((sum, e) => sum + (e.size ?? 0), 0))
   return {
     description: entries
       .map(
@@ -87,16 +97,15 @@ export function planMaterials(
       .join("\n"),
     async load(signal: AbortSignal) {
       const inputs: Material[] = []
-      let remaining = 32 * 1024 * 1024
+      let total = 0
       for (const e of entries) {
         signal.throwIfAborted()
         turn.check()
         docs.assertCurrent()
         const bytes = e.original
           ? await docs.authorizedOriginal!(e.position, signal)
-          : Buffer.from(JSON.stringify(e.records))
-        remaining -= bytes.length
-        if (remaining < 0) throw Error("limit")
+          : Buffer.from(e.projection!)
+        checkFileInputBytes((total += bytes.length))
         docs.assertCurrent()
         turn.check()
         signal.throwIfAborted()
@@ -170,7 +179,8 @@ export function fileProgramMiddleware(binding: Binding) {
         )
         check()
         return status
-      } catch {
+      } catch (error) {
+        if (error instanceof FileInputLimitError) return error.message
         return denied
       }
     },

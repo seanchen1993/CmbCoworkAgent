@@ -269,3 +269,33 @@ describe("graded tool concurrency cancellation", () => {
     ).resolves.toBe("read works")
   })
 })
+
+it("overlaps attachment readers but queues exclusive file programs until readers finish", async () => {
+  const { create, classifyToolConcurrency } = createHarness()
+  for (const name of ["read_attachment_text", "view_attachment_image"])
+    expect(classifyToolConcurrency(request(name).toolCall)).toBe("shared")
+  expect(classifyToolConcurrency(request("load_workspace_dependencies").toolCall)).toBe("exclusive")
+  const queue = create("reader")
+  const started = deferred()
+  const release = deferred()
+  const first = queue.wrapToolCall(request("read_attachment_text"), async () => {
+    started.resolve()
+    await release.promise
+    return "done"
+  })
+  await started.promise
+  const execute = vi.fn(async () => "executed")
+  try {
+    await expect(
+      queue.wrapToolCall(request("view_attachment_image"), async () => "read")
+    ).resolves.toBe("read")
+    const program = queue.wrapToolCall(request("load_workspace_dependencies"), execute)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(execute).not.toHaveBeenCalled()
+    release.resolve()
+    await expect(program).resolves.toBe("executed")
+  } finally {
+    release.resolve()
+    await first
+  }
+})
