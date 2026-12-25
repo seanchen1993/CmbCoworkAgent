@@ -1,3 +1,4 @@
+import { FileSkillSteps } from "./FileProgramStep"
 import {
   memo,
   useCallback,
@@ -1726,11 +1727,17 @@ function CompactToolGroupView(props: GroupProps) {
   const current = group.running && !open && items.length > 1 ? (latestActive ?? items.at(-1)) : undefined
   const pendingCounts = useRequestedEditCounts(current, props)
   const context: GroupContext = { ...props, editPaths, isEditSourceCurrent, onResolvedEditPath }
+  const skillSteps = group.items.map(item => {
+    const call = props.messages[item.messageIndex]?.tool_calls?.[item.slot]
+    return call && (call.name === "read_attachment_text" || call.name === "view_attachment_image")
+      ? <FileSkillSteps key={item.key} result={toolResults?.get(item.key)?.content} /> : null
+  })
   if (group.items.length === 1) {
     const item = group.items[0]
     const detailOpen = open || details.has(item.key)
     return (
       <div className="compact-tools" data-compact-group={group.key}>
+        {skillSteps}
         <CompactItemRow standalone item={item} context={context} open={detailOpen} onToggle={() => {
           const next = nextDetails(item.key, detailOpen)
           if (onExpandedChange) onExpandedChange(false, next)
@@ -1762,6 +1769,7 @@ function CompactToolGroupView(props: GroupProps) {
     ? "已修改" : statistics
   return (
     <div className="compact-tools" data-compact-group={group.key}>
+        {skillSteps}
       <div className="compact-line compact-summary">
         <button
           ref={summaryTrigger}

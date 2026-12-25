@@ -8,6 +8,8 @@ import { existsSync } from "node:fs"
 import { fileSkills } from "./skills"
 import { enterFileTask, leaveFileTask } from "./lifecycle"
 import { join } from "node:path"
+import { randomUUID } from "node:crypto"
+import type { Material } from "./session"
 import { z } from "zod"
 import {
   getUserInfo,
@@ -39,10 +41,77 @@ export function fileAccount() {
 }
 const verifiedProbes = new Map<boolean, string>()
 
+// Verified desktop exports stay in memory until a user clicks Download.
+// Never persist bytes, send them to the renderer, or accept a renderer path.
+type Download = { name: string; item: Material; owner: string; expires: number; busy?: boolean }
+const downloads = new WeakMap<Electron.WebContents, Map<string, Download>>()
+function onDocumentChange(clear: () => void) {
+  return (details: { isMainFrame: boolean; isSameDocument: boolean }) => {
+    if (details.isMainFrame && !details.isSameDocument) clear()
+  }
+}
+function offer(sender: Electron.WebContents, name: string, item: Material) {
+  let files = downloads.get(sender)
+  if (!files) {
+    files = new Map()
+    downloads.set(sender, files)
+    const clear = () => files?.clear()
+    sender.once("destroyed", clear)
+    sender.on("did-start-navigation", onDocumentChange(clear))
+    sender.on("render-process-gone", clear)
+  }
+  const id = randomUUID()
+  const ttl = 30 * 60 * 1000
+  files.set(id, { name, item, owner: fileAccount(), expires: Date.now() + ttl })
+  let bytes = 0
+  let count = 0
+  for (const [token, entry] of [...files].reverse()) {
+    bytes += entry.item.bytes.length
+    if (++count > 24 || bytes > 64 * 1024 ** 2) files.delete(token)
+  }
+  setTimeout(() => {
+    files?.delete(id)
+  }, ttl).unref()
+  return "\n可下载 " + name + " " + id
+}
+
 export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEvent) => boolean) {
   if (runtimeAvailable()) void initDeliveries().catch(() => {})
   let active: { id: string; controller: AbortController } | undefined
   const available = runtimeAvailable
+  ipc.handle("file-runtime:download", async (e, id: string) => {
+    const expired = "文件已失效，请重新生成"
+    if (!trusted(e) || typeof id !== "string") return expired
+    const files = downloads.get(e.sender)
+    const file = files?.get(id)
+    const win = BrowserWindow.fromWebContents(e.sender)
+    if (!win || !file || file.busy) return expired
+    const check = () => {
+      if (
+        !trusted(e) ||
+        files?.get(id) !== file ||
+        Date.now() >= file.expires ||
+        file.owner !== fileAccount() ||
+        !runtimeAvailable()
+      )
+        throw Error("changed")
+    }
+    file.busy = true
+    try {
+      check()
+      const target = await saveTarget(win, file.name, file.item.format)
+      if (target.canceled) return "已取消"
+      await deliverOnce(await initDeliveries(), id, target.filePath, file.item, check)
+      files?.delete(id)
+      return "已保存"
+    } catch (error) {
+      return error instanceof Error && error.message === "changed"
+        ? expired
+        : "保存失败，请选择新路径"
+    } finally {
+      file.busy = false
+    }
+  })
   ipc.handle("file-runtime:available", (e) => trusted(e) && available())
   ipc.handle("file-runtime:action", async (e, raw: unknown) => {
     if (!trusted(e)) return "当前窗口不可用。"
@@ -62,6 +131,17 @@ export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEven
         active = value
       }
     )
+  })
+}
+
+function saveTarget(win: BrowserWindow, name: string, format: string) {
+  return dialog.showSaveDialog(win, {
+    title:
+      format === "pdf"
+        ? "另存静态 PDF（仅页面图像，不保留文字层、批注或表单）"
+        : "另存模型生成的文件（不覆盖已有文件）",
+    defaultPath: name,
+    filters: [{ name: format, extensions: [format] }]
   })
 }
 
@@ -129,9 +209,10 @@ export async function executeTask(
   track?.({ id: request.id, controller })
   const sender = win.webContents
   const abort = () => controller.abort()
+  const navigation = onDocumentChange(abort)
   sender
     .once("destroyed", abort)
-    .once("did-start-navigation", abort)
+    .on("did-start-navigation", navigation)
     .once("render-process-gone", abort)
   const standalone = turn ? undefined : new TurnSnapshots(runtimeCache)
   let saved = 0
@@ -226,7 +307,9 @@ export async function executeTask(
             : select
               ? "将另行选择完整文件。模型可通过程序读取并接收全部内容，包括隐藏数据、批注及裁剪外信息。"
               : "本次从零生成，不读取聊天附件。",
-          "任务及计算结果可发送到该模型。程序不能联网，另存由你逐份确认。",
+          turn?.source === "desktop"
+            ? "计算结果可发送到该模型。程序不能联网，交付文件可在本机点击下载。"
+            : "任务及计算结果可发送到该模型。程序不能联网，另存由你逐份确认。",
           turn
             ? "仅授权本次执行。脚本在聊天中可见。\n" + turn.direct.program.source
             : request.prompt
@@ -256,14 +339,7 @@ export async function executeTask(
       check()
       turn?.direct.progress("等待另存确认")
       stage = "另存文件，请确认目标路径可写且文件不存在"
-      const target = await dialog.showSaveDialog(win, {
-        title:
-          item.format === "pdf"
-            ? "另存静态 PDF（仅页面图像，不保留文字层、批注或表单）"
-            : "另存模型生成的文件（不覆盖已有文件）",
-        defaultPath: key + "." + item.format,
-        filters: [{ name: item.format, extensions: [item.format] }]
-      })
+      const target = await saveTarget(win, key + "." + item.format, item.format)
       if (target.canceled) return false
       await deliverOnce(
         await initDeliveries(),
@@ -286,7 +362,27 @@ export async function executeTask(
         }))
       )
       check()
-      return await runDirect(root, turn.direct, inputs, signal, check, deliver)
+      if (turn.source !== "desktop")
+        return await runDirect(root, turn.direct, inputs, signal, check, deliver)
+      const pending: { name: string; item: Material }[] = []
+      const status = await runDirect(
+        root,
+        turn.direct,
+        inputs,
+        signal,
+        check,
+        async (key, item) => {
+          pending.push({ name: key + "." + item.format, item })
+          return false
+        }
+      )
+      check()
+      if (!pending.length) return status
+      return (
+        status +
+        "文件可在当前窗口的 Python 步骤中下载（最多保留30分钟）。" +
+        pending.map(({ name, item }) => offer(sender, name, item)).join("")
+      )
     }
     const run: typeof runFileProgram = (runtime, program, abort) =>
       runFileProgram(runtime, program, abort, standalone)
@@ -345,7 +441,7 @@ export async function executeTask(
   } finally {
     sender
       .off("destroyed", abort)
-      .off("did-start-navigation", abort)
+      .off("did-start-navigation", navigation)
       .off("render-process-gone", abort)
     track?.(undefined)
     await standalone?.dispose().catch(() => console.warn("[FileProgram] cleanup failed"))

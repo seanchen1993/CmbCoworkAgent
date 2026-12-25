@@ -145,7 +145,7 @@ try {
         title: "核对原件并导出统计",
         positions: [1],
         enhanced: true,
-        outputs: [{ key: "total", format: "json" }],
+        outputs: [{ key: "total", format: "json", save: true }],
         source: word
           ? `import filekit as f, json, zipfile, xml.etree.ElementTree as ET
 with zipfile.ZipFile(f.inputs['r1']) as z:
@@ -162,11 +162,11 @@ f.report(counts)`
     }
     const receipts = body.messages.filter((m) => m.role === "tool")
     const receipt = receipts.at(-1)?.content
-    assert.equal(receipts.filter((m) => String(m.content).includes("本轮程序报告")).length, 1)
+    assert.equal(receipts.filter((m) => String(m.content).includes("本轮程序报告")).length, runs + 1)
     assert.ok(
       typeof receipt === "string" &&
         receipt.includes("已执行 Python") &&
-        receipt.includes("已保存 " + (runs ? 0 : 1) + " 份") &&
+        receipt.includes("已保存 0 份") &&
         receipt.includes("本轮程序报告"),
       "missing latest direct report"
     )
@@ -233,8 +233,7 @@ f.report(counts)`
       assert.equal(await editor.evaluate((el) => el.value ?? el.innerText.trim()), "")
       assert.equal(approved, !yolo)
       assert.ok(finished)
-      if (!scan)
-        assert.deepEqual(JSON.parse(await readFile(dest, "utf8")), word ? report : { sum: 11 })
+      await assert.rejects(readFile(dest), { code: "ENOENT" })
       const elapsedMs = Date.now() - start
       const row = page.locator('[data-file-program="settled"]').last()
       await page.getByText("FLOW_OK", { exact: true }).last().waitFor({ timeout: 30000 })
@@ -242,6 +241,25 @@ f.report(counts)`
       await worked.waitFor({ timeout: 12000 })
       if ((await worked.getAttribute("aria-expanded")) === "false") await worked.click()
       await row.waitFor({ timeout: 12000 })
+      if (!scan) {
+        const download = page.getByRole("button", { name: /^下载 total\.json/ }).last()
+        await page.evaluate(() => {
+          const frame = document.createElement("iframe")
+          frame.srcdoc = "<p>preview</p>"
+          return new Promise((resolve, reject) => {
+            const timeout = setTimeout(() => reject(Error("preview did not load")), 5000)
+            frame.onload = () => {
+              clearTimeout(timeout)
+              frame.remove()
+              resolve(true)
+            }
+            document.body.appendChild(frame)
+          })
+        })
+        await download.click()
+        await page.getByRole("button", { name: /下载 total\.json 已保存/ }).last().waitFor()
+        assert.deepEqual(JSON.parse(await readFile(dest, "utf8")), word ? report : { sum: 11 })
+      }
       assert.ok(active)
       assert.equal(
         await page.locator('[data-file-program="settled"]').count(),

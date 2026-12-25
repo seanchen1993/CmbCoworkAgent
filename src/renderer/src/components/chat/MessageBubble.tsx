@@ -1,4 +1,4 @@
-import { FileProgramStep } from "./FileProgramStep"
+import { FileProgramStep, FileSkillSteps } from "./FileProgramStep"
 import "./compact-tool-group.css"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
@@ -1525,6 +1525,7 @@ function MessageBubbleImpl({
                   key={toolId}
                   className={compactFallback ? "compact-tools" : "rounded-sm border overflow-hidden border-border bg-background-elevated"}
                 >
+                  {(resolvedToolCall.name === "read_attachment_text" || resolvedToolCall.name === "view_attachment_image") && <FileSkillSteps result={result?.content} />}
                   {/* 可折叠的工具标题 */}
                   <div className={compactFallback ? "compact-line" : "flex w-full items-center hover:bg-muted/50 transition-colors"}>
                     <button

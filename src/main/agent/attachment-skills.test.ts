@@ -138,3 +138,12 @@ it("selects data, picture and unknown file guides without treating suffixes as p
   expect(text).toContain("其他文件与容器")
   expect(text).not.toContain("Word 附件")
 })
+
+it("announces a successfully read guide once even across repeat calls", async () => {
+  const { backend } = setup()
+  const inputs = [file("example.pdf")]
+  const guide = await activate(inputs, backend, builtin, [builtin])
+  expect(guide.takeNotice?.()).toContain("attachment-pdf/SKILL.md")
+  await guide.load(inputs)
+  expect(guide.takeNotice?.()).toBe("")
+})

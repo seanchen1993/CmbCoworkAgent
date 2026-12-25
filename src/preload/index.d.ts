@@ -341,6 +341,7 @@ interface ElectronAPI {
   setWindowCloseBehavior: (behavior: WindowCloseBehavior) => Promise<WindowCloseBehavior>
   onWindowCloseBehaviorChanged: (callback: (behavior: WindowCloseBehavior) => void) => () => void
   onFileProgramStep: (listener: (event:{threadId:string; id:string; step:string; started:number}) => void) => () => void
+  downloadFileProgram: (id: string) => Promise<string>
   fileProgramAvailable: () => Promise<boolean>
   fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string) => Promise<string>
   getStartupView: () => Promise<StartupView>

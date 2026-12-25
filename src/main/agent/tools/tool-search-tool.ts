@@ -705,15 +705,16 @@ export function createInvokeDeferredTool(
 export async function createToolSearchTools(
   service: McpCapabilityService,
   context: ToolSearchContext,
-  options?: Partial<ToolSearchOptions>
+  options?: Partial<ToolSearchOptions>,
+  initial?: { tools: McpCapabilityTool[]; pending: boolean }
 ): Promise<unknown[]> {
   const codeExecRouteEnabled = options?.codeExecRouteEnabled === true
   const savedToolsEnabled = options?.savedToolsEnabled !== false
-  const tools = await service.listTools()
+  const tools = initial?.tools ?? await service.listTools()
   const savedTools = savedToolsEnabled ? listSavedCodeExecTools() : []
   const lazyTools = tools.filter((tool) => tool.visibility === "lazy")
   const hasMcpTools = tools.length > 0
-  const hasLazyTools = lazyTools.length > 0
+  const hasLazyTools = lazyTools.length > 0 || initial?.pending === true
   const hasSavedTools = savedTools.length > 0
   const needsDeferredBridge = hasLazyTools || hasSavedTools
   const shouldInjectInspectTool = needsDeferredBridge || (codeExecRouteEnabled && hasMcpTools)

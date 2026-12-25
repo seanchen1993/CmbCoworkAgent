@@ -12,6 +12,7 @@ import {
   type ChatImageRequestContext
 } from "./chat-image-middleware"
 import { bindInlineDocuments } from "./inline-documents"
+import { initialMcpCatalog } from "../mcp/startup"
 import { loadAttachmentSkills } from "./attachment-skills"
 import { chapterReceipt } from "./document-chapters"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
@@ -1431,6 +1432,50 @@ interface ScopedMcpCapabilityService extends McpCapabilityService {
   ): Promise<McpInvocationResult>
 }
 
+type McpCallContext = { workspacePath: string; threadId?: string; inAppBrowserSignal?: AbortSignal }
+
+function invokeEager(
+  service: ScopedMcpCapabilityService, tool: McpCapabilityTool,
+  context: McpCallContext, args: Record<string, unknown>
+) {
+  if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+    return service.invoke(tool.capabilityId, args, context.inAppBrowserSignal, { requireBrowserTarget: true })
+  }
+  return invokeMcpToolWithPlaywrightInAppBrowserSupport({
+    tool, workspacePath: context.workspacePath, threadId: context.threadId,
+    signal: context.inAppBrowserSignal, args, invoke: () => service.invoke(tool.capabilityId, args)
+  })
+}
+
+// A late eager schema cannot be added to an existing agent. For this turn
+// expose it through the existing bridge, retaining scoped aliases and hooks.
+export function lateMcpCatalog(
+  service: ScopedMcpCapabilityService, blocked: ReadonlySet<string>, context: McpCallContext
+): McpCapabilityService {
+  const visible = (t: McpCapabilityTool) => ![t.toolId,t.capabilityId,t.canonicalToolId].some(id=>id && blocked.has(id))
+  const deferred = (t: McpCapabilityTool) => ({ ...t, visibility: "lazy" as const })
+  const resolve = async (id: string) => {
+    const tools = await service.listTools()
+    const maps = buildAliasMaps(tools)
+    const t = maps.capabilityById.get(id) ?? maps.toolIds.get(id) ?? maps.canonicalToolIds.get(id)
+    return t && visible(t) ? t : null
+  }
+  return {
+    listTools: async () => (await service.listTools()).filter(visible).map(deferred),
+    getTool: async id => {
+      const t = await resolve(id)
+      return t && deferred(t)
+    },
+    invoke: async (id, args, signal) => {
+      const t = await resolve(id)
+      if (!t) throw Error("MCP tool unavailable")
+      return t.visibility === "eager" ? invokeEager(service,t,context,args) : service.invoke(t.capabilityId,args,signal)
+    },
+    invalidate: reason => service.invalidate(reason),
+    close: () => service.close()
+  }
+}
+
 export function createEagerMcpTools(
   capabilityService: ScopedMcpCapabilityService,
   tools: McpCapabilityTool[],
@@ -1442,21 +1487,7 @@ export function createEagerMcpTools(
         listTools: capabilityService.listTools.bind(capabilityService),
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
-        invoke: async (_idOrAlias, args) => {
-          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
-            return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
-              requireBrowserTarget: true
-            })
-          }
-          return invokeMcpToolWithPlaywrightInAppBrowserSupport({
-            tool,
-            workspacePath: context.workspacePath,
-            threadId: context.threadId,
-            signal: context.inAppBrowserSignal,
-            args,
-            invoke: () => capabilityService.invoke(tool.capabilityId, args)
-          })
-        },
+        invoke: async (_idOrAlias, args) => invokeEager(capabilityService, tool, context, args),
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
       },
@@ -6666,6 +6697,9 @@ The workspace root is: ${fileRoot}`
     console.log("[Runtime] Memory disabled for this session")
   }
 
+  const fastMcpStart = inline && !options.filesystemAccess && !options.capabilityService &&
+    !options.agentId && !options.allowedToolNames && !managedExecution
+  const mcpSignal = fastMcpStart ? options.abortSignal : sideConversationSignal
   const capabilityService = createScopedMcpCapabilityService(
     options.capabilityService ??
       (disableMcpTools
@@ -6686,7 +6720,7 @@ The workspace root is: ${fileRoot}`
     {
       workspacePath,
       threadId,
-      abortSignal: sideConversationSignal,
+      abortSignal: mcpSignal,
       agentId,
       pluginOutputDir,
       systemId,
@@ -6748,7 +6782,7 @@ The workspace root is: ${fileRoot}`
     mcpTools = createEagerMcpTools(capabilityService, eagerMcpMetadata, {
       workspacePath,
       threadId: options.threadId,
-      inAppBrowserSignal: sideConversationSignal
+      inAppBrowserSignal: mcpSignal
     })
     console.log(
       "[Runtime] Constrained coordinator worker: keeping",
@@ -6756,7 +6790,13 @@ The workspace root is: ${fileRoot}`
       "eager MCP tools (deferred bridge + code_exec withheld)"
     )
   } else {
-    allMcpTools = await capabilityService.listTools()
+    // Only attachment turns can proceed without a complete catalog. Other routes
+    // may require eager tool schemas on the very first request.
+    const initial = fastMcpStart
+      ? await initialMcpCatalog(capabilityService, options.abortSignal)
+      : await capabilityService.listTools()
+    allMcpTools = initial ?? []
+    if (!initial) console.log("[Runtime] MCP discovery continues in background")
     // Disable ad hoc code_exec authoring in Agent Team and project mode. Saved tools remain
     // available through the deferred-tool bridge when code exec is enabled.
     codeExecRouteEnabled =
@@ -6766,15 +6806,18 @@ The workspace root is: ${fileRoot}`
     mcpTools = createEagerMcpTools(capabilityService, eagerMcpMetadata, {
       workspacePath,
       threadId: options.threadId,
-      inAppBrowserSignal: sideConversationSignal
+      inAppBrowserSignal: mcpSignal
     })
     toolSearchTools = await createToolSearchTools(
-      capabilityService,
+      initial ? capabilityService : lateMcpCatalog(capabilityService, runtimeBlockedToolNames, {
+        workspacePath, threadId: options.threadId, inAppBrowserSignal: mcpSignal
+      }),
       { workspacePath, threadId: options.threadId },
       {
         codeExecRouteEnabled,
         savedToolsEnabled: codeExecEnabled
-      }
+      },
+      { tools: allMcpTools, pending: !initial }
     )
 
     if (allMcpTools.length > 0) {
@@ -6784,7 +6827,7 @@ The workspace root is: ${fileRoot}`
         "lazy:",
         lazyMcpMetadata.length
       )
-    } else {
+    } else if (initial) {
       console.log("[Runtime] No MCP tools available in capability service")
     }
   }
@@ -8137,7 +8180,10 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     ? await loadAttachmentSkills(
       options.inlineDocuments?.fullReview ? options.inlineDocuments.files :
         options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
-      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,options.onSkillActivated)
+      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,(skill) => {
+        options.onSkillActivated?.(skill)
+        options.inlineDocuments?.notice?.("已读取技能 " + skill.name + "/SKILL.md")
+      })
     : undefined
   const agent = createDeepAgent({
     middleware: [
@@ -8258,6 +8304,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     fileProgramMiddleware: fileProgram
       ? (await import("../file-runtime/graph")).fileProgramMiddleware({
           turn:fileProgram, docs:options.inlineDocuments, scope:inline?.programScope, skills:attachmentGuides,
+          preview:inline?.preview, inputBudget:mainModelInputBudget,
           moduleGuide:await (await import("../file-runtime/ipc")).runtimeGuide(),
           signal:options.abortSignal, model:customConfig, check:validateProgram, approve:requestApproval
         })

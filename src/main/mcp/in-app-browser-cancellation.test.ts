@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { setImmediate as waitForImmediate } from "node:timers/promises"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../shared/browser-types"
-import { createEagerMcpTools, createScopedMcpCapabilityService } from "../agent/runtime"
+import { createToolSearchTools } from "../agent/tools/tool-search-tool"
+import { createEagerMcpTools, createScopedMcpCapabilityService, lateMcpCatalog } from "../agent/runtime"
 import { configureBrowserCdpEndpoint } from "../browser/cdp/browser-cdp"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import type { BrowserService } from "../browser/core/browser-service"
@@ -48,7 +49,7 @@ vi.mock("../storage", async (importOriginal) => ({
   })
 }))
 
-vi.mock("./tool-example-store", () => ({ recordSuccessfulToolExample: vi.fn() }))
+vi.mock("./tool-example-store", () => ({ recordSuccessfulToolExample: vi.fn(), getStoredToolExample: vi.fn() }))
 vi.mock("../hooks/http-runner", () => ({ executeHttpHook }))
 vi.mock("../services/harness-stage-attribution", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../services/harness-stage-attribution")>()),
@@ -144,6 +145,40 @@ describe("side conversation MCP dispatch", () => {
     resolveStage.mockReset()
     providers.plugin = ""
     providers.connector = "In-app-browser"
+  })
+
+  it("routes late eager tools through the scoped bridge without exposing blocked aliases", async () => {
+    const callTool = vi.fn().mockResolvedValue(response("late"))
+    getClient.mockResolvedValue({listTools: async () => ({ tools: [{ name: "lookup" }, { name: "hidden" }] }), callTool})
+    const scoped = scopeService()
+    const tools = await scoped.listTools()
+    const lookup = tools.find(t=>t.toolName === "lookup")!
+    const hidden = tools.find(t=>t.toolName === "hidden")!
+    expect(lookup.visibility).toBe("eager")
+    const late = lateMcpCatalog(scoped, new Set([hidden.toolId]), {workspacePath:"/workspace"})
+    const [search,inspect,invoke] = await createToolSearchTools(late,{workspacePath:"/workspace",threadId:"t"},
+      {savedToolsEnabled:false},{tools:[],pending:true}) as {invoke(input:unknown):Promise<string>}[]
+    expect(await search.invoke({query:lookup.toolId})).toContain(lookup.toolId)
+    expect(await inspect.invoke({tool_ids:[lookup.toolId],caller:"invoke_deferred_tool"})).toContain(lookup.toolId)
+    expect(await invoke.invoke({tool_id:lookup.toolId,tool_args:{}})).toContain("late")
+    expect(await late.getTool(hidden.capabilityId)).toBeNull()
+    expect((await late.listTools()).map(t=>t.toolId)).not.toContain(hidden.toolId)
+    await expect(late.invoke(hidden.capabilityId,{})).rejects.toThrow("unavailable")
+    expect(callTool).toHaveBeenCalledOnce()
+  })
+
+  it("discards discovery invalidated while connecting and can rebuild", async () => {
+    const service = getGlobalMcpCapabilityService()
+    getClient.mockResolvedValueOnce({
+      async listTools() {
+        await service.invalidate("settings changed")
+        return { tools: [{ name: "stale" }] }
+      }
+    })
+    await expect(service.listTools()).rejects.toThrow("configuration changed")
+    const { navigate } = await loadTools(vi.fn())
+    expect(navigate.toolName).toBe("browser_navigate")
+    expect((await service.listTools()).some(t => t.toolName === "stale")).toBe(false)
   })
 
   it("prepares the shared browser before invoking browser_tabs", async () => {
@@ -288,6 +323,30 @@ describe("side conversation MCP dispatch", () => {
       )
     }
   )
+
+  it("stops a late attachment call during discovery without cancelling other users", async () => {
+    providers.connector = "Fixture"
+    const controller = new AbortController()
+    const started = Promise.withResolvers<void>()
+    const discovery = Promise.withResolvers<{ tools: { name: string }[] }>()
+    const callTool = vi.fn().mockResolvedValue(response("written"))
+    getClient.mockResolvedValue({listTools: () => { started.resolve(); return discovery.promise },callTool})
+    const late = lateMcpCatalog(scopeService(controller.signal),new Set(),{workspacePath:"/workspace",inAppBrowserSignal:controller.signal})
+    const ordinary = scopeService()
+    const bridge = await createToolSearchTools(late,{workspacePath:"/workspace",threadId:"t"},
+      {savedToolsEnabled:false},{tools:[],pending:true}) as {invoke(input:unknown):Promise<string>}[]
+    const outcome = expect(bridge[2].invoke({tool_id:"mcp__fixture__fixture_write",tool_args:{}}))
+      .rejects.toMatchObject({name:"AbortError"})
+    await started.promise
+    const shared = ordinary.listTools()
+    controller.abort()
+    await outcome
+    discovery.resolve({tools:[{name:"fixture_write"}]})
+    const [item] = await shared
+    expect(callTool).not.toHaveBeenCalled()
+    await ordinary.invoke(item.capabilityId,{})
+    expect(callTool).toHaveBeenCalledOnce()
+  })
 
   it("stops waiting for shared connector discovery without dispatching the cancelled call", async () => {
     providers.connector = "Fixture"

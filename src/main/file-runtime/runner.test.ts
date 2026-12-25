@@ -141,9 +141,25 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
       runFileProgram(runtime, { ...request, source, outputs: [] }, signal)
     expect((await execute("print(inputs['left'].read_text())")).report).toBe("hello\n")
     expect((await execute("print('ignored')\nreport({'n': 1})")).report).toEqual({ n: 1 })
-    const large = (await execute("print('你好' * 100000)")).report
+    const scratch = [
+      "import sys,tempfile",
+      "sys.stdout.reconfigure(encoding='utf-8')",
+      "with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as f:",
+      " f.write('中文')",
+      " f.seek(0)",
+      " print(f.read())"
+    ].join("\n")
+    expect((await execute(scratch)).report).toBe("中文\n")
+    const source = "print('你好' * 100000)"
+    const standalone = (await execute(source)).report
+    expect(standalone).toContain("输出已截断")
+    expect(Buffer.byteLength(JSON.stringify(standalone))).toBeLessThanOrEqual(12000)
+    const large = (
+      await runFileProgram(runtime, { ...request, source, outputs: [], printLimit: 49152 }, signal)
+    ).report
+    expect(Buffer.byteLength(JSON.stringify(large))).toBeGreaterThan(12000)
     expect(large).toContain("输出已截断")
-    expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(12000)
+    expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(49152)
   }, 240000)
   it.skipIf(process.platform !== "win32")(
     "reuses the read-only interpreter without changing its ACL on each Windows launch",

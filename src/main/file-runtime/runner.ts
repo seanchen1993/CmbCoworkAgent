@@ -40,6 +40,7 @@ export type Runtime = {
   readSid?: string
 }
 export type Program = {
+  printLimit?: 49152
   source: string
   inputs: { as: string; bytes: Uint8Array; format: string }[]
   outputs: { key: string; format: string }[]
@@ -69,7 +70,7 @@ const hints: Record<string, string> = {
   SyntaxError: "检查语法、引号和括号",
   IndentationError: "检查代码块缩进",
   TabError: "请统一缩进",
-  TypeError: "检查参数类型、数量和调用方式",
+  TypeError: "检查参数类型、数量和调用方式，可用 inspect.signature 核实参数，Path 需要时转 str",
   ValueError: "检查输入值和文件格式",
   KeyError: "键不存在，请核对字典键或 inputs 的 r1、r2 等别名",
   IndexError: "索引越界，请检查长度与从零开始的下标",
@@ -77,7 +78,7 @@ const hints: Record<string, string> = {
   ModuleNotFoundError: "检查已列模块和名称，增强模块需 enhanced=true",
   ImportError: "检查内置库名称及导入的成员",
   FileNotFoundError: "文件不存在，请使用 inputs 中的路径",
-  PermissionError: "只能读取授权输入，写入已声明的 output 路径",
+  PermissionError: "使用 tempfile.TemporaryFile() 存放中间文件，交付或预览只写声明的 output(key) 路径",
   UnicodeDecodeError: "检查文件编码或先用二进制模式读取",
   ZeroDivisionError: "除数为零",
   PdfReadError: "请检查 PDF 格式和加密状态",
@@ -336,6 +337,7 @@ export async function runPreparedProgram(
   const inputs = request.inputs.map((v, i) => "in" + i + "." + v.format)
   const outputs = request.outputs.map((v, i) => "out" + i + "." + v.format)
   const job = {
+    printLimit: request.printLimit,
     source: request.source,
     inputs: Object.fromEntries(request.inputs.map((v, i) => [v.as, absolutePath(inputs[i])])),
     outputs: Object.fromEntries(request.outputs.map((v, i) => [v.key, absolutePath(outputs[i])]))

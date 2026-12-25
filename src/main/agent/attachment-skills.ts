@@ -24,6 +24,7 @@ export function attachmentSkillFor(filename: string) {
 }
 
 export interface AttachmentSkills {
+  takeNotice?(): string
   text: string
   load(files: InlineDocuments["files"]): Promise<void>
 }
@@ -37,7 +38,9 @@ export async function loadAttachmentSkills(
   onActivated?: (skill: { name: string; path: string }) => void
 ): Promise<AttachmentSkills> {
   const pending = new Map<string, Promise<void>>()
+  const activated: string[] = []
   const skills: AttachmentSkills = {
+    takeNotice: () => activated.splice(0).map(name => "\n已读取技能 " + name + "/SKILL.md").join(""),
     text: "",
     async load(files) {
       if (!sources.includes(builtin)) return
@@ -74,6 +77,7 @@ export async function loadAttachmentSkills(
     const { frontmatter, body } = parseSkillFrontmatter(markdown)
     if (frontmatter.name !== name || !body.trim()) return
     skills.text += "\n\n" + body.trim()
+    activated.push(name)
     onActivated?.({ name, path })
   }
   await skills.load(initial)

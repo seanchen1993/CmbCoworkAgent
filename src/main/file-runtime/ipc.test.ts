@@ -15,6 +15,7 @@ const f = vi.hoisted(() => ({
   mode: "none",
   yolo: false,
   save: vi.fn(),
+  deliver: vi.fn(),
   packaged: true,
   path: vi.fn(),
   policy: {},
@@ -65,7 +66,7 @@ vi.mock("./environment", () => ({
     enable: vi.fn()
   })
 }))
-vi.mock("./delivery", () => ({ recoverDeliveries: async () => {} }))
+vi.mock("./delivery", () => ({ recoverDeliveries: async () => {}, deliverOnce: f.deliver }))
 vi.mock("./skills", () => ({ fileSkills: async () => ({ text: "", load: async () => {} }) }))
 vi.mock("./transport", () => ({ privateCompletion: () => f.send }))
 afterEach(() => {
@@ -96,6 +97,8 @@ function setup() {
     deny: () => {
       trusted = false
     },
+    download: (token: string, client = sender) =>
+      handlers.get("file-runtime:download")({ sender: client }, token),
     available: () => handlers.get("file-runtime:available")({ sender }),
     invoke: (op = "select") =>
       handlers.get("file-runtime:action")({ sender }, { id, op, model: "ref", prompt: "test" })
@@ -410,4 +413,139 @@ it.each([
   )
   expect(result).toContain(hint)
   expect(report).not.toHaveBeenCalled()
+})
+
+it("keeps previews out of save dialogs and rejects previews without a visual grant", async () => {
+  setup()
+  const preview = vi.fn(),
+    deliver = vi.fn(),
+    report = vi.fn()
+  const program = {
+    title: "inspect",
+    source: "pass",
+    positions: [1],
+    outputs: [{ key: "page", format: "png" as const }]
+  }
+  const run = {
+    program,
+    budget: { count: 0, bytes: 0 },
+    report,
+    progress: vi.fn(),
+    snapshots: new TurnSnapshots()
+  }
+  const invoke = (granted: boolean) =>
+    runDirect(
+      "root",
+      { ...run, preview: granted ? preview : undefined },
+      [],
+      new AbortController().signal,
+      vi.fn(),
+      deliver
+    )
+  expect(await invoke(false)).toContain("不允许")
+  expect(f.run).not.toHaveBeenCalled()
+  f.run.mockResolvedValueOnce({
+    report: "中文",
+    artifacts: [{ key: "page", format: "png", bytes: Buffer.from("pixels") }]
+  })
+  expect(await invoke(true)).toContain("临时预览 1 张")
+  expect(preview).toHaveBeenCalledWith(["data:image/png;base64,cGl4ZWxz"])
+  expect(deliver).not.toHaveBeenCalled()
+  expect(report).toHaveBeenCalledWith(JSON.stringify("中文"))
+  f.run.mockResolvedValueOnce({
+    report: 1,
+    artifacts: [
+      { key: "page", format: "png", bytes: Buffer.from("pixels") },
+      { key: "final", format: "png", bytes: Buffer.from("final") },
+      { key: "scratch", format: "txt", bytes: Buffer.from("scratch") }
+    ]
+  })
+  deliver.mockResolvedValue(true)
+  const mixed = {
+    ...program,
+    outputs: [
+      ...program.outputs,
+      { key: "final", format: "png" as const, save: true },
+      { key: "scratch", format: "txt" as const }
+    ]
+  }
+  expect(
+    await runDirect(
+      "root",
+      { ...run, program: mixed, preview },
+      [],
+      new AbortController().signal,
+      vi.fn(),
+      deliver
+    )
+  ).toContain("已保存 1 份")
+  expect(deliver).toHaveBeenCalledOnce()
+  expect(deliver.mock.calls[0][0]).toBe("final")
+  expect(preview).toHaveBeenLastCalledWith(["data:image/png;base64,cGl4ZWxz"])
+})
+
+it("waits for an explicit desktop download and binds it to the original window", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  const item = { key: "page", format: "png" as const, bytes: Buffer.from("pixels") }
+  f.run.mockResolvedValue({ report: 42, artifacts: [item] })
+  const offer = async () => {
+    const result = await executeTask(
+      { webContents: h.sender } as unknown as BrowserWindow,
+      { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
+      () => true,
+      {
+        direct: {
+          program: {
+            title: "test",
+            source: "pass",
+            positions: [1],
+            outputs: [{ key: "page", format: "png", save: true }]
+          },
+          report: vi.fn(),
+          progress: vi.fn(),
+          snapshots: new TurnSnapshots(),
+          budget: { count: 0, bytes: 0 }
+        },
+        source: "desktop",
+        confirm: async () => true,
+        scope: "test",
+        signal: new AbortController().signal,
+        inputs: async () => [],
+        check: vi.fn()
+      }
+    )
+    expect(result).not.toContain("pixels")
+    return result.split("可下载 page.png ")[1]
+  }
+  const navigate = (isMainFrame: boolean, isSameDocument: boolean) =>
+    h.sender.emit("did-start-navigation", { isMainFrame, isSameDocument })
+  f.run.mockImplementationOnce(async () => {
+    navigate(false, false)
+    navigate(true, true)
+    return { report: 42, artifacts: [item] }
+  })
+  const id = await offer()
+  navigate(false, false)
+  navigate(true, true)
+  expect(id).toBeTruthy()
+  expect(await h.download(id, new EventEmitter())).toContain("失效")
+  expect(f.save).not.toHaveBeenCalled()
+  f.save.mockResolvedValueOnce({ canceled: true }).mockResolvedValue({ filePath: "file.png" })
+  expect(await h.download(id)).toBe("已取消")
+  expect(await h.download(id)).toBe("已保存")
+  expect(await h.download(id)).toContain("失效")
+  expect(f.deliver).toHaveBeenCalledOnce()
+  const other = await offer()
+  navigate(false, false)
+  navigate(true, true)
+  navigate(true, false)
+  expect(await h.download(other)).toContain("失效")
+  f.run.mockImplementationOnce(async () => {
+    navigate(false, false)
+    navigate(true, false)
+    return { report: 42, artifacts: [item] }
+  })
+  expect(await offer()).toBeUndefined()
 })

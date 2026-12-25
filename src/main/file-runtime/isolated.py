@@ -173,20 +173,27 @@ def check_delimited(text, delimiter):
 
 class Console(io.StringIO):
     # Keep memory bounded even for scripts which print entire documents.
+    encoding = "utf-8"
+
+    def reconfigure(self, *, encoding=None, **kwargs):
+        if encoding:
+            import codecs
+            codecs.lookup(encoding)
+
     def write(self, text):
-        room = max(0, 12001 - self.tell())
+        room = max(0, self.limit + 1 - self.tell())
         super().write(text[:room])
         return len(text)
 
     def result(self):
         text = self.getvalue()
-        if len(json.dumps(text, ensure_ascii=False).encode()) <= 12000:
+        if len(json.dumps(text, ensure_ascii=False).encode()) <= self.limit:
             return text
         # Keep a prefix that fits the model's JSON byte budget, including escapes.
         low, high = 0, len(text)
         while low + 1 < high:
             mid = (low + high) // 2
-            if len(json.dumps(text[:mid], ensure_ascii=False).encode()) <= 11900:
+            if len(json.dumps(text[:mid], ensure_ascii=False).encode()) <= self.limit - 100:
                 low = mid
             else:
                 high = mid
@@ -229,6 +236,7 @@ if __name__ == "__main__":
         kit.report = report
         reported = False
         console = Console()
+        console.limit = config.get('printLimit', 12000)
         scope = {"__name__": "__main__", "inputs": kit.inputs, "report": report, "output": kit.output}
         try:
             with redirect_stdout(console):

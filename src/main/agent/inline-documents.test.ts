@@ -322,7 +322,7 @@ it("uses plain schemas and projects only current tool receipts into the regular 
     type: "image_url",
     image_url: { url: image }
   })
-  expect(JSON.stringify(requests[3])).not.toContain(image)
+  expect(JSON.stringify(requests[3])).toContain(image)
   expect(JSON.stringify(result.messages)).not.toMatch(
     /PRIVATE EXCERPT|FIGURE|data:image|imageCount/
   )
@@ -963,4 +963,44 @@ it("reuses an automatic review if the programming tool is unavailable", async ()
   expect(JSON.stringify(requests[0].messages)).toContain("AUTO_SCOPE")
   expect(JSON.stringify(requests[1].messages)).toContain("本轮已提供全文核对结果")
   expect(JSON.stringify(state.messages)).not.toContain("AUTO_SCOPE")
+})
+
+it.each([0,30])("keeps verified previews and reports private even at quota (prior runs %i)",async(runs)=>{
+  const f=setup()
+  f.documents.files=[{position:2,name:"file.csv",imageCount:0,unscanned:true}]
+  f.documents.authorizedOriginal=async()=>Buffer.from("ok")
+  const reader=f.bind()!
+  expect(reader.preview).toBeDefined()
+  const ipc=await import("../file-runtime/ipc")
+  const {fileProgramMiddleware}=await import("../file-runtime/graph")
+  const name="run_file_program"
+  const script={title:"inspect",positions:[2],source:"pass"}
+  const requests=responseFixture("done",[
+    {name:readText,args:{op:"structure",position:2}},
+    {name,args:{...script,outputs:[{key:"page",format:"png"}]}}
+  ],{name,args:script})
+  vi.spyOn(ipc,"runtimeAvailable").mockReturnValue(true)
+  let count=0
+  vi.spyOn(ipc,"executeTask").mockImplementation(async (_w,_r,_v,task)=>{
+    task!.direct.report("PRIVATE_"+(++count))
+    task!.direct.preview?.([image])
+    return "ok"
+  })
+  const model=getModelInstance(f.config,undefined,1,"agent","fixture",reader.check,{previouslyConfirmed:true,mode:"text",projectingImage:reader.projectingImage})
+  const program=fileProgramMiddleware({
+    model:f.config,check:reader.check,scope:reader.programScope,preview:reader.preview,docs:f.documents,
+    turn:{runs,owner:{webContents:{id:42},isDestroyed:()=>false} as never,threadId:"t",modelId:f.config.ref,question:"inspect",source:"desktop",hasInputs:true,check:vi.fn()},
+    approve:vi.fn()
+  })
+  const result=await createAgent({model,tools:[],middleware:[program,reader.middleware(16000)]}).invoke({messages:[new HumanMessage("inspect")]})
+  expect(count).toBe(2)
+  const final=JSON.stringify(requests.at(-1)?.messages)
+  if(runs === 30) expect(JSON.stringify(requests.at(-1)?.tools)).not.toContain("run_file_program")
+  for(const evidence of [image,"PRIVATE_1","PRIVATE_2"])expect(final).toContain(evidence)
+  expect(JSON.stringify(result.messages)).not.toMatch(/PRIVATE_|data:image/)
+  f.documents.files[0].textOnly=true
+  expect(f.bind()?.preview).toBeUndefined()
+  f.documents.files[0].textOnly=false
+  f.options.attachmentDelivery!.omittedImages=1
+  expect(f.bind()?.preview).toBeUndefined()
 })

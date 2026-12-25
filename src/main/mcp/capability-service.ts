@@ -223,6 +223,7 @@ async function listServerTools(
 
 class ManagedMcpCapabilityService implements McpCapabilityService {
   private cache: CapabilityCache | null = null
+  private revision = 0
   private initPromise: Promise<void> | null = null
   private readonly schemaCache = new SchemaCache()
 
@@ -303,6 +304,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   }
 
   async invalidate(reason?: string): Promise<void> {
+    this.revision++
     if (reason) {
       console.log(`[MCP] invalidate requested: ${reason}`)
     }
@@ -364,6 +366,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   }
 
   private async rebuild(): Promise<void> {
+    const revision = this.revision
     const sources = this.readSources()
     const fingerprint = buildFingerprint(sources)
 
@@ -444,6 +447,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         return left.toolName.localeCompare(right.toolName)
       })
 
+      if (revision !== this.revision || fingerprint !== buildFingerprint(this.readSources())) {
+        throw new Error("MCP configuration changed during initialization")
+      }
       const previous = this.cache
       this.cache = {
         fingerprint,

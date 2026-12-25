@@ -474,6 +474,7 @@ const electronAPI = {
     ipcRenderer.on("file-runtime:step", handler)
     return () => ipcRenderer.removeListener("file-runtime:step", handler)
   },
+  downloadFileProgram: (id: string): Promise<string> => ipcRenderer.invoke("file-runtime:download", id),
   fileProgramAvailable: (): Promise<boolean> => ipcRenderer.invoke("file-runtime:available"),
   fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string): Promise<string> =>
     ipcRenderer.invoke("file-runtime:action", { id, op, model, prompt }),
