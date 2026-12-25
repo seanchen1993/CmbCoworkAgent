@@ -293,7 +293,7 @@ describe("M3 Feature 看板", () => {
     const done = store.getBoardWork(first.id)
     expect(done.boardStatus).toBe("done")
     expect(await runBotFeatureCommand(host, task.id, { action: "read", projectId: "p", slug }))
-      .toMatchObject({ blockedReason: "该特性已完成", availableActions: [] })
+      .toMatchObject({ startBlockedReason: "该特性已完成", availableActions: [] })
     await expect(runBotFeatureCommand(host, task.id, {
       action: "start", projectId: "p", slug, requestKey: "manage-done"
     })).rejects.toThrow("已完成")
@@ -360,6 +360,9 @@ describe("M3 Feature 看板", () => {
     expect(tools(generalTask, ordinary).map(tool => tool.name)).toEqual(["bot_feature_list", "bot_feature_read"])
     expect(tools({ ...main, spaceId: undefined, mockSource: { transport: "im", audienceKey: "im:unbound" } } as BotTask)).toEqual([])
     const read = tools(generalTask, ordinary)[1]
+    expect((read.schema as ZodType).safeParse({ slug, cursor: "page" }).success).toBe(false)
+    expect((read.schema as ZodType).safeParse({ slug, threadId: "session", cursor: "page" }).success).toBe(true)
+    expect((read.schema as ZodType).safeParse({ slug, includeHistory: true }).success).toBe(false)
     expect((read.schema as ZodType).safeParse({ projectId: "p", slug, followId: "legacy" }).success).toBe(false)
     const update = tools(main)[2]
     expect((update.schema as ZodType).safeParse({

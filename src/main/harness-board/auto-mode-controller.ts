@@ -144,9 +144,14 @@ export function isActiveManagedRunSession(threadId: string, expectedRunId?: stri
   }
 }
 
-function publishManagedRunChanged(run: ManagedRunSummary): void {
+export interface BotStopSource {
+  threadId: string
+  bindingId?: string
+}
+
+function publishManagedRunChanged(run: ManagedRunSummary, stopSource?: BotStopSource): void {
   void import("../bots/feature-service")
-    .then(({ publishFeatureRun }) => publishFeatureRun(run))
+    .then(({ publishFeatureRun }) => publishFeatureRun(run, stopSource))
     .catch((error) => console.warn("[BotFeatures] 托管状态回传失败", error))
   const event: ManagedRunChangeEvent = {
     projectId: run.projectId,
@@ -352,7 +357,8 @@ async function markTerminal(
   eventType: "run_cancelled" | "run_failed" | "run_completed",
   decisionEventId: string | undefined,
   reasonCode?: string,
-  decisionNotificationId?: string
+  decisionNotificationId?: string,
+  stopSource?: BotStopSource
 ): Promise<void> {
   const now = formatGmt8Timestamp()
   const persistedReason = boundedManagedRunReason(reason)
@@ -388,7 +394,7 @@ async function markTerminal(
   interruptHumanGatesForRun(run.runId)
   harnessNotifications.invalidateRun(run.runId, decisionNotificationId)
   stopRequestedRunIds.delete(next.runId)
-  publishManagedRunChanged(lastRunSummary(persisted))
+  publishManagedRunChanged(lastRunSummary(persisted), stopSource)
 }
 
 async function finishManagedRunAtRetryLimit(
@@ -823,7 +829,8 @@ export async function startManagedRun(
 
 export async function stopManagedRun(
   input: ManagedRunStopInput,
-  beforeStop?: (current: ManagedRunSnapshot) => void
+  beforeStop?: (current: ManagedRunSnapshot) => void,
+  stopSource?: BotStopSource
 ): Promise<boolean> {
   const active = managedRunStore.findRunningRun(input.projectId, input.featureId)
   if (active?.snapshot?.status !== "running" || active.snapshot.runId !== input.runId) {
@@ -865,7 +872,9 @@ export async function stopManagedRun(
       beforeStop ? "已停止托管的自动推进" : "用户停止托管模式，已有会话继续运行但不再自动推进",
       "run_cancelled",
       stopped.event.eventId,
-      "user_stop_requested"
+      "user_stop_requested",
+      undefined,
+      stopSource
     )
     return true
   })

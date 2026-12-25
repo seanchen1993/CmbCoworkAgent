@@ -280,6 +280,31 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe("start managed mode with an existing session", () => {
+  it("closes only the cancelled Bot stream after cleanup, including when its session is reused", async () => {
+    let finish!: () => void
+    const completion = new Promise<void>(resolve => { finish = resolve })
+    dependencies.botTurn.mockImplementation(async (_id, request, _delivery, _context, startStream) => {
+      startStream()
+      return { threadId: request.threadId, completion }
+    })
+    const run = await startManagedRun(
+      { projectId: "project", featureId: "feature", existingThreadId: "origin", workspacePath: root, delivery },
+      { operationId: "b".repeat(64), authorize: vi.fn(), created: vi.fn() }
+    )
+    const [, request, , context] = dependencies.botTurn.mock.calls[0]
+    const source = { threadId: "project-main" }
+    expect(await stopManagedRun(run, vi.fn(), source)).toBe(true)
+    context.onRunCancelled()
+    const channel = `agent:stream:origin:request:${request.streamRequestId}`
+    expect(dependencies.send).not.toHaveBeenCalledWith(channel, { type: "done" })
+    await start()
+    finish()
+    await completion
+    expect(dependencies.send).toHaveBeenCalledWith(channel, { type: "done" })
+    expect(dependencies.send.mock.calls.filter(([, event]) => event.type === "done")).toHaveLength(1)
+    expect(dependencies.botChanged).toHaveBeenCalledWith(expect.objectContaining({ status: "cancelled" }), source)
+  })
+
   it("durably claims a Bot-owned run before submission and transfers the same origin to its next project session", async () => {
     const operationId = "b".repeat(64)
     const claimed = vi.fn()

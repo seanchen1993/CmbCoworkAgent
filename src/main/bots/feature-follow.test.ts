@@ -67,6 +67,7 @@ vi.mock("../storage", () => ({
   isMemoryEnabled: () => false,
   getBuiltinRobotSettings: () => ({ enabled: false })
 }))
+vi.mock("../thread-message-hydration/client", () => ({ readThreadMessagesPageInWorker: io.page }))
 vi.mock("../db", () => ({
   getDb: vi.fn(),
   saveToDisk: vi.fn(),
@@ -74,7 +75,6 @@ vi.mock("../db", () => ({
   getThread: io.thread,
   getThreadCore: io.thread,
   getFeatureThreadSummaries: io.featureThreads,
-  getThreadMessagesPage: io.page,
   upsertThreadMessages: io.save
 }))
 vi.mock("../harness-board/managed-run-store", () => ({ managedRunStore: { getRun: io.snapshot, getLatestRun: io.latestRun, findRunningRun: io.running } }))
@@ -424,11 +424,67 @@ it.each([true, false])("shares project history with group and project child, wri
   io.grant.mockReturnValue({ state: "active" })
   io.page.mockReturnValue({ messages: [{ role: "user", content: "验收范围" }] })
   expect(await runBotFeatureCommand(host, "job", { action: "read", slug: feature.slug, threadId: "native" }))
+    .toEqual({ threadId: "native", messages: [{ role: "user", text: "验收范围" }], nextCursor: null })
+  expect(io.featureThreads).not.toHaveBeenCalled()
+  expect(io.workflowBusy).not.toHaveBeenCalled()
+  expect(await runBotFeatureCommand(host, "job", { action: "read", slug: feature.slug }))
     .toMatchObject({ stageName: "设计", sessions: [{ threadId: "native", status: "idle" }],
-      history: [{ text: "验收范围" }], availableActions: main ? ["start"] : [] })
+      managedRunStatus: "none", availableActions: main ? ["start"] : [] })
   io.access.mockResolvedValueOnce({ valid: false, message: "远程访问已关闭" })
   await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature })).rejects.toThrow("远程访问已关闭")
   expect(io.page).toHaveBeenCalledTimes(1)
+})
+
+it("reads only the selected session, skips tool pages and binds cursors to the thread", async () => {
+  projectMain()
+  child("one")
+  child("two")
+  const read = (threadId: string, cursor?: string) =>
+    runBotFeatureCommand(host, "job", { action: "read", ...feature, threadId, cursor })
+  io.page.mockResolvedValueOnce({
+    messages: [{ role: "assistant", content: "<think>private</think>最近" }],
+    hasMore: true, beforeOrdinal: 10, beforeMessageId: "ten"
+  })
+  for (const n of [9, 8, 7]) io.page.mockResolvedValueOnce({
+    messages: [{ role: "tool", content: "raw" }], hasMore: true, beforeOrdinal: n, beforeMessageId: String(n)
+  })
+  const first = await read("one")
+  expect(first).toEqual({ threadId: "one", messages: [{ role: "assistant", text: "最近" }], nextCursor: expect.any(String) })
+  if (!("nextCursor" in first) || !first.nextCursor) throw new Error("缺少历史分页")
+  expect(io.page).toHaveBeenCalledTimes(4)
+  await expect(read("two", first.nextCursor)).rejects.toThrow("分页")
+  io.page.mockResolvedValueOnce({ messages: [{ role: "user", content: "字".repeat(2100) }] })
+  expect(await read("one", first.nextCursor)).toEqual({
+    threadId: "one", messages: [{ role: "user", text: "字".repeat(2000), truncated: true }], nextCursor: null
+  })
+  expect(io.page).toHaveBeenLastCalledWith("one", expect.objectContaining({ beforeOrdinal: 7, beforeMessageId: "7" }))
+  expect(io.featureThreads).not.toHaveBeenCalled()
+  io.page.mockImplementationOnce(() => {
+    rows.delete("one")
+    return { messages: [{ role: "user", content: "不可见" }] }
+  })
+  await expect(read("one")).rejects.toThrow("删除")
+})
+
+it("identifies the last managed session without turning interrupted or failed sessions into live work", async () => {
+  projectMain()
+  child("previous", "stopped")
+  child("other")
+  rows.get("previous")!.status = "interrupted"
+  rows.get("other")!.status = "error"
+  io.latestRun.mockReturnValue({ runId: "stopped", status: "cancelled", currentSession: { threadId: "previous" } })
+  expect(await runBotFeatureCommand(host, "job", { action: "read", ...feature })).toMatchObject({
+    managedRunStatus: "cancelled", managedThreadId: "previous", availableActions: ["start"],
+    sessions: [
+      { threadId: "other", status: "failed", availableActions: ["start"] },
+      { threadId: "previous", status: "interrupted", availableActions: ["start"] }
+    ]
+  })
+  expect(io.page).not.toHaveBeenCalled()
+  incoming = { ...incoming, mockSource: undefined, spaceId: undefined }
+  io.grant.mockImplementation(id => id === "previous" ? { state: "active" } : null)
+  const privateRead = await runBotFeatureCommand(host, "job", { action: "read", ...feature })
+  expect(JSON.stringify(privateRead)).not.toContain("previous")
 })
 
 it("restricts updates to the project main conversation and rechecks writing rights", async () => {
@@ -443,7 +499,8 @@ it("restricts updates to the project main conversation and rechecks writing righ
 
 it("returns the accepted start without a second detail read and replays the same key", async () => {
   incoming = { ...incoming, workId: undefined }
-  const run = { runId: "managed", projectId: feature.projectId, featureId: feature.slug, status: "running" }
+  const run = { runId: "managed", projectId: feature.projectId, featureId: feature.slug,
+    status: "running", currentSession: { threadId: "created" } }
   io.startManaged.mockImplementation(async (_request, hooks) => {
     hooks.authorize()
     hooks.created(run)
@@ -452,8 +509,9 @@ it("returns the accepted start without a second detail read and replays the same
   })
   const command = { action: "start" as const, ...feature, requestKey: "manage" }
   const result = await runBotFeatureCommand(host, "job", command)
-  expect(result).toMatchObject({ action: "start", accepted: true })
+  expect(result).toMatchObject({ action: "start", accepted: true, sessionMode: "new", threadId: "created" })
   expect(result).not.toHaveProperty("runId")
+  run.currentSession.threadId = "later-stage"
   expect(await runBotFeatureCommand(host, "job", command)).toEqual(result)
   expect(io.startManaged).toHaveBeenCalledTimes(1)
   await expect(runBotFeatureCommand(host, "job", { ...command, message: "不同要求" })).rejects.toThrow("请求标识")
@@ -480,7 +538,7 @@ it("discovers native sessions without a follow and reserves a session when the l
   const read = (threadId: string) =>
     runBotFeatureCommand(host, "job", { action: "read", ...feature, threadId })
   for (const threadId of ["prior-review", "new-review"]) {
-    expect(await read(threadId)).toMatchObject({ history: [{ text: "验收范围" }] })
+    expect(await read(threadId)).toMatchObject({ threadId, messages: [{ text: "验收范围" }] })
     expect((await featureDetail(host)).sessions.map((s) => s.threadId)).toContain(
       threadId
     )
@@ -703,6 +761,19 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
   resolveTurn()
   await vi.waitFor(() => expect(host.featureTurns.operation("build")).toBeUndefined())
   expect(host.featureTurns.interrupt(owner.id, "build")).toBe(false)
+  expect(notice).toHaveBeenCalledTimes(1)
+})
+
+it("omits the duplicate cancellation notice only for the conversation handling the stop", () => {
+  projectMain()
+  const op = store.features.begin(owner, "job", "start", "manage", []).receipt
+  store.features.active(op.id, undefined, "run")
+  const run = { projectId: feature.projectId, featureId: feature.slug, runId: "run",
+    botOperationId: op.id, status: "cancelled" } as Parameters<typeof publishFeatureRun>[0]
+  publishFeatureRun(run, { threadId: incoming.threadId, bindingId: groupSource.bindingId })
+  expect(store.features.receipt(op.id).terminalPhase).toBe("stopped")
+  expect(io.save).not.toHaveBeenCalled()
+  expect(notice).not.toHaveBeenCalled()
 })
 
 it("rejects a revoked origin before recording a user message or starting the project stream", async () => {
@@ -1265,7 +1336,7 @@ it("leaves a manually restarted turn alone when its thread still carries managed
     return true
   })
   expect(await runBotFeatureCommand(host, "job", { ...feature, action: "read" }))
-    .toMatchObject({ managed: true, availableActions: ["stop"], sessions: [{ managed: false }] })
+    .toMatchObject({ managedRunStatus: "running", availableActions: ["stop"], sessions: [{ managed: false }] })
   expect(await runBotFeatureCommand(host, "job", { ...feature, action: "stop", requestKey: "auto" }))
     .toMatchObject({ autoAdvanceStopped: true, verifiedIdle: false, outcome: "unverified" })
   expect(io.cancel).not.toHaveBeenCalled()
@@ -1304,14 +1375,14 @@ it("reuses an idle project session without taking over its existing IM grant", a
   const identity = { projectId: feature.projectId, featureId: feature.slug, runId: "auto" }
   io.startManaged.mockImplementation(async (input, hooks) => {
     hooks.authorize()
-    const run = { ...identity, status: "running" }
+    const run = { ...identity, status: "running", currentSession: { threadId: input.existingThreadId } }
     hooks.created(run)
     bindManagedFeatureSession({ ...identity, nodeId: "design" }, input.existingThreadId, hooks.operationId)
     return run
   })
   expect(await runBotFeatureCommand(host, "job", {
     ...feature, action: "start", requestKey: "reuse", threadId: "manual"
-  })).toMatchObject({ action: "start", accepted: true, threadId: "manual" })
+  })).toMatchObject({ action: "start", accepted: true, sessionMode: "existing", threadId: "manual" })
   expect(io.startManaged.mock.calls[0][0].existingThreadId).toBe("manual")
   expect(host.featureStore.sessions(owner.id)).toEqual([])
 })

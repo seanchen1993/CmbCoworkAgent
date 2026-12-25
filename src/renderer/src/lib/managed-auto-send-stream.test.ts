@@ -25,9 +25,11 @@ describe("managed auto-send stream lifecycle", () => {
     await vi.waitFor(() => expect(observeManagedAutoSendStream).toHaveBeenCalledOnce())
     expect(observeManagedAutoSendStream).toHaveBeenCalledWith("managed-run-1", expect.any(Function))
     expect(onTerminal).not.toHaveBeenCalled()
+    expect(stream.isLoading).toBe(true)
 
     onEvent({ type: "done" })
     await submission
+    expect(stream.isLoading).toBe(false)
     expect(onTerminal).toHaveBeenCalledExactlyOnceWith("managed-run-1")
   })
 

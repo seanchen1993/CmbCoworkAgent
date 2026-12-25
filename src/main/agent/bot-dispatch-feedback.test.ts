@@ -367,6 +367,21 @@ describe("Bot dispatch feedback", () => {
   })
 })
 
+it.each([
+  ["existing", "接着核对原来的需求。"],
+  ["new", "已在新会话中开启「报表」的托管。"],
+  [undefined, "已接受「报表」的托管请求。"]
+] as const)("confirms Feature start using the actual session mode %s", (sessionMode, expected) => {
+  const name = "bot_feature_update"
+  const args = { action: "start", slug: "报表", confirmation: { kind: "continue", text: "接着核对原来的需求。" } }
+  const assistant = new AIMessage({ content: "", tool_calls: [{ id: "call", name, args }] })
+  const result = new ToolMessage({ tool_call_id: "call", name, content: JSON.stringify({
+    kind: "bot-work-receipt", operation: name,
+    receipt: { action: "start", slug: args.slug, accepted: true, sessionMode }
+  }) })
+  expect(botDispatchFeedback([user(), assistant, result])?.acknowledgement).toBe(expected)
+})
+
 it("counts queued Feature input as accepted but leaves the user reply to the model", () => {
   const name = "bot_feature_update"
   const args = { action: "send" }

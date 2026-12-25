@@ -203,6 +203,13 @@ export class BotFeatureStore {
     if (!this.db.getRowsModified()) throw new Error("Feature 操作已结束")
     this.touch(this.receipt(id).followId)
   }
+  // Preserve the initial session on retries even after management switches stages.
+  recordStartSession(id: string, runId: string, threadId: string) {
+    this.db.run(
+      "UPDATE bot_feature_ops SET thread_id=? WHERE id=? AND run_id=? AND thread_id IS NULL",
+      [threadId, id, runId]
+    )
+  }
   finish(id: string, error?: string, terminalPhase?: "stopped") {
     this.db.run(
       "UPDATE bot_feature_ops SET state=?,error=?,terminal_phase=?,decision_id=NULL,decision_thread=NULL WHERE id=? AND state IN ('starting','active')",

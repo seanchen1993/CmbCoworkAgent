@@ -6,7 +6,6 @@ import { botMessageDate } from "./bot-message-date"
 import { botToolControlReceipt, isBotContinuationReceipt, isBotToolControlError } from "../../../shared/bots/turn-feedback"
 import { botToolResultStatus } from "./bot-tool-result-status"
 import { botWorkCardIds, botWorkReceipt, loadBotWorkCards } from "./bot-work-receipt"
-import { parseBotFeatureStopReceipt } from "./bot-feature-receipt"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
 const created_at = new Date(2026, 9, 14)
 
@@ -370,25 +369,18 @@ describe("Bot execution presentation", () => {
       expect(botWorkReceipt(tool, { content: returned.content, is_error: true }, "owner")).toBeNull()
     }
   )
-  it.each([
-    ["stopped", true, "已停止特性托管"],
-    ["stopping_requested", false, "正在停止特性执行"],
-    ["partial_background_active", false, "特性仍有后台活动"],
-    ["unverified", false, "特性停止结果待确认"]
-  ] as const)("keeps the Feature stop receipt visible for %s", (outcome, verifiedIdle, label) => {
+  it.each(["start", "send", "stop"])("uses standard tool visibility for Feature %s", action => {
     const message = call("feature", "bot_feature_update")
     const tool = message.tool_calls![0]
-    const projectId = "project"
-    const slug = "测试特性"
-    tool.args = { action: "stop", slug }
+    tool.args = { action, slug: "测试特性" }
     const returned = result("feature", false, JSON.stringify({
       kind: "bot-work-receipt", operation: tool.name,
-      receipt: { action: "stop", projectId, slug, outcome, verifiedIdle }
+      receipt: { ...tool.args, projectId: "project", ...(action === "stop"
+        ? { outcome: "stopped", verifiedIdle: true } : { accepted: true }) }
     }))
-    expect(projectBotExecution([message, returned], false).hiddenMessages.size).toBe(0)
-    expect(parseBotFeatureStopReceipt(tool, { content: returned.content })).toEqual({ projectId, slug, label })
-    expect(parseBotFeatureStopReceipt({ ...tool, args: { action: "stop", slug: "other" } }, { content: returned.content })).toBeNull()
-    expect(parseBotFeatureStopReceipt(tool, { content: returned.content, is_error: true })).toBeNull()
+    const messages = [message, returned]
+    expect(projectBotExecution(messages, false).hiddenMessages.has(message.id)).toBe(true)
+    expect(details(messages).hiddenMessages.size).toBe(0)
   })
   it.each([
     [true, "已继续原任务"],
