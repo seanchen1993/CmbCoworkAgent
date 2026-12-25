@@ -1,4 +1,5 @@
 import type { DesignAssetPreviewTicket, DesignPreviewVariationId } from "./design-package"
+import type { DesignPageRole } from "./design-group-route"
 
 export type DesignGenerationScope = "full" | "delta"
 
@@ -49,6 +50,9 @@ export interface DesignRequirementPageSummary {
   changeCount?: number
   snapshotToken?: string
   diagnostics?: string[]
+  /** Optional group route metadata. The selector contract remains unchanged. */
+  pageRole?: DesignPageRole
+  displayLabel?: string
 }
 
 export interface RequirementDesignPageRecord {

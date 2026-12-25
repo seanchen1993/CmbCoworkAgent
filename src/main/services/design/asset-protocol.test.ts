@@ -29,6 +29,23 @@ afterEach(() => {
 })
 
 describe("design-asset protocol", () => {
+  it("attaches validated query/hash to a ticket without widening entry authorization", () => {
+    const root = makeTempDir()
+    const registry = new DesignAssetRegistry()
+    const ticket = registry.issue({
+      ownerId: 7, sessionId: "ds_query", kind: "canvas", packageRoot: root,
+      entryPath: "pages/home.html", revision: 1, search: "?open=1", hash: "#details",
+      getEntryHtml: () => "<main>home</main>"
+    })
+    expect(ticket.url).toContain("/pages/home.html?open=1#details")
+    expect(registry.isAuthorizedEntryNavigation(ticket.url, 7)).toBe(true)
+    expect(registry.isAuthorizedEntryNavigation(`${ticket.origin}/pages/other.html?open=1`, 7)).toBe(false)
+    expect(() => registry.issue({
+      ownerId: 7, sessionId: "bad", kind: "canvas", packageRoot: root,
+      entryPath: "pages/home.html", revision: 1, search: "open=1", getEntryHtml: () => ""
+    })).toThrow("导航参数无效")
+  })
+
   it("isolates tokens in lowercase, checks navigation authorization, and releases packages on revoke", () => {
     const registry = new DesignAssetRegistry()
     const released: string[] = []

@@ -5498,6 +5498,8 @@ export interface CreateAgentRuntimeOptions {
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
   enableBotQuestionOptions?: boolean
+  /** Bound only for capability-enabled Design runs. */
+  designUserInputBinding?: { sessionId: string; runId: string; windowId: number }
   /** Keep request_user_input pending when a renderer is temporarily absent. */
   allowDeferredUserInputRenderer?: boolean
   /**
@@ -6678,6 +6680,7 @@ The workspace root is: ${fileRoot}`
         enableBotQuestionOptions: options.enableBotQuestionOptions,
         interactionWaitHooks: options.interactionWaitHooks,
         requestUserInputConfig: options.requestUserInputConfig
+        ,designBinding: options.designUserInputBinding
       })
     )
   }

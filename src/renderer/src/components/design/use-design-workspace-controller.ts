@@ -6,6 +6,10 @@ import { createDesignDraft, type DesignDraftState } from "./use-design-draft"
 import { getDesignSessionClient } from "./session-client"
 
 export type DesignEntryIntent = "draw" | "ai" | "import" | "restore"
+export interface DesignTransientNavigation {
+  search: string
+  hash: string
+}
 export type DesignTarget =
   | { kind: "draft"; draft: DesignDraftState }
   | {
@@ -14,12 +18,9 @@ export type DesignTarget =
       groupId: string | null
       entryIntent: DesignEntryIntent
       preserved?: DesignDraftState
+      transientNavigation?: DesignTransientNavigation
     }
   | { kind: "group"; id: string }
-
-const WIDTH = "design_sidebar_width_v1"
-const COLLAPSED = "design_sidebar_collapsed_v1"
-const clamp = (value: number) => Math.max(220, Math.min(420, Math.round(value)))
 
 function readPreference(key: string) {
   try {
@@ -43,6 +44,16 @@ let intent = 0
 let coldStart = true
 let creation: Promise<void> | undefined
 let waitForCreation = true
+const navigationHistory: DesignTarget[] = []
+let navigationHistoryIndex = -1
+let replayingHistory = false
+
+function syncHistoryState() {
+  controller.setState({
+    canGoBack: navigationHistoryIndex > 0,
+    canGoForward: navigationHistoryIndex >= 0 && navigationHistoryIndex < navigationHistory.length - 1
+  })
+}
 
 function retainedDraft(group?: DesignGroupMeta) {
   const key = group?.id ?? null
@@ -54,50 +65,79 @@ function retainedDraft(group?: DesignGroupMeta) {
 interface Workspace {
   target: DesignTarget
   epoch: number
-  designSidebarWidth: number
-  designSidebarCollapsed: boolean
   searchFocus: number
   searchQuery: string
   expandedGroups: Set<string>
+  sessionListCollapsed: boolean
   confirmImportCancellation: ((leave: boolean) => void) | null
   conversationOpen: boolean
   creating: boolean
   error: string
-  setWidth: (width: number) => void
-  setCollapsed: (collapsed: boolean) => void
+  canGoBack: boolean
+  canGoForward: boolean
+  toggleSessionListCollapsed: () => void
   focusDesignSearch: () => void
   onConversationOpenChange: (open: boolean) => void
+  goBack: () => Promise<boolean>
+  goForward: () => Promise<boolean>
+  goHome: () => Promise<boolean>
 }
 
 export const useDesignWorkspaceController = create<Workspace>((set, get) => ({
   target: { kind: "draft", draft: retainedDraft() },
   epoch: 0,
-  designSidebarWidth: clamp(Number(readPreference(WIDTH)) || 280),
-  designSidebarCollapsed: readPreference(COLLAPSED) === "true",
   searchFocus: 0,
   searchQuery: "",
   expandedGroups: new Set(),
+  sessionListCollapsed: false,
   confirmImportCancellation: null,
   conversationOpen: true,
   creating: false,
   error: "",
-  setWidth(width) {
-    const designSidebarWidth = clamp(width)
-    set({ designSidebarWidth })
-    writePreference(WIDTH, String(designSidebarWidth))
-  },
-  setCollapsed(designSidebarCollapsed) {
-    set({ designSidebarCollapsed })
-    writePreference(COLLAPSED, String(designSidebarCollapsed))
+  canGoBack: false,
+  canGoForward: false,
+  toggleSessionListCollapsed() {
+    set((state) => ({ sessionListCollapsed: !state.sessionListCollapsed }))
   },
   focusDesignSearch() {
-    get().setCollapsed(false)
-    set({ searchFocus: get().searchFocus + 1 })
+    useAppStore.getState().setSidebarCollapsed(false)
+    set((state) => ({ searchFocus: state.searchFocus + 1 }))
   },
   onConversationOpenChange(open) {
     const { target } = get()
     if (target.kind === "session") conversations.set(target.id, open)
     set({ conversationOpen: open })
+  },
+  async goBack() {
+    if (navigationHistoryIndex <= 0) return false
+    const nextIndex = navigationHistoryIndex - 1
+    const target = navigationHistory[nextIndex]
+    return guardDesignNavigation(() => {
+      replayingHistory = true
+      navigationHistoryIndex = nextIndex
+      show(target)
+      replayingHistory = false
+      syncHistoryState()
+    })
+  },
+  async goForward() {
+    if (navigationHistoryIndex < 0 || navigationHistoryIndex >= navigationHistory.length - 1)
+      return false
+    const nextIndex = navigationHistoryIndex + 1
+    const target = navigationHistory[nextIndex]
+    return guardDesignNavigation(() => {
+      replayingHistory = true
+      navigationHistoryIndex = nextIndex
+      show(target)
+      replayingHistory = false
+      syncHistoryState()
+    })
+  },
+  async goHome() {
+    const target = get().target
+    if (target.kind === "session" && target.groupId)
+      return guardDesignNavigation(() => show({ kind: "group", id: target.groupId! }))
+    return guardDesignNavigation(() => show({ kind: "draft", draft: retainedDraft() }))
   }
 }))
 
@@ -170,21 +210,36 @@ function show(target: DesignTarget) {
     conversations.set(target.id, conversationOpen)
   }
   writePreference("design_last_session", target.kind === "session" ? target.id : null)
+  if (!replayingHistory) {
+    navigationHistory.splice(navigationHistoryIndex + 1)
+    navigationHistory.push(target)
+    navigationHistoryIndex = navigationHistory.length - 1
+  }
   controller.setState((state) => ({ target, conversationOpen, epoch: state.epoch + 1 }))
+  syncHistoryState()
 }
 
 export function showDesignSession(
   id: string,
   entryIntent: DesignEntryIntent = "restore",
-  preserved?: DesignDraftState
+  preserved?: DesignDraftState,
+  transientNavigation?: DesignTransientNavigation
 ) {
   const client = getDesignSessionClient()
   const meta = client.list().find((item) => item.id === id)
   if (!meta) throw new Error("设计已被删除")
-  show({ kind: "session", id, entryIntent, groupId: meta.groupId ?? null, preserved })
+  show({ kind: "session", id, entryIntent, groupId: meta.groupId ?? null, preserved, transientNavigation })
 }
 export function openDesignSession(id: string) {
   return guardDesignNavigation(() => showDesignSession(id))
+}
+
+export function navigateDesignRoute(
+  id: string,
+  transientNavigation: DesignTransientNavigation,
+  entryIntent: DesignEntryIntent = "restore"
+) {
+  return guardDesignNavigation(() => showDesignSession(id, entryIntent, undefined, transientNavigation))
 }
 export function openDesignGroup(id: string) {
   return guardDesignNavigation(() => {

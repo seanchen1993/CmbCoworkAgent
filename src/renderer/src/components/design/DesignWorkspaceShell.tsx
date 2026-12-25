@@ -1,32 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react"
-import { ResizeHandle } from "@/components/ui/resizable"
+import { useEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { useRequirementProductStore } from "@/lib/requirement-product-store"
-import { compareDesignSessionPosition } from "../../../../shared/design-session-order"
 import { validateDesignTitle } from "../../../../shared/design-title"
 import type { DesignGroupDefaults } from "../../../../shared/managed-design-session"
-import { DesignSidebar } from "./DesignSidebar"
 import { GroupDefaultsEditor } from "./DesignGroupOverview"
 import { DesignView } from "./DesignView"
-import { initializeDesignSessions } from "./design-session-bootstrap"
 import type { DesignAction, DesignDirectory } from "./DesignSidebarItem"
 import { getDesignSessionClient } from "./session-client"
 import { cleanupDeletedDesigns } from "./use-persistent-requirement-design-entry"
-import {
-  guardDesignNavigation,
-  reconcileDesignTarget,
-  reportDesignError,
-  useDesignWorkspaceController
-} from "./use-design-workspace-controller"
+import { guardDesignNavigation, reportDesignError, useDesignWorkspaceController } from "./use-design-workspace-controller"
+import { getDesignWorkspaceContentKey, type DesignWorkspaceShellState } from "./use-design-workspace-shell"
 
 function DirectoryDialog({
   action,
@@ -230,116 +214,16 @@ function DirectoryDialog({
   )
 }
 
-export function DesignWorkspaceShell() {
-  const client = getDesignSessionClient()
-  const {
-    target,
-    designSidebarCollapsed,
-    designSidebarWidth,
-    setWidth,
-    error,
-    conversationOpen,
-    onConversationOpenChange,
-    searchQuery: query,
-    confirmImportCancellation
-  } = useDesignWorkspaceController()
-  const [ready, setReady] = useState(false)
-  const [loadFailed, setLoadFailed] = useState(false)
-  const [loadAttempt, setLoadAttempt] = useState(0)
-  const [, refresh] = useState(0)
-  const [action, act] = useState<DesignAction | null>(null)
-  const [selection, select] = useState<Set<string> | null>(null)
-  // An import can replace the keyed DesignView before it reports success.
-  const [toast, setToast] = useState<{ message: string } | null>(null)
-  const showToast = useCallback((message: string) => setToast({ message }), [])
-  useEffect(() => {
-    if (!toast) return
-    const timer = setTimeout(
-      () => setToast((current) => (current === toast ? null : current)),
-      3000
-    )
-    return () => clearTimeout(timer)
-  }, [toast])
-  const setQuery = (searchQuery: string) => useDesignWorkspaceController.setState({ searchQuery })
-  const start = useRef(280)
-  useEffect(() => {
-    let mounted = true
-    let initialized = false
-    const update = () => {
-      if (initialized)
-        reconcileDesignTarget(
-          client.list(),
-          useRequirementProductStore.getState().navigation?.target === "design"
-        )
-      refresh((value) => value + 1)
-    }
-    const off = client.subscribe(update)
-    void initializeDesignSessions()
-      .then(() => {
-        if (!mounted) return
-        initialized = true
-        update()
-        setReady(true)
-      })
-      .catch((cause) => {
-        if (!mounted) return
-        setLoadFailed(true)
-        reportDesignError(cause)
-      })
-    return () => {
-      mounted = false
-      off()
-      useDesignWorkspaceController.getState().confirmImportCancellation?.(false)
-    }
-  }, [client, loadAttempt])
-  const directory = {
-    sessions: client.list().sort(compareDesignSessionPosition),
-    groups: client.listGroups(),
-    selection,
-    select,
-    act,
-    searching: !!query.trim()
-  }
-  const key = target.kind === "draft" ? target.draft.draftId : target.kind + ":" + target.id
-  const isVectorCanvas =
-    target.kind === "session" &&
-    directory.sessions.some((item) => item.id === target.id && item.canvas)
+export function DesignWorkspaceShell({ workspace }: { workspace: DesignWorkspaceShellState }): React.JSX.Element {
+  const { target, error, conversationOpen, onConversationOpenChange, confirmImportCancellation, ready, loadFailed, retry, action, act, directory, showToast, toast, isVectorCanvas } = workspace
+  const key = getDesignWorkspaceContentKey(workspace)
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
-      <DesignSidebar directory={directory} query={query} setQuery={setQuery} />
-      {!designSidebarCollapsed && (
-        <ResizeHandle
-          label="调整设计侧栏宽度"
-          value={designSidebarWidth}
-          min={220}
-          max={420}
-          onDragStart={() => {
-            start.current = designSidebarWidth
-          }}
-          onDrag={(delta) => setWidth(start.current + delta)}
-          onReset={() => setWidth(280)}
-          onKeyDown={(event) => {
-            const width = {
-              ArrowLeft: designSidebarWidth - 20,
-              ArrowRight: designSidebarWidth + 20,
-              Home: 220,
-              End: 420,
-              Enter: 280
-            }[event.key]
-            if (width) {
-              event.preventDefault()
-              setWidth(width)
-            }
-          }}
-        />
-      )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {error && (
           <div role="alert" className="flex justify-between border-b p-2 text-xs text-destructive">
             {error}
-            <button onClick={() => useDesignWorkspaceController.setState({ error: "" })}>
-              关闭
-            </button>
+            <button onClick={() => useDesignWorkspaceController.setState({ error: "" })}>关闭</button>
           </div>
         )}
         {ready ? (
@@ -353,16 +237,7 @@ export function DesignWorkspaceShell() {
             onConversationOpenChange={onConversationOpenChange}
           />
         ) : loadFailed ? (
-          <Button
-            className="m-auto"
-            onClick={() => {
-              useDesignWorkspaceController.setState({ error: "" })
-              setLoadFailed(false)
-              setLoadAttempt((value) => value + 1)
-            }}
-          >
-            重试加载设计记录
-          </Button>
+          <Button className="m-auto" onClick={retry}>重试加载设计记录</Button>
         ) : (
           <p className="m-auto text-sm text-muted-foreground">正在恢复设计记录…</p>
         )}
@@ -386,16 +261,13 @@ export function DesignWorkspaceShell() {
             if (!open) confirmImportCancellation(false)
           }}
         >
-          {/* The staged package picker stays open at z-index 1000 until the user decides. */}
           <DialogContent className="z-[1001]">
             <DialogHeader>
               <DialogTitle>取消导入并离开？</DialogTitle>
               <DialogDescription>离开将取消本次导入并清理暂存的文件。</DialogDescription>
             </DialogHeader>
             <DialogFooter>
-              <Button variant="outline" onClick={() => confirmImportCancellation(false)}>
-                继续导入
-              </Button>
+              <Button variant="outline" onClick={() => confirmImportCancellation(false)}>继续导入</Button>
               <Button onClick={() => confirmImportCancellation(true)}>取消导入并离开</Button>
             </DialogFooter>
           </DialogContent>

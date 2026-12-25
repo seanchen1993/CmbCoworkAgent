@@ -31,6 +31,7 @@ export interface CanvasAgentAccess {
 }
 
 const identifier = z.string().min(1).max(256)
+const nodeReference = z.string().regex(/^(?:\$[a-zA-Z][a-zA-Z0-9_]{0,63}|[^$\s].{0,255})$/)
 const binding = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/).optional()
 const gridTrack = z.object({ sizing: z.enum(CANVAS_GRID_TRACK_SIZINGS), value: z.number() })
   .strict().refine(isCanvasGridTrack)
@@ -81,6 +82,7 @@ const operationSchema = z.discriminatedUnion("type", [
       ctx.addIssue({ code: "custom", path: ["paint"], message: "绘制属性与目标类型不匹配" })
   }),
   z.object({ type: z.literal("update_node"), nodeId: identifier, properties }).strict(),
+  z.object({ type: z.literal("set_prototype_link"), nodeId: nodeReference, targetNodeId: nodeReference.nullable() }).strict(),
   z.object({ type: z.literal("delete_node"), nodeId: identifier }).strict(),
   z.object({ type: z.literal("move_node"), nodeId: identifier, parentId: identifier, index: z.number().int().min(0).optional() }).strict(),
   z.object({ type: z.literal("duplicate_node"), nodeId: identifier, parentId: identifier.optional(), binding }).strict(),
@@ -101,6 +103,7 @@ const wireOperation = z.object({
   runIndex: paintIndex.optional(),
   paint: z.unknown().optional().describe("update_paint: null removes; SOLID {color}; GRADIENT_LINEAR/RADIAL/ANGULAR/DIAMOND (prefix GRADIENT_) {type,gradientStops:[{position,color:{r,g,b,a}}],gradientTransform:{m00,m01,m02,m10,m11,m12}}; strokes require weight."),
   parentId: identifier.optional(), nodeId: identifier.optional(), binding,
+  targetNodeId: nodeReference.nullable().optional(),
   shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]).optional(),
   svg: z.string().max(256_000).optional(), imageBase64: z.string().max(512_000).optional(),
   assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(),

@@ -2603,7 +2603,9 @@ interface CustomAPI {
       sessionId: string,
       kind: "canvas" | "draft",
       runId?: string,
-      variationId?: DesignPreviewVariationId
+      variationId?: DesignPreviewVariationId,
+      search?: string,
+      hash?: string
     ) => Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket

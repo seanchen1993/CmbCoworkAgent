@@ -111,3 +111,25 @@ it("projects node details and pages long editable text without repeating text pr
     nodes: [{ text: expect.stringMatching(/^保留|^留|^此|^文|^案|^🔍/) }]
   })
 })
+
+it("writes and removes prototype targets while preserving other plugin data", async () => {
+  const adapter = createOpenPencilAdapter()
+  const signal = new AbortController().signal
+  const before = (await adapter.execute({ type: "get_state" }, signal)) as CanvasState
+  const created = await adapter.execute({
+    type: "batch_edit",
+    batch: {
+      protocol: DESIGN_CANVAS_PROTOCOL,
+      commandId: "prototype",
+      baseRevision: before.revision,
+      operations: [
+        { type: "create_frame", parentId: before.pageId, binding: "target", properties: { name: "Target" } },
+        { type: "create_shape", parentId: before.pageId, shape: "RECTANGLE", binding: "trigger" },
+        { type: "set_prototype_link", nodeId: "$trigger", targetNodeId: "$target" }
+      ]
+    }
+  }, signal)
+  expect(created).toMatchObject({ status: "committed" })
+  const trigger = adapter.editor.graph.getNode((created as { bindings: Record<string, string> }).bindings.trigger)
+  expect(trigger?.pluginData).toEqual(expect.arrayContaining([expect.objectContaining({ key: "target" })]))
+})

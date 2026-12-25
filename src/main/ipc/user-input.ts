@@ -63,6 +63,7 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
 
     if (!submitUserInputResponse(response, {
       desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame)
+      ,windowId: senderWindow.webContents.id
     })) {
       console.warn("[UserInput] Received response for unknown request:", response.requestId)
     }

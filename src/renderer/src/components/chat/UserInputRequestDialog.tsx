@@ -257,7 +257,8 @@ export function UserInputRequestDialog({
     onSubmit({
       requestId: request.requestId,
       answers,
-      submittedAt: new Date().toISOString()
+      submittedAt: new Date().toISOString(),
+      ...(request.designBinding ? { designBinding: request.designBinding } : {})
     })
   }
   const handleSubmit = (): void => submitDraftAnswers(draftAnswers)

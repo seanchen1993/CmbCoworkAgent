@@ -30,6 +30,7 @@ export const PrototypeLinks = defineComponent({
     )
     const bindings = computed(() => {
       void graphVersion.value
+      void ui.version
       const graph = editor.graph
       const page = editor.state.currentPageId
       const entries: { id: string; target: string }[] = []
@@ -37,7 +38,7 @@ export const PrototypeLinks = defineComponent({
         const target = node.pluginData?.find(
           (entry) => entry.pluginId === prototypePlugin && entry.key === "target"
         )?.value
-        if (target && graph.getNode(target)?.parentId === page && graph.pageOf(node.id) === page)
+        if (target && graph.getNode(target)?.type === "FRAME" && graph.pageOf(target) === page && graph.pageOf(node.id) === page)
           entries.push({ id: node.id, target })
       }
       return entries
@@ -52,7 +53,7 @@ export const PrototypeLinks = defineComponent({
         if (
           !node ||
           !target ||
-          target.parentId !== page ||
+          graph.pageOf(target.id) !== page ||
           target.type !== "FRAME" ||
           !target.visible
         )

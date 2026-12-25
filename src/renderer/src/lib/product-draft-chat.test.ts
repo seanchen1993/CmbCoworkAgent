@@ -444,15 +444,16 @@ describe("product draft chat", () => {
     }
   })
 
-  it("hides product navigation in the design editor and restores it in the gallery and requirements", () => {
+  it("keeps product navigation visibility scoped to product tabs", () => {
     const predicate = expression(root + "requirement/ProductModeView.tsx", "showProductNavigation")
     const visible = (activeModeTab: string, productNavigationVisible: boolean, sidebarCollapsed = false) =>
-      evaluate(predicate, { activeModeTab, productNavigationVisible, sidebarCollapsed })
-    expect(visible("design", false)).toBe(false)
-    expect(visible("design", true)).toBe(true)
+      evaluate(predicate, { activeModeTab, productNavigationVisible, sidebarCollapsed, resolvedSidebarCollapsed: sidebarCollapsed })
     expect(visible("local", true)).toBe(true)
     expect(visible("space", false)).toBe(true)
     expect(visible("local", true, true)).toBe(false)
+    const product = readFileSync(root + "requirement/ProductModeView.tsx", "utf8")
+    expect(product).not.toContain("DesignModeEntryView")
+    expect(product).not.toContain("DesignTitlebarControls")
   })
 
   it("keeps the existing guide link in the fixed product sidebar footer", () => {
@@ -462,16 +463,28 @@ describe("product draft chat", () => {
     expect(product.indexOf("操作指引与案例")).toBeGreaterThan(product.indexOf("</TooltipProvider>"))
   })
 
+  it("keeps the design guide link in the fixed design sidebar footer", () => {
+    const design = readFileSync(root + "design/DesignSidebar.tsx", "utf8")
+    const scrollerStart = design.indexOf("ref={scroller}")
+    const guideStart = design.indexOf("{DESIGN_GUIDE_URL &&")
+    expect(design).toContain("import.meta.env.VITE_DESIGN_GUIDE_URL?.trim()")
+    expect(design).toContain("window.electron.openExternal(DESIGN_GUIDE_URL)")
+    expect(design).toContain("设计模式操作手册")
+    expect(scrollerStart).toBeGreaterThanOrEqual(0)
+    expect(guideStart).toBeGreaterThan(scrollerStart)
+    expect(guideStart).toBeLessThan(design.indexOf("</aside>", guideStart))
+  })
+
   it("keeps mode switching in the sidebar rather than the application titlebar", () => {
     expect(readFileSync("src/renderer/src/App.tsx", "utf8")).not.toMatch(/(?:Header)?ModeSelect/)
-    for (const file of ["sidebar/ThreadSidebar.tsx", "requirement/ProductModeNavigation.tsx"]) {
+    for (const file of ["sidebar/ThreadSidebar.tsx", "requirement/ProductModeNavigation.tsx", "design/DesignSidebar.tsx"]) {
       expect(readFileSync(root + file, "utf8")).toContain("<ModeSelect />")
     }
   })
 
   it("keeps conversation-mode subpages grouped under conversation mode", () => {
     const mode = expression(root + "sidebar/ModeSelect.tsx", "mode")
-    for (const mainView of ["thread", "harness", "design"]) {
+    for (const mainView of ["thread", "harness", "product", "design"]) {
       expect(evaluate(mode, { mainView })).toBe(mainView)
     }
     for (const mainView of ["dashboard", "market", "design-market", "scheduled", "kanban", "claudecode", "evolution"]) {

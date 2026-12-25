@@ -86,7 +86,8 @@ import {
   showDesignSession,
   useDesignWorkspaceController,
   type DesignEntryIntent,
-  type DesignTarget
+  type DesignTarget,
+  navigateDesignRoute
 } from "./use-design-workspace-controller"
 // 需求详情进入设计模式的适配逻辑集中在独立 Hook，避免侵入设计器主体流程。
 import {
@@ -94,6 +95,7 @@ import {
   type RequirementWorkspacePrompt
 } from "./use-requirement-design-entry"
 import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
 import {
   Dialog,
   DialogContent,
@@ -161,6 +163,9 @@ import { MessageBubble } from "./MessageBubble"
 import { QuestionsPanel } from "./QuestionsPanel"
 import { S } from "./styles"
 import { getDesignSessionClient } from "./session-client"
+import { resolveDesignGroupRoute } from "../../../../shared/design-group-route"
+import { createStageMinusOneGate } from "../../../../shared/design-question-gates"
+import type { DesignGateCheckpoint } from "../../../../shared/design-gates"
 import {
   DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR,
   findDesignCatalogModel,
@@ -1156,6 +1161,13 @@ export function DesignView({
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
   const [confirmingBrief, setConfirmingBrief] = useState<string | null>(null)
+  const [gateCheckpoint, setGateCheckpoint] = useState<DesignGateCheckpoint | null>(null)
+  const [gateAnswers, setGateAnswers] = useState<Record<string, string | string[]>>({})
+  const pendingGateRun = useRef<{
+    request: Omit<DesignRunRequest, "requestId" | "designSessionId">
+    origin: DesignRunOrigin
+  } | null>(null)
+  const bypassGateRunIds = useRef(new Set<string>())
   const briefConfirmation = useRef<{
     sessionId: string
     briefId?: string
@@ -1201,8 +1213,43 @@ export function DesignView({
   const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
   const [reauthorizingPreview, setReauthorizingPreview] = useState(false)
   const [previewReauthNonce, setPreviewReauthNonce] = useState(0)
+  const [expandGroupOpen, setExpandGroupOpen] = useState(false)
+  const [expandGroupTitle, setExpandGroupTitle] = useState("")
+  const [expandPageTitle, setExpandPageTitle] = useState("")
+  const [expandPageRoute, setExpandPageRoute] = useState("")
+  const [expandPageRole, setExpandPageRole] = useState<"screen" | "modal" | "insight">("screen")
+  const [expandPagePrompt, setExpandPagePrompt] = useState("")
+  const [expandingGroup, setExpandingGroup] = useState(false)
   useEffect(() => {
     setDeniedPreviewPath(null)
+  }, [currentSessionId])
+  useEffect(() => {
+    let cancelled = false
+    setGateCheckpoint(null)
+    setGateAnswers({})
+    if (!currentSessionId) return () => { cancelled = true }
+    const load = async () => {
+      try {
+        const client = getDesignSessionClient()
+        const checkpoints = await Promise.all([
+          client.getGateCheckpoint(currentSessionId, "stage-minus-one"),
+          client.getGateCheckpoint(currentSessionId, "stage-two")
+        ])
+        if (cancelled) return
+        const pending = checkpoints.find((item) => item?.status === "pending") ?? null
+        setGateCheckpoint(pending)
+        if (pending?.answer && typeof pending.answer === "object" && !Array.isArray(pending.answer)) {
+          const answer = pending.answer as Record<string, unknown>
+          const value = pending.stage === "stage-two" ? answer.pages : answer.mode
+          if (typeof value === "string" || Array.isArray(value))
+            setGateAnswers({ [pending.stage === "stage-two" ? "pages" : "output_mode"]: value as string | string[] })
+        }
+      } catch {
+        if (!cancelled) setGateCheckpoint(null)
+      }
+    }
+    void load()
+    return () => { cancelled = true }
   }, [currentSessionId])
   const [availableModels, setAvailableModels] = useState<ModelOption[]>([])
   const modelDialogSession = useRef<string | null>(null)
@@ -1295,6 +1342,7 @@ export function DesignView({
   const activeTabIdRef = useRef(activeTabId)
   const tabStatesRef = useRef(tabStates)
   const currentSessionIdRef = useRef<string | null>(currentSessionId)
+  const activeModeRef = useRef<TabState["activeMode"]>(null)
   const sessionEpochRef = useRef(0)
   const browserImport = useDesignBrowserImport({
     epoch: sessionEpochRef,
@@ -1497,6 +1545,9 @@ export function DesignView({
     ts.generationState === "generating"
   const questionsInConversation =
     ts.generationState === "asking" || ts.generationState === "questions_ready"
+  const activeGateQuestions = gateCheckpoint?.payload && typeof gateCheckpoint.payload === "object"
+    ? (gateCheckpoint.payload as { questions?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; value?: string; description: string }>; allowMultiple?: boolean }> }).questions ?? []
+    : []
   const isWelcome =
     !isVectorCanvas &&
     !hasPreviewContent &&
@@ -1542,7 +1593,38 @@ export function DesignView({
   )
 
   const packageVersion = ts.artifactPackage?.version ?? null
-  const ticketBacked = Boolean(ts.artifactPackage || ts.assetBackedPreview)
+  const currentSession = currentSessionId ? getDesignSessionClient().get(currentSessionId) : undefined
+  useEffect(() => {
+    if (
+      !currentSessionId ||
+      gateCheckpoint ||
+      currentSession?.state.generationState !== "error"
+    )
+      return
+    let cancelled = false
+    const loadPendingGate = async () => {
+      try {
+        const checkpoints = await Promise.all([
+          getDesignSessionClient().getGateCheckpoint(currentSessionId, "stage-minus-one"),
+          getDesignSessionClient().getGateCheckpoint(currentSessionId, "stage-two")
+        ])
+        if (cancelled) return
+        const pending = checkpoints.find((item) => item?.status === "pending") ?? null
+        setGateCheckpoint(pending)
+        if (pending?.answer && typeof pending.answer === "object" && !Array.isArray(pending.answer)) {
+          const answer = pending.answer as Record<string, unknown>
+          const value = pending.stage === "stage-two" ? answer.pages : answer.mode
+          if (typeof value === "string" || Array.isArray(value))
+            setGateAnswers({ [pending.stage === "stage-two" ? "pages" : "output_mode"]: value as string | string[] })
+        }
+      } catch {
+        if (!cancelled) setGateCheckpoint(null)
+      }
+    }
+    void loadPendingGate()
+    return () => { cancelled = true }
+  }, [currentSessionId, currentSession?.seq, currentSession?.state.generationState, gateCheckpoint])
+  const ticketBacked = Boolean(ts.artifactPackage || ts.assetBackedPreview || currentSession?.route)
   const hasDraftPreview = Boolean(visibleDraft)
   const hasArtifactHtml = Boolean(ts.html.trim())
   useEffect(() => {
@@ -1558,7 +1640,9 @@ export function DesignView({
         currentSessionId,
         "canvas",
         undefined,
-        ts.activeVariationId === "a" || ts.activeVariationId === "b" ? ts.activeVariationId : null
+        ts.activeVariationId === "a" || ts.activeVariationId === "b" ? ts.activeVariationId : null,
+        target.kind === "session" ? target.transientNavigation?.search : undefined,
+        target.kind === "session" ? target.transientNavigation?.hash : undefined
       )
       .then((result) => {
         if (cancelled) {
@@ -1594,7 +1678,8 @@ export function DesignView({
     hasDraftPreview,
     hasArtifactHtml,
     assetTicketNonce,
-    showToast
+    showToast,
+    target
   ])
 
   const draftRunId = visibleDraft?.runId ?? null
@@ -1643,6 +1728,7 @@ export function DesignView({
   const inputValue = ts.inputValue
   const tweaksOn = ts.tweaksOn
   const activeMode = visibleDraft || ts.generationState === "generating" ? null : ts.activeMode
+  activeModeRef.current = activeMode
   const zoom = ts.zoom
   useEffect(() => {
     const container = canvasContainer
@@ -3415,6 +3501,53 @@ export function DesignView({
         return
       }
 
+      if (msg.type === "__design_group_navigate") {
+        if (activeMode !== null) return
+        if (!bridge || e.origin !== bridge.origin || msg.previewInstanceId !== bridge.previewInstanceId) return
+        const sessionId = currentSessionIdRef.current
+        const client = getDesignSessionClient()
+        const currentMeta = sessionId ? client.list().find((item) => item.id === sessionId) : null
+        const groupId = currentMeta?.groupId ?? null
+        if (!sessionId || !groupId || typeof msg.routePath !== "string") return
+        const search = typeof msg.search === "string" ? msg.search : ""
+        const hash = typeof msg.hash === "string" ? msg.hash : ""
+        if ((search && (!search.startsWith("?") || search.length > 2048)) ||
+            (hash && (!hash.startsWith("#") || hash.length > 2048)) ||
+            [...search + hash].some((character) => character.charCodeAt(0) < 0x20)) return
+        const previewInstanceId = bridge.previewInstanceId
+        const currentRoute = client.get(sessionId)?.route
+        let requestedRoute = msg.routePath
+        if (currentRoute && typeof msg.rawHref === "string") {
+          try {
+            requestedRoute = resolveDesignGroupRoute(currentRoute.routePath, msg.rawHref)
+          } catch {
+            return
+          }
+        }
+        void client
+          .resolveGroupRoute(groupId, requestedRoute)
+          .then((route) => {
+            const activeBridge = activeAssetPreviewRef.current
+            const activeMeta = currentSessionIdRef.current
+              ? client.list().find((item) => item.id === currentSessionIdRef.current)
+              : null
+            if (
+              currentSessionIdRef.current !== sessionId ||
+              activeModeRef.current !== null ||
+              !activeBridge ||
+              activeBridge.previewInstanceId !== previewInstanceId ||
+              activeMeta?.groupId !== groupId
+            ) return false
+            if (!route) {
+              showToast("目标设计页面不存在或已被移动")
+              return false
+            }
+            return navigateDesignRoute(route.sessionId, { search, hash })
+          })
+          .catch((error) => showToast(error instanceof Error ? error.message : "无法打开目标设计页面"))
+        return
+      }
+
       if (msg.type === "__design_annotations_resolved") {
         if (msg.resolved) setResolvedAnnotations(msg.resolved as DesignCanvasResolvedAnnotations)
         return
@@ -3593,7 +3726,9 @@ export function DesignView({
     updatePreviewContentSize,
     updatePreviewScrollState,
     updateTs,
-    workspacePath
+    workspacePath,
+    activeMode,
+    showToast
   ])
 
   // ── Generate Design ───────────────────────────────────────
@@ -3734,6 +3869,25 @@ export function DesignView({
       if (!origin.isCurrent()) return
       try {
         const requestId = origin.composerRequest?.requestId ?? uuid()
+        const capabilityGate = request.firstTurn && Boolean(
+          request.skill?.capabilities?.interactiveQuestions ||
+          request.skill?.capabilities?.artifactMode === "group-package"
+        )
+        if (capabilityGate && !bypassGateRunIds.current.has(requestId)) {
+          const existing = await getDesignSessionClient().getGateCheckpoint(origin.sessionId, "stage-minus-one")
+          const checkpoint = existing?.status === "pending"
+            ? existing
+            : await getDesignSessionClient().startGate({
+                sessionId: origin.sessionId,
+                stage: "stage-minus-one",
+                runId: requestId,
+                payload: createStageMinusOneGate()
+              })
+          pendingGateRun.current = { request, origin }
+          setGateCheckpoint(checkpoint)
+          setGateAnswers({})
+          return
+        }
         await getDesignSessionClient().start(
           {
             ...request,
@@ -3763,6 +3917,39 @@ export function DesignView({
     },
     [flushRunEditors, showToast]
   )
+
+  const submitDesignGate = useCallback(async () => {
+    const checkpoint = gateCheckpoint
+    if (!checkpoint) return
+    const value = gateAnswers[checkpoint.stage === "stage-two" ? "pages" : "output_mode"]
+    if (!value || (Array.isArray(value) && value.length === 0)) {
+      showToast(checkpoint.stage === "stage-two" ? "请选择要保留的页面，或选择保留全部" : "请选择输出模式")
+      return
+    }
+    try {
+      const answer = checkpoint.stage === "stage-two"
+        ? { pages: value }
+        : { mode: value }
+      const saved = await getDesignSessionClient().submitGateAnswer({
+        sessionId: checkpoint.sessionId,
+        stage: checkpoint.stage,
+        runId: checkpoint.runId,
+        requestId: checkpoint.requestId,
+        answer
+      })
+      setGateCheckpoint(null)
+      setGateAnswers({})
+      const pending = pendingGateRun.current
+      pendingGateRun.current = null
+      if (pending && checkpoint.stage === "stage-minus-one") {
+        bypassGateRunIds.current.add(pending.origin.composerRequest?.requestId ?? checkpoint.runId)
+        await startManagedRun(pending.request, pending.origin)
+      }
+      if (saved.status !== "answered") showToast("设计门控未完成")
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error))
+    }
+  }, [gateAnswers, gateCheckpoint, showToast, startManagedRun])
 
   const validatePageAssetSubmission = useCallback(
     (state: TabState, assets: readonly DesignPageAssetRef[]) => {
@@ -4988,6 +5175,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             canvasPlanningProfile:
               draft.canvasPlanningProfile ??
               (requirementEntry ? "requirement-prototype" : undefined),
+            multiPageMode: draft.multiPageMode,
             firstTurn
           },
           {
@@ -5253,6 +5441,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             prompt: prompt + contextSuffix,
             cleanUserMsg: prompt,
             modelId: selectedModelId,
+            multiPageMode: stateBeforeSend?.multiPageMode,
             canvasPlanningProfile:
               stateBeforeSend?.canvasPlanningProfile ??
               (requirementEntry ? "requirement-prototype" : undefined),
@@ -5569,7 +5758,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isAsking = ts.generationState === "asking"
   const isConfirmingBrief = confirmingBrief === currentSessionId && currentSessionId !== null
   const isBlocked =
-    isGenerating || questionsInConversation || isConfirmingBrief || (isDraft && creating)
+    isGenerating || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
   const firstTurn = needsDesignBrief(ts)
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
@@ -6453,6 +6642,32 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const headerActions = {
     onLibrary: () => setSystemLibrary({ mode: "manage" })
   }
+  const submitGroupExpansion = async () => {
+    if (!currentSessionId || !expandPageTitle.trim() || !expandPageRoute.trim()) return
+    setExpandingGroup(true)
+    try {
+      await getDesignSessionClient().expandSessionToGroup({
+        sessionId: currentSessionId,
+        requestId: uuid(),
+        groupTitle: expandGroupTitle.trim() || undefined,
+        pages: [{
+          title: expandPageTitle.trim(),
+          routePath: expandPageRoute.trim(),
+          pageRole: expandPageRole,
+          prompt: expandPagePrompt.trim() || undefined
+        }]
+      })
+      setExpandGroupOpen(false)
+      setExpandPageTitle("")
+      setExpandPageRoute("")
+      setExpandPagePrompt("")
+      showToast("已扩展为设计组并添加关联页面")
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error))
+    } finally {
+      setExpandingGroup(false)
+    }
+  }
   if (target.kind === "group") {
     if (!group) return <div>分组已删除</div>
     return (
@@ -7191,6 +7406,26 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         />
       )}
 
+      <Dialog open={expandGroupOpen} onOpenChange={setExpandGroupOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{group ? "添加关联页面" : "扩展为设计组"}</DialogTitle>
+            <DialogDescription>保留当前页面并创建一个带返回链接的关联页面。</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3 text-sm">
+            {!group && <label>设计组名称<Input value={expandGroupTitle} onChange={(event) => setExpandGroupTitle(event.target.value)} /></label>}
+            <label>页面标题<Input value={expandPageTitle} onChange={(event) => setExpandPageTitle(event.target.value)} /></label>
+            <label>路由路径<Input placeholder="pages/detail.html" value={expandPageRoute} onChange={(event) => setExpandPageRoute(event.target.value)} /></label>
+            <label>页面角色<select className="h-9 rounded-md border bg-background px-2" value={expandPageRole} onChange={(event) => setExpandPageRole(event.target.value as typeof expandPageRole)}><option value="screen">页面</option><option value="modal">弹窗</option><option value="insight">洞察</option></select></label>
+            <label>可选生成提示<Input value={expandPagePrompt} onChange={(event) => setExpandPagePrompt(event.target.value)} /></label>
+          </div>
+          <DialogFooter>
+            <button type="button" className="design-chrome-control" onClick={() => setExpandGroupOpen(false)}>取消</button>
+            <button type="button" className="design-chrome-control design-chrome-primary" disabled={expandingGroup || !expandPageTitle.trim() || !expandPageRoute.trim()} onClick={() => void submitGroupExpansion()}>{expandingGroup ? "创建中…" : "创建页面"}</button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <DesignWorkspaceHeader
         session={Boolean(currentSessionId)}
         parent={group}
@@ -7297,6 +7532,16 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           ) : null
         }
       >
+        {currentSessionId && !isVectorCanvas && (
+          <button
+            type="button"
+            className="design-chrome-control"
+            disabled={actionBusy || expandingGroup}
+            onClick={() => setExpandGroupOpen(true)}
+          >
+            {group ? "添加关联页面" : "扩展为设计组"}
+          </button>
+        )}
         {isVectorCanvas && currentSessionId && (
           <CanvasInsertMenu
             disabled={actionBusy}
@@ -7469,15 +7714,20 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               className="design-conversation-body"
               style={{ ...S.chatBody, flex: isWelcome ? "0 0 auto" : 1 }}
             >
-              {questionsInConversation ? (
+              {questionsInConversation || Boolean(gateCheckpoint) ? (
                 <QuestionsPanel
                   questions={ts.questions}
                   answers={ts.answers}
-                  isLoading={isAsking}
+                  isLoading={isAsking && !gateCheckpoint}
                   onAnswer={setAnswer}
                   submitting={isConfirmingBrief}
                   onContinue={() => void handleContinue()}
                   onSkip={() => void handleContinue(true)}
+                  gateStage={gateCheckpoint?.stage}
+                  gateQuestions={activeGateQuestions}
+                  gateAnswers={gateAnswers}
+                  onGateAnswer={(id, value) => setGateAnswers((current) => ({ ...current, [id]: value }))}
+                  onGateSubmit={() => void submitDesignGate()}
                 />
               ) : isWelcome ? (
                 <EmptyState mode={ts.outputMode} />
@@ -8205,6 +8455,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                                 appliedPatch={ts.appliedPatch}
                                 artifactRevision={ts.artifactRevision ?? 0}
                                 assetPreview={activeAssetPreview}
+                                transientNavigation={
+                                  target.kind === "session" ? target.transientNavigation : undefined
+                                }
                                 reauthNonce={previewReauthNonce}
                                 onAccessDenied={(deniedPath) => {
                                   if (currentSessionIdRef.current === currentSessionId) {

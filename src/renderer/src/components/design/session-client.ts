@@ -12,7 +12,9 @@ import type {
   DesignPinRequest,
   DesignReorderRequest,
   DesignGroupPromoteRequest,
-  DesignSessionGroupRequest
+  DesignSessionGroupRequest,
+  DesignSessionExpandToGroupRequest,
+  DesignSessionExpandToGroupResult
 } from "../../../../shared/managed-design-session"
 import type { CanvasAttachment } from "../../../../shared/design-canvas"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
@@ -34,6 +36,10 @@ import {
   type TabState
 } from "../../../../shared/managed-design-session"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
+import type { DesignGroupRoute, DesignPageRole } from "../../../../shared/design-group-route"
+import type { DesignGroupFlowMap } from "../../../../shared/design-group-flow"
+import type { DesignGroupExportResult } from "../../../../shared/design-group-export"
+import type { DesignGateAnswer, DesignGateCheckpoint, DesignGateStage } from "../../../../shared/design-gates"
 import type { DesignTweakCommand } from "../../../../shared/design-tweaks"
 import type { DesignEditCommand, DesignEditableDocument } from "../../../../shared/design-edit"
 import type { FileAttachment } from "./types"
@@ -101,6 +107,26 @@ export class DesignSessionClient {
   clearCanvasAttachment(attachment: CanvasAttachment) {
     if (this.canvasAttachment?.attachmentId === attachment.attachmentId)
       this.canvasAttachment = undefined
+  }
+
+  getGateCheckpoint(sessionId: string, stage: DesignGateStage): Promise<DesignGateCheckpoint | null> {
+    if (!this.api.getGateCheckpoint) return Promise.resolve(null)
+    return this.api.getGateCheckpoint(sessionId, stage)
+  }
+
+  startGate(request: { sessionId: string; stage: DesignGateStage; runId: string; payload: unknown }): Promise<DesignGateCheckpoint> {
+    if (!this.api.startGate) return Promise.reject(new Error("当前应用不支持设计门控"))
+    return this.api.startGate(request)
+  }
+
+  submitGateAnswer(answer: Omit<DesignGateAnswer, "windowId">): Promise<DesignGateCheckpoint> {
+    if (!this.api.submitGateAnswer) return Promise.reject(new Error("当前应用不支持设计门控"))
+    return this.api.submitGateAnswer(answer)
+  }
+
+  cancelGate(sessionId: string, stage: DesignGateStage): Promise<DesignGateCheckpoint> {
+    if (!this.api.cancelGate) return Promise.reject(new Error("当前应用不支持设计门控"))
+    return this.api.cancelGate({ sessionId, stage })
   }
 
   async flushCanvas(sessionId?: string) {
@@ -383,6 +409,14 @@ export class DesignSessionClient {
   promoteSessionToGroup(request: DesignGroupPromoteRequest) {
     return this.groupMutation(request.id, (api) => api.promoteSessionToGroup(request))
   }
+  expandSessionToGroup(request: DesignSessionExpandToGroupRequest): Promise<DesignSessionExpandToGroupResult> {
+    return this.operation(request.sessionId, async (api) => {
+      if (!api.expandSessionToGroup) throw new Error("当前版本不支持设计组扩展")
+      const result = await api.expandSessionToGroup(request)
+      if (api.listGroups) this.acceptGroups(await api.listGroups())
+      return result
+    })
+  }
 
   private membership(id: string, mutate: (api: DesignGroupApi) => Promise<SessionMeta>) {
     return this.operation(id, async (api) => {
@@ -405,6 +439,40 @@ export class DesignSessionClient {
   }
   setSessionPinned(request: DesignPinRequest) {
     return this.membership(request.id, (api) => api.setSessionPinned(request))
+  }
+
+  listGroupRoutes(groupId: string): Promise<DesignGroupRoute[]> {
+    return (this.api as DesignGroupApi).listGroupRoutes(groupId)
+  }
+  getGroupFlowMap(groupId: string): Promise<DesignGroupFlowMap> {
+    const api = this.api as DesignGroupApi
+    if (!api.getGroupFlowMap) throw new Error("当前版本不支持设计组流程图")
+    return api.getGroupFlowMap(groupId)
+  }
+
+  resolveGroupRoute(groupId: string, routePath: string): Promise<DesignGroupRoute | null> {
+    return (this.api as DesignGroupApi).resolveGroupRoute(groupId, routePath)
+  }
+
+  updateSessionRoute(request: {
+    sessionId: string
+    routePath: string
+    pageRole?: DesignPageRole
+    expectedRevision?: number
+  }): Promise<DesignGroupRoute> {
+    return (this.api as DesignGroupApi).updateSessionRoute(request)
+  }
+
+  exportGroupZip(request: { groupId: string; destinationPath?: string }): Promise<DesignGroupExportResult> {
+    return (this.api as DesignGroupApi).exportGroupZip(request)
+  }
+
+  exportGroupFolder(request: { groupId: string; destinationPath?: string }): Promise<DesignGroupExportResult> {
+    return (this.api as DesignGroupApi).exportGroupFolder(request)
+  }
+
+  listGroupDeliverables(groupId: string): Promise<unknown[]> {
+    return (this.api as DesignGroupApi).listGroupDeliverables(groupId)
   }
 
   private forget(id: string) {

@@ -13,6 +13,7 @@ import { instanceOverrideFields, recordInstanceOverride } from "@open-pencil/sce
 import { reactive, watch } from "vue"
 import { CANVAS_LAYOUT_MODES, CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack, isCanvasLayoutContainer } from "../../../src/shared/design-canvas"
 import { isCanvasGradientType, parseCanvasPaint } from "../../../src/shared/design-canvas-paint"
+import { prototypePlugin } from "../../../src/shared/design-canvas-split"
 import { fontFamilyKey } from "../../../src/shared/design-canvas-fonts"
 import {
   canvasBatchFingerprint,
@@ -418,6 +419,25 @@ function applyOperation(
               : null
       if (!required || target.type !== required) throw new Error("变量和目标属性不兼容")
       graph.bindVariable(node.id, operation.field, target.id)
+      break
+    }
+    case "set_prototype_link": {
+      const source = editable(operation.nodeId)
+      if (!source.parentId) throw new Error("原型触发器必须位于页面内")
+      const sourcePage = graph.pageOf(source.id)
+      if (!sourcePage) throw new Error("原型触发器页面无效")
+      const targetId = operation.targetNodeId === null ? null : resolveId(operation.targetNodeId)
+      if (targetId !== null) {
+        const target = graph.getNode(targetId)
+        if (!target || !target.visible || target.type !== "FRAME" || graph.pageOf(target.id) !== sourcePage)
+          throw new Error("原型目标必须是当前页面中可见的 FRAME")
+        if (target.id === source.id) throw new Error("原型链接不能指向自身")
+      }
+      const next = (source.pluginData ?? []).filter(
+        (entry) => !(entry.pluginId === prototypePlugin && entry.key === "target")
+      )
+      if (targetId) next.push({ pluginId: prototypePlugin, key: "target", value: targetId })
+      graph.updateNode(source.id, { pluginData: next })
       break
     }
     case "image_fill": {

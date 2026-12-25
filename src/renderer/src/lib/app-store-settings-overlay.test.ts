@@ -14,7 +14,9 @@ describe("settings overlay navigation", () => {
     "dashboard",
     "harness",
     "bots",
-    "claudecode"
+    "claudecode",
+    "product",
+    "design"
   ] as const) {
     it(`preserves the entire ${mainView} workspace when settings opens and closes`, () => {
       useAppStore.setState({
@@ -107,13 +109,12 @@ describe("settings overlay navigation", () => {
     })
   })
 
-  it("clears showDesignView when exiting harness board or entering sidebar non-thread views", () => {
+  it("clears auxiliary workspace flags when leaving harness board or entering sidebar views", () => {
     const thread = { thread_id: "chat-thread-1" } as (typeof initialState.threads)[number]
     useAppStore.setState({
       threads: [thread],
       mainView: "harness",
       showHarnessBoardView: true,
-      showDesignView: true,
       currentThreadId: null,
       previousThreadId: thread.thread_id
     })
@@ -121,7 +122,6 @@ describe("settings overlay navigation", () => {
     expect(useAppStore.getState()).toMatchObject({
       mainView: "thread",
       showHarnessBoardView: false,
-      showDesignView: false,
       currentThreadId: thread.thread_id,
       previousThreadId: null
     })
@@ -129,7 +129,6 @@ describe("settings overlay navigation", () => {
     for (const targetView of ["scheduled", "market", "design-market", "bots"] as const) {
       useAppStore.setState({
         mainView: "design",
-        showDesignView: true,
         showCustomizeView: true,
         showKanbanView: true,
         showHarnessBoardView: true,
@@ -139,7 +138,6 @@ describe("settings overlay navigation", () => {
       useAppStore.getState().setMainView(targetView)
       expect(useAppStore.getState()).toMatchObject({
         mainView: targetView,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,

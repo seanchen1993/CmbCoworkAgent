@@ -8,6 +8,8 @@ import {
   type DesignPackageImportProgress
 } from "../../../shared/design-package"
 import { validateDesignTitle } from "../../../shared/design-title"
+import { normalizeDesignGroupRoutePath, type DesignPageRole } from "../../../shared/design-group-route"
+import type { DesignGroupRoute } from "../../../shared/design-group-route"
 import { designCreationKey, type DesignGroupMeta } from "../../../shared/managed-design-session"
 import type { BatchStage, DesignPackageService } from "./design-package"
 import type { DesignSessionWorkspaces } from "./session-workspace"
@@ -44,8 +46,10 @@ export interface BatchImportPage {
   groupPosition: number
   parent: string
   saving: () => void
+  routePath: string
+  pageRole: DesignPageRole
 }
-type SaveResult = { sessionId: string; warnings?: string[] }
+type SaveResult = { sessionId: string; routePath?: string; pageRole?: DesignPageRole; warnings?: string[] }
 interface Context {
   workspace: string
   parent: (group?: DesignGroupMeta) => string
@@ -63,6 +67,7 @@ interface Dependencies {
   deleteEmptyGroup: (id: string) => void
   lastPosition: (id: string) => number
   withGroupCreation: <T>(id: string, work: () => Promise<T>) => Promise<T>
+  listRoutes?: (groupId: string) => DesignGroupRoute[]
   freeBytes?: (directory: string) => Promise<number>
 }
 
@@ -207,6 +212,12 @@ export class DesignPackageBatchImporter {
     if (receipt.parent && receipt.parent !== parent)
       throw new Error("导入目标目录已切换，请重新选择文件")
     const remaining = pages.filter((path) => !receipt.pages.get(path)?.created)
+    const routePaths = new Set<string>()
+    for (const entryPath of pages) {
+      const routePath = normalizeDesignGroupRoutePath(entryPath)
+      if (routePaths.has(routePath)) throw new Error(`批次内路由重复：${routePath}`)
+      routePaths.add(routePath)
+    }
     const space = this.deps.freeBytes ?? freeBytes
     const needed =
       target === "html" ? totalBytes * 2 * remaining.length : CANVAS_IMPORT_BYTES * remaining.length
@@ -230,6 +241,14 @@ export class DesignPackageBatchImporter {
         stage.claim()
         receipt.resolvedGroupId = groupId
         receipt.parent = parent
+        if (this.deps.listRoutes) {
+          const existingRoutes = new Set(this.deps.listRoutes(groupId).map((route) => route.routePath))
+          for (const entryPath of remaining) {
+            const routePath = normalizeDesignGroupRoutePath(entryPath)
+            if (existingRoutes.has(routePath))
+              throw new Error(`目标分组已有同名路由：${routePath}`)
+          }
+        }
         if (!receipt.pages.size) {
           const titles = stage.pageTitles
           // Reserve gaps for failed pages, including overlapping imports to the same group.
@@ -274,7 +293,9 @@ export class DesignPackageBatchImporter {
               groupId,
               groupPosition: record.position,
               parent,
-              saving: () => progress("saving")
+              saving: () => progress("saving"),
+              routePath: normalizeDesignGroupRoutePath(entryPath),
+              pageRole: target === "canvas" ? "canvas" as const : "screen" as const
             }
             let saved: SaveResult
             if (target === "html") {
@@ -291,7 +312,13 @@ export class DesignPackageBatchImporter {
               progress("converting")
               saved = await ctx.saveCanvas(page)
             }
-            record.created = { entryPath, title: record.title, ...saved }
+            record.created = {
+              entryPath,
+              title: record.title,
+              routePath: page.routePath,
+              pageRole: page.pageRole,
+              ...saved
+            }
             record.status = "created"
             record.reason = undefined
           } catch (error) {

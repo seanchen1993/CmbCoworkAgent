@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs
 import path from "node:path"
 import { parse } from "parse5"
 import type { DesignSessionSnapshot } from "../../../shared/managed-design-session"
+import type { DesignGroupRoute } from "../../../shared/design-group-route"
 import type { CanvasDocument, CanvasSourceKind, SerializedCanvasScene } from "../../../shared/design-canvas"
 import type {
   DesignPageSelector, DesignRequirementOrigin, DesignRequirementPageSummary,
@@ -185,6 +186,7 @@ export type RequirementComparison = Awaited<ReturnType<typeof computeRequirement
 
 type Dependencies = {
   getSession(id: string): DesignSessionSnapshot
+  getSessionRoute?: (id: string) => DesignGroupRoute | null | undefined
   available(id: string): void
   readCanvas(id: string): Promise<{
     document: CanvasDocument; file: string; assetRoot: string; legacyBaseline?: CanvasDocument; preview?: Uint8Array
@@ -373,6 +375,15 @@ export function createRequirementDesignReader(deps: Dependencies) {
       snapshot.state.canvas?.revision, snapshot.state.requirementOrigin])
   }
 
+  function routeMetadata(sessionId: string, snapshot: DesignSessionSnapshot) {
+    const route = deps.getSessionRoute?.(sessionId) ?? snapshot.route
+    if (!route) return {}
+    return {
+      pageRole: route.pageRole,
+      displayLabel: route.routePath
+    }
+  }
+
   type ReadOptions = { snapshotToken?: string; signal?: AbortSignal; previewOnly?: boolean }
 
   async function read(selector: DesignPageSelector, options: ReadOptions = {}): Promise<ReadRequirementDesignPage> {
@@ -539,7 +550,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
     ])).digest("hex")
     if (options.snapshotToken !== undefined && options.snapshotToken !== snapshotToken)
       throw new RequirementDesignSourceError("STALE_SNAPSHOT", "设计页面已改变，请重新检查")
-    const summary: DesignRequirementPageSummary = { selector, pageKey, title, generationScope: origin.generationScope,
+    const summary: DesignRequirementPageSummary = { selector, pageKey, title, ...routeMetadata(selector.sessionId, snapshot), generationScope: origin.generationScope,
       state: diagnostics.length && origin.generationScope === "delta" ? "incomplete" : baselineHash && !changes.length ? "unchanged" : "ready",
       snapshotToken, ...(baselineHash && { changeCount: changes.length }),
       diagnostics: [...diagnostics, ...(origin.diagnostics ?? [])] }
@@ -568,6 +579,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
       for (const selected of selectors) {
         try { pages.push((await read(selected)).summary) } catch (error) {
           pages.push({ selector: selected, pageKey: requirementDesignPageKey(selected), title: session.meta.title,
+            ...routeMetadata(sessionId, session),
             generationScope: classifyRequirementOrigin(session)?.generationScope,
             state: stateForError(originError(error)),
             diagnostics: [error instanceof Error ? error.message : String(error)] })

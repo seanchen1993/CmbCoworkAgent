@@ -288,4 +288,26 @@ describe("DesignPackageBatchImporter", () => {
     expect(() => checkBatchBudget("html", 2, 1024 ** 3, 1)).toThrow("1")
     expect(() => checkBatchBudget("html", 1, 10, 1)).toThrow("2")
   })
+
+  it("marks canvas batch members with the canvas page role", async () => {
+    const root = temp()
+    const { packages, batch } = importer(root, async (page) => ({ sessionId: page.entryPath }))
+    const stage = await packages.stageImport(7, packageFile(root), root)
+    const result = await batch.commit(7, {
+      stageId: stage.stageId,
+      commandId: "canvas-role",
+      target: "canvas",
+      entryPaths: stage.pages,
+      destination: { kind: "new-group", title: "画布包" }
+    }, {
+      workspace: root,
+      parent: () => root,
+      validate() {},
+      progress() {},
+      saveHtml: async () => { throw new Error("unexpected html") },
+      saveCanvas: async (page) => ({ sessionId: page.id })
+    })
+    expect(result.status).toBe("success")
+    expect(result.created.every((page) => page.pageRole === "canvas")).toBe(true)
+  })
 })

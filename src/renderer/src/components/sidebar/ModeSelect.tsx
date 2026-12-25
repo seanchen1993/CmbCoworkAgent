@@ -8,11 +8,11 @@ import {
 import { openConversationMode } from "@/lib/conversation-mode-navigation"
 import { guardDesignNavigation } from "@/components/design/use-design-workspace-controller"
 import { useAppStore } from "@/lib/store"
-import { openProductRequirementHistory, useProductModeController } from "@/components/requirement/useProductModeController"
+import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
 
 export function ModeSelect(): React.JSX.Element {
   const mainView = useAppStore((state) => state.mainView)
-  const mode = mainView === "harness" ? "harness" : mainView === "design" ? "design" : "thread"
+  const mode = mainView === "harness" ? "harness" : mainView === "product" ? "product" : mainView === "design" ? "design" : "thread"
   return (
     <div className="flex items-center gap-1 px-2 py-1">
       <Select
@@ -20,8 +20,7 @@ export function ModeSelect(): React.JSX.Element {
         onValueChange={(value) => {
           const leaveDesign = (action: () => void): void => {
             const state = useAppStore.getState()
-            const controller = useProductModeController.getState()
-            if (state.mainView === "design" && controller.activeModeTab === "design") {
+            if (state.mainView === "design") {
               void guardDesignNavigation(action)
             } else {
               action()
@@ -29,7 +28,8 @@ export function ModeSelect(): React.JSX.Element {
           }
           if (value === "thread") leaveDesign(openConversationMode)
           else if (value === "harness") leaveDesign(() => useAppStore.getState().setMainView("harness"))
-          else void openProductRequirementHistory()
+          else if (value === "product") void openProductRequirementHistory()
+          else leaveDesign(() => useAppStore.getState().setMainView("design"))
         }}
       >
         <SelectTrigger
@@ -41,7 +41,8 @@ export function ModeSelect(): React.JSX.Element {
         <SelectContent viewportClassName="!h-auto">
           <SelectItem value="thread">对话模式</SelectItem>
           <SelectItem value="harness">项目模式</SelectItem>
-          <SelectItem value="design">产品模式</SelectItem>
+          <SelectItem value="product">产品模式</SelectItem>
+          <SelectItem value="design">设计模式</SelectItem>
         </SelectContent>
       </Select>
     </div>

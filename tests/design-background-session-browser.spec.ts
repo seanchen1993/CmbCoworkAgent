@@ -145,8 +145,10 @@ const bundle = await build({
   format: "iife",
   platform: "browser",
   jsx: "automatic",
+  loader: { ".png": "dataurl", ".avif": "dataurl", ".svg": "dataurl" },
   alias: { "@": resolve("src/renderer/src") },
   define: {
+    "import.meta.hot": "undefined",
     "import.meta.url": "location.href",
     "import.meta.env": '{"DEV":true}',
     "process.env.NODE_ENV": '"test"'
@@ -159,12 +161,15 @@ const bundle = await build({
           contents: `
             const state = {
               threads: [], sideThreads: new Map(), currentThreadId: null,
+              mainView: "design", sidebarCollapsed: false,
               threadDirectoryHasMore: false, threadDirectoryLoadingMore: false,
               workerFocusView: null, workerFocusMessagesThreadId: null, workerFocusMessages: [],
               pluginVersion: 0, rightModule: "work", designMarketCreateNonce: 0,
               loadModels: async () => {}, loadProviders: async () => {}, loadMoreThreads: async () => {},
               createThread: async () => { throw new Error("This fixture does not create threads"); },
               selectThread: async (threadId) => { state.currentThreadId = threadId; },
+              setMainView: (view) => { state.mainView = view; },
+              setSidebarCollapsed: (collapsed) => { state.sidebarCollapsed = collapsed; },
               setRightModule: (module) => { state.rightModule = module; },
               consumeDesignMarketPendingCreate: () => null
             };

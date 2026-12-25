@@ -28,7 +28,8 @@ import type {
   CanvasSceneBundle,
   CanvasSceneTransfer,
   CanvasSourceKind,
-  SerializedCanvasScene
+  SerializedCanvasScene,
+  CanvasDocument
 } from "../../../../shared/design-canvas"
 import {
   createDesignState,
@@ -417,6 +418,17 @@ export class CanvasDocumentService {
       const doc = await this.files.read(workspace, id, head.revision, head.sha256)
       const hydrated = await this.files.hydrate(workspace, doc)
       return { head, json: JSON.stringify(hydrated.scene), images: hydrated.images }
+    })
+  }
+
+  /** Read the latest validated scene for static host-side flow analysis. */
+  async readFlowDocument(id: string): Promise<CanvasDocument | null> {
+    return this.enqueue(id, async () => {
+      const summary = this.manager.getSummary(id)
+      if (summary.meta.kind !== "canvas" || !summary.workspacePath) return null
+      const head = this.sessions.canvasHead(id)
+      if (!head) return null
+      return this.files.read(summary.workspacePath, id, head.revision, head.sha256)
     })
   }
 

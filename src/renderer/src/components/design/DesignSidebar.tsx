@@ -1,10 +1,14 @@
 import { useEffect, useLayoutEffect, useRef } from "react"
 import {
+  ArrowUpRight,
+  BookOpen,
   ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
   FolderPlus,
+  Maximize2,
+  Minimize2,
   Pin,
   Plus,
   Search
@@ -13,6 +17,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { cn } from "@/lib/utils"
+import { ModeSelect } from "@/components/sidebar/ModeSelect"
 import { getDesignSessionClient } from "./session-client"
 import {
   BatchControls,
@@ -36,20 +41,24 @@ import {
 import { useDesignRequirementBindings } from "./use-design-requirement-bindings"
 import type { DesignGroupSummary, SessionMeta } from "./types"
 
-// Keep the directory position when ProductModeView unmounts the design tab.
+// Keep the directory position when the top-level mode switches away from Design Mode.
 let directoryScrollTop = 0
+const DESIGN_GUIDE_URL = import.meta.env.VITE_DESIGN_GUIDE_URL?.trim()
 
 export function DesignSidebar({
   directory,
   query,
-  setQuery
+  setQuery,
+  sidebarWidth,
+  sidebarCollapsed
 }: {
   directory: DesignDirectory
   query: string
   setQuery: (value: string) => void
+  sidebarWidth: number
+  sidebarCollapsed: boolean
 }) {
-  const { target, searchFocus, designSidebarWidth, designSidebarCollapsed } =
-    useDesignWorkspaceController()
+  const { target, searchFocus, sessionListCollapsed } = useDesignWorkspaceController()
   const { sessions, groups, act, searching } = directory
   const client = getDesignSessionClient()
   const { bindings, bindingLoad } = useDesignRequirementBindings()
@@ -71,16 +80,22 @@ export function DesignSidebar({
         ? target.id
         : target.groupId
   useLayoutEffect(() => {
-    if (searchFocus && !designSidebarCollapsed) {
-      input.current?.focus()
-      input.current?.select()
-      useDesignWorkspaceController.setState({ searchFocus: 0 })
+    if (!searchFocus || sidebarCollapsed || !input.current) return
+    try {
+      input.current.focus()
+      input.current.select()
+      if (document.activeElement === input.current) {
+        useDesignWorkspaceController.setState({ searchFocus: 0 })
+      }
+    } catch {
+      // The sidebar may unmount between the global expand and this effect.
     }
-  }, [searchFocus])
+  }, [searchFocus, sidebarCollapsed])
   useEffect(() => {
     if (activeGroup && !searching) setExpanded((old) => new Set(old).add(activeGroup))
   }, [activeGroup, target])
   const term = query.trim().toLocaleLowerCase()
+  const listCollapsed = sessionListCollapsed && !searching
   const match = (text?: string) => text?.toLocaleLowerCase().includes(term)
   const matches = (item: SessionMeta) =>
     !term ||
@@ -121,10 +136,11 @@ export function DesignSidebar({
     <aside
       id="design-sidebar"
       aria-label="设计侧栏"
-      style={{ width: designSidebarWidth }}
-      className={`min-h-0 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground ${designSidebarCollapsed ? "hidden" : "flex"}`}
+      style={{ width: sidebarWidth }}
+      className={`h-full w-full min-h-0 shrink-0 flex-col overflow-hidden border-r border-border bg-sidebar text-sidebar-foreground ${sidebarCollapsed ? "hidden" : "flex"}`}
     >
       <div className="shrink-0 space-y-1.5 p-2 text-xs">
+        <ModeSelect />
         <label className="relative block">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -137,44 +153,18 @@ export function DesignSidebar({
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <div role="group" aria-label="设计操作" className="flex h-8 items-center gap-1">
-          {!directory.selection && (
-            <>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="min-w-0 flex-1 justify-start gap-2 px-2 text-sm font-semibold hover:bg-sidebar-hover"
-                onClick={() => void newDesignDraft()}
-              >
-                <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15">
-                  <Plus className="size-3" />
-                </span>
-                新建设计
-              </Button>
-              <IconPopoverButton
-                icon={<FolderPlus className="size-4" />}
-                aria-label="新建分组"
-                popoverContent="新建分组"
-                className={toolbarIconClass}
-                onClick={() =>
-                  act({
-                    kind: "name",
-                    title: "新建分组",
-                    value: "",
-                    submit: async (title) => {
-                      const group = await client.createGroup({ title })
-                      await openDesignGroup(group.id)
-                    }
-                  })
-                }
-              />
-            </>
-          )}
-          <BatchControls
-            sidebar
-            directory={directory}
-            ids={[...standalone, ...rows.flatMap((row) => row.items)].map((item) => item.id)}
-          />
+        <div role="group" aria-label="设计操作" className="flex h-8 min-w-0 items-center gap-1">
+          {!directory.selection && <Button
+            variant="ghost"
+            size="sm"
+            className="min-w-0 flex-1 justify-start gap-2 px-2 text-sm font-semibold hover:bg-sidebar-hover"
+            onClick={() => void newDesignDraft()}
+          >
+            <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15">
+              <Plus className="size-3" />
+            </span>
+            <span className="truncate">新建设计</span>
+          </Button>}
         </div>
         {retainedDesignDrafts()
           .filter((d) => target.kind !== "draft" || d !== target.draft)
@@ -207,11 +197,54 @@ export function DesignSidebar({
           buttons[index + (event.key === "ArrowDown" ? 1 : -1)]?.focus()
         }}
       >
-        {standalone.filter((item) => item.pinned).map(renderItem)}
-        {rows.length > 0 && (
+        <div data-testid="design-session-header" className="mb-1 space-y-1 px-0.5">
+          <div className="flex min-w-0 items-center gap-1 px-1.5 py-1 text-xs text-sidebar-foreground/80">
+            <span className="min-w-0 flex-1 truncate" title="按分组与未分组展示设计会话">设计会话</span>
+            <span className="shrink-0 tabular-nums">{sessions.length}</span>
+            <IconPopoverButton
+              icon={listCollapsed ? <Maximize2 className="size-3.5" /> : <Minimize2 className="size-3.5" />}
+              aria-label={listCollapsed ? "展开设计会话" : "收起设计会话"}
+              aria-expanded={!listCollapsed}
+              popoverContent={listCollapsed ? "展开设计会话" : "收起设计会话"}
+              className="size-6 shrink-0 rounded-sm p-0"
+              disabled={searching}
+              onClick={() => useDesignWorkspaceController.getState().toggleSessionListCollapsed()}
+            />
+          </div>
+          <div className="flex h-8 min-w-0 items-center gap-1 px-1.5">
+            {!directory.selection && (
+              <IconPopoverButton
+                icon={<FolderPlus className="size-4" />}
+                aria-label="新建分组"
+                popoverContent="新建分组"
+                className={toolbarIconClass}
+                onClick={() =>
+                  act({
+                    kind: "name",
+                    title: "新建分组",
+                    value: "",
+                    submit: async (title) => {
+                      const group = await client.createGroup({ title })
+                      await openDesignGroup(group.id)
+                    }
+                  })
+                }
+              />
+            )}
+            <div className="min-w-0 flex-1">
+              <BatchControls
+                sidebar
+                directory={directory}
+                ids={[...standalone, ...rows.flatMap((row) => row.items)].map((item) => item.id)}
+              />
+            </div>
+          </div>
+        </div>
+        {!listCollapsed && standalone.filter((item) => item.pinned).map(renderItem)}
+        {!listCollapsed && rows.length > 0 && (
           <h3 className="px-2 py-1.5 text-xs font-medium text-sidebar-foreground/80">分组</h3>
         )}
-        {rows.map(({ group, items }) => {
+        {!listCollapsed && rows.map(({ group, items }) => {
           const { id, title, pinned, childCount, approvalCount, runningCount, unreadCount } = group
           const open = searching || expanded.has(id)
           const active = target.kind === "group" && target.id === id
@@ -309,11 +342,11 @@ export function DesignSidebar({
             </div>
           )
         })}
-        {groups.length > 0 && unpinned.length > 0 && (
+        {!listCollapsed && groups.length > 0 && unpinned.length > 0 && (
           <h3 className="px-2 py-1.5 text-xs font-medium text-sidebar-foreground/80">未分组</h3>
         )}
-        {unpinned.map(renderItem)}
-        {!rows.length && !standalone.length && (
+        {!listCollapsed && unpinned.map(renderItem)}
+        {!listCollapsed && !rows.length && !standalone.length && (
           <p className="p-4 text-center text-xs text-muted-foreground">
             {term ? "没有匹配的设计" : "暂无设计"}
           </p>
@@ -322,6 +355,21 @@ export function DesignSidebar({
           <p className="p-2 text-xs text-muted-foreground">暂时无法读取需求关联</p>
         )}
       </div>
+      {DESIGN_GUIDE_URL && (
+        <div className="shrink-0 border-t border-border px-2 py-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-9 w-full justify-start gap-2 rounded-md border border-primary/20 bg-primary/10 text-xs font-semibold text-primary hover:bg-primary/15 hover:text-primary"
+            onClick={() => void window.electron.openExternal(DESIGN_GUIDE_URL)}
+          >
+            <BookOpen className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1 truncate text-left">设计模式操作手册</span>
+            <ArrowUpRight className="size-3.5 shrink-0" />
+          </Button>
+        </div>
+      )}
     </aside>
   )
 }
@@ -362,6 +410,32 @@ function GroupRowActions({
       </Item>
       <ReorderItems Item={Item} item={group} siblings={groups} searching={searching} group />
       <Item onSelect={() => act({ kind: "defaults", group })}>分组设置</Item>
+      <Item
+        onSelect={() =>
+          void client
+            .exportGroupZip({ groupId: id })
+            .then((result) => {
+              if (!result.success && !result.canceled)
+                reportDesignError(result.error || "导出失败")
+            })
+            .catch(reportDesignError)
+        }
+      >
+        导出组 ZIP
+      </Item>
+      <Item
+        onSelect={() =>
+          void client
+            .exportGroupFolder({ groupId: id })
+            .then((result) => {
+              if (!result.success && !result.canceled)
+                reportDesignError(result.error || "导出失败")
+            })
+            .catch(reportDesignError)
+        }
+      >
+        导出离线目录
+      </Item>
       <Item onSelect={() => act({ kind: "dissolve", group })}>解散分组</Item>
       <RowDeleteAction Item={Item} onSelect={() => act({ kind: "cascade", group })}>
         删除分组及全部设计

@@ -45,6 +45,7 @@ interface RequestUserInputParams {
    * existing fail-fast renderer acknowledgement behavior.
    */
   allowDeferredRenderer?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 const pendingUserInputs = new Map<string, PendingUserInput>()
@@ -190,6 +191,7 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
     requestId: randomUUID(),
     threadId,
     ...(params.kind ? { kind: params.kind } : {}),
+    ...(params.designBinding ? { designBinding: params.designBinding } : {}),
     questions,
     autoResolutionMs,
     createdAt: new Date().toISOString()
@@ -307,12 +309,20 @@ export function acknowledgeUserInputRequest(requestId: string, threadId: string)
 
 export function submitUserInputResponse(
   response: UserInputResponse,
-  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true } = {}
+  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
 ): boolean {
   const entry = pendingUserInputs.get(response.requestId)
   if (entry?.originalGroupSenderOnly && !options.verifiedGroupSender && !response.ignored) return false
   if (entry?.request.kind === "bot_conversation_action" && !options.desktopMainFrame && !response.ignored) return false
   const request = entry?.request
+  if (request?.designBinding) {
+    if (request.designBinding.windowId !== options.windowId) return false
+    if (!response.designBinding || (
+      response.designBinding.sessionId !== request.designBinding.sessionId ||
+      response.designBinding.runId !== request.designBinding.runId ||
+      response.designBinding.windowId !== request.designBinding.windowId
+    )) return false
+  }
   if (request && !validMultipleChoiceResponse(request, response)) return false
   const pending = cleanupPending(response.requestId)
   if (!pending) return false

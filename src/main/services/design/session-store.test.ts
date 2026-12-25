@@ -38,6 +38,30 @@ function seed(): DesignSessionSnapshot {
 }
 
 describe("durable design storage", () => {
+  it("keeps a logical route across title/group changes and cleans it on dissolve/delete", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const snapshot = seed()
+      snapshot.id = snapshot.meta.id = "ds_route"
+      snapshot.meta.groupId = store.createGroup({ title: "原分组" }).id
+      snapshot.meta.groupPosition = 1
+      snapshot.state.html = "<html><body>route</body></html>"
+      snapshot.state.artifactPath = "/workspace/.cmb-design/ds_route_design-main/index.html"
+      store.save(snapshot, [], undefined, undefined, undefined, undefined, undefined, undefined, {
+        routePath: "pages/list.html", pageRole: "screen", sourceEntryPath: "index.html"
+      })
+      const group = store.getGroup(snapshot.meta.groupId!)!
+      store.renameGroup(group.id, "改名后的分组")
+      expect(store.getSessionRoute(snapshot.id)?.routePath).toBe("pages/list.html")
+      store.dissolveGroup(group.id)
+      expect(store.getSessionRoute(snapshot.id)).toBeNull()
+      expect(store.get(snapshot.id)?.meta.groupId).toBeNull()
+      store.remove(snapshot.id)
+      expect(store.getSessionRoute(snapshot.id)).toBeNull()
+    } finally { db.close() }
+  })
+
   it("reopens a historical prototype_zip session as its saved HTML package", () => {
     const dir = mkdtempSync(join(tmpdir(), "design-pixso-history-"))
     const path = join(dir, "design.sqlite")

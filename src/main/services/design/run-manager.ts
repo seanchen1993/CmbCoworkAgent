@@ -49,6 +49,7 @@ import {
   type SessionMeta
 } from "../../../shared/managed-design-session"
 import type { DesignArtifactPackageRef } from "../../../shared/design-package"
+import type { DesignPageRole } from "../../../shared/design-group-route"
 import type {
   DesignArtifactMetadata,
   DesignSourceInfo
@@ -2355,6 +2356,8 @@ export class DesignRunManager {
       designSystemId?: string | null
       designSystemName?: string | null
       designSystemCategory?: string | null
+      routePath?: string
+      pageRole?: DesignPageRole
     }
   ): DesignSessionSnapshot {
     if (!/^ds_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("设计会话 ID 无效")
@@ -2428,7 +2431,14 @@ export class DesignRunManager {
         undefined,
         undefined,
         undefined,
-        options.requirementOrigin
+        options.requirementOrigin,
+        options.routePath
+          ? {
+              routePath: options.routePath,
+              pageRole: options.pageRole ?? "screen",
+              sourceEntryPath: options.artifactPackage?.entryPath ?? options.routePath
+            }
+          : undefined
       )
       this.replayProjections()
       return committed
@@ -2733,7 +2743,8 @@ export class DesignRunManager {
     editReceipt?: DesignEditReceipt,
     keepPinnedId?: string,
     canvasCommit?: CanvasCommit,
-    trustedOrigin?: DesignRequirementOrigin
+    trustedOrigin?: DesignRequirementOrigin,
+    route?: { routePath: string; pageRole: DesignPageRole; sourceEntryPath: string }
   ): DesignSessionSnapshot {
     const current = this.sessions.get(next.id)
     if (current && next.seq < current.seq) {
@@ -2788,7 +2799,8 @@ export class DesignRunManager {
       patchJournal,
       editReceipt,
       canvasCommit,
-      trustedOrigin
+      trustedOrigin,
+      route
     )
     Object.assign(next.meta, membership)
     this.committedInSession.add(next.id)

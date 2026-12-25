@@ -20,6 +20,7 @@ import type { DesignAppliedPatch } from "../../../../shared/design-patch"
 import { decorateDesignNodes } from "../../../../shared/design-node-ids"
 import { splitFrameNodeId } from "../../../../shared/design-captured-frame"
 import type { DesignAssetPreviewTicket } from "../../../../shared/design-package"
+import type { DesignTransientNavigation } from "./use-design-workspace-controller"
 
 interface Props {
   appliedPatch?: DesignAppliedPatch | null
@@ -37,6 +38,7 @@ interface Props {
   onAssetResync?: () => void
   reauthNonce?: number
   onAccessDenied?: (deniedPath: string) => void
+  transientNavigation?: DesignTransientNavigation
 }
 
 function createFrameLoad(html: string, draft?: DesignDraftPreview | null, artifactRevision = 0) {
@@ -46,6 +48,21 @@ function createFrameLoad(html: string, draft?: DesignDraftPreview | null, artifa
     initialHtml: html,
     document: buildDesignFrameDocument(html, instance, draft ?? undefined, artifactRevision),
     revision: draft?.revision ?? artifactRevision
+  }
+}
+
+function previewUrlWithTransientNavigation(
+  url: string,
+  navigation?: DesignTransientNavigation
+): string {
+  if (!navigation || (!navigation.search && !navigation.hash)) return url
+  try {
+    const parsed = new URL(url)
+    if (navigation.search) parsed.search = navigation.search.slice(1)
+    if (navigation.hash) parsed.hash = navigation.hash.slice(1)
+    return parsed.toString()
+  } catch {
+    return url
   }
 }
 
@@ -93,7 +110,7 @@ export function DesignPreviewFrame(props: Props) {
   }, [sourceHtml, draftPath, assetPreview, props.reauthNonce, props.scopeId])
 
   if (assetPreview) {
-    const assetKey = `${props.scopeId}:asset:${assetPreview.token}:${props.draft ? `draft:${props.draft.runId}` : "final"}`
+    const assetKey = `${props.scopeId}:asset:${assetPreview.token}:${props.draft ? `draft:${props.draft.runId}` : "final"}:${props.transientNavigation?.search ?? ""}:${props.transientNavigation?.hash ?? ""}`
     return <AssetDesignPreviewContext key={assetKey} {...props} assetPreview={assetPreview} />
   }
 
@@ -127,7 +144,8 @@ function AssetDesignPreviewContext({
   onAssetResync,
   initialScroll,
   appliedPatch,
-  artifactRevision = 0
+  artifactRevision = 0,
+  transientNavigation
 }: Props & { assetPreview: DesignAssetPreviewTicket }) {
   const [tick, setTick] = useState(0)
   const [liveTick, setLiveTick] = useState(0)
@@ -145,6 +163,7 @@ function AssetDesignPreviewContext({
   const appliedHtml = useRef(html)
   const inFlight = useRef<{ revision: number; html: string; timer: ReturnType<typeof setTimeout> } | null>(null)
   const resync = useRef(false)
+  const previewUrl = previewUrlWithTransientNavigation(assetPreview.url, transientNavigation)
 
   const postToCanvas = (payload: Record<string, unknown>) => {
     frameRef.current?.contentWindow?.postMessage(
@@ -335,7 +354,7 @@ function AssetDesignPreviewContext({
       <iframe
         ref={frameRef}
         key={assetPreview.token}
-        src={assetPreview.url}
+        src={previewUrl}
         style={style}
         sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
         title="Design Preview"

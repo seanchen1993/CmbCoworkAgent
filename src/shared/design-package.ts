@@ -1,5 +1,6 @@
 import { defaultDesignTitle, defaultImportTitle, DESIGN_TITLE_LIMIT } from "./design-title"
 import type { DesignCreationOptions } from "./managed-design-session"
+import type { DesignPageRole } from "./design-group-route"
 
 export const DESIGN_ASSET_SCHEME = "design-asset"
 export const DESIGN_ASSET_RUNTIME_PATH = "__cmb_runtime__/canvas.js"
@@ -42,7 +43,14 @@ export interface DesignPackageBatchResult {
   groupTitle?: string
   groupCreated: boolean
   primarySessionId?: string
-  created: { entryPath: string; sessionId: string; title: string; warnings?: string[] }[]
+  created: {
+    entryPath: string
+    sessionId: string
+    title: string
+    routePath?: string
+    pageRole?: DesignPageRole
+    warnings?: string[]
+  }[]
   failures: { entryPath: string; reason: string }[]
 }
 

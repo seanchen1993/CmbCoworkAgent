@@ -206,6 +206,8 @@ export class DesignAssetRegistry {
     draft?: { runId: string; revision: number }
     variationId?: DesignPreviewVariationId
     allowedFiles?: ReadonlySet<string>
+    search?: string
+    hash?: string
     getEntryHtml: () => string | null
   }): DesignAssetPreviewTicket {
     // Token MUST be lowercase hex because standard schemes normalize hostnames to lowercase.
@@ -213,6 +215,14 @@ export class DesignAssetRegistry {
     const previewInstanceId = randomUUID()
     const resolvedRoot = path.resolve(input.packageRoot)
     const entryPath = normalizePackageRelativePath(input.entryPath)
+    const normalizeSuffix = (value: string | undefined, prefix: "?" | "#") => {
+      if (value === undefined || value === "") return ""
+      if (value.length > 2048 || !value.startsWith(prefix) || [...value].some((character) => character.charCodeAt(0) < 0x20))
+        throw new Error("预览导航参数无效")
+      return value
+    }
+    const search = normalizeSuffix(input.search, "?")
+    const hash = normalizeSuffix(input.hash, "#")
 
     const entry: DesignAssetTokenEntry = {
       token,
@@ -230,11 +240,10 @@ export class DesignAssetRegistry {
     }
     this.entries.set(token, entry)
     this.packageRefs.set(resolvedRoot, (this.packageRefs.get(resolvedRoot) ?? 0) + 1)
-
     const origin = `${DESIGN_ASSET_SCHEME}://${token}`
     const encodedPath = entryPath.split("/").map(encodeURIComponent).join("/")
     return {
-      url: `${origin}/${encodedPath}`,
+      url: `${origin}/${encodedPath}${search}${hash}`,
       origin,
       token,
       previewInstanceId,

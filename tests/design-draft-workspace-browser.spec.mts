@@ -5,6 +5,7 @@ import type { WorkspaceCalls } from "./support/design-workspace-api"
 import { chromium, type Locator } from "playwright"
 import { designBrowserStyles } from "./support/design-browser-styles"
 
+const DESIGN_GUIDE_URL = "https://doc.cmbchina.com/f/v?id=z0b68F"
 const css = await designBrowserStyles()
 const bundle = await build({
   stdin: {
@@ -12,22 +13,39 @@ const bundle = await build({
     loader: "tsx",
     contents: `
       import { createRoot } from "react-dom/client"
+      import { useState } from "react"
       import { installWorkspaceApi } from "./tests/support/design-workspace-api"
       import { useDesignWorkspaceController } from "@/components/design/use-design-workspace-controller"
       import { ThreadSearchDialog } from "@/components/search/ThreadSearchDialog"
+      import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
       import { ProductModeView } from "@/components/requirement/ProductModeView"
-      import { activateDesignTab, useProductModeController } from "@/components/requirement/useProductModeController"
+      import { activateDesignMode, openProductRequirementHistory } from "@/components/requirement/useProductModeController"
+      import { useAppStore } from "@/lib/store"
       installWorkspaceApi()
+      window.designGuideUrls = []
+      window.electron = {
+        ...window.electron,
+        openExternal: async (url) => window.designGuideUrls.push(url)
+      }
+      window.openProductMode = openProductRequirementHistory
       window.api.design.listSystems = async () => [{ id: "brand", name: "品牌规范", path: "/brand" }]
       window.api.models.list = async () => [{ id: "builtin:test", name: "测试模型", model: "test", available: true }]
-      activateDesignTab()
+      activateDesignMode()
       function Fixture() {
-        const active = useProductModeController(s => s.activeModeTab === "design")
+        const mainView = useAppStore(s => s.mainView)
+        const sidebarCollapsed = useAppStore(s => s.sidebarCollapsed)
+        const [width, setWidth] = useState(280)
         const focus = useDesignWorkspaceController(s => s.focusDesignSearch)
+        const setSidebarWidth = (next) => setWidth(Math.max(220, Math.min(400, next)))
         return <div className="flex h-screen flex-col">
-          <div className="flex h-9" />
-          <ThreadSearchDialog activateChat={() => {}} focusDesignSearch={active ? focus : undefined} />
-          <ProductModeView />
+          <div className="flex h-9 items-center">
+            <button type="button" aria-label={sidebarCollapsed ? "展开设计侧栏" : "折叠设计侧栏"} onClick={() => useAppStore.getState().setSidebarCollapsed(!sidebarCollapsed)}>{sidebarCollapsed ? "展开设计侧栏" : "折叠设计侧栏"}</button>
+            <button type="button" aria-label="搜索设计" onClick={focus}>搜索设计</button>
+          </div>
+          <ThreadSearchDialog activateChat={() => {}} focusDesignSearch={mainView === "design" ? focus : undefined} />
+          {mainView === "product"
+            ? <ProductModeView sidebarWidth={width} sidebarCollapsed={sidebarCollapsed} onSidebarWidthChange={setSidebarWidth} />
+            : <DesignModeEntryView sidebarWidth={width} sidebarCollapsed={sidebarCollapsed} onSidebarWidthChange={setSidebarWidth} />}
         </div>
       }
       createRoot(document.getElementById("root")).render(<Fixture />)
@@ -43,7 +61,7 @@ const bundle = await build({
   define: {
     "process.env.NODE_ENV": '"test"',
     "import.meta.hot": "undefined",
-    "import.meta.env": "{}",
+    "import.meta.env": JSON.stringify({ VITE_DESIGN_GUIDE_URL: DESIGN_GUIDE_URL }),
     "import.meta.url": "location.href"
   },
   plugins: [
@@ -52,12 +70,23 @@ const bundle = await build({
       setup(builder) {
         // This fixture has no active chat. Keep the real shortcut and modal handling in the dialog.
         builder.onResolve({ filter: /\/lib\/thread-context$/ }, (args) =>
-          args.importer.endsWith("/ThreadSearchDialog.tsx")
+          args.importer.endsWith("/ThreadSearchDialog.tsx") ||
+          args.importer.endsWith("/ProductModeNavigation.tsx") ||
+          args.importer.endsWith("/ThreadSidebar.tsx")
             ? { path: "inactive-thread", namespace: "fixture" }
             : undefined
         )
         builder.onLoad({ filter: /^inactive-thread$/, namespace: "fixture" }, () => ({
-          contents: "export const useThreadStateSelector = () => null"
+          contents: [
+            "export const useThreadStateSelector = () => null",
+            "export const useThreadContext = () => ({ cleanupThread: () => {} })",
+            "export const useThreadStateSummaries = () => ({})",
+            "export const useAllStreamLoadingStates = () => ({})"
+          ].join("\n")
+        }))
+        builder.onLoad({ filter: /\/use-requirement-sidebar\.ts$/, }, () => ({
+          contents: "export const useRequirementSidebar = () => ({ directory: { setVisible: () => {} }, view: { rows: [] } })",
+          loader: "tsx"
         }))
         builder.onLoad({ filter: /\/RequirementEntryView\.tsx$/ }, () => ({
           contents: "export const RequirementEntryView = () => <div>需求列表夹具</div>",
@@ -105,22 +134,11 @@ try {
       () => document.activeElement?.getAttribute("aria-label") === "搜索设计"
     )
   }
-  const navigation = page.getByTestId("product-mode-navigation")
-  const requirementsTab = button("需求特性")
-  const designTab = button("原型设计")
   const collapse = button("折叠设计侧栏")
-  await navigation.waitFor()
   await collapse.waitFor()
-  const tabBox = await designTab.boundingBox()
-  const toggleBox = await collapse.boundingBox()
-  assert.ok(tabBox && toggleBox)
-  assert.ok(toggleBox.x > tabBox.x + tabBox.width)
-  assert.ok(toggleBox.x < (page.viewportSize()?.width ?? 0) / 2)
-  assert.equal(await collapse.getAttribute("aria-controls"), "design-sidebar")
-  assert.equal(await collapse.getAttribute("aria-expanded"), "true")
-  const requirementsTabX = (await requirementsTab.boundingBox())?.x
   await collapse.click()
   await side.waitFor({ state: "hidden" })
+  assert.equal(await button("设计模式操作手册").isVisible(), false)
   await button("展开设计侧栏").waitFor()
   assert.equal(
     await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
@@ -128,6 +146,16 @@ try {
   )
   await button("展开设计侧栏").click()
   await draft.waitFor()
+  const guide = button("设计模式操作手册")
+  await guide.waitFor()
+  await guide.click()
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "designGuideUrls")), [DESIGN_GUIDE_URL])
+  await guide.focus()
+  await page.keyboard.press("Shift+Tab")
+  await page.keyboard.press("Tab")
+  assert.equal(await guide.evaluate((element) => element === document.activeElement), true)
+  await page.keyboard.press("Enter")
+  assert.deepEqual(await page.evaluate(() => Reflect.get(window, "designGuideUrls")), [DESIGN_GUIDE_URL, DESIGN_GUIDE_URL])
   const draftHeader = page.locator("header").first()
   assert.equal(await draftHeader.getByRole("button", { name: "导入", exact: true }).count(), 0)
   assert.equal(await draftHeader.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
@@ -138,9 +166,11 @@ try {
   await page.keyboard.press("Escape")
   assert.equal((await side.boundingBox())?.width, 280)
   const toolbar = side.getByRole("group", { name: "设计操作" })
+  const firstSession = side.locator("[data-design-session-id]").first()
+  const firstSessionY = (await firstSession.count()) > 0 ? (await firstSession.boundingBox())?.y : undefined
   const checkWidths = async (): Promise<void> => {
     for (const [key, width] of [
-      ["End", 420],
+      ["End", 400],
       ["Home", 220],
       ["Enter", 280]
     ] as const) {
@@ -158,6 +188,9 @@ try {
         ),
         "sidebar overflow at " + width
       )
+      if (firstSessionY !== undefined) {
+        assert.equal((await firstSession.boundingBox())?.y, firstSessionY)
+      }
       assert.ok(
         await side.locator("[data-design-row]").evaluateAll((rows) =>
           rows.every((row) => {
@@ -188,22 +221,15 @@ try {
   await button("矢量图").click()
   assert.equal(await input.inputValue(), "保留我的草稿")
   await file.waitFor()
-  await requirementsTab.click()
-  await page.getByText("需求列表夹具").waitFor()
-  assert.equal((await requirementsTab.boundingBox())?.x, requirementsTabX)
-  assert.equal(await button("搜索设计").count(), 0)
-  assert.equal(await button("折叠设计侧栏").count(), 0)
-  await designTab.click()
+  const modeSelect = page.getByRole("combobox", { name: "工作模式", exact: true })
+  await modeSelect.click()
+  await page.getByRole("option", { name: "产品模式", exact: true }).click()
+  await button("创建草稿需求").waitFor()
+  assert.equal(await side.count(), 0)
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "设计模式", exact: true }).click()
   await file.waitFor()
-  assert.equal((await requirementsTab.boundingBox())?.x, requirementsTabX)
   assert.equal((await side.boundingBox())?.width, 300)
-  assert.deepEqual(
-    await page.evaluate(() => [
-      localStorage.getItem("design_sidebar_width_v1"),
-      localStorage.getItem("design_sidebar_collapsed_v1")
-    ]),
-    ["300", "false"]
-  )
   assert.equal(await input.inputValue(), "保留我的草稿")
   assert.equal(await button("矢量图").getAttribute("aria-pressed"), "true")
   await button("HTML / ZIP 转画板").click()
@@ -211,16 +237,21 @@ try {
   assert.equal(await staged.getByRole("radio", { name: "转为矢量画布" }).isChecked(), true)
   await page.keyboard.press("Control+Shift+f")
   assert.equal(await search.evaluate((el) => document.activeElement === el), false)
-  // The native modal covers the tab strip. Trigger its same guarded tab intent programmatically.
-  await button("需求特性").dispatchEvent("click")
+  // The native modal covers the mode selector. Trigger the same guarded product-mode intent.
+  await page.evaluate(() => {
+    void Reflect.get(window, "openProductMode")()
+  })
   await button("继续导入").click()
   await staged.waitFor()
   assert.equal((await calls()).cancelled, 0)
-  await button("需求特性").dispatchEvent("click")
+  await page.evaluate(() => {
+    void Reflect.get(window, "openProductMode")()
+  })
   await button("取消导入并离开").click()
-  await page.getByText("需求列表夹具").waitFor()
+  await button("创建草稿需求").waitFor()
   assert.equal((await calls()).cancelled, 1)
-  await button("原型设计").click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "设计模式", exact: true }).click()
   await file.waitFor()
   assert.equal((await calls()).prompts, 0)
   assert.deepEqual((await calls()).creates, [])

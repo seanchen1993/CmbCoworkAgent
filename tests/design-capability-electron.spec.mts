@@ -748,8 +748,7 @@ try {
 
   async function openCanvasCodegen(): Promise<Locator> {
     await browser.getByRole("combobox", { name: "工作模式", exact: true }).click()
-    await browser.getByRole("option", { name: "产品模式", exact: true }).click()
-    await browser.getByRole("button", { name: "设计模式", exact: true }).click()
+    await browser.getByRole("option", { name: "设计模式", exact: true }).click()
     await browser.locator(`[data-design-session-id="${attachment.sessionId}"]`).click()
     const entry = browser.getByRole("button", { name: "生成代码", exact: true })
     await entry.waitFor()

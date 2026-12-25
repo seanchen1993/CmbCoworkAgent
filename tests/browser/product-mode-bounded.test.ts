@@ -54,6 +54,7 @@ describe("product mode bounded views", () => {
     expect(navigation).toContain('id: "draft", label: "草稿创建", ids: draftThreads')
     expect(navigation).toContain('id: "prd", label: "PRD 创建", ids: prdThreads')
     expect(navigation).not.toContain('id: "published", label: "已发布3.0需求"')
+    expect(navigation).not.toContain('id: "design"')
     expect(navigation).toContain("selectBoundedSidebarWindow(group.ids")
     expect(navigation).not.toContain("prdRequirements")
     expect(navigation).not.toContain("threadIdsByRequirement")

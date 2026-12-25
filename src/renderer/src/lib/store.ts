@@ -996,6 +996,7 @@ type MainView =
   | "market"
   | "design-market"
   | "kanban"
+  | "product"
   | "design"
   | "harness"
   | "claudecode"
@@ -1444,7 +1445,6 @@ interface AppState {
   setShowKanbanView: (show: boolean) => void
   setShowSubagentsInKanban: (show: boolean) => void
   //design actions
-  showDesignView: boolean
   setShowDesignView: (show: boolean) => void
   designMarketCreateNonce: number
   designMarketPendingCreate: { systemLocalId?: string | null } | null
@@ -1561,7 +1561,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   mainView: "thread",
   showKanbanView: false,
   showSubagentsInKanban: true,
-  showDesignView: false,
   designMarketCreateNonce: 0,
   designMarketPendingCreate: null,
   showHarnessBoardView: false,
@@ -1767,7 +1766,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
             showKanbanView: false,
-            showDesignView: false,
             showHarnessBoardView: false,
             showCustomizeView: false,
             showClaudeCodeView: false,
@@ -1842,7 +1840,6 @@ export const useAppStore = create<AppState>((set, get) => ({
             automaticChatSelection: Boolean(options?.automatic)
           }),
       showKanbanView: false,
-      showDesignView: false,
       showHarnessBoardView: false,
       showCustomizeView: false,
       showClaudeCodeView: false,
@@ -2951,7 +2948,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         showClaudeCodeView: true,
         showKanbanView: false,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showDashboardView: false,
@@ -3008,7 +3004,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         showDashboardView: true,
         showClaudeCodeView: false,
         showKanbanView: false,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         mainView: "dashboard",
@@ -3040,7 +3035,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showKanbanView: true,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -3072,36 +3066,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setShowDesignView: (show) => {
-    if (show) {
-      const prev = get().previousThreadId || get().currentThreadId
-      set({
-        mainView: "design",
-        showDesignView: true,
-        showCustomizeView: false,
-        showKanbanView: false,
-        showHarnessBoardView: false,
-        showClaudeCodeView: false,
-        showDashboardView: false,
-        rightPanelCollapsed: true,
-        previousThreadId: prev,
-        currentThreadId: null,
-        workerFocusView: null,
-        workerFocusMessagesThreadId: null,
-        workerFocusMessages: [],
-        subagentFocusView: null,
-        workflowAgentFocusView: null,
-        workflowInspectorTabs: null
-      })
-    } else {
-      const restored = get().previousThreadId
-      const chatThreadId = resolveChatThreadId(get().threads, restored)
-      set({
-        mainView: "thread",
-        showDesignView: false,
-        currentThreadId: chatThreadId,
-        previousThreadId: null
-      })
-    }
+    get().setMainView(show ? "design" : "thread")
   },
 
   // Harness board actions
@@ -3110,7 +3075,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showHarnessBoardView: true,
-        showDesignView: false,
         showKanbanView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -3130,7 +3094,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const chatThreadId = resolveChatThreadId(get().threads, restored)
       set({
         showHarnessBoardView: false,
-        showDesignView: false,
         mainView: "thread",
         currentThreadId: chatThreadId,
         previousThreadId: null
@@ -3190,7 +3153,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (view === "scheduled" || view === "market" || view === "design-market" || view === "bots") {
       set({
         mainView: view,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3212,7 +3174,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "kanban",
         showKanbanView: true,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -3238,11 +3199,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
+    if (view === "product") {
+      const prev = get().previousThreadId || get().currentThreadId
+      set({
+        mainView: "product",
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        previousThreadId: prev,
+        currentThreadId: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+      return
+    }
+
     if (view === "design") {
       const prev = get().previousThreadId || get().currentThreadId
       set({
         mainView: "design",
-        showDesignView: true,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3265,7 +3246,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "dashboard",
         showDashboardView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3287,7 +3267,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "claudecode",
         showClaudeCodeView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3309,7 +3288,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "harness",
         showHarnessBoardView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showClaudeCodeView: false,
@@ -3337,7 +3315,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       mainView: "thread",
       showCustomizeView: false,
       showKanbanView: false,
-      showDesignView: false,
       showHarnessBoardView: false,
       showClaudeCodeView: false,
       showDashboardView: false,

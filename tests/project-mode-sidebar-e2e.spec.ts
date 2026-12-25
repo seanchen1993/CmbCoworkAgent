@@ -145,7 +145,7 @@ async function main(): Promise<void> {
     await page.getByText("暂无项目", { exact: true }).waitFor()
     pass("project mode exposes settings button, single portal host, and focus restoration after settings")
 
-    // 2. Mode switches & showDesignView: false resets
+    // 2. Mode switches use the top-level product and design routes.
     await page.evaluate(() => localStorage.setItem("requirement:user-settings", JSON.stringify({
       version: 1, selectedSystemId: null, lastSelectedSkillNames: [], customSystems: [],
       quickStart: { persona: "design", skipPersonaSelection: true }
@@ -153,10 +153,11 @@ async function main(): Promise<void> {
     await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
     await page.getByRole("option", { name: "产品模式", exact: true }).click()
     await page.getByRole("button", { name: "创建草稿需求", exact: true }).waitFor()
-    const designTabButton = page.getByRole("button", { name: "设计模式", exact: true })
-    await designTabButton.click()
-    await designTabButton.waitFor()
-    assert.equal(await designTabButton.getAttribute("aria-current"), "page")
+    assert.equal(await page.getByRole("button", { name: "设计模式", exact: true }).count(), 0)
+
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await page.getByRole("option", { name: "设计模式", exact: true }).click()
+    await page.getByRole("complementary", { name: "设计侧栏" }).waitFor()
 
     await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
 

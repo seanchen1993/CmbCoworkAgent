@@ -107,9 +107,11 @@ const fixture = await build({
   format: "iife",
   platform: "browser",
   jsx: "automatic",
+  loader: { ".png": "dataurl", ".avif": "dataurl", ".svg": "dataurl" },
   alias: { "@": resolve("src/renderer/src") },
   define: {
     "process.env.NODE_ENV": '"test"',
+    "import.meta.hot": "undefined",
     "import.meta.url": "location.href",
     "import.meta.env": JSON.stringify({ DEV: false, VITE_LEANSTAR_REVIEW_GATEWAY_URL: origin })
   }

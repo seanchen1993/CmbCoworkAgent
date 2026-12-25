@@ -345,18 +345,18 @@ export function BatchControls({
   const toggle = () => select(selection ? null : new Set())
   const selected = selection ? ids.filter((id) => selection.has(id)) : []
   return (
-    <div className="flex h-8 min-w-0 items-center gap-1 text-xs">
+    <div className="flex h-8 min-w-0 flex-nowrap items-center gap-0.5 overflow-hidden text-xs">
       {sidebar ? (
         <IconPopoverButton
           icon={selection ? "取消" : <ListChecks className="size-4" />}
           aria-label={selection ? "取消" : "批量选择"}
           aria-pressed={!!selection}
           popoverContent={selection ? "取消批量选择" : "批量选择"}
-          className={cn(toolbarIconClass, selection && "h-8 w-auto px-2 text-xs font-medium")}
+          className={cn(toolbarIconClass, selection && "h-8 w-auto max-w-full px-1 text-xs font-medium")}
           onClick={toggle}
         />
       ) : (
-        <Button variant="ghost" size="sm" className="px-2" onClick={toggle}>
+        <Button variant="ghost" size="sm" className="max-w-full min-w-0 px-1" onClick={toggle}>
           {selection ? "取消选择" : "批量选择"}
         </Button>
       )}
@@ -365,7 +365,7 @@ export function BatchControls({
           <Button
             variant="ghost"
             size="sm"
-            className="px-2 hover:bg-sidebar-hover"
+            className="max-w-full min-w-0 px-1 hover:bg-sidebar-hover"
             onClick={() => select(new Set(ids))}
           >
             全选
@@ -374,7 +374,7 @@ export function BatchControls({
             variant="ghost"
             size="sm"
             disabled={!selected.length}
-            className="min-w-0 shrink gap-1 px-2 hover:bg-destructive/10 disabled:text-sidebar-foreground/80 disabled:opacity-100"
+            className="max-w-full min-w-0 shrink gap-0.5 px-1 hover:bg-destructive/10 disabled:text-sidebar-foreground/80 disabled:opacity-100"
             onClick={() => act({ kind: "delete", ids: selected })}
           >
             <Trash2 className="size-3.5" />

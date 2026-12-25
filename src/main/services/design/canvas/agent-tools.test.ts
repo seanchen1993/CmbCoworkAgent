@@ -53,6 +53,22 @@ describe("in-process canvas agent", () => {
     expect(access.applyBatch).toHaveBeenCalledTimes(1)
   })
 
+  it("accepts prototype links with binding references", async () => {
+    const { call, access } = fixture()
+    await call("canvas_batch_edit", {
+      commandId: "links",
+      baseRevision: 4,
+      operations: [
+        { type: "create_frame", parentId: "page", binding: "target" },
+        { type: "set_prototype_link", nodeId: "trigger", targetNodeId: "$target" }
+      ]
+    })
+    expect(access.applyBatch.mock.calls[0][0].operations).toEqual([
+      { type: "create_frame", parentId: "page", binding: "target" },
+      { type: "set_prototype_link", nodeId: "trigger", targetNodeId: "$target" }
+    ])
+  })
+
   it("validates indexed gradient operations independently of the compact wire schema", async () => {
     const { call, access } = fixture()
     const gradient = {

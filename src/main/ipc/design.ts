@@ -54,7 +54,11 @@ import {
 } from "../services/design/session-memory"
 import { registerDesignSessionSettingsHandler } from "./design-session-settings"
 import { defaultImportTitle, validateDesignTitle } from "../../shared/design-title"
-import type { DesignSessionRenameRequest } from "../../shared/managed-design-session"
+import {
+  detectMultiPageDesignRequest,
+  type DesignSessionRenameRequest,
+  type DesignSessionExpandToGroupRequest
+} from "../../shared/managed-design-session"
 import {
   attachmentExtensions,
   MAX_DESIGN_FILE_BYTES,
@@ -80,11 +84,19 @@ import { sourceHash } from "../services/design/document-source"
 import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/design-assets"
 import { inspectDesignPageImages, type DesignImageCheck } from "../services/design/artifact-validator"
 import type { DesignPreviewVariationId } from "../../shared/design-package"
+import {
+  normalizeDesignGroupRoutePath,
+  type DesignPageRole,
+  type DesignGroupRoute
+} from "../../shared/design-group-route"
 import { assertDesignPackagePath } from "../services/design/design-package"
 import {
   DesignPackageBatchImporter,
   type BatchImportPage
 } from "../services/design/package-batch-import"
+import { GroupExportService } from "../services/design/group-export"
+import { DesignGroupExpansionService } from "../services/design/group-expansion"
+import { buildDesignGroupFlowMap } from "../services/design/group-flow"
 import { collectDesignEntryDependencies } from "../services/design/package-dependencies"
 import type {
   DesignImportPageAssetsRequest,
@@ -112,6 +124,8 @@ import {
 
 import fs from "fs"
 import path from "path"
+import os from "node:os"
+import { createHash, randomUUID } from "node:crypto"
 import {
   ipcMain,
   BrowserWindow,
@@ -336,6 +350,31 @@ import {
   type TabState,
   type SessionMeta
 } from "../../shared/managed-design-session"
+import type { DesignSkillCapabilities } from "../../shared/design-skill-capabilities"
+import { resolveDesignSkillCapabilities } from "../services/design/skill-capabilities"
+import { DesignGateService } from "../services/design/design-gates"
+import type { DesignGateAnswer, DesignGateStage } from "../../shared/design-gates"
+import { validateRelativeLinksForHtml } from "../services/design/group-package-validator"
+import {
+  createStageMinusOneGate,
+  createStageTwoGate,
+  KEEP_ALL_PAGES_OPTION,
+  validateStageTwoSelection
+} from "../../shared/design-question-gates"
+import {
+  createPrivateStage,
+  discardUnselectedPages,
+  discoverStagedHtmlPages,
+  discoverStagedMarkdownDeliverables,
+  rollbackStage,
+  type PrivateGroupStage
+} from "../services/design/group-package-staging"
+import { commitStagedGroupPackage } from "../services/design/group-package-commit"
+import {
+  validateLocalDependencies,
+  validateNoExternalResources,
+  validateOfflineLayout
+} from "../services/design/group-package-validator"
 
 const designExecutors = new Map<string, (params: Record<string, unknown>) => Promise<void>>()
 const managedDesignSinks = new Map<string, (event: DesignRunEvent) => void>()
@@ -915,9 +954,10 @@ interface DesignExecutionEvent {
 }
 
 interface DesignSkillReference {
-  name?: string
-  path?: string
+  name: string
+  path: string
   source?: "skill" | "template"
+  capabilities?: DesignSkillCapabilities
 }
 
 interface DesignArtifactSaveParams {
@@ -2304,6 +2344,22 @@ function buildDesignArtifactInstruction(
   )
 }
 
+function buildGroupPackageArtifactInstruction(stage: PrivateGroupStage): string {
+  const entry = path.join(stage.routesRoot, "index.html")
+  return (
+    `\n\n---\nHOST GROUP-PACKAGE STAGING CONTRACT\n` +
+    `The host-owned private staging root is exactly:\n${stage.root}\n` +
+    `Write solution HTML pages below ${stage.routesRoot} and insight HTML pages below ${stage.insightRoot}. ` +
+    `Write optional Markdown deliverables below ${stage.deliverablesRoot}. ` +
+    `Use relative route names ending in .html. The host will discover every staged HTML page, preserve insight pages, ` +
+    `ask Stage 2 before discarding any unselected solution page, run static and browser checks, and commit only kept pages.\n` +
+    `For a multi-page request, create at least two distinct solution pages with stable sibling routes and working relative links between them. ` +
+    `For a single solution page, use this exact entry path:\n${entry}\n` +
+    `All writes must stay under the exact staging root. Do not write to the source workspace, use CDN or crossorigin resources, ` +
+    `or expose internal paths in page content. Use write_file/edit_file with absolute paths and complete standalone HTML documents.`
+  )
+}
+
 function getSerializedClassName(msg: Record<string, unknown>): string {
   const classId: string[] = Array.isArray(msg.id) ? (msg.id as string[]) : []
   return classId[classId.length - 1] ?? ""
@@ -2533,6 +2589,23 @@ function validateDesignSkillFile(skillPath: string): {
   }
 }
 
+function resolveHostDesignSkillReference(raw: unknown, draft?: DesignSkillReference | null): DesignSkillReference | null {
+  const normalized = normalizeDesignSkillReference(raw, draft)
+  if (!normalized) return null
+  const checked = validateDesignSkillFile(normalized.path ?? "")
+  if (checked.error || !checked.resolvedPath) {
+    // Renderer/model supplied capability metadata is never authoritative. If the
+    // host cannot read the selected SKILL.md, drop the declaration entirely.
+    const { capabilities: _untrustedCapabilities, ...withoutCapabilities } = normalized
+    void _untrustedCapabilities
+    return withoutCapabilities
+  }
+  return {
+    ...normalized,
+    capabilities: resolveDesignSkillCapabilities(checked.resolvedPath)
+  }
+}
+
 function buildSelectedDesignSkillContext(skillName: string, skillPath: string): string {
   return (
     `\n\n---\n[Selected Design Skill: ${skillName}]\n` +
@@ -2640,6 +2713,9 @@ export function registerDesignHandlers(
   >()
   const watchedAssetOwners = new WeakSet<WebContents>()
   const packagePickers = new Map<number, Map<string, AbortController>>()
+  let invalidateDesignGateWindow = (windowId: number): void => {
+    void windowId
+  }
   const watchAssetOwner = (sender: WebContents | undefined): number => {
     if (!sender || sender.isDestroyed()) return 0
     const ownerId = sender.id
@@ -2649,6 +2725,7 @@ export function registerDesignHandlers(
         for (const picker of packagePickers.get(ownerId)?.values() ?? []) picker.abort()
         packageCommits.delete(sender)
         designAssetRegistry.revokeOwner(ownerId)
+        invalidateDesignGateWindow(ownerId)
         packageScopes.delete(sender)
         void designPackageService
           .cancelOwner(ownerId)
@@ -2811,6 +2888,17 @@ export function registerDesignHandlers(
     return rules
   }
 
+  function groupRouteContext(snapshot: DesignSessionSnapshot): string {
+    const groupId = snapshot.meta?.groupId
+    if (!groupId) return ""
+    const routes = sessionStore.listGroupRoutes(groupId)
+    if (!routes.length) return ""
+    return "\n\n[Read-only same-group route table]\n" + routes.map((route) => {
+      const label = path.basename(route.routePath, path.extname(route.routePath))
+      return `- ${route.routePath} | ${route.pageRole} | ${label}`
+    }).join("\n") + "\nPreserve these relative route paths when editing the current page. Do not expose internal workspace paths."
+  }
+
   const contextForRun = async (runId: string, prompt: string) => {
     const snapshot = executionSnapshots.get(runId)
     if (!snapshot) return { context: "", style: "" }
@@ -2836,6 +2924,18 @@ export function registerDesignHandlers(
       })
   }
   const sessionStore = new DesignSessionStore(getDb(), pushGrants)
+  const designGateService = new DesignGateService(
+    sessionStore,
+    undefined,
+    (windowId) =>
+      BrowserWindow.getAllWindows().some(
+        (window) =>
+          !window.isDestroyed() &&
+          !window.webContents.isDestroyed() &&
+          window.webContents.id === windowId
+      )
+  )
+  invalidateDesignGateWindow = (windowId) => designGateService.invalidateWindow(windowId)
   const workspaces = new DesignSessionWorkspaces(path.join(getOpenworkDir(), "design-workspaces"))
   const deletingGroups = new Set<string>()
   const groupCreations = new Map<string, number>()
@@ -3713,6 +3813,338 @@ export function registerDesignHandlers(
       }
     }
   })
+  const groupExpansionService = new DesignGroupExpansionService({
+    manager,
+    store: sessionStore,
+    workspaces
+  })
+  const groupExportService = new GroupExportService({
+    listRoutes: (groupId) => sessionStore.listGroupRoutes(groupId),
+    listSessions: (groupId) =>
+      sessionStore
+        .groupMemberIds(groupId)
+        .map((id) => manager.get(id)),
+    fallbackRoot: app.getPath("userData"),
+    listDeliverables: (groupId) => sessionStore.listGroupDeliverables(groupId)
+  })
+  type PendingGroupPackage = {
+    stage: PrivateGroupStage
+    runId: string
+    sessionId: string
+    ownerWindowId: number
+    modelId?: string
+    designSystemId?: string
+    skill?: DesignSkillReference
+    requestedBy?: "skill" | "explicit" | "auto"
+  }
+  const pendingGroupPackages = new Map<string, PendingGroupPackage>()
+
+  const notifyGroupRefresh = (groupId: string) => {
+    const change = { groupId, revision: Date.now() }
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed() || window.webContents.isDestroyed()) continue
+      try { window.webContents.send("design:groups-changed", change) } catch { /* best effort */ }
+    }
+  }
+
+  const copyStagedPackageFiles = (
+    stage: PrivateGroupStage,
+    destinationRoot: string,
+    keptHtmlPaths: ReadonlySet<string>
+  ) => {
+    const copy = (sourceDir: string, relativeDir: string) => {
+      for (const entry of fs.readdirSync(sourceDir, { withFileTypes: true })) {
+        const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name
+        const source = path.join(sourceDir, entry.name)
+        const destination = path.join(destinationRoot, ...relative.split("/"))
+        if (entry.isSymbolicLink()) throw new Error(`分组包资源不可为符号链接：${relative}`)
+        if (entry.isDirectory()) {
+          copy(source, relative)
+          continue
+        }
+        if (!entry.isFile() || /\.md$/i.test(relative) || relative === ".design-group-stage.json") continue
+        if (/\.html?$/i.test(relative) && !keptHtmlPaths.has(relative)) continue
+        fs.mkdirSync(path.dirname(destination), { recursive: true })
+        fs.copyFileSync(source, destination)
+      }
+    }
+    fs.mkdirSync(destinationRoot, { recursive: true })
+    copy(stage.root, "")
+  }
+
+  const currentGateOwnerWindowId = (sessionId: string, fallback = 0): number => {
+    if (fallback > 0) return fallback
+    for (const [windowId, ids] of subscribers) {
+      if (!ids.has(sessionId)) continue
+      if (BrowserWindow.getAllWindows().some((window) => !window.isDestroyed() && window.webContents.id === windowId))
+        return windowId
+    }
+    return 0
+  }
+
+  const commitPendingGroupPackage = async (sessionId: string): Promise<boolean> => {
+    const pending = pendingGroupPackages.get(sessionId)
+    if (!pending) return false
+    const { stage, runId } = pending
+    let pages = await discoverStagedHtmlPages(stage)
+    const solutionPages = pages.filter((page) => page.pageRole !== "insight")
+    if (solutionPages.length < 2) {
+      if (pending.requestedBy === "explicit") {
+        pendingGroupPackages.delete(sessionId)
+        await rollbackStage(stage)
+        throw new Error("多页模式至少需要生成 2 个页面，请补充页面要求后重试。")
+      }
+      if (pending.requestedBy === "auto" && solutionPages.length === 1) {
+        const page = solutionPages[0]
+        const primary = manager.get(sessionId)
+        const targetWorkspace = workspaces.resolveSession(primary)
+        const version = `pkg_${randomUUID().replace(/-/g, "")}`
+        const packageRoot = path.join(targetWorkspace, DESIGN_ARTIFACTS_DIR, `${sessionId}_design-main`, "packages", version, "files")
+        copyStagedPackageFiles(stage, packageRoot, new Set([page.stagePath]))
+        const targetEntryPath = path.join(packageRoot, ...page.stagePath.split("/"))
+        const html = fs.readFileSync(targetEntryPath, "utf8")
+        const artifactPackage: DesignArtifactPackageRef = {
+          version,
+          entryPath: page.stagePath,
+          assetCount: countPackageAssets(packageRoot, page.stagePath),
+          sourceKind: "zip"
+        }
+        manager.commitImportedDesign(sessionId, {
+          createNew: false,
+          workspacePath: targetWorkspace,
+          workspacePolicyVersion: primary.workspacePolicyVersion,
+          html,
+          artifactPath: targetEntryPath,
+          artifactPackage,
+          artifactMetadata: buildDesignArtifactMetadata(targetEntryPath, {
+            artifactId: `${sessionId}_design-main`,
+            title: primary.meta.title,
+            sourceKind: "import_html",
+            sourceLabel: primary.meta.title,
+            artifactPackage,
+            preview: { thumbnailText: makeDesignThumbnailText(html) },
+            variations: extractDesignVariationMetadata(html)
+          }, resolveMetadataPathForHtml(targetEntryPath)),
+          sourceInfo: primary.state.sourceInfo ?? { kind: "import_html", label: primary.meta.title },
+          userMessage: primary.state.originalPrompt || "生成单页设计",
+          assistantMessage: "设计页面已生成。",
+          designSystemId: primary.state.selectedDesignSystemId
+        })
+        pendingGroupPackages.delete(sessionId)
+        await rollbackStage(stage)
+        return true
+      }
+    }
+    const insightRoutes = pages.filter((page) => page.pageRole === "insight").map((page) => page.routePath)
+    const stageTwo = sessionStore.getGateCheckpoint(sessionId, "stage-two")
+    if (solutionPages.length >= 2 && (!stageTwo || stageTwo.status !== "answered")) {
+      if (!stageTwo || stageTwo.status !== "pending") {
+        const gate = createStageTwoGate(solutionPages.map((page) => page.routePath))
+        if (gate) {
+          const ownerWindowId = currentGateOwnerWindowId(sessionId, pending.ownerWindowId)
+          const checkpoint = designGateService.startGate({
+            sessionId,
+            stage: "stage-two",
+            runId,
+            payload: {
+              ...gate,
+              stageRoot: stage.root,
+              stageRunId: stage.runId,
+              stageSessionId: stage.sessionId,
+              requestedBy: pending.requestedBy
+            },
+            windowId: ownerWindowId
+          })
+          pendingGroupPackages.set(sessionId, { ...pending, ownerWindowId: checkpoint.ownerWindowId ?? ownerWindowId })
+        }
+      }
+      return false
+    }
+
+    let selectedRoutes = solutionPages.map((page) => page.routePath)
+    if (stageTwo?.status === "answered") {
+      const answer = stageTwo.answer && typeof stageTwo.answer === "object"
+        ? (stageTwo.answer as Record<string, unknown>).pages
+        : stageTwo.answer
+      selectedRoutes = validateStageTwoSelection(answer ?? KEEP_ALL_PAGES_OPTION, selectedRoutes)
+    }
+    await discardUnselectedPages(stage, selectedRoutes, insightRoutes)
+    pages = await discoverStagedHtmlPages(stage)
+    if (!pages.length) throw new Error("分组包没有可提交的 HTML 页面")
+
+    // Keep the entry page on the current session and assign siblings stable IDs.
+    pages.sort((left, right) => {
+      const rank = (page: typeof left) => {
+        if (page.pageRole === "insight") return 2
+        if (page.routePath === "index.html" || page.routePath === "routes/index.html" || page.routePath.endsWith("/index.html")) return 0
+        return 1
+      }
+      return rank(left) - rank(right) || left.routePath.localeCompare(right.routePath)
+    })
+    const primaryBefore = manager.get(sessionId)
+    let groupId = primaryBefore.meta.groupId
+    let createdGroupId: string | undefined
+    const createdSiblingIds: string[] = []
+    const previousState = primaryBefore.state
+    const previousWorkspace = primaryBefore.workspacePath
+    try {
+      // Static checks run before promoting an ungrouped session, so a malformed
+      // package cannot leave an empty group behind.
+      const provisionalRoutes = pages.map((page, index) => ({
+        groupId: groupId ?? "pending-group",
+        routePath: page.routePath,
+        sessionId: index === 0 ? sessionId : `ds_pending_${index}`,
+        pageRole: page.pageRole,
+        sourceEntryPath: page.stagePath,
+        revision: 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      }))
+      const staticErrors = [
+        validateOfflineLayout(stage.root, provisionalRoutes),
+        validateNoExternalResources(stage.root, provisionalRoutes),
+        validateLocalDependencies(stage.root, provisionalRoutes)
+      ].flatMap((result) => result.errors)
+      if (staticErrors.length) throw new Error(staticErrors.join("；"))
+
+      if (!groupId) {
+        const promoted = manager.promoteSessionToGroup({
+          id: sessionId,
+          title: `${primaryBefore.meta.title} 设计组`,
+          requestId: `group-package-${runId}`.replace(/[^\w-]/g, "_")
+        })
+        groupId = promoted.id
+        createdGroupId = groupId
+      }
+
+      const routeRows: DesignGroupRoute[] = pages.map((page, index) => ({
+        groupId: groupId!,
+        routePath: page.routePath,
+        sessionId: index === 0 ? sessionId : `ds_${randomUUID().replace(/-/g, "")}`,
+        pageRole: page.pageRole,
+        sourceEntryPath: page.stagePath,
+        revision: (sessionStore.getSessionRoute(index === 0 ? sessionId : "")?.revision ?? 0) + 1,
+        createdAt: Date.now(),
+        updatedAt: Date.now()
+      }))
+      const keptHtmlPaths = new Set(pages.map((page) => page.stagePath))
+      const sessions = routeRows.map((route) => ({ id: route.sessionId }))
+      const installPage = async ({ route }: { filePath: string; route: DesignGroupRoute }) => {
+        const isPrimary = route.sessionId === sessionId
+        const targetWorkspace = isPrimary
+          ? workspaces.resolveSession(primaryBefore)
+          : workspaces.allocate(route.sessionId, workspaces.parent())
+        const version = `pkg_${randomUUID().replace(/-/g, "")}`
+        const packageRoot = path.join(targetWorkspace, DESIGN_ARTIFACTS_DIR, `${route.sessionId}_design-main`, "packages", version, "files")
+        copyStagedPackageFiles(stage, packageRoot, keptHtmlPaths)
+        const targetEntryPath = path.join(packageRoot, ...route.sourceEntryPath.split("/"))
+        const html = fs.readFileSync(targetEntryPath, "utf8")
+        const artifactPackage: DesignArtifactPackageRef = {
+          version,
+          entryPath: route.sourceEntryPath,
+          assetCount: countPackageAssets(packageRoot, route.sourceEntryPath),
+          sourceKind: "zip"
+        }
+        const metadata = buildDesignArtifactMetadata(targetEntryPath, {
+          artifactId: `${route.sessionId}_design-main`,
+          title: path.basename(route.routePath, path.extname(route.routePath)),
+          sourceKind: "import_html",
+          sourceLabel: route.routePath,
+          skillName: pending.skill?.name ?? null,
+          skillPath: pending.skill?.path ?? null,
+          modelId: pending.modelId ?? null,
+          designSystemId: pending.designSystemId ?? null,
+          artifactPackage,
+          tweaks: reconcileTweaks(readTweakDeclaration(html), null),
+          preview: { thumbnailText: makeDesignThumbnailText(html) },
+          variations: extractDesignVariationMetadata(html)
+        }, resolveMetadataPathForHtml(targetEntryPath))
+        manager.commitImportedDesign(route.sessionId, {
+          createNew: !isPrimary,
+          groupId,
+          groupPosition: isPrimary ? primaryBefore.meta.groupPosition : sessionStore.lastGroupPosition(groupId) + 1,
+          titleOverride: path.basename(route.routePath, path.extname(route.routePath)),
+          workspacePath: targetWorkspace,
+          workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION,
+          html,
+          artifactPath: targetEntryPath,
+          artifactPackage,
+          artifactMetadata: metadata,
+          sourceInfo: { kind: "import_html", label: route.routePath, detail: "group-package" },
+          userMessage: `[分组包页面：${route.routePath}]`,
+          assistantMessage: "分组包页面已提交。",
+          designSystemId: pending.designSystemId ?? null,
+          routePath: undefined
+        })
+        if (!isPrimary) {
+          createdSiblingIds.push(route.sessionId)
+          workspaces.commitAllocation(targetWorkspace)
+        }
+      }
+      const deliverables = await discoverStagedMarkdownDeliverables(stage)
+      await commitStagedGroupPackage(sessionStore, {
+        groupId,
+        runId,
+        sessions,
+        routes: routeRows,
+        deliverables: deliverables.map((item) => ({
+          relativePath: item.relativePath,
+          mimeType: item.mimeType,
+          contentHash: createHash("sha256").update(item.content).digest("hex"),
+          content: item.content
+        })),
+        stage,
+        installPage,
+        validateBrowserPage: async (filePath) => {
+          const result = await validateDesignArtifactInHiddenBrowser(filePath, new AbortController().signal, { fullChecks: true })
+          if (!result.ok) throw new Error(formatDesignBrowserValidation(result))
+        },
+        rollbackInstalled: async () => {
+          for (const id of createdSiblingIds.splice(0)) {
+            const snapshot = manager.get(id)
+            manager.remove(id, undefined, snapshot.workspacePath ?? undefined)
+          }
+          if (previousWorkspace && previousState.html !== manager.get(sessionId).state.html) {
+            const oldArtifactPath = previousState.artifactPath
+            if (oldArtifactPath) {
+              manager.commitImportedDesign(sessionId, {
+                createNew: false,
+                workspacePath: previousWorkspace,
+                workspacePolicyVersion: primaryBefore.workspacePolicyVersion,
+                html: previousState.html,
+                artifactPath: oldArtifactPath,
+                artifactPackage: previousState.artifactPackage,
+                artifactMetadata: previousState.artifactMetadata ?? buildDesignArtifactMetadata(oldArtifactPath, {
+                  artifactId: `${sessionId}_design-main`,
+                  preview: { thumbnailText: makeDesignThumbnailText(previousState.html) }
+                }),
+                sourceInfo: previousState.sourceInfo ?? { kind: "import_html", label: primaryBefore.meta.title },
+                userMessage: "恢复分组包提交前的页面。",
+                assistantMessage: "已恢复提交前页面。"
+              })
+            }
+          }
+          if (createdGroupId) {
+            manager.setSessionGroup(sessionId, null, createdGroupId)
+            manager.deleteEmptyGroup(createdGroupId)
+          }
+        }
+      })
+      pendingGroupPackages.delete(sessionId)
+      notifyGroupRefresh(groupId)
+      return true
+    } catch (error) {
+      pendingGroupPackages.delete(sessionId)
+      await rollbackStage(stage).catch(() => undefined)
+      if (createdGroupId) {
+        try {
+          manager.setSessionGroup(sessionId, null, createdGroupId)
+          manager.deleteEmptyGroup(createdGroupId)
+        } catch { /* rollbackInstalled handles the normal path */ }
+      }
+      throw error
+    }
+  }
   const canvasDocuments = new CanvasDocumentService(
     sessionStore,
     manager,
@@ -3736,6 +4168,7 @@ export function registerDesignHandlers(
   }
   const requirementReader = createRequirementDesignReader({
     getSession: (id) => manager.get(id),
+    getSessionRoute: (id) => sessionStore.getSessionRoute(id),
     available: (id) => {
       designPackageService.assertSessionAvailable(id)
       manager.assertNoPendingEdit(id)
@@ -3786,7 +4219,8 @@ export function registerDesignHandlers(
     requireGroup: (id) => sessionStore.requireGroup(id),
     deleteEmptyGroup: (id) => manager.deleteEmptyGroup(id),
     lastPosition: (id) => sessionStore.lastGroupPosition(id),
-    withGroupCreation
+    withGroupCreation,
+    listRoutes: (id) => sessionStore.listGroupRoutes(id)
   })
   const capabilities = new DesignCapabilityService({
     root: path.join(app.getPath("userData"), "design-capabilities"),
@@ -4020,12 +4454,254 @@ export function registerDesignHandlers(
       })
     )
   )
+  ipcMain.handle(
+    "design:session-expand-to-group",
+    (event, request: DesignSessionExpandToGroupRequest) =>
+      withDesignSessionMutationLock(request.sessionId, async () => {
+        requireDesignOwner(event)
+        designPackageService.assertSessionAvailable(request.sessionId)
+        const before = manager.get(request.sessionId)
+        assertGroupAvailable(before.meta.groupId)
+        const execute = () => groupExpansionService.expand(request)
+        const result = before.meta.groupId
+          ? await withGroupCreation(before.meta.groupId, async () => execute())
+          : execute()
+        notifyGroupRefresh(result.group.id)
+        return result
+      })
+  )
   ipcMain.handle("design:session-group-set", (event, request: DesignSessionGroupRequest) =>
     mutateMembership(event, request.id, () => {
       assertGroupAvailable(request.groupId)
       return manager.setSessionGroup(request.id, request.groupId, request.expectedGroupId)
     })
   )
+  ipcMain.handle("design:group-routes-list", (event, groupId: string) => {
+    requireDesignOwner(event)
+    assertGroupAvailable(groupId)
+    return sessionStore.listGroupRoutes(groupId)
+  })
+  ipcMain.handle("design:group-flow-map", async (event, groupId: string) => {
+    requireDesignOwner(event)
+    assertGroupAvailable(groupId)
+    const members = sessionStore.groupMemberIds(groupId).map((sessionId) => manager.get(sessionId))
+    const sessions = await Promise.all(members.map(async (session) => ({
+      ...session,
+      canvasDocument: session.meta.kind === "canvas"
+        ? await canvasDocuments.readFlowDocument(session.id).catch(() => null)
+        : null
+    })))
+    return buildDesignGroupFlowMap(groupId, {
+      listRoutes: (id) => sessionStore.listGroupRoutes(id),
+      listSessions: () => sessions,
+      revision: () => Date.now()
+    })
+  })
+  ipcMain.handle(
+    "design:group-route-resolve",
+    (event, request: { groupId: string; routePath: string }) => {
+      requireDesignOwner(event)
+      assertGroupAvailable(request.groupId)
+      return sessionStore.resolveGroupRoute(
+        request.groupId,
+        normalizeDesignGroupRoutePath(request.routePath)
+      )
+    }
+  )
+  ipcMain.handle(
+    "design:session-route-update",
+    (event, request: {
+      sessionId: string
+      routePath: string
+      pageRole?: DesignPageRole
+      expectedRevision?: number
+    }) =>
+      withDesignSessionMutationLock(request.sessionId, async () => {
+        requireDesignOwner(event)
+        const groupId = manager.getSummary(request.sessionId).meta.groupId
+        assertGroupAvailable(groupId)
+        return sessionStore.updateSessionRoute({
+          ...request,
+          routePath: normalizeDesignGroupRoutePath(request.routePath)
+        })
+      })
+  )
+  async function runGroupExport(
+    event: IpcMainInvokeEvent,
+    request: { groupId: string; format: "zip" | "folder"; destinationPath?: string }
+  ) {
+    requireDesignOwner(event)
+    assertGroupAvailable(request.groupId)
+    if (groupCreations.has(request.groupId)) throw new Error("分组正在导入或生成，请稍后重试")
+    let destinationPath = request.destinationPath
+    const owner = BrowserWindow.fromWebContents(event.sender)
+    if (!destinationPath && request.format === "zip") {
+      const picked = owner
+        ? await dialog.showSaveDialog(owner, {
+            title: "导出设计组离线 ZIP",
+            filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }]
+          })
+        : await dialog.showSaveDialog({
+            title: "导出设计组离线 ZIP",
+            filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }]
+          })
+      if (picked.canceled || !picked.filePath) return { success: false, format: request.format, canceled: true }
+      destinationPath = picked.filePath
+    }
+    if (!destinationPath && request.format === "folder") {
+      const picked = owner
+        ? await dialog.showOpenDialog(owner, { title: "选择设计组离线目录", properties: ["openDirectory", "createDirectory"] })
+        : await dialog.showOpenDialog({ title: "选择设计组离线目录", properties: ["openDirectory", "createDirectory"] })
+      if (picked.canceled || !picked.filePaths[0]) return { success: false, format: request.format, canceled: true }
+      destinationPath = picked.filePaths[0]
+    }
+    assertGroupAvailable(request.groupId)
+    if (groupCreations.has(request.groupId)) throw new Error("分组正在导入或生成，请稍后重试")
+    return groupExportService.export({ ...request, destinationPath })
+  }
+  ipcMain.handle("design:group-export-zip", (event, request: { groupId: string; destinationPath?: string }) =>
+    runGroupExport(event, { ...request, format: "zip" })
+  )
+  ipcMain.handle("design:group-export-folder", (event, request: { groupId: string; destinationPath?: string }) =>
+    runGroupExport(event, { ...request, format: "folder" })
+  )
+  ipcMain.handle("design:group-deliverables-list", (event, groupId: string) => {
+    requireDesignOwner(event)
+    assertGroupAvailable(groupId)
+    if (groupCreations.has(groupId)) throw new Error("分组正在生成或导入，请稍后重试")
+    return sessionStore.listGroupDeliverables(groupId)
+  })
+  ipcMain.handle(
+    "design:gate-start",
+    (event, request: { sessionId: string; stage: DesignGateStage; runId: string; payload: unknown }) => {
+      requireDesignOwner(event)
+      designPackageService.assertSessionAvailable(request.sessionId)
+      if (!request.runId || typeof request.runId !== "string") throw new Error("设计门控运行 ID 无效")
+      if (request.stage !== "stage-minus-one" && request.stage !== "stage-two")
+        throw new Error("设计门控阶段无效")
+      let payload = request.payload
+      if (request.stage === "stage-minus-one") {
+        // Stage -1 is a host-owned contract. Ignore arbitrary renderer/model
+        // questions so a client cannot weaken the three required modes.
+        payload = createStageMinusOneGate()
+      } else {
+        const candidateNames =
+          payload && typeof payload === "object" && !Array.isArray(payload)
+            ? (payload as { pageNames?: unknown }).pageNames
+            : undefined
+        if (!Array.isArray(candidateNames) || candidateNames.some((item) => typeof item !== "string"))
+          throw new Error("Stage 2 页面候选无效")
+        const pageNames = candidateNames as string[]
+        const gate = createStageTwoGate(pageNames)
+        if (!gate) throw new Error("候选页面少于 2 个，无需 Stage 2 门控")
+        payload = gate
+      }
+      return designGateService.startGate({ ...request, payload, windowId: event.sender.id })
+    }
+  )
+  ipcMain.handle("design:gate-checkpoint-get", (event, request: { sessionId: string; stage: DesignGateStage }) => {
+    requireDesignOwner(event)
+    designPackageService.assertSessionAvailable(request.sessionId)
+    return designGateService.resumeGate(request.sessionId, request.stage, event.sender.id)
+  })
+  const recoverPendingGroupPackage = (sessionId: string): PendingGroupPackage | null => {
+    const checkpoint = sessionStore.getGateCheckpoint(sessionId, "stage-two")
+    const payload = checkpoint?.payload && typeof checkpoint.payload === "object"
+      ? checkpoint.payload as Record<string, unknown>
+      : null
+    const stageRoot = typeof payload?.stageRoot === "string" ? payload.stageRoot : ""
+    const failRecovery = () => {
+      if (!checkpoint) return
+      try { designGateService.invalidateGate(sessionId, "stage-two", "failed") } catch { /* best effort */ }
+    }
+    if (
+      !checkpoint || checkpoint.sessionId !== sessionId || checkpoint.stage !== "stage-two" ||
+      !checkpoint.runId || !stageRoot || !fs.existsSync(stageRoot)
+    ) {
+      if (checkpoint && checkpoint.sessionId === sessionId && checkpoint.stage === "stage-two") failRecovery()
+      return null
+    }
+    let tmpRoot: string
+    try { tmpRoot = fs.realpathSync(os.tmpdir()) } catch { failRecovery(); return null }
+    let realStage: string
+    try {
+      realStage = fs.realpathSync(stageRoot)
+      if (!fs.statSync(realStage).isDirectory()) throw new Error("stage is not a directory")
+    } catch {
+      failRecovery()
+      return null
+    }
+    if (realStage !== tmpRoot && !realStage.startsWith(tmpRoot + path.sep)) {
+      failRecovery()
+      return null
+    }
+    let marker: { runId?: unknown; sessionId?: unknown } = {}
+    try {
+      marker = JSON.parse(fs.readFileSync(path.join(realStage, ".design-group-stage.json"), "utf8"))
+    } catch {
+      failRecovery()
+      return null
+    }
+    if (
+      marker.runId !== checkpoint.runId || marker.sessionId !== sessionId ||
+      (typeof payload?.stageRunId === "string" && payload.stageRunId !== marker.runId) ||
+      (typeof payload?.stageSessionId === "string" && payload.stageSessionId !== marker.sessionId)
+    ) {
+      failRecovery()
+      return null
+    }
+    const stage: PrivateGroupStage = {
+      stageId: path.basename(realStage),
+      root: realStage,
+      routesRoot: path.join(realStage, "routes"),
+      insightRoot: path.join(realStage, "insight"),
+      deliverablesRoot: path.join(realStage, "deliverables"),
+      runId: checkpoint.runId,
+      sessionId
+    }
+    const pending: PendingGroupPackage = {
+      stage,
+      runId: checkpoint.runId,
+      sessionId,
+      ownerWindowId: checkpoint.ownerWindowId ?? 0,
+      requestedBy: payload?.requestedBy === "explicit" || payload?.requestedBy === "skill"
+        ? payload.requestedBy
+        : "auto"
+    }
+    pendingGroupPackages.set(sessionId, pending)
+    return pending
+  }
+  ipcMain.handle("design:gate-answer-submit", async (event, answer: Omit<DesignGateAnswer, "windowId">) => {
+    requireDesignOwner(event)
+    designPackageService.assertSessionAvailable(answer.sessionId)
+    const saved = designGateService.submitGate({ ...answer, windowId: event.sender.id })
+    if (saved.status === "answered" && answer.stage === "stage-two") {
+      const pending = pendingGroupPackages.has(answer.sessionId) || recoverPendingGroupPackage(answer.sessionId)
+      if (!pending) {
+        const recovered = sessionStore.getGateCheckpoint(answer.sessionId, "stage-two")
+        if (recovered?.status === "failed") return recovered
+      }
+      if (!pending) return saved
+      try {
+        await commitPendingGroupPackage(answer.sessionId)
+      } catch (error) {
+        throw new Error(error instanceof Error ? error.message : String(error))
+      }
+    }
+    return saved
+  })
+  ipcMain.handle("design:gate-cancel", (event, request: { sessionId: string; stage: DesignGateStage }) => {
+    requireDesignOwner(event)
+    designPackageService.assertSessionAvailable(request.sessionId)
+    const checkpoint = designGateService.resumeGate(request.sessionId, request.stage, event.sender.id)
+    if (!checkpoint) throw new Error("设计门控不存在或已结束")
+    return designGateService.cancelGate(request.sessionId, request.stage, {
+      sessionId: request.sessionId,
+      runId: checkpoint.runId,
+      requestId: checkpoint.requestId,
+      windowId: event.sender.id
+    })
+  })
   ipcMain.handle("design:session-reorder", (event, request: DesignReorderRequest) =>
     mutateMembership(event, request.id, () => manager.reorderSession(request.id, request.beforeId))
   )
@@ -4485,7 +5161,25 @@ export function registerDesignHandlers(
       requireDesignSubscriber(event, id)
       designPackageService.assertSessionAvailable(id)
       workspaces.resolveSession(manager.get(id))
-      return manager.edit(id, command)
+      const edited = await manager.edit(id, command)
+      const route = sessionStore.getSessionRoute(id)
+      if (route) {
+        const routes = sessionStore.listGroupRoutes(route.groupId)
+        const check = validateRelativeLinksForHtml(
+          route.routePath,
+          materializeTweaks(edited.state.html, edited.state.tweaks),
+          routes
+        )
+        if (!check.valid) {
+          try {
+            await manager.patchHistory(id, "undo", edited.state.artifactRevision ?? 0)
+          } catch (rollbackError) {
+            console.warn("[Design] Failed to roll back invalid group route edit", rollbackError)
+          }
+          throw new Error(`跨页面链接校验未通过：${check.errors.join("；")}`)
+        }
+      }
+      return edited
     })
   )
   ipcMain.handle(
@@ -4737,6 +5431,15 @@ export function registerDesignHandlers(
     }
     const details = answers.length ? `\n\n[已确认的补充要求]\n${answers.join("\n")}` : ""
     const modelId = request.modelId ?? brief.modelId
+    const multiPageMode = request.multiPageMode ?? brief.multiPageMode ?? "auto"
+    const shouldGenerateGroup =
+      state.outputMode !== "vector" &&
+      (multiPageMode === "multi" ||
+        (multiPageMode === "auto" && detectMultiPageDesignRequest(brief.userPrompt)))
+    const groupPackage = request.groupPackage ?? brief.groupPackage ??
+      (shouldGenerateGroup
+        ? { enabled: true, requestedBy: multiPageMode === "multi" ? "explicit" as const : "auto" as const }
+        : undefined)
     const userInitiated = Boolean(owner || request.submittedUserMessage)
     const submission = {
       requestId: request.requestId,
@@ -4748,7 +5451,10 @@ export function registerDesignHandlers(
     if (!state.canvas && state.outputMode !== "vector") {
       assertAuthorized?.()
       const image = brief.image
-      const skill = request.skill === undefined ? brief.templateSkill : request.skill
+      const skill =
+        request.skill === undefined
+          ? (brief.skillReference ?? brief.templateSkill)
+          : request.skill
       const generationPrompt = brief.prompt + details
       return manager.start(
         {
@@ -4756,6 +5462,8 @@ export function registerDesignHandlers(
           kind: image && !skill ? "image" : "agent",
           modelId,
           skill,
+          multiPageMode,
+          groupPackage,
           imageData: image?.base64,
           mimeType: image?.mimeType,
           prompt:
@@ -4892,6 +5600,23 @@ export function registerDesignHandlers(
           canvasPlanningProfile: snapshot.state.canvasPlanningProfile
         }
         if (!brief.prompt.trim()) throw new Error("请先提供设计要求")
+    const capabilitySkill =
+      brief.skillReference ??
+      brief.templateSkill ??
+      resolveHostDesignSkillReference(snapshot.state.selectedSkill, snapshot.state.selectedSkill)
+        if (
+          capabilitySkill?.capabilities?.interactiveQuestions ||
+          capabilitySkill?.capabilities?.artifactMode === "group-package"
+        ) {
+          const gate = sessionStore.getGateCheckpoint(id, "stage-minus-one")
+          if (!gate || gate.status !== "answered")
+            throw new Error("请先完成 Stage -1 输出模式选择")
+        }
+        const confirmedMode = brief.multiPageMode ?? "auto"
+        const confirmedGroup =
+          snapshot.state.outputMode !== "vector" &&
+          (confirmedMode === "multi" ||
+            (confirmedMode === "auto" && detectMultiPageDesignRequest(brief.userPrompt)))
         return startFromBrief(
           snapshot,
           brief,
@@ -4902,7 +5627,14 @@ export function registerDesignHandlers(
             prompt: brief.prompt,
             modelId: snapshot.state.selectedModelId ?? brief.modelId,
             canvasPlanningProfile:
-              brief.canvasPlanningProfile ?? snapshot.state.canvasPlanningProfile
+              brief.canvasPlanningProfile ?? snapshot.state.canvasPlanningProfile,
+            multiPageMode: confirmedMode,
+            ...(confirmedGroup && {
+              groupPackage: {
+                enabled: true,
+                requestedBy: confirmedMode === "multi" ? "explicit" : "auto"
+              }
+            })
           },
           owner,
           command
@@ -4925,7 +5657,7 @@ export function registerDesignHandlers(
     const userPrompt =
       request.submittedUserMessage?.content ?? request.cleanUserMsg ?? request.prompt
     // Older clients submitted only the name and path. An explicit null still clears the selection.
-    const skill = normalizeDesignSkillReference(
+    const skill = resolveHostDesignSkillReference(
       request.skill === undefined ? state.selectedSkill : request.skill,
       state.selectedSkill
     )
@@ -4953,13 +5685,15 @@ export function registerDesignHandlers(
       }),
       requirementSummary: designRequirementSummary(state.creationSelection),
       templateSkill: skill?.source === "template" ? skill : undefined,
+      skillReference: skill ?? undefined,
       image: state.attachedImage ?? undefined,
       canvasImages: state.attachedCanvasImages?.length
         ? state.attachedCanvasImages
         : pending?.canvasImages,
       canvasRevision: state.canvas?.revision,
       canvasScenario: request.canvasScenario,
-      canvasPlanningProfile: request.canvasPlanningProfile
+      canvasPlanningProfile: request.canvasPlanningProfile,
+      multiPageMode: request.multiPageMode ?? pending?.multiPageMode ?? "auto"
     }
     if (state.canvas || state.outputMode === "vector") {
       const constraint = designVectorConstraint(state)
@@ -4968,8 +5702,35 @@ export function registerDesignHandlers(
         throw new Error(brief.templateSkill ? "页面模板仅支持 HTML" : "当前技能仅支持 HTML")
     }
     const mode = state.canvas ? "vector" : (state.outputMode ?? "html")
+    const multiPageMode = brief.multiPageMode ?? "auto"
+    const shouldGenerateGroup =
+      mode === "html" &&
+      (multiPageMode === "multi" ||
+        (multiPageMode === "auto" && detectMultiPageDesignRequest(userPrompt)))
+    const groupRequestedBy = multiPageMode === "multi" ? "explicit" : "auto"
+    if (shouldGenerateGroup)
+      brief.groupPackage = { enabled: true, requestedBy: groupRequestedBy }
+    const requiresDesignGate = Boolean(
+      skill?.capabilities?.interactiveQuestions || skill?.capabilities?.artifactMode === "group-package"
+    )
+    if (requiresDesignGate && !sessionStore.getGateCheckpoint(snapshot.id, "stage-minus-one")) {
+      designGateService.startGate({
+        sessionId: snapshot.id,
+        stage: "stage-minus-one",
+        runId: request.requestId,
+        payload: createStageMinusOneGate(),
+        windowId: owner.id
+      })
+    }
     if (firstDesignRunKind(mode, userPrompt, { image: !!brief.image, skill }) !== "questions")
-      return startFromBrief(snapshot, brief, { ...request, skill }, owner)
+      return startFromBrief(snapshot, brief, {
+        ...request,
+        skill,
+        multiPageMode,
+        ...(shouldGenerateGroup && {
+          groupPackage: { enabled: true, requestedBy: groupRequestedBy }
+        })
+      }, owner)
     const references =
       state.canvas && brief.files?.length
         ? brief.files.map(({ filename, content }) => `### ${filename}\n${content}`).join("\n\n")
@@ -5149,6 +5910,7 @@ export function registerDesignHandlers(
     })
   )
   ipcMain.handle("design:session-stop", async (event, id: string) => {
+    designGateService.invalidateSession(id)
     if (!manager.get(id).state.canvas) return manager.stop(id)
     requireCanvasSubscriber(event, id)
     manager.stop(id)
@@ -5573,6 +6335,7 @@ export function registerDesignHandlers(
         async () => {
           designPackageService.assertSessionAvailable(id)
           const current = manager.getSummary(id)
+          designGateService.invalidateSession(id)
           if (current.activeRunId) manager.stop(id)
           return current
         },
@@ -5635,6 +6398,7 @@ export function registerDesignHandlers(
       if (deletingGroups.has(id) || groupCreations.has(id))
         return { ...result, busy: true, remainingIds: sessionStore.groupMemberIds(id) }
       if (mode === "dissolve") {
+        for (const memberId of sessionStore.groupMemberIds(id)) designGateService.invalidateSession(memberId)
         manager.dissolveGroup(id)
         return { ...result, groupDeleted: true }
       }
@@ -6294,11 +7058,15 @@ export function registerDesignHandlers(
         assistantMessage: "已导入本地页面 **" + page.entryPath + "**。",
         designSystemId: params.designSystemId,
         designSystemName: dsInfo?.name ?? null,
-        designSystemCategory: dsInfo?.category ?? null
+        designSystemCategory: dsInfo?.category ?? null,
+        routePath: page.routePath,
+        pageRole: page.pageRole
       })
       published = true
       return {
         sessionId: snapshot.id,
+        routePath: page.routePath,
+        pageRole: page.pageRole,
         warnings: [
           ...committed.warnings,
           ...committed.missingAssets.map((item) => "资源缺失：" + item)
@@ -6698,12 +7466,16 @@ export function registerDesignHandlers(
         sessionId,
         kind,
         runId,
-        variationId
+        variationId,
+        search,
+        hash
       }: {
         sessionId: string
         kind: "canvas" | "draft"
         runId?: string
         variationId?: DesignPreviewVariationId
+        search?: string
+        hash?: string
       }
     ) => {
       try {
@@ -6715,9 +7487,23 @@ export function registerDesignHandlers(
           artifactPath: snapshot.state.artifactPath,
           artifactPackage: snapshot.state.artifactPackage
         })
-        if (!layout.isPackage && !snapshot.state.assetBackedPreview) {
+        const hasGroupRoute = Boolean(sessionStore.getSessionRoute(snapshot.id))
+        if (!layout.isPackage && !snapshot.state.assetBackedPreview && !hasGroupRoute) {
           return { success: false, error: "当前设计未使用独立资源包模式" }
         }
+        const validateTransient = (value: unknown, prefix: "?" | "#") => {
+          if (value === undefined || value === "") return undefined
+          if (
+            typeof value !== "string" ||
+            value.length > 2048 ||
+            !value.startsWith(prefix) ||
+            [...value].some((character) => character.charCodeAt(0) < 0x20)
+          )
+            throw new Error("预览导航参数无效")
+          return value
+        }
+        const transientSearch = validateTransient(search, "?")
+        const transientHash = validateTransient(hash, "#")
         designAssetRegistry.revokeSession(sessionId, kind, ownerId)
 
         if (kind === "draft") {
@@ -6739,6 +7525,8 @@ export function registerDesignHandlers(
                   currentDraft?.html
                 ),
             draft: { runId: draftRunId, revision: draftRev },
+            search: transientSearch,
+            hash: transientHash,
             getEntryHtml: () => manager.get(sessionId).state.draftPreview?.html || null
           })
           return { success: true, ticket }
@@ -6760,6 +7548,8 @@ export function registerDesignHandlers(
                 layout.entryRelativePath,
                 previewHtml
               ),
+          search: transientSearch,
+          hash: transientHash,
           getEntryHtml: () => previewHtml || null
         })
         return { success: true, ticket }
@@ -7458,7 +8248,8 @@ export function registerDesignHandlers(
         templatePackage,
         singleVariant,
         resumeFromDraft,
-        resumeOnly
+        resumeOnly,
+        groupPackage
       }: {
         sessionId: string
         prompt: string
@@ -7479,6 +8270,7 @@ export function registerDesignHandlers(
         singleVariant?: boolean
         resumeFromDraft?: boolean
         resumeOnly?: boolean
+        groupPackage?: { enabled?: boolean; requestedBy?: "skill" | "explicit" | "auto" }
       }
     ) => {
       const assetRun = event.sender ? undefined : managedDesignAssetRuns.get(sessionId)
@@ -7516,9 +8308,12 @@ export function registerDesignHandlers(
         if (!controller.signal.aborted) {
           controller.abort()
         }
+        if (designSessionId) designGateService.invalidateSession(designSessionId)
       }
 
       let workspacePath: string
+      let routeForRun: ReturnType<typeof sessionStore.getSessionRoute> = null
+      let groupRoutesForRun: ReturnType<typeof sessionStore.listGroupRoutes> = []
       try {
         const snapshot =
           executionSnapshots.get(sessionId) ??
@@ -7526,6 +8321,12 @@ export function registerDesignHandlers(
         if (!snapshot || (event.sender && !subscribers.get(event.sender.id)?.has(snapshot.id)))
           throw new Error("此窗口未打开设计会话")
         workspacePath = workspaces.resolveSession(snapshot)
+        const routeLookup = sessionStore as DesignSessionStore & {
+          getSessionRoute?: (sessionId: string) => ReturnType<DesignSessionStore["getSessionRoute"]>
+          listGroupRoutes?: (groupId: string) => ReturnType<DesignSessionStore["listGroupRoutes"]>
+        }
+        routeForRun = routeLookup.getSessionRoute?.(snapshot.id) ?? null
+        groupRoutesForRun = routeForRun ? routeLookup.listGroupRoutes?.(routeForRun.groupId) ?? [] : []
         if (
           requestedWorkspacePath &&
           canonicalDesignDirectory(requestedWorkspacePath) !== workspacePath
@@ -7558,10 +8359,24 @@ export function registerDesignHandlers(
       const threadId = makeDesignAgentThreadId(designSessionId, tabId)
 
       let draftPublisher: DesignDraftPublisher | undefined
+      let privateStage: PrivateGroupStage | undefined
+      let durableDesignSessionId: string | undefined
       try {
         send({ type: "start" })
 
-        const selectedSkill = normalizeDesignSkillReference(skill)
+        const selectedSkill = resolveHostDesignSkillReference(skill)
+        const isGroupPackageSkill = selectedSkill?.capabilities?.artifactMode === "group-package"
+        const isRequestedGroupPackage = Boolean(groupPackage?.enabled)
+        durableDesignSessionId = executionSnapshots.get(sessionId)?.id ?? designSessionId
+        if (isGroupPackageSkill || isRequestedGroupPackage) {
+          if (!durableDesignSessionId) throw new Error("设计会话无效，无法启动分组包技能")
+          const stageMinusOne = sessionStore.getGateCheckpoint(durableDesignSessionId, "stage-minus-one")
+          if (isGroupPackageSkill && (!stageMinusOne || stageMinusOne.status !== "answered")) {
+            send({ type: "error", error: "请先完成 Stage -1 输出模式选择，再开始分组包生成。" })
+            return
+          }
+          privateStage = await createPrivateStage(os.tmpdir(), sessionId, durableDesignSessionId)
+        }
         let skillContext = ""
         if (selectedSkill && !resumeFromDraft) {
           const skillEventId = `selected-skill:${selectedSkill.name}:${Date.now()}`
@@ -7580,6 +8395,11 @@ export function registerDesignHandlers(
           const result = validateDesignSkillFile(selectedSkill.path)
           if (result.resolvedPath) {
             skillContext = buildSelectedDesignSkillContext(selectedSkill.name, result.resolvedPath)
+            if (privateStage) {
+              skillContext += `\n\n[Host group-package contract]\n本次技能运行由宿主按分组包流程处理。先遵守已持久化的 Stage -1 输出模式，再生成洞察和页面候选。${buildGroupPackageArtifactInstruction(privateStage)}\nStage 2 页面选择由宿主强制确认，未选页面不得提交。`
+            } else if (selectedSkill.capabilities?.interactiveQuestions) {
+              skillContext += "\n\n[Host interactive-question contract]\n本技能允许交互式问题，但必须等待宿主持久化的门控答案后再生成最终产物。"
+            }
             console.log("[Design:Skill] Selected skill referenced without inline content:", {
               name: selectedSkill.name,
               path: result.resolvedPath,
@@ -7784,11 +8604,13 @@ export function registerDesignHandlers(
           outputLayout.isPackage && !assetRun
             ? `\n\n## Imported design package assets\nPackage root: ${outputLayout.packageRoot}\nEntry path (relative to package root): ${outputLayout.entryRelativePath}\nAvailable package files:\n${packageAssetList.map((file) => `- ${file}`).join("\n")}\n\nKeep all existing relative local asset links (images, fonts, CSS, JS, JSON) unchanged or referencing existing files in this package; do NOT convert local assets into Base64 data URIs or alter relative paths to local assets. Write only the updated entry HTML to the instructed draft path.`
             : ""
-        const artifactInstruction = resumeFromDraft
-          ? buildDesignDraftResumeArtifactInstruction(draftArtifactPath)
-          : isExistingDesignEdit
-            ? buildDesignIterationArtifactInstruction(draftArtifactPath)
-            : buildDesignCreationArtifactInstruction(draftArtifactPath)
+        const artifactInstruction = privateStage
+          ? buildGroupPackageArtifactInstruction(privateStage)
+          : resumeFromDraft
+            ? buildDesignDraftResumeArtifactInstruction(draftArtifactPath)
+            : isExistingDesignEdit
+              ? buildDesignIterationArtifactInstruction(draftArtifactPath)
+              : buildDesignCreationArtifactInstruction(draftArtifactPath)
         const designSystemContext = buildSelectedDesignSystemContext(designSystemId)
         const promptWithDesignSystem = designSystemContext
           ? `${prompt}${designSystemContext}`
@@ -7799,14 +8621,16 @@ export function registerDesignHandlers(
         const promptWithArtifact = `${promptWithSkill}${artifactInstruction}${templateContext}`
         if (htmlForIteration) storeDesignHtml(htmlStoreKey, htmlForIteration)
 
-        let candidateDraftPath = draftArtifactPath
+        let candidateDraftPath = privateStage
+          ? path.join(privateStage.routesRoot, "index.html")
+          : draftArtifactPath
         let wroteCandidateDraft = false
         let recordedFirstWrite = false
         let recordedFirstModelChunk = false
         let recordedRuntimeReady = false
         draftPublisher = new DesignDraftPublisher({
           runId: sessionId,
-          workspacePath,
+          workspacePath: privateStage?.root ?? workspacePath,
           draftPath: candidateDraftPath,
           signal: controller.signal,
           expectedSections: resumeFromDraft
@@ -7835,9 +8659,10 @@ export function registerDesignHandlers(
           runtimeThreadId: string,
           validationRepair = false
         ) => {
+          const agentWorkspacePath = privateStage?.root ?? workspacePath
           let repairProgress = repairProgressByThread.get(runtimeThreadId)
           if (validationRepair && !repairProgress) {
-            repairProgress = createDesignRepairProgress(candidateDraftPath, workspacePath)
+            repairProgress = createDesignRepairProgress(candidateDraftPath, agentWorkspacePath)
             repairProgressByThread.set(runtimeThreadId, repairProgress)
           }
           const referenceImageMiddleware = createDesignReferenceImageMiddleware(
@@ -7859,12 +8684,12 @@ export function registerDesignHandlers(
             taskCommitSubject: designSnapshot
               ? { kind: "design", id: designSnapshot.id }
               : undefined,
-            workspacePath,
+            workspacePath: agentWorkspacePath,
             modelId: resolvedConfig.ref ?? normalizeDesignModelId(modelId) ?? undefined,
             baseSystemPrompt:
               isExistingDesignEdit && !validationRepair
-                ? buildDesignIterationBasePrompt(workspacePath)
-                : buildDesignCreationBasePrompt(workspacePath),
+                ? buildDesignIterationBasePrompt(agentWorkspacePath)
+                : buildDesignCreationBasePrompt(agentWorkspacePath),
             mainFilesystemToolDescriptions: DESIGN_FILE_TOOL_DESCRIPTIONS,
             mainMiddleware: repairProgress
               ? [htmlMeter.middleware, repairProgress.middleware, referenceImageMiddleware]
@@ -7883,6 +8708,7 @@ export function registerDesignHandlers(
                 ? "\n\n## Selected template package\nUse the selected local template's framework, component library and theme. Its dependencies have already been copied by the host. Keep relative local script/style references instead of inlining vendor bundles or switching to remote CDNs. Produce exactly one complete HTML page, preserving React/Vue and JSX/Babel where present. These template rules override generic inline-only and variation instructions.\n"
                 : "") +
               packageAssetPrompt +
+              (isExistingDesignEdit && designSnapshot ? groupRouteContext(designSnapshot) : "") +
               formatAssetContext(),
             allowedToolNames: assetRun ? ["read_file", "edit_file"] : undefined,
             disableSubagents:
@@ -7913,6 +8739,11 @@ export function registerDesignHandlers(
                     ? ["execute", "task_output", "code_exec", "write_todos"]
                     : [],
             abortSignal: controller.signal,
+            enableRequestUserInput: Boolean(selectedSkill?.capabilities?.interactiveQuestions || selectedSkill?.capabilities?.artifactMode === "group-package"),
+            enableBotQuestionOptions: Boolean(selectedSkill?.capabilities?.interactiveQuestions || selectedSkill?.capabilities?.artifactMode === "group-package"),
+            designUserInputBinding: designSnapshot && event.sender
+              ? { sessionId: designSnapshot.id, runId: sessionId, windowId: event.sender.id }
+              : undefined,
             retryHooks: buildDesignModelRetryHooks(send, (obs) => htmlMeter.http(obs)),
             validateFileRead: assetRun
               ? (canonicalPath) => {
@@ -7932,6 +8763,26 @@ export function registerDesignHandlers(
                 }
               : undefined,
             validateFileWrite: (filePath, content) => {
+              if (privateStage) {
+                const stageRoot = path.resolve(privateStage.root)
+                const resolved = path.resolve(filePath)
+                if (resolved !== stageRoot && !resolved.startsWith(stageRoot + path.sep))
+                  return `分组包写入必须位于私有 staging 根目录 ${privateStage.root}`
+                try {
+                  const realRoot = fs.realpathSync(stageRoot)
+                  let existingParent = path.dirname(resolved)
+                  while (!fs.existsSync(existingParent) && existingParent !== stageRoot)
+                    existingParent = path.dirname(existingParent)
+                  const parentReal = fs.realpathSync(existingParent)
+                  if (parentReal !== realRoot && !parentReal.startsWith(realRoot + path.sep))
+                    return "分组包写入路径存在符号链接越界"
+                  if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink())
+                    return "分组包不允许通过符号链接写入"
+                } catch {
+                  return "分组包写入路径无法安全校验"
+                }
+                return undefined
+              }
               if (assetRun && !sameResolvedFilePath(filePath, candidateDraftPath))
                 return `请仅修改当前页面草稿 ${candidateDraftPath}`
               if (isExistingDesignEdit && !sameResolvedFilePath(filePath, candidateDraftPath))
@@ -7955,7 +8806,13 @@ export function registerDesignHandlers(
                 : undefined
             },
             onFileMutation: (filePath) => {
-              if (sameResolvedFilePath(path.resolve(workspacePath, filePath), candidateDraftPath)) {
+              const mutationPath = path.resolve(
+                privateStage?.root ?? workspacePath,
+                filePath
+              )
+              const stageMutation = privateStage &&
+                (mutationPath === path.resolve(privateStage.root) || mutationPath.startsWith(path.resolve(privateStage.root) + path.sep))
+              if ((privateStage && stageMutation) || sameResolvedFilePath(mutationPath, candidateDraftPath)) {
                 wroteCandidateDraft = true
                 repairProgress?.noteWrite()
                 if (!recordedFirstWrite) {
@@ -8476,10 +9333,35 @@ export function registerDesignHandlers(
               repairReport?: (target: string) => string
             }
         > => {
+          const isGroupPackageSkill = selectedSkill?.capabilities?.artifactMode === "group-package"
+          const isRequestedGroupPackage = Boolean(groupPackage?.enabled)
+          if (isGroupPackageSkill || isRequestedGroupPackage) {
+            const stageMinusOne = sessionStore.getGateCheckpoint(sessionId, "stage-minus-one")
+            if (isGroupPackageSkill && (!stageMinusOne || stageMinusOne.status !== "answered")) {
+              const message = "请先完成 Stage -1 输出模式选择，宿主不会在门控前保存设计产物。"
+              if (showFailureResult) sendValidationEvent("error", message, true)
+              return { ok: false, repairable: false, message }
+            }
+            const stageTwo = sessionStore.getGateCheckpoint(sessionId, "stage-two")
+            if (stageTwo && stageTwo.status !== "answered") {
+              const message = "请先完成 Stage 2 页面选择，宿主不会在门控前提交页面。"
+              if (showFailureResult) sendValidationEvent("error", message, true)
+              return { ok: false, repairable: false, message }
+            }
+          }
           const policyIssue = designVariantPolicyIssue(artifactHtml, enforceSingleVariant)
           if (policyIssue) {
             sendValidationEvent(showFailureResult ? "error" : "running", policyIssue)
             return { ok: false, repairable: true, message: policyIssue }
+          }
+          if (routeForRun && groupRoutesForRun.length > 1) {
+            const routeCheck = validateRelativeLinksForHtml(routeForRun.routePath, artifactHtml, groupRoutesForRun)
+            if (!routeCheck.valid) {
+              const message = `跨页面链接校验未通过：${routeCheck.errors.join("；")}`
+              if (showFailureResult) sendValidationEvent("error", message, true)
+              else sendValidationEvent("running", message)
+              return { ok: false, repairable: true, message }
+            }
           }
           if (
             requiresFreshEditArtifact &&
@@ -8704,6 +9586,44 @@ export function registerDesignHandlers(
           html = currentHtmlSource
         } else {
           html = (await runDesignAgentOnce(promptWithArtifact, threadId)).html
+        }
+
+        if (privateStage && durableDesignSessionId) {
+          pendingGroupPackages.set(durableDesignSessionId, {
+            stage: privateStage,
+            runId: sessionId,
+            sessionId: durableDesignSessionId,
+            ownerWindowId: currentGateOwnerWindowId(durableDesignSessionId, event.sender?.id ?? 0),
+            modelId,
+            designSystemId,
+            skill: selectedSkill ?? undefined,
+            requestedBy: groupPackage?.requestedBy ?? (isGroupPackageSkill ? "skill" : "auto")
+          })
+          try {
+            const committed = await commitPendingGroupPackage(durableDesignSessionId)
+            if (!committed) {
+              send({
+                type: "error",
+                errorCode: "design-gate-pending",
+                preserveGate: true,
+                error: "候选页面已暂存，请完成 Stage 2 页面选择后再提交。"
+              })
+              return
+            }
+            const committedSession = manager.get(durableDesignSessionId)
+            send({
+              type: "done",
+              html: committedSession.state.html,
+              artifactPath: committedSession.state.artifactPath ?? undefined,
+              metadata: committedSession.state.artifactMetadata ?? undefined
+            })
+            return
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            abortAgentSession()
+            send({ type: "error", error: `分组包提交失败：${message}` })
+            return
+          }
         }
 
         if (!html || !isFinalizableCandidate(html)) {
@@ -8983,6 +9903,8 @@ export function registerDesignHandlers(
         }
       } finally {
         draftPublisher?.dispose()
+        if (privateStage && (!durableDesignSessionId || !pendingGroupPackages.has(durableDesignSessionId)))
+          await rollbackStage(privateStage).catch(() => undefined)
         activeDesignAgents.delete(sessionId)
       }
     }
@@ -8990,6 +9912,12 @@ export function registerDesignHandlers(
 
   // design:cancel — abort an active session
   ipcMain.handle("design:cancel", (_event, sessionId: string) => {
+    designGateService.invalidateSession(sessionId)
+    const pending = pendingGroupPackages.get(sessionId)
+    if (pending) {
+      pendingGroupPackages.delete(sessionId)
+      void rollbackStage(pending.stage).catch(() => undefined)
+    }
     // Cancel direct-model sessions
     const controller = activeSessions.get(sessionId)
     if (controller) {

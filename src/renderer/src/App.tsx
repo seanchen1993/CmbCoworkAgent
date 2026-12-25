@@ -26,7 +26,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
-  PanelRightOpen
+  PanelRightOpen,
+  Search
 } from "lucide-react"
 import { ThreadSidebar } from "@/components/sidebar/ThreadSidebar"
 import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
@@ -40,8 +41,10 @@ import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
 import { ProductModeView } from "@/components/requirement/ProductModeView"
+import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
 import { useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
-import { activateDesignTab, useProductModeController } from "@/components/requirement/useProductModeController"
+import { activateDesignMode } from "@/components/requirement/useProductModeController"
+import { hasOpenModalDialog } from "@/lib/modal-dialog"
 const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
@@ -421,10 +424,26 @@ function App(): React.JSX.Element {
   const renderedRoute = useDeferredValue(selectedRenderRoute)
   const renderRoutePending = renderedRoute !== selectedRenderRoute
   const renderedMainView = renderedRoute.mainView
-  useDesignMarketIntent(activateDesignTab)
-  const activeModeTab = useProductModeController(state => state.activeModeTab)
-  const designActive = renderedMainView === "design" && activeModeTab === "design"
+  useDesignMarketIntent(activateDesignMode)
+  const designActive = renderedMainView === "design"
   const focusDesignSearch = useDesignWorkspaceController(state => state.focusDesignSearch)
+  useEffect(() => {
+    if (!designActive) return
+    const handleShortcut = (event: KeyboardEvent): void => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.key.toLowerCase() !== "k" ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        hasOpenModalDialog()
+      ) return
+      event.preventDefault()
+      focusDesignSearch()
+    }
+    window.addEventListener("keydown", handleShortcut)
+    return () => window.removeEventListener("keydown", handleShortcut)
+  }, [designActive, focusDesignSearch])
   const renderedThreadId = renderedRoute.threadId
   const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
   const listenForRenderedThreadPreview = mainView === "thread" && currentThreadId === renderedThreadId
@@ -727,6 +746,11 @@ function App(): React.JSX.Element {
     },
     [leftWidth, leftMinWidth]
   )
+
+  const handleLeftWidthChange = useCallback((width: number) => {
+    dragStartWidths.current = null
+    setLeftWidth(Math.min(LEFT_MAX, Math.max(LEFT_MIN, width)))
+  }, [])
 
   const handleWorkerSplitResize = useCallback(
     (totalDelta: number) => {
@@ -1158,9 +1182,21 @@ function App(): React.JSX.Element {
                     />
                   )}
                 </button>
-                <ThreadSearchButton
-                  className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
-                />
+                {designActive ? (
+                  <button
+                    type="button"
+                    className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
+                    onClick={focusDesignSearch}
+                    title="搜索设计"
+                    aria-label="搜索设计"
+                  >
+                    <Search size={16} strokeWidth={1.8} />
+                  </button>
+                ) : (
+                  <ThreadSearchButton
+                    className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
+                  />
+                )}
               </div>
             )}
 
@@ -1302,7 +1338,8 @@ function App(): React.JSX.Element {
             {renderedMainView !== "claudecode" &&
             renderedMainView !== "dashboard" &&
             renderedMainView !== "harness" &&
-            renderedMainView !== "design" ? (
+            renderedMainView !== "design" &&
+            renderedMainView !== "product" ? (
               <div
                 ref={rightPanelSplitRef}
                 className="relative flex flex-1 overflow-hidden bg-grid-subtle"
@@ -1448,7 +1485,9 @@ function App(): React.JSX.Element {
               </div>
             ) : null}
 
-            {renderedMainView === "design" && <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} />}
+            {renderedMainView === "product" && <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} />}
+
+            {renderedMainView === "design" && <DesignModeEntryView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} onSidebarWidthChange={handleLeftWidthChange} />}
 
             {/* Dashboard 面板 */}
             {renderedMainView === "dashboard" && dashboardAllowed === true && (

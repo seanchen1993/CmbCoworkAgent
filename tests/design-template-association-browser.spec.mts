@@ -57,10 +57,14 @@ const bundle = buildSync({
   format: "iife",
   platform: "browser",
   target: "es2022",
-  loader: { ".avif": "dataurl", ".png": "dataurl" },
+  loader: { ".avif": "dataurl", ".png": "dataurl", ".svg": "dataurl" },
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
-  define: { "process.env.NODE_ENV": '"development"', "import.meta.env": "{}" }
+  define: {
+    "process.env.NODE_ENV": '"development"',
+    "import.meta.hot": "undefined",
+    "import.meta.env": "{}"
+  }
 }).outputFiles[0].contents
 const server = http.createServer((request, response) => {
   if (request.url === "/app.js") {
@@ -180,12 +184,8 @@ try {
   assert.equal((await selection()).name, "公共卡片 1")
   await page.getByRole("button", { name: "上传模板", exact: true }).click()
   assert.equal(await association.inputValue(), aKey)
-  // The list-level requirement filter must not become a second source for template context.
-  await page.getByRole("button", { name: "需求特性", exact: true }).click()
+  // The standalone template picker has no requirement-list filter source.
   const requirementFilter = page.getByRole("combobox", { name: "需求列表系统筛选" })
-  await requirementFilter.click()
-  await page.getByRole("option", { name: "设计系统 B", exact: true }).click()
-  await page.getByRole("button", { name: "原型设计", exact: true }).click()
   assert.equal(await requirementFilter.count(), 0)
   assert.equal(await current.inputValue(), a2.id)
   assert.equal(await association.inputValue(), aKey)

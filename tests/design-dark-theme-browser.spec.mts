@@ -11,6 +11,7 @@ import {
 import { designDirectEditRuntime } from "../src/renderer/src/lib/design-direct-edit-runtime"
 
 const renderer = resolve("src/renderer/src")
+const DESIGN_GUIDE_URL = "https://doc.cmbchina.com/f/v?id=z0b68F"
 const css = await designBrowserStyles()
 const bundle = await build({
   stdin: {
@@ -109,10 +110,12 @@ const bundle = await build({
   format: "iife",
   platform: "browser",
   jsx: "automatic",
+  loader: { ".png": "dataurl", ".avif": "dataurl", ".svg": "dataurl" },
   alias: { "@": renderer },
   define: {
     "process.env.NODE_ENV": '"test"',
-    "import.meta.env": "{}",
+    "import.meta.hot": "undefined",
+    "import.meta.env": JSON.stringify({ VITE_DESIGN_GUIDE_URL: DESIGN_GUIDE_URL }),
     "import.meta.url": "location.href"
   }
 })
@@ -298,21 +301,23 @@ try {
   const draft = page.getByTestId("design-draft")
   await draft.waitFor()
   // Resolve translucent theme colors against their actual ancestor backgrounds.
-  const sidebarColors = async (element: Element) => {
+  const sidebarColors = async (element: Element): Promise<readonly [string, string]> => {
     const canvas = document.createElement("canvas")
     canvas.width = canvas.height = 1
     const ctx = canvas.getContext("2d")!
-    const paint = (color: string) => {
-      ctx.fillStyle = color
-      ctx.fillRect(0, 0, 1, 1)
-      return "rgb(" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).join(", ") + ")"
-    }
     const parents: Element[] = []
     for (let el: Element | null = element; el; el = el.parentElement) parents.unshift(el)
     await Promise.all(parents.flatMap((el) => el.getAnimations().map((a) => a.finished)))
     let background = ""
-    for (const el of parents) background = paint(getComputedStyle(el).backgroundColor)
-    return [paint(getComputedStyle(element).color), background] as const
+    for (const el of parents) {
+      ctx.fillStyle = getComputedStyle(el).backgroundColor
+      ctx.fillRect(0, 0, 1, 1)
+      background = "rgb(" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).join(", ") + ")"
+    }
+    ctx.fillStyle = getComputedStyle(element).color
+    ctx.fillRect(0, 0, 1, 1)
+    const foreground = "rgb(" + [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3).join(", ") + ")"
+    return [foreground, background] as const
   }
   for (const theme of ["codex-dark", "nord-dark", "ayu-dark"]) {
     await setTheme(theme)
@@ -328,7 +333,8 @@ try {
       side.getByText("刚刚", { exact: true }),
       side.getByRole("button", { name: "新建设计", exact: true }),
       side.getByRole("button", { name: "新建分组" }),
-      side.getByRole("button", { name: "批量选择" })
+      side.getByRole("button", { name: "批量选择" }),
+      side.getByRole("button", { name: "设计模式操作手册", exact: true })
     ]) {
       const colors = await label.evaluate(sidebarColors)
       assert.ok(contrast(...colors) >= 4.5, theme + " " + colors.join("/"))

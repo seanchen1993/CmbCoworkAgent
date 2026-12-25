@@ -60,6 +60,7 @@ import type {
   DesignSessionChange,
   DesignSessionSnapshot
 } from "../shared/managed-design-session"
+import type { DesignGateCheckpoint, DesignGateStage, DesignGateAnswer } from "../shared/design-gates"
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
@@ -5327,9 +5328,25 @@ const api = {
       setGroupPinned: (request) => ipcRenderer.invoke("design:group-pin", request),
       reorderGroup: (request) => ipcRenderer.invoke("design:group-reorder", request),
       promoteSessionToGroup: (request) => ipcRenderer.invoke("design:group-promote", request),
+      expandSessionToGroup: (request) => ipcRenderer.invoke("design:session-expand-to-group", request),
       setSessionGroup: (request) => ipcRenderer.invoke("design:session-group-set", request),
       reorderSession: (request) => ipcRenderer.invoke("design:session-reorder", request),
       setSessionPinned: (request) => ipcRenderer.invoke("design:session-pin", request),
+      listGroupRoutes: (groupId) => ipcRenderer.invoke("design:group-routes-list", groupId),
+      getGroupFlowMap: (groupId) => ipcRenderer.invoke("design:group-flow-map", groupId),
+      resolveGroupRoute: (groupId, routePath) =>
+        ipcRenderer.invoke("design:group-route-resolve", { groupId, routePath }),
+      updateSessionRoute: (request) => ipcRenderer.invoke("design:session-route-update", request),
+      exportGroupZip: (request) => ipcRenderer.invoke("design:group-export-zip", request),
+      exportGroupFolder: (request) => ipcRenderer.invoke("design:group-export-folder", request),
+      listGroupDeliverables: (groupId) => ipcRenderer.invoke("design:group-deliverables-list", groupId),
+      startGate: (request) => ipcRenderer.invoke("design:gate-start", request) as Promise<DesignGateCheckpoint>,
+      getGateCheckpoint: (sessionId: string, stage: DesignGateStage) =>
+        ipcRenderer.invoke("design:gate-checkpoint-get", { sessionId, stage }) as Promise<DesignGateCheckpoint | null>,
+      submitGateAnswer: (answer: Omit<DesignGateAnswer, "windowId">) =>
+        ipcRenderer.invoke("design:gate-answer-submit", answer) as Promise<DesignGateCheckpoint>,
+      cancelGate: (request: { sessionId: string; stage: DesignGateStage }) =>
+        ipcRenderer.invoke("design:gate-cancel", request) as Promise<DesignGateCheckpoint>,
       removeGroup: (request) => ipcRenderer.invoke("design:group-delete", request),
       onGroupsChanged: (listener) => {
         const handler = (_event: unknown, change: Parameters<typeof listener>[0]) =>
@@ -5395,6 +5412,8 @@ const api = {
         token?: string
         html?: string
         error?: string
+        errorCode?: string
+        preserveGate?: boolean
         event?: unknown
         artifactPath?: string
         metadata?: unknown
@@ -5411,6 +5430,8 @@ const api = {
           token?: string
           html?: string
           error?: string
+          errorCode?: string
+          preserveGate?: boolean
           event?: unknown
           artifactPath?: string
           metadata?: unknown
@@ -5418,7 +5439,7 @@ const api = {
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)
@@ -5553,12 +5574,14 @@ const api = {
       sessionId: string,
       kind: "canvas" | "draft",
       runId?: string,
-      variationId?: DesignPreviewVariationId
+      variationId?: DesignPreviewVariationId,
+      search?: string,
+      hash?: string
     ): Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket
       error?: string
-    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId }),
+      }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId, search, hash }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
     syncContextFiles: (params: {
@@ -5691,6 +5714,8 @@ const api = {
           token?: string
           html?: string
           error?: string
+          errorCode?: string
+          preserveGate?: boolean
           event?: unknown
           artifactPath?: string
           metadata?: unknown
@@ -5698,7 +5723,7 @@ const api = {
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)
@@ -5730,6 +5755,8 @@ const api = {
         question?: unknown
         questions?: unknown[]
         error?: string
+        errorCode?: string
+        preserveGate?: boolean
       }) => void,
       modelId?: string,
       designSystemId?: string
@@ -5737,11 +5764,18 @@ const api = {
       const channel = `design:questions:${sessionId}`
       const handler = (
         _: unknown,
-        data: { type: string; question?: unknown; questions?: unknown[]; error?: string }
+        data: {
+          type: string
+          question?: unknown
+          questions?: unknown[]
+          error?: string
+          errorCode?: string
+          preserveGate?: boolean
+        }
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)

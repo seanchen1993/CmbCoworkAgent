@@ -7,7 +7,7 @@ import {
 } from "@/lib/requirement-product-store"
 import { guardDesignNavigation } from "../design/use-design-workspace-controller"
 
-export type ProductModeTab = "create" | "local" | "space" | "design"
+export type ProductModeTab = "create" | "local" | "space"
 
 type ProductModeState = {
   activeModeTab: ProductModeTab
@@ -19,14 +19,14 @@ type ProductModeState = {
 }
 
 function applyProductModeTab(tab: ProductModeTab, openPrdCreate: boolean): void {
-  if (tab !== "design") setRequirementNavigation(null)
+  setRequirementNavigation(null)
   useProductModeController.setState((state) => ({
     activeModeTab: tab,
     openPrdCreate: tab === "local" && openPrdCreate,
     productNavigationVisible: true,
-    productEntryKey: tab !== "design" ? state.productEntryKey + 1 : state.productEntryKey
+    productEntryKey: state.productEntryKey + 1
   }))
-  useAppStore.getState().setMainView("design")
+  useAppStore.getState().setMainView("product")
 }
 
 export const useProductModeController = create<ProductModeState>(() => ({
@@ -36,20 +36,16 @@ export const useProductModeController = create<ProductModeState>(() => ({
   productNavigationVisible: true,
   setProductNavigationVisible: (visible) => useProductModeController.setState({ productNavigationVisible: visible }),
   selectProductModeTab: (tab, openPrdCreate = false) => {
-    const current = useProductModeController.getState()
     const apply = () => applyProductModeTab(tab, openPrdCreate)
-    if (current.activeModeTab === "design" && tab !== "design") {
-      return guardDesignNavigation(apply)
-    }
     apply()
     return Promise.resolve(true)
   }
 }))
 
-export function activateDesignTab(): void {
+export function activateDesignMode(): void {
   useProductModeController.setState({
     productNavigationVisible: true,
-    activeModeTab: "design",
+    activeModeTab: "create",
     openPrdCreate: false
   })
   useAppStore.getState().setMainView("design")
@@ -66,7 +62,7 @@ export function openProductRequirementHistory(): Promise<boolean> {
       productNavigationVisible: true,
       productEntryKey: state.productEntryKey + 1
     }))
-    useAppStore.getState().setMainView("design")
+    useAppStore.getState().setMainView("product")
   })
 }
 
@@ -74,17 +70,17 @@ const unsubscribeNavigation = useRequirementProductStore.subscribe((state, previ
   const navigation = state.navigation
   if (navigation === previous.navigation) return
   if (navigation?.target === "design") {
-    activateDesignTab()
+    activateDesignMode()
   } else if (navigation?.target === "requirement" || navigation?.target === "remote") {
     const current = () => useRequirementProductStore.getState().navigation === navigation
     void guardDesignNavigation(() => {
       useProductModeController.setState((currentState) => ({
         productNavigationVisible: true,
-        activeModeTab: currentState.activeModeTab === "design" ? "local" : currentState.activeModeTab,
+        activeModeTab: currentState.activeModeTab === "space" ? "space" : "local",
         openPrdCreate: false,
-        productEntryKey: currentState.activeModeTab === "design" ? currentState.productEntryKey + 1 : currentState.productEntryKey
+        productEntryKey: currentState.productEntryKey + 1
       }))
-      useAppStore.getState().setMainView("design")
+      useAppStore.getState().setMainView("product")
     }, current).then((accepted) => {
       if (!accepted && current()) setRequirementNavigation(null)
     })

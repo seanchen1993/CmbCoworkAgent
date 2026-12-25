@@ -30,9 +30,40 @@ import type { DesignTweakValue } from "./design-protocol"
 import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
 import type { ModelRetryInfo } from "./model-retry-settings"
+import type { DesignGroupRoute, DesignPageRole } from "./design-group-route"
+import type { DesignGroupExportResult } from "./design-group-export"
+import type { DesignGateCheckpoint, DesignGateStage, DesignGateAnswer } from "./design-gates"
+import { validateDesignSkillCapabilities, type DesignSkillCapabilities } from "./design-skill-capabilities"
 
 export type { TabState, Message, SessionMeta }
 export type DesignOutputMode = "html" | "vector"
+export type DesignMultiPageMode = "auto" | "single" | "multi"
+
+const MULTI_PAGE_CONCEPTS = [
+  /(?:列表|清单|list)\s*页?/i,
+  /(?:详情|明细|detail)\s*页?/i,
+  /(?:表单|form)\s*页?/i,
+  /(?:弹窗|对话框|modal|dialog)\s*页?/i,
+  /(?:仪表盘|dashboard)\s*页?/i,
+  /(?:登录|登陆|login)\s*页?/i,
+  /(?:注册|signup|sign\s*up)\s*页?/i,
+  /(?:首页|主页|home)\s*页?/i,
+  /(?:设置|配置|settings?)\s*页?/i,
+  /(?:购物车|cart)\s*页?/i,
+  /(?:结算|checkout)\s*页?/i
+] as const
+
+/** Detects an ordinary request that names at least two distinct page concepts. */
+export function detectMultiPageDesignRequest(prompt: string): boolean {
+  if (typeof prompt !== "string" || !prompt.trim()) return false
+  if (/(?:单页|单页面|single[\s-]*page|one[\s-]*page)/i.test(prompt)) return false
+  const matches = new Set<string>()
+  for (const [index, pattern] of MULTI_PAGE_CONCEPTS.entries()) {
+    if (pattern.test(prompt)) matches.add(String(index))
+  }
+  return matches.size >= 2
+}
+
 export interface DesignBrief {
   id: string
   revision: number
@@ -43,12 +74,19 @@ export interface DesignBrief {
   requirementSummary?: string
   /** Slash-menu templates use a SKILL.md file, but are applied only after clarification. */
   templateSkill?: DesignSkillReference
+  /** Host-validated skill reference for non-template skills that still own a Design gate. */
+  skillReference?: DesignSkillReference
   image?: NonNullable<TabState["attachedImage"]>
   canvasImages?: CanvasImageInput[]
   canvasRevision?: number
   canvasScenario?: CanvasScenario
   canvasPlanningProfile?: CanvasPlanningProfile
   priorAnswers?: Array<{ question: QuestionDef; answer: AnswerValue }>
+  multiPageMode?: DesignMultiPageMode
+  groupPackage?: {
+    enabled: boolean
+    requestedBy: "skill" | "explicit" | "auto"
+  }
   status: "pending" | "confirmed" | "invalidated"
 }
 export interface DesignBriefConfirmation {
@@ -122,6 +160,16 @@ export interface DesignRunRequest {
   submittedUserMessage?: Message
   clearComposerOnStart?: boolean
   firstTurn?: boolean
+  multiPageMode?: DesignMultiPageMode
+  groupPackage?: {
+    enabled: boolean
+    requestedBy: "skill" | "explicit" | "auto"
+    groupId?: string
+    stage?: "stage-minus-one" | "stage-one" | "stage-two" | "commit"
+    runId?: string
+    candidatePages?: string[]
+    selectedPages?: string[]
+  }
 }
 
 export function buildDesignDraftResumePrompt(
@@ -154,6 +202,7 @@ export interface DesignRunEvent {
   canvasLayoutPlan?: CanvasLayoutPlan
   canvasOutcome?: CanvasRunProgress["outcome"]
   errorCode?: string
+  preserveGate?: boolean
   preview?: DesignDraftPreview
   tweaks?: DesignTweaksState | null
   metrics?: DesignGenerationMetrics
@@ -261,7 +310,11 @@ export interface DesignGroupDefaultsRequest { id: string; defaults: Partial<Desi
 export interface DesignPinRequest { id: string; pinned: boolean }
 /** A null reference appends to the current pinned or unpinned section. */
 export interface DesignReorderRequest { id: string; beforeId: string | null }
-export interface DesignGroupPromoteRequest extends DesignGroupCreateRequest { id: string; requestId: string }
+export interface DesignGroupPromoteRequest extends DesignGroupCreateRequest {
+  id: string
+  requestId: string
+  initialRoute?: { routePath: string; sourceEntryPath?: string; pageRole?: DesignPageRole; revision?: number }
+}
 export interface DesignSessionGroupRequest { id: string; groupId: string | null; expectedGroupId?: string | null }
 export interface DesignGroupDeleteRequest {
   id: string
@@ -286,6 +339,25 @@ export interface DesignGroupDeleteProgress {
   error?: string
 }
 
+export interface DesignSessionExpandToGroupRequest {
+  sessionId: string
+  requestId: string
+  groupTitle?: string
+  initialRoutePath?: string
+  pages: Array<{
+    title: string
+    routePath: string
+    pageRole?: DesignPageRole
+    prompt?: string
+  }>
+}
+
+export interface DesignSessionExpandToGroupResult {
+  group: DesignGroupMeta
+  primaryRoute: DesignGroupRoute
+  addedRoutes: DesignGroupRoute[]
+}
+
 export interface DesignGroupApi {
   listGroups(): Promise<DesignGroupsChanged>
   createGroup(request: DesignGroupCreateRequest): Promise<DesignGroupMeta>
@@ -294,12 +366,31 @@ export interface DesignGroupApi {
   setGroupPinned(request: DesignPinRequest): Promise<DesignGroupMeta>
   reorderGroup(request: DesignReorderRequest): Promise<DesignGroupMeta>
   promoteSessionToGroup(request: DesignGroupPromoteRequest): Promise<DesignGroupMeta>
+  expandSessionToGroup: (
+    request: DesignSessionExpandToGroupRequest
+  ) => Promise<DesignSessionExpandToGroupResult>
   setSessionGroup(request: DesignSessionGroupRequest): Promise<SessionMeta>
   reorderSession(request: DesignReorderRequest): Promise<SessionMeta>
   setSessionPinned(request: DesignPinRequest): Promise<SessionMeta>
   removeGroup(request: DesignGroupDeleteRequest): Promise<DesignGroupDeleteResult>
   onGroupsChanged(listener: (change: DesignGroupsChanged) => void): () => void
   onGroupDeleteProgress(listener: (progress: DesignGroupDeleteProgress) => void): () => void
+  listGroupRoutes(groupId: string): Promise<DesignGroupRoute[]>
+  resolveGroupRoute(groupId: string, routePath: string): Promise<DesignGroupRoute | null>
+  updateSessionRoute(request: {
+    sessionId: string
+    routePath: string
+    pageRole?: DesignPageRole
+    expectedRevision?: number
+  }): Promise<DesignGroupRoute>
+  exportGroupZip(request: { groupId: string; destinationPath?: string }): Promise<DesignGroupExportResult>
+  exportGroupFolder(request: { groupId: string; destinationPath?: string }): Promise<DesignGroupExportResult>
+  listGroupDeliverables(groupId: string): Promise<unknown[]>
+  startGate(request: { sessionId: string; stage: DesignGateStage; runId: string; payload: unknown }): Promise<DesignGateCheckpoint>
+  getGateCheckpoint(sessionId: string, stage: DesignGateStage): Promise<DesignGateCheckpoint | null>
+  submitGateAnswer(answer: Omit<DesignGateAnswer, "windowId">): Promise<DesignGateCheckpoint>
+  cancelGate(request: { sessionId: string; stage: DesignGateStage }): Promise<DesignGateCheckpoint>
+  getGroupFlowMap: (groupId: string) => Promise<import("./design-group-flow").DesignGroupFlowMap>
 }
 
 export interface DesignSessionSettingsPatch {
@@ -320,6 +411,7 @@ export interface DesignSessionSnapshot {
   settingsRevision?: number
   workspaceRevision?: number
   workspacePolicyVersion?: number
+  route?: DesignGroupRoute
 }
 export interface DesignSessionChange {
   id: string
@@ -501,7 +593,19 @@ export function normalizeDesignSkillReference(
   const path = typeof skill.path === "string" ? skill.path.trim() : ""
   if (!name || !path) return null
   const source = skill.source ?? (typeof draft?.path === "string" && draft.path.trim() === path ? draft.source : undefined)
-  return source === "template" ? { name, path, source } : { name, path }
+  // Renderer catalog entries may carry host-validated capabilities for local gating.
+  // Main-process request handling always re-reads SKILL.md and overwrites this value.
+  let normalizedCapabilities: DesignSkillCapabilities | undefined
+  try {
+    normalizedCapabilities = skill.capabilities
+      ? validateDesignSkillCapabilities(skill.capabilities)
+      : undefined
+  } catch {
+    normalizedCapabilities = undefined
+  }
+  return source === "template"
+    ? { name, path, source, ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}) }
+    : { name, path, ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}) }
 }
 
 export function firstDesignRunKind(
@@ -510,7 +614,11 @@ export function firstDesignRunKind(
   options: { image?: boolean; skill?: DesignSkillReference | null } = {}
 ): "questions" | "canvas" | "image" | "agent" {
   const { image, skill } = options
-  if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
+  if (
+    skill?.capabilities?.interactiveQuestions === true ||
+    skill?.capabilities?.artifactMode === "group-package" ||
+    ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
+  )
     return "questions"
   if (mode === "vector") return "canvas"
   return image && !skill ? "image" : "agent"
@@ -924,6 +1032,7 @@ export function createDesignState(): TabState {
   return {
     messages: [],
     html: "",
+    multiPageMode: "auto",
     draftPreview: null,
     tweaks: null,
     generationMetrics: {},

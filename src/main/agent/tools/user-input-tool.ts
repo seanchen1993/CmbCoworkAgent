@@ -115,6 +115,7 @@ interface RequestUserInputToolContext {
   interactionWaitHooks?: RuntimeInteractionWaitHooks
   requestUserInputConfig?: HarnessRequestUserInputConfig
   enableBotQuestionOptions?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 export function createRequestUserInputTool(context: RequestUserInputToolContext) {
@@ -158,6 +159,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           },
           abortSignal: context.abortSignal,
           allowDeferredRenderer: context.allowDeferredRenderer
+          ,designBinding: context.designBinding
         })
         if (!context.abortSignal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({

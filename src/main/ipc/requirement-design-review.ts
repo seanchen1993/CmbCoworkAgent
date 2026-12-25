@@ -148,6 +148,7 @@ function createSavedDesignReader() {
       if (!session) throw new Error("设计会话不存在")
       return session
     },
+    getSessionRoute: (id) => sessions.getSessionRoute(id),
     available: () => undefined,
     compare: createRequirementComparisonWorker(
       path.join(__dirname, "requirement-design-worker.js")

@@ -2,7 +2,6 @@ import { lazy, Suspense, useCallback, useRef, useState } from "react"
 import { useAppStore } from "@/lib/store"
 import { Loader2 } from "lucide-react"
 import { ResizeHandle } from "@/components/ui/resizable"
-import { DesignTitlebarControls } from "@/components/design/DesignTitlebarControls"
 import { ProductModeNavigation } from "./ProductModeNavigation"
 import { useProductModeController } from "./useProductModeController"
 import type { RequirementRecord } from "./requirement-data"
@@ -11,17 +10,27 @@ const EMPTY_REQUIREMENTS: RequirementRecord[] = []
 const RequirementEntryView = lazy(() =>
   import("./RequirementEntryView").then((module) => ({ default: module.RequirementEntryView }))
 )
-const DesignModeEntryView = lazy(() =>
-  import("@/components/design/DesignModeEntryView").then((module) => ({
-    default: module.DesignModeEntryView
-  }))
-)
 
-export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResize }: {
-  sidebarWidth: number
-  sidebarCollapsed: boolean
-  onSidebarResize: (delta: number) => void
-}): React.JSX.Element {
+export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResize, onSidebarWidthChange }: {
+  sidebarWidth?: number
+  sidebarCollapsed?: boolean
+  onSidebarResize?: (delta: number) => void
+  onSidebarWidthChange?: (width: number) => void
+} = {}): React.JSX.Element {
+  const appSidebarCollapsed = useAppStore(state => state.sidebarCollapsed)
+  const [localSidebarWidth, setLocalSidebarWidth] = useState(sidebarWidth ?? 280)
+  const resolvedSidebarWidth = sidebarWidth ?? localSidebarWidth
+  const resolvedSidebarCollapsed = sidebarCollapsed ?? appSidebarCollapsed
+  const localResizeStart = useRef(resolvedSidebarWidth)
+  const resolvedResize = useCallback((delta: number) => {
+    if (onSidebarResize) {
+      onSidebarResize(delta)
+      return
+    }
+    const next = Math.max(220, Math.min(400, localResizeStart.current + delta))
+    if (onSidebarWidthChange) onSidebarWidthChange(next)
+    else setLocalSidebarWidth(next)
+  }, [onSidebarResize, onSidebarWidthChange])
   const accountRevision = useAppStore(state => state.accountRevision)
   const [snapshot, setSnapshot] = useState<{ accountRevision: number; items: RequirementRecord[]; loaded: boolean }>()
   const requirements = snapshot?.accountRevision === accountRevision ? snapshot.items : EMPTY_REQUIREMENTS
@@ -53,11 +62,11 @@ export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResiz
     selectProductModeTab
   } = useProductModeController()
 
-  const showProductNavigation = !sidebarCollapsed && (productNavigationVisible || activeModeTab === "space")
+  const showProductNavigation = !resolvedSidebarCollapsed && (productNavigationVisible || activeModeTab === "space")
   return (
     <div className="relative flex flex-1 overflow-hidden bg-grid-subtle">
       {showProductNavigation && <>
-        <div data-app-route-control className="shrink-0" style={{ width: sidebarWidth }}><ProductModeNavigation activeTab={activeModeTab} onTabChange={(tab) => {
+        <div data-app-route-control className="shrink-0" style={{ width: resolvedSidebarWidth }}><ProductModeNavigation activeTab={activeModeTab} onTabChange={(tab) => {
             void selectProductModeTab(tab).then((accepted) => {
               if (accepted) setSelectedRequirementThreadId(null)
             })
@@ -66,14 +75,14 @@ export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResiz
             setSnapshot(current => current?.accountRevision === accountRevision ? { ...current, items: current.items.map(item => item.id === requirement.id ? requirement : item) } : current)
             setSidebarUpdate({ accountRevision, requirement, deletedThreadId })
           }} /></div>
-        <ResizeHandle onDrag={onSidebarResize} />
+        <ResizeHandle
+          onDragStart={() => {
+            localResizeStart.current = resolvedSidebarWidth
+          }}
+          onDrag={resolvedResize}
+        />
       </>}
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {activeModeTab === "design" && (
-          <div className="flex h-11 shrink-0 items-center border-b border-border px-3">
-            <DesignTitlebarControls />
-          </div>
-        )}
         <Suspense
           fallback={
             <div className="flex flex-1 items-center justify-center">
@@ -81,22 +90,18 @@ export function ProductModeView({ sidebarWidth, sidebarCollapsed, onSidebarResiz
             </div>
           }
         >
-          {activeModeTab !== "design" ? (
-            <RequirementEntryView
-              key={`${accountRevision}:${productEntryKey}`}
-              initialRequirements={snapshot?.accountRevision === accountRevision && snapshot.loaded ? snapshot.items : null}
-              loadLocalRequirements={loadLocalRequirements}
-              initialSourceFilter={activeModeTab === "space" ? "space" : "local"}
-              openCreateOnMount={activeModeTab === "create"}
-              onListVisibilityChange={setProductNavigationVisible}
-              onRequirementsChange={updateLocalRequirements}
-              sidebarUpdate={sidebarUpdate?.accountRevision === accountRevision ? sidebarUpdate : null}
-              onSidebarUpdateConsumed={consumeSidebarUpdate}
-              onActiveThreadChange={setSelectedRequirementThreadId}
-            />
-          ) : (
-            <DesignModeEntryView />
-          )}
+          <RequirementEntryView
+            key={`${accountRevision}:${productEntryKey}`}
+            initialRequirements={snapshot?.accountRevision === accountRevision && snapshot.loaded ? snapshot.items : null}
+            loadLocalRequirements={loadLocalRequirements}
+            initialSourceFilter={activeModeTab === "space" ? "space" : "local"}
+            openCreateOnMount={activeModeTab === "create"}
+            onListVisibilityChange={setProductNavigationVisible}
+            onRequirementsChange={updateLocalRequirements}
+            sidebarUpdate={sidebarUpdate?.accountRevision === accountRevision ? sidebarUpdate : null}
+            onSidebarUpdateConsumed={consumeSidebarUpdate}
+            onActiveThreadChange={setSelectedRequirementThreadId}
+          />
         </Suspense>
       </main>
     </div>

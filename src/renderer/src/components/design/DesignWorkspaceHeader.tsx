@@ -7,7 +7,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
-import { openDesignGroup } from "./use-design-workspace-controller"
+import { openDesignGroup, useDesignWorkspaceController } from "./use-design-workspace-controller"
 import type { DesignGroupMeta } from "./types"
 
 export function CanvasInsertMenu({
@@ -70,6 +70,11 @@ export function DesignWorkspaceHeader({
   children?: ReactNode
   onLibrary?: () => void
 }) {
+  const canGoBack = useDesignWorkspaceController((state) => state.canGoBack)
+  const canGoForward = useDesignWorkspaceController((state) => state.canGoForward)
+  const goBack = useDesignWorkspaceController((state) => state.goBack)
+  const goForward = useDesignWorkspaceController((state) => state.goForward)
+  const goHome = useDesignWorkspaceController((state) => state.goHome)
   const bar = useRef<HTMLElement>(null)
   const [width, setWidth] = useState(0)
   const hideContext = width > 0 && width < 700
@@ -115,6 +120,36 @@ export function DesignWorkspaceHeader({
         )}
         {title}
       </div>
+      {session && (
+        <div className="flex shrink-0 items-center gap-1" aria-label="设计导航历史">
+          <button
+            type="button"
+            className="design-chrome-control"
+            aria-label="后退"
+            disabled={!canGoBack}
+            onClick={() => void goBack()}
+          >
+            后退
+          </button>
+          <button
+            type="button"
+            className="design-chrome-control"
+            aria-label="前进"
+            disabled={!canGoForward}
+            onClick={() => void goForward()}
+          >
+            前进
+          </button>
+          <button
+            type="button"
+            className="design-chrome-control"
+            aria-label="返回分组首页"
+            onClick={() => void goHome()}
+          >
+            首页
+          </button>
+        </div>
+      )}
       {!hideContext && context && (
         <div className="flex max-w-[34%] min-w-0 items-center gap-1">{context}</div>
       )}

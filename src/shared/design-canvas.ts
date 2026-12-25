@@ -148,6 +148,7 @@ export type CanvasOperation =
   | (CanvasCreate & { type: "create_shape"; shape: "RECTANGLE" | "ELLIPSE" | "LINE" })
   | (CanvasCreate & { type: "create_text"; properties: CanvasProperties & { text: string } })
   | { type: "update_node"; nodeId: string; properties: CanvasProperties }
+  | { type: "set_prototype_link"; nodeId: string; targetNodeId: string | null }
   | { type: "delete_node"; nodeId: string }
   | (CanvasCreate & { type: "create_vector"; svg: string })
   | { type: "image_fill"; nodeId: string; bytes: Uint8Array; fillIndex?: number }

@@ -87,4 +87,15 @@ describe("Original user-input option normalization", () => {
       expect(JSON.parse(result)).toMatchObject({ status: "ignored", answers: {} })
     }
   )
+  it("passes the Design owner binding while leaving ordinary Bot requests unchanged", async () => {
+    const question = { id: "choice", header: "选择", question: "选一个", options: [{ label: "A", description: "A" }, { label: "B", description: "B" }] }
+    await createRequestUserInputTool({
+      threadId: "design-thread",
+      enableBotQuestionOptions: true,
+      designBinding: { sessionId: "ds", runId: "run-1", windowId: 7 }
+    }).invoke({ questions: [question] })
+    expect(fixture.request.mock.lastCall?.[0].designBinding).toEqual({ sessionId: "ds", runId: "run-1", windowId: 7 })
+    await createRequestUserInputTool({ threadId: "bot", enableBotQuestionOptions: true }).invoke({ questions: [question] })
+    expect(fixture.request.mock.lastCall?.[0].designBinding).toBeUndefined()
+  })
 })

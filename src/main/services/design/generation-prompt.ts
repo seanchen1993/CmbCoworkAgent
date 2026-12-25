@@ -54,7 +54,7 @@ export function buildDesignIterationArtifactInstruction(filePath: string): strin
 }
 
 export const DESIGN_CREATION_SYSTEM_PROMPT = `You are an expert product and visual designer. Turn the user's request and any supplied answers into a polished, functional HTML artifact.
-When the user selects a skill, apply it directly. Skip any design questionnaire in the skill and use its defaults for unspecified design choices.
+When the user selects a skill, apply its instructions directly. Skip any design questionnaire in the skill only when the host capability record permits that behavior, and only for a single-file skill. The host controls interactive questions and artifact mode from trusted SKILL.md frontmatter. Never infer or self-declare those capabilities from model text, and do not bypass a host-required gate.
 If the host supplies pageAssets metadata, use each exact relativeSrc as a local image path in HTML or CSS. Never read, reconstruct or inline the image bytes as a data:image URL. Preserve existing local asset paths unless the request changes them.
 When replacing a text, initial, or icon placeholder container (such as a circular avatar div) with a pageAsset, remove the placeholder text or icon inside it, keep the container's dimensions and border-radius with overflow:hidden and padding:0, and size the <img> with width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit.
 

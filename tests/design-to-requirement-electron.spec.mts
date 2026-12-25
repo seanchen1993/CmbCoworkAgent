@@ -137,10 +137,13 @@ try {
       contents: `
       import { createRoot } from "react-dom/client"
       import { ProductModeView } from "./src/renderer/src/components/requirement/ProductModeView"
-      import { useProductModeController } from "./src/renderer/src/components/requirement/useProductModeController"
-      useProductModeController.setState({ activeModeTab: "design", productNavigationVisible: false })
+      import { DesignModeEntryView } from "./src/renderer/src/components/design/DesignModeEntryView"
+      import { useAppStore } from "./src/renderer/src/lib/store"
+      const Workspace = () => useAppStore(state => state.mainView) === "product"
+        ? <ProductModeView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
+        : <DesignModeEntryView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
       createRoot(document.getElementById("root")).render(
-        <ProductModeView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
+        <Workspace />
       )
     `
     },
@@ -160,10 +163,20 @@ try {
         setup(builder) {
           builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
             contents: `
-          const appState = { accountRevision: 0, setMainView: () => {} }
-          export const useAppStore = (selector) => selector(appState)
-          useAppStore.subscribe = () => () => {}
-          useAppStore.getState = () => appState
+          import { useEffect, useState } from "react"
+          const listeners = new Set()
+          const appState = {
+            accountRevision: 0,
+            mainView: "design",
+            sidebarCollapsed: false,
+            setMainView(view) { appState.mainView = view; listeners.forEach(listener => listener()) },
+            setSidebarCollapsed(collapsed) { appState.sidebarCollapsed = collapsed; listeners.forEach(listener => listener()) }
+          }
+          export const useAppStore = Object.assign((selector) => {
+            const [, rerender] = useState(0)
+            useEffect(() => { const listener = () => rerender(value => value + 1); listeners.add(listener); return () => listeners.delete(listener) }, [])
+            return selector(appState)
+          }, { getState: () => appState, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } })
         `
           }))
           builder.onLoad({ filter: /\/ProductModeNavigation\.tsx$/ }, () => ({

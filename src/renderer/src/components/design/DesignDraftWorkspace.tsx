@@ -79,6 +79,23 @@ export function DesignDraftSettings({
         className="max-h-[75vh] w-[min(440px,90vw)] overflow-auto text-sm"
       >
         <div className="my-4 space-y-2 border-y py-3">
+          <label className="grid gap-1">
+            <strong>页面模式</strong>
+            <select
+              className="h-9 rounded-md border bg-background px-2"
+              value={draft.state.multiPageMode ?? "auto"}
+              onChange={(event) =>
+                patch({
+                  multiPageMode: event.target.value as "single" | "auto" | "multi"
+                })
+              }
+              disabled={disabled}
+            >
+              <option value="single">单页</option>
+              <option value="auto">自动判断</option>
+              <option value="multi">多页设计组</option>
+            </select>
+          </label>
           <div className="flex items-center justify-between">
             <strong>参考需求</strong>
             <button type="button" className="text-primary" onClick={upload}>

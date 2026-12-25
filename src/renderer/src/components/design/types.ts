@@ -12,6 +12,7 @@ import type { DesignAppliedPatch, DesignPatchMetrics, DesignPatchStatus } from "
 import type { DesignArtifactPackageRef } from "../../../../shared/design-package"
 import type { ModelInputModality } from "../../../../shared/model-catalog"
 import type { ModelRetryInfo } from "../../../../shared/model-retry-settings"
+import type { DesignSkillCapabilities } from "../../../../shared/design-skill-capabilities"
 
 export type FileAttachment = BaseFileAttachment & {
   /** A captured page kept as a per-message reference, rather than a generated design. */
@@ -259,12 +260,14 @@ export interface SkillInfo {
   mode?: string
   platform?: string | null
   scenario?: string
+  capabilities?: DesignSkillCapabilities
 }
 
 export interface DesignSkillReference {
   name: string
   path: string
   source?: "skill" | "template"
+  capabilities?: DesignSkillCapabilities
 }
 
 export interface FloatingPanelPosition {
@@ -364,6 +367,7 @@ export interface TabState {
   /** Captured by the main process at the point of import. */
   requirementOrigin?: DesignRequirementOrigin
   outputMode?: DesignOutputMode
+  multiPageMode?: import("../../../../shared/managed-design-session").DesignMultiPageMode
   brief?: DesignBrief
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress

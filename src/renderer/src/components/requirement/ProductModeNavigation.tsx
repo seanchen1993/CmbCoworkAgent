@@ -1,4 +1,4 @@
-import { ArrowUpRight, BookOpen, Cloud, FileText, Folder, ChevronDown, ChevronRight, Maximize2, Minimize2, Palette, Plus } from "lucide-react"
+import { ArrowUpRight, BookOpen, Cloud, FileText, Folder, ChevronDown, ChevronRight, Maximize2, Minimize2, Plus } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import type { Thread } from "@/types"
 import { useRequirementSidebar } from "./use-requirement-sidebar"
@@ -22,13 +22,12 @@ import { fromPersistedRequirement, getRequirementConversationThreadIds, type Req
 
 const REQUIREMENT_GUIDE_URL = import.meta.env.VITE_REQUIREMENT_GUIDE_URL?.trim()
 
-export type ProductModeTab = "create" | "local" | "space" | "design"
+export type ProductModeTab = "create" | "local" | "space"
 
 const items = [
   { id: "create", label: "创建草稿需求", icon: Plus },
   { id: "local", label: "本地 PRD 需求", icon: FileText },
-  { id: "space", label: "需求空间 3.0", icon: Cloud },
-  { id: "design", label: "设计模式", icon: Palette }
+  { id: "space", label: "需求空间 3.0", icon: Cloud }
 ] as const
 
 const THREAD_PAGE_SIZE = 20
