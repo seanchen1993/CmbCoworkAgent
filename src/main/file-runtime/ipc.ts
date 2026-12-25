@@ -1,3 +1,5 @@
+import { TurnSnapshots } from "./trust"
+import { runDirect, type DirectRun } from "./direct"
 import { FileInputLimitError } from "../../shared/file-program-limits"
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isDeepStrictEqual } from "node:util"
@@ -93,6 +95,7 @@ export function runtimeAvailable() {
   )
 }
 export interface BoundTask {
+  direct: DirectRun
   source: "desktop" | "bot"
   scope: string
   signal: AbortSignal
@@ -124,6 +127,7 @@ export async function executeTask(
     .once("destroyed", abort)
     .once("did-start-navigation", abort)
     .once("render-process-gone", abort)
+  const standalone = turn ? undefined : new TurnSnapshots()
   let saved = 0
   let stage = "验证任务授权"
   try {
@@ -190,14 +194,25 @@ export async function executeTask(
       )
         throw Error("changed")
     }
-    const complete = privateCompletion(model, signal, check)
-    const { discover, current, enable } = createRuntimeDiscovery(root, signal)
+    const complete = turn ? undefined : privateCompletion(model, signal, check)
     check()
     const select = request.op === "select"
+    if (turn) {
+      const endpoint = new URL(model.baseUrl)
+      if (
+        endpoint.protocol !== "https:" ||
+        endpoint.username ||
+        endpoint.password ||
+        endpoint.search ||
+        endpoint.hash
+      )
+        throw Error("route")
+      if (!autoApproved) turn.direct.progress("等待执行确认")
+    }
     if (
       !autoApproved &&
       !(await confirm(
-        "允许模型编写并运行本次文件程序？",
+        turn ? "允许运行这段 Python 并将报告返回当前模型？" : "允许模型编写并运行本次文件程序？",
         [
           "接收模型 " + model.model + " · " + new URL(model.baseUrl).origin,
           turn
@@ -206,13 +221,16 @@ export async function executeTask(
               ? "将另行选择完整文件。模型可通过程序读取并接收全部内容，包括隐藏数据、批注及裁剪外信息。"
               : "本次从零生成，不读取聊天附件。",
           "任务及计算结果可发送到该模型。程序不能联网，另存由你逐份确认。",
-          turn ? "授权仅在当前任务有效。" : request.prompt
+          turn
+            ? "仅授权本次执行。脚本在聊天中可见。\n" + turn.direct.program.source
+            : request.prompt
         ].join("\n")
       ))
     )
       return "已取消。"
     check()
     stage = "读取所选文件，请确认文件仍可访问且未被修改"
+    turn?.direct.progress("读取授权输入")
     const picked =
       !turn && select
         ? await dialog.showOpenDialog(win, {
@@ -228,18 +246,54 @@ export async function executeTask(
         : []
     check()
     stage = "初始化内置文件运行环境，请检查 B/C 环境和可用资源"
+    const deliver = async (key: string, item: import("./session").Material) => {
+      check()
+      turn?.direct.progress("等待另存确认")
+      stage = "另存文件，请确认目标路径可写且文件不存在"
+      const target = await dialog.showSaveDialog(win, {
+        title: "另存模型生成的文件（不覆盖已有文件）",
+        defaultPath: key + "." + item.format,
+        filters: [{ name: item.format, extensions: [item.format] }]
+      })
+      if (target.canceled) return false
+      await deliverOnce(
+        await initDeliveries(),
+        request.id + "/" + key,
+        target.filePath,
+        item,
+        check
+      )
+      saved++
+      return true
+    }
+    if (turn) {
+      turn.direct.progress("校验内置环境")
+      await turn.skills?.load(
+        [...inputs, ...(turn.direct.program.outputs ?? [])].map(({ format }, i) => ({
+          name: "input." + format,
+          position: i + 1,
+          unscanned: true,
+          imageCount: 0
+        }))
+      )
+      check()
+      return await runDirect(root, turn.direct, inputs, signal, check, deliver)
+    }
+    const run: typeof runFileProgram = (runtime, program, abort) =>
+      runFileProgram(runtime, program, abort, standalone)
+    const { discover, current, enable } = createRuntimeDiscovery(root, signal, run)
     await discover()
     check()
     stage = "加载文件技能"
-    const skills = turn ? turn.skills : await fileSkills(policy, signal)
+    const skills = await fileSkills(policy, signal)
     stage = "执行文件任务"
     const result = await processFiles(
       {
         signal,
         check,
-        complete,
+        complete: complete!,
         resolve: current,
-        run: runFileProgram,
+        run,
         skills: async (formats) => {
           await skills?.load(
             formats.map((format, i) => ({
@@ -252,42 +306,14 @@ export async function executeTask(
           return skills?.text ?? ""
         },
         enable,
-        deliver: async (key, item) => {
-          stage = "另存文件，请确认目标路径可写且文件不存在"
-          const target = await dialog.showSaveDialog(win, {
-            title: "另存模型生成的文件（不覆盖已有文件）",
-            defaultPath: key + "." + item.format,
-            filters: [{ name: item.format, extensions: [item.format] }]
-          })
-          if (target.canceled) return false
-          await deliverOnce(
-            await initDeliveries(),
-            request.id + "/" + key,
-            target.filePath,
-            item,
-            check
-          )
-          saved++
-          return true
-        }
+        deliver
       },
-      turn ? request.prompt + "\n已授权输入映射：" + turn.scope : request.prompt,
+      request.prompt,
       inputs
     )
     check()
     stage = "显示结果"
     const status = "已运行 " + result.runs + " 次，已保存 " + saved + " 份。"
-    if (turn) {
-      await dialog.showMessageBox(win, {
-        type: "info",
-        message: status,
-        detail: result.answer,
-        buttons: ["关闭"],
-        signal
-      })
-      check()
-      return status + "处理结果已在本机展示；不要推断结果内容或保存路径。"
-    }
     return status + "\n" + result.answer
   } catch (error) {
     if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
@@ -313,6 +339,7 @@ export async function executeTask(
       .off("did-start-navigation", abort)
       .off("render-process-gone", abort)
     track?.(undefined)
+    await standalone?.dispose().catch(() => console.warn("[FileProgram] cleanup failed"))
     leaveFileTask()
   }
 }

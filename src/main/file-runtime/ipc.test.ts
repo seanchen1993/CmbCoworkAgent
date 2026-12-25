@@ -1,3 +1,5 @@
+import { runDirect } from "./direct"
+import { TurnSnapshots } from "./trust"
 import { it, expect, vi, afterEach } from "vitest"
 import { join } from "node:path"
 import { EventEmitter } from "node:events"
@@ -54,6 +56,8 @@ vi.mock("./runner", () => ({
   outputFormats: ["txt"]
 }))
 vi.mock("./environment", () => ({
+  resolveRuntime: async () => ({ generation: "v1" }),
+  signedGeneration: async () => "v1",
   createRuntimeDiscovery: () => ({
     discover: f.discover,
     current: async () => ({ modules: {}, generation: "v1", available: {} }),
@@ -191,11 +195,20 @@ it.each([
     f.send.mockResolvedValue({
       choices: [{ finish_reason: "stop", message: { content: "answer" } }]
     })
+    f.run.mockResolvedValue({ report: 42, artifacts: [] })
+    const report = vi.fn()
     const status = await executeTask(
       { webContents: sender } as unknown as BrowserWindow,
       { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
       () => true,
       {
+        direct: {
+          program: { title: "check", positions: [], source: "pass" },
+          report,
+          progress: vi.fn(),
+          snapshots: new TurnSnapshots(),
+          budget: { count: 0, bytes: 0 }
+        },
         source,
         confirm,
         scope: "test",
@@ -206,8 +219,10 @@ it.each([
     )
     expect(confirm).toHaveBeenCalledTimes(auto ? 0 : 1)
     expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(f.send).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(status).toContain(auto ? "已在本机展示" : "已取消")
+    expect(f.send).not.toHaveBeenCalled()
+    expect(report).toHaveBeenCalledTimes(auto ? 1 : 0)
+    expect(f.confirm).not.toHaveBeenCalled()
+    expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )
 it("preserves the file picker and save choice under YOLO", async () => {
@@ -324,4 +339,47 @@ it("distinguishes preparation errors without leaking paths", async () => {
   expect(result).toContain("初始化内置文件运行环境")
   expect(result).not.toContain("private-path")
   expect(f.send).not.toHaveBeenCalled()
+})
+
+it("rejects excess outputs without blocking a smaller retry", async () => {
+  setup()
+  const budget = { count: 24, bytes: 64 * 1024 ** 2 }
+  const deliver = vi.fn()
+  const report = vi.fn()
+  const attempt = () =>
+    runDirect(
+      "root",
+      {
+        program: {
+          title: "check",
+          source: "pass",
+          positions: [],
+          outputs: [{ key: "a", format: "txt" }]
+        },
+        budget,
+        progress: vi.fn(),
+        report,
+        snapshots: new TurnSnapshots()
+      },
+      [],
+      new AbortController().signal,
+      vi.fn(),
+      deliver
+    )
+  expect(await attempt()).toContain("24 件")
+  expect(f.run).not.toHaveBeenCalled()
+  budget.count = 23
+  const result = (text: string) => ({
+    report: 42,
+    artifacts: [{ key: "a", format: "txt", bytes: Buffer.from(text) }]
+  })
+  f.run.mockResolvedValueOnce(result("xx")).mockResolvedValueOnce(result("x"))
+  budget.bytes--
+  await expect(attempt()).rejects.toThrow("output_limit")
+  expect(deliver).not.toHaveBeenCalled()
+  expect(report).not.toHaveBeenCalled()
+  deliver.mockResolvedValueOnce(false)
+  expect(await attempt()).toContain("已保存 0 份")
+  expect(report).toHaveBeenCalledWith("42")
+  expect(budget).toEqual({ count: 24, bytes: 64 * 1024 ** 2 })
 })

@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime } from "./environment"
 
-import { withRuntimeSnapshot } from "./trust"
+import { TurnSnapshots, withRuntimeSnapshot } from "./trust"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 const probe = vi.hoisted(() => vi.fn())
 vi.mock("./runner", async (load) => ({
@@ -186,3 +186,24 @@ it("checks each executable snapshot even when the signed manifest is unchanged",
   await expect(withRuntimeSnapshot(await current(), signal, run)).rejects.toThrow()
   expect(run).not.toHaveBeenCalled()
 }, 30000)
+
+it("reuses one verified snapshot within a turn, detects tampering and releases it", async () => {
+  const snapshots = new TurnSnapshots()
+  const signal = new AbortController().signal
+  const runtime = await resolveRuntime(root, true)
+  const first = await snapshots.run(runtime, signal, async (s) => s)
+  try {
+    const second = await snapshots.run(await resolveRuntime(root, true), signal, async (s) => s)
+    expect(first.root).toBe(second.root)
+    const { chmod } = await import("node:fs/promises")
+    await chmod(first.python, 0o600)
+    await writeFile(first.python, "changed")
+    const action = vi.fn()
+    await expect(snapshots.run(runtime, signal, action)).rejects.toThrow()
+    expect(action).not.toHaveBeenCalled()
+  } finally {
+    await snapshots.dispose()
+  }
+  await expect(readdir(first.root)).rejects.toMatchObject({ code: "ENOENT" })
+  await expect(snapshots.run(runtime, signal, async () => {})).rejects.toThrow()
+})

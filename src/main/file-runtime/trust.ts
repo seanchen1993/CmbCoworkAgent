@@ -75,11 +75,7 @@ export async function verify(root: string, files: Catalog, base = false) {
 
 // Only use fresh files (never links) and recheck the resulting tree. A change to
 // the install location during copy fails verification or leaves the copy intact.
-export async function withRuntimeSnapshot<T>(
-  runtime: Runtime,
-  signal: AbortSignal,
-  action: (sealed: Runtime) => Promise<T>
-): Promise<T> {
+async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
   signal.throwIfAborted()
   const catalog = catalogs.get(runtime)
   check(catalog)
@@ -119,6 +115,10 @@ export async function withRuntimeSnapshot<T>(
     }
     await verify(target, files)
   }
+  async function dispose() {
+    if (process.platform !== "win32") for (const path of directories) await chmod(path, 0o700)
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+  }
   try {
     if (process.platform !== "win32") await chmod(dir, 0o700)
     const root = join(dir, "B")
@@ -130,14 +130,71 @@ export async function withRuntimeSnapshot<T>(
     }
     if (process.platform !== "win32") for (const path of directories) await chmod(path, 0o500)
     signal.throwIfAborted()
-    return await action({
+    const sealed = Object.freeze({
       root,
       extra,
       python: join(root, relative(runtime.root, runtime.python)),
       generation: runtime.generation
     })
+    return { sealed, dispose }
+  } catch (error) {
+    await dispose()
+    throw error
+  }
+}
+
+// Bound to one physical turn. Only the read-only interpreter tree is shared.
+// Files, writable scratch, Python processes and sandbox identities are per launch.
+export class TurnSnapshots {
+  private cached?: Awaited<ReturnType<typeof prepareSnapshot>>
+  private closed = false
+  private busy = false
+  async run<T>(runtime: Runtime, signal: AbortSignal, action: (sealed: Runtime) => Promise<T>) {
+    signal.throwIfAborted()
+    const catalog = catalogs.get(runtime)
+    check(catalog && !this.closed && !this.busy)
+    this.busy = true
+    try {
+      if (this.cached?.sealed.generation !== runtime.generation) {
+        await this.drop()
+        this.cached = await prepareSnapshot(runtime, signal)
+      } else {
+        const { root, extra } = this.cached.sealed
+        await verify(root, catalog.files)
+        check(!!extra === !!catalog.extra)
+        if (extra && catalog.extra) await verify(extra, catalog.extra)
+      }
+      signal.throwIfAborted()
+      check(!this.closed)
+      return await action(this.cached.sealed)
+    } catch (error) {
+      await this.drop()
+      throw error
+    } finally {
+      this.busy = false
+      if (this.closed) await this.drop()
+    }
+  }
+  private async drop() {
+    const old = this.cached
+    this.cached = undefined
+    await old?.dispose()
+  }
+  async dispose() {
+    this.closed = true
+    if (!this.busy) await this.drop()
+  }
+}
+
+export async function withRuntimeSnapshot<T>(
+  runtime: Runtime,
+  signal: AbortSignal,
+  action: (sealed: Runtime) => Promise<T>
+) {
+  const snapshots = new TurnSnapshots()
+  try {
+    return await snapshots.run(runtime, signal, action)
   } finally {
-    if (process.platform !== "win32") for (const path of directories) await chmod(path, 0o700)
-    await rm(dir, { recursive: true, force: true, maxRetries: 3 })
+    await snapshots.dispose()
   }
 }

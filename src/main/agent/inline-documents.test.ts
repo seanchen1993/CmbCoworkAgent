@@ -857,15 +857,15 @@ it("describes an actual PDF page render without claiming an embedded picture cou
   expect(final).not.toContain("按需读取的文档内嵌图")
 }, 15000)
 
-it("routes a listed, read projection through the root file tool and removes the tool after approval", async () => {
+it("routes a listed projection to Python, exposing the report only to the current model", async () => {
   const f = setup()
   const reader = f.bind()!
   const ipc = await import("../file-runtime/ipc")
   const { fileProgramMiddleware } = await import("../file-runtime/graph")
-  const name = "load_workspace_dependencies"
+  const name = "run_file_program"
   const sent = mockResponses(
     { name: readText, args: { position: 2, op: "structure" } },
-    { name, args: { positions: [2], start: true } }
+    { name, args: {title:"count", positions: [2], source:"pass" } }
   )
   const allowed = vi.spyOn(ipc, "runtimeAvailable").mockReturnValue(true)
   const execute = vi.spyOn(ipc, "executeTask").mockImplementation(async (_win, _req, _valid, task) => {
@@ -873,6 +873,7 @@ it("routes a listed, read projection through the root file tool and removes the 
     const [input] = await task!.inputs(task!.signal)
     expect(input.format).toBe("json")
     expect(Buffer.from(input.bytes).toString()).toContain("PRIVATE EXCERPT")
+    task!.direct.report("PRIVATE_REPORT")
     return "fixture-receipt"
   })
   try {
@@ -891,7 +892,9 @@ it("routes a listed, read projection through the root file tool and removes the 
     expect(execute).toHaveBeenCalledOnce()
     expect(JSON.stringify(state.messages)).toContain("fixture-receipt")
     expect(JSON.stringify(state.messages)).not.toContain("PRIVATE EXCERPT")
-    expect(sent.map(r => r.tools.some(t => t.function.name === name))).toEqual([true, true, false])
+    expect(sent.map(r => r.tools.some(t => t.function.name === name))).toEqual([true, true, true])
+    expect(JSON.stringify(sent[2].messages)).toContain("PRIVATE_REPORT")
+    expect(JSON.stringify(state.messages)).not.toContain("PRIVATE_REPORT")
   } finally {
     execute.mockRestore()
     allowed.mockRestore()

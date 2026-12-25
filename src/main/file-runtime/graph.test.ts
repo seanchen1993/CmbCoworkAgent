@@ -96,13 +96,13 @@ it("issues a single root grant bound to returned arguments, never exposes privat
     name: string
     invoke: (v: unknown) => Promise<{ content: string }>
   }
-  const args = { positions: [1], start: true }
+  const args = { title: "count", positions: [1], source: "pass" }
   const issue = async (id: string, advertised = true) => {
     const call = { name: op.name, id, args, type: "tool_call" as const }
     await (
       middleware.wrapModelCall as (r: unknown, f: () => Promise<AIMessage>) => Promise<unknown>
     )(
-      { tools: advertised ? [op] : [] },
+      { messages: [], tools: advertised ? [op] : [] },
       async () => new AIMessage({ content: "", tool_calls: [call] })
     )
     return call
@@ -110,13 +110,26 @@ it("issues a single root grant bound to returned arguments, never exposes privat
   execute.mockImplementation(async (_w, _r, _valid, task: BoundTask) => {
     expect(await task.confirm("consent", "scope", signal)).toBe(true)
     expect(await task.inputs(signal)).toHaveLength(1)
+    task.direct.report("private evidence")
     return "receipt"
   })
   await op.invoke(await issue("x", false))
   await op.invoke({ ...(await issue("y")), args: { ...args, positions: [2] } })
   expect(execute).not.toHaveBeenCalled()
   const call = await issue("z")
-  expect((await op.invoke(call)).content).toBe("receipt")
+  const receipt = await op.invoke(call)
+  expect(receipt.content).toContain("receipt")
+  expect(receipt.content).not.toContain("private evidence")
+  await (
+    middleware.wrapModelCall as (
+      r: unknown,
+      f: (r: { messages: { content: string }[] }) => Promise<AIMessage>
+    ) => Promise<unknown>
+  )({ messages: [receipt], tools: [op] }, async (r) => {
+    expect(r.messages[0].content).toContain("private evidence")
+    return new AIMessage("done")
+  })
+  expect(receipt.content).not.toContain("private evidence")
   await op.invoke(call)
   expect(approve).toHaveBeenCalledTimes(1)
   expect(execute).toHaveBeenCalledTimes(1)

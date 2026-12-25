@@ -1,5 +1,5 @@
 import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
-import { withRuntimeSnapshot } from "./trust"
+import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
 import { windowsSandboxAvailable, runWindowsProgram } from "./windows"
 import { macosSandboxAvailable, runMacosProgram } from "./macos"
 import { spawn } from "node:child_process"
@@ -217,17 +217,25 @@ export async function reclaimFileJobs(base: string, namespace: string, uid: numb
 export async function runFileProgram(
   runtime: Runtime,
   request: Program,
-  signal: AbortSignal
+  signal: AbortSignal,
+  snapshots?: TurnSnapshots,
+  onLaunch?: () => void
 ): Promise<{ report: unknown; artifacts: { key: string; format: string; bytes: Uint8Array }[] }> {
   validate(request)
   requireValid(!signal.aborted, "cancelled")
   requireValid(canRunFileProgram(), "runtime_unavailable")
-  return withRuntimeSnapshot(runtime, signal, async (sealed) => {
+  const launch = async (sealed: Runtime) => {
+    onLaunch?.()
     signal.throwIfAborted()
     if (process.platform === "win32") return runWindowsProgram(sealed, request, signal)
     if (process.platform === "darwin") return runMacosProgram(sealed, request, signal)
     return runLinuxProgram(sealed, request, signal)
-  }).catch((error) => {
+  }
+  return (
+    snapshots
+      ? snapshots.run(runtime, signal, launch)
+      : withRuntimeSnapshot(runtime, signal, launch)
+  ).catch((error) => {
     if (signal.aborted) throw new ProgramFailure("cancelled")
     throw error
   })

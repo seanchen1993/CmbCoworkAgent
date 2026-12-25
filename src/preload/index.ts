@@ -469,6 +469,11 @@ const electronAPI = {
     ipcRenderer.on(WINDOW_CLOSE_BEHAVIOR_CHANGED_CHANNEL, handler)
     return () => ipcRenderer.removeListener(WINDOW_CLOSE_BEHAVIOR_CHANGED_CHANNEL, handler)
   },
+  onFileProgramStep: (listener: (event: { threadId: string; id: string; step: string; started: number }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: Parameters<typeof listener>[0]) => listener(data)
+    ipcRenderer.on("file-runtime:step", handler)
+    return () => ipcRenderer.removeListener("file-runtime:step", handler)
+  },
   fileProgramAvailable: (): Promise<boolean> => ipcRenderer.invoke("file-runtime:available"),
   fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string): Promise<string> =>
     ipcRenderer.invoke("file-runtime:action", { id, op, model, prompt }),

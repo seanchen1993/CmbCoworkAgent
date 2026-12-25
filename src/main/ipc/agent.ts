@@ -8381,6 +8381,7 @@ export function registerAgentHandlers(
         // High-water mark of input tokens — hoisted for catch/finally access
         let highWaterInputTokens = 0
         let autoModeTerminal: AutoModeTerminal | undefined
+        let fileTurn: import("../file-runtime/graph").FileTurn | undefined
         let repetitionRun: RepetitionRun | undefined
         // Recorded on every background task this turn launches — a workflow or a
         // coordinator worker — so the answer survives to a restart, when the run
@@ -9848,7 +9849,6 @@ export function registerAgentHandlers(
             } else if (expectedReader) sendHookNotice(unavailableText)
           }
           // Never infer "no inputs" from a failed or partial document binding.
-          let fileTurn: import("../file-runtime/graph").FileTurn | undefined
           if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && !isManagedTransportWindow(window) &&
               !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
               !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay && !approvedImages.length &&
@@ -11923,6 +11923,7 @@ export function registerAgentHandlers(
               console.warn("[Agent] Failed to release design requirement generation", error)
             }
           }
+          await fileTurn?.snapshots?.dispose().catch(() => console.warn("[FileProgram] snapshot cleanup failed"))
           repetitionRun?.finishRun()
           // The gate's per-run state is process-global; every exit of this
           // physical run (success, throw, abort) must drop it or the map grows

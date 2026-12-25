@@ -73,6 +73,11 @@ async function signedManifest(root: string) {
   return { raw, generation }
 }
 
+export async function signedGeneration(root: string, extra: boolean) {
+  const { generation } = await signedManifest(root)
+  return extra ? digest(generation + ":extra") : generation
+}
+
 async function readBase(root: string) {
   const { raw, generation } = await signedManifest(root)
   const m: Manifest = JSON.parse(raw.toString("utf8"))
@@ -137,9 +142,9 @@ export async function resolveRuntime(
 }
 
 // Cache only session metadata. The signed generation is checked at every model
-// boundary. Execution always uses a fresh private snapshot, verified against
+// boundary. Execution always uses a turn-private snapshot, verified against
 // the catalog before starting Python, including after a cache hit.
-export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
+export function createRuntimeDiscovery(root: string, signal: AbortSignal, run = runFileProgram) {
   let checked: string | undefined
   let active: Runtime | undefined
   let enabled: string | undefined
@@ -155,7 +160,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
     }
     if (!runtime.extra) enabled = undefined
     if (runtime.generation !== checked) {
-      await probeRuntime(runtime, signal)
+      await probeRuntime(runtime, signal, run)
       signal.throwIfAborted()
       checked = runtime.generation
     }
@@ -179,7 +184,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
     check(runtime.extra && runtime.generation === digest(generation + ":extra"))
     signal.throwIfAborted()
     try {
-      await probeRuntime(runtime, signal)
+      await probeRuntime(runtime, signal, run)
       signal.throwIfAborted()
       check((await resolveRuntime(root, true)).generation === runtime.generation)
       signal.throwIfAborted()
@@ -195,7 +200,7 @@ export function createRuntimeDiscovery(root: string, signal: AbortSignal) {
   return { discover, current, enable }
 }
 
-async function probeRuntime(runtime: Runtime, signal: AbortSignal) {
+async function probeRuntime(runtime: Runtime, signal: AbortSignal, run: typeof runFileProgram) {
   const source = [
     "import importlib, filekit, sys, sysconfig",
     "if sys.implementation.cache_tag != 'cpython-312' or sysconfig.get_config_var('Py_DEBUG') or sys.maxsize < 2**32: raise RuntimeError('ABI')",
@@ -206,6 +211,6 @@ async function probeRuntime(runtime: Runtime, signal: AbortSignal) {
       ? "import numpy\nfilekit.report({'ok': int(numpy.sum([1,2])) == 3})"
       : "filekit.report({'ok': True})"
   ].join("\n")
-  const result = await runFileProgram(runtime, { source, inputs: [], outputs: [] }, signal)
+  const result = await run(runtime, { source, inputs: [], outputs: [] }, signal)
   check((result.report as { ok?: unknown })?.ok === true)
 }

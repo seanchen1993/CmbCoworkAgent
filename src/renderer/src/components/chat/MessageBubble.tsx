@@ -1,3 +1,4 @@
+import { FileProgramStep } from "./FileProgramStep"
 import "./compact-tool-group.css"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
@@ -1476,6 +1477,11 @@ function MessageBubbleImpl({
               // remain available through the existing execution-process toggle.
               if (presentation === "bot" && !showExecutionDetails)
                 return null
+
+              if (resolvedToolCall.name === "run_file_program") {
+                return <FileProgramStep key={toolId} threadId={threadId} call={resolvedToolCall}
+                  result={result?.content} status={inferredStatus} />
+              }
 
               if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
                 const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus
