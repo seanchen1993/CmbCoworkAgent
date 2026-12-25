@@ -72,7 +72,7 @@ describe("private Bot selected mention persistence", () => {
     f.store.im.setOnline(f.peer.id, id, true)
     return id
   }
-  it("resolves same-name App and Zhaohu targets by source, without dispatch, and preserves receipts after unlink", () => {
+  it("rejects a saved IM chip even when the Bot belongs to an App group with the same name", () => {
     const f = fixture()
     const groupId = imGroup(f)
     const app = f.store.saveGroup({ name: "A", memberIds: [f.bot.id, f.other.id] })
@@ -80,25 +80,12 @@ describe("private Bot selected mention persistence", () => {
       { start: 0, end: 2, kind: "group", groupSource: "zhaohu", groupId, label: "A" }
     ]
     const input = { botId: f.bot.id, requestId: "im-ref", message: "@A check", mentions }
-    const task = f.store.enqueue(input)
-    expect(task.origin).toEqual({ kind: "user", mentions })
-    expect(f.store.getGroupReference(groupId, f.bot.id, "zhaohu").botMembers).toEqual([
-      { id: f.peer.id, currentName: "A" }
-    ])
-    expect(f.store.getGroupReference(app.id, f.bot.id).botMembers.map((x) => x.id)).toEqual([
-      f.bot.id,
-      f.other.id
-    ])
+    expect(() => f.store.enqueue(input)).toThrow("移除招乎群引用")
+    expect(() => f.store.getGroupReference(app.id, f.bot.id, "zhaohu")).toThrow("移除招乎群引用")
+    expect(f.store.getGroupReference(app.id, f.bot.id).botMembers.map(x => x.id)).toEqual([f.bot.id, f.other.id])
     expect(() => f.store.getGroupReference(groupId, f.bot.id, "app")).toThrow("群聊不存在")
-    expect(() => f.store.getGroupReference(app.id, f.bot.id, "zhaohu")).toThrow("不可用")
-    expect(f.store.recentTasks().map((x) => x.botId)).toEqual([f.bot.id])
+    expect(f.store.recentTasks()).toEqual([])
     expect(f.store.groupMessages(app.id)).toEqual([])
-    f.store.im.revoke(f.peer.id, groupId, 1)
-    expect(f.store.enqueue(input).id).toBe(task.id)
-    expect(
-      f.store.requestReceipts(f.bot.id, [check(input.requestId, input.message, mentions)])[0].state
-    ).toBe("accepted")
-    expect(() => f.store.enqueue({ ...input, requestId: "revoked" })).toThrow("解绑")
   })
   it.each(["offline", "revoked", "foreign-host", "archived", "deleting"])(
     "rejects unavailable Zhaohu selection before enqueue: %s",

@@ -1,4 +1,4 @@
-import { IM_GROUP_MENTIONS_UNAVAILABLE, MAX_MENTION_TEXT, validMentionRefs, type BotGroupMention } from "../../shared/bots/im-mentions"
+import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
@@ -3707,34 +3707,15 @@ export class LocalBotHost {
         .filter((item) => item.hostId === bot.hostId && !item.archived && !item.deleting)
         .map((item) => [item.id, item])
     )
-    return [
-      ...this.store
-        .groups()
-        .filter(
-          (group) =>
-            !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id)
-        )
-        .map((group) => ({
-          id: group.id,
-          source: "app" as const,
-          name: group.name,
-          description: group.memberIds
-            .map((id) => bots.get(id)?.name)
-            .filter(Boolean)
-            .join("、"),
-          available: true
-        })),
-      ...this.store.imGateway
-        .groupConversations()
-        .filter((group) => group.state === "active" && bots.has(group.botId))
-        .map((group) => ({
-          id: group.id,
-          source: "zhaohu" as const,
-          name: group.title,
-          description: bots.get(group.botId)!.name,
-          available: group.connected
-        }))
-    ]
+    return this.store.groups()
+      .filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
+      .map(group => ({
+        id: group.id,
+        source: "app" as const,
+        name: group.name,
+        description: group.memberIds.map(id => bots.get(id)?.name).filter(Boolean).join("、"),
+        available: true
+      }))
   }
 
   private checkGroupMentions(refs: string[]) {
@@ -3742,28 +3723,23 @@ export class LocalBotHost {
     if (!botInteractionRoutes.members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
   }
 
-  /** A group can address only its own members. Private turns reuse the existing handoff targets. */
+  /** Only the current IM instruction grants access. A supplied ID can verify the binding, never select one. */
   private mentionDestination(taskId: string, groupId?: string, intent: "select" | "clear" = "select") {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前对话已结束。")
     const task = this.store.getTask(taskId)
     const proof = task.mockSource ?? task.origin.groupReplySource
-    if (proof || task.threadContext?.groupScopeId || task.origin.appGroupBindingId) {
-      if (proof?.transport !== "im" || proof.personal || (groupId && groupId !== proof.bindingId) ||
-          !this.groupReplyAllowed(task) || task.state !== "running" || task.spaceId ||
-          !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
-          (intent === "select" && !this.store.im.allowsReplyMentions(proof.bindingId, task.workId)))
-        throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
-      // Keep the original delivery grant. The instruction and its directory proofs
-      // can change independently when a new user input joins the physical run.
-      const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, string[]>() }
-      return { task, id: proof.bindingId, current: true, reply }
-    }
-    if (!groupId || !this.groupTargets(taskId).some(group =>
-      group.source === "zhaohu" && group.available && group.id === groupId))
-      throw new BotError("CONFLICT", "请选择已连接的招乎群。")
-    return { task, id: groupId, current: false, reply: undefined }
+    if (proof?.transport !== "im" || proof.personal || (groupId !== undefined && groupId !== proof.bindingId) ||
+        botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId) ||
+        !this.groupReplyAllowed(task) || task.state !== "running" || task.spaceId ||
+        !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
+        (intent === "select" && !this.store.im.allowsReplyMentions(proof.bindingId, task.workId)))
+      throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
+    // Keep the original delivery grant. The instruction and its directory proofs
+    // can change independently when a new user input joins the physical run.
+    const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, string[]>() }
+    return { task, id: proof.bindingId, reply }
   }
 
   async searchGroupMembers(taskId: string, groupId: string | undefined, keyword: string, offset: number) {
@@ -3773,7 +3749,6 @@ export class LocalBotHost {
     const page = await members.search(id, keyword, offset)
     const target = this.mentionDestination(taskId, id)
     if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
-    if (!reply) return page
     for (const { memberRef, name, nickname } of page.members)
       reply.candidates.set(memberRef, nickname ? [name, nickname] : [name])
     const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
@@ -3785,8 +3760,6 @@ export class LocalBotHost {
   setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
     const clearing = Array.isArray(refs) && refs.length === 0 && includeSender === false
     const { task, reply } = this.mentionDestination(taskId, undefined, clearing ? "clear" : "select")
-    if (!reply || botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId))
-      throw new BotError("CONFLICT", "请在当前招乎群会话中设置提醒。")
     const { candidates } = reply
     let selected: string[] = []
     try {
@@ -3811,28 +3784,11 @@ export class LocalBotHost {
     return selected.length
   }
 
-  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app", mentionMemberRefs?: string[], mentionText?: string) {
+  publishGroupMessage(taskId: string, callId: string, text: string, targetGroupId?: string, source: "app" | "zhaohu" = "app") {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前群任务已结束")
-    if (mentionText !== undefined && (!mentionMemberRefs || typeof mentionText !== "string" ||
-        !mentionText.trim() || mentionText.length > MAX_MENTION_TEXT))
-      throw new BotError("INVALID_INPUT", "请核对 @ 成员和提醒内容。")
-    let mention: BotGroupMention | undefined
-    if (mentionMemberRefs !== undefined) {
-      if (source !== "zhaohu") throw new BotError("INVALID_INPUT", "仅招乎群支持 @ 招乎成员。")
-      this.checkGroupMentions(mentionMemberRefs)
-      mention = { mentionMemberRefs, ...(mentionText ? { mentionText: mentionText.trim() } : {}) }
-      if (this.mentionDestination(taskId, targetGroupId).current)
-        throw new BotError("CONFLICT", "当前群的提醒只能设置在本轮回复上。")
-    }
-    if (source === "zhaohu") {
-      if (!targetGroupId) throw new BotError("INVALID_INPUT", "请选择交办的招乎群")
-      const receipt = this.store.handoffImGroup(taskId, callId, targetGroupId, text, mention)
-      this.changed()
-      this.wake()
-      return receipt
-    }
+    if (source !== "app") throw new BotError("CONFLICT", "请在对应的招乎群会话中发送消息。")
     const receipt =
       targetGroupId === undefined
         ? this.store.publishGroupMessage(taskId, callId, text)

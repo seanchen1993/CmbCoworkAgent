@@ -641,6 +641,22 @@ describe("Bot Runtime integration", () => {
     } finally { lease.release() }
   })
 
+  it("only offers App handoffs in private chat even with IM member search connected", async () => {
+    const disconnect = botInteractionRoutes.setGroupMembers({ supported: () => true, search: vi.fn() })
+    const lease = port().acquire(bot, task)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      const tools = fixture.start.mock.calls[0][2].additionalTools?.map(tool => tool.name)
+      expect(tools).toEqual(expect.arrayContaining(["bot_send_message", "bot_list_groups"]))
+      expect(fixture.start.mock.calls[0][2].additionalTools).toContain("collaboration")
+      expect(tools).not.toContain("bot_search_group_members")
+      expect(tools).not.toContain("bot_set_reply_mentions")
+    } finally {
+      lease.release()
+      disconnect()
+    }
+  })
+
   it.each([true, false])("keeps the IM turn open only for a pending addressed reply (opening=%s)", async hadOpening => {
     const source = { transport: "im" as const, bindingId: "room", grantVersion: 1,
       conversationId: "chat", audienceKey: "im-group", eventId: "inbound", messageId: "message", senderId: "sender" }
@@ -650,6 +666,10 @@ describe("Bot Runtime integration", () => {
     fixture.thread.mockReturnValue(undefined)
     fixture.pendingReply.mockReturnValueOnce(true)
     fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      const tools = context.additionalTools?.map(tool => tool.name)
+      expect(tools).toEqual(expect.arrayContaining(["bot_search_group_members", "bot_set_reply_mentions"]))
+      expect(tools).not.toContain("bot_list_groups")
+      expect(tools).not.toContain("bot_send_message")
       const receipt = { requestMessageId: "request", acknowledgement: "任务已交办", hadOpening }
       expect(context.onBotDispatchFeedback!(receipt)).toBe("continue")
       expect(fixture.pendingReply).toHaveBeenCalledWith(incoming.id)

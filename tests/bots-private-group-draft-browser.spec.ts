@@ -11,7 +11,6 @@ import { compile } from "@tailwindcss/node"
 import { Scanner } from "@tailwindcss/oxide"
 import { NativeSqliteAdapter } from "../src/main/db/native-sqlite-adapter"
 import { BotStore } from "../src/main/bots/store"
-import { botImScopeId } from "../src/main/bots/im-gateway-store"
 import { parseSendBotMessage } from "../src/shared/bots/validation"
 
 async function main() {
@@ -21,28 +20,8 @@ async function main() {
     store.create({ name, instructions: "Help", modelRef: null, color: "#188e87" })
   const bot = create("私人助手"),
     service = create("群协作助手")
-  const groupId = botImScopeId("local-test", "owner", "group")
-  store.imGateway.register("local-test", "owner", {
-    id: "group",
-    botId: service.id,
-    kind: "group",
-    label: "产品协作群",
-    peerLabel: "产品协作群",
-    state: "active",
-    version: 1,
-    conversationKey: "channel-group",
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 60_000).toISOString()
-  })
-  store.im.importImBinding({
-    id: groupId,
-    botId: service.id,
-    kind: "group",
-    label: "产品协作群",
-    channelKey: "channel-group",
-    version: 1
-  })
-  store.im.setOnline(service.id, groupId, true)
+  const group = store.saveGroup({ name: "产品协作群", memberIds: [bot.id, service.id] })
+  const groupId = group.id
   const bundle = await build({
     stdin: {
       resolveDir: resolve("."),
@@ -59,7 +38,7 @@ const state=window.fixture={draft:restore(),editor:{text:'',mentions:[]},error:n
 const persist=()=>{if(state.draft)localStorage.setItem('draft',JSON.stringify(state.draft));else localStorage.removeItem('draft');state.publish()};
 const queue={getQueuedMessage:()=>state.draft,updateQueuedMessage:(id,patch,done)=>{state.draft={...state.draft,...patch,updated_at:new Date()};persist();done?.(null)},deleteQueuedMessage:(id,done)=>{state.draft=undefined;persist();done?.(null)}};
 const sender=new BotDraftSender({send:input=>window.sendBotDraft(input),requestReceipts:(id,checks)=>window.botDraftReceipts(id,checks)},${JSON.stringify(bot.id)},queue,error=>{state.error=error;state.publish()},()=>state.publish());
-const groups=[{id:${JSON.stringify(groupId)},source:'zhaohu',name:'产品协作群',description:'服务 Bot · 群协作助手',available:true}];
+const groups=[{id:${JSON.stringify(groupId)},source:'app',name:'产品协作群',description:'私人助手、群协作助手',available:true}];
 function Fixture(){const [,render]=useState(0),ref=useRef(null);state.publish=()=>render(n=>n+1);const draft=state.draft;
 return <main className="bots-workspace" style={{display:'block',height:'100vh'}}><section style={{width:720,margin:'auto',padding:'50px 24px'}}>
  <header style={{textAlign:'center',marginBottom:50}}>私人助手 · 本地发送验收</header>
@@ -157,13 +136,13 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const accepted = store.recentTasks()[0]
     assert.equal(accepted.origin?.kind, "user")
     if (accepted.origin?.kind === "user")
-      assert.equal((accepted.origin.mentions?.[0] as any).groupSource, "zhaohu")
+      assert.equal((accepted.origin.mentions?.[0] as any).groupSource, "app")
     assert(accepted.message.includes("Review brief"))
 
     // Real rejected destination, matching the user's retained failure (not a synthetic queue state).
-    store.im.setOnline(service.id, groupId, false)
+    const removed = store.saveGroup({ ...group, memberIds: [service.id] }, group)
     await page.getByRole("button", { name: "发送消息", exact: true }).click()
-    await page.getByRole("alert").filter({ hasText: "离线" }).waitFor()
+    await page.getByRole("alert").filter({ hasText: "不可用" }).waitFor()
     assert.equal(
       await page.getByRole("button", { name: "删除待发消息", exact: true }).isEnabled(),
       true
@@ -215,7 +194,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.keyboard.press("Escape")
     const originalRequest = await page.evaluate(() => (window as any).fixture.draft.id)
     await page.reload()
-    store.im.setOnline(service.id, groupId, true)
+    store.saveGroup({ ...removed, memberIds: group.memberIds }, removed)
     await page.getByRole("button", { name: "重试发送" }).click()
     await page.waitForFunction(() => !(window as any).fixture.draft)
     assert.equal(sends.at(-1), originalRequest)
@@ -238,7 +217,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     assert.equal(sends.filter((id) => id === uncertainRequest).length, 1)
     assert.deepEqual(errors, [])
     console.log(
-      "PASS: real Zhaohu selection -> SQLite send, failed send menu/trash, persistence after reload, in-flight lock, same-nonce retry without duplicates"
+      "PASS: real App group selection -> SQLite send, failed send menu/trash, persistence after reload, in-flight lock, same-nonce retry without duplicates"
     )
   } finally {
     await browser.close()

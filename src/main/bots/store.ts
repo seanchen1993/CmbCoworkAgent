@@ -14782,23 +14782,8 @@ export class BotStore {
   getGroupReference(groupId: string, botId: string, source: "app" | "zhaohu" = "app") {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
-    if (source === "zhaohu") {
-      const route = this.imGateway.binding(groupId)
-      if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
-        throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
-      const member = this.getBot(route.binding.botId)
-      if (member.hostId !== bot.hostId || member.archived || member.deleting)
-        throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-      const binding = this.im.get(member.id, groupId)
-      if (binding.revoked || !binding.online)
-        throw new BotError("CONFLICT", "招乎群已解绑或离线，请重新选择")
-      return {
-        id: groupId,
-        source,
-        currentName: route.binding.peerLabel || "招乎群聊",
-        botMembers: [{ id: member.id, currentName: member.name }]
-      }
-    }
+    // Older drafts can still carry an IM group chip. Do not reinterpret it as an App group.
+    if (source !== "app") throw new BotError("CONFLICT", "请移除招乎群引用，进入对应的招乎群会话发送消息。")
     const group = this.getGroup(groupId)
     if (
       group.id !== groupId ||
@@ -14989,23 +14974,6 @@ export class BotStore {
   }
 
   /** A private request forwards only its explicit brief into the target group's own thread. */
-  handoffImGroup(taskId: string, callId: string, groupId: string, text: string, mention?: BotGroupMention) {
-    if (!callId || callId.length > 512 || !text.trim() || text.length > 30_000)
-      throw new BotError("INVALID_INPUT", "群交办内容或调用标识无效")
-    return this.transaction(() => {
-      const parent = this.getTask(taskId)
-      if (
-        parent.state !== "running" ||
-        parent.workId ||
-        botTaskGroupId(parent) ||
-        parent.mockSource ||
-        (!this.hasDirectUserRequest(taskId) && !this.profileContinuationRequest(taskId))
-      )
-        throw new BotError("CONFLICT", "请从私人主对话交办群消息")
-      return this.queueDesktopGroupMessage(this.getBot(parent.botId), taskId, callId, groupId, text, false, false, [], undefined, undefined, mention)
-    })
-  }
-
   retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
     if (this.imAttachmentContext(botId, bindingId).scope !== scope) throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
     return this.transaction(() => inputs.map(({attachment, path}) => this.retainInputFile(botId, attachment, path, undefined, undefined, scope)))
@@ -15047,7 +15015,7 @@ export class BotStore {
         return this.enqueue({ botId, requestId: botIdentifier(requestId), message: this.imMessageInput(botId, group, text, ids, quote).message,
           inputFileIds: ids, workReference, replyToId: quote?.reply.id },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
       return this.getTask(receipt.targetTaskId)
     })
   }
@@ -15058,13 +15026,13 @@ export class BotStore {
     return this.transaction(() => {
       this.requireImGroup(botId, bindingId)
       return this.queueDesktopGroupMessage(
-        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, true, false, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, false, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels
       )
     })
   }
 
   /** Freeze one destination and persist both the public post and the group's turn atomically. */
-  private queueDesktopGroupMessage(sender: BotDefinition, taskId: string, callId: string, groupId: string, text: string, direct: boolean, sync = false, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mention?: BotGroupMention, mentionLabels?: string[]) {
+  private queueDesktopGroupMessage(bot: BotDefinition, taskId: string, callId: string, groupId: string, text: string, sync: boolean, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mention?: BotGroupMention, mentionLabels?: string[]) {
     const fingerprint = createHash("sha256")
       .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
         ...(mention ? [mention] : []),
@@ -15091,22 +15059,16 @@ export class BotStore {
     if (sync && this.imGateway.publicationMode(groupId) !== "sync_conversation")
       throw new BotError("CONFLICT", "群消息设置已变化，请确认输入框的发送位置。")
     const route = this.imGateway.binding(groupId)
-    if (this.contexts.intent(groupId)?.target.spaceConnect && (!direct || !this.spaceImGroup(groupId, sender.id)))
+    if (this.contexts.intent(groupId)?.target.spaceConnect && !this.spaceImGroup(groupId, bot.id))
       throw new BotError("CONFLICT", "请在该项目的主对话发往项目专属招乎群。")
     if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
       throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
-    const target = this.getBot(route.binding.botId)
-    if (
-      sender.archived || sender.deleting ||
-      target.archived ||
-      target.deleting ||
-      sender.hostId !== target.hostId
-    )
+    if (route.binding.botId !== bot.id || bot.archived || bot.deleting)
       throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-    if (!sync && !this.im.get(target.id, groupId).online)
+    if (!sync && !this.im.get(bot.id, groupId).online)
       throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
-    const group = this.desktopWorkGroup(target.id, groupId)
-    if (direct && group.threadId === target.threadId && target.threadContext?.mode !== "connect_current")
+    const group = this.desktopWorkGroup(bot.id, groupId)
+    if (group.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current")
       throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
     const id = randomUUID()
     const source = parseBotChannelSource({
@@ -15117,15 +15079,15 @@ export class BotStore {
       "INSERT INTO bot_im_handoffs(id,source_task_id,call_id,fingerprint,source_json) VALUES(?,?,?,?,?)",
       [id, taskId, callId, fingerprint, JSON.stringify(source)]
     )
-    const message = direct ? text.trim() : `来自「${sender.name}」的交办：\n${text.trim()}`
+    const message = text.trim()
     // Only the Bot turn receives the reference. The IM outbox below gets the authored body alone.
-    const input = ids.length || quote ? this.imMessageInput(sender.id, group, message, ids, quote) : undefined
+    const input = ids.length || quote ? this.imMessageInput(bot.id, group, message, ids, quote) : undefined
     if (input?.files.some(({ file }) => file.size > BOT_IM_FILE_MAX_BYTES))
       throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
     const task = this.enqueue(
-      { botId: target.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference, replyToId: quote?.reply.id },
+      { botId: bot.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference, replyToId: quote?.reply.id },
       { kind: "user", ...(mentionLabels ? { mentionLabels } : {}),
-        ...(sync ? { appGroupBindingId: groupId, groupReplySource: source } : direct ? {} : { traceSourceTaskId: taskId }) },
+        ...(sync ? { appGroupBindingId: groupId, groupReplySource: source } : {}) },
       sync ? undefined : source
     )
     const receipt = {
@@ -15133,7 +15095,7 @@ export class BotStore {
       groupSource: "zhaohu" as const,
       messageId: id,
       targetTaskId: task.id,
-      botId: target.id,
+      botId: bot.id,
       groupName: route.binding.peerLabel || "招乎群聊",
       state: "queued" as const
     }
@@ -15142,7 +15104,7 @@ export class BotStore {
       JSON.stringify(receipt),
       id
     ])
-    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : direct ? "app_message" : "handoff", mention)
+    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : "app_message", mention)
     if (input?.files.length) this.im.publishFiles(task, "desktop-input", input.files.map(({file}) => ({
       filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
     })))

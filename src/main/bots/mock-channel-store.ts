@@ -838,7 +838,7 @@ export class BotMockChannelStore {
       return receipt
     })
   }
-  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync" | "handoff", mention?: BotGroupMention): void {
+  publishDesktopMessage(task: BotTask, text: string, kind: "app_message" | "app_sync", mention?: BotGroupMention): void {
     const source = kind === "app_sync" ? task.origin.groupReplySource : task.mockSource
     if (this.transport !== "im" || !source?.desktopMessageId)
       throw new BotError("CONFLICT", "群交办来源缺失")
@@ -854,11 +854,11 @@ export class BotMockChannelStore {
         source.conversationId,
         `app-${task.id}`,
         task.id,
-        kind === "handoff" ? text : APP_GROUP_MESSAGE_PREFIX + text,
+        APP_GROUP_MESSAGE_PREFIX + text,
         "pending",
         this.now(),
         kind,
-        mention ? JSON.stringify({ ...mention, ...(kind === "handoff" ? { nativeAt: true } : {}),
+        mention ? JSON.stringify({ ...mention,
           ...(task.origin.kind === "user" && task.origin.mentionLabels ? { labels: task.origin.mentionLabels } : {})
         }) : null
       ]

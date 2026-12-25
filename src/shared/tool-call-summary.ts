@@ -1,5 +1,5 @@
 export const BOT_TOOL_LABELS: Record<string, string> = {
-  bot_list_groups: "查看可交办的群聊",
+  bot_list_groups: "查看可交办的 App 群聊",
   bot_search_group_members: "查找招乎群成员",
   bot_set_reply_mentions: "设置本轮回复的 @ 对象",
   bot_send_message: "发送群消息",

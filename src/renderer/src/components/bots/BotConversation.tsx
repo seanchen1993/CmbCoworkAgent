@@ -100,15 +100,10 @@ export function BotConversation({
 }) {
   const mentionGroups = useMemo<BotGroupTarget[]>(() => {
     const activeBots = new Map(bots.filter(peer => peer.hostId === bot.hostId && !peer.archived && !peer.deleting).map(peer => [peer.id,peer]))
-    return [
-      ...groups.filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
-        .map(group => ({ id: group.id, source: "app" as const, name: group.name, available: true,
-          description: group.memberIds.map(id => activeBots.get(id)?.name).filter(Boolean).join("、") })),
-      ...imGroups.filter(group => group.state === "active" && activeBots.has(group.botId))
-        .map(group => ({ id: group.id, source: "zhaohu" as const, name: group.title,
-          description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
-    ]
-  }, [groups, imGroups, bots, bot.hostId, bot.id])
+    return groups.filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
+      .map(group => ({ id: group.id, source: "app" as const, name: group.name, available: true,
+        description: group.memberIds.map(id => activeBots.get(id)?.name).filter(Boolean).join("、") }))
+  }, [groups, bots, bot.hostId, bot.id])
   const ordinaryGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
   const directGroup = Boolean(projectGroupBound || ordinaryGroup)
   const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&

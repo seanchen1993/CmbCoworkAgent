@@ -639,7 +639,7 @@ export function BotConversationTools({
         const destination = groups.find(item => item.id === groupReceipt.groupId && item.source === groupReceipt.source)
         if (destination && onOpenGroup)
           return <button type="button" className="bot-exchange-link" onClick={() => onOpenGroup(destination.id, destination.source)}>
-            <span>{destination.source === "zhaohu" ? "已交办到招乎群" : "已发送到 App 群"} · {destination.name}</span>
+            <span>已发送到 App 群 · {destination.name}</span>
             <ChevronRight size={14} />
           </button>
       }

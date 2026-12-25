@@ -179,17 +179,6 @@ async function main() {
         if (user.includes("在原清单补齐各项验收条件")) reply = completed
         else if (user.includes("LIVE_WORK_GOAL")) reply = incomplete
         else reply = dataResult
-      } else if (user.includes("LIVE_TO_IM")) {
-        if (!used.includes("bot_send_message"))
-          call = {
-            name: "bot_send_message",
-            args: {
-              groupId,
-              groupSource: "zhaohu",
-              content: "LIVE_IM_BRIEF 请沿用群内讨论整理需求清单，列出需求范围和验收条件。"
-            }
-          }
-        else reply = "已交办到招乎群，后续结果留在该群。"
       } else if (user.includes("LIVE_FINDING")) {
         if (!used.length) call = { name: "execute", args: { command: "echo rows24_duplicates3" } }
         else if (!used.includes("bot_work_create")) call = { name: "bot_work_create", args: {
@@ -233,7 +222,7 @@ async function main() {
         else reply = "指定目录不存在，任务未创建。请提供可用目录。"
       } else if (user.includes("LIVE_IM_BRIEF")) {
         assert.ok(!all.includes("PRIVATE_SECRET"), "group must not inherit private history")
-        assert.ok(all.includes("原群讨论"), "handoff must reuse target group's existing history")
+        assert.ok(all.includes("原群讨论"), "a group request must reuse its own group's existing history")
         if (!used.includes("bot_work_create"))
           call = {
             name: "bot_work_create",
@@ -565,12 +554,12 @@ async function main() {
       await settle()
       await page!.locator('.bots-conversation button[type="submit"]').last().click()
     }
-    const selectGroup = async (source: "App 群聊" | "招乎群聊", text: string) => {
+    const selectAppGroup = async (text: string) => {
       await fill("@")
       await page!
         .getByRole("option")
         .filter({ hasText: "产品协作群" })
-        .filter({ hasText: source })
+        .filter({ hasText: "App 群聊" })
         .click()
       await page!.keyboard.insertText(" " + text)
       await settle()
@@ -602,12 +591,27 @@ async function main() {
     await fill("PRIVATE_SECRET 这是私聊内容，请勿转到任何群。")
     await send()
     await idle()
-    await selectGroup("招乎群聊", "LIVE_TO_IM 请交办到这个群。")
+    await fill("@")
+    const options = page.getByRole("option")
+    await options.filter({ hasText: "App 群聊" }).waitFor()
+    assert.equal(await options.filter({ hasText: "招乎群聊" }).count(), 0)
+    assert.equal(await options.filter({ hasText: "产品协作群" }).count(), 1)
     await page.screenshot({ path: join(out, "artifacts/group-app-selected.png") })
-    await send()
-    await page
-      .getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true })
-      .waitFor({ timeout: 60000 })
+    await page.keyboard.press("Escape")
+    await fill("")
+    const openImGroup = async () => {
+      await page!.getByRole("button", { name: "招乎群聊：产品协作群", exact: true }).click()
+      await page!.locator(".bot-im-compose textarea").waitFor()
+    }
+    await openImGroup()
+    const audience = page.getByRole("button", { name: "发群方式" })
+    if (await audience.count()) {
+      await audience.click()
+      await page.getByRole("menuitem", { name: /仅这条发到群/ }).click()
+    }
+    const groupInput = page.locator(".bot-im-compose textarea")
+    await groupInput.fill("LIVE_IM_BRIEF 请沿用群内讨论整理需求清单，列出需求范围和验收条件。")
+    await groupInput.press("Enter")
     await wait(
       () => replies.some((r) => r.message.content === groupSummary),
       "parent summary delivered through WS"
@@ -623,7 +627,6 @@ async function main() {
     assert.equal(workTurns.length, 2, "the original execution and exactly one follow-up must run")
     assert.ok(workTurns[0].workId && workTurns[0].workId === workTurns[1].workId)
     assert.equal(workTurns[0].threadId, workTurns[1].threadId)
-    await page.getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true }).click()
     const chat = page.locator(".bots-conversation")
     await chat.getByText(groupSummary, { exact: true }).waitFor()
     assert.equal(await chat.locator(".bot-execution-issue").count(), 0, "recovered review has no error banner")
@@ -671,7 +674,7 @@ async function main() {
     assert.ok(!JSON.stringify(budgetReplies).includes("Foreground execution budget"))
     assert.ok(!JSON.stringify(budgetReplies).includes("bot-foreground-continuation"))
     assert.equal(mainCalls("LIVE_BUDGET").length, 8)
-    await page.getByRole("button", { name: "已交办到招乎群 · 产品协作群", exact: true }).click()
+    await openImGroup()
     const visible = await page.locator(".bots-conversation").innerText()
     assert.ok(!visible.includes("执行遇到问题"), "budget handoff is not a user-facing error")
     assert.ok(!visible.includes("Foreground execution budget"))
@@ -809,7 +812,7 @@ async function main() {
     await idle()
     if (process.env.BOT_FEEDBACK_ONLY === "1") { assert.deepEqual(errors, []); passed = true; return }
     await page.getByText("私人助手", { exact: true }).first().click()
-    await selectGroup("App 群聊", "LIVE_TO_APP 请交办到这个 App 群。")
+    await selectAppGroup("LIVE_TO_APP 请交办到这个 App 群。")
     await send()
     await idle()
     await page.getByRole("button", { name: "已发送到 App 群 · 产品协作群", exact: true }).waitFor()
@@ -841,7 +844,7 @@ async function main() {
     }
     // Rejection before admission: retained payload and its real ellipsis/trash controls.
     await mode("reject")
-    await selectGroup("招乎群聊", "LIVE_DELETE 保留后删除这条草稿。")
+    await selectAppGroup("LIVE_DELETE 保留后删除这条草稿。")
     await composer().evaluate((element) => {
       const data = new DataTransfer()
       data.items.add(new File(["本地隔离测试附件"], "brief.md", { type: "text/markdown" }))

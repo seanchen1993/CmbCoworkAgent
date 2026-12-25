@@ -328,10 +328,10 @@ export function botImBrowserScope(
   return executorId === botId ? audience : `${audience}--${executorId}`
 }
 
-/** Metadata for selecting a destination, never its conversation history. */
+/** Private-chat group references only select App groups this Bot belongs to. */
 export interface BotGroupTarget {
   id: string
-  source: "app" | "zhaohu"
+  source: "app"
   name: string
   description: string
   available: boolean

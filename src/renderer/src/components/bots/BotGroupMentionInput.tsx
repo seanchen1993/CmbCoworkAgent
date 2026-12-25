@@ -298,12 +298,15 @@ function BotMentionInput<M extends Mention>({
     before.text?.endsWith(text.slice(candidateQuery.start, candidateQuery.end)) ? candidateQuery : null
   const queryKey = query ? `${query.start}:${query.end}:${query.query}` : null
   const open = query !== null && queryKey !== dismissed && (!privateChat?.filesOnly || !!privateChat.files.length)
-  type Candidate = { key: string; id: string | null; name: string; bot?: BotDefinition; groupId?: string; file?: AtFileSuggestion; source?: "app" | "zhaohu"; description?: string; available?: boolean }
+  type Candidate = { key: string; id: string | null; name: string; bot?: BotDefinition; groupId?: string; file?: AtFileSuggestion; description?: string; available?: boolean }
   const identities: Candidate[] = [
     ...(!privateChat ? [{ key: "all", id: null, name: "所有人" }] : []),
     ...members.filter((bot) => !bot.archived && !bot.deleting)
       .map((bot) => ({ key: `bot:${bot.id}`, id: bot.id, name: bot.name, bot })),
-    ...(privateChat?.groups ?? []).map((group) => ({ key: `group:${group.source ?? "app"}:${group.id}`, id: null, groupId: group.id, name: group.name, source: group.source ?? "app", description: group.description, available: group.available }))
+    ...(privateChat?.groups ?? [])
+      .filter(group => (group.source ?? "app") === "app")
+      .map(group => ({ key: `group:app:${group.id}`, id: null, groupId: group.id, name: group.name,
+        description: group.description, available: group.available }))
   ]
   const candidates: Candidate[] = [
     ...identities.filter((item) => !query?.query || item.name.toLocaleLowerCase().includes(query.query.toLocaleLowerCase())),
@@ -328,7 +331,7 @@ function BotMentionInput<M extends Mention>({
       .focus()
       .insertContentAt({ from: end - (query.end - query.start), to: end }, [
         { type: "groupMention", attrs: candidate.groupId
-          ? { kind: "group", groupId: candidate.groupId, groupSource: candidate.source, label: candidate.name }
+          ? { kind: "group", groupId: candidate.groupId, groupSource: "app", label: candidate.name }
           : { botId: candidate.id, label: candidate.name } },
         { type: "text", text: " " }
       ])
@@ -577,7 +580,7 @@ function BotMentionInput<M extends Mention>({
                 <span>{candidate.name}</span>
                 {candidate.description && <small>{candidate.available === false ? "离线 · " : ""}{candidate.description}</small>}
               </span>
-              <small>{candidate.file ? "文件" : candidate.groupId ? candidate.source === "zhaohu" ? "招乎群聊" : "App 群聊" : "Bot"}</small>
+              <small>{candidate.file ? "文件" : candidate.groupId ? "App 群聊" : "Bot"}</small>
             </button>
           ))}
         </div>

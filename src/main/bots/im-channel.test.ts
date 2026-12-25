@@ -5844,49 +5844,32 @@ describe("Zhaohu member mentions", () => {
     expect(shared).toEqual({ type: "text", content: "手动分享" })
   })
 
-  it.each(["group", "private"])("keeps a public @ and its Markdown together from %s, without changing the final reply", async kind => {
+  it("keeps the current group's public @ and Markdown together on the final reply", async () => {
     const body = "## 发布清单\n\n| 模块 | 结果 |\n| --- | --- |\n| 登录 | 通过 |"
-    const here = kind === "group"
     let receipt: unknown, queuedDuringSelection: unknown
-    let destination = ""
     const f = fixture(async (task, host, signal) => {
-      if (!here && task.mockSource) return { state: "completed", result: "群内收到" }
-      if (here) {
-        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
-        const tool = createBotSetReplyMentionsTool(task, () => host, signal)
-        expect(tool.name).toBe("bot_set_reply_mentions")
-        const result = await tool.invoke({ mentionMemberRefs: refs })
-        receipt = JSON.parse(String(result))
-        queuedDuringSelection = f.db.exec("SELECT id FROM bot_im_outbox")[0].values
-        return { state: "completed", result: body }
-      }
-      const send = createBotGroupMessageTool(task, () => host, signal, () => {})
-      const args = { content: body, mentionMemberRefs: refs,
-        groupId: destination, groupSource: "zhaohu" as const, mentionText: "请核对 **发布项**" }
-      const call = { type: "tool_call" as const, name: send.name, id: "post", args }
-      await send.invoke(call)
-      await send.invoke(call)
-      return { state: "completed", result: "正常答复" }
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+      expect(tool.name).toBe("bot_set_reply_mentions")
+      const result = await tool.invoke({ mentionMemberRefs: refs })
+      receipt = JSON.parse(String(result))
+      queuedDuringSelection = f.db.exec("SELECT id FROM bot_im_outbox")[0].values
+      return { state: "completed", result: body }
     })
     enable(f.client)
     f.client.supportsMarkdownReplies.mockReturnValue(true)
     const group = await f.binding()
-    destination = scoped(group)
-    if (here) await f.service.receive(f.event(group, "native-at", "请通知群成员"))
-    else f.host.send({ botId: f.bot.id, requestId: "private-native", message: "请发送到群里" })
+    await f.service.receive(f.event(group, "native-at", "请通知群成员"))
     const wire = () => f.client.submitReply.mock.calls.map(([r]) => r)
-    await eventually(() => wire().length >= (here ? 2 : 3))
+    await eventually(() => wire().length >= 2)
     expect(wire().map(r => r.message)).toEqual([
-      { type: "text", content: here ? "发布清单" : "请核对 发布项", mentionMemberRefs: refs },
-      { type: "markdown", content: here ? body : "来自「IM Bot」的交办：\n" + body },
-      ...(!here ? [{ type: "markdown", content: "群内收到" }] : [])
+      { type: "text", content: "发布清单", mentionMemberRefs: refs },
+      { type: "markdown", content: body }
     ])
     expect(wire().every(r => r.conversationKey === group.conversationKey)).toBe(true)
-    if (here) {
-      expect(receipt).toMatchObject({ kind: "bot-reply-mentions", state: "configured", count: 2 })
-      expect(queuedDuringSelection).toEqual([])
-      expect(f.db.exec("SELECT delivery_kind FROM bot_im_outbox")[0].values).toEqual([["final"]])
-    }
+    expect(receipt).toMatchObject({ kind: "bot-reply-mentions", state: "configured", count: 2 })
+    expect(queuedDuringSelection).toEqual([])
+    expect(f.db.exec("SELECT delivery_kind FROM bot_im_outbox")[0].values).toEqual([["final"]])
     expect(f.errors).toEqual([])
   })
 
@@ -5922,7 +5905,7 @@ describe("Zhaohu member mentions", () => {
       expect(() => host.setReplyMentions(task.id, undefined, true)).toThrow("发信人")
       await host.searchGroupMembers(task.id, undefined, "王宁", 0)
       expect(() => host.setReplyMentions(task.id, [refs[0], refs[0]])).toThrow("重复")
-      expect(() => host.publishGroupMessage(task.id, "legacy", "不应即时发群", undefined, "zhaohu", refs)).toThrow("本轮回复")
+      expect(() => host.publishGroupMessage(task.id, "legacy", "不应即时发群", undefined, "zhaohu")).toThrow("对应的招乎群")
       host.setReplyMentions(task.id, refs)
       if (mode === "failed") return { state: "failed", error: "模型出错" }
       host.setReplyMentions(task.id, mode === "clear" ? [] : [refs[1]])
@@ -6720,20 +6703,22 @@ describe("Zhaohu member mentions", () => {
     ])
   })
 
-  it("requires a supported Zhaohu member selection and a bounded public lead", async () => {
+  it("rejects private mentions even with the gateway enabled and the exact binding ID", async () => {
     const f = fixture(async (task, host, signal) => {
       const tool = createBotGroupMessageTool(task, () => host, signal, () => {})
-      const args = { groupId: group, groupSource: "zhaohu" as const, content: "正文", mentionText: "导语" }
-      const reply = await tool.invoke({ type: "tool_call", id: "missing", name: tool.name, args })
-      expect(reply.status).toBe("error")
-      expect(() => host.publishGroupMessage(task.id, "bad", "正文", group, "app", refs, "导语")).toThrow("仅招乎群")
-      expect(() => host.publishGroupMessage(task.id, "bad", "正文", group, "zhaohu", refs, "a".repeat(241))).toThrow("提醒内容")
+      const args = { groupId: group, groupSource: "zhaohu", content: "正文", mentionText: "导语", mentionMemberRefs: refs }
+      await expect(tool.invoke({ type: "tool_call", id: "old", name: tool.name, args })).rejects.toThrow()
+      await expect(host.searchGroupMembers(task.id, group, "王宁", 0)).rejects.toThrow("当前招乎群")
+      await expect(host.searchGroupMembers(task.id, undefined, "王宁", 0)).rejects.toThrow("当前招乎群")
+      expect(() => host.setReplyMentions(task.id, refs)).toThrow("当前招乎群")
+      expect(() => host.setReplyMentions(task.id, undefined, true)).toThrow("当前招乎群")
       return { state: "completed", result: "没有发送" }
     })
-    enable(f.client)
+    const dir = enable(f.client)
     const group = scoped(await f.binding())
     f.host.send({ botId: f.bot.id, requestId: "check-arguments", message: "确认范围" })
     await eventually(() => f.calls.length === 1 && f.store.getTask(f.calls[0].id).state === "completed")
+    expect(dir.searchGroupMembers).not.toHaveBeenCalled()
     expect(f.client.submitReply).not.toHaveBeenCalled()
     expect(f.errors).toEqual([])
   })
@@ -6777,41 +6762,31 @@ describe("Zhaohu member mentions", () => {
     expect(cards[0].idempotencyKey === cards[1].idempotencyKey).toBe(failure === "reconnect")
   })
 
-  it.each(["group","private"])("searches and sends through scoped tools from %s without a second directed delivery", async kind => {
-    let destination = "", other = ""
+  it("queries and mentions only in the original group with multiple active bindings", async () => {
+    let other = ""
     const posted: unknown[] = []
     const f = fixture(async (task, host, signal) => {
-      if (kind === "private" && task.mockSource) return { state: "completed", result: "群内处理完毕" }
-      const here = kind === "group"
-      const search = createGroupMemberSearchTool(task, () => host, signal, here)
-      const lookup = await search.invoke({ keyword: "王宁", ...(here ? {} : { groupId: destination }) })
+      const search = createGroupMemberSearchTool(task, () => host, signal)
+      await expect(search.invoke({ keyword: "王宁", groupId: other })).rejects.toThrow()
+      await expect(host.searchGroupMembers(task.id, other, "", 0)).rejects.toThrow("当前招乎群")
+      expect(() => host.publishGroupMessage(task.id, "other", "消息", other, "zhaohu")).toThrow("对应的招乎群")
+      const lookup = await search.invoke({ keyword: "王宁" })
       expect(JSON.parse(String(lookup)).members).toEqual(members)
-      if (here) {
-        await expect(host.searchGroupMembers(task.id, other, "", 0)).rejects.toThrow("当前招乎群")
-        expect(() => host.publishGroupMessage(task.id, "other", "消息", other, "zhaohu", refs)).toThrow("当前招乎群")
-      }
-      const publish = here
-        ? () => createBotSetReplyMentionsTool(task, () => host, signal).invoke({ mentionMemberRefs: [refs[1]] })
-        : () => createBotGroupMessageTool(task, () => host, signal, () => {}).invoke({
-            type: "tool_call", id: "send", name: "bot_send_message",
-            args: { content: "请核对", mentionMemberRefs: [refs[1]], groupId: destination, groupSource: "zhaohu" }
-          })
-      for (let i = 0; i < 2; i++) posted.push(await publish())
-      return { state: "completed", result: here ? "请核对" : "已提交提醒" }
+      const publish = createBotSetReplyMentionsTool(task, () => host, signal)
+      for (let i = 0; i < 2; i++) posted.push(await publish.invoke({ mentionMemberRefs: [refs[1]] }))
+      return { state: "completed", result: "请核对" }
     })
     const dir = enable(f.client)
     f.client.supportsMarkdownReplies.mockReturnValue(true)
     const group = await f.binding()
-    destination = scoped(group)
     other = scoped(await f.binding())
-    if (kind === "group") await f.service.receive(f.event(group, "mention", "请提醒王宁"))
-    else f.host.send({ botId: f.bot.id, requestId: "private-mention", message: "请在群里提醒王宁" })
+    await f.service.receive(f.event(group, "mention", "请提醒王宁"))
     await eventually(() => posted.length === 2 && f.client.submitReply.mock.calls.some(([r]) => !!r.message.mentionMemberRefs))
     expect(dir.searchGroupMembers).toHaveBeenCalledExactlyOnceWith(group.id, group.version, "王宁", 0)
     const marked = f.client.submitReply.mock.calls.map(([r]) => r).filter(r => r.message.mentionMemberRefs)
     expect(marked).toHaveLength(1)
     expect(marked[0]).toMatchObject({ conversationKey: group.conversationKey,
-      message: { type: "text", content: kind === "group" ? "请核对" : "来自「IM Bot」的交办：\n请核对", mentionMemberRefs: [refs[1]] } })
+      message: { type: "text", content: "请核对", mentionMemberRefs: [refs[1]] } })
     expect(f.calls.filter(task => task.mockSource)).toHaveLength(1)
     expect(f.errors).toEqual([])
   })
@@ -7672,108 +7647,40 @@ describe("desktop messages to a Zhaohu group", () => {
   })
 })
 
-describe("private Bot handoff to a Zhaohu group", () => {
-  it("uses the target Bot's existing group thread, only forwards the brief, and delivers replies to that group", async () => {
-    let groupId = "",
-      receipt: any,
-      repeated: any
+describe("App groups and Zhaohu conversations stay separate", () => {
+  it.each(["own", "other"])("blocks private handoffs to the %s Bot's active IM group but keeps App groups", async owner => {
+    let groupId = "", appId = "", checked = false
     const f = fixture(async (task, host) => {
-      if (!task.mockSource && task.message === "@小群 private request with unrelated secrets") {
-        const targets = host.groupTargets(task.id)
-        expect(targets.some((item) => item.source === "zhaohu" && item.id === groupId)).toBe(true)
-        receipt = host.publishGroupMessage(
-          task.id,
-          "handoff-call",
-          "请沿用群内讨论，整理评审要点",
-          groupId,
-          "zhaohu"
-        )
-        repeated = host.publishGroupMessage(
-          task.id,
-          "handoff-call",
-          "请沿用群内讨论，整理评审要点",
-          groupId,
-          "zhaohu"
-        )
-        expect(() =>
-          host.publishGroupMessage(task.id, "handoff-call", "different", groupId, "zhaohu")
-        ).toThrow("另一条")
-        return { state: "completed", result: "已交办，请查看目标群" }
-      }
-      host.initializeMockThread(task)
-      return { state: "completed", result: `群内结果:${task.message}` }
+      const targets = host.groupTargets(task.id)
+      expect(targets).toMatchObject([{ id: appId, source: "app" }])
+      expect(() => host.publishGroupMessage(task.id, "legacy", "private", groupId, "zhaohu")).toThrow("对应的招乎群")
+      expect(() => host.publishGroupMessage(task.id, "no-source", "private", groupId)).toThrow("群聊不存在")
+      expect(() => host.publishGroupMessage(task.id, "alias", "private", appId, "zhaohu")).toThrow("对应的招乎群")
+      checked = true
+      return { state: "completed", result: "请进入对应的招乎群。" }
     })
     const binding = await f.binding()
     groupId = botImScopeId("realm", "owner", binding.id)
-    await f.service.receive(f.event(binding, "previous-group-context", "群内约定：周五评审"))
-    await eventually(() =>
-      f.calls.some((task) => task.mockSource && f.store.getTask(task.id).state === "completed")
-    )
-    const originalThread = f.calls.find((task) => task.mockSource)!.threadId
-    const sourceBot = f.store.create({
-      name: "私人助手",
-      instructions: "Help",
-      color: "#123456",
-      modelRef: null
-    })
-    // Include the picker's structured selection at admission, before the model
-    // calls its handoff tool. Publishing the tool directly misses queue bugs.
-    const sourceTask = f.host.send({
-      botId: sourceBot.id,
-      requestId: "private-handoff",
-      message: "@小群 private request with unrelated secrets",
-      mentions: [
-        { start: 0, end: 3, kind: "group", groupSource: "zhaohu", groupId, label: "小群" }
-      ]
-    })
-    expect(sourceTask.origin).toMatchObject({
-      kind: "user",
-      mentions: [{ groupSource: "zhaohu", groupId }]
-    })
-    await eventually(() =>
-      Boolean(receipt && f.calls.some((task) => task.id === receipt.targetTaskId))
-    )
-    await eventually(() =>
-      f.client.submitReply.mock.calls.some(([reply]) =>
-        reply.message.content.includes("群内结果:来自")
-      )
-    )
-    expect(repeated).toEqual(receipt)
-    const target = f.calls.find((task) => task.id === receipt.targetTaskId)!
-    expect(target.botId).toBe(f.bot.id)
-    expect(target.threadId).toBe(originalThread)
-    expect(target.threadId).not.toBe(f.bot.threadId)
-    expect(target.message).toBe("来自「私人助手」的交办：\n请沿用群内讨论，整理评审要点")
-    expect(target.mockSource).toMatchObject({
-      transport: "im",
-      bindingId: groupId,
-      audienceKey: `im:${groupId}`,
-      desktopMessageId: receipt.messageId
-    })
-    expect(target.mockSource?.eventId).toBeUndefined()
-    expect(botMemoryContext(target)).toMatchObject({ groupId })
-    const forwarded = f.client.submitReply.mock.calls
-      .map(([reply]) => reply)
-      .filter((reply) => reply.message.content.includes("来自「私人助手」"))
-    expect(forwarded.length).toBe(2) // one handoff + one result, no duplicate for the retry
-    expect(forwarded.every((reply) => reply.conversationKey === binding.conversationKey)).toBe(true)
-    expect(forwarded.every((reply) => !reply.message.content.includes("secrets"))).toBe(true)
-    expect(
-      f.host
-        .imConversationHistory(f.bot.id, groupId)
-        .items.some((item) => item.text.startsWith("来自「私人助手」"))
-    ).toBe(true)
+    const peer = f.store.create({ name: "私人助手", instructions: "Help", color: "#123456", modelRef: null })
+    const botId = owner === "own" ? f.bot.id : peer.id
+    appId = f.store.saveGroup({ name: "小群", memberIds: [f.bot.id, peer.id] }).id
+    expect(() => f.host.send({
+      botId, requestId: "old-draft", message: "@小群 private",
+      mentions: [{ start: 0, end: 3, kind: "group", groupSource: "zhaohu", groupId, label: "小群" }]
+    })).toThrow("移除招乎群引用")
+    f.host.send({ botId, requestId: "private-handoff", message: "请发到招乎群" })
+    await eventually(() => checked)
+    expect(f.calls).toHaveLength(1)
+    expect(f.store.groupMessages(appId)).toEqual([])
+    expect(f.db.exec("SELECT COUNT(*) FROM bot_im_handoffs")[0].values).toEqual([[0]])
+    expect(f.db.exec("SELECT COUNT(*) FROM bot_im_outbox")[0].values).toEqual([[0]])
+    expect(f.client.submitReply).not.toHaveBeenCalled()
     expect(f.errors).toEqual([])
   })
 
-  it("keeps same-Bot handoffs and subsequent independent work in the target group", async () => {
-    let groupId = "",
-      work: any
+  it("keeps a direct group message and subsequent independent work in that group", async () => {
+    let work: any
     const f = fixture(async (task, host) => {
-      if (!task.mockSource) {
-        host.publishGroupMessage(task.id, "same-bot", "请单独整理清单", groupId, "zhaohu")
-        return { state: "completed", result: "已交办" }
-      }
       host.initializeMockThread(task)
       if (!task.workId) {
         work = await host.createWork(
@@ -7789,12 +7696,8 @@ describe("private Bot handoff to a Zhaohu group", () => {
       return { state: "completed", result: "整理完成" }
     })
     const binding = await f.binding()
-    groupId = botImScopeId("realm", "owner", binding.id)
-    f.host.send({
-      botId: f.bot.id,
-      requestId: "same-bot",
-      message: "交给群处理"
-    })
+    const groupId = botImScopeId("realm", "owner", binding.id)
+    f.host.sendImConversation(f.bot.id, groupId, "same-bot", "请单独整理清单")
     await eventually(() => Boolean(work))
     expect(work.work.source.bindingId).toBe(groupId)
     expect(work.work.audienceKey).toBe(`im:${groupId}`)
@@ -7803,21 +7706,18 @@ describe("private Bot handoff to a Zhaohu group", () => {
     expect(f.calls.find((task) => task.workId === work.work.id)?.mockSource?.bindingId).toBe(
       groupId
     )
-    const sender = f.calls.find(t => !t.mockSource && !t.workId)!
     const groupTurn = f.calls.find(t => t.mockSource?.desktopMessageId && !t.workId)!
-    expect(botTraceForTask(groupTurn)).toMatchObject({ botChannel: "zhaohu_group", botParentTaskId: sender.id })
+    expect(botTraceForTask(groupTurn)).toMatchObject({ botChannel: "zhaohu_group" })
     expect(botTraceForTask(work.task)).toMatchObject({ botChannel: "zhaohu_group", botParentTaskId: groupTurn.id, botWorkId: work.work.id })
     expect(f.errors).toEqual([])
   })
 
-  it("fences queued handoffs after revocation and rejects copied receipts in another thread", async () => {
+  it("fences queued desktop messages after revocation and rejects copied receipts in another thread", async () => {
     let groupId = "",
       targetId = ""
     const f = fixture(async (task, host) => {
-      if (task.mockSource) throw new Error("A revoked handoff must not execute")
-      const receipt = host.publishGroupMessage(task.id, "race", "queued brief", groupId, "zhaohu")
-      if (!("targetTaskId" in receipt) || typeof receipt.targetTaskId !== "string")
-        throw new Error("Expected a Zhaohu handoff receipt")
+      if (task.mockSource) throw new Error("A revoked message must not execute")
+      const receipt = f.store.sendImConversation(task.botId, groupId, "race", "queued brief")
       targetId = receipt.targetTaskId
       const target = f.store.getTask(targetId)
       const source = target.mockSource
@@ -7846,44 +7746,6 @@ describe("private Bot handoff to a Zhaohu group", () => {
     expect(f.errors).toEqual([])
   })
 
-  it("rejects offline, revoked and cross-context destinations without creating a task or receipt", async () => {
-    let groupId = "",
-      checked = false
-    const f = fixture(async (task, host) => {
-      if (!task.mockSource) {
-        host.setImOnline(f.bot.id, groupId, false)
-        expect(() =>
-          host.publishGroupMessage(task.id, "offline", "brief", groupId, "zhaohu")
-        ).toThrow("离线")
-        host.setImOnline(f.bot.id, groupId, true)
-        const route = host.imGateway.binding(groupId)!
-        host.registerImBinding(route.realm, route.principal, {
-          ...route.binding,
-          state: "revoked",
-          version: 2
-        })
-        expect(() =>
-          host.publishGroupMessage(task.id, "revoked", "brief", groupId, "zhaohu")
-        ).toThrow("解绑")
-        checked = true
-      }
-      return { state: "completed", result: "done" }
-    })
-    const binding = await f.binding()
-    groupId = botImScopeId("realm", "owner", binding.id)
-    f.host.send({
-      botId: f.bot.id,
-      requestId: "blocked-handoff",
-      message: "交办"
-    })
-    await eventually(() => checked)
-    expect(f.calls.filter((task) => task.mockSource)).toHaveLength(0)
-    const query = f.db.prepare("SELECT COUNT(*) AS n FROM bot_im_handoffs")
-    query.step()
-    expect(query.getAsObject().n).toBe(0)
-    query.free()
-    expect(f.errors).toEqual([])
-  })
 })
 
 it("orders a Bot retry, interactive card and ordinary text notice for one audience across both desktop databases", async () => {
