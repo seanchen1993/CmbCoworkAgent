@@ -37,6 +37,7 @@ interface ActiveWorkspaceWatcher {
   // by normalized path, while renderer guards still compare the event path
   // against the thread's persisted workspacePath.
   threadPaths: Map<string, string>
+  eventCount: number
   pendingRelativePaths: Set<string>
   forceFullRescan: boolean
   flushChain: Promise<void>
@@ -528,6 +529,9 @@ function scheduleFileUpdate(entry: ActiveWorkspaceWatcher, workspaceKey: string)
     workspaceKey,
     setTimeout(() => {
       debounceTimers.delete(workspaceKey)
+      const events = entry.eventCount
+      entry.eventCount = 0
+      const started = performance.now()
       const relativePaths = [...entry.pendingRelativePaths]
       const forceFullRescan = entry.forceFullRescan
       entry.pendingRelativePaths.clear()
@@ -545,6 +549,17 @@ function scheduleFileUpdate(entry: ActiveWorkspaceWatcher, workspaceKey: string)
             forceFullRescan
           )
           if (!update || activeWatchersByPath.get(workspaceKey) !== entry) return
+          const elapsedMs = Math.round(performance.now() - started)
+          if (events >= 32 || elapsedMs >= 500 || update.kind === "rescan") {
+            console.info("[WorkspaceWatcher] batch", {
+              events,
+              threads: entry.threadPaths.size,
+              kind: update.kind,
+              changes:
+                update.kind === "patch" ? update.upserts.length + update.deletes.length : null,
+              elapsedMs
+            })
+          }
           notifyRenderer(entry.threadPaths, workspaceKey, "file", update)
         })
         .catch((error) => {
@@ -614,9 +629,7 @@ function handleWorkspaceWatcherEvent(
     }
   }
 
-  console.debug(
-    `[WorkspaceWatcher] ${eventType}: ${filename} in ${entry.workspacePath}`
-  )
+  entry.eventCount += 1
   if (!relativePath) {
     requestFullRescan(entry)
   } else if (relativePath.split("/").some((part) => part === "." || part === "..")) {
@@ -705,6 +718,7 @@ export async function startWatching(
       threadPaths,
       pendingRelativePaths: new Set(),
       forceFullRescan: false,
+      eventCount: 0,
       flushChain: Promise.resolve(),
       knownDirectories: new Set()
     }
@@ -839,7 +853,17 @@ function notifyRenderer(
   const windows = BrowserWindow.getAllWindows()
 
   for (const win of windows) {
-    win.webContents.send("workspace:files-changed", payload)
+    sendWatcherEvent(win, "workspace:files-changed", payload)
+  }
+}
+
+// A window can disappear during broadcast. A failed delivery must not trigger
+// a full rescan or prevent delivery to the remaining windows.
+function sendWatcherEvent(win: BrowserWindow, channel: string, payload: unknown): void {
+  try {
+    win.webContents.send(channel, payload)
+  } catch {
+    console.warn("[WorkspaceWatcher] delivery failed", channel)
   }
 }
 
@@ -856,7 +880,7 @@ function notifyWorkspaceHooksChanged(threadPaths: ReadonlyMap<string, string>): 
 
   for (const win of windows) {
     for (const [threadId, workspacePath] of threadPaths) {
-      win.webContents.send("hooks:workspace:changed", {
+      sendWatcherEvent(win, "hooks:workspace:changed", {
         threadId,
         workspacePath
       })

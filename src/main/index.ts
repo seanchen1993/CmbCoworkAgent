@@ -62,9 +62,10 @@ import {
   isTrustedRendererUrl,
   resolveTrustedRendererUrl
 } from "./main-log-forwarding"
+import { monitorMainWindow, logWindowMetrics } from "./window-health"
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
-import { createNativeClosePrompt } from "./native-close-prompt"
+import { createNativeClosePrompt, deliverClosePrompt } from "./native-close-prompt"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -755,19 +756,15 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
   closeToTrayPromptTimer = setTimeout(() => {
     if (closeToTrayPromptRequestId === requestId) {
       console.warn("[Main] Close-to-tray prompt timed out")
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-        const event: CloseToTrayPromptEvent = {
-          type: "dismiss",
-          requestId,
-          reason: "timeout"
-        }
-        mainWindow.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
-      }
-      clearCloseToTrayPromptState()
-      requestNativeWindowCloseChoice(window)
+      logWindowMetrics(window, "close-timeout")
+      const event: CloseToTrayPromptEvent = { type: "dismiss", requestId, reason: "timeout" }
+      deliverClosePrompt(
+        event.type,
+        () => window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event),
+        () => requestNativeWindowCloseChoice(window)
+      )
     }
   }, CLOSE_TO_TRAY_PROMPT_TIMEOUT_MS)
-  window.focus()
   const event: CloseToTrayPromptEvent = {
     type: "open",
     requestId,
@@ -776,7 +773,14 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
     canMinimizeToTray: trayAvailable,
     rememberChoiceAllowed: closeToTrayPromptRememberChoiceAllowed
   }
-  window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+  deliverClosePrompt(
+    event.type,
+    () => {
+      window.focus()
+      window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+    },
+    () => requestNativeWindowCloseChoice(window)
+  )
 }
 
 function createWindow(): void {
@@ -802,6 +806,7 @@ function createWindow(): void {
     ) // 自动隐藏菜单栏
   })
 
+  monitorMainWindow(mainWindow)
   mainWindow.on("ready-to-show", () => {
     mainWindow?.show()
     applyMacDockIcon()
@@ -820,6 +825,7 @@ function createWindow(): void {
     mainWindowUnresponsive = true
     mainLogForwardingGate.disableForLifecycle()
     console.warn("[Main] BrowserWindow became unresponsive")
+    if (mainWindow) logWindowMetrics(mainWindow, "unresponsive")
   })
 
   /** One recovery per window: see the render-process-gone handler below. */

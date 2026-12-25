@@ -200,10 +200,8 @@ import {
   classifyAgentStreamDelivery,
   resolveAgentStreamRequestChannel
 } from "../shared/agent-stream-channel"
-import {
-  normalizeWorkspaceFilesChangedPayload,
-  type WorkspaceFilesChangedPayload
-} from "../shared/workspace-files-changed"
+import type { WorkspaceFilesChangedPayload } from "../shared/workspace-files-changed"
+import { deliverWorkspaceChange } from "./workspace-change"
 import type {
   WorkspaceFileScanOpenResult,
   WorkspaceFileScanPageResult
@@ -2338,8 +2336,7 @@ const api = {
     // Listen for file changes in the workspace
     onFilesChanged: (callback: (data: WorkspaceFilesChangedPayload) => void): (() => void) => {
       const handler = (_: unknown, data: unknown): void => {
-        const payload = normalizeWorkspaceFilesChangedPayload(data)
-        if (payload) callback(payload)
+        void deliverWorkspaceChange(data, callback)
       }
       ipcRenderer.on("workspace:files-changed", handler)
       // Return cleanup function
