@@ -2,6 +2,7 @@ import { convertToOpenAITool } from "@langchain/core/utils/function_calling"
 import { afterEach, expect, it, vi } from "vitest"
 import { recentDecisions } from "../../decision/policy"
 import { decisionCheckSchema } from "../../decision/check"
+import { decisionToolSchema } from "../../decision/questions"
 import { mockDecisionTurn } from "../../decision/test-fixtures"
 import { createDecisionCheckTool } from "./decision-check-tool"
 
@@ -12,7 +13,7 @@ const questions = [
     name: "category",
     type: "choice",
     instructions: "Classify",
-    choices: [{ value: false }, { value: "false" }]
+    choices: [{ value: "approve" }, { value: "block" }]
   },
   {
     name: "quality",
@@ -31,6 +32,8 @@ afterEach(() => {
 it("shows the model how to pass input and provides a valid example", () => {
   const definition = convertToOpenAITool(createDecisionCheckTool()).function
   expect(definition.description).toContain("plain string")
+  expect(definition.description).toContain("zero-based")
+  expect(definition.description).toContain("input_too_large")
   expect(definition.parameters).toMatchObject({
     properties: {
       input: { description: expect.stringContaining("array") },
@@ -38,7 +41,7 @@ it("shows the model how to pass input and provides a valid example", () => {
     }
   })
   const example = definition.description?.split("Example: ")[1]
-  expect(decisionCheckSchema.parse(JSON.parse(example!)).input).toEqual(expect.any(String))
+  expect(decisionToolSchema.parse(JSON.parse(example!)).input).toEqual(expect.any(String))
 })
 
 it("explains how to correct a single message before calling the service", async () => {
@@ -53,13 +56,14 @@ it("explains how to correct a single message before calling the service", async 
   )
   expect(send).not.toHaveBeenCalled()
   for (const input of [message.content, [message]]) {
-    expect(decisionCheckSchema.safeParse({ ...args, input }).success).toBe(true)
+    expect(decisionToolSchema.safeParse({ ...args, input }).success).toBe(true)
   }
 })
 
 it("validates supported Decisions questions without timeout or vendor overrides", () => {
-  const valid = (fields: object) => decisionCheckSchema.safeParse({ ...input, ...fields }).success
-  expect(valid({ questions: Array(400).fill(predicate) })).toBe(true)
+  const valid = (fields: object) => decisionToolSchema.safeParse({ ...input, ...fields }).success
+  const unnamed = { type: "predicate", instructions: "Valid?" }
+  expect(valid({ questions: Array(400).fill(unnamed) })).toBe(true)
   expect(
     valid({ input: [{ role: "user", content: [{ type: "input_json", data: { a: 1 } }] }] })
   ).toBe(true)
@@ -69,8 +73,8 @@ it("validates supported Decisions questions without timeout or vendor overrides"
     { input: " " },
     { questions: [] },
     { input: [{ role: "user", content: [{ type: "input_image", image_url: "x" }] }] },
-    { questions: Array(401).fill(predicate) },
-    { questions: [{ ...questions[1], choices: [{ value: true }, { value: true }] }] },
+    { questions: Array(401).fill(unnamed) },
+    { questions: [{ ...questions[1], choices: [{ value: "a" }, { value: "a" }] }] },
     { questions: [{ ...questions[2], levels: Array(11).fill({ label: "A" }) }] },
     { questions: [{ ...predicate, name: "a".repeat(65) }] },
     { timeoutMs: 200 },
@@ -79,8 +83,38 @@ it("validates supported Decisions questions without timeout or vendor overrides"
     expect(valid(fields)).toBe(false)
 })
 
+it("keeps structured instructions and boolean choices available to hooks only", () => {
+  const structured = [{ type: "input_text", text: "Classify" }]
+  for (const question of [
+    { ...predicate, instructions: structured },
+    { ...questions[1], choices: [{ value: true }, { value: false }] }
+  ]) {
+    const args = { input: "test", questions: [question] }
+    expect(decisionCheckSchema.safeParse(args).success).toBe(true)
+    expect(decisionToolSchema.safeParse(args).success).toBe(false)
+  }
+})
+
+it("reports invalid fields and names before calling the decision service", async () => {
+  mockDecisionTurn()
+  const send = vi.fn()
+  vi.stubGlobal("fetch", send)
+  const tool = createDecisionCheckTool()
+  const invoke = (fields: object) =>
+    tool.invoke({ type: "tool_call", name: tool.name, args: { ...input, ...fields } })
+  await expect(invoke({ cool: true })).rejects.toThrow(/cool.*input, questions/)
+  await expect(invoke({ questions: [{ ...predicate, cool: true }] })).rejects.toThrow(
+    /cool.*instructions.*type/
+  )
+  await expect(invoke({ questions: [predicate, predicate] })).rejects.toThrow(
+    /unique name[\s\S]*questions\[1\]\.name/
+  )
+  await expect(invoke({ questions: [{ ...predicate, name: " " }] })).rejects.toThrow(/non-blank/)
+  expect(send).not.toHaveBeenCalled()
+})
+
 it.each(["active", "shadow", "off"] as const)(
-  "returns ordered answers and safe telemetry in %s",
+  "returns only ordered answers and keeps telemetry internal in %s",
   async (mode) => {
     mockDecisionTurn(mode)
     const answers = [
@@ -88,11 +122,11 @@ it.each(["active", "shadow", "off"] as const)(
       {
         type: "choice",
         name: "category",
-        choice: false,
+        choice: "approve",
         confidence: 0.8,
         probabilities: [
-          { value: false, probability: 0.9 },
-          { value: "false", probability: 0.1 }
+          { value: "approve", probability: 0.9 },
+          { value: "block", probability: 0.1 }
         ]
       },
       {
@@ -106,15 +140,14 @@ it.each(["active", "shadow", "off"] as const)(
         ]
       }
     ]
-    const send = vi.fn().mockResolvedValue(Response.json({ model: "flash", answers }))
+    const usage = { total_tokens: 783 }
+    const send = vi.fn().mockResolvedValue(Response.json({ model: "flash", answers, usage }))
     vi.stubGlobal("fetch", send)
     const tool = createDecisionCheckTool()
     expect(tool.name).toBe("decision_check")
-    expect(JSON.parse(await tool.invoke(decisionCheckSchema.parse(input)))).toEqual({
+    expect(JSON.parse(await tool.invoke(decisionToolSchema.parse(input)))).toEqual({
       ok: true,
-      model: "flash",
-      answers,
-      latencyMs: expect.any(Number)
+      answers
     })
     expect(JSON.parse(send.mock.calls[0][1].body)).toMatchObject(input)
     const event = recentDecisions().at(-1)
@@ -123,11 +156,22 @@ it.each(["active", "shadow", "off"] as const)(
   }
 )
 
+it("returns only the failure reason and marks subsequent skipped requests", async () => {
+  mockDecisionTurn()
+  const send = vi.fn().mockResolvedValue(new Response("", { status: 429 }))
+  vi.stubGlobal("fetch", send)
+  const tool = createDecisionCheckTool()
+  const ask = async () => JSON.parse(await tool.invoke(decisionToolSchema.parse(input)))
+  expect(await ask()).toEqual({ ok: false, reason: "http_429" })
+  expect(await ask()).toEqual({ ok: false, reason: "http_429", skipped: true })
+  expect(send).toHaveBeenCalledOnce()
+})
+
 it("returns disabled when only hooks are enabled", async () => {
   mockDecisionTurn().features.tool = false
   const send = vi.fn()
   vi.stubGlobal("fetch", send)
-  const result = await createDecisionCheckTool().invoke(decisionCheckSchema.parse(input))
+  const result = await createDecisionCheckTool().invoke(decisionToolSchema.parse(input))
   expect(JSON.parse(result)).toMatchObject({ ok: false, reason: "disabled" })
   expect(send).not.toHaveBeenCalled()
 })

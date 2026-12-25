@@ -31,40 +31,80 @@ const inputHint =
   'Use a non-empty string or an array of user messages. Wrap a single message like [{"role":"user","content":"..."}].'
 export const inputSchema = z.union([text, messages], { error: inputHint }).describe(inputHint)
 
-const common = {
-  name: z.string().max(64).optional(),
-  instructions: content.describe("State the criterion to evaluate, preferably as a plain string.")
-}
-const description = z.string().optional()
-const choices = z
-  .array(
-    z.strictObject({
-      value: z.union([z.string(), z.boolean()]),
-      description
-    })
-  )
-  .min(2)
-  .max(255)
-  .refine((items) => new Set(items.map((c) => c.value)).size === items.length)
-  .describe("Provide 2–255 options with distinct values.")
-const question = z.discriminatedUnion("type", [
-  z.strictObject({ ...common, type: z.literal("predicate") }),
-  z.strictObject({ ...common, type: z.literal("choice"), choices }),
-  z.strictObject({
-    ...common,
-    type: z.literal("score"),
-    levels: z
-      .array(z.strictObject({ label: z.string(), description }))
-      .min(2)
-      .max(10)
-      .describe("List 2–10 rating levels from lowest to highest.")
+function strictFields<T extends z.ZodRawShape>(shape: T) {
+  return z.strictObject(shape, {
+    error: (issue) =>
+      issue.code === "unrecognized_keys"
+        ? `Unknown field(s) ${issue.keys.join(", ")}. Allowed fields: ${Object.keys(shape).join(", ")}.`
+        : undefined
   })
-])
+}
 
-export const questionsSchema = z
-  .array(question)
-  .min(1)
-  .max(400)
-  .describe("Ask 1–400 questions about the same input in one call.")
+function buildQuestions(target: "api" | "tool") {
+  const tool = target === "tool"
+  const common = {
+    name: tool
+      ? z.string().max(64).regex(/\S/, "Use a non-blank name or omit it.").optional()
+      : z.string().max(64).optional(),
+    instructions: tool
+      ? z
+          .string({ error: "Use a plain string for the criterion." })
+          .regex(/\S/, "State a non-empty criterion.")
+          .describe("State the criterion to evaluate.")
+      : content
+  }
+  const description = z.string().optional()
+  const choices = z
+    .array(
+      strictFields({
+        value: tool
+          ? z.string({ error: "Use a string value. For yes/no questions use predicate." })
+          : z.union([z.string(), z.boolean()]),
+        description
+      })
+    )
+    .min(2)
+    .max(255)
+    .refine((items) => new Set(items.map((c) => c.value)).size === items.length, {
+      message: "Use distinct values for all choices."
+    })
+    .describe("Provide 2–255 mutually exclusive options. Describe when each applies.")
+  const question = z.discriminatedUnion("type", [
+    strictFields({ ...common, type: z.literal("predicate") }),
+    strictFields({ ...common, type: z.literal("choice"), choices }),
+    strictFields({
+      ...common,
+      type: z.literal("score"),
+      levels: z
+        .array(strictFields({ label: z.string(), description }))
+        .min(2)
+        .max(10)
+        .describe("List 2–10 levels from lowest to highest. Describe each level's criteria.")
+    })
+  ])
+  return z.array(question).min(1).max(400)
+}
+
+export const questionsSchema = buildQuestions("api")
+export const decisionToolSchema = strictFields({
+  input: inputSchema,
+  questions: buildQuestions("tool")
+    .superRefine((items, ctx) => {
+      const names = new Set<string>()
+      items.forEach(({ name }, index) => {
+        if (name === undefined) return
+        if (names.has(name)) {
+          ctx.addIssue({
+            code: "custom",
+            path: [index, "name"],
+            message: "Use a unique name for each question or omit it."
+          })
+        }
+        names.add(name)
+      })
+    })
+    .describe("Ask 1–400 questions about the same input. Prefer unique names for multiple items.")
+})
+
 export type Questions = z.infer<typeof questionsSchema>
 export type DecisionInput = z.infer<typeof inputSchema>

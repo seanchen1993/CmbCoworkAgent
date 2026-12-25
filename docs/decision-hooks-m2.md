@@ -112,15 +112,19 @@ result = decide(
 )
 ```
 
-`questions` 接受 1 到 400 个问题。每项需提供 `type` 和 `instructions`。可选的 `name` 最长 64 个字符。答案按问题顺序返回，未命名时 `name` 为 `null`。
+`questions` 接受 1 到 400 个问题。每项需提供 `type` 和 `instructions`。可选的 `name` 最长 64 个字符。答案按问题顺序返回，未命名时 `name` 为 `null`。一次提交多个问题时，建议分别命名。
 
 | 问题类型 | 需要的附加字段 | 结果 |
 | --- | --- | --- |
 | `predicate` | 无 | `probability` 为肯定答案的概率 |
-| `choice` | `choices` 含 2 到 255 个选项，每项有唯一的字符串或布尔值 `value` 和可选的 `description` | `choice`、`confidence`、`probabilities` |
+| `choice` | `choices` 含 2 到 255 个选项，每项有唯一的字符串 `value` 和可选的 `description`。Python 还支持布尔值 | `choice`、`confidence`、`probabilities` |
 | `score` | `levels` 含 2 到 10 个等级，每项有 `label` 和可选的 `description` | `score` 为从 0 开始的等级下标的概率加权平均值，另有 `confidence`、`probabilities` |
 
-成功时返回 `ok: true`、`model`、`answers`、`latencyMs` 和服务提供的 `usage`。单个答案可能为 `refusal`，读取具体字段前请检查答案类型。请求体上限为 1 MiB，问题数组紧凑序列化后上限为 128000 个字符。Python 本地通信的 1 MiB 限制还包括调用封装。宿主不会静默裁剪主动提交的输入。
+智能体工具要求 `instructions` 为非空字符串，填写的 `name` 不能全为空白或重复。Python 还支持用文本和 JSON 分片数组提供 `instructions`。建议用 `description` 说明每个选项的适用条件或相邻等级的区别。
+
+智能体工具成功时只返回 `ok: true` 和 `answers`。Python 还会收到 `model`、`latencyMs` 和服务提供的 `usage`。单个答案可能为 `refusal`，读取具体字段前请检查答案类型。
+
+请求体上限为 1 MiB，问题数组紧凑序列化后上限为 128000 个字符。Python 本地通信的 1 MiB 限制还包括调用封装。宿主不会静默裁剪主动提交的输入。
 
 ## 超时和失败处理
 
@@ -128,6 +132,6 @@ result = decide(
 
 失败时读取 `ok: false` 和 `reason`。未启用功能返回 `disabled`，没有可用模型或不属于支持的任务返回 `unconfigured`。参数错误、输入过大、调用取消、本地桥接不可用分别返回 `invalid_input`、`input_too_large`、`cancelled`、`bridge_unavailable`。
 
-遇到 HTTP 401、403、404、429、5xx、网络错误、模型超时或响应结构异常时，本轮后续调用跳过，返回原始错误码（如 `http_429`、`network_error`、`timeout`、`invalid_response`）、`skipped: true` 和 `latencyMs: 0`。下一轮重新尝试。已启用的本地异常规则继续按当前模式运行。钩子自身被取消不会停用其他调用。
+遇到 HTTP 401、403、404、429、5xx、网络错误、模型超时或响应结构异常时，本轮后续调用跳过，返回原始错误码（如 `http_429`、`network_error`、`timeout`、`invalid_response`）和 `skipped: true`。Python 还会收到 `latencyMs: 0`。下一轮重新尝试。已启用的本地异常规则继续按当前模式运行。钩子自身被取消不会停用其他调用。
 
 宿主日志记录输入规模、耗时和状态。钩子的标准输出和错误输出可能进入日志，请勿打印源码或凭据。
