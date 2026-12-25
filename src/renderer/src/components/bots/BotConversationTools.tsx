@@ -133,7 +133,7 @@ export function BotConversationTools({
   schedulesReadOnly?: boolean
   allowReplies?: boolean
   onOpenBot?(botId: string): void
-  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(groupId: string): void
   groups?: readonly BotGroupTarget[]
   tasks: BotTask[]
   bots: BotDefinition[]
@@ -369,7 +369,7 @@ export function BotConversationTools({
         const label = <BotMentionLabel mention={mention} bot={peer} />
         const open =
           mentionedGroup && onOpenGroup
-            ? () => onOpenGroup(mentionedGroup.id, mentionedGroup.source)
+            ? () => onOpenGroup(mentionedGroup.id)
             : peer && onOpenBot
               ? () => onOpenBot(peer.id)
               : undefined
@@ -635,10 +635,10 @@ export function BotConversationTools({
           </div>
         )
       const groupReceipt = botGroupReceipt(tool, result)
-      if (groupReceipt && !groupId && !imConversationId) {
+      if (groupReceipt?.source === "app" && !groupId && !imConversationId) {
         const destination = groups.find(item => item.id === groupReceipt.groupId && item.source === groupReceipt.source)
         if (destination && onOpenGroup)
-          return <button type="button" className="bot-exchange-link" onClick={() => onOpenGroup(destination.id, destination.source)}>
+          return <button type="button" className="bot-exchange-link" onClick={() => onOpenGroup(destination.id)}>
             <span>已发送到 App 群 · {destination.name}</span>
             <ChevronRight size={14} />
           </button>

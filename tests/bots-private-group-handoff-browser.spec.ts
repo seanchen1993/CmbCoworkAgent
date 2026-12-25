@@ -193,7 +193,7 @@ state.render();`
     })
     await page.getByRole("button", { name: "已发送到 App 群 · 产品协作群" }).click()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.opened), [
-      ["app-room", "app"]
+      ["app-room"]
     ])
     assert.equal(await editor.locator(".bot-mention-source").innerText(), "App")
     await page.screenshot({

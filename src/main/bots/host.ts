@@ -1,3 +1,4 @@
+import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import { canReadBotFeatures } from "./mock-runtime-policy"
@@ -3700,22 +3701,7 @@ export class LocalBotHost {
       (!this.store.hasDirectUserRequest(taskId) && !this.store.profileContinuationRequest(taskId))
     )
       throw new BotError("CONFLICT", "请从私人主对话选择交办群聊")
-    const bot = this.getBot(task.botId)
-    const bots = new Map(
-      this.store
-        .listBots()
-        .filter((item) => item.hostId === bot.hostId && !item.archived && !item.deleting)
-        .map((item) => [item.id, item])
-    )
-    return this.store.groups()
-      .filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
-      .map(group => ({
-        id: group.id,
-        source: "app" as const,
-        name: group.name,
-        description: group.memberIds.map(id => bots.get(id)?.name).filter(Boolean).join("、"),
-        available: true
-      }))
+    return privateAppGroupTargets(this.getBot(task.botId), this.store.groups(), this.store.listBots())
   }
 
   private checkGroupMentions(refs: string[]) {

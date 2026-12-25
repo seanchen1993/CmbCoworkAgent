@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
-import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
+import { canonicalBotMessageInput, privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
 import type { BotMessageMention } from "../../shared/bots/contracts"
 import { botImScopeId } from "./im-gateway-store"
@@ -72,6 +72,19 @@ describe("private Bot selected mention persistence", () => {
     f.store.im.setOnline(f.peer.id, id, true)
     return id
   }
+  it("selects only local App memberships for the private picker and model", () => {
+    const { bot, peer, other } = fixture()
+    const group = { id: "app", hostId: bot.hostId, name: "产品群", memberIds: [bot.id, peer.id], version: 1 }
+    const targets = privateAppGroupTargets(bot, [
+      group,
+      { ...group, id: "remote", hostId: "other" },
+      { ...group, id: "deleting", deleting: true },
+      { ...group, id: "non-member", memberIds: [peer.id, other.id] }
+    ], [bot, peer, other])
+    expect(targets).toEqual([{
+      id: "app", source: "app", name: group.name, description: [bot.name, peer.name].join("、"), available: true
+    }])
+  })
   it("rejects a saved IM chip even when the Bot belongs to an App group with the same name", () => {
     const f = fixture()
     const groupId = imGroup(f)

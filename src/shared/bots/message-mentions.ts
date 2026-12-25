@@ -1,5 +1,27 @@
-import { BotError, type BotMessageMention } from "./contracts"
+import { BotError, type BotDefinition, type BotGroup, type BotMessageMention } from "./contracts"
+import type { BotGroupTarget } from "./im-channel"
 import { parseBotInputFileIds } from "./input-files"
+
+/** The private @ picker and bot_list_groups must expose the same App memberships. */
+export function privateAppGroupTargets(
+  bot: Pick<BotDefinition, "id" | "hostId">,
+  groups: readonly BotGroup[],
+  bots: readonly BotDefinition[]
+): BotGroupTarget[] {
+  const allowed = groups.filter(group =>
+    !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
+  if (!allowed.length) return []
+  const names = new Map(bots
+    .filter(peer => peer.hostId === bot.hostId && !peer.archived && !peer.deleting)
+    .map(peer => [peer.id, peer.name]))
+  return allowed.map(group => ({
+    id: group.id,
+    source: "app",
+    name: group.name,
+    description: group.memberIds.map(id => names.get(id)).filter(Boolean).join("、"),
+    available: true
+  }))
+}
 
 /** Validate selected identities against exact text, never infer identity from an @name. */
 export function parseBotMessageMentions(

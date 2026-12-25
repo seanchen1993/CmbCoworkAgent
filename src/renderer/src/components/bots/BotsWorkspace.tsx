@@ -2739,10 +2739,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             <BoardBotConversation key={selectedProjectId} embedded client={client}
               destination={{ kind: "project", projectId: selectedProjectId }}
               onOpenBot={openPrivateMain}
-              onOpenGroup={(id, source) => {
-                if (source === "zhaohu") openImConversation(id)
-                else updateView({ groupId: id, selectedId: null, groupDetailTab: "details", destination: null })
-              }}
+              onOpenGroup={id => updateView({ groupId: id, selectedId: null, groupDetailTab: "details", destination: null })}
               onOpenWork={destination => updateView({ destination })}
               onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",
                 boardProjectId: selectedProjectId, boardProjectTab: "overview", destination: null })} />
@@ -2849,10 +2846,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   onOpenBot={openPrivateMain}
                   groups={snapshot?.groups ?? []}
                   imGroups={snapshot?.imConversations ?? []}
-                  onOpenGroup={(id, source) => {
-                    if (source === "zhaohu") openImConversation(id)
-                    else updateView({ groupId: id, selectedId: null, groupDetailTab: "details" })
-                  }}
+                  onOpenGroup={id => updateView({ groupId: id, selectedId: null, groupDetailTab: "details" })}
                   bots={snapshot?.bots ?? []}
                   schedules={snapshot?.schedules ?? []}
                   tasks={tasks}

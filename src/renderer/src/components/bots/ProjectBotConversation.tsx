@@ -42,7 +42,7 @@ export function ProjectBotConversation({
   hideProjectHeader?: boolean
   onOpenWork(id: string): void
   onOpenBot?(id: string): void
-  onOpenGroup?(id: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(id: string): void
   onSettings?(): void
   onBound(): void
 }) {

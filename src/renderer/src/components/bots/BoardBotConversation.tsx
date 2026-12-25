@@ -18,7 +18,7 @@ export function BoardBotConversation({
   destination: BotConversationDestination
   onOpenWork(destination: BotConversationDestination): void
   onOpenBot?(botId: string): void
-  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(groupId: string): void
   onReturn?: () => void
   returnLabel?: string
   embedded?: boolean

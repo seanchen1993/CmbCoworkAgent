@@ -27,7 +27,8 @@ import {
   type BotSchedule,
   type BotTask
 } from "../../../../shared/bots/contracts"
-import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
+import type { BotImConversation } from "../../../../shared/bots/im-channel"
+import { privateAppGroupTargets } from "../../../../shared/bots/message-mentions"
 import { botWorkInputBlockedReason, canCompactBotWork, canReactToBotWork, supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
 import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -96,14 +97,12 @@ export function BotConversation({
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
   inChatMode?: boolean
   onOpenBot?(botId: string): void
-  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(groupId: string): void
 }) {
-  const mentionGroups = useMemo<BotGroupTarget[]>(() => {
-    const activeBots = new Map(bots.filter(peer => peer.hostId === bot.hostId && !peer.archived && !peer.deleting).map(peer => [peer.id,peer]))
-    return groups.filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
-      .map(group => ({ id: group.id, source: "app" as const, name: group.name, available: true,
-        description: group.memberIds.map(id => activeBots.get(id)?.name).filter(Boolean).join("、") }))
-  }, [groups, bots, bot.hostId, bot.id])
+  const mentionGroups = useMemo(
+    () => privateAppGroupTargets({ id: bot.id, hostId: bot.hostId }, groups, bots),
+    [groups, bots, bot.id, bot.hostId]
+  )
   const ordinaryGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
   const directGroup = Boolean(projectGroupBound || ordinaryGroup)
   const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
