@@ -1,4 +1,5 @@
 import { runDirect } from "./direct"
+import { enterFileTask, leaveFileTask } from "./lifecycle"
 import { TurnSnapshots } from "./trust"
 import { it, expect, vi, afterEach } from "vitest"
 import { join } from "node:path"
@@ -185,17 +186,23 @@ it.each([
   ["desktop", false, "none", false],
   ["desktop", true, "unelevated", false],
   ["desktop", true, "elevated", false],
-  ["bot", true, "none", false],
-  ["bot", true, "none", false, true]
+  ["bot", true, "none", true, false],
+  ["bot", false, "none", false, false],
+  ["bot", true, "unelevated", false, false],
+  ["bot", true, "elevated", false, false],
+  ["bot", true, "none", true, true],
+  ["bot", false, "none", false, true],
+  ["bot", true, "unelevated", false, true],
+  ["bot", true, "elevated", false, true]
 ] as const)(
-  "checks execution approval for %s yolo=%s sandbox=%s",
+  "checks execution approval for %s yolo=%s sandbox=%s auto=%s group=%s",
   async (source, yolo, mode, auto, group = false) => {
     vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
     const { sender } = setup()
     Object.defineProperty(process, "platform", { value: "win32" })
     f.yolo = yolo
     f.mode = mode
-    if (group) f.confirm.mockResolvedValueOnce({ response: 0 })
+    if (group && !auto) f.confirm.mockResolvedValueOnce({ response: 0 })
     const confirm = vi.fn(async () => false)
     const inputs = vi.fn(async () => [])
     f.send.mockResolvedValue({
@@ -228,11 +235,51 @@ it.each([
     expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
     expect(f.send).not.toHaveBeenCalled()
     expect(report).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(f.confirm).toHaveBeenCalledTimes(group ? 1 : 0)
-    if (group) expect(f.confirm.mock.calls[0][1]).toMatchObject({ message: expect.stringContaining("同事"), defaultId: 0 })
+    expect(f.confirm).toHaveBeenCalledTimes(group && !auto ? 1 : 0)
+    if (group && !auto)
+      expect(f.confirm.mock.calls[0][1]).toMatchObject({
+        message: expect.stringContaining("同事"),
+        defaultId: 0
+      })
     expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )
+it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async (setting) => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const { sender } = setup()
+  Object.defineProperty(process, "platform", { value: "win32" })
+  f.yolo = true
+  const inputs = vi.fn(async () => [])
+  const confirm = vi.fn(async () => false)
+  const progress = vi.fn()
+  expect(enterFileTask()).toBe(true)
+  let pending
+  try {
+    pending = executeTask(
+      { webContents: sender } as unknown as BrowserWindow,
+      { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
+      () => true,
+      {
+        direct: {
+          program: { title: "check", positions: [1], source: "pass" },
+          report: vi.fn(), progress, snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
+        },
+        source: "bot", confirm, scope: "test", signal: new AbortController().signal,
+        inputs, check: vi.fn()
+      }
+    )
+    expect(progress).toHaveBeenCalledWith("等待文件环境")
+    if (setting === "yolo") f.yolo = false
+    else f.mode = "elevated"
+  } finally {
+    leaveFileTask()
+  }
+  expect(await pending).toContain("已变化")
+  expect(confirm).not.toHaveBeenCalled()
+  expect(f.confirm).not.toHaveBeenCalled()
+  expect(inputs).not.toHaveBeenCalled()
+  expect(f.run).not.toHaveBeenCalled()
+})
 it("preserves the file picker and save choice under YOLO", async () => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const h = setup()

@@ -23,6 +23,7 @@ try {
   const mixed = process.argv.includes("--mixed")
   const route = process.argv.includes("--group") ? "group" : mixed ? "ordinary" : "private"
   const room = route === "group"
+  const yolo = !process.argv.includes("--confirm")
   const files = []
   let source, expected
   if (mixed) {
@@ -89,10 +90,10 @@ try {
   await withFormatSession(
     { route, tls, respond, onError: (e) => errors.push(e) },
     async ({ app, page, chat, editor, models, home }) => {
-      await page.evaluate(async () => {
+      await page.evaluate(async (enabled) => {
         await window.api.sandbox.setMode("none")
-        await window.api.sandbox.setYoloMode(true)
-      })
+        await window.api.sandbox.setYoloMode(enabled)
+      }, yolo)
       await page.evaluate(() => {
         globalThis.skillPopups = 0
         new MutationObserver(() => {
@@ -144,7 +145,10 @@ try {
         for (const name of ["确认发送", "执行脚本"]) {
           const button = page.getByRole("button", { name, exact: true }).first()
           if (await button.isVisible()) {
-            if (name === "执行脚本") approvals++
+            if (name === "执行脚本") {
+              assert.ok(!yolo, "Unexpected script approval in YOLO mode")
+              approvals++
+            }
             await button.click()
           }
         }
@@ -152,8 +156,8 @@ try {
       }
       if (errors.length) throw errors[0]
       assert.deepEqual(finished, new Set(models))
-      if (room) approvals = await app.evaluate(() => globalThis.groupApprovals)
-      assert.equal(approvals, route === "ordinary" ? 0 : models.length)
+      if (room) approvals += await app.evaluate(() => globalThis.groupApprovals ?? 0)
+      assert.equal(approvals, yolo ? 0 : models.length)
       if (!room) await page.getByText("FLOW_OK", { exact: true }).last().waitFor()
       assert.equal(await page.evaluate(() => globalThis.skillPopups), 0, "Unexpected skill toast")
       console.log(

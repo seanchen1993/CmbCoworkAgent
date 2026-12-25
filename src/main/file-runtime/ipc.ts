@@ -220,10 +220,9 @@ export async function executeTask(
   let stage = "验证任务授权"
   try {
     const owner = fileAccount()
-    // Only a local request can inherit desktop YOLO. A later preference
+    // Local desktop and Bot turns share YOLO. A later preference
     // change can revoke this grant, but never elevate a task already in flight.
     const canAutoApprove = () =>
-      (!turn || turn.source === "desktop") &&
       getYoloMode() === true &&
       (process.platform !== "win32" || getWindowsSandboxMode() === "none")
     const autoApproved = canAutoApprove()

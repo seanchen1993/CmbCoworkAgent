@@ -9850,7 +9850,7 @@ export function registerAgentHandlers(
           }
           // Never infer "no inputs" from a failed or partial document binding.
           // Local Bot turns use a stream shim. Only a live host-bound document grant
-          // can target the real chat window for per-script approval.
+          // can target the real chat window for file execution and any required approval.
           const localBotFiles = runExecutionContext.source === "bot" && inlineDocuments?.source === "bot" &&
             !!runExecutionContext.botDocumentQuestion && !!runExecutionContext.botInlineDocuments && !isActiveManagedRunSession(threadId)
           if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && (localBotFiles || !isManagedTransportWindow(window)) &&
