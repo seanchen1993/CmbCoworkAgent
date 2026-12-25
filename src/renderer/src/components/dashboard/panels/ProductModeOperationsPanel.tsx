@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { Check, Copy, FilePlus2, FileText, Send, PanelsTopLeft } from "lucide-react"
+import { Check, Copy, FilePlus2, FileText, Send, PanelsTopLeft, ListTodo } from "lucide-react"
 import type {
   LocalProductRequirementDetail,
   ProductRequirementDetail,
@@ -145,7 +145,7 @@ export function ProductModeOperationsPanel({
       )}
       <section className="space-y-3">
         <div className="text-sm font-semibold">需求产出</div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
           <Stat
             label="新建的需求个数"
             value={t.created}
@@ -176,6 +176,13 @@ export function ProductModeOperationsPanel({
             description="所选日期内至少成功绑定过一次的原型，按原型 ID 去重；同一需求可以绑定多个原型。解绑不抹除历史绑定。"
             icon={PanelsTopLeft}
             color="bg-violet-600"
+          />
+          <Stat
+            label="从需求空间 3.0 发起的需求个数"
+            value={data.spaceRequirementDetails.length}
+            description="所选日期内从需求空间 3.0 入口在应用内产生操作记录的需求数，与下方需求空间 3.0 明细总数一致。"
+            icon={ListTodo}
+            color="bg-indigo-500"
           />
         </div>
         <div className="flex items-center gap-1 text-[11px] text-muted-foreground">

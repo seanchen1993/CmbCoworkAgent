@@ -18,6 +18,9 @@ const LEANSTAR_GATEWAY_URL = import.meta.env.VITE_LEANSTAR_REVIEW_GATEWAY_URL?.t
 export type ProductRequirement = {
   id?: string | number
   code: string
+  epicCode?: string
+  digitalProduct?: { name?: string } | null
+  type?: string
   title: string
   status?: string
   priority?: string

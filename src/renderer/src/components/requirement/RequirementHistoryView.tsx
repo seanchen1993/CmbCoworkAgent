@@ -14,6 +14,7 @@ import {
   isRequirementGenerated,
   isRequirementPublished,
   type RequirementRecord,
+  type RequirementTimeSort,
   type RequirementUser
 } from "./requirement-data"
 import {
@@ -259,6 +260,8 @@ export function RequirementHistoryView({
   activeLocalRequirementId,
   activeSpaceRequirementId,
   initialLocalPage,
+  localSort,
+  onLocalSortChange,
   onActivateRequirement,
   pageSize,
   onPageSizeChange,
@@ -289,6 +292,8 @@ export function RequirementHistoryView({
   activeLocalRequirementId: string | null
   activeSpaceRequirementId: string | null
   initialLocalPage: number
+  localSort: RequirementTimeSort
+  onLocalSortChange: (sort: RequirementTimeSort) => void
   onActivateRequirement: (requirement: RequirementRecord, page: number) => void
   pageSize: number
   onPageSizeChange: (size: number) => void
@@ -402,9 +407,9 @@ export function RequirementHistoryView({
   return (
     <TooltipProvider delayDuration={180}>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-grid-subtle">
-        <div className="min-h-0 flex-1 overflow-hidden px-5 py-4 lg:px-7">
+        <div className="min-h-0 flex-1 overflow-hidden px-3 py-3 lg:px-4">
           <div className="mx-auto flex h-full min-h-0 w-full max-w-[2200px] flex-col">
-            <header className="mb-4 flex flex-wrap items-center gap-3">
+            <header className="mb-2 flex flex-wrap items-center gap-3">
               {sourceFilter === "space" && <div
                 className="flex h-9 items-center rounded-lg bg-background-interactive p-1"
                 aria-label="需求归属筛选"
@@ -490,12 +495,6 @@ export function RequirementHistoryView({
                   label="本地需求状态筛选"
                 />
               )}
-              {sourceFilter === "space" && (
-                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <Info className="size-3.5 shrink-0" aria-hidden />
-                  此处数据与「精益之星 → 交付规划 → 需求池」一致。
-                </span>
-              )}
               {sourceFilter === "local" && (
                 <div className="ml-auto flex items-center gap-2">
                   <Tooltip>
@@ -517,8 +516,14 @@ export function RequirementHistoryView({
                 </div>
               )}
             </header>
+            {sourceFilter === "space" && (
+              <div className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Info className="size-3.5 shrink-0" aria-hidden />
+                此处数据与「精益之星 → 交付规划 → 需求池」一致。
+              </div>
+            )}
             {sourceFilter === "local" && (
-              <div className="mb-3 flex items-center gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+              <div className="mb-2 flex items-center gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
                 <Info className="size-4 shrink-0" aria-hidden />
                 <span>此处仅展示从本页面创建的 PRD 需求，草稿需求（含已规范）请在左侧「需求会话 → 草稿创建」中查看。</span>
               </div>
@@ -528,7 +533,6 @@ export function RequirementHistoryView({
                 <RequirementSpaceList
                   requirements={requirements}
                   visibleItems={visibleRequirements}
-                  currentUser={currentUser}
                   query={deferredQuery}
                   statusFilterKey={selectedSpaceStatus}
                   loading={requirementSpaceLoading}
@@ -550,13 +554,14 @@ export function RequirementHistoryView({
                 <RequirementHistoryList
                   requirements={historyRequirements}
                   visibleItems={visibleRequirements}
-                  currentUser={currentUser}
                   query={deferredQuery}
                   sourceFilter={sourceFilter}
                   loading={false}
                   activeRequirementId={activeLocalRequirementId}
                   initialLocalPage={localPage}
                   onLocalPageChange={setLocalPage}
+                  localSort={localSort}
+                  onLocalSortChange={onLocalSortChange}
                   onActivate={onActivateRequirement}
                   pageSize={pageSize}
                   onPageSizeChange={onPageSizeChange}

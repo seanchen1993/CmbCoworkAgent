@@ -10,6 +10,7 @@ type RequirementStatusTagProps = {
   icon: LucideIcon
   activeDescription: string
   inactiveDescription: string
+  plain?: boolean
 }
 
 function RequirementStatusTag({
@@ -18,7 +19,8 @@ function RequirementStatusTag({
   activeLabel,
   icon: Icon,
   activeDescription,
-  inactiveDescription
+  inactiveDescription,
+  plain = false
 }: RequirementStatusTagProps): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -53,7 +55,8 @@ function RequirementStatusTag({
             "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[10px] font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring",
             active
               ? "bg-primary/10 text-[#b87536] dark:text-[#f5c58d]"
-              : "bg-muted text-muted-foreground/60"
+              : "bg-muted text-muted-foreground/60",
+            plain && "bg-transparent px-0"
           )}
         >
           <Icon className="size-3" strokeWidth={1.8} />
@@ -96,7 +99,8 @@ export function RequirementStatusTags({
   published,
   developmentStatus = "not-started",
   hideStandardizedAndPublished = false,
-  designPageTitles
+  designPageTitles,
+  asTableCells = false
 }: {
   standardized: boolean
   hasPrototype: boolean
@@ -105,6 +109,7 @@ export function RequirementStatusTags({
   developmentStatus?: "not-started" | "in-progress"
   hideStandardizedAndPublished?: boolean
   designPageTitles?: string[]
+  asTableCells?: boolean
 }): React.JSX.Element {
   const tags: Array<RequirementStatusTagProps & { hideForSpace?: boolean }> = [
     {
@@ -126,8 +131,7 @@ export function RequirementStatusTags({
       activeDescription: hasPrototype
         ? "这个需求特性已经有可查看的页面原型，可以用来确认页面样式和操作流程。"
         : "这个需求特性已经创建设计会话，可以返回会话继续沟通和完善原型。",
-      inactiveDescription:
-        "这个需求特性还没有跳转到设计模式创建会话"
+      inactiveDescription: "这个需求特性还没有跳转到设计模式创建会话"
     },
     {
       hideForSpace: true,
@@ -149,15 +153,45 @@ export function RequirementStatusTags({
     }
   ]
 
+  const designSourceTag = !!designPageTitles?.length && (
+    <RequirementStatusTag
+      active
+      plain={asTableCells}
+      activeLabel="来自设计"
+      inactiveLabel="来自设计"
+      icon={PanelsTopLeft}
+      activeDescription={designPageTitles.join(" · ")}
+      inactiveDescription=""
+    />
+  )
+  const visibleTags = tags.filter((tag) => !hideStandardizedAndPublished || !tag.hideForSpace)
+  if (asTableCells) {
+    return (
+      <>
+        {visibleTags.map((tag) => (
+          <td
+            key={tag.inactiveLabel}
+            className={cn(
+              hideStandardizedAndPublished && "sticky z-10 bg-background-elevated",
+              hideStandardizedAndPublished &&
+                (tag.icon === PanelsTopLeft ? "right-24 border-l" : "right-0")
+            )}
+          >
+            <RequirementStatusTag {...tag} plain />
+            {tag.icon === PanelsTopLeft && designSourceTag && (
+              <div className="mt-1">{designSourceTag}</div>
+            )}
+          </td>
+        ))}
+      </>
+    )
+  }
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-1.5" aria-label="需求状态">
-      {!!designPageTitles?.length && <RequirementStatusTag active activeLabel="来自设计" inactiveLabel="来自设计"
-        icon={PanelsTopLeft} activeDescription={designPageTitles.join(" · ")} inactiveDescription="" />}
-      {tags
-        .filter((tag) => !hideStandardizedAndPublished || !tag.hideForSpace)
-        .map((tag) => (
-          <RequirementStatusTag key={tag.inactiveLabel} {...tag} />
-        ))}
+      {designSourceTag}
+      {visibleTags.map((tag) => (
+        <RequirementStatusTag key={tag.inactiveLabel} {...tag} />
+      ))}
     </div>
   )
 }

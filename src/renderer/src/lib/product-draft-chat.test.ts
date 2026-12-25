@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { getAssignedRequirementSystem, normalizeRequirementSpaceManifest } from "../components/requirement/requirement-data"
+import { DEFAULT_REQUIREMENT_TIME_SORT, getAssignedRequirementSystem, normalizeRequirementSpaceManifest } from "../components/requirement/requirement-data"
 import { getDisplayThreadTitle } from "../../../shared/thread-search-scope"
 
 function expression(file: string, name: string): string {
@@ -85,8 +85,27 @@ describe("product draft chat", () => {
     expect(history).toContain('{sourceFilter === "local" && <RequirementSystemFilter />}')
     expect(history).toContain('setListSystemFilterId(systemId)')
     expect(history).toContain("草稿需求（含已规范）请在左侧「需求会话 → 草稿创建」中查看。")
-    expect(history).toMatch(/sourceFilter === "space" && \(\s*<span[^>]*>\s*<Info[^>]*\/>\s*此处数据与「精益之星 → 交付规划 → 需求池」一致。/)
+    expect(history).toMatch(/<\/header>\s*\{sourceFilter === "space" && \(\s*<div[^>]*>\s*<Info[^>]*\/>\s*此处数据与「精益之星 → 交付规划 → 需求池」一致。/)
     expect(history).toMatch(/sourceFilter === "space" && <div\s+className="[^"]+"\s+aria-label="需求归属筛选"/)
+  })
+
+  it("restores local requirement sorting with the existing selected page", () => {
+    const file = root + "requirement/RequirementEntryView.tsx"
+    const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+    const reader = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "readRequirementListSelection")!
+    const read = (value: string) => evaluate(`(${reader.getText(source)})()`, {
+      window: { sessionStorage: { getItem: () => value } },
+      REQUIREMENT_LIST_SELECTION_KEY: "requirement:list-selection",
+      DEFAULT_REQUIREMENT_TIME_SORT
+    })
+    const localSort = { field: "createdAt", direction: "asc" }
+    expect(read(JSON.stringify({ localId: "req", localPage: 3, localSort }))).toMatchObject({ localId: "req", localPage: 3, localSort })
+    expect(read(JSON.stringify({ localPage: 3 }))).toMatchObject({ localPage: 3, localSort: DEFAULT_REQUIREMENT_TIME_SORT })
+    expect(read("invalid")).toMatchObject({ localPage: 1, localSort: DEFAULT_REQUIREMENT_TIME_SORT })
+    const update = vi.fn()
+    const change = evaluate<(sort: typeof localSort) => void>(expression(file, "onLocalSortChange"), { setRequirementListSelection: update })
+    change(localSort)
+    expect(update.mock.calls[0][0]({ localPage: 3, localId: "req" })).toEqual({ localPage: 1, localId: "req", localSort })
   })
 
   it("shows a selected system or opens the existing system selector for an unassigned draft", () => {
