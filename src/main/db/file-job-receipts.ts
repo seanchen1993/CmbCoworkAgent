@@ -9,6 +9,9 @@ export interface FileJobReceiptOwner {
   threadId: string
   workspacePath: string | null
   incarnation: ThreadIncarnationSnapshot
+  kind?: "thread" | "bot" | "design" | "design-draft"
+  designSessionId?: string
+  draftId?: string
 }
 
 export interface PendingFileJob {
@@ -20,7 +23,9 @@ export interface PendingFileJob {
 export function fileJobReceiptScope(scope: FileJobScope, owner: FileJobReceiptOwner) {
   return createHash("sha256").update(JSON.stringify([
     owner.threadId, threadIncarnationKey(owner.incarnation), normalizeGitWorkspacePathKey(owner.workspacePath ?? ""),
-    ...(scope.kind === "bot" ? ["bot", scope.botId, scope.groupId ?? null, scope.workId ?? null] : ["thread"])
+    ...(scope.kind === "bot" ? ["bot", scope.botId, scope.groupId ?? null, scope.workId ?? null] :
+      scope.kind === "design" ? ["design", scope.designSessionId] :
+        scope.kind === "design-draft" ? ["design-draft", scope.draftId] : ["thread"])
   ])).digest("hex")
 }
 
@@ -34,6 +39,12 @@ export function initializeFileJobReceipts(db: NativeSqliteAdapter) {
     attempt INTEGER NOT NULL, accepted_at INTEGER NOT NULL
   )`)
   db.run("CREATE INDEX IF NOT EXISTS file_job_handoffs_thread ON file_job_handoffs(thread_id)")
+  // Older databases have only JSON ownership. Additive columns keep those rows readable
+  // while allowing new Design scopes to be indexed without rewriting existing receipts.
+  const columns = new Set((db.exec("PRAGMA table_info(file_job_pending)")[0]?.values ?? []).map(row => String(row[1])))
+  if (!columns.has("owner_kind")) db.run("ALTER TABLE file_job_pending ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'thread'")
+  const handoffColumns = new Set((db.exec("PRAGMA table_info(file_job_handoffs)")[0]?.values ?? []).map(row => String(row[1])))
+  if (!handoffColumns.has("owner_kind")) db.run("ALTER TABLE file_job_handoffs ADD COLUMN owner_kind TEXT NOT NULL DEFAULT 'thread'")
 }
 
 const retainedLimit = 32_768
@@ -43,9 +54,14 @@ export function beginPendingFileJob(db: NativeSqliteAdapter, job: PendingFileJob
   const { scope } = job
   const saved: FileJobScope = scope.kind === "bot"
     ? { kind: "bot", botId: scope.botId, groupId: scope.groupId, workId: scope.workId, threadId: scope.threadId }
-    : { kind: "thread", threadId: scope.threadId, workspacePath: scope.workspacePath }
+    : scope.kind === "thread"
+      ? { kind: "thread", threadId: scope.threadId, workspacePath: scope.workspacePath }
+      : scope.kind === "design"
+        ? { kind: "design", designSessionId: scope.designSessionId, workspacePath: scope.workspacePath }
+        : { kind: "design-draft", draftId: scope.draftId, workspacePath: scope.workspacePath }
   db.run("INSERT INTO file_job_pending(token,scope_json,owner_json) VALUES(?,?,?)",
     [job.token, JSON.stringify(saved), JSON.stringify(job.owner)])
+  db.run("UPDATE file_job_pending SET owner_kind=? WHERE token=?", [job.owner.kind ?? scope.kind, job.token])
 }
 
 export function hasPendingFileJob(db: NativeSqliteAdapter, token: string) {
@@ -56,6 +72,9 @@ export function registerPendingChatAsset(db: NativeSqliteAdapter, token: string,
   db.run("UPDATE file_job_pending SET assets=json_insert(assets,'$[#]',?) WHERE token=?", [assetId, token])
   if (db.getRowsModified() !== 1) throw new Error("附件作业已失效，请重新选择")
 }
+
+/** Design attachments use the same crash-safe receipt list, with a scope-specific cleanup owner. */
+export const registerPendingDesignAsset = registerPendingChatAsset
 
 /** Both legacy and durable handoffs consume rollback ownership in the acknowledgement transaction. */
 export function recordFileJobHandoffs(db: NativeSqliteAdapter, threadId: string, scope: string, tickets: FileJobTicket[], durable: boolean) {

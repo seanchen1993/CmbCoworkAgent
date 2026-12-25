@@ -20,7 +20,6 @@ interface DesignAttachmentMenuProps {
   onAssociateTemplate?: () => void
   templateDisabled?: boolean
   onPageAssets: () => void
-  onReferenceImage: () => void
   pageAssetsDisabled: boolean
   onUploadFile: () => void
   onImportPrototypeZip: () => void
@@ -56,7 +55,6 @@ export function DesignAttachmentMenu({
   templateDisabled,
   onUploadFile,
   onPageAssets,
-  onReferenceImage,
   pageAssetsDisabled,
   onImportPrototypeZip,
   onImportUrl,
@@ -72,19 +70,19 @@ export function DesignAttachmentMenu({
   return (
     <div
       role="group"
-      aria-label="上传文件与更多选择"
+      aria-label="附件与更多选择"
       style={{ display: "inline-flex", alignItems: "center" }}
     >
       <button
         type="button"
-        aria-label="上传文件"
-        title="附加文档，单次最多选 3 个文件"
+        aria-label="添加附件"
+        title="添加文档、图片或粘贴内容"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}
       >
         {attachmentLoading ? "⏳" : <Paperclip size={15} />}
-        上传文件
+        添加附件
       </button>
       <DropdownMenu modal={false} open={nativeMenuOpen} onOpenChange={setNativeMenuOpen}>
         <DropdownMenuTrigger asChild>
@@ -137,12 +135,6 @@ export function DesignAttachmentMenu({
               )}
             </>
           )}
-          <DropdownMenuItem
-            disabled={attachmentLoading}
-            onSelect={selectAfterClose(onReferenceImage)}
-          >
-            参考截图（视觉参考）
-          </DropdownMenuItem>
           {!onCanvasImages && (
             <>
               <DropdownMenuSeparator />

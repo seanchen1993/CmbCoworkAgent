@@ -943,7 +943,7 @@ try {
     const box = (await area.boundingBox())!
     assert.ok(Math.abs(box.x + box.width / 2 - center.x - center.width / 2) < 20)
     await area.fill("保持欢迎页输入")
-    await draft.getByRole("button", { name: "上传文件", exact: true }).click()
+    await draft.getByRole("button", { name: "添加附件", exact: true }).click()
     const file = draft.getByText("requirement.md", { exact: true })
     await file.waitFor()
     const draftHeader = page.locator("header").first()
@@ -976,7 +976,7 @@ try {
     const sessionId = "ds_browser"
     const input = page.locator("textarea").first()
     const send = page.getByRole("button", { name: "▶ 发送", exact: true })
-    const upload = page.getByRole("button", { name: "上传文件", exact: true })
+    const upload = page.getByRole("button", { name: "添加附件", exact: true })
     const screenshot = page.getByAltText("截图预览", { exact: true })
     await openRow(sessionId)
     assert.equal((await page.locator("header").first().locator(":scope > div").first().innerText()).trim(), "")
@@ -985,8 +985,7 @@ try {
     }, paths)
     const selectScreenshot = async (paths: string[]) => {
       await selectBatch(paths)
-      await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
-      await page.getByRole("menuitem", { name: "参考截图（视觉参考）", exact: true }).click()
+      await upload.click()
     }
     await input.waitFor()
     await selectScreenshot(["/workspace/delayed.png"])
@@ -1963,7 +1962,7 @@ try {
   await page.getByRole("button", { name: "更多上传选项", exact: true }).click()
   const attachmentMenu = page.getByRole("menu")
   await attachmentMenu.getByRole("menuitem", { name: "页面图片（插入 / 替换）", exact: true }).waitFor()
-  await attachmentMenu.getByRole("menuitem", { name: "参考截图（视觉参考）", exact: true }).waitFor()
+  assert.equal(await attachmentMenu.getByRole("menuitem", { name: "参考截图（视觉参考）", exact: true }).count(), 0)
   await attachmentMenu.getByRole("menuitem", { name: "关联页面模板", exact: true }).waitFor()
   await attachmentMenu.getByRole("menuitem", { name: "导入 Pixso 到新画布", exact: true }).waitFor()
   assert.equal(await attachmentMenu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
@@ -2927,7 +2926,7 @@ try {
 
   // Preserve the complete pending composer, not just its text, when adopting another webpage.
   const composer = page.locator(".design-composer-box")
-  await page.getByRole("button", { name: "上传文件", exact: true }).click()
+  await page.getByRole("button", { name: "添加附件", exact: true }).click()
   await composer.getByText("requirement.md", { exact: true }).waitFor()
   await composerMenu("从网页导入")
   await page.getByRole("button", { name: "添加为页面参考", exact: true }).click()
@@ -2939,7 +2938,7 @@ try {
   await page.getByRole("button", { name: "确认关联 (1 个文件)", exact: true }).click()
   const attachDraftScreenshot = async () => {
     await page.evaluate(() => { window.designAttachmentBatch = [{ filePath: "/workspace/draft.png", grant: "image-grant" }] })
-    await composerMenu("参考截图（视觉参考）")
+    await page.getByRole("button", { name: "添加附件", exact: true }).click()
     await composer.getByAltText("截图预览", { exact: true }).waitFor()
     await page.evaluate(() => { delete window.designAttachmentBatch })
   }

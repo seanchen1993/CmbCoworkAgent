@@ -1,0 +1,238 @@
+[
+  {
+    "id": "artboard", "type": "FRAME", "name": "Pixso 文本截断对照",
+    "x": 0, "y": 0, "width": 772, "height": 578,
+    "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1}}],
+    "children": [
+      {
+        "id": "mark", "type": "RECTANGLE", "name": "图标底色",
+        "x": 36, "y": 32, "width": 40, "height": 40,
+        "cornerRadius": 12,
+        "fills": [{"type": "SOLID", "color": {"r": 0, "g": 0.463, "b": 0.42}}]
+      },
+      {
+        "id": "dot-0", "type": "RECTANGLE", "name": "圆点",
+        "x": 45, "y": 50, "width": 5, "height": 5,
+        "cornerRadius": 2.5,
+        "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1}}]
+      },
+      {
+        "id": "dot-1", "type": "RECTANGLE", "name": "圆点",
+        "x": 54, "y": 50, "width": 5, "height": 5,
+        "cornerRadius": 2.5,
+        "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1}}]
+      },
+      {
+        "id": "dot-2", "type": "RECTANGLE", "name": "圆点",
+        "x": 63, "y": 50, "width": 5, "height": 5,
+        "cornerRadius": 2.5,
+        "fills": [{"type": "SOLID", "color": {"r": 1, "g": 1, "b": 1}}]
+      },
+      {
+        "id": "title", "type": "TEXT", "name": "标题",
+        "x": 90, "y": 32, "width": 500, "height": 40,
+        "characters": "Pixso 文本截断对照",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 26,
+        "lineHeight": {"unit": "PIXELS", "value": 40},
+        "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}]
+      },
+      {
+        "id": "spec", "type": "TEXT", "name": "文本规格",
+        "x": 482, "y": 41, "width": 265, "height": 22,
+        "characters": "360 px 宽  /  18 px 字号  /  28 px 行高",
+        "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+        "fontSize": 13,
+        "lineHeight": {"unit": "PIXELS", "value": 22},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "source-bg", "type": "RECTANGLE", "name": "原文背景",
+        "x": 36, "y": 94, "width": 700, "height": 88,
+        "cornerRadius": 12,
+        "fills": [{"type": "SOLID", "color": {"r": 0.945, "g": 0.965, "b": 0.973}}]
+      },
+      {
+        "id": "source-label", "type": "TEXT", "name": "原文标签",
+        "x": 56, "y": 112, "width": 54, "height": 26,
+        "characters": "原文",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 15,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0, "g": 0.463, "b": 0.42}}]
+      },
+      {
+        "id": "source", "type": "TEXT", "name": "完整原文",
+        "x": 116, "y": 112, "width": 596, "height": 52,
+        "characters": "本周的设计评审将讨论搜索结果页的筛选交互、列表信息层级和移动端适配方案，请提前查看原型并留下反馈。",
+        "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+        "fontSize": 16,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}]
+      },
+      {
+        "id": "clip-label", "type": "TEXT", "name": "仅裁剪",
+        "x": 40, "y": 217, "width": 304, "height": 26,
+        "characters": "仅裁剪",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 17,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "clip-field", "type": "TEXT", "name": "导出字段",
+        "x": 40, "y": 246, "width": 310, "height": 20,
+        "characters": "textAutoResize = NONE",
+        "fontName": {"family": "Inter", "style": "Regular"},
+        "fontSize": 13,
+        "lineHeight": {"unit": "PIXELS", "value": 20},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "clip-frame", "type": "FRAME", "name": "仅裁剪 · 显示区域",
+        "x": 376, "y": 228, "width": 360, "height": 28,
+        "clipsContent": true,
+        "fills": [],
+        "children": [
+          {
+            "id": "sample-clip", "type": "TEXT", "name": "仅裁剪 · 测试文字",
+            "x": 0, "y": 0, "width": 360, "height": 28,
+            "characters": "本周的设计评审将讨论搜索结果页的筛选交互、列表信息层级和移动端适配方案，请提前查看原型并留下反馈。",
+            "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+            "fontSize": 18,
+            "lineHeight": {"unit": "PIXELS", "value": 28},
+            "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}],
+            "textAutoResize": "NONE"
+          }
+        ]
+      },
+      {
+        "id": "divider-1", "type": "RECTANGLE", "name": "分隔线",
+        "x": 36, "y": 288, "width": 700, "height": 1,
+        "cornerRadius": 0,
+        "fills": [{"type": "SOLID", "color": {"r": 0.875, "g": 0.902, "b": 0.922}}]
+      },
+      {
+        "id": "truncate-label", "type": "TEXT", "name": "按文本框高度截断",
+        "x": 40, "y": 309, "width": 304, "height": 26,
+        "characters": "按文本框高度截断",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 17,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0, "g": 0.463, "b": 0.42}}]
+      },
+      {
+        "id": "truncate-field", "type": "TEXT", "name": "导出字段",
+        "x": 40, "y": 338, "width": 310, "height": 20,
+        "characters": "textAutoResize = TRUNCATE",
+        "fontName": {"family": "Inter", "style": "Regular"},
+        "fontSize": 13,
+        "lineHeight": {"unit": "PIXELS", "value": 20},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "truncate-frame", "type": "FRAME", "name": "按文本框高度截断 · 显示区域",
+        "x": 376, "y": 320, "width": 360, "height": 28,
+        "clipsContent": true,
+        "fills": [],
+        "children": [
+          {
+            "id": "sample-truncate", "type": "TEXT", "name": "按文本框高度截断 · 测试文字",
+            "x": 0, "y": 0, "width": 360, "height": 28,
+            "characters": "本周的设计评审将讨论搜索结果页的筛选交互、列表信息层级和移动端适配方案，请提前查看原型并留下反馈。",
+            "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+            "fontSize": 18,
+            "lineHeight": {"unit": "PIXELS", "value": 28},
+            "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}],
+            "textAutoResize": "TRUNCATE"
+          }
+        ]
+      },
+      {
+        "id": "divider-2", "type": "RECTANGLE", "name": "分隔线",
+        "x": 36, "y": 380, "width": 700, "height": 1,
+        "cornerRadius": 0,
+        "fills": [{"type": "SOLID", "color": {"r": 0.875, "g": 0.902, "b": 0.922}}]
+      },
+      {
+        "id": "one-label", "type": "TEXT", "name": "限制一行",
+        "x": 40, "y": 401, "width": 304, "height": 26,
+        "characters": "限制一行",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 17,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0, "g": 0.463, "b": 0.42}}]
+      },
+      {
+        "id": "one-field", "type": "TEXT", "name": "导出字段",
+        "x": 40, "y": 430, "width": 310, "height": 20,
+        "characters": "maxLines = 1",
+        "fontName": {"family": "Inter", "style": "Regular"},
+        "fontSize": 13,
+        "lineHeight": {"unit": "PIXELS", "value": 20},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "one-frame", "type": "FRAME", "name": "限制一行 · 显示区域",
+        "x": 376, "y": 412, "width": 360, "height": 28,
+        "clipsContent": false,
+        "fills": [],
+        "children": [
+          {
+            "id": "sample-one", "type": "TEXT", "name": "限制一行 · 测试文字",
+            "x": 0, "y": 0, "width": 360, "height": 28,
+            "characters": "本周的设计评审将讨论搜索结果页的筛选交互、列表信息层级和移动端适配方案，请提前查看原型并留下反馈。",
+            "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+            "fontSize": 18,
+            "lineHeight": {"unit": "PIXELS", "value": 28},
+            "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}],
+            "maxLines": 1
+          }
+        ]
+      },
+      {
+        "id": "divider-3", "type": "RECTANGLE", "name": "分隔线",
+        "x": 36, "y": 472, "width": 700, "height": 1,
+        "cornerRadius": 0,
+        "fills": [{"type": "SOLID", "color": {"r": 0.875, "g": 0.902, "b": 0.922}}]
+      },
+      {
+        "id": "two-label", "type": "TEXT", "name": "限制两行",
+        "x": 40, "y": 493, "width": 304, "height": 26,
+        "characters": "限制两行",
+        "fontName": {"family": "Noto Sans SC", "style": "Bold"},
+        "fontSize": 17,
+        "lineHeight": {"unit": "PIXELS", "value": 26},
+        "fills": [{"type": "SOLID", "color": {"r": 0, "g": 0.463, "b": 0.42}}]
+      },
+      {
+        "id": "two-field", "type": "TEXT", "name": "导出字段",
+        "x": 40, "y": 522, "width": 310, "height": 20,
+        "characters": "textTruncation = ENDING  /  maxLines = 2",
+        "fontName": {"family": "Inter", "style": "Regular"},
+        "fontSize": 13,
+        "lineHeight": {"unit": "PIXELS", "value": 20},
+        "fills": [{"type": "SOLID", "color": {"r": 0.314, "g": 0.376, "b": 0.475}}]
+      },
+      {
+        "id": "two-frame", "type": "FRAME", "name": "限制两行 · 显示区域",
+        "x": 376, "y": 490, "width": 360, "height": 56,
+        "clipsContent": false,
+        "fills": [],
+        "children": [
+          {
+            "id": "sample-two", "type": "TEXT", "name": "限制两行 · 测试文字",
+            "x": 0, "y": 0, "width": 360, "height": 56,
+            "characters": "本周的设计评审将讨论搜索结果页的筛选交互、列表信息层级和移动端适配方案，请提前查看原型并留下反馈。",
+            "fontName": {"family": "Noto Sans SC", "style": "Regular"},
+            "fontSize": 18,
+            "lineHeight": {"unit": "PIXELS", "value": 28},
+            "fills": [{"type": "SOLID", "color": {"r": 0.09, "g": 0.145, "b": 0.235}}],
+            "textTruncation": "ENDING",
+            "maxLines": 2
+          }
+        ]
+      }
+    ]
+  }
+]

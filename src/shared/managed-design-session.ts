@@ -135,8 +135,12 @@ export interface DesignRunRequest {
   canvasReferences?: {
     documents?: Array<{ filename: string; text: string; truncated?: boolean }>
     image?: { base64: string; mimeType: "image/webp" }
+    images?: Array<{ base64: string; mimeType: "image/webp" }>
   }
   modelId?: string
+  /** Main-process Design attachment references. Renderer never sends image bytes for ordinary attachments. */
+  attachmentImageIds?: string[]
+  imageDataList?: Array<{ base64: string; mimeType: string }>
   cleanUserMsg?: string
   isIteration?: boolean
   pageAssetIds?: string[]

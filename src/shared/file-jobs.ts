@@ -3,6 +3,8 @@ import type { FileAttachment } from "./file-attachment"
 export type FileJobScope = (
   | { kind: "thread"; threadId: string; workspacePath: string | null }
   | { kind: "bot"; botId: string; groupId?: string; workId?: string; threadId?: string }
+  | { kind: "design"; designSessionId: string; workspacePath: string | null }
+  | { kind: "design-draft"; draftId: string; workspacePath?: string | null }
 ) & {
   /** Optional observations for excerpt sizing only. Never grant access or identify a draft. */
   modelId?: string

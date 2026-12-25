@@ -1,0 +1,14 @@
+[
+  {
+    "id": "1:1",
+    "type": "TEXT",
+    "characters": "这是一段超过文本框宽度的文字，末尾会自动显示省略号。",
+    "textAutoResize": "TRUNCATE",
+    "width": 192,
+    "height": 24,
+    "fontSize": 16,
+    "lineHeight": { "unit": "PIXELS", "value": 24 },
+    "fontName": { "family": "Noto Sans SC", "style": "Regular" },
+    "fills": [{ "type": "SOLID", "color": { "r": 0, "g": 0, "b": 0 } }]
+  }
+]

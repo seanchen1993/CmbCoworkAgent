@@ -7,6 +7,7 @@ import { runSchemaMigration } from "../../db/schema-migration"
 import { DEFAULT_DESIGN_SESSION_SETTINGS } from "../../../shared/managed-design-session"
 import { resolveAgentOutputStyle } from "../../../shared/agent-output-style"
 import { invalidateDesignSessionAuthorizations } from "./session-authorizations"
+import { removeDesignAttachmentScope } from "./design-attachment-store"
 
 import type { CanvasBatchResult, CanvasSourceKind } from "../../../shared/design-canvas"
 import type { DesignUiPatch } from "../../../shared/design-ui-patch"
@@ -1264,6 +1265,7 @@ export class DesignSessionStore {
         ])
       this.pushGrants?.revokeCanvas(id, "canvas-deleted")
       invalidateDesignSessionAuthorizations(this.db, { kind: "design", id }, "session-deleted")
+      removeDesignAttachmentScope({ kind: "design", id })
       if (htmlWorkspace)
         this.db.run("INSERT OR IGNORE INTO design_html_cleanup_outbox VALUES (?, ?)", [
           id,

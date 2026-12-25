@@ -110,6 +110,7 @@ interface ActiveRun {
   snapshot?: DesignSessionSnapshot
   inputEdited?: boolean
   annotations?: DesignAnnotationHistoryEntry
+  composerSnapshot?: Pick<TabState, "inputValue" | "attachedImage" | "attachedFiles" | "attachedPageAssets" | "attachedCanvasImages" | "codeContext" | "selectedSkill">
 }
 
 export type DirectEditRuntime = Pick<
@@ -1483,6 +1484,15 @@ export class DesignRunManager {
       next.state.draftPreview = recoveredDraft
     }
     if (clearComposerOnStart) {
+      run.composerSnapshot = clone({
+        inputValue: next.state.inputValue,
+        attachedImage: next.state.attachedImage,
+        attachedFiles: next.state.attachedFiles,
+        attachedPageAssets: next.state.attachedPageAssets,
+        attachedCanvasImages: next.state.attachedCanvasImages,
+        codeContext: next.state.codeContext,
+        selectedSkill: next.state.selectedSkill
+      })
       next.state.inputValue = ""
       next.state.attachedImage = null
       next.state.attachedPageAssets = []
@@ -2068,6 +2078,11 @@ export class DesignRunManager {
           delete rollback.requirementOrigin
           if (run.inputEdited) delete rollback.inputValue
           Object.assign(state, rollback)
+        }
+        if (run.composerSnapshot) {
+          const composer: Partial<NonNullable<ActiveRun["composerSnapshot"]>> = clone(run.composerSnapshot)
+          if (run.inputEdited) delete composer.inputValue
+          Object.assign(state, composer)
         }
         state.draftPreview = draft ? { ...draft, status: "incomplete", phase: "sections" } : null
         state.generationState =

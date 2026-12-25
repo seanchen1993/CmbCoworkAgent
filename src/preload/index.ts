@@ -5584,12 +5584,16 @@ const api = {
       }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId, search, hash }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
+    transferDraftAttachments: (draftId: string, sessionId: string): Promise<{ success: boolean; error?: string }> =>
+      ipcRenderer.invoke("design:transfer-draft-attachments", { draftId, sessionId }),
+    readAttachmentImage: (sessionId: string, attachmentId: string): Promise<{ base64: string; mimeType: string }> =>
+      ipcRenderer.invoke("design:read-attachment-image", { sessionId, attachmentId }),
     syncContextFiles: (params: {
       workspacePath?: string
       expectedWorkspaceRevision?: number
       designSessionId?: string
       kind: "attachments" | "code"
-      files: Array<{ filename: string; sourcePath?: string; content?: string }>
+      files: Array<{ filename: string; sourcePath?: string; attachmentId?: string; attachmentScope?: "design" | "design-draft"; content?: string }>
     }): Promise<{
       success: boolean
       dirPath?: string
@@ -5704,7 +5708,8 @@ const api = {
       artifactId?: string,
       sourceArtifactPath?: string,
       designSessionId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ): (() => void) => {
       const channel = `design:stream:${sessionId}`
       const handler = (
@@ -5743,7 +5748,8 @@ const api = {
         artifactId,
         sourceArtifactPath,
         designSessionId,
-        designSystemId
+        designSystemId,
+        attachmentImageIds
       })
       return () => ipcRenderer.removeListener(channel, handler)
     },
@@ -5759,7 +5765,8 @@ const api = {
         preserveGate?: boolean
       }) => void,
       modelId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ): (() => void) => {
       const channel = `design:questions:${sessionId}`
       const handler = (
@@ -5782,7 +5789,7 @@ const api = {
         }
       }
       ipcRenderer.on(channel, handler)
-      ipcRenderer.send("design:ask-questions", { sessionId, prompt, modelId, designSystemId })
+      ipcRenderer.send("design:ask-questions", { sessionId, prompt, modelId, designSystemId, attachmentImageIds })
       return () => ipcRenderer.removeListener(channel, handler)
     },
     generateFromImage: (

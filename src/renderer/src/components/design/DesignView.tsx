@@ -163,6 +163,17 @@ import { MessageBubble } from "./MessageBubble"
 import { QuestionsPanel } from "./QuestionsPanel"
 import { S } from "./styles"
 import { getDesignSessionClient } from "./session-client"
+import {
+  draftFigureBudget,
+  fileJobId,
+  readComposerPaste,
+  useComposerFileJobs,
+  ComposerFileJobs,
+  type ComposerFileInput
+} from "@/lib/composer-file-jobs"
+import type { FileJobScope } from "../../../../shared/file-jobs"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../../../shared/attachment-budget-policy"
+import { designAttachmentImageIds, hasVisualDesignAttachments, stripDesignVisualAttachments } from "@/lib/design-composer-attachments"
 import { resolveDesignGroupRoute } from "../../../../shared/design-group-route"
 import { createStageMinusOneGate } from "../../../../shared/design-question-gates"
 import type { DesignGateCheckpoint } from "../../../../shared/design-gates"
@@ -177,7 +188,6 @@ import {
   emptySelection,
   getLastModelId,
   hasDraftContent,
-  selectDesignAttachments,
   useDesignDraft
 } from "./use-design-draft"
 import {
@@ -349,6 +359,7 @@ function designComposerPrompt(state: TabState, input = state.inputValue): string
     if (state.attachedPageAssets?.length) return "请将所附页面图片放到合适位置。"
     if (state.attachedFiles?.some((file) => file.sourceUrl))
       return "请参考链接页面，生成可编辑设计。"
+    if (hasVisualDesignAttachments(state.attachedFiles)) return "请参考所附图片，生成可编辑设计。"
     if (state.attachedImage) return "请参考截图，生成改进版设计。"
   }
   if (!needsDesignBrief(state)) return ""
@@ -1825,6 +1836,40 @@ export function DesignView({
     [showToast, draft]
   )
 
+  const designFileJobScope: FileJobScope | null = currentSessionId
+    ? { kind: "design", designSessionId: currentSessionId, workspacePath }
+    : draft
+      ? { kind: "design-draft", draftId: draft.draftId, workspacePath: draft.workspaceParentPath ?? null }
+      : null
+  const designFileJobs = useComposerFileJobs({
+    scope: designFileJobScope,
+    key: currentSessionId ? `design:${currentSessionId}` : draft ? `design-draft:${draft.draftId}` : "design:none",
+    context: () => ({ modelId: tabStatesRef.current[activeTabId]?.selectedModelId ?? undefined,
+      userTextChars: tabStatesRef.current[activeTabId]?.inputValue.length ?? 0 }),
+    budget: () => {
+      const files = tabStatesRef.current[activeTabId]?.attachedFiles ?? []
+      return {
+        count: files.length,
+        bytes: files.reduce((sum, file) => sum + file.size, 0),
+        chars: files.reduce((sum, file) => sum + file.content.length, 0),
+        images: files.reduce((sum, file) => sum + (file.image ? 1 : file.embeddedImages?.length ?? 0), 0),
+        jobIds: files.flatMap(file => {
+          const id = fileJobId(file)
+          return id ? [id] : []
+        }),
+        ...draftFigureBudget(files, false)
+      }
+    },
+    holds: ticket => (tabStatesRef.current[activeTabId]?.attachedFiles ?? []).some(file => fileJobId(file) === ticket.attachmentId),
+    retract: (id) => updateTs(activeTabId, previous => ({ attachedFiles: (previous.attachedFiles ?? []).filter(file => fileJobId(file) !== id) })),
+    publish: (_file, insert) => updateTs(activeTabId, previous => ({ attachedFiles: insert(previous.attachedFiles ?? []) })),
+    validate: (file) => {
+      if (!file.filename || file.content.length > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars)
+        throw new Error(`附件正文超过 ${DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars.toLocaleString()} 字符上限`)
+    },
+    policy: DEFAULT_ATTACHMENT_BUDGET_POLICY
+  })
+
   const setInputValue = useCallback(
     (value: string) => {
       const previous = tabStatesRef.current[activeTabId]?.inputValue ?? ""
@@ -2563,7 +2608,9 @@ export function DesignView({
           kind: "attachments",
           files: options.attachedFiles.map((file) => ({
             filename: file.filename,
-            sourcePath: file.filePath
+            ...(file.attachmentId && file.attachmentScope
+              ? { attachmentId: file.attachmentId, attachmentScope: file.attachmentScope }
+              : file.filePath ? { sourcePath: file.filePath } : {})
           }))
         })
         if (!isSameWorkspace()) throw new Error("设计工作目录已切换，请重试")
@@ -3980,7 +4027,8 @@ export function DesignView({
       rollbackSnapshot?: DesignIterationRollbackSnapshot | null,
       patchTargets?: DesignPatchTarget[],
       origin = captureRunOrigin(),
-      pageAssets: readonly DesignPageAssetRef[] = []
+      pageAssets: readonly DesignPageAssetRef[] = [],
+      attachmentImageIds: readonly string[] = []
     ) => {
       if (!origin?.isCurrent()) return
       const state = tabStatesRef.current[SINGLE_DESIGN_TAB_ID]
@@ -4079,6 +4127,7 @@ export function DesignView({
           imageData: image?.base64,
           mimeType: image?.mimeType,
           ...designPageAssetRequest(pageAssets),
+          attachmentImageIds: [...attachmentImageIds],
           skill,
           sourceArtifactPath,
           freshAgentThread,
@@ -4207,7 +4256,7 @@ export function DesignView({
   )
 
   const handleDocAttach = useCallback(
-    async (referenceImage = false, requirement = false) => {
+    async (requirement = false) => {
       const sessionId = currentSessionIdRef.current
       if (attachmentLoadingRef.current || pendingSendRef.current) return
       const opId = ++attachmentOpIdRef.current
@@ -4217,32 +4266,37 @@ export function DesignView({
       setAttachmentLoading(true)
       const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
       try {
-        await selectDesignAttachments(
-          referenceImage,
-          () => tabStatesRef.current[activeTabId]?.attachedFiles ?? null,
-          isCurrent,
-          (patch) =>
-            updateTs(activeTabId, (previous) => {
-              const changes = patch(previous)
-              const attachment = changes.attachedFiles?.at(-1)
-              if (!requirement || !attachment) return changes
-              updateDraft({ selection: null })
-              const selection = previous.creationSelection ?? emptySelection()
-              return {
-                ...changes,
-                creationSelection: {
-                  ...selection,
-                  requirement: {
-                    ...emptySelection().requirement,
-                    mode: "upload",
-                    path: attachment.filePath,
-                    attachment
-                  }
+        if (!designFileJobScope) throw new Error("设计草稿尚未就绪")
+        const result = await window.api.file.select(designFileJobScope)
+        if (!isCurrent() || result.canceled) return
+        if (result.error) showToast(result.error)
+        const inputs: ComposerFileInput[] = result.files.map((file) => ({
+          kind: "selected",
+          filePath: file.filePath,
+          grant: file.grant
+        }))
+        const addedJobIds = await designFileJobs.controller.add(inputs)
+        if (requirement && isCurrent()) {
+          const currentFiles = tabStatesRef.current[activeTabId]?.attachedFiles ?? []
+          const attachment = addedJobIds
+            .map(id => currentFiles.find(file => fileJobId(file) === id))
+            .find(file => file && !file.image && !file.embeddedImages?.length)
+          if (attachment) {
+            updateDraft({ selection: null })
+            const selection = tabStatesRef.current[activeTabId]?.creationSelection ?? emptySelection()
+            updateTs(activeTabId, {
+              creationSelection: {
+                ...selection,
+                requirement: {
+                  ...emptySelection().requirement,
+                  mode: "upload",
+                  path: attachment.attachmentId ? null : attachment.filePath,
+                  attachment
                 }
               }
-            }),
-          showToast
-        )
+            })
+          }
+        }
       } catch (error) {
         if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
       } finally {
@@ -4253,7 +4307,7 @@ export function DesignView({
         }
       }
     },
-    [activeTabId, updateDraft, updateTs, showToast]
+    [activeTabId, designFileJobScope, designFileJobs.controller, updateDraft, updateTs, showToast]
   )
 
   const handleRetry = useCallback(async () => {
@@ -5187,7 +5241,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 role: "user",
                 content: prompt,
                 attachments,
-                imageUrl: draft.attachedImage?.previewUrl
+                imageAttachmentIds: designAttachmentImageIds(draft.attachedFiles),
+                imageUrl: undefined
               }
             }
           }
@@ -5200,6 +5255,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       return
     }
     const attachedImage = draft?.attachedImage ?? null
+    let effectiveAttachedImage = attachedImage
     const attachedPageAssets = draft?.attachedPageAssets ?? []
     const pinnedComments = attachedPageAssets.length ? (draft?.comments ?? []) : []
     const pageAssets = [
@@ -5212,6 +5268,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const attachedFiles =
       draft.attachedFiles ??
       (draft.brief?.status === "pending" ? (draft.brief.files ?? null) : null)
+    const visualAttachments = (attachedFiles ?? []).filter((file) => file.image || file.embeddedImages?.length)
     const selectedModel = selectedModelId
       ? findDesignCatalogModel(availableModels, selectedModelId)
       : availableModels.find((model) => model.available === true)
@@ -5219,9 +5276,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       showToast("当前没有可用的模型，请先在设置中配置或重新选择模型")
       return
     }
-    if (attachedImage && !selectedModel.inputModalities?.includes("image")) {
-      showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
-      return
+    let effectiveAttachedFiles = attachedFiles
+    let effectiveVisualAttachments = visualAttachments
+    if ((attachedImage || hasVisualDesignAttachments(attachedFiles)) && !selectedModel.inputModalities?.includes("image")) {
+      if (visualAttachments.some((file) => !file.content.trim())) {
+        showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+        return
+      }
+      if (!window.confirm("当前模型不支持视觉附件。是否仅发送文档正文？")) return
+      effectiveAttachedImage = null
+      effectiveAttachedFiles = stripDesignVisualAttachments(attachedFiles ?? [])
+      effectiveVisualAttachments = []
     }
 
     const workspaceRequirementReason = getWorkspaceRequirementReason({
@@ -5237,8 +5302,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     if (
       localDraft &&
       draft.outputMode === "vector" &&
-      attachedFiles?.length &&
-      !canUseCanvasAttachments(attachedFiles)
+      effectiveAttachedFiles?.length &&
+      !canUseCanvasAttachments(effectiveAttachedFiles)
     ) {
       showToast("附件不符合画布要求，请移除不支持的附件或切换到 HTML")
       return
@@ -5267,11 +5332,22 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         // Main requires the renderer subscription for context sync and the first run.
         const opened = await getDesignSessionClient().open(created.id)
         if (!isCurrent()) return
+        if (localDraft.draftId) {
+          const transferred = await window.api.design.transferDraftAttachments(localDraft.draftId, opened.id)
+          if (!transferred.success) throw new Error(transferred.error || "迁移设计附件失败")
+          ComposerFileJobs.rekey(`design-draft:${localDraft.draftId}`, `design:${opened.id}`, {
+            kind: "design", designSessionId: opened.id, workspacePath: opened.workspacePath
+          })
+          effectiveAttachedFiles = (effectiveAttachedFiles ?? []).map((file) =>
+            file.attachmentScope === "design-draft" ? { ...file, attachmentScope: "design" as const } : file
+          )
+          updateTs(activeTabId, { attachedFiles: effectiveAttachedFiles })
+        }
         origin.sessionId = submission.sessionId = opened.id
         origin.workspaceRevision = opened.workspaceRevision
       }
       const syncedContext = await syncContextFilesToWorkspace(
-        { codeContext, attachedFiles },
+        { codeContext, attachedFiles: effectiveAttachedFiles },
         origin.sessionId,
         isCurrent
       )
@@ -5285,12 +5361,18 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             meta: `${file.content.split("\n").length.toLocaleString()} 行`
           })
         ),
-        ...(attachedFiles ?? []).map(
-          (file): MessageAttachment => ({
-            filename: file.filename,
-            kind: file.sourceUrl ? "link" : "doc",
-            meta: file.sourceUrl ? "页面参考" : `${file.content.length.toLocaleString()} 字符`
-          })
+        ...(effectiveAttachedFiles ?? []).map(
+          (file): MessageAttachment => {
+            const imageCount = file.image ? 1 : file.embeddedImages?.length ?? 0
+            const pureImage = Boolean(file.image && !file.content.trim() && !file.embeddedImages?.length)
+            return {
+              filename: file.filename,
+              kind: file.sourceUrl ? "link" : pureImage ? "image" : "doc",
+              meta: file.sourceUrl
+                ? "页面参考"
+                : `${file.content.length.toLocaleString()} 字符${imageCount ? ` · ${imageCount} 张图片` : ""}`
+            }
+          }
         )
       ]
       const stateBeforeSend = tabStatesRef.current[activeTabId]
@@ -5330,7 +5412,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           : ""
       const workspaceFilesSuffix = (() => {
         const lines: string[] = []
-        for (const file of attachedFiles ?? []) {
+        for (const file of effectiveAttachedFiles ?? []) {
           if (file.sourceUrl) {
             lines.push(
               `参考页面：${file.sourceUrl}\n原始页面快照（含相邻资源）：${file.filePath}\n请结合用户需求使用此页面作为参考，页面资源相对于原始快照所在目录解析。`
@@ -5372,10 +5454,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 ...codeContext.map((file) => `- ${getPathName(file.filename) || file.filename}`)
               )
             }
-            if (attachedFiles && attachedFiles.length > 0) {
-              lines.push(`[Attached file summary — ${attachedFiles.length} file(s)]`)
+            if (effectiveAttachedFiles && effectiveAttachedFiles.length > 0) {
+              lines.push(`[Attached file summary — ${effectiveAttachedFiles.length} file(s)]`)
               lines.push(
-                ...attachedFiles.map(
+                ...effectiveAttachedFiles.map(
                   (file) =>
                     `- ${file.filename}${file.truncated ? " (truncated preview available in UI)" : ""}`
                 )
@@ -5390,11 +5472,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           })()
         : ""
       const inlineFilesSuffix =
-        attachedFiles && attachedFiles.length > 0
+        effectiveAttachedFiles && effectiveAttachedFiles.length > 0
           ? "\n\n---\n[Attached files — " +
-            attachedFiles.length +
+            effectiveAttachedFiles.length +
             " file(s)]\n" +
-            attachedFiles
+            effectiveAttachedFiles
+              .filter((f) => f.content.trim().length > 0)
               .map((f) => `### ${f.filename}${f.truncated ? " (truncated)" : ""}\n${f.content}`)
               .join("\n\n")
           : ""
@@ -5418,7 +5501,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             content: prompt,
             skillName: selectedSkill?.name,
             attachments: messageAttachments.length > 0 ? messageAttachments : undefined,
-            imageUrl: attachedImage?.previewUrl
+            imageAttachmentIds: designAttachmentImageIds(effectiveVisualAttachments),
+            imageUrl: undefined
           }
         }
       }
@@ -5431,7 +5515,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
       if (firstTurn) {
         const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", prompt, {
-          image: !!attachedImage,
+          image: Boolean(effectiveAttachedImage || effectiveVisualAttachments.length),
           skill: selectedSkill
         })
         await startManagedRun(
@@ -5446,12 +5530,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               stateBeforeSend?.canvasPlanningProfile ??
               (requirementEntry ? "requirement-prototype" : undefined),
             skill: selectedSkill,
-            imageData: attachedImage?.base64,
-            mimeType: attachedImage?.mimeType
+            imageData: effectiveAttachedImage?.base64,
+            mimeType: effectiveAttachedImage?.mimeType,
+            attachmentImageIds: designAttachmentImageIds(effectiveVisualAttachments)
           },
           runOrigin
         )
-      } else if (attachedImage) {
+      } else if (effectiveAttachedImage) {
         if (selectedSkill || hasExistingDesign) {
           await startGeneration(
             prompt + contextSuffix,
@@ -5459,14 +5544,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             hasExistingDesign,
             selectedModelId,
             prompt,
-            attachedImage,
+            effectiveAttachedImage,
             selectedSkill,
             stateBeforeSend?.artifactPath ?? null,
             false,
             rollbackSnapshot,
             pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })),
             runOrigin,
-            pageAssets
+            pageAssets,
+            designAttachmentImageIds(effectiveVisualAttachments)
           )
         } else {
           await startManagedRun(
@@ -5474,9 +5560,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               kind: "image",
               prompt: prompt + contextSuffix,
               modelId: selectedModelId,
-              imageData: attachedImage.base64,
-              mimeType: attachedImage.mimeType,
-              cleanUserMsg: prompt
+              imageData: effectiveAttachedImage.base64,
+              mimeType: effectiveAttachedImage.mimeType,
+              cleanUserMsg: prompt,
+              attachmentImageIds: designAttachmentImageIds(effectiveVisualAttachments)
             },
             runOrigin
           )
@@ -5494,7 +5581,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           false,
           undefined,
           undefined,
-          runOrigin
+          runOrigin,
+          pageAssets,
+          designAttachmentImageIds(effectiveVisualAttachments)
         )
       } else {
         const activeVarId = stateBeforeSend?.activeVariationId
@@ -5519,7 +5608,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           rollbackSnapshot,
           pinnedComments.map((comment) => ({ ...comment.anchor, instruction: comment.text })),
           runOrigin,
-          pageAssets
+          pageAssets,
+          designAttachmentImageIds(effectiveVisualAttachments)
         )
       }
     } catch (error) {
@@ -7022,11 +7112,29 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 onClick={() => setCodeModalOpen(true)}
               />
             )}
+            {designFileJobs.rows.filter(row => row.state !== "ready").map((row) => {
+              const stateLabel = row.state === "waiting" ? "等待读取" : row.state === "reading" ? "读取中" :
+                row.state === "saving" ? "保存中" : row.state === "failed" ? "读取失败" : "已取消"
+              return (
+                <ContextPill
+                  key={`job:${row.id}:${row.attempt}`}
+                  icon={row.state === "failed" ? "⚠️" : "📄"}
+                  label={row.filename}
+                  badge={row.canRetry ? `${stateLabel} · 重试` : stateLabel}
+                  title={row.error}
+                  statusColor={row.state === "failed" ? "var(--status-critical)" : "var(--status-info)"}
+                  onClick={row.canRetry ? () => void designFileJobs.retry(row.id) : undefined}
+                  onRemove={() => row.state === "waiting" || row.state === "reading"
+                    ? designFileJobs.cancel(row.id)
+                    : designFileJobs.remove(row.id)}
+                />
+              )
+            })}
             {ts.attachedFiles &&
               ts.attachedFiles.map((f, idx) => (
                 <ContextPill
-                  key={isVectorCanvas ? `${f.filePath}:${idx}` : f.filePath}
-                  icon={f.sourceUrl ? "🌐" : "📄"}
+                  key={f.attachmentId ?? f.filePath ?? idx}
+                  icon={f.sourceUrl ? "🌐" : f.image || f.embeddedImages?.length ? "🖼️" : "📄"}
                   title={f.sourceUrl}
                   label={
                     (f.filename.length > 28
@@ -7035,7 +7143,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                         f.filename.slice(f.filename.lastIndexOf("."))
                       : f.filename) + (f.truncated ? " ⚠️" : "")
                   }
-                  badge={f.sourceUrl ? "页面参考" : `${f.content.length.toLocaleString()} 字符`}
+                  badge={f.sourceUrl
+                    ? "页面参考"
+                    : f.image || f.embeddedImages?.length
+                      ? `${f.content.length.toLocaleString()} 字符 · ${(f.embeddedImages?.length ?? 1)} 张图片`
+                      : `${f.content.length.toLocaleString()} 字符`}
                   statusColor="var(--status-info)"
                   onRemove={() =>
                     updateTs(activeTabId, (prev) => {
@@ -7115,6 +7227,32 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           defaultValue={inputValue}
           spellCheck={false}
           onChange={(e) => setInputValue(e.target.value)}
+          onPaste={(event) => {
+            const textarea = event.currentTarget
+            const value = textarea.value
+            const selectionStart = textarea.selectionStart ?? value.length
+            const selectionEnd = textarea.selectionEnd ?? selectionStart
+            const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted)
+            if (!paste.handled) return
+            event.preventDefault()
+            if (paste.text) {
+              const next = value.slice(0, selectionStart) + paste.text + value.slice(selectionEnd)
+              const caret = selectionStart + paste.text.length
+              setInputValue(next)
+              window.requestAnimationFrame(() => {
+                if (composerRef.current === textarea) textarea.setSelectionRange(caret, caret)
+              })
+            }
+            void paste.inputs.then((inputs) => {
+              if (inputs.length) void designFileJobs.controller.add(inputs).catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+            })
+          }}
+          onDrop={(event) => {
+            event.preventDefault()
+            const inputs: ComposerFileInput[] = Array.from(event.dataTransfer.files ?? []).map((file) => ({ kind: "file", file }))
+            if (inputs.length) void designFileJobs.controller.add(inputs).catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+          }}
+          onDragOver={(event) => event.preventDefault()}
           onKeyDown={handleKeyDown}
           placeholder={
             firstTurn && !ts.attachedImage
@@ -7158,7 +7296,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               onUploadFile={() => void handleDocAttach()}
               pageAssetsDisabled={!ts.artifactPath || !ts.html}
               onPageAssets={() => void importPageAssets()}
-              onReferenceImage={() => void handleDocAttach(true)}
               onImportPrototypeZip={imports.pixso}
               onImportUrl={imports.web}
               onImportHtml={imports.html}
@@ -7527,7 +7664,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               update={updateDraft}
               patch={(patch) => updateTs(activeTabId, patch)}
               disabled={actionBusy}
-              upload={() => void handleDocAttach(false, true)}
+              upload={() => void handleDocAttach(true)}
             />
           ) : null
         }
@@ -7741,6 +7878,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                     <MessageBubble
                       key={msg.id ?? i}
                       message={msg}
+                      sessionId={currentSessionId ?? undefined}
                       hasLiveOutput={Boolean(msg.isStreaming && ts.liveOutput)}
                     />
                   ))}

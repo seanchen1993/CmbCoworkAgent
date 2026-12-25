@@ -35,7 +35,7 @@ const bundle = await build({
             onAssociateTemplate={() => record("template")}
             pageAssetsDisabled={false}
             onPageAssets={() => record("page-image")}
-            onReferenceImage={() => record("reference-image")}
+            onCanvasImages={mode === "vector" ? () => record("canvas-image") : undefined}
             onUploadFile={() => record("file")}
             onImportPrototypeZip={() => { record("zip"); document.getElementById("native-focus").focus(); }}
             onImportHtml={() => record("html")}
@@ -99,6 +99,8 @@ try {
   // Escape should restore keyboard focus without starting an upload.
   await trigger.click()
   assert.equal(await menu.getByRole("menuitem", { name: "上传截图", exact: true }).count(), 0)
+  assert.equal(await menu.getByRole("menuitem", { name: /参考截图（视觉参考）/ }).count(), 0)
+  assert.equal(await menu.getByRole("menuitem", { name: "页面图片（插入 / 替换）", exact: true }).count(), 1)
   await page.keyboard.press("Escape")
   await menu.waitFor({ state: "detached" })
   await page.waitForFunction(
@@ -106,8 +108,8 @@ try {
   )
   assert.deepEqual(await events(), [])
 
-  const upload = page.getByRole("button", { name: "上传文件", exact: true })
-  assert.match((await upload.getAttribute("title")) ?? "", /附加文档.*最多选 3 个文件/)
+  const upload = page.getByRole("button", { name: "添加附件", exact: true })
+  assert.equal(await upload.getAttribute("title"), "添加文档、图片或粘贴内容")
   await upload.click()
   assert.deepEqual((await events()).at(-1), {
     kind: "file",
@@ -120,8 +122,6 @@ try {
   await page.keyboard.press("ArrowDown")
   await menu.waitFor()
   await page.waitForFunction(() => document.activeElement?.textContent?.includes("页面图片"))
-  await page.keyboard.press("ArrowDown")
-  await page.waitForFunction(() => document.activeElement?.textContent?.includes("参考截图"))
   await page.keyboard.press("ArrowDown")
   await page.waitForFunction(() => document.activeElement?.textContent?.includes("关联页面模板"))
   await page.keyboard.press("ArrowDown")
@@ -151,7 +151,6 @@ try {
   assert.equal((await events()).at(-1)?.menuMounted, false)
   for (const [label, kind] of [
     ["页面图片（插入 / 替换）", "page-image"],
-    ["参考截图（视觉参考）", "reference-image"],
     ["导入 Figma .fig", "fig"],
     ["导入 HTML / ZIP", "html"],
     ["从网页导入", "url"]
@@ -181,10 +180,13 @@ try {
     await menu.getByRole("menuitem", { name: /关联代码|关联页面模板|页面图片/ }).count(),
     0
   )
-  await menu.getByRole("menuitem", { name: /参考截图/ }).click()
+  assert.equal(await menu.getByRole("menuitem", { name: "画布图片（供 AI 插入）", exact: true }).count(), 1)
+  assert.equal(await menu.getByRole("menuitem", { name: "页面图片（插入 / 替换）", exact: true }).count(), 0)
+  assert.equal(await menu.getByRole("menuitem", { name: /参考截图（视觉参考）/ }).count(), 0)
+  await menu.getByRole("menuitem", { name: "画布图片（供 AI 插入）", exact: true }).click()
   await menu.waitFor({ state: "detached" })
   await page.waitForFunction(
-    () => Reflect.get(window, "uploadEvents").at(-1).kind === "reference-image"
+    () => Reflect.get(window, "uploadEvents").at(-1).kind === "canvas-image"
   )
   await page.getByRole("button", { name: "切换禁用", exact: true }).click()
   await trigger.click()
@@ -198,7 +200,7 @@ try {
   assert.equal((await events()).filter((event) => event.kind === "zip").length, 2)
   assert.deepEqual(errors, [])
   console.log(
-    "PASS document, page image and reference uploads, Pixso mouse/keyboard focus, Escape and disabled imports"
+    "PASS unified attachment, page/canvas image uploads, Pixso mouse/keyboard focus, Escape and disabled imports"
   )
 } finally {
   await browser?.close()

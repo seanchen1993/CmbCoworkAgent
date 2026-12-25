@@ -2612,12 +2612,14 @@ interface CustomAPI {
       error?: string
     }>
     releasePreviewUrl: (token: string) => Promise<{ released: boolean }>
+    transferDraftAttachments: (draftId: string, sessionId: string) => Promise<{ success: boolean; error?: string }>
+    readAttachmentImage: (sessionId: string, attachmentId: string) => Promise<{ base64: string; mimeType: string }>
     syncContextFiles: (params: {
       workspacePath?: string
       expectedWorkspaceRevision?: number
       designSessionId?: string
       kind: "attachments" | "code"
-      files: Array<{ filename: string; sourcePath?: string; content?: string }>
+      files: Array<{ filename: string; sourcePath?: string; attachmentId?: string; attachmentScope?: "design" | "design-draft"; content?: string }>
     }) => Promise<{
       success: boolean
       dirPath?: string
@@ -2694,7 +2696,8 @@ interface CustomAPI {
       artifactId?: string,
       sourceArtifactPath?: string,
       designSessionId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ) => () => void
     askQuestions: (
       sessionId: string,
@@ -2706,7 +2709,8 @@ interface CustomAPI {
         error?: string
       }) => void,
       modelId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ) => () => void
     generateFromImage: (
       sessionId: string,

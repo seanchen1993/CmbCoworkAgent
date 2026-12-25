@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite"
 import { NativeSqliteAdapter } from "./db/native-sqlite-adapter"
-import { initializeFileJobReceipts } from "./db/file-job-receipts"
+import { beginPendingFileJob, initializeFileJobReceipts, matchFileJobHandoffs, recordFileJobHandoffs } from "./db/file-job-receipts"
 import type { FileJobTicket } from "../shared/file-jobs"
 import { EventEmitter } from "node:events"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
@@ -109,6 +109,34 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(await call("read-document", fourth)).toBeNull()
     allowed = true
     expect(await call("read-document", fourth)).toBeNull()
+  })
+
+  it("migrates a legacy six-column handoff table and keeps Design receipts scoped", async () => {
+    const legacy = new NativeSqliteAdapter(new DatabaseSync(path.join(root, "legacy.sqlite")))
+    legacy.run(`CREATE TABLE file_job_pending (
+      token TEXT PRIMARY KEY NOT NULL, scope_json TEXT NOT NULL, owner_json TEXT NOT NULL,
+      assets TEXT NOT NULL DEFAULT '[]', bot_preparation TEXT
+    )`)
+    legacy.run(`CREATE TABLE file_job_handoffs (
+      token TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, scope TEXT NOT NULL,
+      attachment_id TEXT NOT NULL, attempt INTEGER NOT NULL, accepted_at INTEGER NOT NULL
+    )`)
+    initializeFileJobReceipts(legacy)
+    const ticket = { token: "00000000-0000-4000-8000-000000000001", attachmentId: "design-image", attempt: 1 }
+    beginPendingFileJob(legacy, {
+      token: ticket.token,
+      scope: { kind: "design", designSessionId: "ds_legacy", workspacePath: null },
+      owner: {
+        kind: "design", threadId: "design:ds_legacy", designSessionId: "ds_legacy",
+        workspacePath: null, incarnation: { token: "legacy", legacyCreatedAt: 0 }
+      }
+    })
+    recordFileJobHandoffs(legacy, "design:ds_legacy", "design-scope", [ticket], true)
+    expect(legacy.exec("PRAGMA table_info(file_job_handoffs)")[0].values.map(row => row[1]))
+      .toContain("owner_kind")
+    expect(matchFileJobHandoffs(legacy, "design-scope", [ticket], false)).toEqual(["design-image"])
+    expect(matchFileJobHandoffs(legacy, "thread-scope", [ticket], false)).toEqual([])
+    legacy.close()
   })
 
   it("limits retained preview memory and lifetime independently of admission", () => {
@@ -233,7 +261,8 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(await call("accepted", scope, [newer, second])).toEqual(expect.arrayContaining(["first", "second"]))
     // Leave two free slots; accepting three must neither evict any old proof nor transfer part of the batch.
     database.run(`WITH RECURSIVE filler(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM filler WHERE n<32763)
-      INSERT INTO file_job_handoffs SELECT 'filler-'||n,'t','s','s',1,0 FROM filler`)
+      INSERT INTO file_job_handoffs(token,thread_id,scope,attachment_id,attempt,accepted_at)
+      SELECT 'filler-'||n,'t','s','s',1,0 FROM filler`)
     const batch = await makeReady(["third", "fourth", "fifth"])
     await expect(call("accept-batch", batch, true)).rejects.toThrow("接管记录已满")
     expect(await call("accepted", scope, batch)).toEqual([])

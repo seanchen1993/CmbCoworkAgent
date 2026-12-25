@@ -49,6 +49,13 @@ export function applyDesignReferenceImageToMessages(
   messages: BaseMessage[],
   currentImage?: { url: string }
 ): BaseMessage[] {
+  return applyDesignReferenceImagesToMessages(messages, currentImage ? [currentImage] : [])
+}
+
+export function applyDesignReferenceImagesToMessages(
+  messages: BaseMessage[],
+  currentImages: readonly { url: string }[]
+): BaseMessage[] {
   let lastHumanIndex = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     if (HumanMessage.isInstance(messages[i])) {
@@ -62,18 +69,18 @@ export function applyDesignReferenceImageToMessages(
   const mapped = messages.map((message, index) => {
     if (!HumanMessage.isInstance(message)) return message
     const { hadImage, blocks } = extractNonImageBlocks(message.content)
-    const attachCurrent = Boolean(currentImage) && index === lastHumanIndex
+    const attachCurrent = currentImages.length > 0 && index === lastHumanIndex
 
     if (!hadImage && !attachCurrent) return message
     changed = true
 
-    if (attachCurrent && currentImage) {
+    if (attachCurrent) {
       const textBlocks: ContentBlock[] = blocks.length > 0 ? blocks : [{ type: "text", text: "参考截图" }]
       return new HumanMessage({
         id: message.id,
         name: message.name,
         additional_kwargs: { ...message.additional_kwargs },
-        content: [...textBlocks, createModelImageBlock(currentImage.url)]
+        content: [...textBlocks, ...currentImages.map(image => createModelImageBlock(image.url))]
       })
     }
 
@@ -97,13 +104,14 @@ export function applyDesignReferenceImageToMessages(
   return changed ? mapped : messages
 }
 
-export function createDesignReferenceImageMiddleware(currentImage?: { url: string }) {
+export function createDesignReferenceImageMiddleware(currentImage?: { url: string } | readonly { url: string }[]) {
+  const images = Array.isArray(currentImage) ? currentImage : currentImage ? [currentImage] : []
   return createMiddleware({
     name: "designReferenceImage",
     wrapModelCall: async (request, handler) =>
       handler({
         ...request,
-        messages: applyDesignReferenceImageToMessages(request.messages, currentImage)
+        messages: applyDesignReferenceImagesToMessages(request.messages, images)
       })
   })
 }

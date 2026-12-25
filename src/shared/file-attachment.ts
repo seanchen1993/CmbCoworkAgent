@@ -240,6 +240,8 @@ export interface FileAttachment {
   fileInfoOnly?: true
   /** Local selection identity, independent of display name and retained bytes. */
   attachmentId?: string
+  /** Main-process Design attachment store scope. Never a filesystem path or grant. */
+  attachmentScope?: "design" | "design-draft"
   image?: ChatImageRef
   embeddedImages?: ChatImageRef[]
   embeddedImageCount?: number

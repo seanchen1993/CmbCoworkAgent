@@ -1,5 +1,5 @@
 import { getDb } from "./db"
-import { fileJobReceiptScope, matchFileJobHandoffs, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
+import { fileJobReceiptScope, matchFileJobHandoffs, registerPendingDesignAsset, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
 import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } from "./file-job-recovery"
 import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
 import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
@@ -23,8 +23,10 @@ import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandl
 import { assertChatAttachmentWindow } from "./ipc/chat-attachment-window"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { assertOriginalContent } from "./services/market-content"
+import { designAttachmentImageBytes, stageDesignAttachment, releaseDesignAttachment, type DesignAttachmentScope } from "./services/design/design-attachment-store"
 
 type BotScope = Extract<FileJobScope, { kind: "bot" }>
+type DesignScope = Extract<FileJobScope, { kind: "design" | "design-draft" }>
 type Location = { root: string; path: string }
 
 export { fitDocumentExcerpt } from "./attachment-allocation"
@@ -51,12 +53,68 @@ export interface FileJobAdapter {
 let captureBot: ((scope: BotScope, event: IpcMainInvokeEvent) => FileJobAdapter) | undefined
 export function registerBotFileJobAdapter(capture: NonNullable<typeof captureBot>) { captureBot = capture }
 
+function designAttachmentScope(scope: DesignScope): DesignAttachmentScope {
+  return scope.kind === "design"
+    ? { kind: "design", id: scope.designSessionId }
+    : { kind: "design-draft", id: scope.draftId }
+}
+
+function captureDesignFileJobAdapter(scope: DesignScope, _event: IpcMainInvokeEvent, checkWindow: () => void): FileJobAdapter {
+  const attachmentScope = designAttachmentScope(scope)
+  const pseudoId = scope.kind === "design" ? scope.designSessionId : scope.draftId
+  const owner = scope.kind === "design" ? { designSessionId: scope.designSessionId } : { draftId: scope.draftId }
+  return {
+    receiptOwner: {
+      threadId: `${scope.kind}:${pseudoId}`,
+      workspacePath: scope.kind === "design" ? scope.workspacePath : scope.workspacePath ?? null,
+      incarnation: { token: `${scope.kind}:${pseudoId}`, legacyCreatedAt: 0 },
+      kind: scope.kind,
+      ...owner
+    },
+    assertCurrent: () => checkWindow(),
+    draftImages: ids => designAttachmentImageBytes(attachmentScope, ids),
+    async workspaceSource(filePath) {
+      throw new Error(`设计附件不允许使用工作区路径：${filePath}`)
+    },
+    async run({ filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
+      assertCurrent()
+      if (isChatImagePath(filename)) {
+        const parsed: FileAttachment = {
+          filename, filePath: "", content: "", mimeType: "image/webp", size: bytes.byteLength,
+          truncated: false
+        }
+        const staged = await stageDesignAttachment(attachmentScope, filename, bytes, { ...parsed, image: undefined }, [])
+        if (jobToken && staged.attachmentId) registerPendingDesignAsset(getDb(), jobToken, staged.attachmentId)
+        return staged
+      }
+      const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
+      const parsed = await getFileAttachmentParserClient().parse({
+        kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
+        ...(scope.kind === "design" ? { allowHtmlSource: true as const } : {})
+      }, maxLength || 1, "design-file-job:" + randomUUID(), true, signal, onPreview)
+      assertCurrent()
+      const fitted = textLimitWithImages && parsed.embeddedImageCount
+        ? fitDocumentExcerpt(parsed, await textLimitWithImages(parsed.embeddedImageCount))
+        : parsed
+      const staged = await stageDesignAttachment(attachmentScope, filename, bytes, fitted, parsed.documentImages ?? [])
+      if (jobToken && staged.attachmentId) registerPendingDesignAsset(getDb(), jobToken, staged.attachmentId)
+      return staged
+    },
+    async rollback(file) {
+      if (file.attachmentId) await releaseDesignAttachment(attachmentScope, file.attachmentId)
+    }
+  }
+}
+
 function validId(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !value.includes("\0")
 }
 
 function fileAuthorityScope(draft: string, scope: FileJobScope) {
-  return scope.kind === "bot" ? JSON.stringify([draft, scope.botId, scope.threadId]) : draft
+  if (scope.kind === "bot") return JSON.stringify([draft, scope.botId, scope.threadId])
+  if (scope.kind === "design") return JSON.stringify([draft, "design", scope.designSessionId])
+  if (scope.kind === "design-draft") return JSON.stringify([draft, "design-draft", scope.draftId])
+  return draft
 }
 
 function scopeKey(owner: number, scope: FileJobScope) {
@@ -71,6 +129,12 @@ function scopeKey(owner: number, scope: FileJobScope) {
     // A group draft has one budget even when a different member handles the import.
     return JSON.stringify([owner, "bot", scope.groupId ?? scope.botId, scope.workId ?? null, !!scope.groupId])
   }
+  if (scope?.kind === "design" && validId(scope.designSessionId) &&
+      (scope.workspacePath === null || typeof scope.workspacePath === "string" && scope.workspacePath.length <= 32768))
+    return JSON.stringify([owner, "design", scope.designSessionId, normalizeGitWorkspacePathKey(scope.workspacePath ?? "")])
+  if (scope?.kind === "design-draft" && validId(scope.draftId) &&
+      (scope.workspacePath === undefined || scope.workspacePath === null || typeof scope.workspacePath === "string" && scope.workspacePath.length <= 32768))
+    return JSON.stringify([owner, "design-draft", scope.draftId, normalizeGitWorkspacePathKey(scope.workspacePath ?? "")])
   throw new Error("附件草稿归属无效")
 }
 
@@ -80,6 +144,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
     if (!captureBot) throw new Error("Bot 文件入口不可用")
     return captureBot(scope, event)
   }
+  if (scope.kind === "design" || scope.kind === "design-draft") return captureDesignFileJobAdapter(scope, event, checkWindow)
   const draft = captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, checkWindow)
   const threadId = scope.threadId
   return {

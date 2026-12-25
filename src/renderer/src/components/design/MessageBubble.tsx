@@ -1,4 +1,4 @@
-import { memo, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { ChevronDown, ChevronRight, Eye, Wrench } from "lucide-react"
 import { getToolLabel } from "@/lib/tool-labels"
 import { ModelRetryProgress } from "@/components/chat/ModelRetryProgress"
@@ -482,11 +482,34 @@ function DesignExecutionPanel({
 
 export const MessageBubble = memo(function MessageBubble({
   message,
-  hasLiveOutput = false
-}: { message: Message; hasLiveOutput?: boolean }) {
+  hasLiveOutput = false,
+  sessionId
+}: { message: Message; hasLiveOutput?: boolean; sessionId?: string }) {
   const isUser = message.role === "user"
   const isQPrompt = message.role === "questions-prompt"
   const hasAssistantExecutionEvents = !isUser && Boolean(message.executionEvents?.length)
+  const [authorizedImageUrls, setAuthorizedImageUrls] = useState<string[]>([])
+  const imageIds = message.imageAttachmentIds ?? []
+  useEffect(() => {
+    let cancelled = false
+    if (!sessionId || !imageIds.length || !window.api.design.readAttachmentImage) {
+      void Promise.resolve().then(() => {
+        if (!cancelled) setAuthorizedImageUrls([])
+      })
+      return () => { cancelled = true }
+    }
+    void Promise.all(imageIds.map(async id => {
+      try {
+        const image = await window.api.design.readAttachmentImage(sessionId, id)
+        return `data:${image.mimeType};base64,${image.base64}`
+      } catch {
+        return null
+      }
+    })).then(urls => {
+      if (!cancelled) setAuthorizedImageUrls(urls.filter((url): url is string => Boolean(url)))
+    })
+    return () => { cancelled = true }
+  }, [sessionId, imageIds.join("|")])
   const fallbackContent = message.isStreaming && !hasLiveOutput
     ? <span style={{ opacity: 0.4 }}>{message.isIteration ? "正在更新设计..." : "正在生成..."}</span>
     : ""
@@ -514,13 +537,16 @@ export const MessageBubble = memo(function MessageBubble({
         id={`design-message:${message.id}`} reasoning={message.reasoning}
         isStreaming={message.isStreaming} hasAnswer={Boolean(message.content || message.executionEvents?.length)}
       />}
-      {isUser && message.imageUrl && (
-        <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 4 }}>
-          <img
-            src={message.imageUrl}
-            style={{ maxHeight: 120, maxWidth: "70%", borderRadius: 10, objectFit: "cover", border: "1px solid var(--border)" }}
-            alt="截图参考"
-          />
+      {isUser && (authorizedImageUrls.length || message.imageUrls?.length || message.imageUrl) && (
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
+          {(authorizedImageUrls.length ? authorizedImageUrls : message.imageUrls?.length ? message.imageUrls : [message.imageUrl!]).map((url, index) => (
+            <img
+              key={`${url.slice(0, 32)}:${index}`}
+              src={url}
+              style={{ maxHeight: 120, maxWidth: "32%", borderRadius: 10, objectFit: "cover", border: "1px solid var(--border)" }}
+              alt={`附件图片 ${index + 1}`}
+            />
+          ))}
         </div>
       )}
       {!isUser && <DesignExecutionPanel events={message.executionEvents} isStreaming={message.isStreaming && !hasLiveOutput} />}
@@ -537,7 +563,7 @@ export const MessageBubble = memo(function MessageBubble({
                   fontSize: 11, color: "var(--foreground)", fontWeight: 500,
                   maxWidth: 220, overflow: "hidden",
                 }}>
-                  <span style={{ flexShrink: 0 }}>{att.kind === "code" ? "🗂️" : att.kind === "link" ? "🌐" : "📎"}</span>
+                  <span style={{ flexShrink: 0 }}>{att.kind === "code" ? "🗂️" : att.kind === "link" ? "🌐" : att.kind === "image" ? "🖼️" : "📎"}</span>
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {att.filename.length > 28 ? att.filename.slice(0, 25) + "..." + att.filename.slice(att.filename.lastIndexOf(".")) : att.filename}
                   </span>

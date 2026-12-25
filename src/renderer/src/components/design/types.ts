@@ -29,7 +29,7 @@ export const SINGLE_DESIGN_TAB_LABEL = "Design"
 
 export interface MessageAttachment {
   filename: string
-  kind: "code" | "doc" | "link"
+  kind: "code" | "doc" | "image" | "link"
   meta?: string
 }
 
@@ -44,6 +44,9 @@ export interface Message {
   isStreaming?: boolean
   isIteration?: boolean
   imageUrl?: string
+  imageUrls?: string[]
+  /** IDs are resolved through the owning Design session when the message is rendered. */
+  imageAttachmentIds?: string[]
   executionEvents?: DesignExecutionEvent[]
   errorCode?: string
   modelRetry?: DesignModelRetryState | null

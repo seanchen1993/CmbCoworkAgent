@@ -20,6 +20,7 @@ export default defineConfig({
       "src/renderer/src/components/design/canvas-editor-flush.test.ts",
       "src/renderer/src/components/requirement/requirement-data.test.ts",
       "src/renderer/src/components/design/can-use-canvas-attachments.test.ts",
+      "src/renderer/src/components/design/design-attachment-payload.test.ts",
       "src/renderer/src/components/design/design-dark-theme-policy.test.ts",
       "src/renderer/src/components/panels/git-panel-file-tree.test.ts",
       "src/renderer/src/lib/**/*.test.ts",

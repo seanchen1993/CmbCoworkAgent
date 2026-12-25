@@ -30,6 +30,7 @@ interface CanvasExecutionOptions {
   resolveImage?: (assetId: string) => Promise<Uint8Array>
   documents?: readonly CanvasContextDocument[]
   referenceImage?: { base64: string; mimeType: "image/webp" }
+  referenceImages?: Array<{ base64: string; mimeType: "image/webp" }>
   referenceReader?: CanvasReferenceReader
   continuation?: CanvasRunProgress
   resume?: boolean
@@ -79,13 +80,14 @@ function isInternalCanvasMessage(message: AIMessage): boolean {
 
 export async function executeCanvasAgent(options: CanvasExecutionOptions) {
   const signal = AbortSignal.any([options.access.signal, options.signal])
-  const initialRefUrl = options.vision && options.referenceImage && !options.continuation?.referenceObserved
-    ? `data:${options.referenceImage.mimeType};base64,${options.referenceImage.base64}`
-    : undefined
+  const initialRefUrls = options.vision && !options.continuation?.referenceObserved
+    ? (options.referenceImages?.length ? options.referenceImages : options.referenceImage ? [options.referenceImage] : [])
+        .map(image => `data:${image.mimeType};base64,${image.base64}`)
+    : []
   const referenceReader = options.vision
     ? options.referenceReader ?? (options.referenceImage ? createCanvasReferenceReader(options.referenceImage) : undefined)
     : undefined
-  const vision = options.vision ? createCanvasVisionContext(initialRefUrl, referenceReader,
+  const vision = options.vision ? createCanvasVisionContext(initialRefUrls, referenceReader,
     () => options.emit({ type: "canvas_reference_observed" })) : undefined
   const documentStore = options.documents?.length ? createCanvasDocumentStore(options.documents) : undefined
   try {

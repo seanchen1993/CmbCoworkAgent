@@ -61,10 +61,13 @@ import {
 } from "../../shared/managed-design-session"
 import {
   attachmentExtensions,
+  chatImageExtensions,
+  isPagedChatDocument,
+  attachmentImages,
   MAX_DESIGN_FILE_BYTES,
-  MAX_DESIGN_PICKER_FILES,
   MAX_DESIGN_ATTACHMENT_CHARS
 } from "../../shared/file-attachment"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../shared/attachment-budget-policy"
 import { checkCanvasImagePixels } from "../../shared/design-canvas-image"
 import { CanvasExecutionHost } from "../services/design/canvas/execution-host"
 import { executeCanvasAgent } from "../services/design/canvas/agent-run"
@@ -79,6 +82,7 @@ import { registerDesignCanvasHandlers } from "./design-canvas"
 import { CanvasDocumentService } from "../services/design/canvas/document-service"
 import { checkCanvasId } from "../services/design/canvas/document-store"
 import { decodeInlineChatImage } from "../chat-image-decoder"
+import { readDesignAttachmentImage, readDesignAttachmentSource, transferDraftAttachments } from "../services/design/design-attachment-store"
 import { designRequirementSummary } from "../../shared/design-requirement-context"
 import { sourceHash } from "../services/design/document-source"
 import type { DesignPageAssetRef, DesignPageAssetRole } from "../../shared/design-assets"
@@ -671,21 +675,27 @@ function validateCanvasReferences(
   if (
     files != null &&
     (!Array.isArray(files) ||
-      files.length > MAX_DESIGN_PICKER_FILES ||
+      files.length > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxFiles ||
       files.some(
         (file) =>
           !file ||
           typeof file.filename !== "string" ||
           file.filename.length > 512 ||
-          !attachmentExtensions.includes(path.extname(file.filename).toLowerCase()) ||
+          !(attachmentExtensions.includes(path.extname(file.filename).toLowerCase()) ||
+            chatImageExtensions.includes(path.extname(file.filename).toLowerCase()) ||
+            isPagedChatDocument(file.filename)) ||
           !Number.isSafeInteger(file.size) ||
           file.size < 1 ||
-          file.size > MAX_DESIGN_FILE_BYTES ||
+          file.size > (chatImageExtensions.includes(path.extname(file.filename).toLowerCase())
+            ? DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageBytes
+            : DEFAULT_ATTACHMENT_BUDGET_POLICY.maxDocumentBytes) ||
           typeof file.content !== "string" ||
-          !file.content.trim() ||
-          file.content.length > MAX_DESIGN_ATTACHMENT_CHARS
+          file.content.length > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars ||
+          (!file.content.trim() && !file.image && !(file.embeddedImages?.length))
       ) ||
-      files.reduce((sum, file) => sum + file.content.length, 0) > MAX_DESIGN_ATTACHMENT_CHARS)
+      files.reduce((sum, file) => sum + file.content.length, 0) > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars ||
+      files.reduce((sum, file) => sum + file.size, 0) > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTotalBytes ||
+      files.reduce((sum, file) => sum + (file.image ? 1 : file.embeddedImages?.length ?? 0), 0) > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageRefs)
   )
     throw new DesignContextError("entry_validation", "画布文档附件无效或超限")
   const image = patch.attachedImage
@@ -707,12 +717,13 @@ function validateCanvasReferences(
     checkCanvasImagePixels(decoded)
   }
   return {
-    documents: files?.map(({ filename, content, truncated }) => ({
+    documents: files?.filter(file => file.content.trim()).map(({ filename, content, truncated }) => ({
       filename,
       text: content,
       ...(truncated ? { truncated: true } : {})
     })),
-    image: image ? { base64: image.base64, mimeType: "image/webp" as const } : undefined
+    image: image ? { base64: image.base64, mimeType: "image/webp" as const } : undefined,
+    images: undefined as Array<{ base64: string; mimeType: "image/webp" }> | undefined
   }
 }
 
@@ -761,19 +772,50 @@ function buildCanvasDocuments(
 }
 
 function validateDesignRunModel(
-  request: Pick<DesignRunRequest, "modelId" | "imageData" | "mimeType" | "pageAssetIds">
+  request: Pick<DesignRunRequest, "modelId" | "imageData" | "mimeType" | "imageDataList" | "pageAssetIds">
 ) {
   const config = getDesignModelConfig(request.modelId)
   if (!config) {
     throw new Error("当前没有可用的模型，请先在设置中配置或重新选择模型")
   }
   if (
-    Boolean(request.imageData && request.mimeType) &&
+    (Boolean(request.imageData && request.mimeType) || Boolean(request.imageDataList?.length)) &&
     !config.inputModalities?.includes("image")
   ) {
     throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
   }
   return config
+}
+
+async function resolveDesignAttachmentImages(
+  sessionId: string,
+  files: readonly import("../../shared/file-attachment").FileAttachment[] | undefined,
+  attachmentIds: readonly string[] = [],
+  normalizeToWebp = false
+) {
+  const payload: Array<{ base64: string; mimeType: string }> = []
+  const ids = attachmentIds.length
+    ? [...new Set(attachmentIds)]
+    : (files ?? []).flatMap(file => file.attachmentScope === "design" ? attachmentImages(file).map(image => image.id) : [])
+  for (const id of ids) {
+    const stored = await readDesignAttachmentImage({ kind: "design", id: sessionId }, id)
+    let bytes = stored.bytes
+    let mimeType = stored.mimeType
+    if (normalizeToWebp && mimeType !== "image/webp") {
+      const extension = mimeType === "image/png" ? ".png" : mimeType === "image/jpeg" ? ".jpg" : null
+      if (!extension) throw new Error("设计参考图片格式无效")
+      const decoded = await decodeInlineChatImage(
+        `设计附件${extension}`,
+        bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+      )
+      if (!decoded.data?.length) throw new Error("设计参考图无法转换为 WebP")
+      bytes = Buffer.from(decoded.data)
+      mimeType = "image/webp"
+    }
+    payload.push({ base64: bytes.toString("base64"), mimeType })
+    if (payload.length >= DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageRefs) return payload
+  }
+  return payload
 }
 
 function getModel(
@@ -1005,6 +1047,8 @@ interface DesignArtifactFileReadResult {
 interface DesignContextFileSyncItem {
   filename: string
   sourcePath?: string
+  attachmentId?: string
+  attachmentScope?: "design" | "design-draft"
   content?: string
 }
 
@@ -2245,12 +2289,12 @@ function resolveDesignContextDir(
   }
 }
 
-function syncDesignContextFiles(params: DesignContextFilesSyncParams): {
+async function syncDesignContextFiles(params: DesignContextFilesSyncParams): Promise<{
   success: boolean
   dirPath?: string
   files?: Array<{ sourcePath: string; targetPath: string; filename: string }>
   error?: string
-} {
+}> {
   const resolvedDir = resolveDesignContextDir(
     params.workspacePath,
     params.designSessionId,
@@ -2271,6 +2315,8 @@ function syncDesignContextFiles(params: DesignContextFilesSyncParams): {
     for (const item of params.files) {
       const rawName = typeof item.filename === "string" ? item.filename.trim() : ""
       const sourcePath = typeof item.sourcePath === "string" ? item.sourcePath.trim() : ""
+      const attachmentId = typeof item.attachmentId === "string" ? item.attachmentId : ""
+      const attachmentScope = item.attachmentScope
       const content = typeof item.content === "string" ? item.content : null
       if (!rawName) continue
 
@@ -2292,7 +2338,15 @@ function syncDesignContextFiles(params: DesignContextFilesSyncParams): {
         continue
       }
 
+      if (attachmentId && attachmentScope === "design") {
+        const source = await readDesignAttachmentSource({ kind: "design", id: params.designSessionId! }, attachmentId)
+        fs.writeFileSync(targetPath, source)
+        copied.push({ sourcePath: `design-attachment:${attachmentId}`, targetPath, filename: candidate })
+        continue
+      }
       if (!sourcePath) continue
+      // Legacy callers may still send a session-authorized path. New Design attachments
+      // must use attachmentId so a renderer cannot make the main process read arbitrary files.
       const resolvedSource = path.resolve(sourcePath)
       if (!fs.existsSync(resolvedSource) || !fs.statSync(resolvedSource).isFile()) continue
       fs.copyFileSync(resolvedSource, targetPath)
@@ -3211,6 +3265,7 @@ export function registerDesignHandlers(
                   },
                   documents,
                   referenceImage: references?.image,
+                  referenceImages: references?.images,
                   continuation: snapshot.state.canvasRun,
                   scenario: request.canvasScenario,
                   resume: request.resumeOnly,
@@ -5072,12 +5127,19 @@ export function registerDesignHandlers(
         if ("attachedFiles" in patch)
           updates.attachedFiles =
             patch.attachedFiles?.map((file) => ({
+              ...(file.attachmentId ? { attachmentId: file.attachmentId } : {}),
+              ...(file.attachmentScope ? { attachmentScope: file.attachmentScope } : {}),
               filename: file.filename,
-              filePath: file.filename,
+              filePath: "",
               mimeType: typeof file.mimeType === "string" ? file.mimeType : "",
               content: file.content,
               size: file.size,
-              truncated: file.truncated === true
+              truncated: file.truncated === true,
+              ...(file.image ? { image: file.image } : {}),
+              ...(file.embeddedImages ? { embeddedImages: file.embeddedImages } : {}),
+              ...(file.embeddedImageCount !== undefined ? { embeddedImageCount: file.embeddedImageCount } : {}),
+              ...(file.figureAnchors ? { figureAnchors: file.figureAnchors } : {}),
+              ...(file.visualNotice ? { visualNotice: file.visualNotice } : {})
             })) ?? null
         if ("attachedImage" in patch) {
           const image = patch.attachedImage
@@ -5441,6 +5503,21 @@ export function registerDesignHandlers(
         ? { enabled: true, requestedBy: multiPageMode === "multi" ? "explicit" as const : "auto" as const }
         : undefined)
     const userInitiated = Boolean(owner || request.submittedUserMessage)
+    const attachmentImageIds = [
+      ...new Set([
+        ...(request.attachmentImageIds ?? []),
+        ...(brief.files ?? []).flatMap(file =>
+          file.attachmentScope === "design" ? attachmentImages(file).map(image => image.id) : []
+        )
+      ])
+    ].slice(0, DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageRefs)
+    const ordinaryImages = await resolveDesignAttachmentImages(id, brief.files, attachmentImageIds)
+    request.attachmentImageIds = attachmentImageIds
+    if (ordinaryImages.length) {
+      request.imageDataList = ordinaryImages
+      request.imageData = ordinaryImages[0].base64
+      request.mimeType = ordinaryImages[0].mimeType
+    }
     const submission = {
       requestId: request.requestId,
       designSessionId: id,
@@ -5489,6 +5566,11 @@ export function registerDesignHandlers(
       attachedFiles: brief.files,
       attachedImage: image
     })
+    const stagedImages = await resolveDesignAttachmentImages(id, brief.files, attachmentImageIds, true)
+    if (stagedImages.length) references.images = stagedImages.map((item) => ({
+      base64: item.base64,
+      mimeType: "image/webp" as const
+    }))
     if (brief.requirementSummary) {
       const documents = references.documents ?? []
       const combinedLength = documents.reduce(
@@ -5643,7 +5725,7 @@ export function registerDesignHandlers(
     )
   }
 
-  function startFirstTurn(request: DesignRunRequest, owner: BrowserWindow) {
+  async function startFirstTurn(request: DesignRunRequest, owner: BrowserWindow) {
     const snapshot = manager.get(request.designSessionId)
     workspaces.resolveSession(snapshot, request.expectedWorkspaceRevision)
     const { state } = snapshot
@@ -5731,6 +5813,15 @@ export function registerDesignHandlers(
           groupPackage: { enabled: true, requestedBy: groupRequestedBy }
         })
       }, owner)
+    const attachmentImageIds = [
+      ...new Set([
+        ...(request.attachmentImageIds ?? []),
+        ...(brief.files ?? []).flatMap(file =>
+          file.attachmentScope === "design" ? attachmentImages(file).map(image => image.id) : []
+        )
+      ])
+    ].slice(0, DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageRefs)
+    const imageDataList = await resolveDesignAttachmentImages(snapshot.id, brief.files, attachmentImageIds)
     const references =
       state.canvas && brief.files?.length
         ? brief.files.map(({ filename, content }) => `### ${filename}\n${content}`).join("\n\n")
@@ -5744,8 +5835,9 @@ export function registerDesignHandlers(
         kind: "questions",
         prompt,
         skill: null,
-        imageData: brief.image?.base64,
-        mimeType: brief.image?.mimeType
+        attachmentImageIds,
+        imageData: imageDataList[0]?.base64 ?? brief.image?.base64,
+        mimeType: imageDataList[0]?.mimeType ?? brief.image?.mimeType
       },
       true,
       { brief }
@@ -7564,6 +7656,22 @@ export function registerDesignHandlers(
     return { released: designAssetRegistry.revoke(token) }
   })
 
+  ipcMain.handle("design:transfer-draft-attachments", async (event, input: { draftId: string; sessionId: string }) => {
+    if (!input || typeof input.draftId !== "string" || typeof input.sessionId !== "string")
+      return { success: false, error: "设计附件迁移请求无效" }
+    requireDesignSubscriber(event, input.sessionId)
+    await transferDraftAttachments(input.draftId, input.sessionId)
+    return { success: true }
+  })
+
+  ipcMain.handle("design:read-attachment-image", async (event, input: { sessionId: string; attachmentId: string }) => {
+    if (!input || typeof input.sessionId !== "string" || typeof input.attachmentId !== "string")
+      throw new Error("设计附件图片请求无效")
+    requireDesignSubscriber(event, input.sessionId)
+    const image = await readDesignAttachmentImage({ kind: "design", id: input.sessionId }, input.attachmentId)
+    return { base64: image.bytes.toString("base64"), mimeType: image.mimeType }
+  })
+
   ipcMain.handle(
     "design:sync-context-files",
     async (
@@ -7614,7 +7722,9 @@ export function registerDesignHandlers(
         modelId,
         designSystemId,
         imageData,
-        mimeType
+        mimeType,
+        attachmentImageIds,
+        designSessionId
       }: {
         sessionId: string
         prompt: string
@@ -7622,6 +7732,8 @@ export function registerDesignHandlers(
         designSystemId?: string
         imageData?: string
         mimeType?: string
+        attachmentImageIds?: string[]
+        designSessionId?: string
       }
     ) => {
       const channel = `design:questions:${sessionId}`
@@ -7638,13 +7750,20 @@ export function registerDesignHandlers(
         }
       }
 
-      const withReferenceImage = imageData != null || mimeType != null
+      const resolvedAttachmentImages = attachmentImageIds?.length && designSessionId
+        ? await resolveDesignAttachmentImages(designSessionId, undefined, attachmentImageIds)
+        : []
+      const referenceImages = [
+        ...(imageData && mimeType ? [{ base64: imageData, mimeType }] : []),
+        ...resolvedAttachmentImages
+      ]
+      const withReferenceImage = referenceImages.length > 0 || imageData != null || mimeType != null
       if (
         withReferenceImage &&
-        (typeof imageData !== "string" ||
-          !imageData ||
-          !mimeType ||
-          !["image/png", "image/jpeg", "image/webp"].includes(mimeType))
+        referenceImages.some(image =>
+          typeof image.base64 !== "string" || !image.base64 ||
+          !["image/png", "image/jpeg", "image/webp"].includes(image.mimeType)
+        )
       ) {
         send({ type: "error", error: "请选择 PNG、JPEG 或 WebP 参考图" })
         return
@@ -7677,11 +7796,11 @@ export function registerDesignHandlers(
         const systemPrompt = buildQuestionsSystemPrompt(designSystemId) + style
         capturePrompt(sessionId, systemPrompt)
         const userMessage =
-          imageData && mimeType
+          referenceImages.length
             ? new HumanMessage({
                 content: [
                   { type: "text", text: prompt + context },
-                  createModelImageBlock(`data:${mimeType};base64,${imageData}`)
+                  ...referenceImages.map(image => createModelImageBlock(`data:${image.mimeType};base64,${image.base64}`))
                 ]
               })
             : new HumanMessage(prompt + context)
@@ -8236,6 +8355,7 @@ export function registerDesignHandlers(
         tabId,
         imageData,
         mimeType,
+        attachmentImageIds,
         currentHtml,
         skill,
         workspacePath: requestedWorkspacePath,
@@ -8257,6 +8377,7 @@ export function registerDesignHandlers(
         tabId: string
         imageData?: string
         mimeType?: string
+        attachmentImageIds?: string[]
         currentHtml?: string
         skill?: DesignSkillReference
         workspacePath?: string
@@ -8289,9 +8410,18 @@ export function registerDesignHandlers(
         if (win && !win.isDestroyed()) event.sender?.send(channel, data)
       }
 
+      const resolvedAttachmentImages = attachmentImageIds?.length && designSessionId
+        ? await resolveDesignAttachmentImages(designSessionId, undefined, attachmentImageIds)
+        : []
+      // imageDataList is populated by the main process after attachment IDs are authorized.
+      // Renderer-provided bytes are never used as ordinary attachment input.
+      const referenceImages = [
+        ...(imageData && mimeType ? [{ base64: imageData, mimeType }] : []),
+        ...resolvedAttachmentImages
+      ]
       let resolvedConfig: NonNullable<ReturnType<typeof getDesignModelConfig>>
       try {
-        resolvedConfig = validateDesignRunModel({ modelId, imageData, mimeType })
+        resolvedConfig = validateDesignRunModel({ modelId, imageData, mimeType, imageDataList: referenceImages })
       } catch (err) {
         send({ type: "error", error: err instanceof Error ? err.message : String(err) })
         return
@@ -8666,8 +8796,8 @@ export function registerDesignHandlers(
             repairProgressByThread.set(runtimeThreadId, repairProgress)
           }
           const referenceImageMiddleware = createDesignReferenceImageMiddleware(
-            !validationRepair && imageData && mimeType
-              ? { url: `data:${mimeType};base64,${imageData}` }
+            !validationRepair && referenceImages.length
+              ? referenceImages.map(image => ({ url: `data:${image.mimeType};base64,${image.base64}` }))
               : undefined
           )
           const designSnapshot = executionSnapshots.get(sessionId)

@@ -7,17 +7,21 @@ import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "..
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import { botMentionTextBudgets } from "../features/mentions/atFileAttachments"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY, type AttachmentBudgetPolicy } from "../../../shared/attachment-budget-policy"
 
 export const THREAD_ATTACHMENT_SURFACES: readonly string[] = [
   "default", "requirement-session", "harness-project", "harness-feature-session"
 ]
 
 /** Check the complete batch before reading a browser File into an ArrayBuffer. */
-export function browserFileBudgetError(files: readonly { name: string; size: number }[], existingBytes = 0) {
+export function browserFileBudgetError(files: readonly { name: string; size: number }[], existingBytes = 0, policy: AttachmentBudgetPolicy = DEFAULT_ATTACHMENT_BUDGET_POLICY) {
   const totalError = attachmentSourceBudgetError(files, existingBytes)
   if (totalError) return totalError
   for (const file of files) {
-    const limit = attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
+    const image = isChatImagePath(file.name)
+    const limit = file.size > (image ? policy.maxImageBytes : policy.maxDocumentBytes)
+      ? `${image ? "单张图片" : "单个文档"}不能超过 ${image ? policy.maxImageBytes / (1024 * 1024) : policy.maxDocumentBytes / (1024 * 1024)} MiB`
+      : attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
     if (limit) return `文件“${file.name}”${limit}`
   }
   return undefined
@@ -70,6 +74,7 @@ interface JobOptions {
   retract(id: string, attempt?: number): void
   publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
   validate?(file: FileAttachment): void
+  policy?: AttachmentBudgetPolicy
 }
 const pendingMessage = "读取尚未完成，请重新选择原文件。"
 
@@ -141,6 +146,33 @@ export class ComposerFileJobs {
   // A remounted composer must observe the original handoff until its host ACK settles.
   private static readonly saving = new Map<string, ComposerFileJobs>()
   static forDraft(key: string) { return this.saving.get(key) ?? new ComposerFileJobs(key) }
+  static rekey(from: string, to: string, nextScope?: FileJobScope) {
+    if (from === to) return
+    try {
+      const sourceKey = FILE_JOB_DRAFT_PREFIX + from
+      const targetKey = FILE_JOB_DRAFT_PREFIX + to
+      const source = localStorage.getItem(sourceKey)
+      if (source) {
+        let value = source
+        if (nextScope) {
+          try {
+            const rows = JSON.parse(source)
+            if (Array.isArray(rows))
+              value = JSON.stringify(rows.map(row => row && typeof row === "object" && row.receiptToken
+                ? { ...row, receiptScope: nextScope }
+                : row))
+          } catch { /* Keep the original durable descriptor for recovery. */ }
+        }
+        localStorage.setItem(targetKey, value)
+        localStorage.removeItem(sourceKey)
+      }
+    } catch { /* A disabled browser store still permits the active handoff. */ }
+    const controller = this.saving.get(from)
+    if (controller) {
+      this.saving.delete(from)
+      this.saving.set(to, controller)
+    }
+  }
   private rows: ComposerFileRow[]
   private readonly listeners = new Set<() => void>()
   private readonly inputs = new Map<string, ComposerFileInput>()
@@ -289,9 +321,10 @@ export class ComposerFileJobs {
     const pending = this.rows.filter(row => row.state !== "ready")
     const published = new Set(budget.jobIds)
     const unpublished = pending.filter(row => !published.has(row.id))
-    if (inputs.length + budget.count - (mentions?.replacedCount ?? 0) + unpublished.length > MAX_ATTACHMENT_PICKER_FILES) {
+    const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+    if (inputs.length + budget.count - (mentions?.replacedCount ?? 0) + unpublished.length > policy.maxFiles) {
       forgetPaste(inputs)
-      throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`)
+      throw new Error(`附件超过客户端处理上限（${policy.maxFiles} 个）`)
     }
     const bytes = inputs.flatMap((input): { name: string; size: number }[] =>
       input.kind === "file" ? [input.file] :
@@ -363,7 +396,8 @@ export class ComposerFileJobs {
         const input = this.inputs.get(row.id)
         return input?.kind === "workspace" ? [input.filePath] : []
       }) : []
-      let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars)
+      const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+      let remaining = Math.max(0, policy.maxTextChars - budget().chars)
       const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
       const tickets = await window.api.file.reserveJobs({ ...scope, ...this.options().context?.() }, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
@@ -428,7 +462,8 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       const currentBudget = this.options().budget()
       const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
-      const maxLength = scope.fairText ? MAX_ATTACHMENT_TOTAL_CHARS :
+      const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+      const maxLength = scope.fairText ? policy.maxTextChars :
         input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
       const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
       if (!this.current(id, attempt)) return

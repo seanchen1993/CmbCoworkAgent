@@ -95,11 +95,12 @@ export function createCanvasReferenceReader(image: {
 
 /** Pixel blocks are ephemeral. The graph only sees the image tool receipt. */
 export function createCanvasVisionContext(
-  initial?: string,
+  initial?: string | readonly string[],
   reference?: CanvasReferenceReader,
   onInitialObserved?: () => void
 ) {
-  let firstPending = Boolean(initial)
+  const initialImages = typeof initial === "string" ? (initial ? [initial] : []) : [...(initial ?? [])]
+  let firstPending = initialImages.length > 0
   const images = new Map<string, { text: string; url: string; initial?: boolean }>()
   const remember = (text: string, url: string) => {
     const id = randomUUID()
@@ -128,10 +129,10 @@ export function createCanvasVisionContext(
             : undefined
       if (typeof id === "string" && images.has(id)) return images.get(id)
     }
-    return firstPending && initial
+    return firstPending && initialImages.length
       ? {
           text: "本轮参考图。记录后续编辑所需的视觉要点，细节按需重新读取。",
-          url: initial,
+          url: initialImages[0],
           initial: true
         }
       : undefined
@@ -142,7 +143,12 @@ export function createCanvasVisionContext(
       ? [
           ...messages,
           new HumanMessage({
-            content: [{ type: "text", text: image.text }, createModelImageBlock(image.url)]
+            content: [
+              { type: "text", text: image.text },
+              ...(image.initial && initialImages.length > 1
+                ? initialImages.map(url => createModelImageBlock(url))
+                : [createModelImageBlock(image.url)])
+            ]
           })
         ]
       : messages
@@ -152,7 +158,7 @@ export function createCanvasVisionContext(
     project,
     reference,
     storeReference: (url: string) => remember("用户参考图细节", url),
-    imageTokens: (messages: BaseMessage[]) => (current(messages) ? 4096 : 0),
+    imageTokens: (messages: BaseMessage[]) => (current(messages) ? 4096 * Math.max(1, initialImages.length) : 0),
     middleware: createMiddleware({
       name: "designCanvasVision",
       wrapModelCall: async (request, handler) => {
