@@ -1,0 +1,27 @@
+{
+  "python": "3.12.16",
+  "b": {
+    "python-docx": ["docx", "1.2.0"],
+    "python-pptx": ["pptx", "1.0.2"],
+    "openpyxl": ["openpyxl", "3.1.5"],
+    "XlsxWriter": ["xlsxwriter", "3.3.5"],
+    "et_xmlfile": ["et_xmlfile", "2.0.0"],
+    "lxml": ["lxml", "6.1.1"],
+    "Pillow": ["PIL", "13.0.0"],
+    "typing_extensions": ["typing_extensions", "4.16.0"],
+    "pypdf": ["pypdf", "6.21.4"],
+    "pdfplumber": ["pdfplumber", "0.11.9"],
+    "pdfminer.six": ["pdfminer", "20251230"],
+    "pypdfium2": ["pypdfium2", "5.13.0"],
+    "charset-normalizer": ["charset_normalizer", "3.5.3"],
+    "cryptography": ["cryptography", "51.0.1"],
+    "cffi": ["cffi", "2.1.1"],
+    "pycparser": ["pycparser", "3.12"]
+  },
+  "c": {
+    "pandas": ["pandas", "3.0.1"],
+    "numpy": ["numpy", "2.3.5"],
+    "python-dateutil": ["dateutil", "4.0.0"],
+    "tzdata": ["tzdata", "2026.6"]
+  }
+}

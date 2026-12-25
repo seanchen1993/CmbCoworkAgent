@@ -1,0 +1,261 @@
+import { spawn } from "node:child_process"
+import { existsSync } from "node:fs"
+import fsp, {
+  mkdtemp,
+  readFile,
+  readdir,
+  readlink,
+  rm,
+  rmdir,
+  unlink,
+  writeFile
+} from "node:fs/promises"
+import { join, relative, isAbsolute } from "node:path"
+import launcher from "./isolated.py?raw"
+
+export const outputFormats = [
+  "csv",
+  "tsv",
+  "json",
+  "txt",
+  "png",
+  "jpg",
+  "jpeg",
+  "xlsx",
+  "docx",
+  "pptx"
+] as const
+type Runtime = { generation: string; root: string; python: string; extra?: string }
+type Program = {
+  source: string
+  inputs: { as: string; bytes: Uint8Array; format: string }[]
+  outputs: { key: string; format: string }[]
+}
+
+const bwrap = "/usr/bin/bwrap"
+const libs = "/lib/x86_64-linux-gnu"
+const mib = 1024 ** 2
+
+export function canRunFileProgram(): boolean {
+  return (
+    process.platform === "linux" &&
+    process.arch === "x64" &&
+    process.getuid?.() !== 0 &&
+    [bwrap, libs + "/libseccomp.so.2", "/lib64", "/dev/shm"].every(existsSync)
+  )
+}
+
+class ProgramFailure extends Error {}
+export function programErrorCode(error: unknown): string {
+  return error instanceof ProgramFailure ? error.message : "runtime_unavailable"
+}
+
+function requireValid(ok: unknown, code = "invalid_request"): asserts ok {
+  if (!ok) throw new ProgramFailure(code)
+}
+
+function validate(request: Program) {
+  requireValid(
+    Buffer.byteLength(request.source) <= 128 * 1024 &&
+      request.inputs.length <= 32 &&
+      request.outputs.length <= 4 &&
+      request.inputs.reduce((n, v) => n + v.bytes.byteLength, 0) <= 32 * mib,
+    "limit_exceeded"
+  )
+  for (const names of [request.inputs.map((v) => v.as), request.outputs.map((v) => v.key)]) {
+    requireValid(
+      new Set(names).size === names.length &&
+        names.every((name) => /^[A-Za-z0-9_-]{1,64}$/.test(name))
+    )
+  }
+  requireValid(request.inputs.every((v) => /^[a-zA-Z0-9]{1,16}$/.test(v.format)))
+  requireValid(request.outputs.every((v) => outputFormats.some((f) => f === v.format)))
+}
+
+async function launch(
+  runtime: Runtime,
+  dir: string,
+  inputs: string[],
+  outputs: string[],
+  check: boolean,
+  signal: AbortSignal
+) {
+  const python = relative(runtime.root, runtime.python)
+  requireValid(python && !python.startsWith("..") && !isAbsolute(python), "runtime_unavailable")
+  const args = [
+    "--unshare-all",
+    "--die-with-parent",
+    "--new-session",
+    "--cap-drop",
+    "ALL",
+    "--ro-bind",
+    libs,
+    libs,
+    "--ro-bind",
+    "/lib64",
+    "/lib64",
+    "--ro-bind",
+    runtime.root,
+    "/base",
+    "--size",
+    String(64 * mib),
+    "--tmpfs",
+    "/tmp",
+    "--chdir",
+    "/tmp"
+  ]
+  if (runtime.extra) args.push("--ro-bind", runtime.extra, "/extra")
+  for (const file of ["job", ...inputs]) args.push("--ro-bind", join(dir, file), "/" + file)
+  for (const file of outputs) args.push(check ? "--ro-bind" : "--bind", join(dir, file), "/" + file)
+  if (!check) args.push("--bind", join(dir, "report"), "/report")
+  args.push(
+    "--remount-ro",
+    "/",
+    "--",
+    "/base/" + python,
+    "-I",
+    "-B",
+    "-S",
+    "-c",
+    launcher,
+    check ? "check" : "run"
+  )
+  requireValid(!signal.aborted, "cancelled")
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(bwrap, args, {
+      cwd: "/",
+      stdio: "ignore",
+      env: {
+        LANG: "C.UTF-8",
+        HOME: "/tmp",
+        TMPDIR: "/tmp",
+        OPENBLAS_NUM_THREADS: "1",
+        OMP_NUM_THREADS: "1",
+        MKL_NUM_THREADS: "1"
+      }
+    })
+    const stop = () => child.kill("SIGKILL")
+    const timer = setTimeout(stop, 20000)
+    signal.addEventListener("abort", stop, { once: true })
+    let failed = false
+    child.on("error", () => {
+      failed = true
+    })
+    child.once("close", (code, killed) => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", stop)
+      if (signal.aborted) reject(new ProgramFailure("cancelled"))
+      else if (failed || code === 70) reject(new ProgramFailure("runtime_unavailable"))
+      else if (code === 0) resolve()
+      else if (check) reject(new ProgramFailure("verification_failed"))
+      else if (killed || code === 72) reject(new ProgramFailure("limit_exceeded"))
+      else if (code === 71) reject(new ProgramFailure("missing_module"))
+      else if (code === 73) reject(new ProgramFailure("permission_denied"))
+      else reject(new ProgramFailure("program_error"))
+    })
+  })
+}
+
+// Shared /dev/shm can span PID namespaces. Only reclaim marked directories
+// from our own namespace/user after the kernel confirms that the PID is gone.
+export async function reclaimFileJobs(base: string, namespace: string, uid: number) {
+  const prefix = "cmb-file-v1-" + namespace + "-"
+  for (const name of await readdir(base)) {
+    if (!name.startsWith(prefix)) continue
+    const match = /^([1-9][0-9]{0,7})-[A-Za-z0-9]{6}$/.exec(name.slice(prefix.length))
+    if (!match) continue
+    try {
+      process.kill(Number(match[1]), 0)
+      continue
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue
+    }
+    const dir = join(base, name)
+    try {
+      const info = await fsp.lstat(dir)
+      if (!info.isDirectory() || info.uid !== uid || (info.mode & 0o077) !== 0) continue
+      const entries = await readdir(dir)
+      if (!entries.includes(".owner") || entries.length > 39) continue
+      for (const entry of entries) {
+        if (!/^(?:\.owner|job|report|(?:in|out)\d{1,2}\.[a-zA-Z0-9]{1,16})$/.test(entry))
+          throw Error()
+        const file = await fsp.lstat(join(dir, entry))
+        if (
+          !file.isFile() ||
+          file.uid !== uid ||
+          file.nlink !== 1 ||
+          (entry === ".owner" && file.size !== name.length)
+        )
+          throw Error()
+      }
+      if ((await readFile(join(dir, ".owner"), "utf8")) !== name) continue
+      for (const entry of entries) if (entry !== ".owner") await unlink(join(dir, entry))
+      await unlink(join(dir, ".owner"))
+      await rmdir(dir)
+    } catch {
+      // Incomplete ownership evidence or another app instance already cleaned it.
+    }
+  }
+}
+
+// Only pre-created regular files are writable outside the private tmpfs.
+// Parent directories never cross the mount boundary. No stdout protocol.
+export async function runFileProgram(
+  runtime: Runtime,
+  request: Program,
+  signal: AbortSignal
+): Promise<{ report: unknown; artifacts: { key: string; format: string; bytes: Uint8Array }[] }> {
+  validate(request)
+  requireValid(!signal.aborted, "cancelled")
+  requireValid(canRunFileProgram(), "runtime_unavailable")
+  const namespace = /^pid:\[(\d+)\]$/.exec(await readlink("/proc/self/ns/pid"))?.[1]
+  requireValid(namespace && process.getuid, "runtime_unavailable")
+  await reclaimFileJobs("/dev/shm", namespace, process.getuid())
+  const dir = await mkdtemp("/dev/shm/cmb-file-v1-" + namespace + "-" + process.pid + "-")
+  try {
+    await writeFile(join(dir, ".owner"), dir.slice("/dev/shm/".length), { flag: "wx" })
+    const inputs = request.inputs.map((v, i) => "in" + i + "." + v.format)
+    const outputs = request.outputs.map((v, i) => "out" + i + "." + v.format)
+    const job = {
+      source: request.source,
+      inputs: Object.fromEntries(request.inputs.map((v, i) => [v.as, "/" + inputs[i]])),
+      outputs: Object.fromEntries(request.outputs.map((v, i) => [v.key, "/" + outputs[i]]))
+    }
+    for (const [i, file] of inputs.entries())
+      await writeFile(join(dir, file), request.inputs[i].bytes)
+    for (const file of outputs) await writeFile(join(dir, file), "")
+    await writeFile(join(dir, "job"), JSON.stringify(job))
+    await writeFile(join(dir, "report"), "null")
+    await launch(runtime, dir, inputs, outputs, false, signal)
+    async function collect(name: string, max: number) {
+      const path = join(dir, name)
+      const stat = await fsp.lstat(path)
+      requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
+      requireValid(stat.size <= max, "limit_exceeded")
+      return readFile(path)
+    }
+    const data = await collect("report", 65536)
+    let report: unknown
+    try {
+      report = JSON.parse(data.toString("utf8"))
+      JSON.stringify(report)
+    } catch {
+      throw new ProgramFailure("verification_failed")
+    }
+    const artifacts: { key: string; format: string; bytes: Buffer }[] = []
+    for (const [i, file] of outputs.entries()) {
+      artifacts.push({ ...request.outputs[i], bytes: await collect(file, 8 * mib) })
+    }
+    if (outputs.length) {
+      await writeFile(join(dir, "job"), JSON.stringify({ outputs: job.outputs }))
+      await launch(runtime, dir, [], outputs, true, signal)
+      for (const [i, file] of outputs.entries()) {
+        requireValid(artifacts[i].bytes.equals(await collect(file, 8 * mib)), "verification_failed")
+      }
+    }
+    requireValid(!signal.aborted, "cancelled")
+    return { report, artifacts }
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+}

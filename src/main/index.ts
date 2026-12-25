@@ -78,6 +78,7 @@ import {
 } from "./app-tray"
 import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
+import { registerFileRuntime } from "./file-runtime/ipc"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
@@ -1261,6 +1262,7 @@ if (browserNativeMessagingHostLaunch) {
     }
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
+    registerFileRuntime(ipcMain, trustedTaskRenderer)
     registerWorkflowHandlers(ipcMain, canReadThreadHistory)
     const deleteThread = registerThreadHandlers(ipcMain, getDesignCapabilities, canReadThreadHistory, getChatWindow)
     registerBotHandlers(ipcMain, deleteThread, builtinRobotManager, () => mainWindow, getChatWindow)

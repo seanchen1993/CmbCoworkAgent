@@ -1,0 +1,190 @@
+import fsp from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { describe, it, expect, vi } from "vitest"
+import { reclaimFileJobs, canRunFileProgram, programErrorCode, runFileProgram } from "./runner"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
+const root = resolve("resources/file-runtime/stage")
+const runtime = {
+  generation: "test",
+  root,
+  python:
+    process.env.CMB_TEST_FILE_SANDBOX === "1"
+      ? resolve(root, JSON.parse(readFileSync(resolve(root, "manifest.json"), "utf8")).python)
+      : resolve(root, "bin/python3")
+}
+const input = { as: "left", format: "txt", bytes: Buffer.from("hello") }
+const output = { key: "result", format: "csv" }
+const request = { source: "pass", inputs: [input], outputs: [output] }
+const signal = new AbortController().signal
+
+describe("file program boundary", () => {
+  it.each([
+    { ...request, inputs: [input, input] },
+    { ...request, inputs: [{ ...input, format: "../txt" }] },
+    { ...request, outputs: [output, output] },
+    { ...request, outputs: [{ ...output, key: "../data" }] },
+    { ...request, outputs: [{ ...output, format: "exe" }] }
+  ])("rejects duplicate declarations, paths and undeclared formats", async (spec) => {
+    expect(await runFileProgram(runtime, spec, signal).catch(programErrorCode)).toBe(
+      "invalid_request"
+    )
+  })
+  it("rejects excess before staging", async () => {
+    expect(
+      await runFileProgram(runtime, { ...request, source: "一".repeat(50000) }, signal).catch(
+        programErrorCode
+      )
+    ).toBe("limit_exceeded")
+  })
+  it("never includes abort reason or arbitrary errors in diagnostics", async () => {
+    expect(
+      await runFileProgram(runtime, request, AbortSignal.abort("secret")).catch(programErrorCode)
+    ).toBe("cancelled")
+    expect(programErrorCode(new Error("secret"))).toBe("runtime_unavailable")
+  })
+  it.skipIf(canRunFileProgram())("fails closed on unsupported hosts", async () => {
+    expect(await runFileProgram(runtime, request, signal).catch(programErrorCode)).toBe(
+      "runtime_unavailable"
+    )
+  })
+})
+
+it("reclaims only marked dead jobs with private files and the same UID and PID namespace", async () => {
+  const base = await fsp.mkdtemp(resolve(tmpdir(), "cmb-reclaim-"))
+  const names = [
+    "123-abc123",
+    "124-abc123",
+    "125-abc123",
+    "126-abc123",
+    "127-abc123",
+    "128-abc123"
+  ].map((id) => "cmb-file-v1-42-" + id)
+  const realStat = fsp.lstat
+  const kill = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+    expect(signal).toBe(0)
+    if (pid === 124) return true
+    throw Object.assign(Error(), { code: "ESRCH" })
+  })
+  try {
+    for (const [index, name] of names.entries()) {
+      const dir = resolve(base, name)
+      await fsp.mkdir(dir, { mode: 0o700 })
+      await fsp.writeFile(resolve(dir, ".owner"), index === 2 ? "wrong" : name)
+      await fsp.writeFile(resolve(dir, index === 3 ? "unrelated" : "job"), "test")
+    }
+    // Model Linux ownership and permissions on Windows too.
+    vi.spyOn(fsp, "lstat").mockImplementation((async (path: string) => {
+      const stat = await realStat(path)
+      stat.uid = path.includes("127-abc123") ? 2 : 1
+      stat.mode = stat.mode & ~0o077
+      if (path.includes("128-abc123")) stat.mode |= 0o077
+      return stat
+    }) as typeof fsp.lstat)
+    await reclaimFileJobs(base, "41", 1)
+    expect(kill).not.toHaveBeenCalled()
+    await reclaimFileJobs(base, "42", 1)
+    expect((await fsp.readdir(base)).sort()).toEqual(names.slice(1))
+  } finally {
+    vi.restoreAllMocks()
+    await fsp.rm(base, { recursive: true, force: true })
+  }
+})
+
+// Run on a Linux x64 release builder with the trusted B stage.
+describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("Linux file sandbox", () => {
+  it("exposes only selected inputs, denies network and process creation, reopens CSV", async () => {
+    const source = [
+      "from filekit import inputs, output, report",
+      "import os, socket",
+      "assert not os.path.exists('/etc/passwd')",
+      "assert not os.path.exists('/proc/self')",
+      "assert 'PATH' not in os.environ",
+      "for attempt in (socket.socket,os.fork,lambda: inputs['left'].write_text('overwrite')):",
+      "    try: attempt()",
+      "    except OSError: continue",
+      "    raise AssertionError()",
+      "output('result').write_text(inputs['left'].read_text())",
+      "report({'ok':True})"
+    ].join("\n")
+    const result = await runFileProgram(runtime, { ...request, source }, signal)
+    expect(result.report).toEqual({ ok: true })
+    expect(result.artifacts[0].bytes).toEqual(input.bytes)
+  }, 45000)
+  it.each(["pass", "from filekit import output\noutput('result').write_text('=1+1')"])(
+    "withholds absent and active output",
+    async (source) => {
+      expect(
+        await runFileProgram(runtime, { ...request, source }, signal).catch(programErrorCode)
+      ).toBe("verification_failed")
+    },
+    45000
+  )
+  it.each([
+    ["csv", "safe;=1+1"],
+    ["csv", "safe\t+1+1"],
+    ["tsv", "safe,@SUM(1)"],
+    ["csv", "sep=^\nsafe^=1+1"],
+    ["tsv", '"SEP=;"\nsafe;2'],
+    ["csv", 'safe;"＝1+1"']
+  ])(
+    "withholds ambiguous %s output %s",
+    async (format, text) => {
+      const source =
+        "from filekit import output\noutput('result').write_text(" + JSON.stringify(text) + ")"
+      expect(
+        await runFileProgram(
+          runtime,
+          { inputs: [], outputs: [{ ...output, format }], source },
+          signal
+        ).catch(programErrorCode)
+      ).toBe("verification_failed")
+    },
+    45000
+  )
+  it("reopens ordinary B documents written to existing files", async () => {
+    const outputs = ["xlsx", "docx", "pptx"].map((format) => ({ key: format, format }))
+    const source = [
+      "from filekit import output",
+      "import openpyxl, docx, pptx",
+      "openpyxl.Workbook().save(output('xlsx'))",
+      "docx.Document().save(output('docx'))",
+      "p = pptx.Presentation()",
+      "p.slides.add_slide(p.slide_layouts[0])",
+      "p.save(output('pptx'))"
+    ].join("\n")
+    const result = await runFileProgram(runtime, { inputs: [], outputs, source }, signal)
+    expect(result.artifacts.map((v) => v.key)).toEqual(["xlsx", "docx", "pptx"])
+  }, 45000)
+  it.each(["cell.value = '=1+1'", "cell.hyperlink = 'https://example.org'"])(
+    "withholds active spreadsheets",
+    async (assignment) => {
+      const source = [
+        "from filekit import output",
+        "import openpyxl",
+        "book = openpyxl.Workbook()",
+        "cell = book.active['A1']",
+        assignment,
+        "book.save(output('result'))"
+      ].join("\n")
+      expect(
+        await runFileProgram(
+          runtime,
+          { inputs: [], outputs: [{ key: "result", format: "xlsx" }], source },
+          signal
+        ).catch(programErrorCode)
+      ).toBe("verification_failed")
+    },
+    45000
+  )
+  it("cancels an executing process", async () => {
+    expect(
+      await runFileProgram(
+        runtime,
+        { ...request, source: "while True: pass" },
+        AbortSignal.timeout(500)
+      ).catch(programErrorCode)
+    ).toBe("cancelled")
+  })
+})

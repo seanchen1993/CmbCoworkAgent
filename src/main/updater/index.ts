@@ -1,3 +1,4 @@
+import { beginRuntimeUpdate, runtimeUpdateFailed } from "../file-runtime/lifecycle"
 import { updaterLog } from "./logger"
 import { ipcMain, BrowserWindow } from "electron"
 import { unlinkSync } from "fs"
@@ -275,9 +276,9 @@ export function registerUpdaterHandlers(): void {
       }
     }
 
-    notifyAlways("正在安装更新", `正在安装 v${lastCheckResult.version}，完成后应用将自动重启`)
-
+    beginRuntimeUpdate()
     try {
+      notifyAlways("正在安装更新", `正在安装 v${lastCheckResult.version}，完成后应用将自动重启`)
       updaterLog.log("[Updater] Install requested:", {
         channel: lastCheckResult.channel,
         sourceChannel: lastUpdateSource?.channel,
@@ -301,6 +302,7 @@ export function registerUpdaterHandlers(): void {
         )
       }
     } catch (err) {
+      runtimeUpdateFailed()
       updaterLog.error("[Updater] Install failed:", err)
       const message = err instanceof Error ? err.message : "安装失败"
       updateStatus = "error"
@@ -328,7 +330,13 @@ export function registerUpdaterHandlers(): void {
   // Rollback to previous version
   ipcMain.handle("update:rollback", async () => {
     const source = lastUpdateSource ?? getActiveUpdateSource()
-    await rollbackToPrevious(source.baseUrl)
+    beginRuntimeUpdate()
+    try {
+      await rollbackToPrevious(source.baseUrl)
+    } catch (error) {
+      runtimeUpdateFailed()
+      throw error
+    }
     // App will quit after this
   })
 

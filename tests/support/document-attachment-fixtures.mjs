@@ -171,7 +171,8 @@ export function visualPdf(count = 1, scan = false) {
   for (const [index, id] of ids.entries()) {
     const stream = (scan ? "" : "BT /F1 12 Tf 20 160 Td (D3_PAGE_" + (index + 1) + ") Tj ET\n") +
       (scan ? "q 100 0 0 100 20 20 cm BI /W 1 /H 1 /CS /RGB /BPC 8 /F /AHx ID FF0000> EI Q\n"
-        : "1 0 0 rg 20 20 100 100 re f\n")
+        : "1 0 0 rg 20 20 100 100 re f\n") +
+      (index === 16 ? "0 0 1 rg 200 70 60 60 re f\n" : "")
     objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] " +
       "/Resources << /Font << /F1 3 0 R >> >> /Contents " + (id + 1) + " 0 R >>",
     "<< /Length " + stream.length + " >>\nstream\n" + stream + "endstream")

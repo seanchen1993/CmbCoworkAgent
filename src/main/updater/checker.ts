@@ -19,7 +19,11 @@ import { canCompleteWithAsar, isLegacyIntermediateFullUpdate } from "./update-ma
 
 export { compareSemver }
 
+declare const __CMB_RUNTIME_SHA256__: string
+
 export interface AsarInfo {
+  /** SHA256 of the exact B manifest required by this payload, absent for legacy packages. */
+  fileRuntimeSha256?: string
   /**
    * Actual version contained in this package. When omitted, the channel's
    * target version is used for backward compatibility.
@@ -261,7 +265,13 @@ function resolveDownload(
       downloadSize: fullInfo.size
     }
   }
-  const updateType = determineUpdateType(currentVersion, targetVersion, topLevelMinVersion)
+  const installed = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
+  const compatible = (actual: string | undefined, expected: string | undefined) =>
+    (actual === undefined && expected === undefined) ||
+    (typeof actual === "string" && /^[0-9a-f]{64}$/.test(actual) && actual === expected)
+  const updateType = compatible(installed || undefined, asar?.fileRuntimeSha256)
+    ? determineUpdateType(currentVersion, targetVersion, topLevelMinVersion)
+    : "full"
   const platformInfo = platforms?.[platform]
 
   let downloadFile: string
@@ -302,7 +312,8 @@ function resolveDownload(
     }
     if (
       compareSemver(packageVersion, targetVersion) < 0 &&
-      determineUpdateType(packageVersion, targetVersion, topLevelMinVersion) !== "asar"
+      (determineUpdateType(packageVersion, targetVersion, topLevelMinVersion) !== "asar" ||
+        !compatible(fullInfo.fileRuntimeSha256, asar?.fileRuntimeSha256))
     ) {
       throw new Error(
         `full 包版本 ${packageVersion} 安装后无法通过 asar 升级到目标版本 ${targetVersion}`

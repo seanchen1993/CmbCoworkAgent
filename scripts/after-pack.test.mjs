@@ -64,7 +64,7 @@ function fixture(t, platform = "darwin") {
     appOutDir: root,
     arch: Arch.arm64,
     electronPlatformName: platform,
-    packager: { appInfo: { productFilename: "CMBDevClaw" } }
+    packager: { projectDir: root, appInfo: { productFilename: "CMBDevClaw" } }
   }
   return { root, pty, put, native, rg, context, canvas, wasm }
 }

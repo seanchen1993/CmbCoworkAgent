@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import {
   constants,
   copyFileSync,
+  cpSync,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -73,6 +74,8 @@ function stageSources(host) {
     copyFileSync(join(root, name), dest, constants.COPYFILE_FICLONE)
   }
   copyFileSync(join(root, ".env"), join(host, ".env"))
+  const stage = "resources/file-runtime/stage"
+  if (existsSync(join(root, stage))) cpSync(join(root, stage), join(host, stage), { recursive: true })
   run(host, process.execPath, ["scripts/env-crypt.mjs", "decrypt-file", ".env"])
 }
 

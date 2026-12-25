@@ -1,0 +1,188 @@
+import ctypes as c
+import json
+from pathlib import Path
+import sys
+import types
+
+
+# Install before vendor imports and user code. Default EPERM blocks socket,
+# clone, exec, ptrace, mount, io_uring and changes to hard limits.
+def restrict():
+    import resource
+    for limit, value in [(resource.RLIMIT_AS, 1024**3), (resource.RLIMIT_CPU, 15),
+                         (resource.RLIMIT_FSIZE, 8*1024**2), (resource.RLIMIT_NOFILE, 96),
+                         (resource.RLIMIT_CORE, 0)]:
+        resource.setrlimit(limit, (value, value))
+    lib = c.CDLL("libseccomp.so.2")
+    lib.seccomp_init.restype = c.c_void_p
+    ctx = c.c_void_p(lib.seccomp_init(0x50001))
+    if not ctx:
+        raise RuntimeError()
+    for name in """
+        read write readv writev close open openat stat fstat lstat newfstatat statx
+        lseek pread64 pwrite64 access faccessat getdents64 readlink readlinkat
+        mkdir mkdirat rmdir unlink unlinkat rename renameat ftruncate truncate
+        getcwd chdir fsync fdatasync fcntl flock dup dup2 dup3 umask
+        brk mmap mprotect madvise mremap munmap futex sched_yield sched_getaffinity
+        clock_gettime clock_getres gettimeofday nanosleep clock_nanosleep times
+        rt_sigaction rt_sigreturn rt_sigprocmask sigaltstack
+        getuid geteuid getgid getegid getpid getppid gettid uname sysinfo
+        getrandom getrusage getrlimit exit exit_group
+    """.split():
+        nr = lib.seccomp_syscall_resolve_name(name.encode())
+        if nr < 0 or lib.seccomp_rule_add(ctx, 0x7fff0000, nr, 0) != 0:
+            raise RuntimeError()
+    if lib.seccomp_load(ctx) != 0:
+        raise RuntimeError()
+
+
+def check_image(path, fmt):
+    from PIL import Image
+    with Image.open(path, formats=["PNG" if fmt == "png" else "JPEG"]) as image:
+        if image.width*image.height > 16000000 or getattr(image,"is_animated",False):
+            raise ValueError()
+        image.load()
+
+
+def check_office(path, fmt):
+    import io
+    import re
+    import zipfile
+    import xml.etree.ElementTree as ET
+    from urllib.parse import unquote
+    with zipfile.ZipFile(path) as archive:
+        names = set()
+        total = 0
+        for item in archive.infolist():
+            name = item.filename
+            total += item.file_size
+            if (len(names) >= 2048 or total > 32*1024**2 or item.flag_bits & 1 or
+                name.lower() in names or name.startswith("/") or ".." in name.split("/") or
+                "\\" in name or ":" in name or item.orig_filename != name):
+                raise ValueError()
+            names.add(name.lower())
+            if item.is_dir():
+                continue
+            data = archive.read(item)
+            if name.lower().endswith((".jpg", ".jpeg", ".png")):
+                check_image(io.BytesIO(data), name.split(".")[-1].lower())
+                continue
+            # The bundled python-pptx 1.0.2 template includes one printer settings blob.
+            if fmt == "pptx" and name == "ppt/printerSettings/printerSettings1.bin":
+                import hashlib
+                if hashlib.sha256(data).hexdigest() == "d7768f87e07d29634782e448ece1cddd05a52b9499254222b1190bc8f6dc579e":
+                    continue
+            if not name.endswith((".rels", ".xml")):
+                raise ValueError()
+            text = data.decode("utf-8-sig")
+            if "<!" in text or "\0" in text:
+                raise ValueError()
+            if re.search(r"""<\?xml[^>]*encoding\s*=\s*["'](?!utf-8["'])""", text, re.I):
+                raise ValueError()
+            root = ET.fromstring(text)
+            for node in root.iter():
+                tag = node.tag.split("}")[-1].lower()
+                # Table columns and pivot fields can carry executable formulas
+                # outside cell <f> nodes, including namespaced attributes.
+                if "formula" in tag or any("formula" in key.split("}")[-1].lower()
+                                           for key in node.attrib):
+                    raise ValueError()
+                if tag in {"f","definedname","fldsimple","ddelink","externalbook",
+                           "querytable","webpr","dbpr","olelink","macrosheet","dialogsheet",
+                           "instrtext","fldchar","oleobject","object","control","altchunk",
+                           "externalreference","connection","hyperlink","script","hlinkclick","hlinkhover"}:
+                    raise ValueError()
+                if tag == "relationship":
+                    target = unquote(node.get("Target", ""))
+                    if (node.get("TargetMode","Internal") != "Internal" or not target or
+                        ":" in target or "//" in target or "\\" in target):
+                        raise ValueError()
+                content = node.get("ContentType","").lower()
+                if any(term in content for term in ("macro","vba","activex","oleobject")):
+                    raise ValueError()
+    if fmt == "xlsx":
+        from openpyxl import load_workbook
+        book = load_workbook(path, keep_links=False)
+        if not book.worksheets:
+            raise ValueError()
+        book.close()
+    elif fmt == "docx":
+        from docx import Document
+        Document(path)
+    else:
+        from pptx import Presentation
+        if not len(Presentation(path).slides):
+            raise ValueError()
+
+
+def verify(path):
+    fmt = path.suffix[1:]
+    if fmt in ("png","jpg","jpeg"):
+        check_image(path, fmt)
+    elif fmt in ("xlsx","docx","pptx"):
+        check_office(path, fmt)
+    else:
+        text = path.read_text("utf-8-sig")
+        if "\0" in text:
+            raise ValueError()
+        if fmt == "json":
+            json.dumps(json.loads(text), allow_nan=False)
+        elif fmt in ("csv","tsv"):
+            check_delimited(text, "," if fmt == "csv" else "\t")
+
+
+def check_delimited(text, delimiter):
+    import csv
+    import io
+    import re
+    import unicodedata
+
+    # A spreadsheet can ignore the extension and infer its own dialect.
+    # Check physical boundaries too, even inside a quoted multiline field.
+    normalized = unicodedata.normalize("NFKC", text)
+    normalized = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", normalized)
+    if re.search(r'(?im)^[^\S\n]*(?:"[^\S\n]*)?sep\s*=', normalized) or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
+        raise ValueError()
+    for part in re.split(r"[,;\t|\r\n]", normalized):
+        value = re.sub(r'^[\s"]+', '', part).rstrip().rstrip('"').rstrip()
+        if value.startswith(("=", "+", "-", "@")):
+            if not re.fullmatch(r"[+-](?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value):
+                raise ValueError()
+    for row in csv.reader(io.StringIO(text), delimiter=delimiter, strict=True):
+        for cell in row:
+            if cell.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
+                float(cell)
+
+
+def report(value):
+    data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    if len(data) > 65536:
+        raise OverflowError()
+    Path("/report").write_bytes(data)
+
+
+if __name__ == "__main__":
+    try:
+        restrict()
+    except BaseException:
+        sys.exit(70)
+    import site
+    sys.path.extend(["/base/vendor", *site.getsitepackages(), "/extra"])
+    config = json.loads(Path("/job").read_bytes())
+    outputs = {key: Path(path) for key,path in config["outputs"].items()}
+    if sys.argv[1] == "check":
+        for path in outputs.values():
+            verify(path)
+    else:
+        kit = sys.modules["filekit"] = types.ModuleType("filekit")
+        kit.inputs = {key: Path(path) for key,path in config["inputs"].items()}
+        kit.output = outputs.__getitem__
+        kit.report = report
+        try:
+            exec(compile(config["source"], "<program>", "exec"), {"__name__":"__main__"})
+        except ImportError:
+            sys.exit(71)
+        except (MemoryError, OverflowError):
+            sys.exit(72)
+        except PermissionError:
+            sys.exit(73)

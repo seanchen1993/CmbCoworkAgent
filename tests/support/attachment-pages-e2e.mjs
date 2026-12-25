@@ -48,6 +48,10 @@ try {
         const meta = await sharp(bytes).metadata()
         assert.equal(meta.format, "webp")
         assert.equal(meta.width, 1280)
+        // A blue block occurs only on physical page 17, beyond the figure index.
+        const [r, g, b] = await sharp(bytes)
+          .extract({ left: 980, top: 426, width: 1, height: 1 }).removeAlpha().raw().toBuffer()
+        assert.ok(b > 190 && r < 60 && g < 60, "missing page 17 pixel marker")
       }
       finished.add(body.model)
       reply(body, response, room ? "(pass)" : "CHECKED_OK")

@@ -33,6 +33,23 @@ beforeEach(() => {
 })
 
 describe("selectChannelTarget — stable channel basics", () => {
+  it("requires a full package when the ASAR needs a different runtime", () => {
+    const asar = { ...stableManifest.asar!, fileRuntimeSha256: "a".repeat(64) }
+    const latest = { ...stableManifest, asar }
+    expect(selectChannelTarget(latest, "1.2.1", user, "linux")?.updateType).toBe("full")
+    const full = { ...stableManifest.full!, version: "1.2.2" }
+    expect(() => selectChannelTarget({ ...latest, full }, "1.2.1", user, "linux")).toThrow()
+    expect(selectChannelTarget({ ...latest, full: { ...full, fileRuntimeSha256: asar.fileRuntimeSha256 } },
+      "1.2.1", user, "linux")?.updateType).toBe("full")
+    vi.stubGlobal("__CMB_RUNTIME_SHA256__", asar.fileRuntimeSha256)
+    try {
+      expect(selectChannelTarget(latest, "1.2.1", user, "linux")?.updateType).toBe("asar")
+      expect(selectChannelTarget(stableManifest, "1.2.1", user, "linux")?.updateType).toBe("full")
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it("returns null when current is already at the stable version", () => {
     const r = selectChannelTarget(
       { ...stableManifest, version: "1.2.3" },

@@ -99,13 +99,14 @@
     "predist": "npm run clean:win-code-exe",
     "predist:win": "npm run clean:win-code-exe",
     "prepare:task-commit-git": "node scripts/prepare-task-commit-git.mjs",
+    "prepare:file-runtime": "node scripts/file-runtime.cjs",
     "predist:mac": "npm run clean:win-code-exe",
     "dist": "npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
     "dist:win": "npm run build && electron-builder --win",
     "dist:win:local": "node scripts/build-win-local.mjs",
     "dist:mac": "npm run build && npm run package:mac",
     "package:mac": "node scripts/with-macos-deployment-target.mjs electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
-    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs",
+    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/file-runtime.test.mjs",
     "test:mac-package": "node scripts/smoke-macos-package.mjs",
     "dist:linux": "npm run build && electron-builder --linux --x64 --publish=never",
     "server:cache": "node scripts/server-cache.js",
@@ -139,6 +140,7 @@
     ],
     "mac": {
       "minimumSystemVersion": "12.0",
+      "signIgnore": ["/Contents/Resources/file-runtime/"],
       "artifactName": "${productName}-${version}-macos-${arch}.${ext}",
       "target": [
         {

@@ -1,4 +1,5 @@
 import { resolve } from "path"
+import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 import { readFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync } from "fs"
 import { defineConfig } from "electron-vite"
@@ -10,6 +11,7 @@ import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
 // import {app} from "electron"
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
+const runtimeManifest = resolve("resources/file-runtime/stage/manifest.json")
 const requireDependency = createRequire(import.meta.url)
 
 // Plugin to copy resources to output
@@ -103,6 +105,13 @@ const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minify
 
 export default defineConfig(({ command }) => ({
   main: {
+    define: {
+      __CMB_RUNTIME_SHA256__: JSON.stringify(
+        existsSync(runtimeManifest)
+          ? createHash("sha256").update(readFileSync(runtimeManifest)).digest("hex")
+          : ""
+      )
+    },
     esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {

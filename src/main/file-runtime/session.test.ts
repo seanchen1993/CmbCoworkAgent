@@ -1,0 +1,147 @@
+import { expect, it, vi } from "vitest"
+import { processFiles } from "./session"
+const runtime = {
+  generation: "v1",
+  root: "/private",
+  python: "/private/bin",
+  modules: { docx: "1" },
+  available: { numpy: "2" },
+  extra: undefined,
+  cOrigin: "https://private.invalid"
+}
+const source = "sensitive script"
+const args = { generation: "v1", source, inputs: [], outputs: [] }
+const data = { format: "txt", bytes: Buffer.from("private input") }
+const done = { choices: [{ finish_reason: "stop", message: { content: "done" } }] }
+function call(id: string, params: unknown, name = "run_file_program") {
+  return {
+    choices: [
+      {
+        finish_reason: "tool_calls",
+        message: {
+          content: "private text",
+          reasoning_content: "private thoughts",
+          tool_calls: [
+            { id, type: "function", function: { name, arguments: JSON.stringify(params) } }
+          ]
+        }
+      }
+    ]
+  }
+}
+function setup(...replies: unknown[]) {
+  return {
+    resolve: vi.fn(async () => runtime),
+    signal: new AbortController().signal,
+    check: vi.fn(),
+    skills: vi.fn(async () => ""),
+    grant: vi.fn(async () => false),
+    deliver: vi.fn(async () => true),
+    complete: vi.fn(async () => replies.shift()),
+    run: vi.fn(async () => ({ report: 1, artifacts: [] as (typeof data & { key: string })[] }))
+  }
+}
+it("keeps the isolated protocol private, supports zero-input creation and iterative verification", async () => {
+  const host = setup(
+    call(
+      "q",
+      { modules: ["docx", "numpy", "constructor"], skills: ["xlsx"] },
+      "load_workspace_dependencies"
+    ),
+    call("a", { ...args, outputs: [{ key: "demo", format: "txt" }] }),
+    call("b", { ...args, inputs: [{ ref: "a1", as: "again" }] }),
+    done
+  )
+  host.run.mockResolvedValueOnce({ report: 1, artifacts: [{ key: "demo", ...data }] })
+  expect(await processFiles(host, "make", [])).toEqual({ answer: "done", saved: 1, runs: 2 })
+  expect(host.skills).toHaveBeenCalledWith(["xlsx"])
+  expect(host.run).toHaveBeenLastCalledWith(
+    runtime,
+    expect.objectContaining({ inputs: [{ as: "again", ...data }] }),
+    host.signal
+  )
+  const sent = JSON.stringify(host.complete.mock.calls)
+  for (const s of [
+    "private input",
+    "private text",
+    "private thoughts",
+    "/private",
+    "private.invalid"
+  ])
+    expect(sent).not.toContain(s)
+  expect(sent).toContain("requires:C")
+})
+it("only selects the granted inputs, in model order", async () => {
+  const host = setup(
+    call("a", {
+      ...args,
+      inputs: [
+        { ref: "r2", as: "other" },
+        { ref: "r1", as: "start" }
+      ]
+    }),
+    done
+  )
+  const second = { ...data, format: "csv" }
+  await processFiles(host, "compare", [data, second])
+  expect(host.run).toHaveBeenCalledWith(
+    runtime,
+    expect.objectContaining({
+      inputs: [
+        { ...second, as: "other" },
+        { ...data, as: "start" }
+      ]
+    }),
+    host.signal
+  )
+})
+it("rejects stale, forged or undeclared grants and duplicate aliases", async () => {
+  for (const p of [
+    { generation: "old" },
+    { path: "/" },
+    { inputs: [{ ref: "r7", as: "x" }] },
+    {
+      inputs: [
+        { ref: "r1", as: "x" },
+        { ref: "r1", as: "x" }
+      ]
+    }
+  ]) {
+    const host = setup(call("a", { ...args, ...p }), done)
+    await processFiles(host, "p", [data])
+    expect(host.run).not.toHaveBeenCalled()
+  }
+})
+it("never replays a consumed tool id", async () => {
+  const host = setup(call("a", args), call("a", args))
+  await expect(processFiles(host, "p", [])).rejects.toThrow()
+  expect(host.run).toHaveBeenCalledTimes(1)
+})
+it("does not retry denied C or accept custom URLs", async () => {
+  const pack = { pack: "C", generation: "v1" }
+  const host = setup(
+    ...[{ ...pack, url: "file:" }, pack, pack].map((p, i) =>
+      call("id" + i, p, "request_runtime_pack")
+    ),
+    done
+  )
+  await processFiles(host, "p", [])
+  expect(host.grant).toHaveBeenCalledTimes(1)
+})
+it("drops the entire response when revoked mid-call or malformed", async () => {
+  const bad = call("a", args)
+  bad.choices[0].message.tool_calls.push(bad.choices[0].message.tool_calls[0])
+  for (const reply of [bad, call("a", args)]) {
+    const host = setup()
+    host.complete.mockImplementation(async () => {
+      if (reply !== bad)
+        host.check.mockImplementation(() => {
+          throw Error("revoked")
+        })
+      return reply
+    })
+    await expect(processFiles(host, "p", [data])).rejects.toThrow()
+    expect(host.run).not.toHaveBeenCalled()
+    expect(host.deliver).not.toHaveBeenCalled()
+  }
+})
