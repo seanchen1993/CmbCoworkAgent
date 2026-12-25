@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest"
 import { processFiles } from "./session"
+import { outputFormats } from "./runner"
 const runtime = {
   generation: "v1",
   root: "/private",
@@ -53,7 +54,7 @@ it("keeps the isolated protocol private, supports zero-input creation and iterat
   )
   host.run.mockResolvedValueOnce({ report: 1, artifacts: [{ key: "demo", ...data }] })
   expect(await processFiles(host, "make", [])).toEqual({ answer: "done", saved: 1, runs: 2 })
-  expect(host.skills).toHaveBeenCalledWith(["xlsx"])
+  expect(host.skills.mock.calls).toEqual([[["xlsx"]]])
   expect(host.run).toHaveBeenLastCalledWith(
     runtime,
     expect.objectContaining({ inputs: [{ as: "again", ...data }] }),
@@ -70,6 +71,22 @@ it("keeps the isolated protocol private, supports zero-input creation and iterat
     expect(sent).not.toContain(s)
   expect(host.enable).toHaveBeenCalledWith("v1")
 })
+it.each(outputFormats)(
+  "does not activate skills for %s artifacts or their reuse",
+  async (format) => {
+    const output = { key: "sample", format }
+    const host = setup(
+      call("create", { ...args, outputs: [output] }),
+      call("verify", { ...args, inputs: [{ ref: "a1", as: "tmp" }] }),
+      done
+    )
+    host.run.mockResolvedValueOnce({ report: 1, artifacts: [{ ...output, bytes: data.bytes }] })
+    await processFiles(host, "inspect", [{ ...data, format: "docx" }])
+    expect(host.skills.mock.calls).toEqual([[["docx"]]])
+    expect(host.run).toHaveBeenCalledTimes(2)
+  }
+)
+
 it("only selects the granted inputs, in model order", async () => {
   const host = setup(
     call("a", {
@@ -132,6 +149,7 @@ it("only activates local C when its modules are requested, then rejects stale co
     })
   })
   await processFiles(host, "p", [])
+  expect(host.skills).not.toHaveBeenCalled()
   expect(host.enable).toHaveBeenCalledTimes(1)
   expect(host.run).not.toHaveBeenCalled()
   expect(JSON.stringify(host.complete.mock.calls)).not.toContain("/private")
@@ -154,7 +172,7 @@ it("drops the entire response when revoked mid-call or malformed", async () => {
   }
 })
 
-it("lets a model request non-Office skills and supplies new output guidance for verification", async () => {
+it("keeps explicitly requested skills when generating a different output format", async () => {
   const host = setup(
     call("ask", { modules: [], skills: ["png", "jsonl", "zip"] }, "load_workspace_dependencies"),
     call("write", { ...args, outputs: [{ key: "final", format: "txt" }] }),
@@ -170,7 +188,8 @@ it("lets a model request non-Office skills and supplies new output guidance for 
       ])
     })
   expect(host.complete).toHaveBeenNthCalledWith(2, withGuide("png,jsonl,zip"))
-  expect(host.complete).toHaveBeenNthCalledWith(3, withGuide("\ntxt\n"))
+  expect(host.complete).toHaveBeenNthCalledWith(3, withGuide("png,jsonl,zip"))
+  expect(host.skills.mock.calls).toEqual([[["png", "jsonl", "zip"]]])
   expect(host.deliver).toHaveBeenCalledOnce()
 })
 

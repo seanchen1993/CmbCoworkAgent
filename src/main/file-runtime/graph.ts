@@ -58,7 +58,7 @@ export function planMaterials(
 ) {
   if (!docs) {
     if (turn.source !== "desktop" || turn.hasInputs || positions.length) throw Error("missing")
-    return { description: "不使用任何已有文件", load: async () => [] as Material[] }
+    return { description: "不使用任何已有文件", originals: [], load: async () => [] as Material[] }
   }
   if (
     !positions.length ||
@@ -78,7 +78,7 @@ export function planMaterials(
     const format = original ? inputFormat(file.name) : "json"
     const projection = original ? undefined : JSON.stringify(records)
     return {
-      position,
+      file: { ...file },
       format,
       original,
       projection,
@@ -87,13 +87,16 @@ export function planMaterials(
   })
   checkFileInputBytes(entries.reduce((sum, e) => sum + (e.size ?? 0), 0))
   return {
+    // Only original attachments can select guides. JSON projections and
+    // Python artifacts are transport data, regardless of their format.
+    originals: entries.filter((entry) => entry.original).map((entry) => entry.file),
     description: entries
       .map(
         (e, i) =>
           "r" +
           (i + 1) +
           " 对应位置 " +
-          e.position +
+          e.file.position +
           (e.original ? " 的整件（包括隐藏、裁剪外内容）" : " 的已读片段 JSON（不代表整件）")
       )
       .join("\n"),
@@ -105,7 +108,7 @@ export function planMaterials(
         turn.check()
         docs.assertCurrent()
         const bytes = e.original
-          ? await docs.authorizedOriginal!(e.position, signal)
+          ? await docs.authorizedOriginal!(e.file.position, signal)
           : Buffer.from(e.projection!)
         checkFileInputBytes((total += bytes.length))
         docs.assertCurrent()
@@ -206,7 +209,9 @@ export function fileProgramMiddleware(binding: Binding) {
             scope:
               inputs.description + (previews ? "\n程序预览图片将发送给当前模型，不另存。" : ""),
             inputs: inputs.load,
-            skills: binding.skills,
+            loadInputSkills: inputs.originals.length
+              ? () => binding.skills?.load(inputs.originals)
+              : undefined,
             confirm: async (message, detail, limit) => {
               check()
               const approval = randomUUID()

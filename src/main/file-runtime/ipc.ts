@@ -188,7 +188,7 @@ export interface BoundTask {
   check(headers?: Headers): void
   confirm(message: string, detail: string, signal: AbortSignal): Promise<boolean>
   inputs(signal: AbortSignal): Promise<import("./session").Material[]>
-  skills?: import("../agent/attachment-skills").AttachmentSkills
+  loadInputSkills?(): Promise<void> | undefined
 }
 export async function executeTask(
   win: BrowserWindow,
@@ -352,16 +352,9 @@ export async function executeTask(
       return true
     }
     if (turn) {
-      turn.direct.progress("校验内置环境")
-      await turn.skills?.load(
-        [...inputs, ...(turn.direct.program.outputs ?? [])].map(({ format }, i) => ({
-          name: "input." + format,
-          position: i + 1,
-          unscanned: true,
-          imageCount: 0
-        }))
-      )
+      await turn.loadInputSkills?.()
       check()
+      turn.direct.progress("校验内置环境")
       if (turn.source !== "desktop")
         return await runDirect(root, turn.direct, inputs, signal, check, deliver)
       const pending: { name: string; item: Material }[] = []

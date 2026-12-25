@@ -147,3 +147,13 @@ it("announces a successfully read guide once even across repeat calls", async ()
   await guide.load(inputs)
   expect(guide.takeNotice?.()).toBe("")
 })
+
+it("leaves other skills available through normal read_file after automatic activation", async () => {
+  const { tracker, backend } = setup()
+  const guide = await activate([file("a.docx")], backend, builtin, [builtin])
+  expect(guide.text).not.toContain("图像与矢量文件核对")
+  const extra = await backend.read(join(builtin, "attachment-images", "SKILL.md"), 0)
+  expect(extra).toContain("图像与矢量文件核对")
+  expect(tracker.getUsedSkillNames()).toEqual(["attachment-documents", "attachment-images"])
+  expect(guide.takeNotice?.()).toBe("\n已读取技能 attachment-documents/SKILL.md")
+})

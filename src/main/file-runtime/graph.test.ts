@@ -52,6 +52,7 @@ it("binds prior versions to the listed positions, rejects an empty or hidden bat
   expect(() => planMaterials(turn, docs, { ...scope, listed: new Set([1]) }, [2])).toThrow()
   expect(() => planMaterials({ ...turn, threadId: "fork" }, docs, scope, [2])).toThrow()
   const inputs = planMaterials(turn, docs, scope, [2, 1])
+  expect(inputs.originals).toEqual([docs.files[1], docs.files[0]])
   expect(original).not.toHaveBeenCalled()
   expect(await inputs.load(signal)).toHaveLength(2)
   expect(original).toHaveBeenCalledTimes(2)
@@ -73,7 +74,9 @@ it("grants Bot and legacy material only as read projections, never the underlyin
       }))
     }
     expect(() => planMaterials({ ...turn, source }, bound, scope, [1])).toThrow()
-    const [item] = await planMaterials({ ...turn, source }, bound, scope, [2]).load(signal)
+    const plan = planMaterials({ ...turn, source }, bound, scope, [2])
+    expect(plan.originals).toEqual([])
+    const [item] = await plan.load(signal)
     expect(Buffer.from(item.bytes).toString()).toBe('["selected"]')
   }
   expect(original).not.toHaveBeenCalled()
@@ -84,7 +87,9 @@ it("issues a single root grant bound to returned arguments, never exposes privat
     type: "approve" as const,
     tool_call_id: req.id
   }))
+  const load = vi.fn(async () => {})
   const middleware = fileProgramMiddleware({
+    skills: { text: "", load },
     turn,
     docs,
     scope: () => scope,
@@ -96,7 +101,12 @@ it("issues a single root grant bound to returned arguments, never exposes privat
     name: string
     invoke: (v: unknown) => Promise<{ content: string }>
   }
-  const args = { title: "count", positions: [1], source: "pass" }
+  const args = {
+    title: "count",
+    positions: [1],
+    source: "pass",
+    outputs: [{ key: "summary", format: "json", save: true }]
+  }
   const issue = async (id: string, advertised = true) => {
     const call = { name: op.name, id, args, type: "tool_call" as const }
     await (
@@ -110,6 +120,7 @@ it("issues a single root grant bound to returned arguments, never exposes privat
   execute.mockImplementation(async (_w, _r, _valid, task: BoundTask) => {
     expect(await task.confirm("consent", "scope", signal)).toBe(true)
     expect(await task.inputs(signal)).toHaveLength(1)
+    await task.loadInputSkills?.()
     task.direct.report("private evidence")
     return "receipt"
   })
@@ -131,6 +142,7 @@ it("issues a single root grant bound to returned arguments, never exposes privat
   })
   expect(receipt.content).not.toContain("private evidence")
   await op.invoke(call)
+  expect(load.mock.calls).toEqual([[[docs.files[0]]]])
   expect(approve).toHaveBeenCalledTimes(1)
   expect(execute).toHaveBeenCalledTimes(1)
 })

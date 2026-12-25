@@ -241,6 +241,10 @@ f.report(counts)`
       await worked.waitFor({ timeout: 12000 })
       if ((await worked.getAttribute("aria-expanded")) === "false") await worked.click()
       await row.waitFor({ timeout: 12000 })
+      const expectedSkill = scan ? "pdf" : word ? "documents" : "spreadsheets"
+      assert.deepEqual(await page.locator("[data-file-skill]").allTextContents(), [
+        "已读取技能 attachment-" + expectedSkill + "/SKILL.md"
+      ])
       if (!scan) {
         const download = page.getByRole("button", { name: /^下载 total\.json/ }).last()
         await page.evaluate(() => {
