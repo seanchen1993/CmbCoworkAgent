@@ -108,6 +108,42 @@ describe("product draft chat", () => {
     expect(update.mock.calls[0][0]({ localPage: 3, localId: "req" })).toEqual({ localPage: 1, localId: "req", localSort })
   })
 
+  it("opens the new PRD form without a system and creates it using the existing unassigned system", async () => {
+    const setDraftSystemId = vi.fn(), setDraftDomainSelection = vi.fn(), setSystemDialogOpen = vi.fn(), setRequirementDialogOpen = vi.fn()
+    const start = evaluate<() => void>(expression(root + "requirement/RequirementEntryView.tsx", "startNewRequirement"), {
+      useCallback: (fn: unknown) => fn, openCreateOnMount: false, screen: "history",
+      setNewRequirementSource: vi.fn(), setDraftSystemId, setDraftDomainSelection, setSystemDialogOpen, setRequirementDialogOpen
+    })
+    start()
+    expect(setDraftSystemId).toHaveBeenCalledWith(null)
+    expect(setDraftDomainSelection).toHaveBeenCalledWith(undefined)
+    expect(setSystemDialogOpen).toHaveBeenCalledWith(false)
+    expect(setRequirementDialogOpen).toHaveBeenCalledWith(true)
+    const create = vi.fn(async () => ({ requirement: { reqId: "req" }, installedSkills: [] }))
+    const unassigned = { id: "unassigned", name: "未分类需求" }
+    const addCustomSystem = vi.fn(() => unassigned)
+    const onStartConversation = vi.fn(), toastError = vi.fn()
+    const domainSelection = { domain: { id: "sys", type: "DIGITAL_PRODUCT", name: "系统" }, epicRequirementTitle: "专题" }
+    const confirmCode = expression(root + "requirement/NewRequirementDialog.tsx", "handleConfirm")
+    const confirm = (system: { id: string; name: string } | null) => evaluate<() => Promise<void>>(confirmCode, {
+      source: "text", file: null, url: "", initialDescription: "需求描述", workDir: "/test", title: "需求", attachments: [],
+      backgroundMaterialsRef: { current: null }, backgroundUrls: [], setSaving: vi.fn(), setPreparingSkill: vi.fn(),
+      system, domainSelection, useRequirementStore: { getState: () => ({ addCustomSystem }) }, createRequirementWithSkills: create,
+      skillInstructions: "", selectedSkillPaths: [], updateSkillStatus: vi.fn(), updateRequirementSettings: vi.fn(),
+      fromPersistedRequirement: (req: unknown, name: string) => ({ req, name }), displayRequirementSystemName: (item: { name: string }) => item.name,
+      onOpenChange: vi.fn(), onStartConversation, decideWithoutQuestions: false, setSkillStatuses: vi.fn(), toast: { error: toastError }
+    })()
+    await confirm(null)
+    expect(addCustomSystem).toHaveBeenCalledExactlyOnceWith("未分类需求")
+    expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ systemId: "unassigned", domainSelection: undefined }), expect.anything())
+    expect(onStartConversation).toHaveBeenLastCalledWith(expect.objectContaining({ name: "未分类需求" }), expect.anything())
+    await confirm({ id: "sys", name: "系统" })
+    expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ systemId: "sys", domainSelection }), expect.anything())
+    expect(onStartConversation).toHaveBeenLastCalledWith(expect.objectContaining({ name: "专题" }), expect.anything())
+    expect(addCustomSystem).toHaveBeenCalledOnce()
+    expect(toastError).not.toHaveBeenCalled()
+  })
+
   it("shows a selected system or opens the existing system selector for an unassigned draft", () => {
     expect(getAssignedRequirementSystem({ systemId: "sys", system: "支付系统" })).toBe("支付系统")
     expect(getAssignedRequirementSystem({ systemId: "custom", system: "未分类需求" })).toBeNull()
@@ -115,8 +151,8 @@ describe("product draft chat", () => {
     const conversation = readFileSync(root + "requirement/RequirementConversationView.tsx", "utf8")
     const entry = readFileSync(root + "requirement/RequirementEntryView.tsx", "utf8")
     expect(conversation).toContain("onClick={() => onChangeRequirementSystem(requirement)}")
-    expect(conversation).toContain('assignedSystem ?? "暂未绑定系统"')
-    expect(conversation.indexOf('assignedSystem ?? "暂未绑定系统"')).toBeLessThan(conversation.indexOf('{titleEdit?.threadId === threadId && threadId ?'))
+    expect(conversation).toContain('assignedSystem ?? "暂未绑定系统，点我去绑定"')
+    expect(conversation.indexOf('assignedSystem ?? "暂未绑定系统，点我去绑定"')).toBeLessThan(conversation.indexOf('{titleEdit?.threadId === threadId && threadId ?'))
     expect(entry.match(/onChangeRequirementSystem=\{setSystemChangeTarget\}/g)).toHaveLength(2)
     expect(entry).toContain("changeRequirementSystem(systemChangeTarget, systemId, domainSelection)")
   })

@@ -28,17 +28,17 @@ import {
   DialogTitle
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { isSkillDisabled, normalizeSkillId } from "@/lib/skill-ids"
+import { isSkillDisabled } from "@/lib/skill-ids"
 import {
   updateRequirementSettings,
   useRequirementProductStore
 } from "@/lib/requirement-product-store"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
-import { createRequirementWithSkills, type RequirementSkillStatus } from "./requirement-creation"
+import { createRequirementWithSkills, readRequirementSkillCatalog, type RequirementSkillStatus } from "./requirement-creation"
 import { fromPersistedRequirement, type RequirementRecord } from "./requirement-data"
 import { MAX_REQUIREMENT_DRAFT_BYTES } from "../../../../shared/file-attachment"
-import { displayRequirementSystemName } from "./requirement-store"
+import { displayRequirementSystemName, useRequirementStore } from "./requirement-store"
 import {
   getRequirementSessionCapabilities,
   isRequirementSkillOrChild,
@@ -144,20 +144,24 @@ export function NewRequirementDialog({
   system,
   domainSelection,
   onChangeSystem,
+  onClearSystem,
   initialSource = "file",
   onStartConversation
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  system: DesignSystemInfo
+  system: DesignSystemInfo | null
   domainSelection?: RequirementDomainSelection
   onChangeSystem: () => void
+  onClearSystem: () => void
   initialSource?: UploadSource
   onStartConversation: (
     requirement: RequirementRecord,
     options?: { autoGeneratePrd?: boolean; decideWithoutQuestions?: boolean }
   ) => void | Promise<void>
 }): React.JSX.Element {
+  const [advancedOpen, setAdvancedOpen] = useState<boolean | null>(null)
+  const advancedOpened = advancedOpen !== null
   const [source, setSource] = useState<UploadSource>(initialSource)
   const [file, setFile] = useState<File | null>(null)
   const [attachments, setAttachments] = useState<File[]>([])
@@ -199,25 +203,18 @@ export function NewRequirementDialog({
   }, [])
 
   useEffect(() => {
-    if (!open) return
-    setSelectedSkillPaths((current) => (current.length ? [] : current))
-    setSkillInstructions("")
+    if (!open || !advancedOpened) return
     let cancelled = false
-    void Promise.all([
-      window.api.skills.list(),
-      window.api.skills.listPlugins(),
-      window.api.skills.getDisabled()
-    ])
-      .then(([skills, pluginSkills, disabledSkillIds]) => {
+    void readRequirementSkillCatalog()
+      .then(({ localSkills, pluginSkills, disabledSkillIds }) => {
         if (cancelled) return
-        const disabledSkills = new Set(disabledSkillIds.map(normalizeSkillId))
         setAvailableSkills(
-          [...skills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkills))
+          [...localSkills, ...pluginSkills].filter((skill) => !isSkillDisabled(skill, disabledSkillIds))
         )
-        setSkillStatuses(
-          Object.fromEntries(
+        setSkillStatuses((current) => ({
+          ...Object.fromEntries(
             REQUIREMENT_BOUND_SKILLS.map((boundSkill) => {
-              const installed = skills.find(
+              const installed = localSkills.find(
                 (skill) => skill.name.trim().toLowerCase() === boundSkill.id.trim().toLowerCase()
               )
               return [
@@ -225,14 +222,15 @@ export function NewRequirementDialog({
                 installed ? { phase: "installed", version: installed.version } : { phase: "absent" }
               ]
             })
-          )
-        )
+          ),
+          ...current
+        }))
       })
       .catch((error) => console.warn("[Requirement] 读取本地技能状态失败：", error))
     return () => {
       cancelled = true
     }
-  }, [open])
+  }, [open, advancedOpened])
 
   useEffect(() => {
     if (!open) return
@@ -374,11 +372,13 @@ export function NewRequirementDialog({
                 attachments: attachmentPayload,
                 backgroundUrls: submittedBackgroundUrls
               }
+      const selectedSystem = system ?? useRequirementStore.getState().addCustomSystem("未分类需求")
+      const selectedDomain = system ? domainSelection : undefined
       const { requirement: persistedRequirement, installedSkills } =
         await createRequirementWithSkills(
           {
-            systemId: system.id,
-            domainSelection,
+            systemId: selectedSystem.id,
+            domainSelection: selectedDomain,
             title: normalizedTitle,
             workDir,
             source: {
@@ -403,7 +403,7 @@ export function NewRequirementDialog({
 
       const requirement = fromPersistedRequirement(
         persistedRequirement,
-        domainSelection?.epicRequirementTitle || domainSelection?.epicRequirementCode || displayRequirementSystemName(system)
+        selectedDomain?.epicRequirementTitle || selectedDomain?.epicRequirementCode || displayRequirementSystemName(selectedSystem)
       )
       onOpenChange(false)
       // Every new requirement starts with a visible workbench prompt. For a
@@ -430,6 +430,11 @@ export function NewRequirementDialog({
     }
   }
 
+  const isTopic = system && domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT"
+  const systemLabel = !system ? "暂未绑定系统" : isTopic
+    ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode
+    : `${displayRequirementSystemName(system)} · ${system.id}`
+
   const selectableSkills = useMemo(() => {
     const defaultSkillNames = getRequirementSessionCapabilities().skills
     const defaultSkillPaths = availableSkills
@@ -446,7 +451,10 @@ export function NewRequirementDialog({
       <DialogContent
         onPointerDownOutside={(event) => event.preventDefault()}
         onEscapeKeyDown={(event) => event.preventDefault()}
-        className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0 sm:max-w-[1100px]"
+        className={cn(
+          "flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-visible p-0",
+          advancedOpen ? "sm:max-w-[1100px]" : "sm:max-w-[640px]"
+        )}
       >
         <DialogHeader>
           <div className="px-6 pt-5">
@@ -459,34 +467,8 @@ export function NewRequirementDialog({
           </div>
         </DialogHeader>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-5 pt-4">
-          <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_3rem_minmax(0,1fr)] lg:gap-5">
+          <div className={cn("grid gap-5", advancedOpen && "lg:grid-cols-[minmax(0,1fr)_3rem_minmax(0,1fr)]")}>
             <div className="min-w-0 space-y-4">
-              <div className="rounded-xl border-[1.5px] border-primary/30 bg-background-elevated p-4">
-                <div className="flex items-center gap-3">
-                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                    <Building2 className="size-4" />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-muted-foreground">{domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? "专题" : "系统"}</div>
-                    <div
-                      className="max-w-[320px] truncate text-sm font-semibold text-foreground"
-                      title={domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
-                    >
-                      {domainSelection && domainSelection.domain.type !== "DIGITAL_PRODUCT" ? domainSelection.epicRequirementTitle || domainSelection.epicRequirementCode : `${displayRequirementSystemName(system)} · ${system.id}`}
-                    </div>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={saving}
-                    onClick={onChangeSystem}
-                  >
-                    切换系统
-                  </Button>
-                </div>
-              </div>
-
               <RequirementWorkDirPicker
                 workDir={workDir}
                 onWorkDirChange={setWorkDir}
@@ -624,28 +606,68 @@ export function NewRequirementDialog({
                   className="h-10 bg-background-elevated"
                   disabled={saving}
                 />
-                <p className="mt-3 text-sm leading-5 text-muted-foreground">
-                  {source === "file"
-                    ? "上传需求文件后会默认带出文件名，支持继续编辑。"
-                    : "建议填写一个便于检索和沟通的需求名称。"}
-                </p>
               </div>
+              <Button
+                type="button"
+                variant="outline"
+                className="h-10 w-full justify-between border-primary/40 bg-primary/10 font-semibold text-primary hover:bg-primary/15 hover:text-primary"
+                aria-expanded={Boolean(advancedOpen)}
+                aria-controls="requirement-advanced-config"
+                disabled={saving}
+                onClick={() => setAdvancedOpen((value) => !value)}
+              >
+                <span className="min-w-0 truncate">
+                  {advancedOpen ? "收起高级配置" : "高级配置"}
+                  <span className="ml-1 text-xs font-normal">（系统、背景资料、技能及提示词等）</span>
+                </span>
+                <ArrowRight className={cn("size-4 shrink-0", advancedOpen && "rotate-180")} aria-hidden />
+              </Button>
             </div>
 
-            <div
-              className="relative hidden min-h-full items-center justify-center lg:flex"
-              aria-hidden="true"
-            >
-              <span className="h-full w-[2px] rounded-full bg-gradient-to-b from-transparent via-primary/70 to-transparent shadow-[0_0_10px_rgba(196,134,84,0.3)]" />
-              <span className="absolute size-2.5 rotate-45 rounded-[2px] border border-primary/80 bg-primary ring-4 ring-background shadow-[0_0_10px_rgba(196,134,84,0.5)]" />
-            </div>
+            {advancedOpen && (
+              <>
+                <div
+                  className="relative hidden min-h-full items-center justify-center lg:flex"
+                  aria-hidden="true"
+                >
+                  <span className="h-full w-[2px] rounded-full bg-gradient-to-b from-transparent via-primary/70 to-transparent shadow-[0_0_10px_rgba(196,134,84,0.3)]" />
+                  <span className="absolute size-2.5 rotate-45 rounded-[2px] border border-primary/80 bg-primary ring-4 ring-background shadow-[0_0_10px_rgba(196,134,84,0.5)]" />
+                </div>
 
-            <div
-              className="h-[2px] rounded-full bg-gradient-to-r from-transparent via-primary/70 to-transparent shadow-[0_0_8px_rgba(196,134,84,0.25)] lg:hidden"
-              aria-hidden="true"
-            />
+                <div
+                  className="h-[2px] rounded-full bg-gradient-to-r from-transparent via-primary/70 to-transparent shadow-[0_0_8px_rgba(196,134,84,0.25)] lg:hidden"
+                  aria-hidden="true"
+                />
+              </>
+            )}
 
-            <div className="min-w-0 space-y-4">
+            <div id="requirement-advanced-config" hidden={!advancedOpen} className="min-w-0 space-y-4">
+              <div className="rounded-xl border-[1.5px] border-primary/30 bg-background-elevated p-4">
+                <div className="flex items-center gap-3">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    <Building2 className="size-4" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-muted-foreground">{isTopic ? "专题（选填）" : "系统（选填）"}</div>
+                    <div className="max-w-[320px] truncate text-sm font-semibold text-foreground" title={systemLabel}>
+                      {systemLabel}
+                    </div>
+                  </div>
+                  {system && (
+                    <Button type="button" variant="ghost" size="sm" disabled={saving} onClick={onClearSystem}>清除</Button>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={saving}
+                    onClick={onChangeSystem}
+                  >
+                    {system ? "切换系统" : "选择系统"}
+                  </Button>
+                </div>
+              </div>
+
               <RequirementBackgroundMaterialsField
                 ref={backgroundMaterialsRef}
                 files={attachments}

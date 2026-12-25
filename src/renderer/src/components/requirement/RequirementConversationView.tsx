@@ -1404,10 +1404,10 @@ function RequirementConversationSession({
                 </span>
                 {requirement.origin !== "space" && (<>
                   <Button type="button" variant="link" size="sm" disabled={requirement.readOnly}
-                    className="h-6 max-w-[140px] shrink-0 px-0 text-xs font-medium"
-                    title={assignedSystem ?? "暂未绑定系统"} aria-label={assignedSystem ? `更换系统：${assignedSystem}` : "暂未绑定系统，点击选择"}
+                    className={cn("h-6 shrink-0 px-0 text-xs font-medium", assignedSystem ? "max-w-[140px]" : "max-w-[180px] text-destructive hover:text-destructive")}
+                    title={assignedSystem ?? "暂未绑定系统，点我去绑定"} aria-label={assignedSystem ? `更换系统：${assignedSystem}` : "暂未绑定系统，点我去绑定"}
                     onClick={() => onChangeRequirementSystem(requirement)}>
-                    <span className="truncate">{assignedSystem ?? "暂未绑定系统"}</span>
+                    <span className="truncate">{assignedSystem ?? "暂未绑定系统，点我去绑定"}</span>
                   </Button>
                   <span className="shrink-0 text-muted-foreground" aria-hidden>/</span>
                 </>)}

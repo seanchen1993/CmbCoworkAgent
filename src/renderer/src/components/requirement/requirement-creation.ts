@@ -20,10 +20,10 @@ export type RequirementSkillStatus =
   | { phase: "updating"; version: string }
   | { phase: "failed"; action: "install" | "update" }
 
-async function readRequirementSkillCatalog() {
+export async function readRequirementSkillCatalog() {
   const snapshot = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => null)
   if (isSkillCatalogFresh(snapshot, useAppStore.getState().pluginVersion) && !snapshot.truncated) return snapshot
-  // The bounded shared catalog may omit skills; only creation needs the full list in that case.
+  // The bounded shared catalog may omit skills; requirement selection and creation need the full list.
   const [localSkills, pluginSkills, disabled] = await Promise.all([
     window.api.skills.list(), window.api.skills.listPlugins(), window.api.skills.getDisabled()
   ])

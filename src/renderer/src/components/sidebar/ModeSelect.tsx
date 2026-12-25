@@ -34,7 +34,7 @@ export function ModeSelect(): React.JSX.Element {
       >
         <SelectTrigger
           aria-label="工作模式"
-          className="h-9 min-w-0 flex-1 border-0 bg-transparent text-base font-semibold shadow-none"
+          className="h-9 min-w-0 flex-1 border-0 bg-transparent text-base font-semibold shadow-none focus:ring-0 focus-visible:ring-0"
         >
           <SelectValue />
         </SelectTrigger>
