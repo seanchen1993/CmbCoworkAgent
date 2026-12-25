@@ -37,7 +37,7 @@ async function chunks(
 }
 
 // Enumerate actual files too: an unlisted module or DLL must never enter the search path.
-export async function verify(root: string, files: Catalog, base = false) {
+async function inventory(root: string, files: Catalog, base: boolean) {
   check((await lstat(root)).isDirectory())
   const names: string[] = []
   async function walk(prefix: string) {
@@ -57,6 +57,19 @@ export async function verify(root: string, files: Catalog, base = false) {
   }
   await walk("")
   check(names.length === Object.keys(files).length)
+  return names
+}
+
+// The direct runner never executes installed files. Validate the source
+// inventory, then hash the actual private copy before every launch.
+export async function verify(
+  root: string,
+  files: Catalog,
+  base = false,
+  mode: "full" | "snapshot" = "full"
+) {
+  const names = await inventory(root, files, base)
+  if (mode === "snapshot") return
   // Bound open handles and drain each batch before deleting a failed stage.
   const buffers = buffersForBatch()
   for (let start = 0; start < names.length; start += buffers.length) {

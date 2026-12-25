@@ -207,3 +207,18 @@ it("reuses one verified snapshot within a turn, detects tampering and releases i
   await expect(readdir(first.root)).rejects.toMatchObject({ code: "ENOENT" })
   await expect(snapshots.run(runtime, signal, async () => {})).rejects.toThrow()
 })
+
+it("checks the signed inventory and authenticates the copied bytes before launching", async () => {
+  const run = vi.fn()
+  const resolveForCopy = () => resolveRuntime(root, false, undefined, "snapshot")
+  const signal = new AbortController().signal
+  await rm(join(root, "extra"), { recursive: true })
+  await withRuntimeSnapshot(await resolveForCopy(), signal, run)
+  expect(run).toHaveBeenCalledOnce()
+  await writeFile(join(root, "shadow.py"), "")
+  await expect(resolveForCopy()).rejects.toThrow()
+  await rm(join(root, "shadow.py"))
+  await writeFile(join(root, "python"), "changed")
+  await expect(withRuntimeSnapshot(await resolveForCopy(), signal, run)).rejects.toThrow()
+  expect(run).toHaveBeenCalledOnce()
+})

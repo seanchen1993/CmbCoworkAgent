@@ -1,5 +1,7 @@
 import ctypes as c
 import json
+import io
+from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import types
@@ -159,11 +161,35 @@ def check_delimited(text, delimiter):
                 float(cell)
 
 
+class Console(io.StringIO):
+    # Keep memory bounded even for scripts which print entire documents.
+    def write(self, text):
+        room = max(0, 12001 - self.tell())
+        super().write(text[:room])
+        return len(text)
+
+    def result(self):
+        text = self.getvalue()
+        if len(json.dumps(text, ensure_ascii=False).encode()) <= 12000:
+            return text
+        # Keep a prefix that fits the model's JSON byte budget, including escapes.
+        low, high = 0, len(text)
+        while low + 1 < high:
+            mid = (low + high) // 2
+            if len(json.dumps(text[:mid], ensure_ascii=False).encode()) <= 11900:
+                low = mid
+            else:
+                high = mid
+        return text[:low] + "\n[输出已截断，请分段或汇总]"
+
+
 def report(value):
+    global reported
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     if len(data) > 65536:
         raise OverflowError()
     (job_dir / "report").write_bytes(data)
+    reported = True
 
 
 if __name__ == "__main__":
@@ -191,11 +217,24 @@ if __name__ == "__main__":
         kit.inputs = {key: Path(path) for key,path in config["inputs"].items()}
         kit.output = outputs.__getitem__
         kit.report = report
+        reported = False
+        console = Console()
+        scope = {"__name__": "__main__", "inputs": kit.inputs, "report": report, "output": kit.output}
         try:
-            exec(compile(config["source"], "<program>", "exec"), {"__name__":"__main__"})
-        except ImportError:
-            sys.exit(71)
+            with redirect_stdout(console):
+                exec(compile(config["source"], "<program>", "exec"), scope)
+            if not reported and console.tell():
+                report(console.result())
         except (MemoryError, OverflowError):
             sys.exit(72)
-        except PermissionError:
-            sys.exit(73)
+        except Exception as error:
+            # Never serialize exception values, filenames, locals or traceback text.
+            line = error.lineno if isinstance(error, SyntaxError) else 0
+            frame = error.__traceback__
+            while frame:
+                if frame.tb_frame.f_code.co_filename == "<program>":
+                    line = frame.tb_lineno
+                frame = frame.tb_next
+            report({"kind": type(error).__name__, "line": line})
+            sys.exit(71 if isinstance(error, ImportError) else
+                     73 if isinstance(error, PermissionError) else 1)

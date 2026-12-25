@@ -238,7 +238,9 @@ export function bindInlineDocuments(
     (docs.files.some(file => file.batch) ? "position 以本轮目录为准，batch 从 0（最近一批）向前递增，reference 标识同一份文件。" : "") +
     (files.length < docs.files.length ? "另有 " + (docs.files.length - files.length) +
       " 份文档未列出，可在问题中写出完整文件名。" : "") +
-    (pdf ? "PDF 整页渲染候选数不代表图片数。" : "") +
+    (pdf ? "PDF 整页渲染候选数不代表图片数。若 pagesWithText=0，无需反复测试文字提取或搜索。" +
+      (allowImages && files.some(file => file.unscanned && !file.textOnly && /\.pdf$/i.test(file.name))
+        ? "仅对可看图的 PDF 按需用 view_attachment_image 的 page 看图，复用已看页面。" : "") : "") +
     (!allowImages ? "本轮无法查看文档画面。" : "") +
     "\n" +
     JSON.stringify(

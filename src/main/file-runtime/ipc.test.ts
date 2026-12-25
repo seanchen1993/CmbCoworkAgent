@@ -53,6 +53,7 @@ vi.mock("../models/document-tools", () => ({ documentToolsFor: () => "text" }))
 vi.mock("./runner", () => ({
   canRunFileProgram: () => true,
   runFileProgram: f.run,
+  programErrorCode: (error: Error) => error.message,
   outputFormats: ["txt"]
 }))
 vi.mock("./environment", () => ({
@@ -382,4 +383,31 @@ it("rejects excess outputs without blocking a smaller retry", async () => {
   expect(await attempt()).toContain("已保存 0 份")
   expect(report).toHaveBeenCalledWith("42")
   expect(budget).toEqual({ count: 24, bytes: 64 * 1024 ** 2 })
+})
+
+it.each([
+  ["runtime_unavailable", "停止重试"],
+  ["limit_exceeded", "分批处理"],
+  ["verification_failed", "未通过复核"],
+  ["program_error", "修正后"]
+])("gives appropriate recovery guidance for %s", async (code, hint) => {
+  setup()
+  f.run.mockRejectedValueOnce(new Error(code))
+  const report = vi.fn()
+  const result = await runDirect(
+    "root",
+    {
+      program: { title: "check", source: "pass", positions: [] },
+      report,
+      progress: vi.fn(),
+      snapshots: new TurnSnapshots(),
+      budget: { count: 0, bytes: 0 }
+    },
+    [],
+    new AbortController().signal,
+    vi.fn(),
+    vi.fn()
+  )
+  expect(result).toContain(hint)
+  expect(report).not.toHaveBeenCalled()
 })

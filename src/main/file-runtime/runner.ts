@@ -52,6 +52,29 @@ export function canRunFileProgram(): boolean {
 }
 
 export class ProgramFailure extends Error {}
+// Only host-defined hints may enter a persisted tool receipt. Treat even the
+// error type and line reported by the sandbox as untrusted.
+const hints: Record<string, string> = {
+  NameError: "变量未定义，请检查拼写、导入及本步初始化",
+  UnboundLocalError: "局部变量在赋值前被使用",
+  SyntaxError: "检查语法、引号和括号",
+  IndentationError: "检查代码块缩进",
+  TabError: "请统一缩进",
+  TypeError: "检查参数类型、数量和调用方式",
+  ValueError: "检查输入值和文件格式",
+  KeyError: "键不存在，请核对字典键或 inputs 的 r1、r2 等别名",
+  IndexError: "索引越界，请检查长度与从零开始的下标",
+  AttributeError: "对象缺少该属性，请核对对象类型和库接口",
+  ModuleNotFoundError: "模块不存在，使用内置库；pandas、numpy 需 enhanced=true",
+  ImportError: "检查内置库名称及导入的成员",
+  FileNotFoundError: "文件不存在，请使用 inputs 中的路径",
+  PermissionError: "只能读取授权输入，写入已声明的 output 路径",
+  UnicodeDecodeError: "检查文件编码或先用二进制模式读取",
+  ZeroDivisionError: "除数为零",
+  PdfReadError: "请检查 PDF 格式和加密状态",
+  Exception: "请检查此行使用的参数与数据格式"
+}
+class ScriptFailure extends ProgramFailure {}
 export function programErrorCode(error: unknown): string {
   return error instanceof ProgramFailure ? error.message : "runtime_unavailable"
 }
@@ -227,11 +250,22 @@ export async function runFileProgram(
   const launch = async (sealed: Runtime) => {
     onLaunch?.()
     signal.throwIfAborted()
-    if (process.platform === "win32") return runWindowsProgram(sealed, request, signal)
-    if (process.platform === "darwin") return runMacosProgram(sealed, request, signal)
-    return runLinuxProgram(sealed, request, signal)
+    const run =
+      process.platform === "win32"
+        ? runWindowsProgram
+        : process.platform === "darwin"
+          ? runMacosProgram
+          : runLinuxProgram
+    try {
+      return await run(sealed, request, signal)
+    } catch (error) {
+      // A script error does not invalidate the runtime. The next launch
+      // still authenticates the whole sealed tree before running any code.
+      if (error instanceof ScriptFailure) return error
+      throw error
+    }
   }
-  return (
+  const result = await (
     snapshots
       ? snapshots.run(runtime, signal, launch)
       : withRuntimeSnapshot(runtime, signal, launch)
@@ -239,6 +273,8 @@ export async function runFileProgram(
     if (signal.aborted) throw new ProgramFailure("cancelled")
     throw error
   })
+  if (result instanceof ScriptFailure) throw result
+  return result
 }
 
 async function runLinuxProgram(runtime: Runtime, request: Program, signal: AbortSignal) {
@@ -275,13 +311,35 @@ export async function runPreparedProgram(
   for (const file of outputs) await writeFile(join(dir, file), "")
   await writeFile(join(dir, "job"), JSON.stringify(job))
   await writeFile(join(dir, "report"), "null")
-  await launch(runtime, dir, inputs, outputs, false, signal)
   async function collect(name: string, max: number) {
     const path = join(dir, name)
     const stat = await fsp.lstat(path)
     requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
     requireValid(stat.size <= max, "limit_exceeded")
     return readFile(path)
+  }
+  try {
+    await launch(runtime, dir, inputs, outputs, false, signal)
+  } catch (error) {
+    if (
+      !(error instanceof ProgramFailure) ||
+      !["program_error", "missing_module", "permission_denied"].includes(error.message)
+    )
+      throw error
+    const info = await collect("report", 1024)
+      .then((b) => JSON.parse(b.toString("utf8")))
+      .catch(() => null)
+    if (
+      !Number.isInteger(info?.line) ||
+      info.line < 1 ||
+      info.line > request.source.split(/\r\n?|\n/).length
+    )
+      throw error
+    const kind =
+      typeof info.kind === "string" && Object.hasOwn(hints, info.kind) ? info.kind : "Exception"
+    throw new ScriptFailure(
+      error.message + " · 第 " + info.line + " 行 " + kind + "，" + hints[kind]
+    )
   }
   const data = await collect("report", 65536)
   let report: unknown

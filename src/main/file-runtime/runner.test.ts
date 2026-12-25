@@ -1,7 +1,14 @@
 import fsp from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { describe, it, expect, vi } from "vitest"
-import { reclaimFileJobs, canRunFileProgram, programErrorCode, runFileProgram } from "./runner"
+import {
+  ProgramFailure,
+  runPreparedProgram,
+  reclaimFileJobs,
+  canRunFileProgram,
+  programErrorCode,
+  runFileProgram
+} from "./runner"
 import { createRuntimeDiscovery, resolveRuntime } from "./environment"
 import { resolve } from "node:path"
 
@@ -100,8 +107,43 @@ it("reclaims only marked dead jobs with private files and the same UID and PID n
   }
 })
 
+it("returns only approved script diagnostics, not exception text or untrusted class names", async () => {
+  const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-diagnostic-"))
+  try {
+    const attempt = async (kind: string, line: number) =>
+      runPreparedProgram(
+        runtime,
+        { ...request, source: "pass\npass" },
+        signal,
+        dir,
+        async () => {
+          await fsp.writeFile(
+            resolve(dir, "report"),
+            JSON.stringify({ line, kind, detail: "private-path" })
+          )
+          throw new ProgramFailure("program_error")
+        },
+        (n) => n
+      ).catch(programErrorCode)
+    expect(await attempt("NameError", 2)).toMatch(/第 2 行 NameError/)
+    expect(await attempt("private-path", 1)).not.toContain("private-path")
+    expect(await attempt("constructor", 1)).toContain("Exception")
+    expect(await attempt("NameError", 3)).toBe("program_error")
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
+  }
+})
 // Run on a native release builder with the trusted B stage.
 describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox", () => {
+  it("supports native printing, explicit report precedence and bounded Unicode output", async () => {
+    const execute = (source: string) =>
+      runFileProgram(runtime, { ...request, source, outputs: [] }, signal)
+    expect((await execute("print(inputs['left'].read_text())")).report).toBe("hello\n")
+    expect((await execute("print('ignored')\nreport({'n': 1})")).report).toEqual({ n: 1 })
+    const large = (await execute("print('你好' * 100000)")).report
+    expect(large).toContain("输出已截断")
+    expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(12000)
+  }, 240000)
   it("exposes only selected inputs, denies network and process creation, reopens CSV", async () => {
     const source = [
       "from filekit import inputs, output, report",

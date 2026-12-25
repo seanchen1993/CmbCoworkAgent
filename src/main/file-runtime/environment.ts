@@ -78,7 +78,7 @@ export async function signedGeneration(root: string, extra: boolean) {
   return extra ? digest(generation + ":extra") : generation
 }
 
-async function readBase(root: string) {
+async function readBase(root: string, mode: "full" | "snapshot") {
   const { raw, generation } = await signedManifest(root)
   const m: Manifest = JSON.parse(raw.toString("utf8"))
   check(
@@ -91,7 +91,7 @@ async function readBase(root: string) {
   validateCatalog(m.files, true)
   validateCatalog(m.modules)
   check(typeof m.python === "string" && Object.hasOwn(m.files, m.python))
-  await verify(root, m.files, true)
+  await verify(root, m.files, true, mode)
   return {
     generation,
     root,
@@ -113,14 +113,15 @@ type Runtime = {
 export async function resolveRuntime(
   root: string,
   enable = false,
-  failed?: string
+  failed?: string,
+  mode: "full" | "snapshot" = "full"
 ): Promise<Runtime> {
-  const { c, files, ...base } = await readBase(root)
-  if (c && failed !== base.generation) {
+  const { c, files, ...base } = await readBase(root, mode)
+  if (c && (enable || mode === "full") && failed !== base.generation) {
     try {
       validatePack(c, base.modules)
       const extra = join(root, "extra")
-      await verify(extra, c.files)
+      await verify(extra, c.files, false, mode)
       if (enable)
         return bindRuntime(
           {

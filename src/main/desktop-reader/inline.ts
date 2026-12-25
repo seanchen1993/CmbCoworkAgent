@@ -576,6 +576,16 @@ function openDirectory(input: Input): InlineDocuments {
         args = { ...args, op: "range", range: [start, end] }
       }
     }
+    if (document.pdfFigure && !document.passages.length && !args.cursor &&
+        (args.op === "search" || args.op === "directory" || args.op === "range")) {
+      const text = JSON.stringify({
+        position: args.position, ...pageSummary(document), records: [], end: true,
+        note: "已索引页未提取到可检索文字，不能据此判断画面内容。请按本轮附件目录中的可用能力处理。",
+        ...(gaps.length ? { warnings: gaps } : {})
+      })
+      if (toolCost("x".repeat(36), text) > remaining) throw new Error(noRoom)
+      return { text }
+    }
     const ordinal = page ?? args.figureId ?? 0
     if (args.op === "table") {
       if (!files[i].unscanned || !args.table || args.query || args.range || args.figureId)

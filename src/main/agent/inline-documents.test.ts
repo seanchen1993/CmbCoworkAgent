@@ -900,3 +900,19 @@ it("routes a listed projection to Python, exposing the report only to the curren
     allowed.mockRestore()
   }
 })
+
+it.each(["budget", "textOnly"] as const)("does not suggest unavailable PDF page images (%s)", async reason => {
+  const f = setup()
+  if (reason === "budget") f.config.imageInputLimits = { estimatedTokensPerImage: 17000 }
+  f.options.inlineDocuments = {
+    ...f.documents, routeFingerprint: attachmentRouteFingerprint(f.config),
+    files: [{ position: 1, name: "scan.pdf", unscanned: true, imageCount: 0,
+      ...(reason === "textOnly" ? { textOnly: true as const } : {}) }]
+  }
+  const requests = mockResponses()
+  await graph(f, 12000).invoke({ messages: [new HumanMessage("分析扫描件")] })
+  if (reason === "budget") expect(requests[0].tools.map(t => t.function.name)).not.toContain(viewImage)
+  const raw = JSON.stringify(requests[0].messages)
+  expect(raw).toContain("pagesWithText=0")
+  expect(raw).not.toContain(viewImage)
+})

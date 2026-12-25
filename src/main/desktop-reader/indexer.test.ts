@@ -1951,3 +1951,16 @@ it("keeps structure bounded without asserting uniqueness past a clipped caption 
   expect(await structure("图 3")).toMatchObject({ ambiguous: true })
   expect((await structure()).records[0].caption.length).toBeLessThan(160)
 })
+
+it("answers text queries on scans without inventing a failed read or missing keyword", async () => {
+  const scan = Buffer.from(visualPdf(2, true).toString("latin1")
+    .replace(/BT [^\n]+D3_PAGE_[12][^\n]+/g, line => " ".repeat(line.length)), "latin1")
+  const { docs } = unscanned("scan.pdf", scan)
+  for (const args of [{ op: "search" as const, query: "needle" }, { op: "directory" as const },
+    { op: "range" as const, range: [1, 2] as [number, number] }]) {
+    const result = JSON.parse((await docs.read({ ...args, position: 1 }, signal)).text)
+    expect(result).toMatchObject({ pagesWithText: 0, records: [], end: true })
+    expect(result.note).toContain("未提取到可检索文字")
+    expect(result.note).not.toContain("view_attachment_image")
+  }
+})
