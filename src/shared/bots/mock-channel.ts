@@ -106,6 +106,8 @@ export interface BotMockOutbox {
   createdAt: number
 }
 export interface BotGroupTextRetry {
+  /** Recipients already accepted before the primary reply in a combined report. */
+  mentionOffset?: number
   firstSegmentAccepted?: true
   /** A native @ followed by a separately segmented body, or one text delivery. */
   mentionLayout?: "lead" | "text"

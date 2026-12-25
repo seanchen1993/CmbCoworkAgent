@@ -2475,6 +2475,9 @@ export class LocalBotHost {
   beginImDelivery(lane?: "text" | "file") {
     return this.updateImState(() => this.store.im.beginDelivery(lane))
   }
+  releaseWaitingImDelivery(id: string): boolean {
+    return this.updateImState(() => this.store.im.releaseWaitingDeliveries(id))
+  }
   setImOffline(): void {
     this.updateImState(() => this.store.im.setAllOffline())
   }
@@ -3740,7 +3743,7 @@ export class LocalBotHost {
   }
 
   /** A group can address only its own members. Private turns reuse the existing handoff targets. */
-  private mentionDestination(taskId: string, groupId?: string) {
+  private mentionDestination(taskId: string, groupId?: string, intent: "select" | "clear" = "select") {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前对话已结束。")
@@ -3750,11 +3753,11 @@ export class LocalBotHost {
       if (proof?.transport !== "im" || proof.personal || (groupId && groupId !== proof.bindingId) ||
           !this.groupReplyAllowed(task) || task.state !== "running" || task.spaceId ||
           !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
-          (task.workId && this.store.imGateway.publicationMode(proof.bindingId) === "manual"))
+          (intent === "select" && !this.store.im.allowsReplyMentions(proof.bindingId, task.workId)))
         throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
       // Keep the original delivery grant. The instruction and its directory proofs
       // can change independently when a new user input joins the physical run.
-      const reply = run.replyContext ??= { source: task.mockSource, candidates: new Map<string, string[]>() }
+      const reply = run.replyContext ??= { source: this.store.replyInstructionSource(task), candidates: new Map<string, string[]>() }
       return { task, id: proof.bindingId, current: true, reply }
     }
     if (!groupId || !this.groupTargets(taskId).some(group =>
@@ -3780,7 +3783,8 @@ export class LocalBotHost {
 
   /** Selection only. The completed reply or its reviewed work result owns delivery. */
   setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
-    const { task, reply } = this.mentionDestination(taskId)
+    const clearing = Array.isArray(refs) && refs.length === 0 && includeSender === false
+    const { task, reply } = this.mentionDestination(taskId, undefined, clearing ? "clear" : "select")
     if (!reply || botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId))
       throw new BotError("CONFLICT", "请在当前招乎群会话中设置提醒。")
     const { candidates } = reply

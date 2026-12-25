@@ -38,7 +38,21 @@ const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
 const hasRetryableSegments = `(text_retry_json IS NOT NULL OR length(text)<=${IM_REPLY_MAX_SEGMENT_CHARACTERS})`
 const retryableGroupText = `${knownGroupTextFailure} AND ${hasRetryableSegments}`
 
+// Queue ownership and mention selection are independent. A first delivery may
+// still be waiting for its lane after its recipients have been withdrawn.
+const freshReply = `attempts=0 AND retry_requested=0 AND text_retry_json IS NULL
+  AND (delivery_kind='final' OR delivery_kind GLOB 'report:*' OR delivery_kind GLOB 'stage:*')`
+const workReply = `EXISTS (SELECT 1 FROM bot_tasks t WHERE t.id=o.source_task_id AND t.work_id IS NOT NULL)`
+const unfrozenReply = `state IN ('pending','sending') AND ${freshReply}
+  AND mention_refs_json IS NOT NULL AND json_extract(mention_refs_json,'$.nativeAt')=1`
+const unfrozenWorkReply = `${unfrozenReply} AND ${workReply}`
+
 type ReplySelection = { mentionMemberRefs: string[]; replyLabels?: string[]; nativeAt: true }
+
+/** Publication intent comes from the caller. A reply can originate without an IM message. */
+type GroupPacketDestination =
+  | { kind: "reply"; source: BotMockSource; receipts?: string[] }
+  | { kind: "share"; source: Pick<BotMockSource, "bindingId" | "conversationId" | "grantVersion">; publicWorkId: string | null }
 
 /** Shared external-audience execution store. The mock and authenticated IM transports use
  * separate tables and source proofs; renderer simulation APIs can only reach the mock instance.
@@ -137,6 +151,12 @@ export class BotMockChannelStore {
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN mention_refs_json TEXT")
         if (!columns.some(row => row.name === "text_retry_json"))
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN text_retry_json TEXT")
+        if (!columns.some(row => row.name === "queue_reserved")) {
+          this.run("ALTER TABLE bot_im_outbox ADD COLUMN queue_reserved INTEGER NOT NULL DEFAULT 0")
+          // Only old native reminders are known to have frozen a plan before submission.
+          // Other pre-upgrade in-flight rows retain the conservative recovery policy.
+          this.run(`UPDATE bot_im_outbox AS o SET queue_reserved=1 WHERE state='sending' AND ${unfrozenWorkReply}`)
+        }
         if (!columns.some(row => row.name === "publication_parent"))
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN publication_parent TEXT")
         // The older App inserts five positional values into routes. Keep its shape and
@@ -151,6 +171,8 @@ export class BotMockChannelStore {
         this.run("DROP INDEX IF EXISTS bot_im_optional_parent")
         this.run(`CREATE INDEX IF NOT EXISTS bot_im_unsent_by_binding ON bot_im_outbox(binding_id)
           WHERE state='pending' AND attempts=0`)
+        this.run(`CREATE INDEX IF NOT EXISTS bot_im_unfrozen_replies ON bot_im_outbox(binding_id,grant_version)
+          WHERE ${unfrozenReply}`)
         if (!columns.some(column => column.name === "queue_seq")) {
           this.run("ALTER TABLE bot_im_outbox ADD COLUMN queue_seq INTEGER")
           this.run("UPDATE bot_im_outbox SET queue_seq=rowid")
@@ -854,9 +876,30 @@ export class BotMockChannelStore {
         AND publication_parent IS NOT NULL AND EXISTS (SELECT 1 FROM bot_im_outbox parent WHERE parent.id=child.publication_parent
           AND parent.binding_id=child.binding_id AND parent.reason_code='app_sync_disabled')`, [bindingId])
     }
-    if (mode === "manual") this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='optional_withdrawn'
+    if (mode !== "manual") return
+    this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='optional_withdrawn'
       WHERE binding_id=? AND delivery_kind LIKE 'group_update:%' AND state='pending' AND attempts=0`, [bindingId])
+    this.withdrawManualWorkMentions(bindingId)
   }
+
+  /** Apply the same rule during a mode change and before resuming a previous client.
+   * The two partial indexes keep recovery bounded by outstanding selections and replies. */
+  private withdrawManualWorkMentions(bindingId?: string): void {
+    const manual = (id: string, version: string) => `
+      ${bindingId === undefined ? "" : `AND ${id}=?`}
+      AND EXISTS (SELECT 1 FROM bot_im_bindings b WHERE b.id=${id} AND b.grant_version=${version}
+        AND b.kind='group' AND b.publication_mode='manual')`
+    const args = bindingId === undefined ? [] : [bindingId]
+    // An explicit empty choice prevents substituting the original requester during review.
+    this.run(`UPDATE bot_tasks INDEXED BY bot_tasks_im_work_mentions SET im_reply_mentions_json=json_set(im_reply_mentions_json,
+        '$.mentionMemberRefs',json('[]'),'$.replyLabels',json('[]'))
+      WHERE work_id IS NOT NULL AND im_reply_mentions_json IS NOT NULL
+        AND json_array_length(im_reply_mentions_json,'$.mentionMemberRefs')>0
+        ${manual("json_extract(im_reply_mentions_json,'$.bindingId')", "json_extract(im_reply_mentions_json,'$.grantVersion')")}`, args)
+    this.run(`UPDATE bot_im_outbox AS o INDEXED BY bot_im_unfrozen_replies SET mention_refs_json=NULL
+      WHERE ${unfrozenWorkReply} ${manual("o.binding_id", "o.grant_version")}`, args)
+  }
+
   withdrawn(source: BotMockSource | undefined): boolean {
     return Boolean(source?.desktopMessageId && this.rows("SELECT 1 FROM bot_mock_outbox WHERE id=? AND reason_code='app_sync_disabled'", [source.desktopMessageId]).length)
   }
@@ -946,7 +989,8 @@ export class BotMockChannelStore {
         : text.trim() || "本轮没有可确认的文字结果，请查看执行状态。"
     const groupReply = this.transport === "im" && !source.personal && state === "completed"
     const selected = groupReply && !dispatchAcknowledged && text.trim()
-      ? this.takeReplyMentions(task.id, source) : null
+      ? this.takeReplyMentions([{ taskId: task.id, workId: task.workId, botId: task.botId,
+        threadId: task.threadId, executionIds: [task.id] }], source) : null
     const alreadyShared = groupReply && this.sharedReplyCovers(task, source, output, files, selected)
     if (alreadyShared && !files?.length) {
       this.changed()
@@ -1154,10 +1198,15 @@ export class BotMockChannelStore {
   }
 
   /** Queue the immutable, already approved packet. Each selected attachment has its own receipt. */
-  publishGroupPacket(packet: BotWorkResultPublication, target: {
-    bindingId: string; conversationId: string; grantVersion: number; eventId?: string
-  }, text: string, replyTo?: string, publicWorkId: string | null = packet.workId, receiptIds: string[] = []): BotGroupDeliveryState {
-    const { bindingId, conversationId, grantVersion } = target
+  publishGroupPacket(packet: BotWorkResultPublication, destination: GroupPacketDestination, text: string): BotGroupDeliveryState {
+    const reply = destination.kind === "reply" ? destination.source : undefined
+    if (reply && (reply.transport !== "im" || reply.personal ||
+        (reply.desktopWorkId !== undefined && reply.desktopWorkId !== packet.workId)))
+      throw new BotError("CONFLICT", "这份结果与原群任务不匹配。")
+    const replyTo = reply?.messageId
+    const publicWorkId = destination.kind === "share" ? destination.publicWorkId : packet.workId
+    const receiptIds = destination.kind === "reply" ? destination.receipts ?? [] : []
+    const { bindingId, conversationId, grantVersion } = destination.source
     const binding = this.get(packet.botId, bindingId)
     if (this.transport !== "im" || binding.kind !== "group" ||
         !this.rows("SELECT id FROM bot_mock_conversations WHERE id=? AND binding_id=? AND bot_id=?",
@@ -1177,12 +1226,15 @@ export class BotMockChannelStore {
       WHERE source_task_id=? AND binding_id=? AND grant_version=? AND state='pending' AND attempts=0
         AND delivery_kind LIKE 'group_update:%'`, [packet.executionTaskId, bindingId, grantVersion])
     receiptIds.push(bodyId)
-    const selected = (replyTo || "desktopMessageId" in target) && text.trim() && (packet.kind === "reported" || packet.kind === "ready")
-      ? this.takeReplyMentions(packet.executionTaskId, target) : null
+    // Previous receipts distinguished drafts only in the host-issued publication id.
+    const interim = packet.deliveryPhase ? packet.deliveryPhase === "interim" :
+      packet.id.startsWith(`work-result-publication-${packet.requestTaskId}-${packet.executionTaskId}-draft-`)
+    const selected = reply && text.trim() && !interim && (packet.kind === "reported" || packet.kind === "ready")
+      ? this.takePublishedReplyMentions(packet, reply) : null
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
       (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,mention_refs_json)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, `report:${key}`,
-        this.deliveryMention(selected, replyTo && text.trim() ? target : undefined)])
+        this.deliveryMention(selected, replyTo && text.trim() ? reply : undefined)])
     for (const item of packet.attachments) {
       const oldFile = `im-file-${createHash("sha256").update(`${item.sourceTaskId}:${item.callId}:${item.fileIndex}`).digest("hex")}`
       const identity = createHash("sha256").update(JSON.stringify([bindingId,grantVersion,item.sourceTaskId,item.callId,item.fileIndex])).digest("hex")
@@ -1282,9 +1334,16 @@ export class BotMockChannelStore {
     return true
   }
 
-  resetReplyMentions(taskId: string): void {
-    this.run(`UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id=?
-      AND state IN ('running','waiting_user') AND im_reply_mentions_json IS NOT NULL`, [taskId])
+  /** Manual reporting limits work updates. Direct conversation replies retain their own scope. */
+  allowsReplyMentions(bindingId: string, workId?: string): boolean {
+    return !workId || this.owner.imGateway.publicationMode(bindingId) !== "manual"
+  }
+
+  /** A successfully admitted new input supersedes the entire previous choice. */
+  resetReplyMentions(task: BotTask, ids = this.owner.activeReplyExecutions(task)): void {
+    this.run(`UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id IN (SELECT value FROM json_each(?))
+      AND bot_id=? AND work_id IS ? AND thread_id=? AND im_reply_mentions_json IS NOT NULL`,
+      [JSON.stringify(ids), task.botId, task.workId ?? null, task.threadId])
   }
 
   hasReplySelection(taskId: string): boolean {
@@ -1297,24 +1356,60 @@ export class BotMockChannelStore {
     const target = this.deliveryTarget(task, true)
     if (this.transport !== "im" || !target || target.state !== "pending" || task.state !== "running")
       throw new BotError("CONFLICT", "当前群已断开。")
+    if (mentionMemberRefs.length && !this.allowsReplyMentions(target.bindingId, task.workId))
+      throw new BotError("CONFLICT", "手动汇报模式下不能设置任务提醒。")
     // Work has an implicit requester. Persist an explicit empty choice through review
     // so clearing or rejecting a replacement cannot silently reselect that requester.
     const selection = mentionMemberRefs.length || task.workId ? JSON.stringify({
       bindingId: target.bindingId, grantVersion: target.version, conversationId: target.conversationId,
       mentionMemberRefs, replyLabels
     }) : null
-    this.run("UPDATE bot_tasks SET im_reply_mentions_json=? WHERE id=? AND state='running'", [selection, task.id])
+    this.transaction(() => {
+      if (task.workId) this.resetReplyMentions(task)
+      this.run("UPDATE bot_tasks SET im_reply_mentions_json=? WHERE id=? AND state='running'", [selection, task.id])
+      if (!this.db.getRowsModified()) throw new BotError("CONFLICT", "本轮已结束，无法修改提醒。")
+    })
   }
 
-  private takeReplyMentions(taskId: string, target: { bindingId: string; grantVersion: number; conversationId: string }): ReplySelection | null {
-    const row = this.rows("SELECT im_reply_mentions_json FROM bot_tasks WHERE id=? AND state='completed'", [taskId])[0]
-    if (!row?.im_reply_mentions_json) return null
-    const selection = JSON.parse(String(row.im_reply_mentions_json))
-    if (selection.bindingId !== target.bindingId || selection.grantVersion !== target.grantVersion ||
-        selection.conversationId !== target.conversationId) return null
-    // Only the accepted publication owns this selection. Its outbox entry carries all retry state.
-    this.run("UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id=?", [taskId])
-    return { mentionMemberRefs: selection.mentionMemberRefs, replyLabels: selection.replyLabels, nativeAt: true }
+  private takePublishedReplyMentions(packet: BotWorkResultPublication, target: BotMockSource) {
+    const sources = packet.sources?.length ? packet.sources : [packet]
+    return this.takeReplyMentions(sources.map(source => ({
+      taskId: source.executionTaskId, workId: source.workId, botId: packet.botId, threadId: source.workThreadId,
+      executionIds: this.owner.publishedReplyExecutions(source)
+    })), target)
+  }
+
+  /** Transfer the last choice per input to the one final delivery. Keep explicit
+   * clears distinct from a missing selection, which alone permits requester fallback.
+   * Source order comes from the verified publication, never from completion time. */
+  private takeReplyMentions(inputs: { taskId: string; workId?: string; botId: string; threadId: string; executionIds: string[] }[],
+    target: BotMockSource): ReplySelection | null {
+    const rows = this.rows(`SELECT s.key AS source, t.id, t.im_reply_mentions_json AS choice
+      FROM json_each(?) s
+      JOIN bot_tasks final ON final.id=json_extract(s.value,'$.taskId') AND final.state='completed'
+        AND final.work_id IS json_extract(s.value,'$.workId')
+        AND final.bot_id=json_extract(s.value,'$.botId')
+        AND final.thread_id=json_extract(s.value,'$.threadId')
+      JOIN json_each(s.value,'$.executionIds') execution
+      JOIN bot_tasks t ON t.id=execution.value AND t.work_id IS final.work_id
+        AND t.bot_id=final.bot_id AND t.thread_id=final.thread_id
+      WHERE t.im_reply_mentions_json IS NOT NULL
+        AND json_extract(t.im_reply_mentions_json,'$.bindingId')=?
+        AND json_extract(t.im_reply_mentions_json,'$.grantVersion')=?
+        AND json_extract(t.im_reply_mentions_json,'$.conversationId')=?
+      ORDER BY s.key,execution.key`, [JSON.stringify(inputs), target.bindingId, target.grantVersion, target.conversationId])
+    if (!rows.length) return null
+    this.run("UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id IN (SELECT value FROM json_each(?))",
+      [JSON.stringify(rows.map(row => row.id))])
+    if (!this.allowsReplyMentions(target.bindingId, inputs[0].workId)) return { mentionMemberRefs: [], nativeAt: true }
+    const choices = new Map<number, ReplySelection>()
+    for (const row of rows) choices.set(Number(row.source), JSON.parse(String(row.choice)))
+    const selected = [...choices.values()]
+    return {
+      mentionMemberRefs: [...new Set(selected.flatMap(choice => choice.mentionMemberRefs))],
+      replyLabels: [...new Set(selected.flatMap(choice => choice.replyLabels ?? []))],
+      nativeAt: true
+    }
   }
 
   groupInteraction(task: BotTask, requestId: string, text: string): boolean {
@@ -1521,9 +1616,38 @@ ${help.instruction.slice(0, 500)}
     )
     this.changed()
   }
+  /** A lost queue reservation is not a wire attempt. Preserve the original order.
+   * On restart, return all such reservations before handling ambiguous submissions. */
+  releaseWaitingDeliveries(id?: string): boolean {
+    this.run(`UPDATE bot_im_outbox AS o SET state='pending',queue_reserved=0,next_attempt_at=?
+      WHERE queue_reserved=1 AND state='sending' AND reason_code IS NOT 'work_withdrawn'
+        AND attempts=0 AND retry_requested=0 AND text_retry_json IS NULL
+        ${id === undefined ? "" : "AND o.id=?"}`, id === undefined ? [0] : [this.now() + 5000, id])
+    if (!this.db.getRowsModified()) return false
+    this.changed()
+    return true
+  }
+
+  /** The claim may have waited behind another producer. Read the durable recipients
+   * and freeze the first plan in one transaction after obtaining the delivery lane. */
+  prepareGroupDelivery(id: string, plan: (current: BotMockOutbox) => BotGroupTextRetry): BotMockOutbox | undefined {
+    return this.transaction(() => {
+      const row = this.rows("SELECT * FROM bot_im_outbox WHERE id=? AND state='sending'", [id])[0]
+      if (!row) return
+      const current = this.outbox(row)
+      if (!current.nativeAt || current.textRetry) {
+        this.run("UPDATE bot_im_outbox SET queue_reserved=0 WHERE id=?", [id])
+        return current
+      }
+      current.textRetry = plan(current)
+      this.saveMentionPlan(id, current.textRetry)
+      return current
+    })
+  }
+
   /** Keep wire boundaries stable across reconnects, including a lost @ acknowledgement. */
   saveMentionPlan(id: string, plan: BotGroupTextRetry): void {
-    this.run("UPDATE bot_im_outbox SET text_retry_json=? WHERE id=? AND state='sending'", [JSON.stringify(plan), id])
+    this.run("UPDATE bot_im_outbox SET text_retry_json=?,queue_reserved=0 WHERE id=? AND state='sending'", [JSON.stringify(plan), id])
   }
 
   retryGroupText(botId: string, bindingId: string, grantVersion: number, receiptId: string): void {
@@ -1684,12 +1808,14 @@ ${help.instruction.slice(0, 500)}
        ORDER BY o.queue_seq,o.rowid LIMIT 1`, [channelKey])
     return row ? Number(row.queue_seq) : null
   }
-  beginDelivery(lane?: "text" | "file"): (BotMockOutbox & { deliveryOrder?: number; grantVersion?: number }) | null {
+  beginDelivery(lane?: "text" | "file"): (BotMockOutbox & { deliveryOrder?: number; grantVersion?: number; queueReserved?: boolean }) | null {
     return this.transaction(() => {
       const ordered = this.transport === "im"
       if (ordered) this.splitLegacyFiles()
       const row = this.rows(
-        `SELECT o.* FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.state='pending' AND o.next_attempt_at<=${this.now()} ${lane ? `AND o.file_delivery_id IS ${lane === "text" ? "" : "NOT "}NULL` : ""} AND b.revoked=0 AND b.online=1 AND b.grant_version=o.grant_version AND bot.archived=0 AND bot.deleting=0
+        `SELECT o.*${ordered ? `,CASE WHEN b.kind='group' AND o.file_delivery_id IS NULL
+          AND ${freshReply} AND ${workReply} THEN 1 ELSE 0 END AS reserve_lane` : ""}
+        FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.state='pending' AND o.next_attempt_at<=${this.now()} ${lane ? `AND o.file_delivery_id IS ${lane === "text" ? "" : "NOT "}NULL` : ""} AND b.revoked=0 AND b.online=1 AND b.grant_version=o.grant_version AND bot.archived=0 AND bot.deleting=0
         ${ordered ? `AND NOT EXISTS (
           SELECT 1 FROM bot_mock_outbox prior WHERE prior.conversation_id=o.conversation_id
             AND prior.state IN ('pending','sending')
@@ -1698,11 +1824,12 @@ ${help.instruction.slice(0, 500)}
         ORDER BY ${ordered ? "o.queue_seq,o.rowid" : "o.created_at,o.id"} LIMIT 1`
       )[0]
       if (!row) return null
-      this.run("UPDATE bot_mock_outbox SET state='sending' WHERE id=? AND state='pending'", [
-        row.id
-      ])
+      if (ordered) this.run("UPDATE bot_im_outbox SET state='sending',queue_reserved=? WHERE id=? AND state='pending'",
+        [row.reserve_lane, row.id])
+      else this.run("UPDATE bot_mock_outbox SET state='sending' WHERE id=? AND state='pending'", [row.id])
       this.changed()
-      return { ...this.outbox({ ...row, state: "sending" }), ...(ordered ? { deliveryOrder: Number(row.queue_seq), grantVersion: Number(row.grant_version) } : {}) }
+      return { ...this.outbox({ ...row, state: "sending" }), ...(ordered ? { deliveryOrder: Number(row.queue_seq),
+        grantVersion: Number(row.grant_version), queueReserved: Boolean(row.reserve_lane) } : {}) }
     })
   }
   mayDeliver(id: string): boolean {
@@ -1714,7 +1841,7 @@ ${help.instruction.slice(0, 500)}
       row && row.reason_code !== "work_withdrawn" && !row.revoked && !row.archived && !row.deleting && row.grant_version === row.frozen
     if (row?.state === "sending" && valid && row.online) return true
     if (row?.state === "sending") {
-      this.run("UPDATE bot_mock_outbox SET state=? WHERE id=?", [
+      this.run(`UPDATE bot_mock_outbox SET state=?${this.transport === "im" ? ",queue_reserved=0" : ""} WHERE id=?`, [
         valid && !row.online ? "pending" : "blocked",
         id
       ])
@@ -1725,7 +1852,7 @@ ${help.instruction.slice(0, 500)}
   delivered(id: string, state: BotMockOutbox["state"], reason?: string, rejectedText?: BotGroupTextRetry): void {
     this.run(
       `UPDATE bot_mock_outbox SET state=CASE WHEN reason_code='work_withdrawn' AND ?='pending'
-        THEN 'blocked' ELSE ? END,reason_code=?,attempts=attempts+1,
+        THEN 'blocked' ELSE ? END,reason_code=?,attempts=attempts+1,${this.transport === "im" ? "queue_reserved=0," : ""}
       next_attempt_at=CASE WHEN ?='pending' THEN ?+MIN(300000,5000*(1 << MIN(attempts,6))) ELSE 0 END
       ${rejectedText ? ",text_retry_json=?" : this.transport === "im" && (state === "accepted" || state === "sent")
         ? ",text_retry_json=CASE WHEN json_extract(mention_refs_json,'$.nativeAt')=1 THEN NULL ELSE text_retry_json END" : ""} WHERE id=? AND state='sending'`,
@@ -1745,6 +1872,8 @@ ${help.instruction.slice(0, 500)}
     )
     this.run("UPDATE bot_mock_outbox SET state='blocked' WHERE delivery_kind LIKE 'browser_help:%' AND state IN ('pending','sending')")
     if (this.transport === "im") {
+      this.releaseWaitingDeliveries()
+      this.withdrawManualWorkMentions()
       // Preserve the original text when its answer code and progress can be restored.
       // An older question without that checkpoint can still be answered from the App.
       const pendingQuestion = `SELECT 1 FROM bot_work_user_inputs i JOIN bot_work_items w ON w.id=i.work_id

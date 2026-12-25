@@ -1,5 +1,5 @@
 import { groupCreationMessages, type CreateZhaohuGroupInput, type CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
-import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../../shared/bots/im-mentions"
+import { IM_GROUP_MENTIONS_UNAVAILABLE, MAX_GROUP_MENTIONS, validMentionRefs } from "../../../shared/bots/im-mentions"
 import { BotError, type BotDefinition } from "../../../shared/bots/contracts"
 import type { BotGroupContextSelection } from "../../../shared/bots/im-channel"
 import { deliverBotImFile } from "./bot-file-delivery"
@@ -1185,8 +1185,10 @@ export class BotImChannelService {
     }
   }
 
-  private async deliver(host: LocalBotHost, reply: NonNullable<ReturnType<LocalBotHost["beginImDelivery"]>>): Promise<void> {
+  private async deliver(host: LocalBotHost, claim: NonNullable<ReturnType<LocalBotHost["beginImDelivery"]>>): Promise<void> {
     const epoch = this.epoch
+    let reply = claim
+    let waitingForOrder = false
     let release: (() => void) | undefined
     let groupText = false, segmentIndex = 0
     let messages: ReturnType<typeof buildImProactiveReplies> = []
@@ -1211,8 +1213,10 @@ export class BotImChannelService {
         return
       }
       if (this.client.deliveryOrder && reply.deliveryOrder !== undefined) {
+        waitingForOrder = true
         release = await this.client.deliveryOrder.acquire(registered.binding.conversationKey, "bot", reply.deliveryOrder)
         if (epoch !== this.epoch) throw new Error("IM 连接已变化")
+        waitingForOrder = false
         if (!host.mayDeliverImReply(reply.id)) return
       }
       const workspace = reply.workId && !reply.textRetry
@@ -1224,11 +1228,16 @@ export class BotImChannelService {
       const conversationKey = registered.binding.conversationKey
       const canUseMarkdown = () => !reply.fromApp && this.client.supportsMarkdownReplies?.() === true &&
         !this.usesTextReplies(conversationKey)
-      if (reply.nativeAt && groupText && reply.mentionMemberRefs && !reply.mentionOriginEventId) {
-        const lead = reply.mentionText && botImReplyText(reply.mentionText, [], workspace ? [workspace] : [])
-        mentionPlan = reply.textRetry ?? planBotGroupMention(text, lead, canUseMarkdown(), reply.replyLabels)
-        // Freeze before touching the wire: a reconnect can change the negotiated format.
-        if (!reply.textRetry) host.imChannel.saveMentionPlan(reply.id, mentionPlan)
+      if (groupText && (reply.queueReserved || reply.nativeAt) && !reply.textRetry) {
+        const current = host.imChannel.prepareGroupDelivery(reply.id, selected => {
+          const lead = selected.mentionText && botImReplyText(selected.mentionText, [], workspace ? [workspace] : [])
+          return planBotGroupMention(text, lead, canUseMarkdown(), selected.replyLabels)
+        })
+        if (!current) return
+        reply = current
+      }
+      if (groupText && reply.nativeAt && reply.textRetry && !reply.mentionOriginEventId) {
+        mentionPlan = reply.textRetry
         messages = buildBotGroupMention(reply.id, conversationKey, mentionPlan)
       } else {
         messages = reply.textRetry
@@ -1248,26 +1257,46 @@ export class BotImChannelService {
       const implicit = reply.mentionOriginEventId
       const mentions = reply.textRetry?.firstSegmentAccepted || (implicit && !this.client.supportsGroupMentions?.())
         ? undefined : reply.mentionMemberRefs
-      if (mentions && (registered.binding.kind !== "group" || !validMentionRefs(mentions) ||
+      // One combined report can join several valid selections. Each native post is
+      // bounded by the gateway. Only the last batch carries the ordinary reply.
+      const batches: string[][] = []
+      if (mentions) {
+        for (let i = 0; i < mentions.length; i += MAX_GROUP_MENTIONS)
+          batches.push(mentions.slice(i, i + MAX_GROUP_MENTIONS))
+      }
+      if (mentions && (registered.binding.kind !== "group" || !batches.length || !batches.every(validMentionRefs) ||
+          (batches.length > 1 && !mentionPlan) || new Set(mentions).size !== mentions.length ||
           !messages.length || !this.client.supportsGroupMentions?.()))
         throw new ImGatewayCommandError(IM_GROUP_MENTIONS_UNAVAILABLE, {
           permanent: true, reasonCode: "BOT_GROUP_MENTIONS_DISABLED"
         })
-      for (; segmentIndex < messages.length; segmentIndex++) {
-        const message = messages[segmentIndex]
+      const submit = async (message: typeof messages[number], recipients?: string[]) => {
         if (this.stopped || epoch !== this.epoch) throw new Error("IM 连接已变化")
-        if (!host.mayDeliverImReply(reply.id)) return
+        if (!host.mayDeliverImReply(reply.id)) return false
         const markdown = message.message.type === "markdown" && canUseMarkdown()
         const result = await submitFormattedImReply(this.client, {
           ...message,
           message: { ...message.message, type: markdown ? "markdown" : "text",
-            ...(mentions && segmentIndex === 0 ? { mentionMemberRefs: mentions,
+            ...(recipients ? { mentionMemberRefs: recipients,
               ...(implicit ? { mentionOriginEventId: implicit } : {}) } : {}) }
         })
         if (result.state === "platform_unknown") {
           host.settleImDelivery(reply.id, "unknown")
-          return
+          return false
         }
+        return true
+      }
+      if (mentionPlan && batches.length > 1) {
+        for (let i = mentionPlan.mentionOffset ?? 0; i < batches.length - 1; i++) {
+          const [lead] = buildImProactiveSegments(`${messages[0].deliveryId}:notify:${i}`,
+            conversationKey, ["请查看下方的任务结果。"], "text")
+          if (!await submit(lead, batches[i])) return
+          mentionPlan = { ...mentionPlan, mentionOffset: i + 1 }
+          host.imChannel.saveMentionPlan(reply.id, mentionPlan)
+        }
+      }
+      for (; segmentIndex < messages.length; segmentIndex++) {
+        if (!await submit(messages[segmentIndex], segmentIndex === 0 ? batches.at(-1) : undefined)) return
         if (segmentIndex === 0 && mentionPlan?.mentionLayout === "lead" && !mentionPlan.firstSegmentAccepted) {
           // The gateway owns the native notification now. Resume only the body, even after restart.
           host.imChannel.saveMentionPlan(reply.id, {
@@ -1316,6 +1345,10 @@ export class BotImChannelService {
       }
       host.settleImDelivery(reply.id, "accepted")
     } catch (error) {
+      if (waitingForOrder && claim.queueReserved && host.releaseWaitingImDelivery(claim.id)) {
+        this.reportError(error)
+        return
+      }
       if (
         reply.files?.length &&
         error instanceof ImGatewayCommandError &&
@@ -1348,6 +1381,7 @@ export class BotImChannelService {
           error.reasonCode === "PLATFORM_PERMANENT_FAILURE" && segmentIndex < messages.length
           ? { attempt: reply.textRetry?.attempt ?? 0, segments: messages.slice(segmentIndex).map(message => message.message.content),
               ...(mentionPlan && { mentionLayout: mentionPlan.mentionLayout }),
+              ...(mentionPlan?.mentionOffset && { mentionOffset: mentionPlan.mentionOffset }),
               ...(reply.mentionMemberRefs && (segmentIndex > 0 || reply.textRetry?.firstSegmentAccepted)
                 ? { firstSegmentAccepted: true as const } : {}) }
           : undefined

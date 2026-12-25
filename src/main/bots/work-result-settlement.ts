@@ -106,6 +106,10 @@ export type BotWorkAcceptance = { workId: string; expectedVersion: number; execu
 export interface BotWorkResultPublication {
   /** The parent accepted only these submissions. Acknowledgement still checks each live task. */
   accepted?: BotWorkAcceptance[]
+  /** Drafts and final reports can both be reported. Only a final can address recipients. */
+  deliveryPhase?: "interim" | "final"
+  /** Execution history within this input only. Never resolve a later input by work ID. */
+  replyExecutionIds?: string[]
   /** Frozen local sources in dispatch order, including the lead. One reply still owns delivery. */
   sources?: BotWorkResultSource[]
   /** Frozen at review. Reconnecting the work cannot make an earlier group result private. */
@@ -138,7 +142,7 @@ export interface BotWorkResultPublication {
 }
 
 export type BotWorkResultSource = Pick<BotWorkResultPublication,
-  "workId" | "workThreadId" | "incarnation" | "requestTaskId" | "executionTaskId" | "finalMessageId"> & { title: string }
+  "workId" | "workThreadId" | "incarnation" | "requestTaskId" | "executionTaskId" | "finalMessageId" | "replyExecutionIds"> & { title: string }
 
 export function workResultLinks(packet: Pick<BotWorkResultPublication, "sources" | "finalMessageId" | "workId" | "incarnation">) {
   if (!packet.sources?.length) return packet.finalMessageId

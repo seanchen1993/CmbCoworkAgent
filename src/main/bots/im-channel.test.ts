@@ -1494,7 +1494,7 @@ describe("authenticated IM on the existing Bot host", () => {
     if (kind === "report") {
       f.store.im.publishGroupPacket({ id: "saved-packet", botId: f.bot.id, workId: "work", workThreadId: "thread",
         incarnation: "original", requestTaskId: "request", executionTaskId: "run", sourceCreatedAt: 1,
-        kind: "reported", summary, attachments: [] }, scope, summary, undefined, null)
+        kind: "reported", summary, attachments: [] }, { kind: "share", source: scope, publicWorkId: null }, summary)
     } else {
       f.store.im.publishStage(f.bot.id, scope, { threadId: f.bot.threadId, messageId: "stage-message" }, { taskId: "run", summary })
     }
@@ -5823,13 +5823,20 @@ describe("Zhaohu member mentions", () => {
     const target = scoped(binding)
     const e = f.event(binding, "report-event")
     e.route.senderId = refs[0]
-    const source = f.store.imGateway.receive("realm", "owner", e)
+    await f.service.receive(e)
+    const parent = f.store.recentTasks().find(t => t.mockSource?.eventId)!
+    f.store.transition(parent.id, "running")
+    const { task, work } = f.store.createWork(
+      { botId: f.bot.id, operationId: "report", title: "报告", goal: "整理报告" },
+      { taskId: parent.id, key: "report", callId: "report" }
+    )
     const scope = f.store.desktopWorkGroup(f.bot.id, target).scope
-    const packet = { id: "report", botId: f.bot.id, workId: "work", workThreadId: "thread",
-      incarnation: "original", requestTaskId: "request", executionTaskId: "run", sourceCreatedAt: 1,
+    const packet = { id: "report", botId: f.bot.id, workId: work.id, workThreadId: work.threadId,
+      incarnation: "original", requestTaskId: parent.id, executionTaskId: task.id, sourceCreatedAt: 1,
       kind: "reported" as const, summary: "报告", attachments: [] }
-    f.store.im.publishGroupPacket(packet, { ...scope, eventId: source.id }, "任务已完成", "request", null)
-    f.store.im.publishGroupPacket({ ...packet, id: "manual", executionTaskId: "next" }, scope, "手动分享", undefined, null)
+    f.store.im.publishGroupPacket(packet, { kind: "reply", source: parent.mockSource! }, "任务已完成")
+    f.store.im.publishGroupPacket({ ...packet, id: "manual", executionTaskId: "next" },
+      { kind: "share", source: scope, publicWorkId: null }, "手动分享")
     await eventually(() => f.client.submitReply.mock.calls.length === 2)
     const [report, shared] = f.client.submitReply.mock.calls.map(([reply]) => reply.message)
     if (negotiated) expect(report).toMatchObject({ mentionMemberRefs: [refs[0]], mentionOriginEventId: "report-event" })
@@ -5959,13 +5966,36 @@ describe("Zhaohu member mentions", () => {
     }
   )
 
-  it("binds sender and directory proofs to the latest injected instruction, not a queued steer", async () => {
+  it.each(["direct", "repair", "upgraded repair"])("binds sender and directory proofs to the latest injected instruction (%s)", async mode => {
+    const repair = mode !== "direct"
     const allowInjection = Promise.withResolvers<void>()
     const finish = Promise.withResolvers<void>()
     const directory = Promise.withResolvers<{ members: typeof members; hasMore: boolean }>()
     let workId = "", runId = "", childId = "", ready = false
     const f = fixture(async (task, host) => {
       const source = { taskId: task.id, callId: "call", key: "call" }
+      if (repair) {
+        if (task.origin.kind === "work_result") {
+          if (task.origin.review?.phase === "review") {
+            const draft = host.workResultReview(task.id)!.outcome.text === "草稿"
+            const result = host.commitWorkResultReview(task.id, draft
+              ? { kind: "repair", gap: "缺少明细", instruction: "补充明细", evidenceIds: [] }
+              : { kind: "ready", summary: "核对完毕", evidenceIds: [] }, [])
+            expect(result.state).toBe(draft ? "repair" : "publish")
+          } else expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
+          return { state: "completed" }
+        }
+        host.recordPreparedInput(task.id, task.id, task.message)
+        if (task.origin.kind === "work" && task.origin.dispatch === "repair") {
+          if (mode === "upgraded repair") f.db.run(
+            "UPDATE bot_work_items SET work_review_json=json_remove(work_review_json,'$.replyInput') WHERE id=?", [task.workId!])
+          const page = await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+          expect(page.members).toEqual([members[0], { ...members[1], isSender: true }])
+          expect(host.setReplyMentions(task.id, undefined, true)).toBe(1)
+          return { state: "completed", result: "已补充明细" }
+        }
+        if (task.workId) expect(host.armWorkResultReview(task.id, "steer-repair", true)).toBe(true)
+      }
       if (task.workId) {
         runId = task.id
         const initial = await host.searchGroupMembers(runId, undefined, "王宁", 0)
@@ -5983,10 +6013,11 @@ describe("Zhaohu member mentions", () => {
         const next = await host.searchGroupMembers(runId, undefined, "王宁", 0)
         expect(next.members).toEqual([members[0], { ...members[1], isSender: true }])
         host.setReplyMentions(runId, undefined, true)
-        return { state: "completed", result: "核对完毕" }
+        return { state: "completed", result: repair ? "草稿" : "核对完毕" }
       }
       if (!workId) {
-        const created = await host.createWork({ botId: task.botId, operationId: "check", title: "核对", goal: "核对" }, source)
+        const created = await host.createWork({ botId: task.botId, operationId: "check", title: "核对", goal: "核对" },
+          repair ? { ...source, delivery: { review: "independent" } } : source)
         workId = created.work.id
       } else childId = host.sendWork(source, workId, "核对完提醒我").id
       return { state: "completed", result: "收到" }
@@ -6009,9 +6040,9 @@ describe("Zhaohu member mentions", () => {
       allowInjection.resolve()
       await eventually(() => f.store.getTask(childId).injectedInto === runId)
       finish.resolve()
-      await eventually(() => f.client.submitReply.mock.calls.some(([r]) => r.message.content === "核对完毕"))
+      await eventually(() => f.client.submitReply.mock.calls.some(([r]) => r.message.content.includes("核对完毕")))
       expect(f.client.submitReply.mock.calls.map(([r]) => r.message).filter(m => m.mentionMemberRefs))
-        .toEqual([{ type: "text", content: "核对完毕", mentionMemberRefs: [refs[1]] }])
+        .toEqual([{ type: "text", content: repair ? expect.stringContaining("核对完毕") : "核对完毕", mentionMemberRefs: [refs[1]] }])
       expect(f.store.getTask(childId).state).toBe("completed")
       expect(f.errors).toEqual([])
     } finally {
@@ -6103,6 +6134,514 @@ describe("Zhaohu member mentions", () => {
     expect(f.errors).toEqual([])
   })
 
+  it.each(["normal", "another group", "manual during review"])(
+    "delivers a sidebar task's reviewed reply to its selected group members (%s)", async mode => {
+      const finalText = "请核对账单。"
+      const f = fixture(async (task, host, signal) => {
+        const { origin } = task
+        if (origin.kind === "user") {
+          host.recordPreparedInput(task.id, task.id, task.message)
+          expect(host.armWorkResultReview(task.id, "group-work", true)).toBe(true)
+          await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+          const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+          expect(JSON.parse(String(await tool.invoke({ mentionMemberRefs: [refs[1]] })))).toMatchObject({
+            state: "configured", count: 1
+          })
+          return { state: "completed", result: "核对草稿" }
+        }
+        if (origin.kind === "work_result" && origin.review?.phase === "review") {
+          if (mode !== "normal") {
+            const target = scoped(mode === "another group" ? other : group)
+            host.setGroupPublicationMode(f.bot.id, target, "manual")
+            host.setGroupPublicationMode(f.bot.id, target, "key_updates")
+          }
+          host.commitWorkResultReview(task.id, null, [], [], undefined, { messageId: "reviewed", finalText })
+        } else if (origin.kind === "work_result" && origin.review?.phase === "publish") {
+          expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
+        }
+        return { state: "completed", result: finalText }
+      })
+      enable(f.client)
+      const group = await f.binding(), other = await f.binding()
+      const created = await f.host.createWork({ botId: f.bot.id, imConversationId: scoped(group),
+        operationId: "group-work", title: "核对", goal: "请核对账单并提醒群成员" })
+      expect(created.task.mockSource?.desktopWorkId).toBe(created.work.id)
+      await eventually(() => f.client.submitReply.mock.calls.length > 0)
+      expect(f.client.submitReply.mock.calls.map(([r]) => [r.conversationKey, r.message])).toEqual([
+        [group.conversationKey, { type: "text", content: finalText,
+          ...(mode === "manual during review" ? {} : { mentionMemberRefs: [refs[1]] }) }]
+      ])
+      expect(f.db.exec("SELECT im_reply_mentions_json FROM bot_tasks WHERE id=?", [created.task.id])[0].values).toEqual([[null]])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it.each(["clear", "direct", "reviewed", "re-enable", "implicit"])(
+    "withdraws only pending explicit work mentions when switching to manual (%s)", async mode => {
+      const result = "核对完毕"
+      let cleared: unknown
+      const f = fixture(async (task, host, signal) => {
+        const { origin } = task
+        if (origin.kind === "mock") {
+          host.recordPreparedInput(task.id, task.id, task.message)
+          await host.createWork({ botId: task.botId, operationId: "check", title: "核对", goal: "核对" },
+            { taskId: task.id, callId: "call", key: "check" })
+          return { state: "completed", result: "收到" }
+        }
+        if (origin.kind === "work") {
+          if (mode === "reviewed") {
+            host.recordPreparedInput(task.id, task.id, task.message)
+            expect(host.armWorkResultReview(task.id, "manual-review", true)).toBe(true)
+          }
+          if (mode !== "implicit") {
+            await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+            host.setReplyMentions(task.id, [refs[1]])
+          }
+          host.setGroupPublicationMode(f.bot.id, scoped(group), "manual")
+          expect(() => host.setReplyMentions(task.id, [refs[1]])).toThrow("已授权")
+          if (mode === "clear") {
+            const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+            const receipt = await tool.invoke({ type: "tool_call", name: tool.name, id: "clear", args: { mentionMemberRefs: [] } })
+            cleared = JSON.parse(String(receipt.content))
+          }
+          if (mode === "re-enable") host.setGroupPublicationMode(f.bot.id, scoped(group), "sync_conversation")
+        } else if (origin.kind === "work_result" && origin.review?.phase === "review") {
+          host.commitWorkResultReview(task.id, null, [], [], undefined, { messageId: "reviewed", finalText: result })
+        } else if (origin.kind === "work_result" && origin.review?.phase === "publish") {
+          expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
+        }
+        return { state: "completed", result }
+      })
+      enable(f.client)
+      const group = await f.binding()
+      const request = f.event(group, "work-mode", "核对账单")
+      request.route.senderId = refs[0]
+      await f.service.receive(request)
+      const answers = () => f.client.submitReply.mock.calls.map(([r]) => r.message).filter(m => m.content === result)
+      await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+      if (mode === "clear") expect(cleared).toMatchObject({ state: "cleared", count: 0 })
+      expect(answers()).toEqual([{ type: "text", content: result,
+        ...(mode === "implicit" ? { mentionMemberRefs: [refs[0]], mentionOriginEventId: "work-mode" } : {}) }])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it.each(["queued", "attempted", "frozen", "other group", "conversation", "legacy"])(
+    "removes only unattempted work recipients and keeps the original body (%s)", async mode => {
+      const f = fixture(undefined, undefined, () => false)
+      enable(f.client)
+      const group = await f.binding(), other = await f.binding()
+      const inbound = f.event(group, "pending", "请核对")
+      inbound.route.senderId = refs[0]
+      await f.service.receive(inbound)
+      const parent = f.store.transition(f.store.recentTasks()[0].id, "running")
+      const task = mode === "conversation" ? parent : f.store.transition(f.store.createWork(
+        { botId: f.bot.id, operationId: "pending", title: "核对", goal: "核对" },
+        { taskId: parent.id, key: "pending", callId: "pending" }
+      ).task.id, "running")
+      f.store.im.setReplyMentions(task, [refs[1]], ["王宁"])
+      if (mode === "legacy") {
+        // Simulate an old client which stored the mode without withdrawing its selections.
+        f.db.run("UPDATE bot_im_bindings SET publication_mode='manual' WHERE id=?", [scoped(group)])
+      }
+      f.store.settle(task.id, "completed", null, "核对结果")
+      const id = `mock-reply-${task.id}`
+      if (mode === "attempted" || mode === "frozen") {
+        expect(f.host.beginImDelivery("text")?.id).toBe(id)
+        if (mode === "frozen") {
+          f.store.im.saveMentionPlan(id, { segments: ["核对结果"], mentionLayout: "text", attempt: 0 })
+          f.store.im.recover()
+        } else f.host.settleImDelivery(id, "pending")
+      }
+      if (mode !== "legacy") f.host.setGroupPublicationMode(f.bot.id, scoped(mode === "other group" ? other : group), "manual")
+      const delivery = f.db.exec("SELECT state,text,json_extract(mention_refs_json,'$.mentionMemberRefs[0]') FROM bot_im_outbox WHERE id=?", [id])
+      expect(delivery[0].values).toEqual([["pending", "核对结果", mode === "queued" || mode === "legacy" ? null : refs[1]]])
+    }
+  )
+
+  it.each(["early", "late", "upgrade"])("a draft must not consume the final reminder even when delayed (%s)", async when => {
+    const f = fixture(undefined, undefined, () => false)
+    enable(f.client)
+    const binding = await f.binding()
+    const inbound = f.event(binding, "early-draft", "先发初稿，正式报告完成时提醒王宁")
+    inbound.route.senderId = refs[0]
+    await f.service.receive(inbound)
+    const { store, bot } = f
+    const parent = store.recentTasks()[0]
+    store.transition(parent.id, "running")
+    store.recordPreparedInput(parent.id, parent.message)
+    const { task } = store.createWork({ botId: bot.id, title: "报告", goal: "报告", operationId: "draft" },
+      { taskId: parent.id, key: "draft", callId: "draft", delivery: { allowInterim: true, requiredFiles: ["report.md"] } })
+    store.transition(parent.id, "completed")
+    const execution = store.transition(task.id, "running")
+    store.recordPreparedInput(task.id, task.message)
+    expect(store.armWorkResultReview(task.id, "report", false, true)).toBe(true)
+    const draft = { name: "report.md", filePath: "/work/report.md", attachmentPath: "/saved/v1/report.md", size: 8 }
+    store.recordWorkResultEvidence(task.id, { callId: "draft", files: [draft], assistantMessageId: "draft" })
+    store.markWorkDelivery(task.id, "draft", { interim: true })
+    const next = (phase: "review" | "publish") => {
+      store.flushReplies()
+      const entry = store.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === phase && t.state === "queued")!
+      return store.transition(entry.id, "running")
+    }
+    const publish = () => {
+      const entry = next("publish")
+      expect(store.acknowledgeWorkResultPublication(entry.id)).toBe(true)
+      store.settle(entry.id, "completed", null)
+    }
+    if (when === "upgrade") f.db.run(`UPDATE bot_work_commands
+      SET receipt=json_remove(receipt,'$.deliveryPhase')
+      WHERE command_id GLOB 'publication:work-result-publication-*-draft-*'`)
+    if (when === "early") publish()
+    store.im.setReplyMentions(execution, [refs[1]], ["王宁"])
+    store.recordWorkResultEvidence(task.id, { callId: "final", files: [{ ...draft, attachmentPath: "/saved/v2/report.md" }], assistantMessageId: "final" })
+    store.settle(task.id, "completed", null, "正式报告")
+    if (when !== "early") publish()
+    const review = next("review")
+    store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "answer", finalText: "正式报告" })
+    store.settle(review.id, "completed", null)
+    publish()
+    const reports = f.db.exec(`SELECT json_extract(mention_refs_json,'$.mentionMemberRefs[0]') FROM bot_im_outbox
+      WHERE delivery_kind GLOB 'report:*' ORDER BY rowid`)[0].values
+    expect(reports).toEqual([[refs[0]], [refs[1]]])
+  })
+
+  it.each([false, true])("a new instruction replaces the prior reply scope only after entering the same work (repair=%s)", async repair => {
+    const f = fixture(undefined, undefined, () => false)
+    enable(f.client)
+    const group = await f.binding()
+    const request = f.event(group, "new-instruction", "核对并提醒")
+    request.route.senderId = refs[0]
+    await f.service.receive(request)
+    const { store, bot } = f
+    const parent = store.transition(store.recentTasks()[0].id, "running")
+    store.recordPreparedInput(parent.id, parent.message)
+    const { work, task } = store.createWork({ botId: bot.id, operationId: "first", title: "核对", goal: "核对" },
+      { taskId: parent.id, key: "first", callId: "first" })
+    store.transition(parent.id, "completed")
+    const execution = store.transition(task.id, "running")
+    store.recordPreparedInput(task.id, task.message)
+    expect(store.armWorkResultReview(task.id, "inbox", false, true)).toBe(true)
+    store.im.setReplyMentions(execution, [refs[1]])
+    const next = f.host.send({ botId: bot.id, workId: work.id, requestId: "new", message: "调整要求" })
+    store.settle(task.id, "completed", null, "第一版")
+    const count = () => f.db.exec("SELECT count(*) FROM bot_tasks WHERE im_reply_mentions_json IS NOT NULL")[0].values
+    expect(count()).toEqual([[1]])
+    store.transition(next.id, "running")
+    store.recordPreparedInput(next.id, next.message)
+    expect(store.armWorkResultReview(next.id, "inbox", false, true)).toBe(true)
+    expect(count()).toEqual([[0]])
+    store.settle(next.id, "completed", null, "第二版")
+    store.flushReplies()
+    const review = store.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "review" && t.state === "queued")!
+    store.transition(review.id, "running")
+    expect(store.replyInstructionSource(store.getTask(next.id))).toBeUndefined()
+    if (repair) {
+      const decision = store.commitWorkResultReview(review.id, {
+        kind: "repair", gap: "缺少明细", instruction: "补充明细", evidenceIds: []
+      }, [])
+      expect(decision.state).toBe("repair")
+      if (decision.state !== "repair") return
+      store.settle(review.id, "completed", null)
+      const retry = store.transition(decision.task.id, "running")
+      expect(retry.origin.groupReplySource?.eventId).toBe(parent.mockSource?.eventId)
+      expect(store.replyInstructionSource(retry)).toBeUndefined()
+      return
+    }
+    store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "result", finalText: "第二版" })
+    store.settle(review.id, "completed", null)
+    store.flushReplies()
+    const publication = store.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "publish")!
+    store.transition(publication.id, "running")
+    expect(store.acknowledgeWorkResultPublication(publication.id)).toBe(true)
+    expect(f.db.exec(`SELECT json_extract(mention_refs_json,'$.mentionMemberRefs[0]') FROM bot_im_outbox
+      WHERE delivery_kind GLOB 'report:*'`)[0].values).toEqual([[refs[0]]])
+  })
+
+  it.each(["retain", "clear", "replace", "manual", "unselected", "upgrade", "sender", "reselect sender"])(
+    "keeps a single reply choice throughout an automatic repair (%s)", async mode => {
+      const f = fixture(async (task, host) => {
+        const { origin } = task
+        if (origin.kind === "mock") {
+          host.recordPreparedInput(task.id, task.id, task.message)
+          await host.createWork({ botId: task.botId, operationId: "review", title: "核对", goal: "核对" },
+            { taskId: task.id, key: "review", callId: "review", delivery: { review: "independent" } })
+          return { state: "completed", result: "收到" }
+        }
+        if (origin.kind === "work") {
+          host.recordPreparedInput(task.id, task.id, task.message)
+          if (origin.dispatch === "create") {
+            expect(host.armWorkResultReview(task.id, "repair", true)).toBe(true)
+            if (mode === "reselect sender") host.setReplyMentions(task.id, undefined, true)
+            else if (mode !== "unselected" && mode !== "sender") {
+              await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+              host.setReplyMentions(task.id, [refs[1]])
+              if (mode === "clear") host.setReplyMentions(task.id, [])
+            }
+            return { state: "completed", result: "草稿" }
+          }
+          expect(origin.dispatch).toBe("repair")
+          if (mode.endsWith("sender")) expect(host.setReplyMentions(task.id, undefined, true)).toBe(1)
+          if (mode === "replace") {
+            await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+            host.setReplyMentions(task.id, [refs[0]])
+          }
+          if (mode === "manual") host.setGroupPublicationMode(task.botId, scoped(group), "manual")
+          return { state: "completed", result: "核对完成" }
+        }
+        if (origin.kind === "work_result" && origin.review?.phase === "review") {
+          const review = host.workResultReview(task.id)!
+          if (review.outcome.text === "草稿") {
+            expect(host.commitWorkResultReview(task.id, {
+              kind: "repair", gap: "还缺明细", instruction: "补充明细", evidenceIds: []
+            }, []).state).toBe("repair")
+          } else {
+            expect(host.commitWorkResultReview(task.id, {
+              kind: "ready", summary: "已补充明细", evidenceIds: []
+            }, []).state).toBe("publish")
+          }
+        } else if (origin.kind === "work_result" && origin.review?.phase === "publish") {
+          if (mode === "upgrade") f.db.run(`UPDATE bot_work_commands SET receipt=json_remove(receipt,'$.replyExecutionIds')
+            WHERE command_id GLOB 'publication:work-result-publication-*'`)
+          expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
+        }
+        return { state: "completed" }
+      })
+      enable(f.client)
+      const group = await f.binding(), author = "c".repeat(64)
+      const request = f.event(group, "repair-request", "请核对")
+      request.route.senderId = author
+      await f.service.receive(request)
+      await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+      const result = f.client.submitReply.mock.calls[1][0].message
+      expect(result.content).toContain("已补充明细")
+      expect(result.mentionMemberRefs).toEqual(mode === "unselected" || mode.endsWith("sender") ? [author] :
+        mode === "retain" || mode === "upgrade" ? [refs[1]] : mode === "replace" ? [refs[0]] : undefined)
+      expect(f.db.exec("SELECT count(*) FROM bot_tasks WHERE im_reply_mentions_json IS NOT NULL")[0].values).toEqual([[0]])
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it.each(["first", "second", "both", "overlap", "clear", "none", "batch", "batch retry", "bindingId", "grantVersion", "conversationId"])(
+    "combines only the verified recipients of the tasks in the joint report (%s)", async mode => {
+      const ready = Promise.withResolvers<void>()
+      const children: string[] = []
+      const batch = mode.startsWith("batch")
+      const stale = ["bindingId", "grantVersion", "conversationId"].includes(mode)
+      const people = Array.from({ length: 12 }, (_, i) => i.toString(16).padStart(64, "0"))
+      const f = fixture(async (task, host, signal) => {
+        const { origin } = task
+        if (origin.kind === "mock") {
+          host.recordPreparedInput(task.id, task.id, task.message)
+          for (const key of ["first", "second"]) {
+            const work = await host.createWork({ botId: task.botId, operationId: key, title: key, goal: key },
+              { taskId: task.id, key, callId: key, delivery: { review: "combine", waitForAll: true } })
+            children.push(work.task.id)
+          }
+          ready.resolve()
+          return { state: "completed", result: "收到" }
+        }
+        if (origin.kind === "work") {
+          await ready.promise
+          const index = children.indexOf(task.id)
+          host.recordPreparedInput(task.id, task.id, task.message)
+          expect(host.armWorkResultReview(task.id, "inc-" + index, true)).toBe(true)
+          const select = batch ? people.slice(index * 6, index * 6 + 6) : mode === "overlap" ? refs : stale || mode === "both" || mode === ["first", "second"][index]
+            ? [refs[index]] : mode === "clear" && index === 1 ? [] : undefined
+          if (select) {
+            await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+            const tool = createBotSetReplyMentionsTool(task, () => host, signal)
+            expect(JSON.parse(String(await tool.invoke({ mentionMemberRefs: select })))).toMatchObject({
+              state: select.length ? "configured" : "cleared"
+            })
+          }
+          if (stale && index === 1) f.db.run(`UPDATE bot_tasks
+            SET im_reply_mentions_json=json_set(im_reply_mentions_json,?,?) WHERE id=?`,
+            ["$." + mode, mode === "grantVersion" ? 99 : "another-group", task.id])
+          f.store.recordBoardReviewIntent(task, "ready_for_review", "Ready " + index)
+          return { state: "completed", result: "结果 " + index }
+        }
+        if (origin.kind === "work_result" && origin.review?.phase === "review") {
+          const candidates = host.workResultReview(task.id)!.completionCandidates
+          expect(candidates).toHaveLength(2)
+          for (const item of candidates) host.acceptWorkResult(task.id, item.workId, item.expectedVersion)
+          host.commitWorkResultReview(task.id, null, [], [], undefined, { messageId: "combined", finalText: "两项都已核对" })
+        } else if (origin.kind === "work_result" && origin.review?.phase === "publish") {
+          expect(host.acknowledgeWorkResultPublication(task.id)).toBe(true)
+        }
+        return { state: "completed" }
+      }, undefined, undefined, undefined, undefined, 4)
+      const directory = enable(f.client)
+      if (batch) directory.searchGroupMembers.mockResolvedValue({ members: people.map(memberRef => ({
+        memberRef, name: "王宁", role: "member" as const
+      })), hasMore: false })
+      if (mode === "batch retry") f.client.submitReply.mockResolvedValueOnce({ state: "accepted" })
+        .mockResolvedValueOnce({ state: "accepted" })
+        .mockRejectedValueOnce(new ImGatewayCommandError("rejected", { permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE" }))
+      const group = await f.binding(), author = "c".repeat(64)
+      const request = f.event(group, "combined", "核对两份报告，一起汇报")
+      request.route.senderId = author
+      try {
+        await f.service.receive(request)
+        if (batch) {
+          const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === "两项都已核对")
+          if (mode === "batch retry") {
+            await eventually(() => entry()?.state === "failed")
+            f.host.retryImGroupText(f.bot.id, scoped(group), entry()!.id)
+          }
+          await eventually(() => entry()?.state === "accepted")
+          const sent = f.client.submitReply.mock.calls.map(([r]) => r.message)
+          expect(sent[1].mentionMemberRefs).toEqual(people.slice(0, 10))
+          expect(sent.slice(2)).toEqual(Array(mode === "batch retry" ? 2 : 1).fill({
+            type: "text", content: "两项都已核对", mentionMemberRefs: people.slice(10)
+          }))
+          return
+        }
+        await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+        const sent = f.client.submitReply.mock.calls.map(([r]) => r.message)
+        expect(sent.map(m => m.content)).toEqual(["收到", "两项都已核对"])
+        expect(sent[1].mentionMemberRefs).toEqual(mode === "first" || stale ? [refs[0]] : mode === "second" ? [refs[1]]
+          : mode === "none" ? [author] : mode === "clear" ? undefined : refs)
+        expect(f.db.exec("SELECT count(*) FROM bot_tasks WHERE im_reply_mentions_json IS NOT NULL")[0].values).toEqual([[stale ? 1 : 0]])
+        expect(f.errors).toEqual([])
+      } finally { ready.resolve() }
+    }
+  )
+
+  it.each(["manual", "restore", "disconnect", "withdraw then disconnect", "other group", "conversation", "implicit"])(
+    "checks the final recipients after a preceding card releases the group delivery lane (%s)", async mode => {
+      const f = fixture(async (task, host) => {
+        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+        host.setReplyMentions(task.id, [refs[1]])
+        return { state: "completed", result: "核对结果" }
+      }, undefined, () => mode !== "implicit")
+      enable(f.client)
+      const group = await f.binding(), other = await f.binding()
+      const key = group.conversationKey!
+      const order = new ImDeliveryOrder((source, destination) =>
+        source === "bot" ? f.service.headDeliveryOrder(destination) : null)
+      Object.assign(f.client, { deliveryOrder: order })
+      const release = await order.acquire(key, "card", nextImDeliveryOrder())
+      try {
+        if (mode === "conversation" || mode === "implicit") {
+          const inbound = f.event(group, "lane", "核对")
+          inbound.route.senderId = refs[0]
+          await f.service.receive(inbound)
+          if (mode === "implicit") {
+            const parent = f.store.transition(f.store.recentTasks()[0].id, "running")
+            const { task } = f.store.createWork({ botId: f.bot.id, operationId: "implicit", title: "核对", goal: "核对" },
+              { taskId: parent.id, key: "call", callId: "call" })
+            f.store.transition(parent.id, "completed")
+            f.store.transition(task.id, "running")
+            f.store.settle(task.id, "completed", null, "核对结果")
+          }
+        } else await f.host.createWork({ botId: f.bot.id, imConversationId: scoped(group),
+          operationId: "check", title: "核对", goal: "核对" })
+        const delivery = () => f.db.exec("SELECT state,attempts,text_retry_json FROM bot_im_outbox WHERE text='核对结果'")[0].values[0]
+        await eventually(() => delivery()?.[0] === "sending")
+        expect(delivery()).toEqual(["sending", 0, null])
+        expect(f.client.submitReply).not.toHaveBeenCalled()
+        if (mode === "withdraw then disconnect") f.host.setGroupPublicationMode(f.bot.id, scoped(group), "manual")
+        if (mode === "disconnect" || mode === "withdraw then disconnect") {
+          order.disconnect(new Error("card lane closed"))
+          await eventually(() => delivery()?.[0] === "pending")
+          expect(delivery()).toEqual(["pending", 0, null])
+          f.db.run("UPDATE bot_im_outbox SET next_attempt_at=0 WHERE state='pending'")
+        }
+        f.host.setGroupPublicationMode(f.bot.id, scoped(mode === "other group" ? other : group), "manual")
+        if (mode === "restore") f.host.setGroupPublicationMode(f.bot.id, scoped(group), "key_updates")
+        expect(f.client.submitReply).not.toHaveBeenCalled()
+      } finally { release() }
+      await eventually(() => f.client.submitReply.mock.calls.length > 0)
+      const reminder = mode === "implicit" ? { mentionMemberRefs: [refs[0]], mentionOriginEventId: "lane" }
+        : mode === "other group" || mode === "conversation" ? { mentionMemberRefs: [refs[1]] } : {}
+      expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+        { type: "text", content: "核对结果", ...reminder }
+      ])
+    }
+  )
+
+  it.each(["lead", "body"])("keeps a split work reply stable when the mode changes during %s submission", async phase => {
+    const body = "## 核对结果\n\n- 甲\n- 乙"
+    const f = fixture(async (task, host) => {
+      await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+      host.setReplyMentions(task.id, [refs[1]])
+      return { state: "completed", result: body }
+    })
+    enable(f.client)
+    f.client.supportsMarkdownReplies.mockReturnValue(true)
+    const group = await f.binding()
+    let switched = false
+    f.client.submitReply.mockImplementation(async reply => {
+      const isLead = !!reply.message.mentionMemberRefs
+      if (!switched && (phase === "lead") === isLead) {
+        switched = true
+        f.host.setGroupPublicationMode(f.bot.id, scoped(group), "manual")
+        if (!isLead) throw new ImGatewayCommandError("rejected", {
+          permanent: true, reasonCode: "PLATFORM_PERMANENT_FAILURE"
+        })
+      }
+      return { state: "accepted" }
+    })
+    await f.host.createWork({ botId: f.bot.id, imConversationId: scoped(group),
+      operationId: "split", title: "核对", goal: "核对" })
+    const entry = () => f.service.history(f.bot.id, group.id).items.find(row => row.text === body)
+    if (phase === "body") {
+      await eventually(() => entry()?.state === "failed")
+      f.host.retryImGroupText(f.bot.id, scoped(group), entry()!.id)
+    }
+    await eventually(() => entry()?.state === "accepted")
+    const messages = f.client.submitReply.mock.calls.map(([r]) => r.message)
+    expect(switched).toBe(true)
+    expect(messages[0]).toEqual({ type: "text", content: "核对结果", mentionMemberRefs: [refs[1]] })
+    expect(messages.slice(1)).toEqual(Array(phase === "body" ? 2 : 1).fill({ type: "markdown", content: body }))
+  })
+
+  it.each(["pending", "claimed", "review", "manual after restart", "automatic", "frozen", "attempted", "withdraw then restart", "legacy claim"])(
+    "reconciles stored work selections and the outbox before recovery can resume delivery (%s)", async mode => {
+      const f = fixture(undefined, undefined, () => false)
+      enable(f.client)
+      const group = await f.binding(), id = scoped(group)
+      const inbound = f.event(group, "before-restart", "核对账单")
+      inbound.route.senderId = refs[0]
+      await f.service.receive(inbound)
+      const parent = f.store.recentTasks()[0]
+      f.store.transition(parent.id, "running")
+      const { work, task } = f.store.createWork({ botId: f.bot.id, operationId: "audit", title: "核对", goal: "核对" },
+        { taskId: parent.id, key: "audit", callId: "audit" })
+      f.store.transition(parent.id, "completed")
+      f.store.im.setReplyMentions(f.store.transition(task.id, "running"), [refs[1]], ["王宁"])
+      if (mode === "review") f.store.transition(task.id, "completed")
+      else f.store.settle(task.id, "completed", null, "核对结果")
+      if (["claimed", "frozen", "attempted", "manual after restart", "withdraw then restart", "legacy claim"].includes(mode)) {
+        const claim = f.host.beginImDelivery("text")!
+        expect(claim.mentionMemberRefs).toEqual([refs[1]])
+        if (mode === "frozen") f.store.im.saveMentionPlan(claim.id, { attempt: 0, mentionLayout: "text", segments: ["核对结果"] })
+        if (mode === "attempted") f.host.settleImDelivery(claim.id, "pending")
+      }
+      if (mode === "legacy claim") f.db.run("ALTER TABLE bot_im_outbox DROP COLUMN queue_reserved")
+      if (mode === "withdraw then restart") f.host.setGroupPublicationMode(f.bot.id, id, "manual")
+      // The previous client persisted only the setting. No withdrawal ran.
+      if (mode !== "automatic" && mode !== "manual after restart")
+        f.db.run("UPDATE bot_im_bindings SET publication_mode='manual' WHERE id=?", [id])
+      const restored = new BotStore(f.db)
+      restored.recover()
+      if (mode === "withdraw then restart" || mode === "legacy claim")
+        expect(f.db.exec("SELECT state,attempts FROM bot_im_outbox WHERE source_task_id=?", [task.id])[0].values).toEqual([["pending", 0]])
+      if (mode === "manual after restart") restored.setGroupPublicationMode(f.bot.id, id, "manual")
+      restored.setGroupPublicationMode(f.bot.id, id, "key_updates")
+      restored.im.setOnline(f.bot.id, id, true)
+      if (mode === "review") restored.im.publishGroupPacket({
+        id: "report", botId: f.bot.id, workId: work.id, workThreadId: task.threadId, incarnation: "original",
+        requestTaskId: parent.id, executionTaskId: task.id, sourceCreatedAt: 1, kind: "reported", summary: "核对结果", attachments: []
+      }, { kind: "reply", source: parent.mockSource! }, "核对结果")
+      f.db.run("UPDATE bot_im_outbox SET next_attempt_at=0 WHERE state='pending'")
+      const reply = restored.im.beginDelivery("text")
+      expect(reply?.text).toBe("核对结果")
+      expect(reply?.mentionMemberRefs).toEqual(["automatic", "frozen", "attempted"].includes(mode) ? [refs[1]] : undefined)
+    }
+  )
+
   it("freezes a reviewed result's selection across restarts and never copies it to a later share", async () => {
     const f = fixture(undefined, undefined, () => false)
     enable(f.client)
@@ -6124,11 +6663,13 @@ describe("Zhaohu member mentions", () => {
       kind: "reported" as const, summary: "报告", attachments: [] }
     const im = new BotStore(f.db).im
     const proof = parent.mockSource!
-    im.publishGroupPacket(packet, proof, "@王宁 核账完成", "request")
-    im.publishGroupPacket(packet, proof, "@王宁 核账完成", "request")
-    im.publishGroupPacket({ ...packet, id: "manual" }, proof, "手动分享")
-    await eventually(() => f.client.submitReply.mock.calls.length >= 2)
+    im.publishGroupPacket({ ...packet, id: "before" }, { kind: "share", source: proof, publicWorkId: work.id }, "先手动分享")
+    im.publishGroupPacket(packet, { kind: "reply", source: proof }, "@王宁 核账完成")
+    im.publishGroupPacket(packet, { kind: "reply", source: proof }, "@王宁 核账完成")
+    im.publishGroupPacket({ ...packet, id: "manual" }, { kind: "share", source: proof, publicWorkId: work.id }, "手动分享")
+    await eventually(() => f.client.submitReply.mock.calls.length >= 3)
     expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "先手动分享" },
       { type: "text", content: "核账完成", mentionMemberRefs: [refs[1]] },
       { type: "text", content: "手动分享" }
     ])
@@ -7038,11 +7579,19 @@ describe("desktop messages to a Zhaohu group", () => {
     const statements = vi.spyOn(f.db, "run")
     f.store.setGroupPublicationMode(f.bot.id, id, "manual")
     const updates = statements.mock.calls.filter(([sql]) => /UPDATE bot_im_outbox\b/.test(sql))
+    const withdrawals = statements.mock.calls.filter(([sql]) => /UPDATE bot_tasks .*SET im_reply_mentions_json/.test(sql))
     statements.mockRestore()
-    expect(updates).toHaveLength(3)
+    expect(withdrawals).toHaveLength(1)
+    const [sql, args] = withdrawals[0]
+    const selectionPlan = f.db.exec("EXPLAIN QUERY PLAN " + sql, args)[0].values.map(row => String(row[3])).join("\n")
+    expect(selectionPlan).toContain("bot_tasks_im_work_mentions")
+    expect(selectionPlan).not.toMatch(/\bSCAN\b/)
+    expect(updates).toHaveLength(4)
     const plans = updates.map(([sql, args]) =>
       f.db.exec("EXPLAIN QUERY PLAN " + sql, args)[0].values.map(row => String(row[3])).join("\n"))
-    expect(plans.every(plan => plan.includes("bot_im_unsent_by_binding") && !/\bSCAN\b|LIST SUBQUERY/.test(plan))).toBe(true)
+    expect(plans.filter(plan => plan.includes("bot_im_unsent_by_binding"))).toHaveLength(3)
+    expect(plans.filter(plan => plan.includes("bot_im_unfrozen_replies"))).toHaveLength(1)
+    expect(plans.every(plan => !/\bSCAN\b|LIST SUBQUERY/.test(plan))).toBe(true)
     expect(plans.some(plan => /SEARCH parent .*\(id=\?\)/.test(plan))).toBe(true)
     expect(f.db.exec("SELECT text FROM bot_im_outbox WHERE reason_code='app_sync_disabled' ORDER BY queue_seq")[0].values)
       .toEqual([["来自 App 的消息\n---\nA"], ["A reply"]])

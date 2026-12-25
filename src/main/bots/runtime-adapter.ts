@@ -1413,7 +1413,7 @@ export function createLocalBotRunPort(
           const groupMentionTools = memberSearch && !sharedMain && !task.spaceId && !reporting &&
             !botTaskGroupId(task) && mentionSource?.transport === "im" && !mentionSource.personal &&
             ["user", "mock", "work", "schedule"].includes(task.origin.kind) &&
-            (!task.workId || host.imGateway.publicationMode(mentionSource.bindingId) !== "manual")
+            host.imChannel.allowsReplyMentions(mentionSource.bindingId, task.workId)
               ? [createGroupMemberSearchTool(task, getHost, signal, true),
                  createBotSetReplyMentionsTool(task, getHost, signal)]
               : []
