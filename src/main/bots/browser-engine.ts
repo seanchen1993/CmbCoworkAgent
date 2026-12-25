@@ -3,6 +3,7 @@ import type { BrowserContext, Page } from "playwright"
 import type { WpsDocumentReadOptions, WpsDocumentText } from "../browser/core/wps-document"
 
 export const BOT_SCREENSHOT_TIMEOUT_MS = 60_000
+export const BOT_PAGE_CREATION_TIMEOUT_MS = 30_000
 
 export type BotBrowserToolbarAction = {
   action: "back" | "forward" | "reload" | "new" | "close" | "navigate" | "return"
@@ -12,6 +13,8 @@ export type BotBrowserToolbarAction = {
 /** Local Electron and future remote engines keep process/platform effects outside Bot coordination. */
 export interface BotBrowserEngine {
   context: BrowserContext
+  /** All opener-less tabs, including toolbar requests, go through createPage. */
+  managesNewTabs?: boolean
   createPage(): Promise<Page>
   readWpsDocument(page: Page, options: WpsDocumentReadOptions): Promise<WpsDocumentText>
   documentRevision?(page: Page): Promise<string | null>

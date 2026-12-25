@@ -51,10 +51,10 @@ const declarations = new Set([
   "AsyncSemaphore",
   "toolConcurrencyLocks",
   "taskConcurrencyLimiters",
-  "getToolConcurrencyLock",
+  "ToolAdmissionPool",
+  "runWorkspaceTool",
   "withToolFileWriteLock",
   "withBotFileAccess",
-  "getTaskConcurrencyLimiter",
   "createGradedToolConcurrencyMiddleware"
 ])
 const source = runtime.statements

@@ -1,3 +1,4 @@
+import { parseBotInteractionCommand } from "./bot-interaction-parser"
 import { invitedMemberRef } from "./group-member-ref"
 import { groupCreationMessages, type CreateZhaohuGroupInput, type CreateZhaohuGroupResult } from "../../../shared/bots/im-create-group"
 import {
@@ -59,10 +60,19 @@ function roleLabel(value: string): string {
   return value.trim()
 }
 
+// Transport admission only. The Bot scheduler has no shared execution budget.
+const MAX_ORDINARY_EVENTS = 16
+const MAX_CONTROL_REQUESTS = 4
+const MAX_RENEWALS = 4
+
 /** Authenticated IM -> local Bot adapter. Renderer has no event injection API. */
 export class BotImChannelService {
   private timer?: ReturnType<typeof setInterval>
-  private pumping = false
+  private readonly renewing = new Set<string>()
+  private readonly acknowledging = new Map<string, Promise<void>>()
+  private readonly admitting = new Set<string>()
+  private readonly controls = new Set<string>()
+  private readonly incoming = new Set<{ id: string; revoked: boolean }>()
   private quitting = false
   private stopped = false
   private nextSync = 0
@@ -75,7 +85,7 @@ export class BotImChannelService {
   private resolvedHost?: LocalBotHost
   private unsubscribeOutbox?: () => void
   private deliveryWake?: ReturnType<typeof setImmediate>
-  private deliveringWorkPushes = false
+  private readonly deliveringWorkPushes = new Set<string>()
   private getHost(): LocalBotHost {
     if (!this.resolvedHost) {
       this.resolvedHost = this.resolveHost()
@@ -273,10 +283,13 @@ export class BotImChannelService {
     return { businessRoles: normalized, availableRoles: host.imGateway.groupBusinessRoles(id, version) }
   }
 
-  headDeliveryOrder(conversationKey: string): number | null {
+  headDeliveryOrder(conversationKey: string, source: "bot" | "notification" = "bot"): number | null {
     const principal = this.client.getStatus().principalId
     if (this.stopped || !principal || !this.client.supportsBotChannel()) return null
-    return this.getHost().imChannel.headDeliveryOrder(botImScopeId(this.realm, principal, conversationKey))
+    const key = botImScopeId(this.realm, principal, conversationKey)
+    return source === "notification"
+      ? this.getHost().pendingWorkImPushes(this.realm, principal, [], key)[0]?.deliveryOrder ?? null
+      : this.getHost().imChannel.headDeliveryOrder(key)
   }
 
   isRouteConfirmed(conversation: string, principal: string): boolean {
@@ -364,7 +377,7 @@ export class BotImChannelService {
     return operation
   }
   private async register(binding: BotImBinding, principal: string): Promise<BotImBinding> {
-    const host = this.getHost()
+    const host = this.getHost(), epoch = this.epoch
     host.getBot(binding.botId)
     const route = host.registerImBinding(this.realm, principal, binding)
     binding = route.binding
@@ -376,6 +389,13 @@ export class BotImChannelService {
     }
     if (binding.state === "active") {
       const channelKey = botImScopeId(this.realm, principal, binding.conversationKey!)
+      const assertCurrent = () => {
+        const current = host.imGateway.binding(route.id)?.binding
+        if (!this.currentSession(epoch, principal) || current?.state !== "active" ||
+            current.version !== binding.version || current.conversationKey !== binding.conversationKey)
+          throw new BotError("CONFLICT", "招乎授权已变化，请刷新。")
+      }
+      assertCurrent()
       const install = () =>
         host.imChannel.importImBinding({
           id: route.id,
@@ -405,7 +425,7 @@ export class BotImChannelService {
           if (old?.binding.state === "active") {
             const local = host.imChannel.get(binding.botId, replaced)
             host.revokeImBinding(binding.botId, replaced, local.grantVersion)
-            for (const event of host.imGateway.active()) if (event.bindingId === replaced) this.cancel(event)
+            for (const event of host.imGateway.outstandingForBinding(replaced)) this.cancel(event)
             await this.revokeSpaceGrant(old).catch(this.reportError)
           }
         }
@@ -415,14 +435,7 @@ export class BotImChannelService {
         if (bot.archived || bot.deleting)
           throw new BotError("CONFLICT", "请先恢复 Bot，再激活群接入。")
         const commit = (watermark?: string) => {
-          const current = host.imGateway.binding(route.id)?.binding
-          if (
-            principal !== this.identity() ||
-            current?.state !== "active" ||
-            current.version !== binding.version ||
-            current.conversationKey !== binding.conversationKey
-          )
-            throw new BotError("CONFLICT", "群授权已变化，请刷新。")
+          assertCurrent()
           host.activateImGroup(
             bot,
             route.id,
@@ -451,6 +464,7 @@ export class BotImChannelService {
           if (binding.kind === "dm") return result
         }
       }
+      assertCurrent()
       host.setImOnline(binding.botId, route.id, true)
     } else if (binding.state === "revoked") {
       try {
@@ -459,8 +473,7 @@ export class BotImChannelService {
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "NOT_FOUND")) throw error
       }
-      for (const event of host.imGateway.active())
-        if (event.bindingId === route.id) this.cancel(event)
+      for (const event of host.imGateway.outstandingForBinding(route.id)) this.cancel(event)
     }
     if (binding.state === "revoked" || binding.state === "expired") await host.discardPendingGroupCopy(route.id)
     return intention
@@ -940,29 +953,50 @@ export class BotImChannelService {
   }
   receive(payload: BotImEvent): Promise<void> {
     const epoch = this.epoch
-    const key = payload.event.conversationKey
+    const interaction = !!parseBotInteractionCommand(payload.event.message.text)
+    const key = JSON.stringify([payload.event.conversationKey, interaction])
+    const entry = { id: botImScopeId(this.realm, payload.event.principalId, payload.event.eventId), revoked: false }
+    this.incoming.add(entry)
     const previous = this.receiving.get(key) ?? Promise.resolve()
     const run = previous.catch(() => {}).then(() =>
-      epoch === this.epoch ? this.receiveNow(payload, epoch) : undefined
+      !entry.revoked && epoch === this.epoch ? this.receiveNow(payload, epoch, interaction) : undefined
     ).finally(() => {
+      this.incoming.delete(entry)
       if (this.receiving.get(key) === run) this.receiving.delete(key)
     })
     this.receiving.set(key, run)
     return run
   }
-  private async receiveNow(payload: BotImEvent, epoch: number): Promise<void> {
+  private async receiveNow(payload: BotImEvent, epoch: number, interactionReply: boolean): Promise<void> {
     const principal = this.identity(),
       host = this.getHost(),
       wire = payload.event
-    const old = host.imGateway.event(botImScopeId(this.realm, principal, wire.eventId))
-    if (!old && host.imGateway.active().length >= 16) {
-      await this.client.sendAcknowledgement({
-        type: "busy",
-        eventId: wire.eventId,
-        leaseId: wire.lease.id
-      })
+    const id = botImScopeId(this.realm, principal, wire.eventId)
+    const old = host.imGateway.event(id)
+    // Reserve synchronously, before the first await. A replay of a busy receipt also needs a slot.
+    const needsPermit = !old || old.state === "received"
+    const lane = interactionReply ? this.controls : this.admitting
+    const full = () => interactionReply ? lane.size >= MAX_CONTROL_REQUESTS
+      : lane.size + host.imGateway.activeCount(this.realm, principal) >= MAX_ORDINARY_EVENTS
+    if (needsPermit && (lane.has(id) || full())) {
+      await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
       return
     }
+    if (needsPermit) lane.add(id)
+    try {
+      await this.admit(payload, epoch, principal, old, interactionReply)
+    } finally {
+      if (needsPermit && epoch === this.epoch) lane.delete(id)
+    }
+  }
+  private currentSession(epoch: number, principal: string): boolean {
+    return !this.stopped && this.epoch === epoch && this.client.supportsBotChannel() &&
+      this.client.getStatus().principalId === principal
+  }
+  private async admit(
+    payload: BotImEvent, epoch: number, principal: string, old: StoredBotImEvent | null, interactionReply: boolean
+  ): Promise<void> {
+    const host = this.getHost(), wire = payload.event
     if (
       !old &&
       payload.route.kind === "group" &&
@@ -1006,6 +1040,7 @@ export class BotImChannelService {
           this.reportError(error)
         }
       }
+      if (!this.currentSession(epoch, principal)) return
       if (!host.threadContexts.intent(receipt.bindingId)?.ready) {
         this.groupsToSync.add(payload.route.botId)
         await this.client.sendAcknowledgement({
@@ -1020,7 +1055,12 @@ export class BotImChannelService {
       await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
       return
     }
-    const interactionReply = /^\/(?:回答|批准|拒绝|门禁批准|门禁拒绝|文字模式|停止托管运行|在当前会话继续托管|开启新会话继续托管)(?:\s|$)/u.test(wire.message.text.trim())
+    const valid = (installed: boolean) => {
+      if (!this.currentSession(epoch, principal)) return false
+      if (host.imGateway.authorized(receipt, installed)) return true
+      this.cancel(receipt)
+      return false
+    }
     if (!receipt.taskId && receipt.state === "received" && !interactionReply) {
       const main = host.getBot(payload.route.botId).threadContext
       if (main?.mode === "reuse_bot_thread" && (payload.route.kind === "dm" ||
@@ -1035,11 +1075,13 @@ export class BotImChannelService {
         eventId: wire.eventId,
         leaseId: wire.lease.id
       })
+      if (!this.currentSession(epoch, principal)) return
       if (!["received", "active"].includes(receipt.state)) {
         await this.ackTerminal(receipt)
         return
       }
-      if (old?.state === "active" && old.taskId) {
+      if (!valid(receipt.state === "active")) return
+      if (old?.state === "active") {
         if (old.leaseId !== wire.lease.id || old.expiresAt <= Date.now()) this.cancel(receipt)
         else
           await this.client.sendAcknowledgement({
@@ -1053,37 +1095,41 @@ export class BotImChannelService {
         eventId: wire.eventId,
         leaseId: wire.lease.id
       })
+      if (!valid(false)) return
       const expiry = Date.parse(permit.expiresAt ?? "")
-      if (
-        permit.status !== "granted" ||
-        !Number.isFinite(expiry) ||
-        expiry <= Date.now() ||
-        epoch !== this.epoch ||
-        this.stopped ||
-        principal !== this.identity()
-      ) {
+      if (permit.status !== "granted" || !permit.leaseId || !Number.isFinite(expiry) || expiry <= Date.now()) {
         this.cancel(receipt)
         return
+      }
+      // An expired delivery lease can be replaced at ACQUIRE. Persist the actual grant for ACK and RENEW.
+      if (permit.leaseId !== receipt.leaseId) {
+        if (!host.imGateway.settle(receipt, "received", undefined, undefined, permit.leaseId)) return
+        receipt = { ...receipt, leaseId: permit.leaseId }
       }
       const registration = host.imGateway.binding(receipt.bindingId)!
       await this.register(
         { ...registration.binding, state: "active", conversationKey: wire.conversationKey },
         principal
       )
-      host.imGateway.settle(receipt.id, "active", undefined, expiry)
-      if (
-        !receipt.taskId &&
-        interactionReply
-      ) {
+      if (!valid(true)) return
+      if (expiry <= Date.now()) {
+        this.cancel(receipt)
+        return
+      }
+      if (!host.imGateway.settle(receipt, "active", undefined, expiry)) return
+      receipt = { ...receipt, state: "active", expiresAt: expiry }
+      if (interactionReply) {
         const { handleBotImInteractionCommand } = await import("./bot-interaction-command")
+        if (!valid(true)) return
         await this.client.sendAcknowledgement({
           type: "accepted",
           eventId: wire.eventId,
-          leaseId: wire.lease.id
+          leaseId: receipt.leaseId
         })
-        await handleBotImInteractionCommand(payload, principal, receipt.id)
-        host.imGateway.settle(receipt.id, "completed")
-        await this.ackTerminal(host.imGateway.event(receipt.id)!)
+        if (!valid(true)) return
+        await handleBotImInteractionCommand(payload, principal, receipt.id, () => valid(true))
+        if (valid(true) && host.imGateway.settle(receipt, "completed"))
+          await this.ackTerminal(host.imGateway.event(receipt.id)!)
         return
       }
       if (!receipt.taskId) {
@@ -1096,16 +1142,18 @@ export class BotImChannelService {
           mentionsBotIds: [payload.route.botId]
         })
         if (!accepted.taskId) throw new Error("已认证的 IM 事件没有创建执行记录")
-        host.imGateway.settle(receipt.id, "active", accepted.taskId)
+        if (!host.imGateway.settle(receipt, "active", accepted.taskId)) return
+        this.admitting.delete(receipt.id)
         if (payload.route.kind === "group")
           this.warmGroupMembers(receipt.bindingId, payload.route.version, [payload.route.senderId])
       }
       await this.client.sendAcknowledgement({
         type: "accepted",
         eventId: wire.eventId,
-        leaseId: wire.lease.id
+        leaseId: receipt.leaseId
       })
     } catch (error) {
+      if (epoch !== this.epoch) return
       this.cancel(receipt)
       if (
         error instanceof Error &&
@@ -1123,10 +1171,9 @@ export class BotImChannelService {
   }
   private cancel(event: StoredBotImEvent): void {
     const host = this.getHost()
-    const current = host.imGateway.event(event.id)
-    // Delayed revocation/renewal responses cannot turn an acknowledged result into an unknown one.
-    if (!current || !["received", "active"].includes(current.state)) return
-    host.imGateway.settle(event.id, "unknown", undefined, 0)
+    if (!host.imGateway.settle(event, "unknown", undefined, 0)) return
+    this.admitting.delete(event.id)
+    this.controls.delete(event.id)
     for (let batch = 0; batch < 16; batch++) {
       const tasks = host.imGateway.pendingTasks(event.id)
       for (const task of tasks) {
@@ -1139,7 +1186,17 @@ export class BotImChannelService {
       if (tasks.length < 40) break
     }
   }
-  private async ackTerminal(event: StoredBotImEvent): Promise<void> {
+  private ackTerminal(event: StoredBotImEvent): Promise<void> {
+    const key = JSON.stringify([event.id, event.leaseId])
+    const pending = this.acknowledging.get(key)
+    if (pending) return pending
+    const ack = this.sendTerminal(event, this.epoch).finally(() => {
+      if (this.acknowledging.get(key) === ack) this.acknowledging.delete(key)
+    })
+    this.acknowledging.set(key, ack)
+    return ack
+  }
+  private async sendTerminal(event: StoredBotImEvent, epoch: number): Promise<void> {
     const wire = event.payload.event
     await this.client.sendAcknowledgement(
       event.state === "completed"
@@ -1152,13 +1209,20 @@ export class BotImChannelService {
             reasonCode: event.state === "unknown" ? "EVENT_OUTCOME_UNKNOWN" : "BOT_EXECUTION_FAILED"
           }
     )
-    this.getHost().imGateway.acknowledged(event.id)
+    if (this.epoch === epoch) this.getHost().imGateway.acknowledged(event.id, event.leaseId)
   }
   async leaseRevoked(eventId: string): Promise<boolean> {
     const principal = this.client.getStatus().principalId
     if (!principal) return false
-    const event = this.getHost().imGateway.event(botImScopeId(this.realm, principal, eventId))
-    if (!event) return false
+    const id = botImScopeId(this.realm, principal, eventId)
+    let pending = false
+    for (const entry of this.incoming) {
+      if (entry.id !== id) continue
+      entry.revoked = true
+      pending = true
+    }
+    const event = this.getHost().imGateway.event(id)
+    if (!event) return pending
     this.cancel(event)
     return true
   }
@@ -1177,8 +1241,7 @@ export class BotImChannelService {
   private expirePermits(): void {
     if (this.stopped || !this.client.supportsBotChannel()) return
     // Independent from slow network requests: an expired grant must stop local execution on time.
-    for (const event of this.getHost().imGateway.active())
-      if (event.expiresAt <= Date.now()) this.cancel(event)
+    for (const event of this.getHost().imGateway.active(undefined, Date.now())) this.cancel(event)
   }
   private async syncBindings(): Promise<void> {
     const now = Date.now(),
@@ -1222,55 +1285,63 @@ export class BotImChannelService {
       this.syncing = false
     }
   }
-  private async pump(): Promise<void> {
-    if (this.pumping || this.stopped || !this.client.supportsBotChannel()) return
-    this.pumping = true
-    const epoch = this.epoch
+  private async renew(event: StoredBotImEvent, epoch: number, principal: string): Promise<void> {
+    const gateway = this.getHost().imGateway
     try {
-      const host = this.getHost(),
-        principal = this.identity()
-      const active = host.imGateway.active().filter((event) => {
-        const route = host.imGateway.binding(event.bindingId)
-        return route?.realm === this.realm && route.principal === principal
+      const permit = await this.client.renewBotPermit({
+        eventId: event.payload.event.eventId,
+        leaseId: event.leaseId
       })
-      // Bounded concurrency keeps renewals independent of one slow lease while capping load at 4.
-      for (let offset = 0; offset < active.length && epoch === this.epoch; offset += 4) {
-        await Promise.all(
-          active.slice(offset, offset + 4).map(async (event) => {
-            try {
-              if (!host.imGateway.pendingTasks(event.id).length && event.taskId) {
-                host.imGateway.settle(event.id, host.imGateway.settledTaskOutcome(event.id))
-              } else if (event.expiresAt - Date.now() < 60000) {
-                const permit = await this.client.renewBotPermit({
-                  eventId: event.payload.event.eventId,
-                  leaseId: event.leaseId
-                })
-                const expiry = Date.parse(permit.expiresAt ?? "")
-                if (epoch !== this.epoch || host.imGateway.event(event.id)?.state !== "active")
-                  return
-                if (
-                  permit.status === "granted" &&
-                  Number.isFinite(expiry) &&
-                  expiry > Date.now() &&
-                  !this.stopped
-                )
-                  host.imGateway.settle(event.id, "active", undefined, expiry)
-                else this.cancel(event)
-              }
-            } catch (error) {
-              this.cancel(event)
-              this.reportError(error)
-            }
-          })
-        )
+      if (!this.currentSession(epoch, principal)) return
+      const expiry = Date.parse(permit.expiresAt ?? ""), now = Date.now()
+      if (permit.status !== "granted" || permit.leaseId !== event.leaseId || event.expiresAt <= now ||
+          !Number.isFinite(expiry) || expiry <= now || !gateway.authorized(event, true)) {
+        this.cancel(event)
+        return
       }
-      if (epoch !== this.epoch) return
-      for (const event of host.imGateway.pendingAcknowledgements(this.realm, principal))
-        await this.ackTerminal(event)
+      gateway.settle(event, "active", undefined, expiry)
     } catch (error) {
+      if (epoch !== this.epoch) return
+      this.cancel(event)
       this.reportError(error)
     } finally {
-      this.pumping = false
+      if (epoch === this.epoch) this.renewing.delete(event.id)
+    }
+  }
+
+  private async pump(): Promise<void> {
+    if (this.stopped || !this.client.supportsBotChannel()) return
+    const epoch = this.epoch
+    try {
+      const gateway = this.getHost().imGateway, principal = this.identity()
+      const due: StoredBotImEvent[] = []
+      for (const event of gateway.active({ realm: this.realm, principal })) {
+        if (event.expiresAt <= Date.now() || !gateway.authorized(event, true)) this.cancel(event)
+        else if (event.taskId && !gateway.pendingTasks(event.id).length)
+          gateway.settle(event, gateway.settledTaskOutcome(event.id))
+        else if (event.expiresAt - Date.now() < 60_000 && !this.renewing.has(event.id)) due.push(event)
+      }
+      // Workers take the next earliest expiry immediately. Slots and single-flight ownership span timer ticks.
+      const next = async () => {
+        while (due.length && this.currentSession(epoch, principal) && this.renewing.size < MAX_RENEWALS) {
+          const event = due.shift()!
+          if (this.renewing.has(event.id)) continue
+          const current = gateway.event(event.id)
+          if (current?.state !== "active" || event.leaseId !== current.leaseId || event.expiresAt !== current.expiresAt) continue
+          if (current.expiresAt <= Date.now() || !gateway.authorized(current, true)) {
+            this.cancel(current)
+            continue
+          }
+          this.renewing.add(event.id)
+          await this.renew(event, epoch, principal)
+        }
+      }
+      await Promise.all([
+        ...Array.from({ length: Math.min(MAX_RENEWALS - this.renewing.size, due.length) }, next),
+        ...gateway.pendingAcknowledgements(this.realm, principal).map(event => this.ackTerminal(event))
+      ])
+    } catch (error) {
+      this.reportError(error)
     }
   }
   async sendSpaceNotification(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean> {
@@ -1288,28 +1359,48 @@ export class BotImChannelService {
   }
 
   async deliverWorkPushes(): Promise<void> {
-    if (this.deliveringWorkPushes || this.stopped || !this.client.supportsBotChannel()) return
-    this.deliveringWorkPushes = true
-    try {
-      const host = this.getHost()
-      for (const push of host.pendingWorkImPushes()) {
-        const route = host.workImRoute(push)
-        if (!route) {
-          host.settleWorkImPush(push.id, "revoked")
-          continue
-        }
-        if (route.realm !== this.realm || route.principal !== this.client.getStatus().principalId ||
-            !host.imChannel.get(push.botId, push.bindingId).online || !host.claimWorkImPush(push.id)) continue
-        try {
-          if (await this.sendSpaceNotification(push.bindingId, push.id, push.text, () => !!host.workImRoute(push)))
-            host.settleWorkImPush(push.id, "sent")
-        } catch (error) {
-          this.reportError(error)
+    if (this.stopped || !this.client.supportsBotChannel()) return
+    const epoch = this.epoch, principal = this.client.getStatus().principalId
+    if (!principal) return
+    const host = this.getHost()
+    const heads = host.pendingWorkImPushes(this.realm, principal, [...this.deliveringWorkPushes])
+    await Promise.all(heads.map(async push => {
+      const route = host.workImRoute(push)
+      const key = route?.binding.conversationKey
+      if (!route || !key) {
+        host.settleWorkImPush(push.id, "revoked")
+        return
+      }
+      if (this.deliveringWorkPushes.has(key)) return
+      this.deliveringWorkPushes.add(key)
+      const current = () => {
+        if (!this.currentSession(epoch, principal)) return false
+        const grant = host.workImRoute(push)
+        if (grant?.realm !== this.realm || grant.principal !== principal || grant.binding.conversationKey !== key ||
+            grant.binding.version !== route.binding.version) return false
+        const local = host.imChannel.get(push.botId, push.bindingId)
+        return local.online && !local.revoked && local.grantVersion === grant.binding.version
+      }
+      let release: (() => void) | undefined
+      let claimed = false
+      try {
+        if (this.client.deliveryOrder)
+          release = await this.client.deliveryOrder.acquire(key, "notification", push.deliveryOrder)
+        // Do not claim while waiting for older messages. A claim is irreversible even on an uncertain send.
+        if (!current() || !host.claimWorkImPush(push.id)) return
+        claimed = true
+        if (await this.sendSpaceNotification(push.bindingId, push.id, push.text, current) && current())
+          host.settleWorkImPush(push.id, "sent")
+      } catch (error) {
+        this.reportError(error)
+      } finally {
+        release?.()
+        if (epoch === this.epoch) {
+          this.deliveringWorkPushes.delete(key)
+          if (claimed) this.scheduleDelivery()
         }
       }
-    } finally {
-      this.deliveringWorkPushes = false
-    }
+    }))
   }
 
   private deliverPending(): void {
@@ -1581,6 +1672,14 @@ export class BotImChannelService {
   }
   disconnected(): void {
     this.epoch++
+    this.deliveringWorkPushes.clear()
+    this.receiving.clear()
+    this.incoming.clear()
+    this.renewing.clear()
+    this.acknowledging.clear()
+    const admitting = [...this.admitting, ...this.controls]
+    this.admitting.clear()
+    this.controls.clear()
     this.memberWarmup.clear()
     this.nextSync = 0
     this.nextGroupSync = 0
@@ -1588,6 +1687,10 @@ export class BotImChannelService {
     const host = this.resolvedHost
     if (!host) return
     host.setImOffline()
+    for (const id of admitting) {
+      const event = host.imGateway.event(id)
+      if (event?.state === "received") this.cancel(event)
+    }
     if (!this.quitting) for (const event of host.imGateway.active()) this.cancel(event)
   }
   stop(): void {

@@ -1,3 +1,4 @@
+import { parseBotInteractionCommand } from "./bot-interaction-parser"
 import type { BotImEvent } from "../../../shared/bots/im-channel"
 import { imRemoteUserInputService } from "./remote-user-input-service"
 import { imRemoteApprovalService } from "./remote-approval-service"
@@ -11,17 +12,16 @@ import { buildImProactiveReplies } from "./reply-segmentation"
 export async function handleBotImInteractionCommand(
   payload: BotImEvent,
   principalId: string,
-  localEventId: string
+  localEventId: string,
+  isCurrent?: () => boolean
 ): Promise<void> {
   const { event, route } = payload
-  const match = event.message.text
-    .trim()
-    .match(
-      /^\/(回答|批准|拒绝|门禁批准|门禁拒绝|文字模式|停止托管运行|在当前会话继续托管|开启新会话继续托管)(?:\s+([\s\S]*))?$/u
-    )
-  if (!match) return
+  const match = parseBotInteractionCommand(event.message.text)
+  if (!match || isCurrent?.() === false) return
   const [, command, argument = ""] = match
   const context = { principalId, conversationKey: event.conversationKey }
+  // Decisions may yield for an audit flush or a project lock before committing.
+  const decisionContext = { ...context, isCurrent }
   let text: string
   if (command === "回答") {
     text = await imRemoteUserInputService.resolveAnswer({
@@ -31,7 +31,7 @@ export async function handleBotImInteractionCommand(
     })
   } else if (command === "门禁批准" || command === "门禁拒绝") {
     text = await imHumanGateAdapter.resolveCode({
-      ...context,
+      ...decisionContext,
       code: argument,
       decision: command === "门禁批准" ? "approve" : "reject"
     })
@@ -40,7 +40,7 @@ export async function handleBotImInteractionCommand(
       route.kind === "group"
         ? "请由绑定 Bot 的本人点击审批卡片；卡片不可用时，请在 App 确认。"
         : await imRemoteApprovalService.resolveCode({
-            ...context,
+            ...decisionContext,
             code: argument,
             decision: command === "批准" ? "approve" : "reject"
           })
@@ -62,7 +62,7 @@ export async function handleBotImInteractionCommand(
       choice !== "continue" && message
         ? `用法：/${command} <短码>。附加消息仅用于在当前会话继续托管。`
         : await imBizRetryAdapter.resolveCode({
-            ...context,
+            ...decisionContext,
             code,
             choice,
             ...(message ? { message } : {})
@@ -71,10 +71,14 @@ export async function handleBotImInteractionCommand(
     text = "发送 /文字模式 切换，或用 /文字模式 开、/文字模式 关 指定模式。"
   } else {
     await imConversationStateStore.ensureConversation(context)
+    if (isCurrent?.() === false) return
     const current = imConversationStateStore.getReplyMode(event.conversationKey)
     const mode =
       argument === "开" ? "text" : argument === "关" ? "card" : current === "text" ? "card" : "text"
-    if (current !== mode) await imConversationStateStore.setReplyMode(event.conversationKey, mode)
+    if (current !== mode) {
+      await imConversationStateStore.setReplyMode(event.conversationKey, mode)
+      if (isCurrent?.() === false) return
+    }
     if (mode === "text") {
       const results = await Promise.allSettled([
         imRemoteUserInputService.resendPendingAsText(event.conversationKey),
@@ -90,6 +94,7 @@ export async function handleBotImInteractionCommand(
     }
   }
   // Existing reply drainer delivers this durable control receipt, never the model.
+  if (isCurrent?.() === false) return
   await imEventStore.enqueueProactiveReplies(
     buildImProactiveReplies({
       deliveryId: `bot-interaction-command:${localEventId}`,

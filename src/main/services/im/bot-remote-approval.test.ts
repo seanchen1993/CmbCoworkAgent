@@ -19,7 +19,8 @@ afterEach(() =>
     .forEach((cleanup) => cleanup())
 )
 
-function setup(cardAccepted = true, enabled = true, desktop = false, workId?: string, sendAppApprovalNotice?: (id: string) => boolean) {
+function setup(cardAccepted = true, enabled = true, desktop = false, workId?: string,
+  sendAppApprovalNotice?: (id: string) => boolean, kind: "dm" | "group" = "group") {
   const broker = new ApprovalDecisionBroker()
   let current = true
   const resolve = vi.fn()
@@ -54,7 +55,7 @@ function setup(cardAccepted = true, enabled = true, desktop = false, workId?: st
     principalId: "owner",
     conversationKey: "group",
     prefix: "【Feature】",
-    kind: "group",
+    kind,
     ...(desktop ? { botBindingRef:"binding:room:1" } : {botEventId:"trigger"}),
     senderId: "other-member",
     isCurrent: () => current
@@ -216,6 +217,35 @@ it.each(["revoke", "desktop", "audit-failure"])(
   }
 )
 
+
+it.each(["approve", "reject"] as const)("does not %s a DM request if the command loses its lease during audit", async decision => {
+  const ctx = setup(true, true, false, undefined, undefined, "dm")
+  ctx.register()
+  await vi.waitFor(() => expect(ctx.cards.publish).toHaveBeenCalledOnce())
+  const audit = Promise.withResolvers<void>()
+  ctx.record.mockImplementationOnce(async input => {
+    await audit.promise
+    return input
+  })
+  let current = true
+  const submit = () => ctx.service.resolveCode({
+    code: "AABB01", decision, principalId: "owner", conversationKey: "group",
+    isCurrent: () => current
+  })
+  const pending = submit()
+  expect(ctx.record).toHaveBeenCalledOnce()
+  current = false
+  audit.resolve()
+  await pending
+  expect(ctx.remove).toHaveBeenCalledWith("request")
+  expect(ctx.resolve).not.toHaveBeenCalled()
+  expect(ctx.broker.get("request")).not.toBeNull()
+  await submit()
+  expect(ctx.record).toHaveBeenCalledOnce()
+  current = true
+  await submit()
+  expect(ctx.resolve).toHaveBeenCalledExactlyOnceWith({ type: decision, tool_call_id: "tool" })
+})
 
 it("keeps desktop-origin group approvals owner-only and invalidates them on revocation", async () => {
   const ctx = setup(true,true,true)

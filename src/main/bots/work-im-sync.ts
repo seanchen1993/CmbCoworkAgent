@@ -29,6 +29,7 @@ export function workImPushId(dedupeKey: string): string {
 }
 
 export interface WorkImPush {
+  deliveryOrder: number
   id: string
   workId: string
   spaceId: string

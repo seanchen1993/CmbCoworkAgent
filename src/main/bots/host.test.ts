@@ -282,7 +282,8 @@ describe("Bot control state", () => {
     const queried: string[][] = []
     const host = new LocalBotHost(db, {
       onAvailable: () => () => {}, acquire: () => null,
-      recover: () => new Promise<void>(resolve => { recovered = resolve }),
+      recover: threads => threads.includes(pendingThread)
+        ? new Promise<void>(resolve => { recovered = resolve }) : Promise.resolve(),
       hasPendingCoordinator: (threads) => {
         queried.push([...threads])
         return threads.includes(pendingThread)
@@ -297,12 +298,12 @@ describe("Bot control state", () => {
     const archive = () => host.update({ ...a, archived: true, expectedVersion: a.version })
     expect(archive).toThrow("恢复")
     await vi.waitFor(() => expect(recovered).toBeTypeOf("function"))
+    // This Bot has finished its own discovery, even while the other Bot is stalled.
+    expect(host.update({ ...b, archived: true, expectedVersion: b.version }).archived).toBe(true)
     recovered()
     await vi.waitFor(() => expect(archive).toThrow("后台执行"))
     expect(queried.at(-1)).toEqual(expect.arrayContaining([a.threadId, work.threadId]))
     expect(queried.at(-1)).not.toContain(b.threadId)
-    // Another Bot's pending workers cannot block an unrelated archive.
-    expect(host.update({ ...b, archived: true, expectedVersion: b.version }).archived).toBe(true)
     expect(host.getBot(a.id).version).toBe(a.version)
     pendingThread = ""
     expect(archive().archived).toBe(true)
@@ -2638,6 +2639,118 @@ describe("Bot control state", () => {
     expect(started).toBe(true)
     await host.stop()
     expect(cancelled).toBe(true)
+  })
+
+  it("settles independent handoffs while recovery stalls and retries only a requested failed thread", async () => {
+    const db = store(), bot = db.create(input)
+    const work = (key: string) => db.createWork({
+      botId: bot.id, operationId: key, title: key, goal: "Review"
+    }).work
+    const slow = work("slow"), failed = work("failed"), ready = work("ready")
+    let release!: () => void
+    const starts: string[] = [], errors = vi.fn(), hasPendingWork = vi.fn(async () => false)
+    let broken = true
+    const host = new LocalBotHost(db, {
+      acquire: () => null, onAvailable: () => () => {}, hasPendingWork,
+      recover: async ([id], signal) => {
+        starts.push(id)
+        if (id === slow.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+        if (id === failed.threadId && broken) throw new Error("unreadable recovery record")
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    const take = (target: typeof slow) => host.changeWorkControl({
+      botId: bot.id, workId: target.id, action: "take", operationId: `take-${target.id}`,
+      expectedVersion: target.version
+    })
+    const settling = (target: typeof slow) => db.getWork(bot.id, target.id).userControl?.settling
+    for (const target of [slow, failed, ready]) expect(take(target).userControl?.settling).toBe(true)
+    await vi.waitFor(() => expect(settling(ready)).toBe(false))
+    expect(errors).toHaveBeenCalledTimes(1)
+    expect(settling(slow)).toBe(true)
+    expect(settling(failed)).toBe(true)
+    expect(starts.filter(id => id === failed.threadId)).toHaveLength(1)
+    await expect(host.assertConversationLinkIdle(failed.threadId)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(hasPendingWork).not.toHaveBeenCalled()
+    broken = false
+    take(failed)
+    await vi.waitFor(() => expect(settling(failed)).toBe(false))
+    expect(starts.filter(id => id === failed.threadId)).toHaveLength(3)
+    expect(starts.filter(id => id === slow.threadId)).toHaveLength(1)
+    expect(settling(slow)).toBe(true)
+    release()
+    await vi.waitFor(() => expect(settling(slow)).toBe(false))
+  })
+
+  it("joins a requested thread once, continues past stalled slices and drains live recovery on exit", async () => {
+    const db = store()
+    for (let i = 0; i < 40; i++) db.create({ ...input, name: `Bot ${i}` })
+    const ids = db.notificationThreadIds()
+    const requested = ids.at(-1)!, later = ids.at(-2)!
+    const starts: string[] = []
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const host = new LocalBotHost(db, {
+      acquire: () => null, onAvailable: () => () => {},
+      recover: async ([id]) => {
+        starts.push(id)
+        if (id !== requested && id !== later) await blocked
+      }
+    })
+    hosts.push(host)
+    try {
+      await Promise.all([host.assertConversationLinkIdle(requested), host.assertConversationLinkIdle(requested)])
+      expect(starts).toContain(requested)
+      expect(starts).not.toContain(later)
+      await vi.waitFor(() => expect(starts).toContain(later))
+      expect(starts.filter(id => id === requested)).toHaveLength(1)
+      expect(new Set(starts)).toEqual(new Set(ids))
+      const stopped = vi.fn()
+      const closing = host.stop().then(stopped)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(stopped).not.toHaveBeenCalled()
+      release()
+      await closing
+      expect(stopped).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+    }
+  })
+
+  it("holds a persisted stop for its peer thread while another stop on the same Bot completes", async () => {
+    const db = store(), bot = db.create(input), peer = db.create({ ...input, name: "Peer" })
+    const first = db.createWork({ botId: bot.id, operationId: "first", title: "First", goal: "Review" })
+    const second = db.createWork({ botId: bot.id, operationId: "second", title: "Second", goal: "Verify" })
+    db.transition(first.task.id, "running")
+    const child = db.delegate(first.task.id, peer.id, "Review", "peer")
+    db.settle(first.task.id, "completed", null)
+    for (const { work } of [first, second]) db.changeWorkControl({
+      botId: bot.id, workId: work.id, action: "stop_and_take", operationId: `stop-${work.id}`,
+      expectedVersion: db.getWork(bot.id, work.id).version
+    })
+    let release!: () => void
+    const errors = vi.fn()
+    const host = new LocalBotHost(db, {
+      acquire: () => null, onAvailable: () => () => {},
+      recover: async ([id], signal) => {
+        if (id === child.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(db.getWork(bot.id, second.work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(second.task.id).state).toBe("queued")
+    expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(true)
+    expect(db.getTask(child.id).state).toBe("queued")
+    release()
+    await vi.waitFor(() => expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(child.id).state).toBe("cancelled")
+    expect(errors).not.toHaveBeenCalled()
   })
 
   it("prioritizes direct user work over pending Bot messages without preempting an active run", () => {

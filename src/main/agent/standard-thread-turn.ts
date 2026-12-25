@@ -1061,6 +1061,7 @@ export function prepareStandardThreadRuntimeFactory(
         input.remotePolicy
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
+      botTaskRunId: input.source === "bot" ? input.runLease.runId : undefined,
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.
       chatImageMessageScope: (input.source === "desktop" && isDesktopChatImageScope(callerOptions.chatImageMessageScope)) ||

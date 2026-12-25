@@ -1,3 +1,4 @@
+import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
 import type { BotGroupMention } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
 import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
@@ -782,6 +783,10 @@ export class BotStore {
       );
       CREATE INDEX IF NOT EXISTS bot_workflow_refs_source ON bot_workflow_refs(source_task_id);
     `)
+      if (!this.rows("PRAGMA table_info(bot_work_im_pushes)").some(column => column.name === "queue_seq"))
+        db.run("ALTER TABLE bot_work_im_pushes ADD COLUMN queue_seq INTEGER")
+      db.run("CREATE INDEX IF NOT EXISTS idx_bot_work_im_pending ON bot_work_im_pushes(binding_id,queue_seq) WHERE status='pending'")
+      observeImDeliveryOrder(Number(this.rows("SELECT COALESCE(MAX(queue_seq),0) AS stamp FROM bot_work_im_pushes WHERE status='pending'")[0].stamp))
       const reactionColumns = this.rows("PRAGMA table_info(bot_message_reactions)")
       const reactionActor = reactionColumns.find((column) => column.name === "actor")
       const reactionPrimaryKey = reactionColumns
@@ -1891,12 +1896,29 @@ export class BotStore {
     return this.spaceImTargets(push.spaceId, push.botId).find(route => route.id === push.bindingId)
   }
 
-  pendingWorkImPushes(): WorkImPush[] {
-    return this.rows(`SELECT p.* FROM bot_work_im_pushes p WHERE p.status='pending'
+  pendingWorkImPushes(realm: string, principal: string, busy: readonly string[], channelKey?: string): WorkImPush[] {
+    // Rank only ready destinations, before LIMIT. Several projects can share a single personal conversation.
+    return this.rows(`WITH heads AS (
+      SELECT p.rowid AS seq, COALESCE(p.queue_seq,p.created_at*1024) AS stamp, ROW_NUMBER() OVER (
+        PARTITION BY b.channel_key ORDER BY COALESCE(p.queue_seq,p.created_at*1024),p.rowid
+      ) AS position
+      FROM bot_work_im_pushes p
+      JOIN bot_im_routes r ON r.id=p.binding_id AND r.realm=? AND r.principal=?
+      JOIN bot_im_bindings b ON b.id=r.id AND b.online=1 AND b.revoked=0
+      JOIN bots bot ON bot.id=p.bot_id AND bot.archived=0 AND bot.deleting=0
+      WHERE p.status='pending' AND json_extract(r.binding_json,'$.state')='active'
+        ${channelKey ? "AND b.channel_key=?" : ""}
+        AND b.grant_version=json_extract(r.binding_json,'$.version')
+        ${busy.length ? "AND json_extract(r.binding_json,'$.conversationKey') NOT IN (SELECT value FROM json_each(?))" : ""}
+    )
+    SELECT p.*,h.stamp FROM heads h JOIN bot_work_im_pushes p ON p.rowid=h.seq WHERE h.position=1
       AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=p.work_id
         AND i.binding_id=p.binding_id AND i.im_delivery='pending'
         AND p.dedupe_key=(p.work_id||':'||p.channel_type||':'||p.binding_id||':blocked:'||p.board_epoch||':'||i.request_id))
-      ORDER BY p.created_at,p.rowid LIMIT 30`).map(row => ({
+      ORDER BY h.stamp,p.rowid LIMIT 30`, [
+        realm, principal, ...(channelKey ? [channelKey] : []), ...(busy.length ? [JSON.stringify(busy)] : [])
+      ]).map(row => ({
+      deliveryOrder: Number(row.stamp),
       id: String(row.id), workId: String(row.work_id), spaceId: String(row.space_id),
       botId: String(row.bot_id), bindingId: String(row.binding_id), text: String(row.payload_text)
     }))
@@ -1926,9 +1948,9 @@ export class BotStore {
       const text = workImMilestoneText(work, milestone, kind === "dm" ? projectName : undefined)
       const now = this.now()
       this.db.run(`INSERT OR IGNORE INTO bot_work_im_pushes
-        (id,work_id,space_id,bot_id,channel_type,binding_id,milestone,board_epoch,dedupe_key,status,payload_text,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?)`,
-        [workImPushId(key), workId, work.spaceId, work.botId, kind, route.id, milestone, work.boardEpoch, key, text, now, now])
+        (id,work_id,space_id,bot_id,channel_type,binding_id,milestone,board_epoch,dedupe_key,status,payload_text,created_at,updated_at,queue_seq)
+        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)`,
+        [workImPushId(key), workId, work.spaceId, work.botId, kind, route.id, milestone, work.boardEpoch, key, text, now, now, nextImDeliveryOrder()])
     }
   }
 
@@ -4892,11 +4914,18 @@ export class BotStore {
     return [...ids].filter(id => !heldIds.includes(id))
   }
 
-  workControlStops(): Array<{ operationId: string; taskIds: string[] }> {
-    return this.rows(`SELECT control_json FROM bot_work_items INDEXED BY bot_work_control_settling
-      WHERE json_extract(control_json,'$.settling')=1 AND detached=0`).flatMap(row => {
+  workControlStops(): Array<{ operationId: string; threadId: string; taskIds: string[]; sourceThreads: string[] }> {
+    return this.rows(`SELECT thread_id,control_json,
+      (SELECT json_group_array(DISTINCT t.thread_id) FROM json_each(w.control_json,'$.stopTaskIds') s
+        JOIN bot_tasks t ON t.id=s.value) AS source_threads
+      FROM bot_work_items w INDEXED BY bot_work_control_settling
+      WHERE json_extract(control_json,'$.settling')=1 AND detached=0
+        AND json_type(control_json,'$.stopTaskIds')='array'`).flatMap(row => {
       const control = JSON.parse(String(row.control_json)) as WorkControlRecord
-      return control.stopTaskIds ? [{ operationId: control.operationId, taskIds: control.stopTaskIds }] : []
+      return control.stopTaskIds ? [{
+        operationId: control.operationId, threadId: String(row.thread_id), taskIds: control.stopTaskIds,
+        sourceThreads: JSON.parse(String(row.source_threads)) as string[]
+      }] : []
     })
   }
 
@@ -4939,11 +4968,12 @@ export class BotStore {
   }
 
   /** Check the existing task/process/outbox records, never assume a finished turn means idle. */
-  finishWorkControlHandoffs(activeThreads: ReadonlySet<string>): boolean {
+  finishWorkControlHandoffs(activeThreads: ReadonlySet<string>, recovered?: (threadId: string) => boolean): boolean {
     return this.transaction(() => {
       let changed = false
       for (const row of this.rows(`SELECT id,bot_id,thread_id,control_json FROM bot_work_items
         INDEXED BY bot_work_control_settling WHERE json_extract(control_json,'$.settling')=1 AND detached=0`)) {
+        if (recovered && !recovered(String(row.thread_id))) continue
         const work = this.getWork(String(row.bot_id), String(row.id))
         const control = JSON.parse(String(row.control_json)) as WorkControlRecord
         const review = this.workResultReview(work.id)

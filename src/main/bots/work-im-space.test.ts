@@ -1,3 +1,4 @@
+import { ImDeliveryOrder, nextImDeliveryOrder } from "../services/im/delivery-order"
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -311,6 +312,95 @@ describe("M4 project Zhaohu channels", () => {
     f.transition(work, "done")
     await f.service.deliverWorkPushes()
     expect(f.client.submitReply).not.toHaveBeenCalled()
+  })
+
+  it("skips an offline backlog before limiting destination heads", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const offline = await f.bind("alpha", "群甲", "alpha")
+    await f.bind("beta", "群乙", "beta")
+    const first = await f.host.startWork(op(await f.draft("alpha", "积压卡"), "start-alpha"))
+    const other = await f.host.startWork(op(await f.draft("beta", "新卡"), "start-beta"))
+    f.host.setImOnline(f.bot.id, f.scopeId(offline.id), false)
+    f.transition(first, "blocked")
+    f.db.run(`WITH RECURSIVE tail(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM tail WHERE n<35)
+      INSERT INTO bot_work_im_pushes
+      SELECT p.id||n,p.work_id,p.space_id,p.bot_id,p.channel_type,p.binding_id,p.milestone,p.board_epoch,
+        p.dedupe_key||n,p.status,p.payload_text,p.created_at,p.updated_at,p.queue_seq+n FROM bot_work_im_pushes p,tail`)
+    f.transition(other, "blocked")
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(message => message.conversation)).toEqual(["群乙"])
+    expect(f.database.prepare("SELECT COUNT(*) AS n FROM bot_work_im_pushes WHERE status='pending'").get()?.n).toBe(36)
+  })
+
+  it("sends independent group milestones while a slow destination retains its own FIFO", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    await f.bind("alpha", "群甲", "alpha")
+    await f.bind("beta", "群乙", "beta")
+    const a = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start-alpha"))
+    const b = await f.host.startWork(op(await f.draft("beta", "乙卡"), "start-beta"))
+    let unblock!: () => void
+    const paused = new Promise<void>(resolve => { unblock = resolve })
+    f.client.submitReply.mockImplementationOnce(async () => {
+      await paused
+      return { state: "platform_unknown" }
+    })
+    f.transition(a, "blocked")
+    f.transition(a, "in_review")
+    f.transition(b, "blocked")
+    const run = f.service.deliverWorkPushes()
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(message => message.conversation)).toEqual(["群甲", "群乙"])
+    f.transition(b, "in_review")
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(message => message.conversation)).toEqual(["群甲", "群乙", "群乙"])
+    unblock()
+    await run
+    await f.service.deliverWorkPushes()
+    expect(f.delivered().map(message => message.conversation)).toEqual(["群甲", "群乙", "群乙", "群甲"])
+    expect(f.delivered()[3].text).toContain("甲卡 · 待验收")
+    expect(f.database.prepare("SELECT COUNT(*) AS n FROM bot_work_im_pushes WHERE status='failed'").get()?.n).toBe(1)
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("orders an earlier milestone before a later reply even if the reply asks for the lane first", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    await f.bind("alpha", "群甲", "alpha")
+    const a = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start-alpha"))
+    const order = new ImDeliveryOrder((source, key) => source === "notification" ? f.service.headDeliveryOrder(key, source) : null)
+    Object.assign(f.client, { deliveryOrder: order })
+    f.transition(a, "blocked")
+    const reply = order.acquire("群甲", "reply", nextImDeliveryOrder()).then(release => {
+      const earlier = f.delivered()
+      release()
+      return earlier
+    })
+    await f.service.deliverWorkPushes()
+    expect(await reply).toEqual([{ conversation: "群甲", text: expect.stringContaining("甲卡") }])
+  })
+
+  it("revalidates a queued milestone after waiting behind another reply to the same group", async () => {
+    const f = fixture()
+    f.pauseWork()
+    await f.prepare()
+    const group = await f.bind("alpha", "群甲", "alpha")
+    const a = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start-alpha"))
+    const order = new ImDeliveryOrder(() => null)
+    const release = await order.acquire("群甲", "reply", 1)
+    Object.assign(f.client, { deliveryOrder: order })
+    f.transition(a, "blocked")
+    const run = f.service.deliverWorkPushes()
+    expect(f.delivered()).toEqual([])
+    await f.service.revoke(f.bot.id, group.id, group.version)
+    release()
+    await run
+    expect(f.delivered()).toEqual([])
+    expect(f.database.prepare("SELECT status FROM bot_work_im_pushes").get()?.status).toBe("revoked")
   })
 
   it("C04 sends milestone transitions once, and only sends cancellations after actual prior delivery", async () => {

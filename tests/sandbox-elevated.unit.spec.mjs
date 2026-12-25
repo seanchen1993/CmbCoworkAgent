@@ -2083,7 +2083,7 @@ test("user-pasted V1 workflow marker is de-weaponized, not swallowed (#5)", () =
 test("workflow script writes share admission and backend file locks with agents", () => {
   assert.match(
     runtimeSource,
-    /runExclusiveFileWrite:[\s\S]*?runAdmittedTool\(\s*getToolConcurrencyLock\(options\.toolConcurrencyQueueId \?\? threadId\),\s*"read",\s*fn,\s*signal\s*\)/,
+    /runExclusiveFileWrite:[\s\S]*?runWorkspaceTool\(options\.toolConcurrencyQueueId \?\? threadId,\s*"read",\s*fn,\s*signal\s*\)/,
     "runtime shares file admission while excluding unknown tools"
   )
   assert.match(

@@ -280,6 +280,7 @@ vi.mock("../agent/pending-notification-scheduler", () => ({
   pendingNotificationScheduler: { requestCheck: fixture.check, check: fixture.check }
 }))
 vi.mock("../agent/coordinator-worker-manager", () => ({
+  MAX_COORDINATOR_ACTIVE_RESTORES: 4,
   coordinatorWorkerManager: {
     restoreWorkersForThread: fixture.restore,
     hasAutoRunnableNotifications: fixture.hasNotifications,
@@ -581,6 +582,7 @@ beforeEach(() => {
   fixture.workflowWait.mockReset().mockResolvedValue(undefined)
   fixture.cancelWorkflow.mockReset().mockReturnValue(false)
   fixture.startupWorkflow.mockReset().mockResolvedValue(false)
+  fixture.restore.mockReset()
   fixture.workflowActive.mockReturnValue(false)
   fixture.workflowPending.mockResolvedValue(false)
   fixture.workerActive.mockReturnValue(false)
@@ -6685,7 +6687,7 @@ describe("Bot Runtime integration", () => {
     }))
     const abort = new AbortController()
     await port().recover!(["coordinator", "workflow"], abort.signal, new Set(["workflow"]))
-    expect(fixture.refreshWorkflows.mock.calls).toEqual([["workflow"]])
+    expect(fixture.refreshWorkflows.mock.calls).toEqual([["workflow", { startup: true }]])
     expect(fixture.restore).toHaveBeenCalledTimes(1)
     expect(fixture.restore).toHaveBeenCalledWith(
       expect.objectContaining({ parentThreadId: "coordinator", signal: abort.signal })
@@ -6702,6 +6704,47 @@ describe("Bot Runtime integration", () => {
     fixture.startupWorkflow.mockImplementation(async (_workspace, id) => id === "legacy")
     await port().recover!(["empty", "legacy"], new AbortController().signal, new Set())
     expect(fixture.check.mock.calls).toEqual([["legacy"]])
+  })
+  it("checks later threads despite a stalled worker restore, and never schedules the aborted restore", async () => {
+    fixture.thread.mockImplementation((id) => ({
+      metadata: JSON.stringify({ ...metadata(), agentMode: id === "slow" ? "coordinator" : "workflow" })
+    }))
+    let release!: () => void
+    fixture.restore.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve }))
+    const abort = new AbortController()
+    const pending = port().recover!(["slow", "ready", "slow"], abort.signal, new Set(["ready"]))
+    await vi.waitFor(() => expect(fixture.check.mock.calls).toEqual([["ready"]]))
+    expect(fixture.restore).toHaveBeenCalledTimes(1)
+    abort.abort()
+    release()
+    await pending
+    expect(fixture.check.mock.calls).toEqual([["ready"]])
+  })
+  it("reports failed workflow recovery without losing another thread's notification", async () => {
+    fixture.thread.mockImplementation(() => ({ metadata: JSON.stringify(metadata()) }))
+    fixture.refreshWorkflows.mockRejectedValueOnce(new Error("workflow read failed"))
+    const threads = ["failed", "ready"]
+    await expect(port().recover!(threads, new AbortController().signal, new Set(threads)))
+      .rejects.toThrow("workflow read failed")
+    expect(fixture.check.mock.calls).toEqual([["ready"]])
+  })
+  it("feeds a large Team restart at worker capacity without queuing a workflow behind it", async () => {
+    fixture.thread.mockImplementation((id) => ({
+      metadata: JSON.stringify({ ...metadata(), agentMode: id === "independent" ? "workflow" : "coordinator" })
+    }))
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    fixture.restore.mockImplementation(() => blocked)
+    const runtime = port(), abort = new AbortController()
+    const threads = Array.from({ length: 80 }, (_, i) => `team-${i}`)
+    const pending = Promise.all(threads.map(id => runtime.recover!([id], abort.signal, new Set())))
+    await runtime.recover!(["independent"], abort.signal, new Set(["independent"]))
+    expect(fixture.check.mock.calls).toEqual([["independent"]])
+    expect(fixture.restore).toHaveBeenCalledTimes(4)
+    release()
+    await pending
+    expect(fixture.restore).toHaveBeenCalledTimes(80)
+    expect(new Set(fixture.check.mock.calls.map(([id]) => id))).toEqual(new Set([...threads, "independent"]))
   })
   it("reports a provider failure even when the original runtime resolves its completion promise", async () => {
     fixture.start.mockImplementation(async (_request, _delivery, context) => {

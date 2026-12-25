@@ -305,6 +305,148 @@ function simulateFileDelivery(client: BotImGatewayClient) {
   return { finished, routes }
 }
 
+describe("IM permit concurrency", () => {
+  const grant = (leaseId = "lease") => ({
+    status: "granted" as const, expiresAt: new Date(Date.now() + 90_000).toISOString(), leaseId
+  })
+  function pause() {
+    let resume!: () => void
+    const wait = new Promise<void>(resolve => { resume = resolve })
+    return { wait, resume }
+  }
+
+  it.each(["revoke", "replace", "disconnect"] as const)("fences a late acquire after %s", async action => {
+    const f = fixture(), group = await f.binding(), gate = pause()
+    const input = f.event(group)
+    const localId = botImScopeId("realm", "owner", "event")
+    f.client.acquireBotPermit.mockImplementationOnce(async () => { await gate.wait; return grant() })
+    const run = f.service.receive(input)
+    await eventually(() => f.client.acquireBotPermit.mock.calls.length === 1)
+    if (action === "revoke") await f.service.leaseRevoked("event")
+    if (action === "replace") {
+      await f.service.revoke(f.bot.id, group.id, group.version)
+      await f.binding()
+    }
+    if (action === "disconnect") {
+      f.service.disconnected()
+      await f.service.list(f.bot.id)
+    }
+    gate.resume()
+    await run
+    expect(f.store.imGateway.event(localId)?.state).toBe("unknown")
+    expect(f.store.recentTasks()).toHaveLength(0)
+    expect(f.client.sendAcknowledgement).not.toHaveBeenCalledWith(expect.objectContaining({ type: "accepted" }))
+  })
+
+  it("honors a revoke before the local receipt exists and never runs the revoked instruction", async () => {
+    const f = fixture(), group = await f.binding()
+    const run = f.service.receive(f.event(group))
+    expect(await f.service.leaseRevoked("event")).toBe(true)
+    await run
+    expect(f.client.acquireBotPermit).not.toHaveBeenCalled()
+    expect(f.calls).toHaveLength(0)
+  })
+
+  it("reserves ordinary slots across groups before acquire, leaving authorized controls independent", async () => {
+    const f = fixture(undefined, undefined, () => false), gate = pause()
+    const groups: BotImBinding[] = []
+    for (let index = 0; index < 17; index++) groups.push(await f.binding())
+    interactionCommand.mockClear()
+    f.client.acquireBotPermit.mockImplementation(async event => {
+      if (event.eventId.startsWith("ordinary")) await gate.wait
+      return grant()
+    })
+    const deliveries = groups.map((group, index) => f.service.receive(f.event(group, "ordinary" + index)))
+    await eventually(() => f.client.sendAcknowledgement.mock.calls.length >= 17)
+    expect(f.client.acquireBotPermit).toHaveBeenCalledTimes(16)
+    expect(f.client.sendAcknowledgement).toHaveBeenCalledWith(expect.objectContaining({ type: "busy", eventId: "ordinary16" }))
+    await f.service.receive(f.event(groups[0], "control", "/回答 123 选项"))
+    expect(interactionCommand).toHaveBeenCalledTimes(1)
+    const forged = f.event(groups[0], "forged", "/批准 A1B2C3")
+    forged.route.version++
+    await f.service.receive(forged)
+    expect(f.client.sendAcknowledgement).toHaveBeenCalledWith(expect.objectContaining({ eventId: "forged", reasonCode: "BOT_BINDING_NOT_AUTHORIZED" }))
+    gate.resume()
+    await Promise.all(deliveries)
+    expect(f.store.imGateway.activeCount("realm", "owner")).toBe(16)
+    await f.service.receive(f.event(groups[0], "control2", "/批准 A1B2C3"))
+    expect(interactionCommand).toHaveBeenCalledTimes(2)
+    await f.service.receive(f.event(groups[16], "next"))
+    expect(f.client.sendAcknowledgement.mock.calls.at(-1)?.[0].type).toBe("busy")
+    await f.service.leaseRevoked("ordinary0")
+    await f.service.receive(f.event(groups[16], "replacement"))
+    expect(f.client.sendAcknowledgement.mock.calls.at(-1)?.[0].type).toBe("accepted")
+    expect(f.errors).toEqual([])
+  })
+
+  it("tracks a replacement lease from acquire through acceptance and terminal delivery", async () => {
+    const f = fixture(), group = await f.binding()
+    f.client.acquireBotPermit.mockResolvedValueOnce(grant("replacement"))
+    await f.service.receive(f.event(group))
+    expect(f.client.sendAcknowledgement).toHaveBeenCalledWith(expect.objectContaining({ type: "accepted", leaseId: "replacement" }))
+    await eventually(() => f.client.sendAcknowledgement.mock.calls.some(([a]) => a.type === "completed" && a.leaseId === "replacement"))
+  })
+
+  it("does not execute an approval revoked while the accepted ACK is in flight", async () => {
+    const f = fixture(), group = await f.binding()
+    interactionCommand.mockClear()
+    f.client.sendAcknowledgement.mockImplementation(async ack => {
+      if (ack.type === "accepted") await f.service.leaseRevoked("event")
+    })
+    await f.service.receive(f.event(group, "event", "/批准 A1B2C3"))
+    expect(interactionCommand).not.toHaveBeenCalled()
+    expect(f.store.imGateway.event(botImScopeId("realm", "owner", "event"))?.state).toBe("unknown")
+  })
+
+  it("continues an authorized control across its original deadline after renewal", async () => {
+    const f = fixture(), group = await f.binding()
+    const service = f.service as unknown as { pump(): Promise<void> }
+    vi.useFakeTimers({ toFake: ["Date"] })
+    const start = Date.now()
+    interactionCommand.mockClear()
+    f.client.acquireBotPermit.mockResolvedValueOnce({ ...grant(), expiresAt: new Date(start + 5000).toISOString() })
+    f.client.sendAcknowledgement.mockImplementation(async ack => {
+      if (ack.type !== "accepted") return
+      await service.pump()
+      vi.setSystemTime(start + 10_000)
+    })
+    await f.service.receive(f.event(group, "event", "/批准 A1B2C3"))
+    expect(interactionCommand).toHaveBeenCalledTimes(1)
+    expect(f.store.imGateway.event(botImScopeId("realm", "owner", "event"))?.state).toBe("completed")
+  })
+
+  it("renews all 41 leases by expiry without a batch barrier, double renewal or late revival", async () => {
+    const f = fixture(), group = await f.binding(), gate = pause(), now = Date.now()
+    const service = f.service as unknown as { pump(): Promise<void>; timer: ReturnType<typeof setInterval> }
+    clearInterval(service.timer)
+    const events = Array.from({ length: 41 }, (_, index) => {
+      const event = f.store.imGateway.receive("realm", "owner", f.event(group, "lease-" + index))
+      f.store.imGateway.settle(event, "active", undefined, now + 10_000 + index)
+      return event
+    })
+    let active = 0, peak = 0
+    f.client.renewBotPermit.mockImplementation(async event => {
+      peak = Math.max(peak, ++active)
+      if (event.eventId === "lease-0") await gate.wait
+      else await new Promise<void>(resolve => setImmediate(resolve))
+      active--
+      return grant()
+    })
+    const pump = service.pump()
+    await service.pump()
+    await eventually(() => f.client.renewBotPermit.mock.calls.length === 41)
+    expect(f.client.renewBotPermit.mock.calls[0][0].eventId).toBe("lease-0")
+    expect(peak).toBe(4)
+    await f.service.leaseRevoked("lease-0")
+    gate.resume()
+    await pump
+    expect(f.store.imGateway.event(events[0].id)?.state).toBe("unknown")
+    expect(f.store.imGateway.active()).toHaveLength(40)
+    expect(f.store.imGateway.active().every(event => event.expiresAt > now + 60_000)).toBe(true)
+    expect(f.errors).toEqual([])
+  })
+})
+
 describe("Bot conversation foundation", () => {
   function setup(enabled = true, execute?: Parameters<typeof fixture>[0], groupWorkspaceCopy?: BotRunPort["groupWorkspaceCopy"], workspaces?: BotWorkWorkspacePort) {
     let history = 1
@@ -3399,7 +3541,8 @@ describe("authenticated IM on the existing Bot host", () => {
       expect(interactionCommand).toHaveBeenCalledWith(
         answer,
         "owner",
-        botImScopeId("realm", "owner", "answer")
+        botImScopeId("realm", "owner", "answer"),
+        expect.any(Function)
       )
       expect(f.calls).toHaveLength(1)
       expect(f.client.sendAcknowledgement).toHaveBeenCalledWith(

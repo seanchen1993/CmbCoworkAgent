@@ -411,6 +411,7 @@ export class ImRemoteApprovalService {
     decision: "approve" | "reject"
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }): Promise<string> {
     return this.resolveApproval(input, false)
   }
@@ -421,6 +422,7 @@ export class ImRemoteApprovalService {
       decision: "approve" | "reject"
       principalId: string
       conversationKey: string
+      isCurrent?: () => boolean
     },
     ownerVerifiedCard: boolean
   ): Promise<string> {
@@ -439,7 +441,7 @@ export class ImRemoteApprovalService {
     ) {
       return "该审批短码不属于当前招乎会话。"
     }
-    if (pendingCode.route.isCurrent && !pendingCode.route.isCurrent())
+    if (pendingCode.route.isCurrent?.() === false || input.isCurrent?.() === false)
       return "此 Bot 连接已变化，请回到桌面确认。"
     // Group text events identify the binding owner, not the human sender. Only
     // the gateway's owner-checked card callback can authorize a local operation.
@@ -481,8 +483,16 @@ export class ImRemoteApprovalService {
       return "无法安全写入远程审批审计，本次决定未执行；请重试或回到桌面确认。"
     }
 
-    if (pendingCode.route.isCurrent && !pendingCode.route.isCurrent()) {
-      await this.dependencies.audits.remove(pendingCode.requestId)
+    // Revoking the inbound command need not revoke the original waiting task.
+    // Release its code only after undoing the uncommitted audit.
+    if (pendingCode.route.isCurrent?.() === false || input.isCurrent?.() === false) {
+      try {
+        await this.dependencies.audits.remove(pendingCode.requestId)
+      } finally {
+        if (input.isCurrent && this.dependencies.broker.get(pendingCode.requestId) === registration &&
+            pendingCode.route.isCurrent?.() !== false && !this.codes.has(code))
+          this.codes.set(code, pendingCode)
+      }
       return "此 Bot 连接已变化，请回到桌面确认。"
     }
     const result = this.dependencies.broker.decide({

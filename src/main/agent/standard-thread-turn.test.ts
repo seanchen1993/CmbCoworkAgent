@@ -640,6 +640,24 @@ describe("Bot context budget routing", () => {
   beforeEach(() => { budgetMock.mockReset().mockReturnValue(500000) })
   afterEach(() => { budgetMock.mockReset().mockReturnValue(500000) })
 
+  it("binds temporary task slots to the trusted Bot run across model failover", () => {
+    for (const source of ["bot", "desktop", "im", "scheduler", "heartbeat"] as const) {
+      const factory = prepareStandardThreadRuntimeFactory({
+        source,
+        runLease: { owner: "desktop", runId: "host-run" },
+        baseOptions: {
+          threadId: "shared", workspacePath: "/fixture", toolConcurrencyQueueId: "workspace",
+          botTaskRunId: "ignored"
+        }
+      })
+      for (const model of ["initial", "fallback"]) {
+        const options = factory.optionsForModel(model)
+        expect(options.botTaskRunId).toBe(source === "bot" ? "host-run" : undefined)
+        expect(options.toolConcurrencyQueueId).toBe("workspace")
+      }
+    }
+  })
+
   it("caps an existing Bot thread without changing its model or workspace", () => {
     const factory = prepareStandardThreadRuntimeFactory({
       source: "bot",

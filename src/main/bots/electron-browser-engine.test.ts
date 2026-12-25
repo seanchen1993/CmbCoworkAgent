@@ -151,6 +151,35 @@ describe("in-process Bot browser", () => {
     expect(mocks.windows[0].closed).toBe(true)
     expect(mocks.removeHandler).toHaveBeenCalledExactlyOnceWith("bot-browser-toolbar-action")
   })
+  it("releases the singleton after a stalled profile sync and disposes only its late subscription", async () => {
+    await engine.close()
+    const stale = Promise.withResolvers<() => void>()
+    const dispose = vi.fn()
+    const entered = Promise.withResolvers<void>()
+    mocks.profile.mockImplementationOnce(() => {
+      entered.resolve()
+      return stale.promise
+    })
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const failed = expect(startElectronBotBrowser("/synthetic/bot-profile")).rejects.toThrow("启动超时")
+      await entered.promise
+      await vi.advanceTimersByTimeAsync(30_000)
+      await failed
+      engine = await startElectronBotBrowser("/synthetic/bot-profile")
+      expect(engine.managesNewTabs).toBe(true)
+      const page = await engine.createPage()
+      stale.resolve(dispose)
+      await new Promise<void>(done => setImmediate(done))
+      expect(dispose).toHaveBeenCalledOnce()
+      expect(detachProfile).toHaveBeenCalledOnce()
+      expect(await engine.isContentPage!(page)).toBe(true)
+    } finally {
+      stale.resolve(dispose)
+      vi.useRealTimers()
+    }
+  })
+
   it("uses native ownership for metadata, documents and captures on identical URLs", async () => {
     const first = await engine.createPage(),
       second = await engine.createPage()

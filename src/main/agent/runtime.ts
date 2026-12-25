@@ -871,16 +871,50 @@ function duplicateWorkflowError(threadId: string): string | undefined {
     : pendingWorkflowLaunchError(threadId)
 }
 
-const toolConcurrencyLocks = new Map<string, AsyncRWLock>()
-const taskConcurrencyLimiters = new Map<string, AsyncSemaphore>()
+// Retained middleware keeps only the key. Count each call from before enqueue
+// through its final release, including any yield and reacquire for approval.
+class ToolAdmissionPool<Resource> {
+  private readonly entries = new Map<string, { resource: Resource; users: number }>()
 
-function getToolConcurrencyLock(queueId: string): AsyncRWLock {
-  let lock = toolConcurrencyLocks.get(queueId)
-  if (!lock) {
-    lock = new AsyncRWLock()
-    toolConcurrencyLocks.set(queueId, lock)
+  constructor(private readonly create: () => Resource) {}
+
+  get size(): number {
+    return this.entries.size
   }
-  return lock
+
+  async use<T>(key: string, run: (resource: Resource) => Promise<T>): Promise<T> {
+    let entry = this.entries.get(key)
+    if (!entry) {
+      entry = { resource: this.create(), users: 0 }
+      this.entries.set(key, entry)
+    }
+    entry.users++
+    try {
+      return await run(entry.resource)
+    } finally {
+      entry.users--
+      this.deleteIfIdle(key)
+    }
+  }
+
+  deleteIfIdle(key: string): void {
+    if (this.entries.get(key)?.users === 0) this.entries.delete(key)
+  }
+}
+
+const toolConcurrencyLocks = new ToolAdmissionPool(() => new AsyncRWLock())
+const taskConcurrencyLimiters = new ToolAdmissionPool(() => new AsyncSemaphore(MAX_PARALLEL_TASK_SUBAGENTS))
+
+function runWorkspaceTool<T>(
+  queueId: string,
+  mode: "read" | "write",
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+  interactive = false
+): Promise<T> {
+  return toolConcurrencyLocks.use(queueId, lock =>
+    runAdmittedTool(lock, mode, operation, signal, interactive)
+  )
 }
 
 /** Reuse the same workspace mutex when a trusted tool locks only its file-I/O phase. */
@@ -889,7 +923,7 @@ export function withToolFileWriteLock<T>(
   operation: () => Promise<T>,
   signal?: AbortSignal
 ): Promise<T> {
-  return runAdmittedTool(getToolConcurrencyLock(queueId), "write", operation, signal)
+  return runWorkspaceTool(queueId, "write", operation, signal)
 }
 
 /** The file backend owns canonical path/inode exclusion. Keep a shared runtime
@@ -899,33 +933,16 @@ export function withBotFileAccess<T>(
   operation: () => Promise<T>,
   signal: AbortSignal
 ): Promise<T> {
-  return runAdmittedTool(getToolConcurrencyLock(queueId), "read", operation, signal)
+  return runWorkspaceTool(queueId, "read", operation, signal)
 }
 
-/**
- * Drops the tool-concurrency locks keyed by a thread (its own queue and the
- * `:subagent` queue) when the thread is deleted, so the module-level map doesn't
- * accumulate one idle lock per thread for the process lifetime. The thread is
- * being deleted and its queueId is never reused, so dropping the lock is safe
- * even if a slow task is still settling past cancelAndWait's BOUNDED/best-effort
- * wait — that straggler would just lazily recreate a lock no new work shares,
- * and it's GC'd once the straggler finishes. (No strong "all turns settled"
- * guarantee is assumed here.)
- */
+// Thread deletion can race a cancelled handler still settling. Active entries
+// (including workspace and Bot run keys) clean themselves up on the last exit.
 export function clearToolConcurrencyLocksForThread(threadId: string): void {
-  toolConcurrencyLocks.delete(threadId)
-  toolConcurrencyLocks.delete(`${threadId}:subagent`)
-  taskConcurrencyLimiters.delete(threadId)
-  taskConcurrencyLimiters.delete(`${threadId}:subagent`)
-}
-
-function getTaskConcurrencyLimiter(queueId: string): AsyncSemaphore {
-  let limiter = taskConcurrencyLimiters.get(queueId)
-  if (!limiter) {
-    limiter = new AsyncSemaphore(MAX_PARALLEL_TASK_SUBAGENTS)
-    taskConcurrencyLimiters.set(queueId, limiter)
+  for (const key of [threadId, `${threadId}:subagent`]) {
+    toolConcurrencyLocks.deleteIfIdle(key)
+    taskConcurrencyLimiters.deleteIfIdle(`queue:${key}`)
   }
-  return limiter
 }
 
 function createGradedToolConcurrencyMiddleware(
@@ -934,18 +951,23 @@ function createGradedToolConcurrencyMiddleware(
   {
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
+    botTaskRunId,
     workflowThreadId = queueId
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
+    botTaskRunId?: string
     workflowThreadId?: string
   } = {}
 ) {
-  const lock = getToolConcurrencyLock(queueId)
-  const taskLimiter = getTaskConcurrencyLimiter(queueId)
+  // Only temporary task slots follow the Bot parent run. File operations and
+  // opaque tools still use the shared workspace queue across all parents.
+  const taskKey = botTaskRunId
+    ? `bot:${JSON.stringify([workflowThreadId, botTaskRunId])}`
+    : `queue:${queueId}`
   // This map belongs to a single run, not to every Bot using the directory.
   // Host transactions still fence conflicting writes from other runs.
-  const botEffects = userInputWithoutToolLock ? new Map<string, AsyncRWLock>() : undefined
+  const botEffects = userInputWithoutToolLock ? new ToolAdmissionPool(() => new AsyncRWLock()) : undefined
   return createMiddleware({
     name: "gradedToolConcurrency",
     wrapToolCall: async (request, handler) => {
@@ -978,21 +1000,22 @@ function createGradedToolConcurrencyMiddleware(
       if (sequence === "") return handler(request)
       const tier = classifyToolConcurrency(toolCall)
       // A task can legitimately wait for long-running children. Only cancellation ends its wait.
-      if (tier === "bypass") return taskLimiter.run(async () => handler(request), signal)
+      if (tier === "bypass") {
+        return taskConcurrencyLimiters.use(taskKey, taskLimiter =>
+          taskLimiter.run(async () => handler(request), signal)
+        )
+      }
       try {
         if (sequence && botEffects) {
-          let effect = botEffects.get(sequence)
-          if (!effect) {
-            effect = new AsyncRWLock()
-            botEffects.set(sequence, effect)
-          }
-          return await runAdmittedTool(effect, "write", async () => handler(request), signal)
+          return await botEffects.use(sequence, effect =>
+            runAdmittedTool(effect, "write", async () => handler(request), signal)
+          )
         }
         const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
           toolCall?.name ?? ""
         )
-        return await runAdmittedTool(
-          lock,
+        return await runWorkspaceTool(
+          queueId,
           tier === "shared" ? "read" : "write",
           async () => duplicate() ?? handler(request),
           signal,
@@ -2751,6 +2774,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     // strict cross-platform behavior (the macOS/Linux default).
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
+    botTaskRunId,
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     toolHookMiddleware,
@@ -3342,12 +3366,12 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   const gradedToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
+    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { botBrowserToolsOwnFileLock, workflowThreadId: threadId }
+    { botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId }
   )
 
   const childTodos = todoListMiddleware()
@@ -5697,6 +5721,8 @@ export interface CreateAgentRuntimeOptions {
    * own root. Defaults to the runtime's own thread id.
    */
   toolConcurrencyQueueId?: string
+  /** Host-issued parent run for temporary Bot task slots, shared across model failover. */
+  botTaskRunId?: string
   /** Trusted shared-workspace hosts may wait for native choices/handoffs without the file tool lock. */
   userInputWithoutToolLock?: boolean
   /** Trusted Bot tools acquire this same file lock for uploads, after any human-control wait. */
@@ -6893,7 +6919,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
         // Share admission with file tools; the engine and backend acquire the
         // same per-file lock. Unknown tools/shell still exclude both paths.
         runExclusiveFileWrite: <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
-          runAdmittedTool(getToolConcurrencyLock(options.toolConcurrencyQueueId ?? threadId), "read", fn, signal),
+          runWorkspaceTool(options.toolConcurrencyQueueId ?? threadId, "read", fn, signal),
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
           traceContext,
@@ -8284,6 +8310,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     soloTaskTraceManager,
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
+    botTaskRunId: options.botTaskRunId,
     userInputWithoutToolLock: options.userInputWithoutToolLock,
     botBrowserToolsOwnFileLock: options.botBrowserToolsOwnFileLock,
     toolHookMiddleware,

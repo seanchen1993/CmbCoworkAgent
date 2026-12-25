@@ -491,35 +491,82 @@ export class BotImGatewayStore {
   }
   event(id: string): StoredBotImEvent | null {
     const row = this.rows("SELECT * FROM bot_im_ingress WHERE id=?", [id])[0]
-    return row
-      ? {
-          id,
-          bindingId: String(row.binding_id),
-          payload: JSON.parse(String(row.payload_json)),
-          ...(row.message_roles ? { messageRoles: JSON.parse(String(row.message_roles)) as string[] } : {}),
-          state: row.state as StoredBotImEvent["state"],
-          leaseId: String(row.lease_id),
-          expiresAt: Number(row.expires_at),
-          taskId: row.task_id == null ? null : String(row.task_id)
-        }
-      : null
+    return row ? this.readEvent(row) : null
   }
-  active(): StoredBotImEvent[] {
-    return this.rows("SELECT id FROM bot_im_ingress WHERE state='active' ORDER BY id LIMIT 40").map(
-      (row) => this.event(String(row.id))!
-    )
+  private readEvent(row: Record<string, unknown>): StoredBotImEvent {
+    return {
+      id: String(row.id),
+      bindingId: String(row.binding_id),
+      payload: JSON.parse(String(row.payload_json)),
+      ...(row.message_roles ? { messageRoles: JSON.parse(String(row.message_roles)) as string[] } : {}),
+      state: row.state as StoredBotImEvent["state"],
+      leaseId: String(row.lease_id),
+      expiresAt: Number(row.expires_at),
+      taskId: row.task_id == null ? null : String(row.task_id)
+    }
   }
-  settle(id: string, state: StoredBotImEvent["state"], taskId?: string, expiresAt?: number): void {
+
+  activeCount(realm: string, principal: string): number {
+    // Until admission completes, the service owns the slot. Controls never create a task.
+    return Number(this.rows(`SELECT COUNT(*) AS n FROM bot_im_ingress e
+      JOIN bot_im_routes r ON r.id=e.binding_id
+      WHERE e.state='active' AND e.task_id IS NOT NULL AND r.realm=? AND r.principal=?`, [realm, principal])[0].n)
+  }
+
+  active(scope?: { realm: string; principal: string }, expiresBy?: number): StoredBotImEvent[] {
+    return this.rows(`SELECT e.* FROM bot_im_ingress e
+      ${scope ? "JOIN bot_im_routes r ON r.id=e.binding_id" : ""}
+      WHERE e.state='active' ${scope ? "AND r.realm=? AND r.principal=?" : ""}
+      ${expiresBy === undefined ? "" : "AND e.expires_at<=?"}
+      ORDER BY e.expires_at,e.id`, [
+        ...(scope ? [scope.realm, scope.principal] : []),
+        ...(expiresBy === undefined ? [] : [expiresBy])
+      ]).map(row => this.readEvent(row))
+  }
+
+  outstandingForBinding(bindingId: string): StoredBotImEvent[] {
+    return this.rows("SELECT * FROM bot_im_ingress WHERE binding_id=? AND state IN ('received','active')", [bindingId])
+      .map(row => this.readEvent(row))
+  }
+
+  /** Revalidate the original delivery after an asynchronous boundary, before installing or using a grant. */
+  authorized(event: StoredBotImEvent, installed: boolean): boolean {
+    const { route, event: wire } = event.payload
+    return !!this.rows(`SELECT 1 FROM bot_im_ingress e JOIN bot_im_routes r ON r.id=e.binding_id
+      LEFT JOIN bot_im_bindings b ON b.id=r.id
+      WHERE e.id=? AND e.binding_id=? AND e.state=? AND e.lease_id=? AND r.bot_id=?
+        AND (e.state='received' OR e.expires_at>?)
+        AND json_extract(r.binding_json,'$.version')=?
+        AND json_extract(r.binding_json,'$.kind')=?
+        AND (json_extract(r.binding_json,'$.conversationKey')=? OR json_extract(r.binding_json,'$.state')='pending')
+        AND (b.id IS NULL OR (b.revoked=0 AND b.grant_version=?))
+        AND ${installed
+          ? "json_extract(r.binding_json,'$.state')='active' AND b.revoked=0 AND b.online=1 AND b.grant_version=?"
+          : "json_extract(r.binding_json,'$.state') IN ('active','pending')"}`, [
+      event.id, event.bindingId, event.state, event.leaseId, route.botId, Date.now(),
+      route.version, route.kind, wire.conversationKey, route.version,
+      ...(installed ? [route.version] : [])
+    ]).length
+  }
+
+  /** Delayed responses may only advance the state and lease they observed. Terminal states are final. */
+  settle(
+    expected: string | StoredBotImEvent, state: StoredBotImEvent["state"],
+    taskId?: string, expiresAt?: number, leaseId?: string
+  ): boolean {
+    const snapshot = typeof expected === "string" ? undefined : expected
     this.db.run(
-      "UPDATE bot_im_ingress SET state=?,task_id=COALESCE(?,task_id),expires_at=COALESCE(?,expires_at),needs_ack=? WHERE id=?",
+      `UPDATE bot_im_ingress SET state=?,task_id=COALESCE(?,task_id),expires_at=COALESCE(?,expires_at),
+        needs_ack=?,lease_id=COALESCE(?,lease_id)
+        WHERE id=? AND state IN ('received','active') ${snapshot ? "AND state=? AND lease_id=?" : ""}`,
       [
-        state,
-        taskId ?? null,
-        expiresAt ?? null,
+        state, taskId ?? null, expiresAt ?? null,
         ["completed", "failed", "unknown"].includes(state) ? 1 : 0,
-        id
+        leaseId ?? null, typeof expected === "string" ? expected : expected.id,
+        ...(snapshot ? [snapshot.state, snapshot.leaseId] : [])
       ]
     )
+    return this.db.getRowsModified() === 1
   }
   pendingAcknowledgements(realm: string, principal: string): StoredBotImEvent[] {
     return this.rows(
@@ -527,8 +574,8 @@ export class BotImGatewayStore {
       [realm, principal]
     ).map((row) => this.event(String(row.id))!)
   }
-  acknowledged(id: string): void {
-    this.db.run("UPDATE bot_im_ingress SET needs_ack=0 WHERE id=?", [id])
+  acknowledged(id: string, leaseId?: string): void {
+    this.db.run("UPDATE bot_im_ingress SET needs_ack=0 WHERE id=? AND (? IS NULL OR lease_id=?)", [id, leaseId ?? null, leaseId ?? null])
   }
   pendingWorkRestarts(realm: string, principal: string) {
     return this.rows(`SELECT t.id,r.id AS local_binding,json_extract(r.binding_json,'$.id') AS binding,

@@ -129,6 +129,7 @@ import {
   type SendBotGroupMessageInput
 } from "../../shared/bots/contracts"
 import type { BotScheduleEdit, BotScheduleToolEdit, BotStore, BotWorkflowReference, BotWorkScheduleCreation, PendingWorkUpdate } from "./store"
+import { BotThreadRecovery } from "./thread-recovery"
 import type { BotDesktopOperationQuery } from "./desktop-operation"
 import { BotFeatureTurns } from "./feature-turns"
 import { workFeatureOwnerId, type FeatureScope } from "./feature-store"
@@ -379,8 +380,7 @@ export class LocalBotHost {
   private readonly reportDeliveryListeners = new Set<(receiptId: string) => void>()
   private readonly unsubscribe: () => void
   private readonly lifecycle = new AbortController()
-  private recovery: Promise<void> = Promise.resolve()
-  private recoveryReady = true
+  private readonly recovery?: BotThreadRecovery
   private stopping = false
   private faulted = false
   private scheduled = false
@@ -489,15 +489,9 @@ export class LocalBotHost {
     this.armSchedules()
     if (runtime.boardProjects && store.listProjectConfigs().length)
       void this.readBoardProjects().then(() => { if (!this.stopping) this.changed() }).catch(reportError)
-    if (runtime.recover) {
-      this.recoveryReady = false
-      this.recovery = Promise.resolve()
-        .then(() => runtime.recover!(store.notificationThreadIds(), this.lifecycle.signal, new Set(store.workflowThreadIds())))
-        .then(() => { this.recoveryReady = true; this.wake() })
-        .catch((error) => {
-          if (!this.lifecycle.signal.aborted) this.reportError(error)
-        })
-    }
+    if (runtime.recover)
+      this.recovery = new BotThreadRecovery(store, runtime.recover.bind(runtime), this.lifecycle.signal,
+        () => this.wake(), reportError)
   }
 
   private requireRunning(): void {
@@ -1461,8 +1455,11 @@ export class LocalBotHost {
   private async stopWorkForDeletion(botId: string, workId: string, threadId: string): Promise<void> {
     const reports = this.store.pendingWorkDeletionResults(workId)
     for (const task of reports) this.cancelSingleTask(task.id, false)
-    const { taskIds, cleanup } = this.stopConversationRuns(botId, undefined, workId)
-    cleanup.push(this.recovery)
+    const { taskIds, cleanup, affectedThreads } = this.stopConversationRuns(botId, undefined, workId)
+    if (this.recovery) {
+      for (const report of reports) affectedThreads.add(report.threadId)
+      for (const id of affectedThreads) cleanup.push(this.recovery.waitFor(id))
+    }
     for (const task of reports) taskIds.add(task.id)
     for (const run of this.active.values()) {
       if (run.task.threadId === threadId || taskIds.has(run.task.id) ||
@@ -2314,7 +2311,9 @@ export class LocalBotHost {
     return config
   }
   projectName(projectId: string): string { return this.boardProjectNames?.get(projectId) ?? projectId }
-  pendingWorkImPushes() { return this.store.pendingWorkImPushes() }
+  pendingWorkImPushes(realm: string, principal: string, busy: readonly string[], channelKey?: string) {
+    return this.store.pendingWorkImPushes(realm, principal, busy, channelKey)
+  }
   workImRoute(push: WorkImPush) { return this.store.workImRoute(push) }
   claimWorkImPush(id: string) { return this.store.claimWorkImPush(id) }
   settleWorkImPush(id: string, state: "sent" | "revoked") { this.store.settleWorkImPush(id, state) }
@@ -2734,10 +2733,10 @@ export class LocalBotHost {
     return current ? { ...page, items: page.items.filter(item => current.includes(item.projectId)) } : page
   }
   private async pendingWork(botId: string, workId: string): Promise<boolean> {
-    await this.recovery
-    return (
-      (await this.runtime.hasPendingWork?.([this.store.getWork(botId, workId).threadId])) ?? false
-    )
+    const { threadId } = this.store.getWork(botId, workId)
+    await this.recovery?.waitFor(threadId)
+    this.requireRunning()
+    return (await this.runtime.hasPendingWork?.([threadId])) ?? false
   }
 
   registerCompletionVerifier(verifierId: string, verifier: BotWorkCompletionVerifier): void {
@@ -3485,13 +3484,11 @@ export class LocalBotHost {
   }
   changeWorkControl(input: BotWorkControlInput): BotWorkItem {
     this.requireRunning()
-    this.store.changeWorkControl(input)
-    this.applyWorkControlStops()
-    this.finishWorkControlHandoffs()
+    const work = this.store.changeWorkControl(input)
+    this.finishWorkControlHandoffs(work.threadId)
     this.changed()
     // Reconsider the existing inbox on return; no new task or request is created.
     if (input.action === "return") {
-      const work = this.store.getWork(input.botId, input.workId)
       for (const run of this.active.values())
         if (run.task.threadId === work.threadId) this.onSteeringReady(run.task.id)
     }
@@ -3510,26 +3507,31 @@ export class LocalBotHost {
     return receipt
   }
   private readonly appliedWorkControlStops = new Set<string>()
-  private applyWorkControlStops(): void {
-    if (!this.recoveryReady) return
+  private finishWorkControlHandoffs(requestedThread?: string): void {
+    const recovering = new Set<string>()
     const stops = this.store.workControlStops()
     const pending = new Set(stops.map(stop => stop.operationId))
     for (const id of this.appliedWorkControlStops)
       if (!pending.has(id)) this.appliedWorkControlStops.delete(id)
     for (const stop of stops) {
       if (this.appliedWorkControlStops.has(stop.operationId)) continue
+      // Cancelling a dispatcher can also cancel its peers' workflows and commands.
+      // Wait for the exact stop sources, including completed owners, before applying it.
+      if (this.recovery && !this.recovery.ready([stop.threadId, ...stop.sourceThreads],
+        stop.threadId === requestedThread)) {
+        recovering.add(stop.threadId)
+        continue
+      }
       for (const id of stop.taskIds) this.cancel(id, false)
       this.appliedWorkControlStops.add(stop.operationId)
     }
-  }
-  private finishWorkControlHandoffs(): void {
-    if (!this.recoveryReady) return
-    this.applyWorkControlStops()
     const activeThreads = new Set([
+      ...recovering,
       ...[...this.active.values()].map(run => run.task.threadId),
       ...[...this.commandCancellations.values()].map(run => run.threadId)
     ])
-    if (this.store.finishWorkControlHandoffs(activeThreads)) {
+    if (this.store.finishWorkControlHandoffs(activeThreads, threadId =>
+      !this.recovery || this.recovery.ready([threadId], threadId === requestedThread))) {
       this.changed()
       this.wake()
     }
@@ -3569,7 +3571,8 @@ export class LocalBotHost {
   }
   async assertConversationLinkIdle(threadId: string, deletingWork?: { botId: string; workId: string }) {
     this.requireRunning()
-    await this.recovery
+    await this.recovery?.waitFor(threadId)
+    this.requireRunning()
     if (deletingWork) {
       const work = this.getWorkForDeletion(deletingWork.botId, deletingWork.workId)
       if (work.threadId !== threadId || work.conversation?.origin !== "existing")
@@ -4225,8 +4228,10 @@ export class LocalBotHost {
       !this.store.getBot(input.id).archived &&
       this.runtime.hasPendingCoordinator
     ) {
-      if (!this.recoveryReady) throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再归档。")
-      if (this.runtime.hasPendingCoordinator(this.store.notificationThreadIds(input.id)))
+      const threads = this.store.notificationThreadIds(input.id)
+      if (this.recovery && !this.recovery.ready(threads, true))
+        throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再归档。")
+      if (this.runtime.hasPendingCoordinator(threads))
         throw new BotError("CONFLICT", "请先处理此 Bot 的后台执行和待通知结果，再归档。")
     }
     const bot = this.store.update(input)
@@ -4247,8 +4252,10 @@ export class LocalBotHost {
     // Check the original Team owner before the durable deletion fence prevents
     // its linked conversation from consuming results or stopping background work.
     if (!this.store.getBot(id).deleting && this.runtime.hasPendingCoordinator) {
-      if (!this.recoveryReady) throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再删除。")
-      if (this.runtime.hasPendingCoordinator(this.store.notificationThreadIds(id)))
+      const threads = this.store.notificationThreadIds(id)
+      if (this.recovery && !this.recovery.ready(threads, true))
+        throw new BotError("CONFLICT", "后台状态正在恢复，请稍后再删除。")
+      if (this.runtime.hasPendingCoordinator(threads))
         throw new BotError("CONFLICT", "请先处理此 Bot 的后台执行和待通知结果，再删除。")
     }
     const threads = this.store.beginDeletion(id, expectedVersion)
@@ -5144,10 +5151,11 @@ export class LocalBotHost {
       ? this.store.pendingWorkFamily(botId, workId, scope === "conversation")
       : this.store.pendingConversationTasks(botId, groupId)
     const peers = this.store.stopConversationPeers(botId, threadId)
-    const workflowCleanup = this.cancelWorkflows([
+    const workflows = [
       ...peers.workflows,
       ...this.store.suppressConversationWorkflows(threadId, workId)
-    ])
+    ]
+    const workflowCleanup = this.cancelWorkflows(workflows)
     for (const task of pending) this.cancelSingleTask(task.id, !workId)
     // The stopped branch reports once through its owner, not each unstarted descendant.
     for (const task of peers.tasks) this.cancelSingleTask(task.id, false)
@@ -5164,7 +5172,12 @@ export class LocalBotHost {
       this.changed()
       this.wake()
     }
-    return { cleanup, taskIds: new Set([...pending, ...peers.tasks].map(task => task.id)) }
+    const affectedTasks = [...pending, ...peers.tasks]
+    return {
+      cleanup,
+      taskIds: new Set(affectedTasks.map(task => task.id)),
+      affectedThreads: new Set([threadId, ...affectedTasks.map(task => task.threadId), ...workflows.map(run => run.threadId)])
+    }
   }
 
   hasActiveRuns(): boolean {
@@ -5190,16 +5203,24 @@ export class LocalBotHost {
   retireWorkflow(run: WorkflowRunReference): void {
     this.store.retireWorkflow(run)
     this.changed()
+    // A peer's durable acknowledgement can release a handoff on its owner's thread.
+    this.wake()
   }
 
-  refreshWorkflows(threadId: string): Promise<void> {
+  refreshWorkflows(threadId: string, options?: { startup: boolean }): Promise<void> {
+    const pending = this.reconcileWorkflowThread(threadId)
+    // A failed refresh cannot release startup's thread fence. Live broadcasts are best effort.
+    return options?.startup ? pending : pending.catch(this.reportError)
+  }
+
+  private reconcileWorkflowThread(threadId: string): Promise<void> {
     const existing = this.workflowRefresh.get(threadId)
     if (existing) return existing
     if (this.stopping || !this.runtime.reconcileWorkflows) return Promise.resolve()
     const refs = this.store.workflowReferences(threadId)
     if (!refs.length) return Promise.resolve()
     const pending = Promise.resolve().then(() => this.runtime.reconcileWorkflows!(refs))
-      .catch(this.reportError).finally(() => { this.workflowRefresh.delete(threadId) })
+      .finally(() => { this.workflowRefresh.delete(threadId) })
     this.workflowRefresh.set(threadId, pending)
     return pending
   }
@@ -5773,7 +5794,7 @@ export class LocalBotHost {
           [...this.commandCancellations.values()].map((run) => run.done),
           [...this.workflowCleanup],
           [...this.workflowRefresh.values()],
-          [this.recovery],
+          this.recovery ? [this.recovery.drain()] : [],
           this.mockDelivering ? [this.mockDelivering] : [],
           backgroundStops.map((stop) => Promise.resolve(stop))
         )

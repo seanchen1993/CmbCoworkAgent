@@ -841,6 +841,106 @@ describe("Bot browser ownership and control", () => {
     expect(launch).not.toHaveBeenCalled()
   })
 
+  it("detaches a hung startup, closes just the late engine and reuses the replacement", async () => {
+    const stale = Promise.withResolvers<BotBrowserEngine>()
+    const old = await launch() as BotBrowserEngine
+    old.close = vi.fn(async () => {})
+    const create = vi.spyOn(old, "createPage")
+    launch.mockClear().mockReturnValueOnce(stale.promise)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    try {
+      const pending = service.act("a", { action: "observe" }, signal())
+      const failed = expect(pending).rejects.toThrow("超时")
+      await vi.advanceTimersByTimeAsync(30_000)
+      await failed
+      const next = JSON.parse(await service.act("b", { action: "observe" }, signal()))
+      stale.resolve(old)
+      await new Promise<void>(done => setImmediate(done))
+      expect(old.close).toHaveBeenCalledOnce()
+      expect(create).not.toHaveBeenCalled()
+      expect((await service.preview("b")).pageId).toBe(next.pageId)
+      expect(launch).toHaveBeenCalledTimes(2)
+    } finally {
+      stale.resolve(old)
+      vi.useRealTimers()
+    }
+  })
+
+  it("cancels one caller of a shared startup without cancelling the other", async () => {
+    const ready = deferred()
+    const engine = await launch() as BotBrowserEngine
+    launch.mockClear().mockImplementationOnce(async () => { await ready.promise; return engine })
+    const controller = new AbortController()
+    const first = service.act("a", { action: "observe" }, controller.signal)
+    const other = service.act("b", { action: "observe" }, signal())
+    await new Promise<void>(done => setImmediate(done))
+    controller.abort(new Error("cancelled startup"))
+    await expect(first).rejects.toThrow("cancelled startup")
+    ready.resolve()
+    expect(JSON.parse(await other).pageId).toBeTruthy()
+    expect(launch).toHaveBeenCalledOnce()
+    expect(context.entries).toHaveLength(1)
+    expect((await service.preview("a")).pages).toEqual([])
+  })
+
+  it.each(["timeout", "cancel", "revoke"] as const)(
+    "admits a peer creation and never adopts the late native target after %s", async reason => {
+      await service.takeOver("human")
+      const lease = await service.preview("human")
+      const engine = await launch.mock.results[0].value as BotBrowserEngine
+      const start = deferred(), finish = deferred(), announced = deferred(), returnPage = deferred()
+      vi.spyOn(engine, "createPage").mockImplementationOnce(async () => {
+        start.resolve()
+        await finish.promise
+        const page = await context.newPage()
+        announced.resolve()
+        await returnPage.promise
+        return page as unknown as Awaited<ReturnType<BotBrowserEngine["createPage"]>>
+      })
+      const controller = new AbortController()
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      try {
+        const action = service.act("a", { action: "navigate", url: "https://example.test/late" }, controller.signal)
+        const failed = expect(action).rejects.toThrow(reason === "timeout" ? "超时" : reason === "cancel" ? "cancelled" : "控制权")
+        await start.promise
+        const peer = JSON.parse(await service.act("b", { action: "observe" }, signal()))
+        if (reason === "timeout") await vi.advanceTimersByTimeAsync(30_000)
+        else if (reason === "cancel") controller.abort(new Error("cancelled"))
+        else await service.releaseProject("a")
+        await failed
+        const current = JSON.parse(await service.act("a", { action: "observe" }, signal()))
+        finish.resolve()
+        await announced.promise
+        const late = context.entries[3]
+        const manual = await context.newPage()
+        await new Promise<void>(done => setImmediate(done))
+        expect((await service.preview("human")).pages.map(p => p.id)).toEqual([lease.pageId])
+        returnPage.resolve()
+        await new Promise<void>(done => setImmediate(done))
+        expect(late.closed).toBe(true)
+        expect(late.goto).not.toHaveBeenCalled()
+        expect(manual.closed).toBe(false)
+        expect((await service.preview("human")).pages).toHaveLength(2)
+        expect((await service.preview("a")).pages.map(p => p.id)).toEqual([current.pageId])
+        expect((await service.preview("b")).pages.map(p => p.id)).toEqual([peer.pageId])
+        await service.giveBack("human", lease.generation)
+      } finally {
+        finish.resolve()
+        returnPage.resolve()
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it("admits exactly the available slots during simultaneous native creations", async () => {
+    const results = await Promise.allSettled(Array.from({ length: 32 }, (_, i) =>
+      service.act(`scope-${i}`, { action: "observe" }, signal())))
+    expect(results.filter(result => result.status === "fulfilled")).toHaveLength(24)
+    for (const result of results) if (result.status === "rejected") expect(result.reason.message).toContain("24")
+    expect(context.entries).toHaveLength(24)
+    expect(launch).toHaveBeenCalledOnce()
+  })
+
   it("reads WPS only in its owned page, and respects human control before reading", async () => {
     const a = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     const b = JSON.parse(await service.act("b", { action: "observe" }, signal()))
@@ -1396,6 +1496,64 @@ describe("Bot browser ownership and control", () => {
     await service.giveBack("a")
   })
 
+  it("lets a ready scope take control while a different takeover waits for its input boundary", async () => {
+    await service.act("a", { action: "observe" }, signal())
+    await service.act("b", { action: "observe" }, signal())
+    const entered = deferred(), finish = deferred()
+    context.entries[0].goto.mockImplementationOnce(async () => {
+      entered.resolve()
+      await finish.promise
+    })
+    const action = service.act("a", { action: "navigate", url: "https://example.test" }, signal())
+    const failed = expect(action).rejects.toThrow("控制权")
+    await entered.promise
+    const first = expect(service.takeOver("a")).rejects.toThrow("另一 Bot")
+    try {
+      expect((await service.preview("a")).control).toBe("requesting")
+      expect((await service.preview("b")).control).toBe("bot")
+      await service.takeOver("b")
+      await first
+      expect((await service.preview("b")).control).toBe("human")
+      await service.giveBack("b")
+    } finally {
+      finish.resolve()
+      await failed
+    }
+    expect((await service.preview("a")).control).toBe("bot")
+    expect(context.entries[0].bringToFront).not.toHaveBeenCalled()
+  })
+
+  it.each(["takeover", "revoke", "delete"] as const)(
+    "preserves %s admission with a full action queue without blocking another scope", async mode => {
+      await service.act("a", { action: "observe" }, signal())
+      await service.act("b", { action: "observe" }, signal())
+      const { lock } = service as unknown as { lock: AsyncKeyedLock }
+      const hold = deferred()
+      const blocked = lock.withKey("scope:a", () => hold.promise)
+      const queued = Promise.allSettled(Array.from({ length: 16 }, () =>
+        service.act("a", { action: "fill", role: "textbox", name: "Name", text: "old" }, signal())))
+      expect(lock.waitingCountForKey("scope:a")).toBe(16)
+      await expect(service.act("a", { action: "observe" }, signal())).rejects.toThrow("capacity")
+      const transition = mode === "takeover" ? service.takeOver("a")
+        : mode === "delete" ? service.removeBot("a") : service.releaseProject("a")
+      try {
+        await service.removeBot("b")
+        expect(context.entries[1].closed).toBe(true)
+      } finally {
+        hold.resolve()
+        await Promise.all([blocked, transition])
+      }
+      expect((await queued).every(result => result.status === "rejected")).toBe(true)
+      expect(context.entries[0].fill).not.toHaveBeenCalled()
+      expect(context.entries[0].closed).toBe(mode !== "takeover")
+      if (mode === "takeover") {
+        expect((await service.preview("a")).control).toBe("human")
+        await service.giveBack("a")
+      }
+      expect(lock.waitingCount).toBe(0)
+    }
+  )
+
   it("cleans a removed group member's pending first page before allowing a rejoined action", async () => {
     const owner = botGroupBrowserScope("room", "a")
     const engine = await launch()
@@ -1552,6 +1710,33 @@ describe("Bot browser ownership and control", () => {
       }
     }
   )
+
+  it("hides a revoked lease before the next takeover without blocking on native close", async () => {
+    await service.takeOver("a")
+    const engine = await launch.mock.results[0].value as BotBrowserEngine
+    const hide = vi.spyOn(engine, "hide")
+    const entered = deferred(), finish = deferred()
+    const old = context.entries[0]
+    const close = old.close.bind(old)
+    old.close = async () => {
+      entered.resolve()
+      await finish.promise
+      await close()
+    }
+    const removing = service.removeBot("a")
+    try {
+      await entered.promise
+      await service.takeOver("b")
+      expect(hide).toHaveBeenCalledBefore(context.entries[1].bringToFront)
+      expect(old.closed).toBe(false)
+      expect((await service.preview("b")).control).toBe("human")
+    } finally {
+      finish.resolve()
+      await removing
+    }
+    expect((await service.preview("b")).control).toBe("human")
+    await service.giveBack("b")
+  })
 
   it("does not let delayed old-page close events revoke a quickly rejoined member's lease", async () => {
     const scope = "group-room--a"

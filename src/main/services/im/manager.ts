@@ -474,7 +474,7 @@ export class BuiltinRobotManager {
       deliveryOrder: new ImDeliveryOrder((source, key) => {
         if (source === "switch") return imEventStore.sessionLinks.headCardOrder(key)
         if (source === "reply") return imEventStore.headDeliveryOrder(key)
-        return this.botChannel?.headDeliveryOrder(key) ?? null
+        return this.botChannel?.headDeliveryOrder(key, source) ?? null
       }),
       url: configuredGatewayUrl,
       token: () => currentIdentity().token,

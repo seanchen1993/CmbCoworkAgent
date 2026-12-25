@@ -95,7 +95,8 @@ import type { BotMemoryService } from "./memory"
 import type { BotMemoryMaintainer } from "./memory-maintainer"
 import { createBotMcpScope } from "./mcp-scope"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
-import { coordinatorWorkerManager } from "../agent/coordinator-worker-manager"
+import { coordinatorWorkerManager, MAX_COORDINATOR_ACTIVE_RESTORES } from "../agent/coordinator-worker-manager"
+import { AsyncSemaphore } from "../agent/async-lock"
 import { workflowRunManager, onWorkflowNotificationBroadcast } from "../agent/workflow/run-manager"
 import { loadWorkflowRunAsync, markWorkflowRunInterrupted } from "../agent/workflow/run-store"
 import { LocalSandbox } from "../agent/local-sandbox"
@@ -527,6 +528,11 @@ export function createLocalBotRunPort(
   browser: BotBrowserService,
   summaries: BotMemoryMaintainer
 ): BotRunPort {
+  // All threads in one Host startup share the existing workspace probe.
+  const recoveryProbes = new WeakMap<AbortSignal, ReturnType<typeof workflowRunManager.createStartupRecoveryProbe>>()
+  // Feed only Team restores at the manager's existing capacity. A startup with many
+  // historical Teams must not overflow its bounded queue or occupy live callers' waiters.
+  const workerRestores = new AsyncSemaphore(MAX_COORDINATOR_ACTIVE_RESTORES)
   function projectThread(bot: BotDefinition, threadId: string) {
     const config = getHost().projectConfigForThread?.(threadId, bot.id)
     if (!config) return undefined
@@ -726,34 +732,34 @@ export function createLocalBotRunPort(
       return false
     },
     async recover(threadIds, signal, workflowThreads) {
-      const mayHaveWorkflow = workflowRunManager.createStartupRecoveryProbe()
-      for (const threadId of threadIds) {
-        if (signal.aborted) return
-        try {
-          if (workflowThreads.has(threadId)) await getHost().refreshWorkflows(threadId)
-          const thread = getThreadMetadataRow(threadId)
-          if (!thread) continue
-          const metadata = JSON.parse(thread.metadata || "{}") as Record<string, unknown>
-          if (typeof metadata.botId !== "string" || metadata.botHostId !== "local") continue
-          const mode = getAgentModeFromMetadata(metadata)
-          if (mode === "coordinator" && typeof metadata.workspacePath === "string")
-            await coordinatorWorkerManager.restoreWorkersForThread({
-              parentThreadId: threadId,
-              workspacePath: metadata.workspacePath,
-              mode: "active",
-              signal
-            })
-          const shouldCheck = mode === "coordinator" || isCoordinatorModeForcedByEnvironment() ||
-            workflowThreads.has(threadId) ||
-            (typeof metadata.workspacePath === "string" && await mayHaveWorkflow(metadata.workspacePath, threadId))
-          if (!signal.aborted && shouldCheck) pendingNotificationScheduler.requestCheck(threadId)
-        } catch (error) {
-          if (!signal.aborted)
-            console.warn("[Bots] Background recovery deferred", { threadId, error })
-        }
-        // Existing managers read durable receipts; yield between threads rather than scanning on startup's stack.
-        await new Promise<void>((resolve) => setImmediate(resolve))
+      if (signal.aborted) return
+      let probe = recoveryProbes.get(signal)
+      if (!probe) {
+        probe = workflowRunManager.createStartupRecoveryProbe()
+        recoveryProbes.set(signal, probe)
       }
+      const mayHaveWorkflow = probe
+      await Promise.all([...new Set(threadIds)].map(async threadId => {
+        if (workflowThreads.has(threadId)) await getHost().refreshWorkflows(threadId, { startup: true })
+        if (signal.aborted) return
+        const thread = getThreadMetadataRow(threadId)
+        if (!thread) return
+        const metadata = JSON.parse(thread.metadata || "{}") as Record<string, unknown>
+        if (typeof metadata.botId !== "string" || metadata.botHostId !== "local") return
+        const mode = getAgentModeFromMetadata(metadata)
+        const workspacePath = metadata.workspacePath
+        if (mode === "coordinator" && typeof workspacePath === "string")
+          await workerRestores.run(() => coordinatorWorkerManager.restoreWorkersForThread({
+            parentThreadId: threadId,
+            workspacePath,
+            mode: "active",
+            signal
+          }), signal)
+        const shouldCheck = mode === "coordinator" || isCoordinatorModeForcedByEnvironment() ||
+          workflowThreads.has(threadId) ||
+          (typeof workspacePath === "string" && await mayHaveWorkflow(workspacePath, threadId))
+        if (!signal.aborted && shouldCheck) pendingNotificationScheduler.requestCheck(threadId)
+      }))
     },
     onSettled(task, state, result, files, publicContribution) {
       if (

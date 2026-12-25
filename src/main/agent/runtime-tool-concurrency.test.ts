@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
@@ -62,9 +64,13 @@ function createHarness() {
     "DESIGN_CAPABILITY_TOOL_NAMES",
     `const {runAdmittedTool, ToolQueueBusy, userInputTools} = admission;
     const pendingWorkflowLaunchError = () => undefined;
-    ${compiled}\nreturn { create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency }`
+    ${compiled}\nreturn {
+      create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency,
+      clear: clearToolConcurrencyLocksForThread, withBotFileAccess, withToolFileWriteLock,
+      sizes: () => [toolConcurrencyLocks.size, taskConcurrencyLimiters.size]
+    }`
   )
-  const { create, classifyToolConcurrency } = load(
+  const gates = load(
     admission,
     ToolMessage,
     AsyncRWLock,
@@ -74,7 +80,13 @@ function createHarness() {
     { isActive: (queueId: string) => activeWorkflows.has(queueId) },
     DESIGN_CAPABILITY_TOOL_NAMES
   ) as {
-    create: (queueId: string) => ConcurrencyMiddleware
+    create: (queueId: string, monitors?: WeakSet<object>, options?: {
+      workflowThreadId?: string; botTaskRunId?: string
+    }) => ConcurrencyMiddleware
+    clear: (threadId: string) => void
+    sizes: () => [number, number]
+    withBotFileAccess: typeof import("./runtime").withBotFileAccess
+    withToolFileWriteLock: typeof import("./runtime").withToolFileWriteLock
     classifyToolConcurrency: (call: ToolRequest["toolCall"]) => string
   }
   function approvals(
@@ -103,7 +115,7 @@ function createHarness() {
     )(broker, pendingApprovals, { getAllWindows: () => windows }, admission.waitForToolApproval)
     return { broker, pendingApprovals, ask }
   }
-  return { create, activeWorkflows, classifyToolConcurrency, approvals }
+  return { ...gates, activeWorkflows, approvals }
 }
 
 it("classifies all read-only design capability tools as shared", () => {
@@ -111,6 +123,108 @@ it("classifies all read-only design capability tools as shared", () => {
   for (const name of DESIGN_CAPABILITY_TOOL_NAMES) {
     expect(classifyToolConcurrency(request(name).toolCall), name).toBe("shared")
   }
+})
+
+describe("runtime admission lifetimes", () => {
+  it("reclaims both pools after 1,000 temporary workspaces even with middleware retained", async () => {
+    const { create, sizes } = createHarness()
+    const root = mkdtempSync(join(tmpdir(), "runtime-gates-"))
+    const release = deferred<string>()
+    const pending: Promise<string>[] = []
+    try {
+      const retained = Array.from({ length: 1000 }, (_, i) => {
+        const workspace = join(root, String(i))
+        mkdirSync(workspace)
+        return create(`workspace:${workspace}`, undefined, i % 2 ? { botTaskRunId: `run-${i}` } : {})
+      })
+      expect(sizes()).toEqual([0, 0])
+      for (const gate of retained) {
+        pending.push(gate.wrapToolCall(request("execute"), () => release.promise))
+        pending.push(gate.wrapToolCall(request("task"), () => release.promise))
+      }
+      expect(sizes()).toEqual([1000, 1000])
+      release.resolve("done")
+      await Promise.all(pending)
+      expect(sizes()).toEqual([0, 0])
+      await retained[0].wrapToolCall(request("read_file"), async () => "again")
+      expect(sizes()).toEqual([0, 0])
+    } finally {
+      release.resolve("done")
+      await Promise.allSettled(pending)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("shares file admission across retained middleware, browser phases and thread deletion", async () => {
+    const { create, clear, sizes, withBotFileAccess, withToolFileWriteLock } = createHarness()
+    const retained = create("shared", undefined, { botTaskRunId: "old" })
+    await retained.wrapToolCall(request("execute"), async () => "done")
+    expect(sizes()).toEqual([0, 0])
+    const release = deferred()
+    const writer = withToolFileWriteLock("shared", () => release.promise)
+    const read = vi.fn(async () => "read")
+    const old = retained.wrapToolCall(request("read_file"), read)
+    clear("shared")
+    const browser = withBotFileAccess("shared", read, new AbortController().signal)
+    const fresh = create("shared", undefined, { botTaskRunId: "new" }).wrapToolCall(request("grep"), read)
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(read).not.toHaveBeenCalled()
+      expect(sizes()).toEqual([1, 0])
+    } finally {
+      release.resolve()
+      await Promise.all([writer, old, browser, fresh])
+    }
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(sizes()).toEqual([0, 0])
+  })
+
+  it("shares three slots across a Bot parent's graphs and grants a second parent its own three", async () => {
+    const { create, sizes } = createHarness()
+    const graph = (botTaskRunId: string) => create("workspace", undefined, {
+      workflowThreadId: "same-thread", botTaskRunId
+    })
+    const release = deferred<string>()
+    const start = vi.fn((_run: string) => release.promise)
+    const pending = ["first", "second"].flatMap(run => {
+      const parent = graph(run), child = graph(run), fallback = graph(run)
+      return [parent, parent, child, fallback].map(gate =>
+        gate.wrapToolCall(request("task"), () => start(run))
+      )
+    })
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(start.mock.calls).toEqual([
+        ["first"], ["first"], ["first"], ["second"], ["second"], ["second"]
+      ])
+      expect(sizes()).toEqual([0, 2])
+    } finally {
+      release.resolve("done")
+      await Promise.all(pending)
+    }
+    expect(start).toHaveBeenCalledTimes(8)
+    expect(sizes()).toEqual([0, 0])
+  })
+
+  it("keeps ordinary threads sharing a workspace on the same three slots through cleanup", async () => {
+    const { create, clear, sizes } = createHarness()
+    const release = deferred<string>()
+    const active = create("shared", undefined, { workflowThreadId: "first" })
+    const held = Array.from({ length: 3 }, () => active.wrapToolCall(request("task"), () => release.promise))
+    clear("shared")
+    const start = vi.fn(async () => "fourth")
+    const fourth = create("shared", undefined, { workflowThreadId: "other" }).wrapToolCall(request("task"), start)
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(start).not.toHaveBeenCalled()
+      expect(sizes()).toEqual([0, 1])
+    } finally {
+      release.resolve("done")
+      await Promise.all([...held, fourth])
+    }
+    expect(start).toHaveBeenCalledOnce()
+    expect(sizes()).toEqual([0, 0])
+  })
 })
 
 describe("graded tool concurrency cancellation", () => {
@@ -244,7 +358,7 @@ describe("graded tool concurrency cancellation", () => {
   it.each(["execute", "edit_file", "write_file", "workflow", "code_exec"] as const)(
     "yields %s during approval and reacquires before continuing",
     async (name) => {
-      const { create } = createHarness()
+      const { create, clear, sizes } = createHarness()
       const ready = deferred(), answer = deferred(), peer = deferred(), release = deferred()
       const mutation = vi.fn(async () => "done")
       const first = create("thread").wrapToolCall(request(name), async () => {
@@ -263,6 +377,8 @@ describe("graded tool concurrency cancellation", () => {
         return mutation()
       })
       await ready.promise
+      clear("thread")
+      expect(sizes()).toEqual([1, 0])
       const writer = create("thread").wrapToolCall(request("invoke_deferred_tool"), async () => "ok")
       const reader = create("thread").wrapToolCall(request("grep"), async () => "ok")
       expect(await Promise.all([writer, reader])).toEqual(["ok", "ok"])
@@ -278,6 +394,7 @@ describe("graded tool concurrency cancellation", () => {
       release.resolve()
       await other
       expect(await first).toBe("done")
+      expect(sizes()).toEqual([0, 0])
     }
   )
 
@@ -344,7 +461,7 @@ describe("graded tool concurrency cancellation", () => {
   })
 
   it.each(["read_file", "grep", "execute", "request_user_input"])("returns a %s queue receipt without starting stale work", async name => {
-    const { create } = createHarness()
+    const { create, sizes } = createHarness()
     const release = deferred()
     const held = create("thread").wrapToolCall(request("execute"), async () => {
       await release.promise
@@ -356,12 +473,14 @@ describe("graded tool concurrency cancellation", () => {
       const queued = create("thread").wrapToolCall(request(name), handler)
       await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS)
       expect(await queued).toMatchObject({ status: "error", tool_call_id: name, name })
+      expect(sizes()).toEqual([1, 0])
     } finally {
       release.resolve()
       await held
       vi.useRealTimers()
     }
     expect(handler).not.toHaveBeenCalled()
+    expect(sizes()).toEqual([0, 0])
   })
 
   it("lets a task child acquire its parent's queue without holding a parent read lock", async () => {
@@ -481,7 +600,7 @@ describe("graded tool concurrency cancellation", () => {
   })
 
   it("cancels a queued task before a subagent slot becomes available", async () => {
-    const { create } = createHarness()
+    const { create, sizes } = createHarness()
     const middleware = create("thread")
     const started = [deferred(), deferred(), deferred()]
     const release = deferred()
@@ -504,6 +623,7 @@ describe("graded tool concurrency cancellation", () => {
 
     release.resolve()
     await Promise.all(running)
+    expect(sizes()).toEqual([0, 0])
     await expect(
       create("thread").wrapToolCall(request("task"), async () => "new subagent")
     ).resolves.toBe("new subagent")
@@ -543,12 +663,13 @@ describe("graded tool concurrency cancellation", () => {
   )
 
   it("releases the lock when the tool handler fails", async () => {
-    const { create } = createHarness()
+    const { create, sizes } = createHarness()
     await expect(
       create("thread").wrapToolCall(request("execute"), async () => {
         throw new Error("execute failed")
       })
     ).rejects.toThrow("execute failed")
+    expect(sizes()).toEqual([0, 0])
     await expect(
       create("thread").wrapToolCall(request("read_file"), async () => "read works")
     ).resolves.toBe("read works")

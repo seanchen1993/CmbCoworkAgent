@@ -885,6 +885,26 @@ describe("Bot Feature managed retry choices in the originating Zhaohu group", ()
     })
   })
 
+  it("checks a Bot short-code command again when the managed decision can commit", async () => {
+    const { adapter, destination, handler } = await request(false)
+    const code = JSON.stringify(dependencies.enqueue.mock.calls[0]).match(/停止托管运行 ([A-F0-9]{6})/)![1]
+    let current = true
+    handler.mockImplementationOnce(async (_note, _input, context) => {
+      await Promise.resolve()
+      return context.isCurrent?.() === false
+        ? { applied: false, message: "连接失效" }
+        : { applied: true, message: "已处理" }
+    })
+    const submit = () => adapter.resolveCode({ ...destination, code, choice: "stop", isCurrent: () => current })
+    const pending = submit()
+    current = false
+    expect(await pending).toBe("连接失效")
+    expect(service.get("retry")?.status).toBe("pending")
+    current = true
+    expect(await submit()).toBe("已处理")
+    expect(service.get("retry")?.status).toBe("resolved")
+  })
+
   it("refuses another group and a revoked binding without consuming the pending native decision", async () => {
     const { adapter, destination, handler, revoke } = await request(true)
     expect(
@@ -1086,5 +1106,21 @@ describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
     )
     expect(await outcome).toBe("approved")
     expect(service.get(id)?.channel).toBe("desktop")
+  })
+
+  it("keeps the human gate open if the Bot command expires waiting for the feature lock", async () => {
+    const { adapter, destination, id, outcome, recordDecision } = await request(false)
+    const code = JSON.stringify(dependencies.enqueue.mock.calls[0]).match(/门禁批准 ([A-F0-9]{6})/)![1]
+    let current = true
+    const submit = () => adapter.resolveCode({ ...destination, code, decision: "approve", isCurrent: () => current })
+    const pending = submit()
+    current = false
+    await pending
+    expect(recordDecision).not.toHaveBeenCalled()
+    expect(service.get(id)?.status).toBe("pending")
+    current = true
+    await submit()
+    expect(await outcome).toBe("approved")
+    expect(recordDecision).toHaveBeenCalledOnce()
   })
 })

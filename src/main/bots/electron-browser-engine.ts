@@ -9,7 +9,7 @@ import { captureFullPagePng, captureWebPage } from "../browser/core/capture-web-
 import { readWpsDocumentText } from "../browser/core/wps-document"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { waitForAbort } from "../utils/wait-for-abort"
-import { BOT_SCREENSHOT_TIMEOUT_MS, type BotBrowserEngine, type BotBrowserToolbarAction } from "./browser-engine"
+import { BOT_PAGE_CREATION_TIMEOUT_MS, BOT_SCREENSHOT_TIMEOUT_MS, type BotBrowserEngine, type BotBrowserToolbarAction } from "./browser-engine"
 import { BotBrowserWindow } from "./browser-host-window"
 import { connectBotBrowserProfile } from "./browser-profile"
 import { showBotBrowserWindow } from "./browser-window-focus"
@@ -51,8 +51,20 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
     }))
   let profileSession: Electron.Session | undefined
 
+  // A detached service waiter alone cannot release the native singleton.
+  // Dispose late CDP connections/subscriptions without touching a newer host.
+  const startup = new AbortController()
+  const timeout = setTimeout(() => startup.abort(new Error("Bot 浏览器启动超时")), BOT_PAGE_CREATION_TIMEOUT_MS)
+  const starting = async <T>(work: Promise<T>, dispose?: (result: T) => void | Promise<void>): Promise<T> => {
+    try {
+      return await waitForAbort(work, startup.signal)
+    } catch (error) {
+      if (startup.signal.aborted && dispose) void work.then(dispose).catch(() => {})
+      throw error
+    }
+  }
   try {
-    const directory = await prepareBotBrowserDirectory(profile, app.getPath("sessionData"))
+    const directory = await starting(prepareBotBrowserDirectory(profile, app.getPath("sessionData")))
     const storage = session.fromPath(directory)
     profileSession = storage
     storage.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
@@ -116,8 +128,11 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       },
       true
     )
-    const { chromium } = await import("playwright")
-    browser = await chromium.connectOverCDP(scope.connect(), { isLocal: true, timeout: 15_000 })
+    const { chromium } = await starting(import("playwright"))
+    browser = await starting(
+      chromium.connectOverCDP(scope.connect(), { isLocal: true, timeout: 15_000 }),
+      late => late.close()
+    )
     const context = browser.contexts()[0]
     if (!context) throw new Error("Bot 浏览器上下文不可用")
     const native = (page: Page, signal?: AbortSignal) => {
@@ -190,7 +205,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
       }
     )
     listening = true
-    disconnectProfile = await connectBotBrowserProfile(context).catch(() => undefined)
+    disconnectProfile = await starting(connectBotBrowserProfile(context).catch(() => undefined), dispose => dispose?.())
     const captures = new WeakMap<Page, {
       queue: AsyncKeyedLock
       last?: { format: string; promise: Promise<Buffer> }
@@ -198,6 +213,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
     return {
       context,
       close,
+      managesNewTabs: true,
       createPage: () => context.newPage(),
       async isContentPage(page) {
         return (
@@ -308,5 +324,7 @@ export async function startElectronBotBrowser(profile: string): Promise<BotBrows
   } catch (error) {
     await close()
     throw error
+  } finally {
+    clearTimeout(timeout)
   }
 }
