@@ -38,6 +38,25 @@ export type DraftRequirementAction = {
   expanded?: boolean
 }
 
+function ResetMenuItem({ available, icon: Icon, label, hint, onSelect }: {
+  available: boolean
+  icon: LucideIcon
+  label: string
+  hint: string
+  onSelect: () => void
+}): React.JSX.Element {
+  const [hintOpen, setHintOpen] = useState(false)
+  const item = <DropdownMenuItem disabled={!available} onSelect={onSelect}><Icon />{label}</DropdownMenuItem>
+  if (available) return item
+  return <Popover open={hintOpen} onOpenChange={setHintOpen}>
+    <PopoverAnchor asChild>
+      <div className="rounded-sm hover:bg-background-interactive/30"
+        onMouseEnter={() => setHintOpen(true)} onMouseLeave={() => setHintOpen(false)}>{item}</div>
+    </PopoverAnchor>
+    <PopoverContent side="left" className="w-auto text-xs">{hint}</PopoverContent>
+  </Popover>
+}
+
 export function DraftRequirementMoreActions({ requirement, manifest, refreshing, canRefresh, onRefresh, onResetDevelopment, onResetDesign, actions = [] }: {
   requirement: RequirementRecord
   manifest: RequirementPrdManifest | null
@@ -77,12 +96,10 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
           <RefreshCw className={cn(refreshing && "animate-spin")} />刷新状态
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={!available.development} onSelect={() => setResetKind("development")}>
-          <RotateCcw />重置开发
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!available.design} onSelect={() => setResetKind("design")}>
-          <Palette />重置设计
-        </DropdownMenuItem>
+        <ResetMenuItem available={available.development} icon={RotateCcw} label="重置开发"
+          hint="当前没有可重置的开发会话" onSelect={() => setResetKind("development")} />
+        <ResetMenuItem available={available.design} icon={Palette} label="重置设计"
+          hint="当前没有可重置的设计会话" onSelect={() => setResetKind("design")} />
         <DropdownMenuSeparator />
         <Popover open={groupHintOpen} onOpenChange={setGroupHintOpen}>
           <PopoverAnchor asChild>
