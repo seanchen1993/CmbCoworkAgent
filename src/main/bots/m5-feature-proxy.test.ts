@@ -428,6 +428,21 @@ describe("M5 特性代理卡直连原生项目模式 + 全量卡点 UI 直通", 
     expect(store.recentTasks()).toEqual([])
   })
 
+  it.each(["start", "manage"])("%s 托管使用指定的已有会话，不取最近会话", async mode => {
+    const { host, draft } = await createFixture()
+    const card = draft("feat-1")
+    registerNativeThread("chosen", "proj-1", "feat-1", { updatedAt: 100 })
+    registerNativeThread("latest", "proj-1", "feat-1", { updatedAt: 200 })
+    if (mode === "start") {
+      await host.startWork({ ...op(card, mode), featureStart: { mode: "manage", threadId: "chosen" } })
+    } else {
+      await host.controlFeatureWork({ ...op(card, mode), action: "manage", threadId: "chosen" })
+    }
+    expect(io.startManagedRun).toHaveBeenCalledWith(
+      expect.objectContaining({ existingThreadId: "chosen" }), expect.any(Object)
+    )
+  })
+
   it("commentBoardWork 不创建 Bot 子会话：托管中锁定纠偏、非托管支持切换/新建带 slashSkill 原生会话", async () => {
     const { host, store, draft } = await createFixture()
     const card = draft("feat-1")

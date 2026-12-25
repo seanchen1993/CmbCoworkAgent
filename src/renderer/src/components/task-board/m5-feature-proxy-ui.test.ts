@@ -11,8 +11,7 @@ import type {
 } from "../../../../shared/bots/work"
 import {
   NEW_FEATURE_SESSION_TARGET,
-  resolveDefaultFeatureTargetThreadId,
-  resolveEffectiveFeatureTarget,
+  resolveFeatureTarget,
   resolveFeatureOpenThreadId
 } from "./board-actions"
 import { boardWork } from "./board-test-fixture"
@@ -130,45 +129,28 @@ afterEach(() => {
 })
 
 describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
-  it("特性卡隐藏定时计划；未配置招乎时仅展示两个 Tab，已配置招乎时第 3 Tab 为「同步设置」", () => {
-    const featureWork = boardWork({
-      projectId: "proj-1",
-      featureSlug: "feat-auth",
-      taskOriginKind: "feature",
-      threadInitialized: false,
-      boardStatus: "todo"
-    })
-
-    // 未配置招乎：隐藏第 3 Tab，且即使传入 initialTab="schedule" 也不渲染 TaskWakeupSection
-    const noImHtml = renderToStaticMarkup(createElement(TaskDetailContent, {
+  it("特性卡只有一页，隐藏默认跟进要求，配置招乎时在更多菜单控制结果推送", () => {
+    const render = () => renderToStaticMarkup(createElement(TaskDetailContent, {
       client,
-      work: featureWork,
+      work: boardWork({
+        projectId: "proj-1", featureSlug: "feat-auth", taskOriginKind: "feature",
+        goal: "追踪该特性的进展。", threadInitialized: false, boardStatus: "todo"
+      }),
       initialTab: "schedule",
       onChanged: vi.fn(),
       onOpenWorkThread: vi.fn()
     }))
-    expect(noImHtml).toContain("概览")
-    expect(noImHtml).toContain("进展与讨论")
-    expect(noImHtml).not.toContain("定时与同步")
-    expect(noImHtml).not.toContain("同步设置")
-    expect(noImHtml).not.toContain('aria-label="定时计划"')
-
-    // 已配置招乎：第 3 Tab 标题为「同步设置」，仅展示招乎同步开关，不渲染定时计划
+    const noImHtml = render()
+    expect(noImHtml).not.toMatch(/role="tablist"|进展与讨论|同步设置|定时计划|追踪该特性的进展|关联特性/)
+    expect(noImHtml).toContain("编辑跟进要求")
+    expect(noImHtml).not.toContain("推送执行结果到招乎")
     mocks.projectConfig = configuredProject
-    const withImHtml = renderToStaticMarkup(createElement(TaskDetailContent, {
-      client,
-      work: featureWork,
-      initialTab: "schedule",
-      onChanged: vi.fn(),
-      onOpenWorkThread: vi.fn()
-    }))
-    expect(withImHtml).toContain("同步设置")
-    expect(withImHtml).not.toContain("定时与同步")
-    expect(withImHtml).toContain("同步进展到招乎")
-    expect(withImHtml).not.toContain('aria-label="定时计划"')
+    const withImHtml = render()
+    expect(withImHtml).toContain("推送执行结果到招乎")
+    expect(withImHtml).not.toMatch(/role="tablist"|定时计划/)
   })
 
-  it("特性卡顶栏为「当前项目会话」，行动区覆盖 todo 开始托管/模型/单会话与 in_progress 停止托管/停止本轮/继续托管", () => {
+  it("特性卡用标题旁的入口打开特性，运行状态决定托管和会话操作", () => {
     const render = (
       overrides: Parameters<typeof boardWork>[0],
       detail?: BotWorkFeatureSnapshot
@@ -188,7 +170,6 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       }))
     }
 
-    // todo 且无原生会话：顶栏禁用「当前项目会话」并提示「启动后可查看」，行动区默认「开始托管」+ 模型与单会话选项
     const todoHtml = render({ boardStatus: "todo" }, {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -196,10 +177,9 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       attentions: [],
       sessions: []
     })
-    expect(todoHtml).toContain("当前项目会话")
-    expect(todoHtml).not.toContain("完整对话")
-    expect(todoHtml).toContain('title="启动后可查看"')
-    expect(todoHtml).toMatch(/<button[^>]*disabled=""[^>]*>[^]*?当前项目会话<\/button>/)
+    expect(todoHtml).not.toMatch(/当前项目会话|完整对话/)
+    expect(todoHtml).toContain('aria-label="在项目模式中打开"')
+    expect(todoHtml).toContain("发送消息并新建当前阶段会话")
     expect(todoHtml).toContain("开始托管")
     expect(todoHtml).toContain("默认模型")
     expect(todoHtml).toContain("Pro 模型")
@@ -216,16 +196,16 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       expect(session).not.toMatch(/开始托管|继续托管/)
     }
     const done = render({ boardStatus: "done" }, {
-      projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], featureStatus: "done"
+      projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], sessions: [], featureStatus: "done"
     })
     expect(done).toContain("继续托管")
     expect(done).toContain("单开当前阶段会话")
-    expect(done).toContain("发送补充说明或纠偏指令到目标项目会话")
+    expect(done).toContain("发送消息并新建当前阶段会话")
     const archived = render({ boardStatus: "done" }, {
       projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], featureStatus: "archived"
     })
-    expect(archived).not.toMatch(/开始托管|继续托管|单开当前阶段会话|发送补充说明/)
-    // in_progress 托管运行中：主按钮「停止托管」，顶栏「当前项目会话」启用
+    expect(archived).not.toMatch(/开始托管|继续托管|单开当前阶段会话|评论或补充指令/)
+    // in_progress 托管运行中：主按钮「停止托管」
     const managedHtml = render({ boardStatus: "in_progress" }, {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -237,7 +217,7 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(managedHtml).toContain("停止托管")
     expect(managedHtml).not.toContain("停止本轮")
     expect(managedHtml).not.toContain("删除")
-    expect(managedHtml).not.toMatch(/<button[^>]*disabled=""[^>]*>[^]*?当前项目会话<\/button>/)
+    expect(managedHtml).not.toContain("当前项目会话")
 
     // in_progress 单原生会话运行中：主按钮「停止本轮」
     const singleRunningHtml = render({ boardStatus: "in_progress" }, {
@@ -265,37 +245,27 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(idleHtml).toContain("单开当前阶段会话")
   })
 
-  it("极简多会话列表默认仅展 3 条并折叠其余，底部 1 行发往目标选择器遵守默认优先级与托管锁定", () => {
-    // 优先级辅助函数验证
-    expect(resolveDefaultFeatureTargetThreadId({ managedRun: null, sessions: [] })).toBe(NEW_FEATURE_SESSION_TARGET)
-    expect(resolveDefaultFeatureTargetThreadId({
-      managedRun: null,
-      sessions: [
-        { threadId: "s-idle", title: "最新空闲", phase: "idle" },
-        { threadId: "s-question", title: "待答会话", phase: "question" }
-      ]
-    })).toBe("s-question")
-    expect(resolveDefaultFeatureTargetThreadId({
-      managedRun: null,
-      sessions: [
-        { threadId: "s-1", title: "最新", phase: "idle" },
-        { threadId: "s-2", title: "较早", phase: "idle" }
-      ]
-    })).toBe("s-1")
-    expect(resolveEffectiveFeatureTarget({
-      managedRun: { runId: "run-1", status: "running", currentThreadId: "s-managed" },
-      sessions: [
-        { threadId: "s-1", title: "普通会话", phase: "idle" },
-        { threadId: "s-managed", title: "托管会话", phase: "running" }
-      ]
-    }, "s-1")).toEqual({ targetThreadId: "s-managed", locked: true })
-    expect(resolveFeatureOpenThreadId({
-      managedRun: null,
-      sessions: sampleSessions,
-      attentions: []
-    })).toBe("ft-2")
+  it("未读取会话时不能新建，多条空闲会话必须明确选择，托管期间锁定目标", () => {
+    const sessions = sampleSessions.filter(session => session.phase === "idle")
+    expect(resolveFeatureTarget({})).toBeUndefined()
+    expect(resolveFeatureTarget({ sessions: [] })).toBe(NEW_FEATURE_SESSION_TARGET)
+    expect(resolveFeatureTarget({ sessions: [sessions[0]] })).toBe("ft-1")
+    expect(resolveFeatureTarget({ sessions })).toBeUndefined()
+    expect(resolveFeatureTarget({ sessions }, "ft-3")).toBe("ft-3")
+    expect(resolveFeatureTarget({ sessions }, "removed")).toBeUndefined()
+    expect(resolveFeatureTarget({ sessions }, NEW_FEATURE_SESSION_TARGET)).toBe(NEW_FEATURE_SESSION_TARGET)
+    expect(resolveFeatureTarget({ sessions: sampleSessions })).toBe("ft-2")
+    expect(resolveFeatureTarget({
+      managedRun: { runId: "run-1", status: "running", currentThreadId: "ft-2" },
+      sessions: sampleSessions
+    }, "ft-1")).toBe("ft-2")
+    expect(resolveFeatureTarget({
+      managedRun: { runId: "run-1", status: "running" }, sessions
+    }, "ft-1")).toBeUndefined()
+    expect(resolveFeatureOpenThreadId({ managedRun: null, sessions: sampleSessions, attentions: [] })).toBe("ft-2")
+  })
 
-    // 非托管状态：5 条会话默认仅展示前 3 条 + 「展开其余 2 条会话」，底部下拉列出全部会话 + 「＋ 新建当前阶段会话」
+  it("只显示一份会话列表，选中和打开分开，托管期间其他会话只能查看", () => {
     mocks.featureDetail = {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -319,13 +289,12 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(unlockedHtml).toContain("需求拆解会话")
     expect(unlockedHtml).toContain("方案设计会话")
     expect(unlockedHtml).toContain("核心编码会话")
-    expect(unlockedHtml).not.toContain("发消息到此会话：回归测试会话")
-    expect(unlockedHtml).toContain("展开其余 2 条会话")
-    expect(unlockedHtml).toContain('aria-label="选择发送目标会话"')
-    expect(unlockedHtml).toContain("＋ 新建当前阶段会话")
-    expect(unlockedHtml).toContain('value="ft-2" selected=""')
+    expect(unlockedHtml).toContain("回归测试会话")
+    expect(unlockedHtml).toContain('aria-label="打开项目会话：上线检查会话"')
+    expect(unlockedHtml).not.toMatch(/发消息到此会话|选择发送目标会话|<select/)
+    expect(unlockedHtml).toContain("新建会话")
+    expect(unlockedHtml.match(/aria-pressed="true"/g)).toHaveLength(1)
 
-    // 托管运行中：底部锁定提示，非托管会话的切换目标按钮禁用
     mocks.featureDetail = {
       projectId: "proj-1",
       slug: "feat-auth",
@@ -346,7 +315,8 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       onChanged: vi.fn(),
       onOpenWorkThread: vi.fn()
     }))
-    expect(lockedHtml).toContain("当前托管会话（托管中 · 仅可纠偏本会话）")
+    expect(lockedHtml).not.toContain("新建会话")
+    expect(lockedHtml).toContain('aria-label="打开项目会话：需求拆解会话"')
     expect(lockedHtml).not.toContain('aria-label="选择发送目标会话"')
     expect(lockedHtml).toContain('title="托管运行中不可切换会话"')
   })
@@ -465,13 +435,19 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(inboxHtml).toContain('data-board-primary-action="biz-retry"')
   })
 
-  it("特性卡进入「进展与讨论」Tab 不报读取会话失败，展示原生会话列表与纠偏提示", () => {
+  it("同名会话显示时间和上次托管，状态和重试操作不重复", () => {
     mocks.featureDetail = {
       projectId: "proj-1",
       slug: "feat-auth",
       updatedAt: 100,
-      attentions: [],
-      sessions: sampleSessions.slice(0, 2)
+      stageName: "开发",
+      stageStatus: "进行中",
+      featureStatus: "in_progress",
+      attentions: [{ kind: "failed", label: "托管失败" }],
+      managedRun: { runId: "run", status: "failed", currentThreadId: "ft-1" },
+      sessions: ["ft-1", "ft-2"].map((threadId, index) => ({
+        threadId, title: "autodev-specs·行为规格", phase: "idle", updatedAt: 1000 + index * 60000
+      }))
     }
     const discussionHtml = renderToStaticMarkup(createElement(TaskDetailContent, {
       client,
@@ -487,8 +463,12 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
       onOpenWorkThread: vi.fn()
     }))
     expect(discussionHtml).not.toContain("无法读取任务进展")
-    expect(discussionHtml).toContain("特性卡直连项目模式原生会话执行")
-    expect(discussionHtml).toContain("需求拆解会话")
-    expect(discussionHtml).toContain("方案设计会话")
+    expect(discussionHtml).not.toMatch(/进展与讨论|继续托管|重新托管|原生会话动态/)
+    expect(discussionHtml.match(/进行中/g)).toHaveLength(1)
+    expect(discussionHtml.match(/重试托管/g)).toHaveLength(1)
+    expect(discussionHtml.match(/>行为规格</g)).toHaveLength(2)
+    expect(discussionHtml).toContain("上次托管")
+    expect(discussionHtml).toContain("01-01 08:01")
+    expect(discussionHtml).toContain("请先选择项目会话")
   })
 })

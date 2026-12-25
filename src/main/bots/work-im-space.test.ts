@@ -230,6 +230,22 @@ describe("M4 project Zhaohu channels", () => {
     expect(pushes()).toEqual([{ work_id: active.id, binding_id: f.scopeId(replacement.id), milestone: "done" }])
   })
 
+  it("关闭特性结果推送后仍同步看板完成状态，其他特性的结果推送不受影响", async () => {
+    const f = fixture()
+    await f.prepare()
+    await f.bind("alpha", "项目群", "results")
+    const muted = f.store.ensureFeatureWork("alpha", "muted", "关闭结果推送")
+    const enabled = f.store.ensureFeatureWork("alpha", "enabled", "默认推送")
+    f.store.updateBoardMetadata(muted, { syncToGroup: false })
+    for (const slug of ["muted", "enabled"]) {
+      f.host.syncFeatureProgress("alpha", slug, "in_progress")
+      f.host.syncFeatureProgress("alpha", slug, "done")
+    }
+    expect(f.get(muted).boardStatus).toBe("done")
+    expect(f.database.prepare("SELECT work_id,milestone FROM bot_work_im_pushes").all())
+      .toEqual([{ work_id: enabled.id, milestone: "done" }])
+  })
+
   it("项目群换绑和解绑不改变运行中或等待回答的特性会话", async () => {
     const f = fixture()
     await f.prepare()

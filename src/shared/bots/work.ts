@@ -355,6 +355,7 @@ export interface BotBoardWorkOperation {
 }
 export type BotBoardFeatureStartOption = {
   mode: "manage" | "session"
+  threadId?: string
   modelSelection?: ManagedRunModelSelection
   message?: string
 }

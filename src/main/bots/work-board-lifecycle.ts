@@ -57,6 +57,7 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
 const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
 const featureStartSchema = z.object({
   mode: z.enum(["manage", "session"]),
+  threadId: identifier.optional(),
   modelSelection: modelSelectionSchema.optional(),
   message: z.string().trim().min(1).max(30000).optional()
 }).strict()
