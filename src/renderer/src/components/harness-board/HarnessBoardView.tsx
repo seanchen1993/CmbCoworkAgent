@@ -2746,7 +2746,7 @@ function ProjectEditDialog({
   error,
   verification,
   onOpenChange,
-  onChange,
+  onChange: onFormChange,
   onInstallPlugin,
   onOpenSystemConstraints,
   onSubmit
@@ -2763,9 +2763,16 @@ function ProjectEditDialog({
   onChange: (form: HarnessProjectMetadataUpdateInput) => void
   onInstallPlugin: (adapter: HarnessAdapterRegistryItem) => void | Promise<void>
   onOpenSystemConstraints: () => void
-  onSubmit: () => void
+  onSubmit: (botId: string, onlyBindingBot: boolean) => void
 }): React.JSX.Element {
   const [dialogPortalContainer, setDialogPortalContainer] = useState<HTMLDivElement | null>(null)
+  const [botId, setBotId] = useState("")
+  const [metadataEdited, setMetadataEdited] = useState(false)
+  const onlyBindingBot = !!botId && !metadataEdited
+  const onChange = (next: HarnessProjectMetadataUpdateInput) => {
+    setMetadataEdited(true)
+    onFormChange(next)
+  }
   const projectCodeError = getHarnessNameError("项目编号", form.projectCode)
   const projectNameLengthError = getTextLengthError("项目名称", form.name, PROJECT_NAME_MAX_CHARS)
   const projectCodeLengthError = getTextLengthError(
@@ -2931,8 +2938,8 @@ function ProjectEditDialog({
               />
             </section>
 
-            {project && <ProjectBotBindingSection key={project.projectId} client={window.api.bots}
-              mode="edit" projectId={project.projectId} projectName={project.name} disabled={saving}
+            {project && <ProjectBotBindingSection client={window.api.bots}
+              mode="edit" projectId={project.projectId} defaultBotId={botId} onChange={setBotId} disabled={saving}
               portalContainer={dialogPortalContainer} variant="harness-card" />}
 
             {error && (
@@ -2947,14 +2954,13 @@ function ProjectEditDialog({
             取消
           </Button>
           <Button
-            onClick={onSubmit}
-            disabled={
-              saving ||
+            onClick={() => onSubmit(botId, onlyBindingBot)}
+            disabled={saving || (!onlyBindingBot && (
               verification.pending ||
               metadataRequiredMissing(form) ||
               metadataNameInvalid(form) ||
               metadataLengthInvalid(form)
-            }
+            ))}
             className="gap-2"
           >
             {saving ? <Loader2 className="size-4 animate-spin" /> : <Pencil className="size-4" />}
@@ -9693,33 +9699,52 @@ export function HarnessBoardView({
     [confirmingProjectAction, deletingProjectId]
   )
 
-  const handleSubmitEdit = async (): Promise<void> => {
-    if (!editingProject || savingEdit || editProjectVerification.pending) return
+  const handleSubmitEdit = async (botId: string, onlyBindingBot: boolean): Promise<void> => {
+    if (!editingProject || savingEdit || (!onlyBindingBot && editProjectVerification.pending)) return
     setEditError(null)
-    if (metadataRequiredMissing(editForm)) {
-      setEditError("所有字段均为必填")
-      return
-    }
-    const nameError = getProjectMetadataNameError(editForm)
-    if (nameError) {
-      setEditError(nameError)
-      return
-    }
-
-    if (editForm.adapterId !== editingProject.harnessAdapter.id) {
-      const selectedAdapter = findSelectedAdapter(projectDialogAdapterRegistry, editForm.adapterId)
-      if (!selectedAdapter?.boardCompatibility.compatible) {
-        setEditError("请选择已安装且可用的插件")
+    if (!onlyBindingBot) {
+      if (metadataRequiredMissing(editForm)) {
+        setEditError("所有字段均为必填")
         return
+      }
+      const nameError = getProjectMetadataNameError(editForm)
+      if (nameError) {
+        setEditError(nameError)
+        return
+      }
+
+      if (editForm.adapterId !== editingProject.harnessAdapter.id) {
+        const selectedAdapter = findSelectedAdapter(projectDialogAdapterRegistry, editForm.adapterId)
+        if (!selectedAdapter?.boardCompatibility.compatible) {
+          setEditError("请选择已安装且可用的插件")
+          return
+        }
       }
     }
 
     setSavingEdit(true)
     try {
-      await window.api.harnessBoard.updateProject(editingProject.projectId, editForm)
       const projectId = editingProject.projectId
-      setEditingProject(null)
-      closeProjectDialogAdapterSession()
+      if (!onlyBindingBot) await window.api.harnessBoard.updateProject(projectId, editForm)
+      let bindingFailed = false
+      if (botId) {
+        try {
+          const config = window.api.bots.projectConfig
+          if (!config) throw new Error("当前 Bot 服务不可用")
+          const existing = await config.get(projectId)
+          if (!existing) await config.set(projectId, botId)
+          else if (existing.defaultBotId !== botId) throw new Error("该项目已绑定其他负责 Bot")
+        } catch (cause) {
+          const prefix = onlyBindingBot ? "" : "项目信息已保存。"
+          setEditError(`${prefix}绑定负责 Bot 失败：${botErrorMessage(cause)}`)
+          if (onlyBindingBot) return
+          bindingFailed = true
+        }
+      }
+      if (!bindingFailed) {
+        setEditingProject(null)
+        closeProjectDialogAdapterSession()
+      }
       invalidateHarnessProjectDetails([projectId])
       const nextDetails = { ...detailsByProjectIdRef.current }
       delete nextDetails[projectId]
@@ -11796,6 +11821,7 @@ export function HarnessBoardView({
           onSubmit={handleSubmitFeatureDialog}
         />
         <ProjectEditDialog
+          key={editingProject?.projectId}
           project={editingProject}
           saving={savingEdit}
           form={editForm}
@@ -11808,7 +11834,7 @@ export function HarnessBoardView({
           onChange={setEditForm}
           onInstallPlugin={handleInstallMarketPlugin}
           onOpenSystemConstraints={handleOpenSystemConstraints}
-          onSubmit={() => void handleSubmitEdit()}
+          onSubmit={handleSubmitEdit}
         />
         <KnowledgeDialog
           open={knowledgeDialogOpen}
@@ -12224,6 +12250,7 @@ export function HarnessBoardView({
       {projectImFlow && <CreatedProjectImDialogs client={window.api.bots} flow={projectImFlow}
         onClose={() => setProjectImFlow(undefined)} />}
       <ProjectEditDialog
+        key={editingProject?.projectId}
         project={editingProject}
         saving={savingEdit}
         form={editForm}
@@ -12236,7 +12263,7 @@ export function HarnessBoardView({
         onChange={setEditForm}
         onInstallPlugin={handleInstallMarketPlugin}
         onOpenSystemConstraints={handleOpenSystemConstraints}
-        onSubmit={() => void handleSubmitEdit()}
+        onSubmit={handleSubmitEdit}
       />
       <ProjectActionConfirmDialog
         action={pendingProjectAction}

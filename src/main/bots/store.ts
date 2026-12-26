@@ -2806,7 +2806,7 @@ export class BotStore {
   boardPageRows(
     scope: { kind: "active" | "history" | "project" | "unassigned" | "running" | "attention";
       projectIds: readonly string[]; projectId?: string; runningIds: readonly string[];
-      approvalIds?: readonly string[]; projectPrefixes?: ReadonlyMap<string, string>; hideChatOrigin?: boolean },
+      approvalIds?: readonly string[]; projectPrefixes?: ReadonlyMap<string, string> },
     statuses: readonly BotWorkBoardStatus[], limit: number, search = "", before?: [number, number]
   ): Array<{ summary: BotBoardWorkSummary; ordinal: number }> {
     const { sql, args } = this.boardScope(scope)
@@ -2815,7 +2815,6 @@ export class BotStore {
         (SELECT value FROM json_each(?) WHERE key=w.entity_id),'PROJ') END)||'-'||w.ordinal),lower(?))>0)` : ""
     const rows = this.rows(`WITH page AS MATERIALIZED (SELECT w.* FROM bot_work_items w
       WHERE ${VISIBLE_BOARD_WORK} AND w.board_status IN (${statuses.map(() => "?").join(",")}) AND ${sql}
-      ${scope.hideChatOrigin ? `AND ${BOARD_TASK_ORIGIN}!='chat'` : ""}
       ${searchFilter}
       ${before ? "AND (w.updated_at,w.ordinal)<(?,?)" : ""}
       ORDER BY w.updated_at DESC,w.ordinal DESC LIMIT ?)

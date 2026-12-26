@@ -10,6 +10,7 @@ import { botErrorMessage } from "@/lib/bot-error-message"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardScope, BotBoardWorkSummary, BotWorkBoardStatus } from "../../../../shared/bots/work"
 import { ACTIVE_BOARD_COLUMNS, BOARD_COLUMNS, BOARD_LABELS, boardStatusTargets } from "./board-format"
+import { useBotViewStore } from "../bots/view-store"
 import { TaskCard } from "./TaskCard"
 import {
   boardCreationState,
@@ -44,7 +45,10 @@ export function ProjectTaskBoard({
   hideViewSettings?: boolean
 }) {
   const [localPreferences, setLocalPreferences] = useState(preferences)
-  const { search, hideChatOrigin, selectedWorkId, showClosedColumns = false } = onPreferencesChange ? preferences : localPreferences
+  const showClosedColumns = useBotViewStore(state => Boolean(state.hosts[client.hostId]?.showClosedBoardColumns))
+  const setShowClosedColumns = (checked: boolean) =>
+    useBotViewStore.getState().update(client.hostId, { showClosedBoardColumns: checked })
+  const { search, selectedWorkId } = onPreferencesChange ? preferences : localPreferences
   const update = (patch: Partial<BoardPreferences>) => {
     if (onPreferencesChange) onPreferencesChange(patch)
     else setLocalPreferences(current => ({ ...current, ...patch }))
@@ -57,8 +61,8 @@ export function ProjectTaskBoard({
     const timer = setTimeout(() => setSettledSearch(search), search.trim() ? 250 : 0)
     return () => clearTimeout(timer)
   }, [search])
-  const query = useTaskBoard(client, scope, projectId, search.trim() ? settledSearch : "", hideChatOrigin, selectedWorkId)
-  const { page, error, loadMore, loadingMore, filtersPending, appliedHideChatOrigin, detail } = query
+  const query = useTaskBoard(client, scope, projectId, search.trim() ? settledSearch : "", selectedWorkId)
+  const { page, error, loadMore, loadingMore, filtersPending, detail } = query
   const [creating, setCreating] = useState(false)
   const [showAged, setShowAged] = useState(false)
   const [batching, setBatching] = useState(false)
@@ -193,13 +197,9 @@ export function ProjectTaskBoard({
           <Input className="h-9 pl-8" aria-label="搜索任务" placeholder="搜索任务" value={search} maxLength={160}
             onChange={event => update({ search: event.target.value })} />
         </div>
-        <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
-          <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
-          隐藏聊天交办
-        </label>
         {embedded ? (
           <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
-            <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+            <Switch checked={showClosedColumns} onCheckedChange={setShowClosedColumns} />
             显示已完成和已取消的任务
           </label>
         ) : !hideViewSettings && (
@@ -216,7 +216,7 @@ export function ProjectTaskBoard({
                   显示已完成/已取消任务
                   {closedCount > 0 && <span className="ml-1 tabular-nums text-muted-foreground">({closedCount}{closedHasMore ? "+" : ""})</span>}
                 </span>
-                <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+                <Switch checked={showClosedColumns} onCheckedChange={setShowClosedColumns} />
               </label>
             </PopoverContent>
           </Popover>
@@ -226,10 +226,14 @@ export function ProjectTaskBoard({
         </Button>
       </div>
       {creation === "bind" && projectId && onRequestBindBot && (
-        <div className="mx-4 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border bg-muted/25 p-3">
+        <div className="mx-4 mb-3 flex items-center gap-2 text-sm text-muted-foreground">
           <Bot aria-hidden="true" className="size-5 text-muted-foreground" />
-          <p className="flex-1 text-sm">先选一个负责 Bot，即可创建项目任务。</p>
-          <Button size="sm" variant="outline" onClick={() => onRequestBindBot(projectId)}>绑定负责 Bot</Button>
+          <p>
+            请先绑定
+            <button type="button" className="ml-1 cursor-pointer font-medium text-foreground underline underline-offset-4 hover:text-primary"
+              onClick={() => onRequestBindBot(projectId)}>负责 Bot</button>
+            ，再创建项目任务。
+          </p>
         </div>
       )}
       {config.error && <div role="alert" className="flex items-center gap-2 px-4 pt-3 text-sm text-destructive">
@@ -245,7 +249,7 @@ export function ProjectTaskBoard({
           const items = hiddenDeletedIds.size
             ? (column?.items ?? []).filter(item => !hiddenDeletedIds.has(item.id))
             : (column?.items ?? [])
-          const { visible, aged } = splitBoardColumn(items, appliedHideChatOrigin)
+          const { visible, aged } = splitBoardColumn(items)
           const acceptsDrag = dragged !== null && boardStatusTargets(dragged).includes(status)
           return (
             <section key={status} aria-label={BOARD_LABELS[status]}

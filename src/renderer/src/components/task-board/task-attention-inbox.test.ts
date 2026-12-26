@@ -65,8 +65,7 @@ vi.mock("./use-task-board", async importOriginal => {
       loadMore: vi.fn(),
       loadingMore: null,
       filtersPending: false,
-      detail: { value: undefined, refresh: vi.fn() },
-      appliedHideChatOrigin: false
+      detail: { value: undefined, refresh: vi.fn() }
     }),
     useBoardWork: (_client: unknown, workId: string | null) => ({
       value: workId && mocks.detailWork?.id === workId ? mocks.detailWork : undefined,

@@ -55,7 +55,7 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
       if (intent === navigation.current) toast.error("无法打开项目任务，请刷新后重试。")
     }
   }
-  const tabClass = "h-12 min-w-0 gap-1.5 rounded-none border-b-2 border-transparent px-0 text-muted-foreground data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none"
+  const tabClass = "h-12 min-w-0 gap-1.5 rounded-none border-b-2 border-transparent px-0 text-muted-foreground transition-colors focus-visible:ring-0 focus-visible:ring-offset-0 data-[state=active]:focus-visible:border-status-info data-[state=active]:border-foreground data-[state=active]:bg-transparent data-[state=active]:shadow-none"
   const badge = "rounded-full bg-muted px-1.5 text-xs tabular-nums text-muted-foreground"
   if (!client.board) return <div className="flex min-h-0 flex-1 flex-col p-4">{children}</div>
   return (

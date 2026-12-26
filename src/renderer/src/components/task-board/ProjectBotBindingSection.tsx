@@ -50,10 +50,11 @@ type BindingProps = BotPickerLayout & {
   client: BotClient
   disabled?: boolean
   variant?: "default" | "harness-card"
+  defaultBotId: string
+  onChange(botId: string): void
 } & (
-  | { mode: "create"; defaultBotId: string; onChange(botId: string): void;
-      imOptions: CreateProjectImOptions; onImOptionsChange(options: CreateProjectImOptions): void }
-  | { mode: "edit"; projectId: string; projectName?: string }
+  | { mode: "create"; imOptions: CreateProjectImOptions; onImOptionsChange(options: CreateProjectImOptions): void }
+  | { mode: "edit"; projectId: string }
 )
 
 export function ProjectBotBindingSection(props: BindingProps) {
@@ -61,41 +62,31 @@ export function ProjectBotBindingSection(props: BindingProps) {
   const harnessCard = variant === "harness-card"
   const { value: bots, error: botsError } = useBoardBots(client)
   const config = useProjectBotConfig(client, props.mode === "edit" ? props.projectId : undefined)
-  const [saving, setSaving] = useState(false)
   const id = useId()
-  const locked = config.value?.hasTaskHistory === true
-  const value = props.mode === "create" ? props.defaultBotId : config.value?.defaultBotId ?? ""
-  const change = async (botId: string) => {
-    if (props.mode === "create") {
-      props.onChange(botId)
-      return
-    }
-    if (!client.projectConfig || saving || locked || botId === value) return
-    setSaving(true)
-    try {
-      if (botId) await client.projectConfig.set(props.projectId, botId)
-      else await client.projectConfig.clear(props.projectId)
-    } catch (cause) {
-      toast.error(botErrorMessage(cause, "保存负责 Bot 失败。"))
-    } finally {
-      config.refresh()
-      setSaving(false)
-    }
-  }
+  const boundId = props.mode === "edit" ? config.value?.defaultBotId : undefined
+  const boundBot = bots?.find(bot => bot.id === boundId)
+  const value = props.defaultBotId
   return (
     <section className={harnessCard ? "rounded-md border border-border bg-muted/30 p-3" : undefined}>
       {harnessCard && <div className="mb-3 text-sm font-semibold">项目 Bot 配置</div>}
       <div className="grid gap-2">
-        <label className={harnessCard ? "text-xs font-medium text-muted-foreground" : "text-sm font-medium"} htmlFor={id}>
-          负责 Bot
-        </label>
-        <BotPicker id={id} bots={bots ?? []} value={value} onChange={id => void change(id)} optional
-          portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
-          disabled={disabled || saving || locked || !bots || !client.projectConfig ||
-            (props.mode === "edit" && config.value === undefined)} />
-        {props.mode === "edit" && value && !locked &&
-          <p className="text-xs text-muted-foreground">更换或解除绑定会保留原 Bot 的项目记忆，重新绑定原 Bot 后可继续管理。</p>}
-        {harnessCard && locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
+        {boundId ? (
+          <div className="flex items-center gap-2 text-sm">
+            <span className="mr-1 shrink-0 text-xs font-medium text-muted-foreground">负责 Bot</span>
+            {boundBot && <BotAvatar color={boundBot.color} shape={boundBot.shape} size={20} animated={false} />}
+            <span className="truncate">{boundBot?.name ?? (bots ? "已绑定" : "加载中…")}</span>
+          </div>
+        ) : (
+          <>
+            <label className={harnessCard ? "text-xs font-medium text-muted-foreground" : "text-sm font-medium"} htmlFor={id}>
+              负责 Bot
+            </label>
+            <BotPicker id={id} bots={bots ?? []} value={value} onChange={props.onChange} optional
+              portalContainer={portalContainer} triggerClassName={cn(harnessCard && "h-9", triggerClassName)}
+              disabled={disabled || !bots || !client.projectConfig ||
+                (props.mode === "edit" && config.value === undefined)} />
+          </>
+        )}
         {(botsError || config.error) && <p role="alert" className="text-xs text-destructive">{botsError || config.error}</p>}
       </div>
       {value && bots?.some(candidate => candidate.id === value) && client.im && client.projectConfig && props.mode === "create" && <fieldset className="mt-4 grid gap-2 text-sm" disabled={disabled}>
@@ -111,10 +102,6 @@ export function ProjectBotBindingSection(props: BindingProps) {
           创建后绑定项目专属招乎群
         </label>
       </fieldset>}
-      {client.im && client.projectConfig && props.mode === "edit" && config.value && <div className="mt-4 space-y-3 border-t border-border pt-3">
-        <ProjectImChannels client={client} config={config.value} projectName={props.projectName}
-          disabled={disabled || saving} refresh={config.refresh} />
-      </div>}
     </section>
   )
 }

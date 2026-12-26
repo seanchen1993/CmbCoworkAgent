@@ -321,7 +321,6 @@ export interface BotBoardQuery {
   scope: BotBoardScope
   projectId?: string
   search?: string
-  hideChatOrigin?: boolean
   activeCursor?: Partial<Record<BotWorkActiveBoardStatus, string>>
   doneCursor?: string
   cancelledCursor?: string

@@ -17,16 +17,12 @@ import { boardStatusTargets, hasUnfinishedBoardExecution, isAgedChatWork } from 
 
 export interface BoardPreferences {
   search: string
-  hideChatOrigin: boolean
   selectedWorkId: string | null
-  showClosedColumns?: boolean
 }
 
 export const EMPTY_BOARD_PREFERENCES: BoardPreferences = {
   search: "",
-  hideChatOrigin: false,
-  selectedWorkId: null,
-  showClosedColumns: false
+  selectedWorkId: null
 }
 
 export function boardCreationState(projectId: string | undefined, config: BotProjectConfig | null | undefined, deleted = false) {
@@ -36,11 +32,10 @@ export function boardCreationState(projectId: string | undefined, config: BotPro
   return config ? "ready" : "bind"
 }
 
-export function splitBoardColumn(items: BotBoardWorkSummary[], hideChatOrigin: boolean, now = Date.now()) {
+export function splitBoardColumn(items: BotBoardWorkSummary[], now = Date.now()) {
   const visible: BotBoardWorkSummary[] = []
   const aged: BotBoardWorkSummary[] = []
   for (const work of items) {
-    if (hideChatOrigin && work.taskOriginKind === "chat") continue
     if (work.boardStatus === "in_progress" && work.pendingApprovalRequestId == null && work.nextWakeupAt == null &&
         !hasUnfinishedBoardExecution(work) && isAgedChatWork(work, now)) aged.push(work)
     else visible.push(work)

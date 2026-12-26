@@ -220,7 +220,7 @@ it("任务编号随项目编号变更，并统一用于列表、详情、预览�
   expect((await f.host.board.query({ scope: "unassigned" })).todo.items).toMatchObject([{ taskKey: "TASK-2" }])
 })
 
-it("按三类任务来源过滤，隐藏聊天交办时拒绝混用分页游标", async () => {
+it("看板分页保留聊天交办、手动创建和特性卡三类任务", async () => {
   const f = setup()
   f.populate("in_progress", 53)
   f.db.run("UPDATE bot_work_items SET completion_policy='review_required' WHERE id=?", ["one-in_progress-1"])
@@ -228,13 +228,14 @@ it("按三类任务来源过滤，隐藏聊天交办时拒绝混用分页游标"
   f.db.run("UPDATE bot_work_items SET task_origin_kind='manual' WHERE id=?", ["one-in_progress-3"])
   const all = await f.host.board.query({ scope: "all" })
   expect(all.in_progress.items.every(item => item.taskOriginKind === "chat")).toBe(true)
-  const filtered = await f.host.board.query({ scope: "all", hideChatOrigin: true })
-  expect(filtered.in_progress.items).toMatchObject([
+  expect(all.in_progress.items).toHaveLength(50)
+  const next = await f.host.board.query({ scope: "all", activeCursor: { in_progress: all.in_progress.nextCursor! } })
+  expect(next.in_progress.items).toMatchObject([
     { id: "one-in_progress-3", taskOriginKind: "manual" },
     { id: "one-in_progress-2", taskOriginKind: "feature" },
     { id: "one-in_progress-1", taskOriginKind: "manual" }
   ])
-  await expect(f.host.board.query({ scope: "all", hideChatOrigin: true,
+  await expect(f.host.board.query({ scope: "all", search: "other",
     activeCursor: { in_progress: all.in_progress.nextCursor! } })).rejects.toThrow("游标")
 })
 
