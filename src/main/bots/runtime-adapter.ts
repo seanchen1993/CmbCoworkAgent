@@ -2172,7 +2172,9 @@ export function createLocalBotRunPort(
             (isBotMainUserTurn(task) || (work && (task.origin.kind === "user" || task.origin.kind === "work")))
             ? host.threadContexts.groupBackground(task, work?.parentThreadId) : undefined
           const { withBotTemplate } = await import("./template-scope")
-          const handle = await withBotTemplate(bot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
+          const connectorIds = () => simulated || sharedMain ? [] : host.connectorIdsForTask(task.id)
+          const templateBot = bot.templateSource ? { ...bot, allowedConnectorIds: connectorIds() } : bot
+          const handle = await withBotTemplate(templateBot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
             startAgentRun(
               {
@@ -2425,9 +2427,11 @@ export function createLocalBotRunPort(
                 trustedExplicitSkill: workInputs?.explicitSkill ?? (!continueBotTaskCheckpointId &&
                   (task.origin.kind === "schedule" || (!mock && task.origin.kind === "user")) ? task.origin.explicitSkill : undefined),
                 botSkillDispatch: routingSkill,
-                ...(simulated
+                ...(simulated || sharedMain
                   ? {}
-                  : { capabilityService: createBotMcpScope(getGlobalMcpCapabilityService(), communication ? "communication" : "execution") }),
+                  : { capabilityService: createBotMcpScope(
+                      getGlobalMcpCapabilityService(), communication ? "communication" : "execution", connectorIds
+                    ) }),
                 signal,
                 localRunLease: { owner: "bot", runId: task.id, managedExternally: true },
                 // Reuse notification claiming/acknowledgement; scheduler dispatches Bot summaries back into the host queue.

@@ -692,9 +692,9 @@ export function BotTemplateLibrary({
             className="space-y-2 rounded-xl border p-4"
           >
             <h3 className="font-medium">{templateConnectionsLabel}</h3>
-            {preview.connections.some((c) => c.setupHint) && (
+            {preview.connections.some((c) => c.approval) && (
               <p className="text-xs text-muted-foreground">
-                可以先创建 Bot。用到需自行配置的应用时，再到「连接应用」补充。
+                创建时将授权 Bot 使用新增和复用的连接。招乎群需单独授权。
               </p>
             )}
             <ul className="max-h-52 divide-y overflow-y-auto">
@@ -704,11 +704,13 @@ export function BotTemplateLibrary({
                     <strong>{c.key}</strong>
                     <span className="text-xs text-muted-foreground">
                       {c.action === "reuse"
-                        ? "使用已有连接"
+                        ? c.approval
+                          ? `复用「${c.localName}」`
+                          : "匹配到多个连接，创建后再选择"
                         : c.action === "disabled"
-                          ? "本机已停用，保留此设置"
+                          ? "本机已停用，暂不授权"
                           : c.remote
-                            ? "随 Bot 添加"
+                            ? "新增连接"
                             : "自行配置"}
                     </span>
                   </div>
@@ -725,6 +727,11 @@ export function BotTemplateLibrary({
                 </li>
               ))}
             </ul>
+            {preview.connections.some((c) => !c.approval) && (
+              <p className="text-xs text-muted-foreground">
+                其余应用可先在「连接应用」中配置，再到 Bot 的「职责与设置」中授权。
+              </p>
+            )}
           </section>
         )}
         {(!!preview.needs.length || !!preview.appliedPlugins?.length) && (

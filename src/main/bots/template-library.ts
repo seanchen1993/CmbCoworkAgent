@@ -502,6 +502,31 @@ function dependencyNotes(m: TemplateManifest) {
       notes.push("将用你的账号取得技能 " + s.key)
   return notes
 }
+
+// A shared endpoint can have several accounts. Only a single unambiguous local
+// connection can be approved here, and replacing it invalidates the preview.
+function reuseApproval(
+  remote: NonNullable<TemplateMcpConfig["remote"]>,
+  local: ReturnType<typeof getMcpConnectors>
+) {
+  const matches = local.filter((c) => c.enabled && matchTemplateConnection(remote, [c]))
+  if (matches.length !== 1) return
+  const [match] = matches
+  return (
+    "mcp:reuse:" +
+    digest(JSON.stringify([match.id, match.updatedAt, match.name, remote.url, remote.transport]))
+  )
+}
+
+function installationConnections(requirements: Parameters<typeof previewConnections>[0]) {
+  const local = getMcpConnectors()
+  const result = previewConnections(requirements, local)
+  for (const c of result.connections) {
+    if (c.action === "reuse" && c.remote) c.approval = reuseApproval(c.remote, local)
+  }
+  return result
+}
+
 function preview(id: string, result: Inspected): BotPackagePreview {
   const { manifest: m, profile } = result
   return {
@@ -519,9 +544,8 @@ function preview(id: string, result: Inspected): BotPackagePreview {
     routines: m.routines,
     files: m.assets.map((a) => a.path),
     ...(m.setup?.connections.length
-      ? previewConnections(
-          m.setup.connections.map(({ kind, ...config }) => ({ key: kind, ...config })),
-          getMcpConnectors()
+      ? installationConnections(
+          m.setup.connections.map(({ kind, ...config }) => ({ key: kind, ...config }))
         )
       : {}),
     needs: dependencyNotes(m)
@@ -647,9 +671,7 @@ async function readDrafts() {
 
 function currentPreview(draft: Draft) {
   const p = draft.preview
-  return p.connections?.length
-    ? { ...p, ...previewConnections(p.connections, getMcpConnectors()) }
-    : p
+  return p.connections?.length ? { ...p, ...installationConnections(p.connections) } : p
 }
 
 function hasProgress(d: Draft) {
@@ -802,6 +824,8 @@ function planConnections(
   accepted: string[]
 ) {
   const configured: Record<string, string> = Object.create(null)
+  const grants = new Set<string>()
+  const pendingReuse = new Set(accepted.filter((token) => token.startsWith("mcp:reuse:")))
   const additions = new Map<
     string,
     { name: string; keys: string[]; remote: NonNullable<ConnectionRequirements[number]["remote"]> }
@@ -813,14 +837,21 @@ function planConnections(
     if (selected === "" && !required) continue
     if (!remote) {
       if (setupHint && selected) throw new Error("请在「连接应用」中自行配置：" + kind)
-      if (selected && local.some((c) => c.id === selected && c.enabled)) configured[kind] = selected
-      else if (selected) throw new Error("请选择你要使用的连接器：" + kind)
+      if (selected) {
+        if (!local.some((c) => c.id === selected && c.enabled))
+          throw new Error("请选择你要使用的连接器：" + kind)
+        configured[kind] = selected
+        grants.add(selected)
+      }
       continue
     }
     if (selected !== undefined) throw new Error("工具配置已变化，请重新查看：" + kind)
     const match = matchTemplateConnection(remote, local)
     if (match) {
-      configured[kind] = match.id
+      // Keep the legacy mapping for disabled connections without granting access.
+      const approval = reuseApproval(remote, local)
+      if (approval && pendingReuse.delete(approval)) grants.add(match.id)
+      if (approval || !match.enabled) configured[kind] = match.id
       continue
     }
     const approval = connectionApproval(remote)
@@ -834,7 +865,8 @@ function planConnections(
       additions.set(approval, { name, keys: [kind], remote })
     }
   }
-  return { configured, additions }
+  if (pendingReuse.size) throw new Error("本机连接已变化，请重新打开模板确认")
+  return { configured, additions, grants }
 }
 async function apply(
   host: LocalBotHost,
@@ -931,7 +963,11 @@ async function apply(
     resolved.checkSession?.()
     // Resolve again after all async work. Concurrent installations can now reuse the first
     // connection. Keep registration and the Bot commit synchronous for scoped rollback.
-    const { configured, additions } = planConnections(requirements, connections, acceptedChanges)
+    const { configured, additions, grants } = planConnections(
+      requirements,
+      connections,
+      acceptedChanges
+    )
     const created: string[] = []
     let bot: BotDefinition
     try {
@@ -944,11 +980,12 @@ async function apply(
           advanced: remote.transport ? { transport: remote.transport } : undefined
         })
         created.push(connectorId)
+        grants.add(connectorId)
         for (const key of keys) configured[key] = connectorId
       }
       bot = host.installTemplate(
         id,
-        profile,
+        { ...profile, allowedConnectorIds: [...grants], groupConnectorIds: [] },
         {
           key: m.template.key,
           version: m.template.version,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import type { McpCapabilityService, McpCapabilityTool } from "../mcp/capability-types"
-import { createBotMcpScope } from "./mcp-scope"
+import { botConnectorChoices, createBotMcpScope } from "./mcp-scope"
 
 describe("Bot connector scope", () => {
   it.each(["browser_snapshot", "playwright", "puppeteer", "selenium", "computer", "inAppBrowser"])(
@@ -16,7 +16,7 @@ describe("Bot connector scope", () => {
         listTools: async () => tools,
         getTool: async (id) => tools.find(t => t.toolId === id) ?? null,
         invoke, invalidate: async () => {}, close: async () => {}
-      }, "execution")
+      }, "execution", () => null)
       expect(await scope.listTools()).toEqual([])
       for (const tool of tools) {
         expect(await scope.getTool(tool.toolId)).toBeNull()
@@ -47,8 +47,8 @@ describe("Bot connector scope", () => {
       invoke: vi.fn(async (id: string) => ({ capabilityId: id, raw: "ok", text: "ok", isError: false })),
       invalidate: vi.fn(), close: vi.fn()
     }
-    const main = createBotMcpScope(base, "communication")
-    const executor = createBotMcpScope(base, "execution")
+    const main = createBotMcpScope(base, "communication", () => null)
+    const executor = createBotMcpScope(base, "execution", () => null)
     const deferred = { ...reader, visibility: "lazy" }
     expect(await main.listTools()).toEqual([business])
     expect(await executor.listTools()).toEqual([deferred, business])
@@ -64,7 +64,7 @@ describe("Bot connector scope", () => {
     }
     expect(base.invoke).not.toHaveBeenCalled()
     await executor.invoke(reader.toolId, { url: "https://example.test" })
-    expect(base.invoke).toHaveBeenCalledWith(reader.capabilityId, { url: "https://example.test" })
+    expect(base.invoke).toHaveBeenCalledWith(reader.capabilityId, { url: "https://example.test" }, undefined, { beforeCall: expect.any(Function) })
     expect(reader.visibility).toBe("eager")
   })
   it("filters discovery and revalidates old aliases at invocation without closing the shared pool", async () => {
@@ -91,17 +91,69 @@ describe("Bot connector scope", () => {
       invalidate: vi.fn(async () => {}),
       close: vi.fn(async () => {})
     }
-    const scoped = createBotMcpScope(base, "execution")
+    const scoped = createBotMcpScope(base, "execution", () => null)
     expect(await scoped.listTools()).toEqual([docs])
     expect((await scoped.getSnapshot!()).tools).toEqual([docs])
     expect(await scoped.getTool(browser.capabilityId)).toBeNull()
     await scoped.invoke("old-alias", {})
-    expect(base.invoke).toHaveBeenCalledWith("documents", {})
+    expect(base.invoke).toHaveBeenCalledWith("documents", {}, undefined, { beforeCall: expect.any(Function) })
     alias = browser
     await expect(scoped.invoke("old-alias", {})).rejects.toThrow("共享电脑")
     await expect(scoped.invoke(browser.capabilityId, {})).rejects.toThrow("共享电脑")
     expect(base.invoke).toHaveBeenCalledTimes(1)
     await scoped.close()
     expect(base.close).not.toHaveBeenCalled()
+  })
+})
+
+describe("Bot application grants", () => {
+  it("returns only picker metadata and leaves workbench services out", () => {
+    const remote = {
+      id: "remote", kind: "remote" as const, name: "Docs", enabled: true, createdAt: "", updatedAt: "",
+      url: "https://example.test/private", advanced: { headers: { Authorization: "private" } }
+    }
+    expect(botConnectorChoices([
+      remote, { ...remote, id: "other", enabled: false, kind: "stdio", env: { KEY: "private" }, args: ["private"] },
+      { ...remote, name: "in-app-browser" }
+    ])).toEqual([
+      { id: "remote", kind: "remote", name: "Docs", enabled: true },
+      { id: "other", kind: "stdio", name: "Docs", enabled: false }
+    ])
+  })
+
+  it.each(["execution", "communication"] as const)("enforces IDs, restores and revocations in %s", async role => {
+    const tools: McpCapabilityTool[] = ["one", "two", "plugin:x/docs"].map((id, index) => ({
+      capabilityId: "read:" + id, toolId: "alias_" + index, providerKey: id,
+      providerAlias: id, providerDisplayName: "Docs", toolName: "read",
+      visibility: index === 0 ? "eager" : "lazy", sourceKind: index === 2 ? "plugin" : "connector"
+    }))
+    const base: McpCapabilityService = {
+      listTools: async () => tools,
+      getSnapshot: async () => ({ fingerprint: "global", tools }),
+      getTool: async key => tools.find(t => t.capabilityId === key || t.toolId === key) ?? null,
+      invoke: vi.fn(async id => ({ capabilityId: id, raw: "", text: "", isError: false })),
+      invalidate: vi.fn(), close: vi.fn()
+    }
+    let access: string[] | null = ["one"]
+    const a = createBotMcpScope(base, role, () => access)
+    const b = createBotMcpScope(base, role, () => ["two"])
+    const first = await a.getSnapshot!()
+    expect(first.tools).toEqual([tools[0], tools[2]])
+    expect(await b.listTools()).toEqual([tools[1], tools[2]])
+    expect(await a.getTool("alias_1")).toBeNull()
+    await expect(a.invoke("read:two", {})).rejects.toThrow("未获准")
+    const signal = new AbortController().signal
+    await a.invoke("alias_0", {}, signal)
+    expect(base.invoke).toHaveBeenCalledWith("read:one", {}, signal, expect.anything())
+    access = []
+    const guard = vi.mocked(base.invoke).mock.calls[0][3]!.beforeCall!
+    expect(() => guard(tools[0])).toThrow("未获准")
+    await expect(a.invoke("alias_0", {})).rejects.toThrow("未获准")
+    expect(base.invoke).toHaveBeenCalledTimes(1)
+    expect((await a.getSnapshot!()).fingerprint).not.toBe(first.fingerprint)
+    expect(await a.listTools()).toEqual([tools[2]])
+    expect(await b.listTools()).toEqual([tools[1], tools[2]])
+    access = null
+    expect(await a.listTools()).toEqual(tools)
   })
 })

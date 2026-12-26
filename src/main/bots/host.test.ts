@@ -119,6 +119,8 @@ describe("Bot control state", () => {
         INSERT INTO bots VALUES ('legacy', 'old-thread', 'Legacy', '', NULL, '#123456', 0, 1, 1, 1)`)
     const db = new BotStore(raw)
     expect(db.getBot("legacy").allowedSkillNames).toBeNull()
+    expect(db.getBot("legacy").allowedConnectorIds).toBeNull()
+    expect(db.getBot("legacy").groupConnectorIds).toEqual([])
     expect(db.create(input).allowedSkillNames).toBeNull()
     const configured = db.create(
       parseCreateBot({ ...input, allowedSkillNames: ["review", "template-not-installed"] })
@@ -162,6 +164,119 @@ describe("Bot control state", () => {
         parseUpdateBot({ ...all, expectedVersion: all.version, allowedSkillNames: invalid })
       ).toThrow("技能")
     }
+  })
+
+  it("starts new Bots without connections and preserves exact grants across old-client edits and reopening", () => {
+    const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    databases.push(raw)
+    const db = new BotStore(raw)
+    const unconfigured = db.create(parseCreateBot(input))
+    expect(unconfigured.allowedConnectorIds).toEqual([])
+    expect(unconfigured.groupConnectorIds).toEqual([])
+    const all = db.create(parseCreateBot({ ...input, allowedConnectorIds: null }))
+    expect(all.allowedConnectorIds).toBeNull()
+    expect(all.groupConnectorIds).toEqual([])
+    const ids = ["service-1", "Service-1", "removed-connector"]
+    const configured = db.create(parseCreateBot({ ...input, allowedConnectorIds: ids }))
+    expect(new BotStore(raw).getBot(configured.id).allowedConnectorIds).toEqual(ids)
+    const rename = (bot: typeof configured) => db.update(parseUpdateBot({
+      ...input, id: bot.id, expectedVersion: bot.version, archived: false, name: "Renamed"
+    }))
+    expect(rename(unconfigured).allowedConnectorIds).toEqual([])
+    expect(rename(all).allowedConnectorIds).toBeNull()
+    const renamed = rename(configured)
+    expect(renamed.allowedConnectorIds).toEqual(ids)
+    const restrict = (bot: typeof configured, allowedConnectorIds: string[] | null) =>
+      db.update(parseUpdateBot({ ...bot, expectedVersion: bot.version, allowedConnectorIds }))
+    const none = restrict(renamed, [])
+    expect(new BotStore(raw).getBot(none.id).allowedConnectorIds).toEqual([])
+    expect(() => restrict(renamed, null)).toThrow("已被修改")
+    const selected = restrict(none, ["service-2"])
+    expect(new BotStore(raw).getBot(selected.id).allowedConnectorIds).toEqual(["service-2"])
+    const restored = restrict(selected, null)
+    expect(new BotStore(raw).getBot(restored.id).allowedConnectorIds).toBeNull()
+  })
+
+  it("keeps IM group grants explicit and never restores them by expanding a Bot's own access", () => {
+    const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    databases.push(raw)
+    const db = new BotStore(raw)
+    const bot = db.create(parseCreateBot({
+      ...input, allowedConnectorIds: ["a", "b"], groupConnectorIds: ["a", "b", "c"]
+    }))
+    expect(bot.groupConnectorIds).toEqual(["a", "b"])
+    const update = (current: typeof bot, patch: Partial<typeof bot>) => db.update(parseUpdateBot({
+      ...input, id: current.id, expectedVersion: current.version, archived: false, ...patch
+    }))
+    const renamed = update(bot, { name: "Renamed" })
+    expect(renamed.groupConnectorIds).toEqual(["a", "b"])
+    const limited = update(renamed, { allowedConnectorIds: ["b"] })
+    expect(limited.groupConnectorIds).toEqual(["b"])
+    const attempted = update(limited, { groupConnectorIds: ["a", "b"] })
+    expect(attempted.groupConnectorIds).toEqual(["b"])
+    const expanded = update(attempted, { allowedConnectorIds: null })
+    expect(new BotStore(raw).getBot(bot.id).groupConnectorIds).toEqual(["b"])
+    const explicit = update(expanded, { groupConnectorIds: ["c"] })
+    expect(explicit.groupConnectorIds).toEqual(["c"])
+    const revoked = update(explicit, { allowedConnectorIds: [], groupConnectorIds: ["c"] })
+    expect(new BotStore(raw).getBot(revoked.id).groupConnectorIds).toEqual([])
+  })
+
+  it.each(["running", "waiting_user"] as const)(
+    "allows only strict connector revocation while a task is %s", (state) => {
+      const db = store()
+      const bot = db.create({
+        ...input, allowedSkillNames: ["review"], allowedConnectorIds: null, groupConnectorIds: ["a", "b"]
+      })
+      const task = db.enqueue({ botId: bot.id, requestId: "live-revoke", message: "Work" })
+      db.transition(task.id, "running")
+      if (state === "waiting_user") db.transition(task.id, state)
+      const edit = (current: typeof bot, patch: Partial<typeof bot>) =>
+        db.update({ ...current, expectedVersion: current.version, ...patch })
+      const selected = edit(bot, { allowedConnectorIds: ["a", "b", "c"] })
+      expect(selected.groupConnectorIds).toEqual(["a", "b"])
+      expect(() => edit(bot, { allowedConnectorIds: [] })).toThrow("已被修改")
+      for (const patch of [
+        { allowedConnectorIds: null }, { allowedConnectorIds: ["c", "b", "a"] },
+        { allowedConnectorIds: ["d"] }, { groupConnectorIds: ["c"] },
+        { allowedConnectorIds: ["a", "c"], groupConnectorIds: ["c"] },
+        { allowedConnectorIds: null, groupConnectorIds: [] }
+      ]) expect(() => edit(selected, patch)).toThrow("请先停止")
+      for (const patch of [
+        { name: "Other" }, { instructions: "Other" }, { modelRef: "test" }, { color: "#ffffff" },
+        { shape: "star" }, { label: "Other" }, { memoryMode: "disabled" },
+        { allowedSkillNames: [] }, { archived: true }
+      ] satisfies Partial<typeof bot>[]) {
+        expect(() => edit(selected, { ...patch, allowedConnectorIds: [] })).toThrow("请先停止")
+      }
+      const privateOnly = edit(selected, { groupConnectorIds: [] })
+      expect(privateOnly.allowedConnectorIds).toEqual(["a", "b", "c"])
+      expect(privateOnly.groupConnectorIds).toEqual([])
+      const revoked = edit(privateOnly, { allowedConnectorIds: [] })
+      expect(revoked.allowedConnectorIds).toEqual([])
+      expect(() => edit(revoked, { allowedConnectorIds: ["a"] })).toThrow("请先停止")
+      expect(db.getTask(task.id).state).toBe(state)
+    }
+  )
+
+  it("rejects invalid connector grants without normalizing IDs or changing existing permissions", () => {
+    const db = store()
+    const bot = db.create(input)
+    expect(() => parseCreateBot({ ...input, groupConnectorIds: null })).toThrow("连接器")
+    for (const invalid of [
+      true, "service", {}, [""], [" service "], ["service", "service"], [12],
+      ["a\0b"], ["a".repeat(257)], Array.from({ length: 513 }, (_, i) => String(i))
+    ]) {
+      expect(() => parseCreateBot({ ...input, allowedConnectorIds: invalid })).toThrow("连接器")
+      expect(() => parseCreateBot({ ...input, groupConnectorIds: invalid })).toThrow("连接器")
+      expect(() => parseUpdateBot({
+        ...bot, expectedVersion: bot.version, allowedConnectorIds: invalid
+      })).toThrow("连接器")
+    }
+    expect(() => db.update({
+      ...bot, expectedVersion: bot.version, allowedConnectorIds: ["duplicate", "duplicate"]
+    })).toThrow("连接器")
+    expect(db.getBot(bot.id)).toEqual(bot)
   })
 
   it.each(["queued", "running", "waiting_user"] as const)(
@@ -819,7 +934,10 @@ describe("Bot control state", () => {
 
   it("creates a persistent teammate from direct work once, without starting work or copying private state", () => {
     const db = store(),
-      owner = db.create({ ...input, modelRef: "custom:test-model", shape: "cloud" })
+      owner = db.create({
+        ...input, modelRef: "custom:test-model", shape: "cloud",
+        allowedConnectorIds: null, groupConnectorIds: ["service"]
+      })
     const task = db.enqueue({
       botId: owner.id,
       requestId: "create-colleague",
@@ -829,7 +947,9 @@ describe("Bot control state", () => {
     expect(() => db.createTeammate(task.id, "reviewer", profile)).toThrow("当前用户")
     db.transition(task.id, "running")
     const created = db.createTeammate(task.id, "reviewer", profile)
-    expect(created).toMatchObject({ ...profile, modelRef: "custom:test-model" })
+    expect(created).toMatchObject({
+      ...profile, modelRef: "custom:test-model", allowedConnectorIds: [], groupConnectorIds: []
+    })
     expect(created.id).not.toBe(owner.id)
     expect(created.threadId).not.toBe(owner.threadId)
     expect(db.recentTasks()).toHaveLength(1)

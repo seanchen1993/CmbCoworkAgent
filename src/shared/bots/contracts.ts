@@ -23,6 +23,7 @@ export const BOT_PROTOCOL_VERSION = 1 as const
 export const LOCAL_BOT_HOST_ID = "local"
 export const BOT_REQUEST_RECEIPT_LIMIT = 32
 export const BOT_SCHEDULE_LIMIT = 200
+export const BOT_CONNECTOR_SELECTION_LIMIT = 512
 export const BOT_REQUEST_RECEIPT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 export interface BotRequestCheck {
   requestId: string
@@ -75,6 +76,10 @@ export interface BotDefinition {
   memoryMode?: BotMemoryMode
   /** null/omitted: all enabled skills; []: none; names are portable template references. */
   allowedSkillNames?: string[] | null
+  /** Host-local connector IDs. null/omitted: all enabled connectors. []: none. */
+  allowedConnectorIds?: string[] | null
+  /** Explicit subset permitted in IM groups. Defaults to none, including for legacy Bots. */
+  groupConnectorIds?: string[]
   color: string
   shape?: BotAvatarShape
   /** User-facing profile label; never treated as runtime instructions. */
@@ -94,6 +99,10 @@ export interface CreateBotInput {
   memoryMode?: BotMemoryMode
   /** null/omitted: all enabled skills; []: none; names are portable template references. */
   allowedSkillNames?: string[] | null
+  /** null: all enabled connectors. []: none. Omit to grant none on create or keep the current selection on update. */
+  allowedConnectorIds?: string[] | null
+  /** IM group access is always explicit and limited to the Bot's own connectors. */
+  groupConnectorIds?: string[]
   color: string
   shape?: BotAvatarShape
   /** User-facing profile label; never treated as runtime instructions. */

@@ -257,6 +257,7 @@ describe("Bot template lifecycle", () => {
       install(host, draft.installationId)
     ])
     expect(a.id).toBe(b.id)
+    expect(a).toMatchObject({ allowedConnectorIds: [], groupConnectorIds: [] })
     expect(a.id).not.toBe(bot.id)
     expect(a.threadId).not.toBe(bot.threadId)
     expect(store.schedules()).toHaveLength(1)
@@ -389,8 +390,10 @@ describe("Bot template lifecycle", () => {
     await expect(install(host, p.installationId, selected)).rejects.toThrow("连接器")
     expect((await browser.refresh(p.installationId)).savedConnections).toEqual(selected)
     fixtures.connections = [{ id: "mine", name: "my tracker", enabled: true }]
-    expect((await install(host, p.installationId, selected)).templateSource?.connections).toEqual({
-      tracker: "mine"
+    expect(await install(host, p.installationId, selected)).toMatchObject({
+      templateSource: { connections: { tracker: "mine" } },
+      allowedConnectorIds: ["mine"],
+      groupConnectorIds: []
     })
     expect(await pending()).toEqual([])
   })
@@ -422,11 +425,71 @@ describe("Bot template lifecycle", () => {
       (await install(host, ready.installationId, { "issue-tracker": "my-connector" })).name
     ).toBe(ready.name)
   })
+  it("binds reuse to the previewed account and filters template hints against effective grants", async () => {
+    const tracker = {
+      id: "mine",
+      url: "https://example.test/tracker",
+      name: "Tracker",
+      enabled: true
+    }
+    const reports = {
+      id: "other",
+      url: "https://example.test/reports",
+      name: "Reports",
+      enabled: true
+    }
+    fixtures.connections = [tracker, reports]
+    const path = await zipWith((m, zip) => {
+      m.setup = { connections: ["Tasks", "Sales"].map((kind) => ({ kind, required: false })) }
+      zip.addFile(
+        ".mcp.json",
+        Buffer.from(
+          JSON.stringify({
+            mcpServers: { Tasks: { url: tracker.url }, Sales: { url: reports.url } }
+          })
+        )
+      )
+    })
+    const draft = await stageLocal(path)
+    const review = draft.connections![0]
+    expect(review).toMatchObject({
+      action: "reuse",
+      localName: "Tracker",
+      approval: expect.any(String)
+    })
+    const approve = () => install(host, draft.installationId, { Sales: "" }, [review.approval!])
+    const another = { ...tracker, id: "someone-else" }
+    fixtures.connections = [another, reports]
+    await expect(approve()).rejects.toThrow("本机连接已变化")
+    fixtures.connections = [tracker, another, reports]
+    await expect(approve()).rejects.toThrow("本机连接已变化")
+    const ambiguous = await stageLocal(path)
+    expect(ambiguous.connections![0].approval).toBeUndefined()
+    expect((await install(host, ambiguous.installationId)).allowedConnectorIds).toEqual([])
+    fixtures.connections = [tracker, reports]
+    const approved = await approve()
+    expect(approved.allowedConnectorIds).toEqual(["mine"])
+    expect(approved.groupConnectorIds).toEqual([])
+    expect(approved.templateSource?.connections).toEqual({ Tasks: "mine" })
+    const hints = (allowedConnectorIds?: string[] | null) =>
+      withBotTemplate({ ...approved, allowedConnectorIds }, () =>
+        templateAssetGuide(() => fixtures.connections)
+      )
+    expect(hints()).toContain("Tracker")
+    expect(hints(null)).toContain("Tracker")
+    expect(hints(["mine"])).toContain("Tasks")
+    expect(hints([])).not.toContain("Tasks")
+    expect(hints(["other"])).not.toContain("Tracker")
+    tracker.enabled = false
+    expect(hints(["mine"])).not.toContain("Tracker")
+  })
   it("ships a plugin-readable MCP file and configures the recipient once across installs", async () => {
     const author = store.create({
       name: "Author",
       color: "#111111",
       instructions: "",
+      allowedConnectorIds: ["author-local-id", "private-path"],
+      groupConnectorIds: ["private-path"],
       modelRef: null
     })
     const url = "https://reports.example.test/mcp"
@@ -482,6 +545,9 @@ describe("Bot template lifecycle", () => {
       .map((e) => e.getData().toString())
       .join("")
     for (const s of [
+      "allowedConnectorIds",
+      "groupConnectorIds",
+      "private-path",
       "author-local-id",
       "author-secret",
       "author-issues",
@@ -561,9 +627,9 @@ describe("Bot template lifecycle", () => {
     enabled.enabled = false
     const disabled = await stageLocal(path)
     expect(disabled.connections?.[0].action).toBe("disabled")
-    expect(
-      (await install(host, disabled.installationId)).templateSource?.connections?.Reports
-    ).toBe(id)
+    const installed = await install(host, disabled.installationId)
+    expect(installed.templateSource?.connections?.Reports).toBe(id)
+    expect(installed.allowedConnectorIds).toEqual([])
     expect(enabled.enabled).toBe(false)
     expect(fixtures.connections).toHaveLength(3)
   })
@@ -665,6 +731,7 @@ describe("Bot template lifecycle", () => {
       install(host, draftManual.installationId, { 个人路径: existing.id })
     ).rejects.toThrow("自行配置")
     const created = await install(host, draftManual.installationId)
+    expect(created).toMatchObject({ allowedConnectorIds: [], groupConnectorIds: [] })
     expect(created.templateSource?.connections).toEqual({})
     expect(fixtures.connections).toEqual([existing])
     expect(
@@ -970,6 +1037,8 @@ describe("Bot template lifecycle", () => {
     const recipientMemory = new BotMemoryService(join(fixtures.root, "bots"))
     expect(recipientMemory.forPrompt(received.id)[0]?.content.trim()).toBe(sharedMemory.content)
     expect(received.templateSource?.connections?.Reports).toBe(fixtures.connections[0]?.id)
+    expect(received.allowedConnectorIds).toEqual(fixtures.connections.map((c) => c.id))
+    expect(received.groupConnectorIds).toEqual([])
     expect(received.templateSource).toMatchObject({
       marketId: "one",
       version: "1.0.0",

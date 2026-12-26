@@ -1293,6 +1293,36 @@
   gap: 8px;
   font-size: 13px;
 }
+/* Keep the editor draft and scroll position while showing a single dialog surface. */
+.bot-editor:has(.bot-connector-trigger[data-state="open"]) {
+  visibility: hidden;
+}
+.bot-connector-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 50px 58px;
+  align-items: center;
+  padding-inline: 12px 4px;
+}
+.bot-connector-row > label:first-child {
+  grid-column: span 2;
+  min-height: 44px;
+}
+.bot-connector-row > label:first-child input {
+  margin-inline: 17px;
+}
+.bot-connector-row input {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  accent-color: var(--bot-text);
+  cursor: inherit;
+}
+.dark .bot-connector-row input {
+  color-scheme: dark;
+}
+.bot-connector-row input:disabled:not(:checked) {
+  opacity: 0.4;
+}
 .bot-json-preview {
   --json-string: #00854a;
   --json-number: #c14c00;

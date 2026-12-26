@@ -9,6 +9,7 @@ import { parseSchedule } from "../../shared/bots/validation"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { BotStore } from "./store"
+import { botConnectorIds } from "./connector-policy"
 import { createBotCollaborationTools, createBotScheduleTools } from "./tools"
 
 const cleanups: Array<() => Promise<void>> = []
@@ -207,7 +208,7 @@ it.each(["private", "group"])("saves a user-delegated %s routine once and reject
   const f = fixture({ acquire: (_bot, task) => task.origin.kind === "bot" && task.origin.requestedRoutine
     ? { release() {}, execute: async () => { throw new Error("a fixed creation request needs no model call") } }
     : null })
-  const b = f.store.create({ name: "B", instructions: "", color: "#123456", modelRef: null })
+  const b = f.store.create({ name: "B", instructions: "", color: "#123456", modelRef: null, allowedConnectorIds: ["reports", "private"] })
   const userQuote = "请让 B 每十分钟检查报告"
   const scheduledMessage = "请让 Owner 每十分钟检查报告"
   const group = surface === "group" ? f.store.saveGroup({ name: "Ops", memberIds: [f.bot.id, b.id] }) : undefined
@@ -236,6 +237,9 @@ it.each(["private", "group"])("saves a user-delegated %s routine once and reject
   f.store.fireSchedule(routine, "2030-01-01T00:20:00Z")
   const [tick] = f.triggers()
   expect(tick).toMatchObject({ botId: b.id, message: scheduledMessage, origin: { kind: "schedule" } })
+  expect(botConnectorIds(f.store, tick)).toEqual([])
+  f.store.update({ ...f.bot, expectedVersion: f.bot.version, allowedConnectorIds: ["reports"] })
+  expect(botConnectorIds(f.store, tick)).toEqual(["reports"])
   if (group) expect(tick.threadId).toBe(`group-${group.id}-${b.id}`)
   f.store.transition(tick.id, "running")
   expect(JSON.parse(await delegate(tick.id, f.bot.id, scheduledMessage))).toMatchObject({ ok: false, error: expect.stringContaining("用户直接") })

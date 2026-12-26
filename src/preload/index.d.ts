@@ -2077,6 +2077,7 @@ interface CustomAPI {
   }
   mcp: {
     list: () => Promise<McpConnectorConfig[]>
+    listForBots: () => Promise<Pick<McpConnectorConfig, "id" | "name" | "enabled" | "kind">[]>
     create: (config: McpConnectorUpsert) => Promise<{ id: string }>
     update: (config: McpConnectorUpsert & { id: string }) => Promise<{ id: string }>
     delete: (id: string) => Promise<void>

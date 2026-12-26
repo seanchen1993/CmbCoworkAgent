@@ -2674,6 +2674,8 @@ const api = {
   },
   mcp: {
     list: (): Promise<McpConnectorConfig[]> => ipcRenderer.invoke("mcp:list"),
+    listForBots: (): Promise<Pick<McpConnectorConfig, "id" | "name" | "enabled" | "kind">[]> =>
+      ipcRenderer.invoke("mcp:listForBots"),
     create: (config: McpConnectorUpsert): Promise<{ id: string }> =>
       ipcRenderer.invoke("mcp:create", config),
     update: (config: McpConnectorUpsert & { id: string }): Promise<{ id: string }> =>

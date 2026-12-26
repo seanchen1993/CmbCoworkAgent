@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { botTaskAcceptsUserInput, botTaskAudience, type BotTask } from "../../shared/bots/contracts"
+import { botTaskAcceptsUserInput, botTaskAudience, isSpaceGroupRequest, type BotTask } from "../../shared/bots/contracts"
 import { isWorkQuestion } from "./work-update-policy"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 
@@ -51,6 +51,9 @@ export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): b
 
 /** A forwarded instruction carries its own IM event receipt, even in the same group. */
 function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
+  // Project work can receive both desktop and group instructions on the same thread.
+  // A different audience must be admitted separately with its own connector grants.
+  if (isSpaceGroupRequest(source) !== isSpaceGroupRequest(incoming)) return false
   const original = source.mockSource
   const next = incoming.mockSource
   if (!original || !next) return original === next &&

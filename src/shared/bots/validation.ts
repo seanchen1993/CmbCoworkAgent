@@ -2,6 +2,7 @@ import { botWorkReferenceSchema } from "./work-reference"
 import {
   BotError,
   BOT_AVATAR_SHAPES,
+  BOT_CONNECTOR_SELECTION_LIMIT,
   BOT_MEMORY_MODES,
   BOT_REQUEST_RECEIPT_LIMIT,
   type BotRequestCheck,
@@ -232,6 +233,20 @@ export function parseBotSkillNames(value: unknown): string[] | null {
   return names
 }
 
+export function parseBotConnectorIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > BOT_CONNECTOR_SELECTION_LIMIT)
+    throw new BotError("INVALID_INPUT", `连接器选择格式无效（最多 ${BOT_CONNECTOR_SELECTION_LIMIT} 项）`)
+  // IDs are opaque. Normalizing them could authorize a different connector.
+  const ids = Array.from(value, (id) => {
+    const checked = boundedString(id, "连接器标识", 256)
+    if (checked !== id) throw new BotError("INVALID_INPUT", "连接器标识格式无效")
+    return checked
+  })
+  if (new Set(ids).size !== ids.length)
+    throw new BotError("INVALID_INPUT", "连接器不能重复")
+  return ids
+}
+
 export function parseCreateBot(input: unknown): CreateBotInput {
   const item = record(input)
   const color = boundedString(item.color, "头像颜色", 7)
@@ -249,6 +264,12 @@ export function parseCreateBot(input: unknown): CreateBotInput {
     ...(memoryMode !== undefined ? { memoryMode: memoryMode as BotMemoryMode } : {}),
     ...(item.allowedSkillNames !== undefined
       ? { allowedSkillNames: parseBotSkillNames(item.allowedSkillNames) }
+      : {}),
+    ...(item.allowedConnectorIds !== undefined
+      ? { allowedConnectorIds: item.allowedConnectorIds === null ? null : parseBotConnectorIds(item.allowedConnectorIds) }
+      : {}),
+    ...(item.groupConnectorIds !== undefined
+      ? { groupConnectorIds: parseBotConnectorIds(item.groupConnectorIds) }
       : {}),
     color,
     ...(item.label !== undefined ? { label: boundedString(item.label, "标签", 80, true) } : {}),

@@ -1,4 +1,5 @@
 import { GROUP_MEMBER_FRESHNESS_MS } from "./im-gateway-store"
+import { botConnectorIds } from "./connector-policy"
 import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
@@ -351,6 +352,7 @@ export class LocalBotHost {
     {
       botId: string
       task: BotTask
+      connectorAccess?: { revision: number; ids: string[] | null }
       lease: BotRunLease
       controller: AbortController
       done: Promise<void>
@@ -781,6 +783,18 @@ export class LocalBotHost {
     const bot = this.store.getBot(id)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
     return bot
+  }
+
+  connectorIdsForTask(taskId: string) {
+    this.requireRunning()
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) return []
+    // Discovery, lookup and dispatch share this read until a host change (including revocation).
+    const revision = this.store.revision()
+    if (run.connectorAccess?.revision !== revision) {
+      run.connectorAccess = { revision, ids: botConnectorIds(this.store, run.task) }
+    }
+    return run.connectorAccess.ids
   }
 
   /** Tool authority is the still-live host lease, never a model-supplied task or request key. */

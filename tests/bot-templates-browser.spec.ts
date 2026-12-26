@@ -100,7 +100,7 @@ async function main() {
         'import React from "react";import {createRoot} from "react-dom/client";',
         'import {BotEditor} from "./src/renderer/src/components/bots/BotEditor";',
         'import {BotTemplateLibrary,BotTemplateShare} from "./src/renderer/src/components/bots/BotTemplates";',
-        'const preview={installationId:"same",name:"代码评审助手".repeat(12),version:"1.0.0",memories:[{name:"对账经验",content:"优先核验差额"}],memoryMode:"disabled",skills:["java-review"],instructions:"评审所选 Java 文件。",files:["templates/report.md"],connections:[{key:"报表",required:true,remote:{url:"https://reports.example.test/mcp"},action:"add",approval:"report-approval"},{key:"工单",required:false,action:"reuse",remote:{url:"https://issues.example.test/mcp"}},{key:"本地浏览器",required:false,setupHint:"local-command"},{key:"个人工单",required:false,setupHint:"service-url"}],needs:[],routines:[{key:"weekly",name:"周五汇总",message:"汇总本周评审"}]};',
+        'const preview={installationId:"same",name:"代码评审助手".repeat(12),version:"1.0.0",memories:[{name:"对账经验",content:"优先核验差额"}],memoryMode:"disabled",skills:["java-review"],instructions:"评审所选 Java 文件。",files:["templates/report.md"],connections:[{key:"报表",required:true,remote:{url:"https://reports.example.test/mcp"},action:"add",approval:"report-approval"},{key:"工单",required:false,action:"reuse",localName:"我的工单",approval:"issue-approval",remote:{url:"https://issues.example.test/mcp"}},{key:"本地浏览器",required:false,setupHint:"local-command"},{key:"个人工单",required:false,setupHint:"service-url"}],needs:[],routines:[{key:"weekly",name:"周五汇总",message:"汇总本周评审"}]};',
         'const entries=(label,n)=>Array.from({length:n},(_,i)=>({id:label+i,name:label+i,selected:i===1,reason:i===2?"仅限本机":undefined}));',
         "const state=window.fixture={pending:[],calls:[],exports:[],published:[],listCalls:0,failDraft:true,failPublish:true,fail:true};",
         "state.profileCalls=[];window.api={dashboard:{userProfiles:async(ids,options)=>{state.profileCalls.push({ids,options});if(state.directoryOffline)throw Error('mock directory offline');return {success:true,data:(state.people??[]).filter(p=>ids.includes(p.sapId))}}}};",
@@ -337,8 +337,8 @@ async function main() {
     await page.getByText("例行任务 · 默认暂停").waitFor()
     await page.getByText("连接应用(MCP)", { exact: true }).waitFor()
     await page.getByText("https://reports.example.test/mcp").waitFor()
-    await page.getByText("使用已有连接", { exact: true }).waitFor()
-    await page.getByText("随 Bot 添加", { exact: true }).waitFor()
+    await page.getByText("复用「我的工单」", { exact: true }).waitFor()
+    await page.getByText("新增连接", { exact: true }).waitFor()
     await page.getByText("需填写本机的启动命令和参数", { exact: true }).waitFor()
     await page.getByText("需填写自己的服务地址", { exact: true }).waitFor()
     assert.equal(await page.getByRole("combobox").count(), 0)
@@ -358,7 +358,7 @@ async function main() {
     assert.equal(await page.evaluate(() => (window as any).fixture.opened), "小审")
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.setup), {
       connections: {},
-      accepted: ["report-approval"]
+      accepted: ["report-approval", "issue-approval"]
     })
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.calls), [
       "same",
