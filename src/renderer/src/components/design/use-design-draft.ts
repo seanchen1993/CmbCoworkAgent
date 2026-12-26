@@ -110,7 +110,14 @@ export function useDesignDraft(draft: DesignDraftState | undefined) {
   }
   return {
     update,
-    ensureDraftSession: (system: DesignSystemInfo | null) => ensureDraftSession(draft, system)
+    ensureDraftSession: (
+      system: DesignSystemInfo | null,
+      telemetryContext?: {
+        entrySurface?: string
+        requirementId?: string
+        requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+      }
+    ) => ensureDraftSession(draft, system, getDesignSessionClient(), telemetryContext)
   }
 }
 
@@ -118,7 +125,12 @@ export function useDesignDraft(draft: DesignDraftState | undefined) {
 export function ensureDraftSession(
   draft: DesignDraftState | undefined,
   system: DesignSystemInfo | null,
-  client: Pick<DesignSessionClient, "create"> = getDesignSessionClient()
+  client: Pick<DesignSessionClient, "create"> = getDesignSessionClient(),
+  telemetryContext?: {
+    entrySurface?: string
+    requirementId?: string
+    requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+  }
 ) {
   if (!draft) throw new Error("草稿已切换")
   if (draft.creation) return draft.creation
@@ -148,7 +160,8 @@ export function ensureDraftSession(
           outputMode: state.outputMode,
           designSystemId: state.selectedDesignSystemId ?? null
         }
-      }
+      },
+      ...(telemetryContext ? { telemetryContext } : {})
     })
     .catch((error) => {
       draft.creation = undefined

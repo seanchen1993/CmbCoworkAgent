@@ -7,6 +7,12 @@ import {
   PRODUCT_EVENTS,
   type ProductEventFact
 } from "../../shared/product-mode-operations"
+import {
+  aggregateDesignOperations,
+  DESIGN_EVENTS,
+  type DesignEventFact,
+  type DesignOperationsData
+} from "../../shared/design-mode-operations"
 import { projectAgentProgress } from "./project-agent-progress"
 import { runProjectAnalysisAgent } from "../services/project-analysis-agent"
 import { registerProjectReportHandlers } from "./project-report"
@@ -17009,6 +17015,109 @@ function makeMockProductModeOperations(range: TimeRange, opts?: OrgFilterOptions
   return aggregateProductOperations(events, range)
 }
 
+export const DESIGN_MODE_EVENT_SOURCE_FIELDS = [
+  "eventId", "eventName", "eventTime", "userName", "sapId", "orgName", "pathName", "upperOrgLv1", "upperOrgLv2",
+  "properties.designSessionId", "properties.runId", "properties.jobId", "properties.commandId",
+  "properties.artifactRevision", "properties.artifactKind", "properties.sessionKind", "properties.sourceKind",
+  "properties.importSource", "properties.importMode", "properties.entrySurface", "properties.requirementId",
+  "properties.requirementAttribution", "properties.durationMs", "properties.errorCode", "properties.status",
+  "properties.dedupeKey"
+] as const
+
+export function buildDesignModeEventQuery(filter: Record<string, unknown>[], searchAfter?: unknown[]): Record<string, unknown> {
+  return {
+    size: 2_000,
+    query: { bool: { filter } },
+    sort: [{ eventTime: "asc" }, { eventId: "asc" }],
+    _source: [...DESIGN_MODE_EVENT_SOURCE_FIELDS],
+    ...(searchAfter ? { search_after: searchAfter } : {})
+  }
+}
+
+export function indexFirstDesignSessionCreations(events: DesignEventFact[]): Map<string, DesignEventFact> {
+  const byId = new Map<string, DesignEventFact>()
+  for (const event of events) {
+    const id = event.properties.designSessionId
+    if (id && !byId.has(id)) byId.set(id, event)
+  }
+  return byId
+}
+
+async function fetchDesignModeEvents(filter: Record<string, unknown>[]): Promise<DesignEventFact[]> {
+  const pageSize = 2_000
+  const events: DesignEventFact[] = []
+  let after: unknown[] | undefined
+  for (;;) {
+    const raw = (await esQuery(getEsIndex("event"), buildDesignModeEventQuery(filter, after))) as { timed_out?: boolean; _shards?: { failed?: number }; hits?: { hits?: Array<{ _source?: DesignEventFact; sort?: unknown[] }> } }
+    assertProjectModeResultComplete(raw)
+    const hits = raw.hits?.hits ?? []
+    for (const hit of hits) if (hit._source) events.push(hit._source)
+    if (hits.length < pageSize) break
+    after = hits[hits.length - 1].sort
+    if (!after || events.length >= 100_000) throw new Error("设计模式事件过多，无法完整统计当前范围")
+  }
+  return events
+}
+
+async function fetchDesignModeOperations(range: TimeRange, opts?: OrgFilterOptions): Promise<DesignOperationsData> {
+  const access = requireDashboardProjectModeAccess()
+  const orgFilter = buildProjectModeOrgFilter(opts, access)
+  const scope = [{ term: { eventCategory: "design" } }, ...(orgFilter ? [orgFilter] : [])]
+  const events = await fetchDesignModeEvents([
+    ...scope,
+    { range: { eventTime: { gte: range.from, lte: range.to } } }
+  ])
+  const data = aggregateDesignOperations(events, range)
+  const missingIds = data.sessionDetails.filter((row) => !row.entrySurface || !row.requirementAttribution || !row.sessionKind || !row.sourceKind).map((row) => row.id)
+  const batchSize = 5_000
+  for (let offset = 0; offset < missingIds.length; offset += batchSize) {
+    const batch = await fetchDesignModeEvents([
+      ...scope,
+      { term: { eventName: DESIGN_EVENTS.sessionCreated } },
+      { terms: { "properties.designSessionId": missingIds.slice(offset, offset + batchSize) } },
+      { range: { eventTime: { lt: range.from } } }
+    ])
+    const byId = indexFirstDesignSessionCreations(batch)
+    for (const row of data.sessionDetails) {
+      const event = byId.get(row.id)
+      if (!event) continue
+      row.entrySurface ||= event.properties.entrySurface || null
+      row.requirementAttribution ||= event.properties.requirementAttribution || null
+      row.sessionKind ||= event.properties.sessionKind || null
+      row.sourceKind ||= event.properties.sourceKind || null
+      row.time ||= event.eventTime
+    }
+  }
+  const sourceModes = new Map<string, number>()
+  for (const row of data.sessionDetails) {
+    const name = row.sourceKind || row.sessionKind || "unknown"
+    sourceModes.set(name, (sourceModes.get(name) ?? 0) + 1)
+  }
+  data.sourceModes = [...sourceModes.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([name, count]) => ({ name, count }))
+  return data
+}
+
+export function makeMockDesignModeOperations(range: TimeRange, opts?: OrgFilterOptions): DesignOperationsData {
+  const selected = normalizeUpperOrgLv1List(opts?.upperOrgLv1)
+  const orgs = makeMockOrgOptions()
+  const events: DesignEventFact[] = []
+  for (let index = 0; index < 72; index++) {
+    const org = orgs[index % orgs.length]
+    if (selected.length && !selected.includes(org)) continue
+    const id = `mock-design-${index + 1}`
+    const time = mockProjectCreatedAt(range, (index + 1) / 74)
+    const base = { eventTime: time, userName: `设计用户${(index % 10) + 1}`, sapId: `mock-design-user-${(index % 10) + 1}`, upperOrgLv1: org === DASHBOARD_UNCLASSIFIED_ORG ? "" : org, properties: { designSessionId: id, sessionKind: index % 3 === 0 ? "canvas" : "prompt", sourceKind: index % 3 === 0 ? "blank_canvas" : "prompt", entrySurface: index % 2 ? "independent" : "local_requirement", requirementAttribution: index % 2 ? "independent" : "local_requirement" } }
+    events.push({ ...base, eventName: DESIGN_EVENTS.sessionCreated })
+    events.push({ ...base, eventName: DESIGN_EVENTS.runStarted, properties: { ...base.properties, runId: `${id}:run` } })
+    events.push({ ...base, eventName: index % 7 === 0 ? DESIGN_EVENTS.runFailed : DESIGN_EVENTS.runCompleted, properties: { ...base.properties, runId: `${id}:run` } })
+    events.push({ ...base, eventName: DESIGN_EVENTS.artifactCommitted, properties: { ...base.properties, artifactRevision: 1, artifactKind: "generated" } })
+    if (index % 4 === 0) events.push({ ...base, eventName: DESIGN_EVENTS.importCompleted, properties: { ...base.properties, jobId: `${id}:job`, importMode: "new_session", importSource: "html" } })
+  }
+  return aggregateDesignOperations(events, range)
+}
+
 // Manual corrections must target only the user's documents selected at preview time.
 async function writeCommitPushMark(ndjson: string): Promise<unknown> {
   const index = getEsIndex("event")
@@ -17196,6 +17305,19 @@ export function registerDashboardHandlers(
       }
       try {
         return { success: true, data: await fetchProductModeOperations(range, opts) }
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:designModeOperations",
+    async (_, range: TimeRange, opts?: OrgFilterOptions) => {
+      if (import.meta.env.DEV) return { success: true, data: makeMockDesignModeOperations(range, opts) }
+      try {
+        return { success: true, data: await fetchDesignModeOperations(range, opts) }
       } catch (error) {
         return { success: false, error: error instanceof Error ? error.message : String(error) }
       }

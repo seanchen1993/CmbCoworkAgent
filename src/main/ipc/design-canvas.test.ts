@@ -28,7 +28,7 @@ describe("canvas IPC", () => {
       return { id: requestId, meta: { groupId } }
     })
     const controller = registerDesignCanvasHandlers({
-      documents: { create } as never, host: {} as never, workspace: () => process.cwd(), canOpen: () => true,
+      documents: { create, current: () => ({ head: { revision: 1 } }) } as never, host: {} as never, workspace: () => process.cwd(), canOpen: () => true,
       resolveDesignSystem: id => id === system.id ? system : undefined,
       readSessionGroup: () => "other",
       async withGroupCreation(id, work) {
@@ -140,7 +140,7 @@ describe("canvas IPC", () => {
     const create = vi.fn().mockResolvedValue({ id: "ds_new" })
     const workspace = process.cwd()
     const controller = registerDesignCanvasHandlers({
-      documents: { create } as never,
+      documents: { create, current: () => ({ head: { revision: 1 } }) } as never,
       host: {} as never,
       workspace: () => workspace,
       readSessionGroup: () => "source-group",

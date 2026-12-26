@@ -79,8 +79,24 @@ describe("design browser opening", () => {
     const duplicate = commit(event, "url", request)
     expect(await Promise.all([first, duplicate])).toEqual([snapshot, snapshot])
     expect(occupied.size).toBe(0)
-    expect(adopt).toHaveBeenCalledExactlyOnceWith(sender, request, { artifactPath: "/w/file.html" })
-    expect(verify).toHaveBeenCalledExactlyOnceWith(11, "url", request)
+    expect(adopt).toHaveBeenCalledOnce()
+    expect(adopt.mock.calls[0]).toEqual([
+      sender,
+      expect.objectContaining({
+        ...request,
+        telemetry: { requestId: "url", importSource: "url", importMode: "new_session" }
+      }),
+      { artifactPath: "/w/file.html" }
+    ])
+    expect(verify).toHaveBeenCalledOnce()
+    expect(verify.mock.calls[0]).toEqual([
+      11,
+      "url",
+      expect.objectContaining({
+        ...request,
+        telemetry: { requestId: "url", importSource: "url", importMode: "new_session" }
+      })
+    ])
     expect(release).toHaveBeenCalledExactlyOnceWith(11, "url", true)
     expect(await commit(event, "url", request)).toEqual(snapshot)
     for (const patch of [{ groupId: null }, { initialSettings: {} }, { seed: { ...seed, workspacePath: "/other" } },

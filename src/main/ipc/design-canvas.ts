@@ -60,6 +60,7 @@ import type {
   CanvasPixsoImportCommit
 } from "../../shared/design-canvas-pixso-ipc"
 import { CanvasDomImporter } from "../services/design/canvas/dom-import"
+import { designModeTelemetry } from "../services/design/design-mode-telemetry"
 import { exceedsBoardBudget } from "../services/design/canvas/dom-batches"
 import { runDomCompiler } from "../services/design/canvas/dom-compiler-host"
 import type { HtmlSessionSource } from "../services/design/canvas/html-session-input"
@@ -1124,6 +1125,33 @@ export function registerDesignCanvasHandlers(options: {
     patch: options.patchViewport,
     read: options.readViewport
   })
+  const emitCanvasImportFacts = (
+    sessionIds: readonly string[],
+    request: { jobId: string; commandId: string },
+    importSource: string,
+    importMode: "new_session" | "insert_existing",
+    artifactKind: string
+  ): void => {
+    for (const sessionId of [...new Set(sessionIds)].filter(Boolean)) {
+      const current = options.documents.current(sessionId)
+      designModeTelemetry.importCompleted({
+        designSessionId: sessionId,
+        jobId: request.jobId,
+        commandId: request.commandId,
+        importSource,
+        importMode,
+        sessionKind: "canvas",
+        sourceKind: importSource
+      })
+      designModeTelemetry.artifactCommitted({
+        designSessionId: sessionId,
+        artifactRevision: current.head.revision,
+        artifactKind,
+        sessionKind: "canvas",
+        sourceKind: importSource
+      })
+    }
+  }
   const { withGroupCreation } = options
   const importer = new CanvasFigImporter(
     options.documents,
@@ -1283,6 +1311,7 @@ export function registerDesignCanvasHandlers(options: {
     const snapshot = await withGroupCreation(request?.groupId, () =>
       importer.commitFigImport(event.sender.id, request)
     )
+    emitCanvasImportFacts([snapshot.id], request, "fig", "new_session", "fig_import")
     if (!event.sender.isDestroyed()) options.watch?.(event.sender, snapshot.id)
     return snapshot
   })
@@ -1386,6 +1415,10 @@ export function registerDesignCanvasHandlers(options: {
       )
     const result =
       request.mode === "new" ? await withGroupCreation(request.groupId, commit) : await commit()
+    if (result.status === "created")
+      emitCanvasImportFacts([result.session.id], request, "pixso_zip", "new_session", "pixso_import")
+    else if (result.status === "inserted")
+      emitCanvasImportFacts(request.mode === "insert" ? [request.sessionId] : [], request, "pixso_zip", "insert_existing", "pixso_import")
     if (result.status === "created" && !event.sender.isDestroyed())
       options.watch?.(event.sender, result.session.id)
     return result
@@ -1613,7 +1646,24 @@ export function registerDesignCanvasHandlers(options: {
         },
         groupId
       )
-    return withGroupCreation(groupId, commit)
+    return withGroupCreation(groupId, commit).then((result) => {
+      if (result.status === "created") {
+        const additionalSessions = "additionalSessions" in result && Array.isArray(result.additionalSessions)
+          ? result.additionalSessions
+          : []
+        const sessionIds = [result.session.id, ...additionalSessions.map((session) => session.id)]
+        emitCanvasImportFacts(
+          sessionIds,
+          request,
+          "html",
+          "new_session",
+          "dom_import"
+        )
+      } else if (result.status === "inserted") {
+        emitCanvasImportFacts(request.mode === "insert" ? [request.sessionId] : [], request, "html", "insert_existing", "dom_import")
+      }
+      return result
+    })
   })
   return Object.assign(controller, {
     commitStagedPackagePage: (

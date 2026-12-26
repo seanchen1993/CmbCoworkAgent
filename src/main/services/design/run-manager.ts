@@ -3,6 +3,7 @@ import {
   DEFAULT_DESIGN_SESSION_SETTINGS,
   type DesignSessionSettingsPatch
 } from "../../../shared/managed-design-session"
+import type { DesignModeTelemetry } from "./design-mode-telemetry"
 import { validateDesignTitle } from "../../../shared/design-title"
 import type { DesignSessionRenameRequest } from "../../../shared/managed-design-session"
 import type { CanvasCommit } from "./session-store"
@@ -130,6 +131,7 @@ function defaultLoadDirectEdit(): Promise<DirectEditRuntime> {
 }
 
 export interface DesignRunDependencies {
+  telemetry?: DesignModeTelemetry
   cancelUserInputs?: (sessionId: string, runId: string, reason: string) => void
   resolvePageAssets?: (
     snapshot: DesignSessionSnapshot,
@@ -207,6 +209,12 @@ export class DesignRunManager {
   private lastSubmissionTime = 0
   private groupRevision = 0
 
+  private emitTelemetry(action: () => void): void {
+    try { action() } catch (error) {
+      console.warn(`[DesignTelemetry] suppressed manager hook failure: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   constructor(
     private readonly store: DesignSessionStore,
     private readonly deps: DesignRunDependencies
@@ -248,6 +256,13 @@ export class DesignRunManager {
             undefined,
             oldRun ? { id: oldRun, status: "interrupted" } : undefined
           )
+          if (oldRun) this.emitTelemetry(() => this.deps.telemetry?.runFinished({
+            designSessionId: next.id,
+            runId: oldRun,
+            status: "interrupted",
+            sessionKind: next.meta.kind,
+            sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind
+          }))
         } catch (error) {
           console.warn(`[Design] Failed to recover interrupted session: ${summary.id}`, error)
         }
@@ -754,7 +769,7 @@ export class DesignRunManager {
     const creationFingerprint = createHash("sha256")
       .update(designCreationKey(creation))
       .digest("hex")
-    return this.commit(
+    const created = this.commit(
       {
         id: seed.id,
         workspacePath: seed.workspacePath,
@@ -782,6 +797,38 @@ export class DesignRunManager {
       canvasCommit,
       origin
     )
+    if (!migrated) this.emitTelemetry(() => this.deps.telemetry?.sessionCreated({
+      designSessionId: created.id,
+      sessionKind: created.meta.kind,
+      sourceKind: created.meta.kind === "canvas" && (created.state.canvas?.revision ?? 0) === 0
+        && created.state.canvas?.source === "blank"
+        ? "blank_canvas"
+        : created.state.sourceInfo?.kind,
+      ...seed.telemetryContext
+    }))
+    const importMode = seed.telemetry?.importMode
+    if (!migrated && importMode) {
+      this.emitTelemetry(() => this.deps.telemetry?.importCompleted({
+        designSessionId: created.id,
+        requestId: seed.telemetry?.requestId,
+        jobId: seed.telemetry?.jobId,
+        commandId: seed.telemetry?.commandId,
+        importSource: seed.telemetry?.importSource ?? created.state.sourceInfo?.kind ?? created.meta.kind,
+        importMode,
+        sessionKind: created.meta.kind,
+        sourceKind: created.state.sourceInfo?.kind,
+        ...seed.telemetryContext
+      }))
+      this.emitTelemetry(() => this.deps.telemetry?.artifactCommitted({
+        designSessionId: created.id,
+        artifactRevision: created.state.artifactRevision ?? created.state.canvas?.revision ?? 0,
+        artifactKind: "import",
+        sessionKind: created.meta.kind,
+        sourceKind: created.state.sourceInfo?.kind,
+        ...seed.telemetryContext
+      }))
+    }
+    return created
   }
 
   commitCanvas(
@@ -1628,6 +1675,12 @@ export class DesignRunManager {
       next.id,
       transition?.canvasCommit
     )
+    this.emitTelemetry(() => this.deps.telemetry?.runStarted({
+      designSessionId: result.id,
+      runId: run.id,
+      sessionKind: result.meta.kind,
+      sourceKind: result.state.sourceInfo?.kind ?? result.state.requirementOrigin?.kind
+    }))
     run.snapshot = clone(result)
     if (replaced) this.discardQuestions(next.id, replaced)
     this.active.set(next.id, run)
@@ -2170,6 +2223,35 @@ export class DesignRunManager {
       undefined,
       next.id
     )
+    if (terminal) {
+      const status = state.generationState === "done" ? "completed" : state.generationState === "error" ? "failed" : state.generationState === "cancelled" ? "cancelled" : "interrupted"
+      this.emitTelemetry(() => this.deps.telemetry?.runFinished({
+        designSessionId: next.id,
+        runId: run.id,
+        status,
+        durationMs: typeof state.generationMetrics?.startedAt === "number" ? Date.now() - state.generationMetrics.startedAt : undefined,
+        sessionKind: next.meta.kind,
+        sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind
+      }))
+      if (
+        status === "completed" &&
+        run.request.kind !== "questions" &&
+        run.request.kind !== "answer" &&
+        !events.some(
+          (event) =>
+            event.type === "done" &&
+            event.answer !== undefined &&
+            !event.html &&
+            !event.patchResult
+        )
+      ) this.emitTelemetry(() => this.deps.telemetry?.artifactCommitted({
+        designSessionId: next.id,
+        artifactRevision: next.state.artifactRevision ?? 0,
+        artifactKind: run.request.kind === "canvas" ? "canvas" : "generated",
+        sessionKind: next.meta.kind,
+        sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind
+      }))
+    }
     run.pending.splice(0, events.length)
     if (terminal) {
       this.runApprovals.delete(run.id)
@@ -2413,6 +2495,8 @@ export class DesignRunManager {
       designSystemCategory?: string | null
       routePath?: string
       pageRole?: DesignPageRole
+      operation?: "external_import" | "group_expansion"
+      telemetry?: { jobId?: string; commandId?: string; requestId?: string; importSource?: string; importMode?: "new_session" | "insert_existing" }
     }
   ): DesignSessionSnapshot {
     if (!/^ds_[a-zA-Z0-9_-]+$/.test(id)) throw new Error("设计会话 ID 无效")
@@ -2496,6 +2580,29 @@ export class DesignRunManager {
           : undefined
       )
       this.replayProjections()
+      const operation = options.operation ?? "external_import"
+      const baseTelemetry = {
+        designSessionId: committed.id,
+        sessionKind: committed.meta.kind,
+        sourceKind: committed.state.sourceInfo?.kind,
+        ...options.telemetryContext
+      }
+      this.emitTelemetry(() => this.deps.telemetry?.sessionCreated(baseTelemetry))
+      if (operation === "external_import") {
+        this.emitTelemetry(() => this.deps.telemetry?.importCompleted({
+          ...baseTelemetry,
+          requestId: options.telemetry?.requestId,
+          jobId: options.telemetry?.jobId,
+          commandId: options.telemetry?.commandId,
+          importSource: options.telemetry?.importSource ?? options.sourceInfo.kind,
+          importMode: "new_session"
+        }))
+      }
+      this.emitTelemetry(() => this.deps.telemetry?.artifactCommitted({
+        ...baseTelemetry,
+        artifactRevision: committed.state.artifactRevision ?? 1,
+        artifactKind: operation === "group_expansion" ? "group_expansion" : "import"
+      }))
       return committed
     }
 
@@ -2605,6 +2712,28 @@ export class DesignRunManager {
       options.requirementOrigin
     )
     this.replayProjections()
+    const operation = options.operation ?? "external_import"
+    const baseTelemetry = {
+      designSessionId: committed.id,
+      sessionKind: committed.meta.kind,
+      sourceKind: committed.state.sourceInfo?.kind,
+      ...options.telemetryContext
+    }
+    if (operation === "external_import") {
+      this.emitTelemetry(() => this.deps.telemetry?.importCompleted({
+        ...baseTelemetry,
+        requestId: options.telemetry?.requestId,
+        jobId: options.telemetry?.jobId,
+        commandId: options.telemetry?.commandId,
+        importSource: options.telemetry?.importSource ?? options.sourceInfo.kind,
+        importMode: "insert_existing"
+      }))
+    }
+    this.emitTelemetry(() => this.deps.telemetry?.artifactCommitted({
+      ...baseTelemetry,
+      artifactRevision: committed.state.artifactRevision ?? 1,
+      artifactKind: operation === "group_expansion" ? "group_expansion" : "import"
+    }))
     return committed
   }
 
@@ -2778,6 +2907,10 @@ export class DesignRunManager {
     const latestSummary = this.summaries.get(id)
     const seq = (latestSummary?.seq ?? summary.seq) + 1
     this.store.remove(id, canvasWorkspace, htmlWorkspace)
+    this.emitTelemetry(() => this.deps.telemetry?.sessionDeleted({
+      designSessionId: id,
+      sessionKind: summary.meta.kind
+    }))
     this.sessions.delete(id)
     this.summaries.delete(id)
     this.committedInSession.delete(id)

@@ -259,6 +259,19 @@ export const DEFAULT_DESIGN_SESSION_SETTINGS: Readonly<DesignSessionSettings> = 
 export interface DesignCreationOptions {
   groupId?: string | null
   initialSettings?: Partial<DesignSessionSettings>
+  telemetryContext?: {
+    entrySurface?: string
+    requirementId?: string
+    requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+  }
+  /** Main-process-only import metadata. It is bounded again before emission. */
+  telemetry?: {
+    requestId?: string
+    jobId?: string
+    commandId?: string
+    importSource?: string
+    importMode?: "new_session" | "insert_existing"
+  }
 }
 
 export function validateDesignSettingsPatch(settings: Partial<DesignSessionSettings>): void {

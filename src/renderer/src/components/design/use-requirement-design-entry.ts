@@ -35,6 +35,11 @@ type CreateRequirementSession = (
     outputMode?: "html" | "vector"
     canvasPlanningProfile?: "default" | "requirement-prototype"
     requirementWorkspace?: DesignRequirementWorkspace
+    telemetryContext?: {
+      entrySurface?: string
+      requirementId?: string
+      requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+    }
     activate?: boolean
   }
 ) => Promise<DesignSessionSnapshot>
@@ -257,6 +262,11 @@ export function useRequirementDesignEntry({
                 outputMode: useCanvas ? "vector" : "html",
                 canvasPlanningProfile: useCanvas ? "requirement-prototype" : undefined,
                 requirementWorkspace,
+                telemetryContext: {
+                  entrySurface: entry.source === "space" ? "requirement_space" : "local_requirement",
+                  requirementId: entry.requirementId,
+                  requirementAttribution: entry.source === "space" ? "requirement_space" : "local_requirement"
+                },
                 activate: false
               }
             )

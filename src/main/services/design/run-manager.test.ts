@@ -13,6 +13,7 @@ import {
 } from "../../../shared/managed-design-session"
 import { DesignSessionStore } from "./session-store"
 import { DesignRunManager, type DesignRunDependencies } from "./run-manager"
+import type { DesignModeTelemetry } from "./design-mode-telemetry"
 import { inspectDesignDocument, type DesignDraftPreview } from "../../../shared/design-progressive"
 import { readTweakDeclaration, materializeTweaks } from "../../../shared/design-tweaks"
 
@@ -286,6 +287,121 @@ describe("background design conversations", () => {
     })).toThrow("database busy")
     expect(project).toHaveBeenCalledTimes(2)
     expect(h.manager.get("ds_a").state.artifactPackage).toEqual(artifactPackage)
+  })
+
+  it("emits one session and artifact fact for group expansion without an import fact", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const artifactPackage = { version: "pkg_group", entryPath: "detail.html", assetCount: 0, sourceKind: "html" } as const
+    h.manager.commitImportedDesign("ds_group", {
+      createNew: true,
+      workspacePath: "/workspace",
+      html: "<h1>关联页面</h1>",
+      artifactPath: "/workspace/detail.html",
+      artifactPackage,
+      artifactMetadata: { artifactId: "ds_group_design-main", createdAt: "", updatedAt: "", artifactPackage },
+      sourceInfo: { kind: "import_html", label: "关联页面" },
+      userMessage: "关联页面",
+      assistantMessage: "已创建",
+      operation: "group_expansion"
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledOnce()
+    expect(telemetry.importCompleted).not.toHaveBeenCalled()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledOnce()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactKind: "group_expansion" }))
+  })
+
+  it("emits only session creation for a blank canvas", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const state = { ...createDesignState(), canvas: { source: "blank" as const, revision: 0 } }
+    h.manager.create({
+      id: "ds_blank",
+      meta: { id: "ds_blank", kind: "canvas", title: "空白画布", createdAt: 1, updatedAt: 1, canvas: { source: "blank", revision: 0 } },
+      state,
+      workspacePath: "/workspace"
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledWith(expect.objectContaining({ sourceKind: "blank_canvas", sessionKind: "canvas" }))
+    expect(telemetry.importCompleted).not.toHaveBeenCalled()
+  })
+
+  it("keeps creation attribution and import metadata on a new session", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.manager.create({
+      id: "ds_url_import",
+      meta: { id: "ds_url_import", kind: "import_url", title: "网页", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), sourceInfo: { kind: "import_url", label: "网页" } },
+      workspacePath: "/workspace",
+      telemetryContext: {
+        entrySurface: "requirement_space",
+        requirementId: "req-1",
+        requirementAttribution: "requirement_space"
+      },
+      telemetry: {
+        requestId: "url-1",
+        jobId: "url-1",
+        commandId: "url-1",
+        importSource: "url",
+        importMode: "new_session"
+      }
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledWith(expect.objectContaining({
+      entrySurface: "requirement_space",
+      requirementId: "req-1",
+      requirementAttribution: "requirement_space"
+    }))
+    expect(telemetry.importCompleted).toHaveBeenCalledWith(expect.objectContaining({
+      importMode: "new_session",
+      importSource: "url",
+      jobId: "url-1"
+    }))
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactKind: "import" }))
+  })
+
+  it("emits import telemetry with distinct modes for new and existing sessions", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const artifactPackage = { version: "pkg_mode", entryPath: "index.html", assetCount: 0, sourceKind: "html" } as const
+    const options = {
+      workspacePath: "/workspace", html: "<h1>导入</h1>", artifactPath: "/workspace/index.html", artifactPackage,
+      artifactMetadata: { artifactId: "mode", createdAt: "", updatedAt: "", artifactPackage },
+      sourceInfo: { kind: "import_html" as const, label: "导入" }, userMessage: "导入", assistantMessage: "完成",
+      operation: "external_import" as const, telemetry: { jobId: "job", commandId: "command", importSource: "html" }
+    }
+    h.manager.commitImportedDesign("ds_new_import", { ...options, createNew: true })
+    h.manager.commitImportedDesign("ds_existing", { ...options, createNew: true, telemetry: { ...options.telemetry, jobId: "job-2", commandId: "command-2" } })
+    h.manager.commitImportedDesign("ds_existing", { ...options, createNew: false, telemetry: { ...options.telemetry, jobId: "job-3", commandId: "command-3" } })
+    expect(telemetry.importCompleted).toHaveBeenNthCalledWith(1, expect.objectContaining({ importMode: "new_session" }))
+    expect(telemetry.importCompleted).toHaveBeenNthCalledWith(3, expect.objectContaining({ importMode: "insert_existing" }))
   })
 
   it.each([
@@ -1453,7 +1569,15 @@ it("retains newer composer UI while buffered model events finalize", async () =>
 
 describe("startup summary loading and bounded LRU cache", () => {
   it("loads only summaries on startup and recovers busy sessions via targeted reads", async () => {
-    const h = harness()
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
     h.create("ds_idle_1")
     h.create("ds_idle_2")
     h.create("ds_busy")
@@ -1476,6 +1600,7 @@ describe("startup summary loading and bounded LRU cache", () => {
     const items = reopened.list()
     expect(items.map((i) => i.id)).toEqual(["ds_busy", "ds_idle_2", "ds_idle_1"])
     expect(items.find((i) => i.id === "ds_busy")?.generationState).toBe("interrupted")
+    expect(telemetry.runFinished).toHaveBeenCalledWith(expect.objectContaining({ status: "interrupted", designSessionId: "ds_busy" }))
   })
 
   it("keeps cold-load normalization cleared across eviction while preserving commits from this session", () => {

@@ -3657,6 +3657,8 @@ const api = {
     sendResponse: (response: UserInputResponse): void => {
       ipcRenderer.send("userInput:response", response)
     },
+    submitResponse: (response: UserInputResponse): Promise<{ accepted: boolean; code?: string }> =>
+      ipcRenderer.invoke("userInput:submit", response) as Promise<{ accepted: boolean; code?: string }>,
     rebindDesignRequest: (requestId: string, sessionId: string, runId: string): Promise<UserInputRequest | null> =>
       ipcRenderer.invoke("userInput:rebindDesignRequest", { requestId, sessionId, runId }) as Promise<UserInputRequest | null>,
     getPending: (threadId: string): Promise<UserInputRequest | null> =>
@@ -4240,6 +4242,14 @@ const api = {
       data?: import("../shared/product-mode-operations").ProductOperationsData
       error?: string
     }> => ipcRenderer.invoke("dashboard:productModeOperations", range, opts),
+    designModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/design-mode-operations").DesignOperationsData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:designModeOperations", range, opts),
     projectReportWorkspace: (): ReturnType<ProjectReportApi["projectReportWorkspace"]> =>
       ipcRenderer.invoke("dashboard:projectReportWorkspace"),
     projectReportRead: (
@@ -5230,6 +5240,7 @@ const api = {
       setTheme: (request) => ipcRenderer.invoke(CANVAS_API.setTheme, request),
       refresh: (request) => ipcRenderer.invoke(CANVAS_API.refresh, request),
       flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
+      inspect: (request: { sessionId: string; selection?: string[] }) => ipcRenderer.invoke(CANVAS_API.inspect, request),
       detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
       getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),
       history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),

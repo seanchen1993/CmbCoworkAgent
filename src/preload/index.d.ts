@@ -2770,6 +2770,7 @@ interface CustomAPI {
   }
   userInput: {
     sendResponse: (response: UserInputResponse) => void
+    submitResponse: (response: UserInputResponse) => Promise<{ accepted: boolean; code?: string }>
     rebindDesignRequest: (requestId: string, sessionId: string, runId: string) => Promise<UserInputRequest | null>
     getPending: (threadId: string) => Promise<UserInputRequest | null>
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void) => () => void
@@ -3100,6 +3101,14 @@ interface CustomAPI {
     ) => Promise<{
       success: boolean
       data?: import("../shared/product-mode-operations").ProductOperationsData
+      error?: string
+    }>
+    designModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ) => Promise<{
+      success: boolean
+      data?: import("../shared/design-mode-operations").DesignOperationsData
       error?: string
     }>
     cancelRequests: (families?: string[]) => Promise<{ cancelled: number }>

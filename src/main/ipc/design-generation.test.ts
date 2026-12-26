@@ -436,8 +436,23 @@ describe("local design import workspace", () => {
       id, state: createDesignState(), meta: { id, title: id, createdAt: 1, updatedAt: 1 }
     })
     const requirementWorkspace = { source: "local", requirementId: "req-test", workspacePath }
-    await expect(create(event, { ...seed("ds_first_required"), requirementWorkspace }))
+    await expect(create(event, {
+      ...seed("ds_first_required"),
+      requirementWorkspace,
+      telemetryContext: {
+        entrySurface: "requirement_space",
+        requirementId: "req-test",
+        requirementAttribution: "requirement_space"
+      }
+    }))
       .resolves.toMatchObject({ workspacePath, workspacePolicyVersion: 1 })
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+      telemetryContext: {
+        entrySurface: "requirement_space",
+        requirementId: "req-test",
+        requirementAttribution: "requirement_space"
+      }
+    }))
     await expect(create(event, { ...seed("ds_first_required"), requirementWorkspace, workspaceParentPath: mocks.root }))
       .rejects.toThrow("一种")
     await expect(create(event, { ...seed("ds_sibling"), requirementWorkspace }))

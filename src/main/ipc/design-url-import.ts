@@ -158,8 +158,28 @@ export function registerDesignUrlImportHandlers(
       if (!completed) throw new Error("请先完成其他网页导入")
       commands.delete(completed[0])
     }
+    // Keep the request identity on the commit so the owning manager can emit the
+    // import fact exactly once at its durable commit boundary. This handler does
+    // not emit telemetry itself.
+    const enrichedCommit = {
+      ...commit,
+      telemetry: {
+        ...commit.telemetry,
+        requestId,
+        importSource: commit.telemetry?.importSource ?? "url",
+        importMode: "new_session" as const
+      }
+    }
+    const enrichedRun = async () => {
+      const originalAdopt = adopt
+      if (!originalAdopt) throw new Error("网页导入提交处理器不可用")
+      return service.adopt(event.sender.id, requestId, (paths) => {
+        workspaces?.verify(event.sender.id, requestId, enrichedCommit)
+        return originalAdopt(event.sender, enrichedCommit, paths)
+      })
+    }
     const receipt = { fingerprint, completed: false,
-      result: workspaces ? workspaces.withGroupCreation(commit.groupId, run) : run() }
+      result: workspaces ? workspaces.withGroupCreation(enrichedCommit.groupId, enrichedRun) : enrichedRun() }
     commands.set(requestId, receipt)
     try {
       const snapshot = await receipt.result

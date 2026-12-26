@@ -2568,6 +2568,11 @@ export function DesignView({
         canvasPlanningProfile?: CanvasPlanningProfile
         workspaceParentPath?: string
         requirementWorkspace?: DesignRequirementWorkspace
+        telemetryContext?: {
+          entrySurface?: string
+          requirementId?: string
+          requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+        }
         activate?: boolean
       }
     ): Promise<DesignSessionSnapshot> => {
@@ -2610,7 +2615,8 @@ export function DesignView({
         state: session.tabStates[SINGLE_DESIGN_TAB_ID],
         ...(options?.requirementWorkspace
           ? { requirementWorkspace: options.requirementWorkspace }
-          : { workspaceParentPath: options?.workspaceParentPath })
+          : { workspaceParentPath: options?.workspaceParentPath }),
+        ...(options?.telemetryContext ? { telemetryContext: options.telemetryContext } : {})
       })
       return snapshot
     },

@@ -228,6 +228,7 @@ import {
 } from "../../shared/thread-incarnation"
 import { DesignSessionStore } from "../services/design/session-store"
 import { DesignRunManager } from "../services/design/run-manager"
+import { designModeTelemetry } from "../services/design/design-mode-telemetry"
 import {
   setDesignUserInputWindowAuthorizer,
   subscribePendingUserInput,
@@ -3026,6 +3027,7 @@ export function registerDesignHandlers(
   }
 
   const manager = new DesignRunManager(sessionStore, {
+    telemetry: designModeTelemetry,
     cancelUserInputs: (sessionId, runId, reason) =>
       cancelUserInputsForDesignRun(sessionId, runId, reason),
     continueBrief: (confirmation) => confirmBrief(confirmation),
@@ -4106,7 +4108,9 @@ export function registerDesignHandlers(
           sourceInfo: primary.state.sourceInfo ?? { kind: "import_html", label: primary.meta.title },
           userMessage: primary.state.originalPrompt || "生成单页设计",
           assistantMessage: "设计页面已生成。",
-          designSystemId: primary.state.selectedDesignSystemId
+          designSystemId: primary.state.selectedDesignSystemId,
+          operation: "group_expansion",
+          telemetry: { requestId: runId, jobId: runId, commandId: runId, importSource: "group-package" }
         })
         pendingGroupPackages.delete(sessionId)
         await rollbackStage(stage)
@@ -4252,7 +4256,9 @@ export function registerDesignHandlers(
           userMessage: `[分组包页面：${route.routePath}]`,
           assistantMessage: "分组包页面已提交。",
           designSystemId: pending.designSystemId ?? null,
-          routePath: undefined
+          routePath: undefined,
+          operation: "group_expansion",
+          telemetry: { requestId: runId, jobId: runId, commandId: runId, importSource: "group-package" }
         })
         if (!isPrimary) {
           createdSiblingIds.push(route.sessionId)
@@ -4298,7 +4304,9 @@ export function registerDesignHandlers(
                 }),
                 sourceInfo: previousState.sourceInfo ?? { kind: "import_html", label: primaryBefore.meta.title },
                 userMessage: "恢复分组包提交前的页面。",
-                assistantMessage: "已恢复提交前页面。"
+                assistantMessage: "已恢复提交前页面。",
+                operation: "group_expansion",
+                telemetry: { requestId: runId, jobId: runId, commandId: runId, importSource: "group-package-rollback" }
               })
             }
           }
@@ -4959,6 +4967,8 @@ export function registerDesignHandlers(
           workspacePath,
           groupId: seed.groupId,
           initialSettings: seed.initialSettings,
+          telemetryContext: seed.telemetryContext,
+          telemetry: seed.telemetry,
           workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION
         })
       } finally {
@@ -4974,6 +4984,8 @@ export function registerDesignHandlers(
         workspacePath,
         groupId: seed.groupId,
         initialSettings: seed.initialSettings,
+        telemetryContext: seed.telemetryContext,
+        telemetry: seed.telemetry,
         workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION
       })
       workspaces.commitAllocation(workspacePath)
@@ -6563,6 +6575,10 @@ export function registerDesignHandlers(
                 await canvasController.closeSession(owner, id)
                 await canvasDocuments.remove(id)
                 capabilities.revokeSession(id, "canvas-deleted", true)
+                designModeTelemetry.sessionDeleted({
+                  designSessionId: id,
+                  sessionKind: summary.meta.kind
+                })
               } finally {
                 finishDelete()
               }
@@ -6702,6 +6718,7 @@ export function registerDesignHandlers(
             {
               ...seed,
               workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION,
+              telemetry: commit.telemetry,
               state: {
                 ...seed.state,
                 html,
@@ -6727,7 +6744,11 @@ export function registerDesignHandlers(
           return snapshot
         }
         return manager.create(
-          { ...seed, workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION },
+          {
+            ...seed,
+            telemetry: commit.telemetry,
+            workspacePolicyVersion: DESIGN_WORKSPACE_POLICY_VERSION
+          },
           false,
           undefined,
           { kind: "web_reference", generationScope: "full" }
@@ -7066,7 +7087,14 @@ export function registerDesignHandlers(
           preserveComposerDraft: params.preserveComposerDraft,
           designSystemId: params.designSystemId,
           designSystemName: dsInfo?.name ?? null,
-          designSystemCategory: dsInfo?.category ?? null
+          designSystemCategory: dsInfo?.category ?? null,
+          operation: "external_import",
+          telemetry: {
+            requestId: params.stageId,
+            jobId: params.stageId,
+            commandId: params.commandId ?? params.stageId,
+            importSource: committed.packageRef.sourceKind
+          }
         })
 
         published = true
@@ -7270,7 +7298,14 @@ export function registerDesignHandlers(
         designSystemName: dsInfo?.name ?? null,
         designSystemCategory: dsInfo?.category ?? null,
         routePath: page.routePath,
-        pageRole: page.pageRole
+        pageRole: page.pageRole,
+        operation: "external_import",
+        telemetry: {
+          requestId: params.stageId,
+          jobId: params.stageId,
+          commandId: params.commandId,
+          importSource: committed.packageRef.sourceKind
+        }
       })
       published = true
       return {
