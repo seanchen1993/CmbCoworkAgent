@@ -1,4 +1,5 @@
 import { MessageChannelMain, utilityProcess, type MessagePortMain, type UtilityProcess } from "electron"
+import { existsSync } from "node:fs"
 import path from "node:path"
 import { EventEmitter } from "node:events"
 import type { CanvasPluginRecord } from "../../../../shared/design-canvas-plugin"
@@ -7,6 +8,18 @@ import { CanvasPluginRegistry } from "./plugin-registry"
 const MAX_MESSAGE_BYTES = 1024 * 1024
 const MAX_CONCURRENT_REQUESTS = 16
 const MAX_RSS_BYTES = 256 * 1024 * 1024
+
+export function resolveCanvasPluginWorkerEntry(
+  candidate: string,
+  exists: (filePath: string) => boolean = existsSync
+): string {
+  const unpacked = candidate.replace(/([\\/])app\.asar(?=[\\/])/, "$1app.asar.unpacked")
+  if (unpacked === candidate) return candidate
+  if (!exists(unpacked)) {
+    throw new Error(`Canvas plugin worker is missing from app.asar.unpacked: ${unpacked}`)
+  }
+  return unpacked
+}
 
 export interface CanvasPluginRuntimeOptions {
   workerEntry?: string
@@ -43,8 +56,8 @@ export class CanvasPluginRuntime extends EventEmitter {
     this.outboundSeq = 0
     this.inboundSeq = 0
     this.seenInboundRequestIds.clear()
-    const entry = this.options.workerEntry ?? path.join(__dirname, "design-canvas-plugin-worker.js")
-    this.worker = utilityProcess.fork(entry, [
+    const entry = this.options.workerEntry ?? resolveCanvasPluginWorkerEntry(path.join(__dirname, "design-canvas-plugin-worker.js"))
+    const worker = utilityProcess.fork(entry, [
       `--main=${path.join(plugin.rootDir, plugin.manifest.main)}`,
       `--plugin-id=${plugin.id}`,
       `--session-id=${sessionId}`,
@@ -52,16 +65,27 @@ export class CanvasPluginRuntime extends EventEmitter {
       `--incarnation=${incarnation}`
     ], { serviceName: `canvas-plugin:${plugin.id}` })
     const channel = new MessageChannelMain()
-    this.port = channel.port1
-    this.port.start()
-    this.port.on("message", (event: any) => this.handleMessage(plugin, event?.data ?? event))
+    const port = channel.port1
+    this.worker = worker
+    this.port = port
+    port.start()
+    port.on("message", (event: any) => {
+      if (this.worker !== worker || this.port !== port) return
+      this.handleMessage(plugin, event?.data ?? event)
+    })
     this.worker.postMessage({ type: "handshake", protocol: "cmb.canvas-plugin", version: 1, sessionId, nonce: `${Date.now()}-${Math.random()}`, editorEpoch, incarnation }, [channel.port2])
     // Keep the worker message listener for bootstrap/crash diagnostics sent before the port is ready.
-    this.worker.on("message", (message) => this.handleMessage(plugin, message?.data ?? message))
-    this.worker.on("exit", (code) => {
+    worker.on("message", (message) => {
+      if (this.worker !== worker) return
+      this.handleMessage(plugin, message?.data ?? message)
+    })
+    worker.on("exit", (code) => {
+      if (this.worker !== worker) return
       this.worker = undefined
-      this.port?.close()
-      this.port = undefined
+      if (this.port === port) {
+        port.close()
+        this.port = undefined
+      }
       for (const pending of this.pending.values()) {
         clearTimeout(pending.timer)
         pending.reject(new Error("PLUGIN_CRASHED"))
@@ -79,13 +103,17 @@ export class CanvasPluginRuntime extends EventEmitter {
 
   async stop(pluginId: string): Promise<void> {
     const worker = this.worker
+    const port = this.port
     if (!worker) return
-      try { this.sendFrame({ type: "event", value: { type: "close" } }, "event") } catch { /* process may already be gone */ }
+    try { this.sendFrame({ type: "event", value: { type: "close" } }, "event") } catch { /* process may already be gone */ }
     await new Promise((resolve) => setTimeout(resolve, 50))
+    if (this.worker !== worker) return
     worker.kill()
     this.worker = undefined
-    this.port?.close()
-    this.port = undefined
+    if (this.port === port) {
+      port?.close()
+      this.port = undefined
+    }
     const plugin = this.registry.get(pluginId)
     if (plugin) this.registry.setStatus(pluginId, plugin.source === "dev_link" ? "dev_linked" : "installed_enabled")
   }

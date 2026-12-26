@@ -49,6 +49,25 @@ declare global {
   }
 }
 
+function findCanvasToolbarVNode(value: unknown, seen = new Set<object>()): { props?: { adapter?: { editor?: unknown } } } | undefined {
+  if (!value || typeof value !== "object" || seen.has(value)) return undefined
+  seen.add(value)
+  const candidate = value as { props?: { adapter?: { editor?: unknown } }; children?: unknown; component?: unknown; subTree?: unknown }
+  if (candidate.props?.adapter?.editor) return candidate
+  for (const child of [candidate.children, candidate.component, candidate.subTree]) {
+    if (Array.isArray(child)) {
+      for (const nested of child) {
+        const found = findCanvasToolbarVNode(nested, seen)
+        if (found) return found
+      }
+    } else {
+      const found = findCanvasToolbarVNode(child, seen)
+      if (found) return found
+    }
+  }
+  return undefined
+}
+
 const require = createRequire(import.meta.url)
 const workspace = await mkdtemp(join(tmpdir(), "canvas-pixso-electron-"))
 const cache = resolve("node_modules/.cache")
@@ -298,8 +317,12 @@ try {
       operation,
       input
     ] as const)
-  const select = (file: string): Promise<void> =>
-    app!.evaluate((_electron, input) => globalThis.pixsoHarness.select(input), file)
+  const select = async (file: string): Promise<void> => {
+    await app!.evaluate(async (_electron, input) => {
+      await Promise.resolve(globalThis.pixsoHarness.select(input))
+      return true
+    }, file)
+  }
   const decode = (file: string, includePreview = false): Promise<PixsoDecodeReport> =>
     app!.evaluate((_electron, [path, preview]) => globalThis.pixsoHarness.decode(path, preview), [
       file,
@@ -453,18 +476,18 @@ try {
     "committed"
   )
   await revisionState(1)
+  const editVectorScript = `(() => {
+    const findCanvasToolbarVNode = ${findCanvasToolbarVNode.toString()};
+    const toolbar = findCanvasToolbarVNode(document.querySelector("#app")._vnode.component.subTree);
+    if (!toolbar?.props?.adapter?.editor) throw new Error("Canvas toolbar VNode not found");
+    const editor = toolbar.props.adapter.editor;
+    editor.enterNodeEditMode(${JSON.stringify(layer("轮廓").id)});
+    editor.nodeEditSetHandle(0, "tangentStart", { x: 8, y: -5 });
+    editor.exitNodeEditMode(true);
+  })()`
   await app!.evaluate(
-    (_electron, vectorId) =>
-      globalThis.pixsoHarness.host.webContents!.executeJavaScript(
-        `(() => {
-      const toolbar = document.querySelector("#app")._vnode.component.subTree.children[0];
-      const editor = toolbar.props.adapter.editor;
-      editor.enterNodeEditMode(${JSON.stringify(vectorId)});
-      editor.nodeEditSetHandle(0, "tangentStart", { x: 8, y: -5 });
-      editor.exitNodeEditMode(true);
-    })()`
-      ),
-    layer("轮廓").id
+    (_electron, script) => globalThis.pixsoHarness.host.webContents!.executeJavaScript(script),
+    editVectorScript
   )
   await revisionState(2)
   await app!.close()

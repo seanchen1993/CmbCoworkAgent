@@ -296,7 +296,7 @@ async function verifyCanvas(page: Page): Promise<void> {
   await toggle.click()
   const composer = workspace.locator("textarea")
   await composer.fill("只改按钮")
-  await workspace.getByRole("button", { name: "上传文件", exact: true }).click()
+  await workspace.getByRole("button", { name: "添加附件", exact: true }).click()
   const attachment = workspace.getByText("brief.md", { exact: true })
   await attachment.waitFor()
   const divider = workspace.getByRole("separator", { name: "调整对话与页面宽度" })

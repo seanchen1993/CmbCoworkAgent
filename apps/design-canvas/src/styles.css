@@ -839,9 +839,8 @@ body,
 .play-mode-stage { flex: 1; display: grid; place-items: center; }
 .canvas-slice-overlay { position: absolute; inset: 0; z-index: 8; pointer-events: none; overflow: visible; }
 .canvas-slice-overlay > g { pointer-events: auto; cursor: pointer; }
-.slice-tool, .vector-edit-panel { position: absolute; z-index: 11; width: 220px; padding: 9px; border: 1px solid var(--design-ui-border); border-radius: 6px; background: var(--design-ui-elevated); color: var(--design-ui-text); box-shadow: 0 8px 22px rgb(0 0 0 / 20%); }
-.slice-tool { right: 8px; top: 8px; }
-.vector-edit-panel { left: 28px; top: 28px; }
+.slice-tool { position: absolute; z-index: 11; width: 220px; padding: 9px; border: 1px solid var(--design-ui-border); border-radius: 6px; background: var(--design-ui-elevated); color: var(--design-ui-text); box-shadow: 0 8px 22px rgb(0 0 0 / 20%); right: 8px; top: 8px; }
+.vector-edit-panel { margin-top: 10px; padding: 9px; border: 1px solid var(--design-ui-border); border-radius: 6px; background: var(--design-ui-elevated); color: var(--design-ui-text); }
 .slice-tool h3, .vector-edit-panel h3 { margin: 0 0 7px; }
 .slice-tool button, .vector-edit-panel button, .vector-edit-panel select { border: 1px solid var(--design-ui-border); border-radius: 4px; background: var(--design-ui-elevated); color: var(--design-ui-text); padding: 4px 6px; }
 .vector-edit-panel .drawer-actions { margin-top: 6px; }

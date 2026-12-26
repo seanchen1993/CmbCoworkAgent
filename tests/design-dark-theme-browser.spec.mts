@@ -385,9 +385,11 @@ try {
       </body></html>`
     )
     const config = inspectEditableSource(authored, 0)
-    const script = ticket
-      ? ticketRuntime
-      : `(${designDirectEditRuntime.toString()})(${JSON.stringify(config)})`
+    const script = `var __name = (target) => target;\n${
+      ticket
+        ? ticketRuntime
+        : `(${designDirectEditRuntime.toString()})(${JSON.stringify(config)})`
+    }`
     const preview = authored.replace("</body>", () => `<script>${script}</script></body>`)
     const srcdoc = preview
       .replaceAll("&", "&amp;")
@@ -421,7 +423,10 @@ try {
     await frame.locator('[data-design-host-runtime="editor"]').waitFor({ state: "attached" })
     for (const source of ["#white-source", "#dark-source"]) {
       await frame.locator(source).dblclick()
-      const input = frame.getByRole("textbox", { name: "编辑文字" })
+      // The editor textarea is mounted in the open shadow root. Query its
+      // stable accessibility attribute directly because Chromium's role tree
+      // can omit shadow-root textboxes while the element is being attached.
+      const input = frame.locator('textarea[aria-label="编辑文字"]')
       await input.waitFor()
       const style = await input.evaluate((element) => {
         const css = getComputedStyle(element)

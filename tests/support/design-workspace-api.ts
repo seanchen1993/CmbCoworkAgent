@@ -37,6 +37,7 @@ export function installWorkspaceApi() {
     revealChat: 0
   }
   const listeners = new Set<(change: DesignSessionChange) => void>()
+  const groupListeners = new Set<(event: { revision: number; groups: DesignGroupSummary[] }) => void>()
   const goalProjection = new Map<string, DesignGoalProjection>()
   let revision = 0
   const emitSessionChange = (next: DesignSessionSnapshot) => {
@@ -62,8 +63,18 @@ export function installWorkspaceApi() {
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
+    onGroupsChanged: (listener: (event: { revision: number; groups: DesignGroupSummary[] }) => void) => {
+      groupListeners.add(listener)
+      return () => groupListeners.delete(listener)
+    },
     list: async () => [...records.values()].map((item) => item.meta),
     listGroups: async () => ({ revision, groups: [...groups.values()] }),
+    getGroupFlowMap: async (groupId: string) => ({
+      groupId,
+      revision: String(revision),
+      nodes: [],
+      edges: []
+    }),
     createGroup: async ({ title, defaults }: DesignGroupCreateRequest) => {
       const group: DesignGroupSummary = {
         id: crypto.randomUUID(),
@@ -85,6 +96,7 @@ export function installWorkspaceApi() {
         ...defaults
       }
       groups.set(group.id, group)
+      for (const listener of groupListeners) listener({ revision, groups: [...groups.values()] })
       return group
     },
     setGroupDefaults: async ({ id, defaults }: DesignGroupDefaultsRequest) => {

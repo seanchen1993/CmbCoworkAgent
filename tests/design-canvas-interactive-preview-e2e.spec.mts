@@ -78,6 +78,9 @@ const chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 const interFontBase64 = readFileSync("apps/design-canvas/node_modules/@open-pencil/core/assets/InterVariable.ttf").toString("base64")
 let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null
 const browserCandidates = [
+  ...(process.env.CHROMIUM_EXECUTABLE_PATH && existsSync(process.env.CHROMIUM_EXECUTABLE_PATH)
+    ? [{ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH }]
+    : []),
   ...(existsSync(chromium.executablePath()) ? [{ executablePath: chromium.executablePath() }] : []),
   ...(existsSync(chromePath) ? [{ channel: "chrome" as const }] : []),
   { channel: "msedge" as const }
@@ -91,6 +94,7 @@ for (const candidate of browserCandidates) {
   }
 }
 if (!browser) {
+  if (process.env.REQUIRE_DESIGN_CANVAS_E2E === "1") throw new Error("No headless browser could be launched")
   console.warn("SKIP interactive preview E2E: no headless browser could be launched")
   process.exit(0)
 }

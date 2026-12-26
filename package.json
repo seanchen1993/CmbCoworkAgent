@@ -105,9 +105,12 @@
     "dist:win:local": "node scripts/build-win-local.mjs",
     "dist:mac": "npm run build && npm run package:mac",
     "package:mac": "node scripts/with-macos-deployment-target.mjs electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
-    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs",
+    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/packaging-config.test.mjs scripts/design-canvas-package.test.mjs",
     "test:mac-package": "node scripts/smoke-macos-package.mjs",
     "dist:linux": "npm run build && electron-builder --linux --x64 --publish=never",
+    "test:design-today:unit": "npm run test:dashboard-es && npx vitest run src/main/services/design src/main/ipc/design-generation.test.ts src/main/ipc/design-canvas.test.ts src/main/ipc/design-canvas-plugin.test.ts src/main/ipc/design-url-import.test.ts src/shared/design-canvas-prototype.test.ts src/shared/design-conversation-intent.test.ts src/renderer/src/components/design/vector-preview-player.test.tsx src/renderer/src/components/design/DesignGoalPanel.test.tsx src/renderer/src/components/customize/MarketPanel/MarketPanel.test.tsx src/renderer/src/lib/design-attachment-context.test.ts src/renderer/src/lib/design-composer-attachments.test.ts src/renderer/src/lib/design-preview-resources.test.ts src/renderer/src/lib/design-session-client.test.ts src/renderer/src/lib/design-slash-picker.test.ts src/renderer/src/lib/vector-preview-runtime.test.ts && npm run test:packaging",
+    "test:design-today:e2e": "npm run build && REQUIRE_DESIGN_CANVAS_E2E=1 node scripts/run-design-session-browser.mjs --direct-tsx tests/design-draft-workspace-browser.spec.mts tests/design-attachment-menu-browser.spec.mts tests/design-dark-theme-browser.spec.mts tests/design-background-session-browser.spec.ts tests/design-conversation-e2e.spec.mts tests/design-goal-browser.spec.mts tests/design-market-browser.spec.mts tests/design-system-library-browser.spec.mts && npx tsx tests/design-canvas-browser.spec.mts && npx tsx tests/design-canvas-p012-e2e.spec.mts && npx tsx tests/design-canvas-interactive-preview-e2e.spec.mts && npx tsx tests/design-canvas-interactive-preview-electron.spec.mts && npx tsx tests/design-canvas-session-electron.spec.mts && npx tsx tests/design-canvas-plugin-electron.spec.mts && npx tsx tests/design-canvas-plugin-packaged-e2e.spec.mts && npx tsx tests/design-canvas-pixso-import-electron.spec.mts && npx tsx tests/design-canvas-dom-import-electron.spec.mts && npx tsx tests/design-canvas-agent-electron.spec.mts && npx tsx tests/design-goal-ipc-e2e.spec.ts && npx tsx tests/design-telemetry-dashboard-e2e.spec.ts",
+    "test:design-today:perf": "node scripts/run-design-today-performance.mjs",
     "server:cache": "node scripts/server-cache.js",
     "postinstall": "node scripts/with-macos-deployment-target.mjs electron-rebuild -f -w node-pty",
     "env:filter:setup": "node scripts/setup-env-filter.mjs",
@@ -133,6 +136,7 @@
     "asarUnpack": [
       "out/main/pty-host.js",
       "out/main/git-push-terminal-host.js",
+      "out/main/design-canvas-plugin-worker.js",
       "node_modules/node-pty/**",
       "node_modules/sharp/**",
       "node_modules/@img/**"

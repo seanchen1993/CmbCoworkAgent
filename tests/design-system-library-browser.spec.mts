@@ -45,6 +45,7 @@ const bundle = (await build({
   platform: "browser",
   target: "es2022",
   jsx: "automatic",
+  loader: { ".avif": "dataurl", ".png": "dataurl" },
   tsconfig: "tsconfig.web.json",
   define: {
     "process.env.NODE_ENV": '"development"',

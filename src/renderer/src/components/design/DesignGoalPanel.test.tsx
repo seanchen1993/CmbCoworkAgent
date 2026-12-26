@@ -6,11 +6,24 @@ import type { DesignGoalProjection } from "../../../../shared/design-goal"
 import { isHiddenDesignGoalMessage, visibleDesignGoalEvents, groupDesignGoalCheckpoints } from "../../lib/design-goal-transcript"
 import { DesignGoalPanel } from "./DesignGoalPanel"
 import { DesignGoalCheckpoint } from "./DesignGoalCheckpoint"
+import { CanvasPluginManagerDialog } from "./CanvasPluginManagerDialog"
 
 const panelSource = readFileSync(resolve(process.cwd(), "src/renderer/src/components/design/DesignGoalPanel.tsx"), "utf8")
 const checkpointSource = readFileSync(resolve(process.cwd(), "src/renderer/src/components/design/DesignGoalCheckpoint.tsx"), "utf8")
 
 describe("DesignGoalPanel presentation contract", () => {
+  it("renders the canvas plugin dialog without an optional preload API", () => {
+    const originalWindow = globalThis.window
+    Object.defineProperty(globalThis, "window", { configurable: true, value: { api: {} } })
+    try {
+      expect(() => renderToStaticMarkup(
+        <CanvasPluginManagerDialog open={false} onOpenChange={() => undefined} />
+      )).not.toThrow()
+    } finally {
+      Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow })
+    }
+  })
+
   it("exposes status controls and completion summary", () => {
     expect(panelSource).toContain('data-testid="design-goal-panel"')
     expect(panelSource).toContain('data-testid="design-goal-chip"')

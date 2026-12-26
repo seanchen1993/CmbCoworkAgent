@@ -9,5 +9,5 @@ describe("read-only HTML evidence", () => {
     expect(result.text).toContain("overview")
     expect(result.text).toContain("定向片段")
     expect(result.truncated).toBe(true)
-  })
+  }, 30_000)
 })

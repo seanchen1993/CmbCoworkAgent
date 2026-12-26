@@ -32,6 +32,10 @@ export interface CanvasAgentAccess {
 
 const identifier = z.string().min(1).max(256)
 const nodeReference = z.string().regex(/^(?:\$[a-zA-Z][a-zA-Z0-9_]{0,63}|[^$\s].{0,255})$/)
+// Zod's nullable/refinement schemas become `anyOf` or an unsupported custom
+// JSON Schema in the provider tool definition. Keep the wire shape opaque and
+// validate this optional field before strict operation parsing below.
+const wireNodeReference = z.any()
 const binding = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/).optional()
 const gridTrack = z.object({ sizing: z.enum(CANVAS_GRID_TRACK_SIZINGS), value: z.number() })
   .strict().refine(isCanvasGridTrack)
@@ -103,7 +107,7 @@ const wireOperation = z.object({
   runIndex: paintIndex.optional(),
   paint: z.unknown().optional().describe("update_paint: null removes; SOLID {color}; GRADIENT_LINEAR/RADIAL/ANGULAR/DIAMOND (prefix GRADIENT_) {type,gradientStops:[{position,color:{r,g,b,a}}],gradientTransform:{m00,m01,m02,m10,m11,m12}}; strokes require weight."),
   parentId: identifier.optional(), nodeId: identifier.optional(), binding,
-  targetNodeId: nodeReference.nullable().optional(),
+  targetNodeId: wireNodeReference.optional(),
   shape: z.enum(["RECTANGLE", "ELLIPSE", "LINE"]).optional(),
   svg: z.string().max(256_000).optional(), imageBase64: z.string().max(512_000).optional(),
   assetId: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -216,6 +220,9 @@ export function createCanvasAgentTools(context: {
     const usedBindings = new Set(args.operations.map((operation) => operation.binding).filter((value): value is string => Boolean(value)))
     for (const [index, operation] of args.operations.entries()) {
       abort.throwIfAborted()
+      if ("targetNodeId" in operation && operation.targetNodeId !== null && operation.targetNodeId !== undefined &&
+        !nodeReference.safeParse(operation.targetNodeId).success)
+        throw invalid(`操作 ${index + 1} 的 targetNodeId 必须是字符串或 null`)
       const parsed = operationSchema.safeParse(operation)
       if (!parsed.success) throw invalid("操作 " + (index + 1) + " (" + operation.type + "): " +
         parsed.error.issues.map((issue) => issue.path.join(".") + " " + issue.message).join("; ").slice(0, 500))

@@ -16,28 +16,40 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
   const [error, setError] = useState("")
   const [logs, setLogs] = useState<Record<string, string[]>>({})
   const [domainDrafts, setDomainDrafts] = useState<Record<string, string>>({})
-  const api = window.api.designCanvasPlugins
-  const refresh = () => void api.list().then((items) => {
+  const api = window.api?.designCanvasPlugins
+  const refresh = () => {
+    const request = api?.list?.()
+    if (!request) return
+    void request.then((items) => {
     setPlugins(items)
     setDomainDrafts(Object.fromEntries(items.map((item) => [item.id, item.networkDomains.join(", ")])))
-  }).catch((reason) => setError(String(reason)))
+    }).catch((reason) => setError(String(reason)))
+  }
   useEffect(() => { if (open) refresh() }, [open])
-  useEffect(() => api.onState((event) => setPlugins((current) => {
+  useEffect(() => {
+    if (!api?.onState) return
+    return api.onState((event) => setPlugins((current) => {
     const next = current.filter((item) => item.id !== event.plugin.id)
     if (event.plugin.status !== "not_installed") next.push(event.plugin)
     return next.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name))
-  })), [api])
-  useEffect(() => api.onCrash((event) => setError(`插件崩溃：${JSON.stringify(event)}`)), [api])
-  useEffect(() => { api.setModalVisibility(open) }, [open, api])
+    }))
+  }, [api])
+  useEffect(() => {
+    if (!api?.onCrash) return
+    return api.onCrash((event) => setError(`插件崩溃：${JSON.stringify(event)}`))
+  }, [api])
+  useEffect(() => { api?.setModalVisibility?.(open) }, [open, api])
   const visible = useMemo(() => plugins.filter((plugin) => {
     if (tab === "dev" && plugin.source !== "dev_link") return false
     if (tab === "installed" && plugin.source === "dev_link") return false
     const text = `${plugin.manifest.name} ${plugin.id}`.toLowerCase()
     return text.includes(query.toLowerCase())
   }), [plugins, query, tab])
+  if (!api) return null
   const importZip = async () => {
     try {
-      const selected = await api.pickZip()
+      const selected = await api.pickZip?.()
+      if (!selected) return
       if (selected.canceled || !selected.buffer || !selected.inspection) return
       const inspection = selected.inspection as { manifest: any }
       setPendingInstall({ buffer: selected.buffer, manifest: inspection.manifest })
@@ -46,32 +58,36 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
   const install = async (permissions: CanvasPluginPermission[], allowDowngrade: boolean) => {
     if (!pendingInstall) return
     try {
-      await api.installZip(pendingInstall.buffer, { grantedPermissions: permissions, allowDowngrade })
+      await api.installZip?.(pendingInstall.buffer, { grantedPermissions: permissions, allowDowngrade })
       setPendingInstall(undefined)
       refresh()
     } catch (reason) { setError(String(reason)) }
   }
   const linkDev = async () => {
-    const selected = await api.pickDevDir()
-    try { if (!selected.canceled && selected.rootDir) await api.linkDev(selected.rootDir) }
+    const selected = await api.pickDevDir?.()
+    if (!selected) return
+    try { if (!selected.canceled && selected.rootDir) await api.linkDev?.(selected.rootDir) }
     catch (reason) { setError(String(reason)) }
     refresh()
   }
   const togglePermission = async (plugin: CanvasPluginRecord, permission: CanvasPluginPermission, enabled: boolean) => {
     try {
-      const next = enabled ? await api.grantPermission(plugin.id, permission) : await api.revokePermission(plugin.id, permission)
+      const next = enabled ? await api.grantPermission?.(plugin.id, permission) : await api.revokePermission?.(plugin.id, permission)
+      if (!next) return
       setPlugins((items) => items.map((item) => item.id === next.id ? next : item))
     } catch (reason) { setError(String(reason)) }
   }
   const saveDomains = async (plugin: CanvasPluginRecord) => {
     try {
-      const next = await api.setNetworkDomains(plugin.id, (domainDrafts[plugin.id] ?? "").split(",").map((item) => item.trim()).filter(Boolean))
+      const next = await api.setNetworkDomains?.(plugin.id, (domainDrafts[plugin.id] ?? "").split(",").map((item) => item.trim()).filter(Boolean))
+      if (!next) return
       setPlugins((items) => items.map((item) => item.id === next.id ? next : item))
     } catch (reason) { setError(String(reason)) }
   }
   const loadLogs = async (plugin: CanvasPluginRecord) => {
     try {
-      const nextLogs = await api.logs(plugin.id)
+      const nextLogs = await api.logs?.(plugin.id)
+      if (!nextLogs) return
       setLogs((current) => ({ ...current, [plugin.id]: nextLogs }))
     }
     catch (reason) { setError(String(reason)) }
@@ -102,13 +118,13 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
               <div key={plugin.id} className="rounded-lg border p-3">
                 <div className="flex items-start justify-between gap-3">
                   <div><div className="font-medium">{plugin.manifest.name}</div><div className="text-xs text-muted-foreground">{plugin.id} · {plugin.version} · {plugin.status}</div></div>
-                  <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={plugin.enabled} onChange={(event) => void run(() => api.setEnabled(plugin.id, event.target.checked))} />启用</label>
+                  <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={plugin.enabled} onChange={(event) => void run(() => api.setEnabled?.(plugin.id, event.target.checked) ?? Promise.resolve())} />启用</label>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {plugin.status === "running" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.stop(plugin.id))}>停止</Button> : <Button size="sm" onClick={() => void run(() => api.start(plugin.id))}>运行</Button>}
-                  <Button size="sm" variant="outline" onClick={() => void run(() => api.restart(plugin.id))}>重启</Button>
-                  {plugin.previousVersion && plugin.source === "local_zip" && <Button size="sm" variant="outline" onClick={() => void run(() => api.rollback(plugin.id))}>回滚到 {plugin.previousVersion}</Button>}
-                  {plugin.source === "dev_link" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.unlinkDev(plugin.id))}>取消关联</Button> : <Button size="sm" variant="destructive" onClick={() => setPendingUninstall(plugin)}>卸载</Button>}
+                  {plugin.status === "running" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.stop?.(plugin.id) ?? Promise.resolve())}>停止</Button> : <Button size="sm" onClick={() => void run(() => api.start?.(plugin.id) ?? Promise.resolve())}>运行</Button>}
+                  <Button size="sm" variant="outline" onClick={() => void run(() => api.restart?.(plugin.id) ?? Promise.resolve())}>重启</Button>
+                  {plugin.previousVersion && plugin.source === "local_zip" && <Button size="sm" variant="outline" onClick={() => void run(() => api.rollback?.(plugin.id) ?? Promise.resolve())}>回滚到 {plugin.previousVersion}</Button>}
+                  {plugin.source === "dev_link" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.unlinkDev?.(plugin.id) ?? Promise.resolve())}>取消关联</Button> : <Button size="sm" variant="destructive" onClick={() => setPendingUninstall(plugin)}>卸载</Button>}
                   {tab === "diagnostics" && <Button size="sm" variant="outline" onClick={() => void loadLogs(plugin)}>刷新日志</Button>}
                 </div>
                 {tab === "diagnostics" && <div className="mt-3 grid gap-2 border-t pt-3 text-xs">
@@ -122,7 +138,7 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
         </DialogContent>
       </Dialog>
       <CanvasPluginPermissionDialog manifest={pendingInstall?.manifest} open={Boolean(pendingInstall)} onOpenChange={(value) => { if (!value) setPendingInstall(undefined) }} onConfirm={(permissions, allowDowngrade) => void install(permissions, allowDowngrade)} />
-      <CanvasPluginUninstallDialog plugin={pendingUninstall} open={Boolean(pendingUninstall)} onOpenChange={(value) => { if (!value) setPendingUninstall(undefined) }} onConfirm={(clearStorage) => { if (pendingUninstall) void api.uninstall(pendingUninstall.id, clearStorage).finally(() => { setPendingUninstall(undefined); refresh() }) }} />
+      <CanvasPluginUninstallDialog plugin={pendingUninstall} open={Boolean(pendingUninstall)} onOpenChange={(value) => { if (!value) setPendingUninstall(undefined) }} onConfirm={(clearStorage) => { if (pendingUninstall) void api.uninstall?.(pendingUninstall.id, clearStorage)?.finally(() => { setPendingUninstall(undefined); refresh() }) }} />
     </>
   )
 }

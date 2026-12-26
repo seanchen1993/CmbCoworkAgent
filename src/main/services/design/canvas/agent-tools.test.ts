@@ -69,6 +69,23 @@ describe("in-process canvas agent", () => {
     ])
   })
 
+  it("passes null prototype links through so the adapter can clear them", async () => {
+    const { call, access } = fixture()
+    await call("canvas_batch_edit", {
+      commandId: "clear-link",
+      baseRevision: 4,
+      operations: [{ type: "set_prototype_link", nodeId: "trigger", targetNodeId: null }]
+    })
+    expect(access.applyBatch.mock.calls[0][0].operations).toEqual([
+      { type: "set_prototype_link", nodeId: "trigger", targetNodeId: null }
+    ])
+    await expect(call("canvas_batch_edit", {
+      commandId: "invalid-link",
+      baseRevision: 4,
+      operations: [{ type: "set_prototype_link", nodeId: "trigger", targetNodeId: 42 }]
+    })).rejects.toThrow("targetNodeId")
+  })
+
   it("validates indexed gradient operations independently of the compact wire schema", async () => {
     const { call, access } = fixture()
     const gradient = {

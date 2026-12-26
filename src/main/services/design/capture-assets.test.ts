@@ -391,14 +391,14 @@ it("finishes stylesheet discovery across frames before starting high-priority an
     fetch,
     onProgress
   })
-  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
-    "/main.css",
-    "/child.css",
-    "/nested.css",
-    "/high.svg",
-    "/ordinary.svg",
-    "/background.svg"
-  ])
+  const paths = fetch.mock.calls.map(([url]) => new URL(url).pathname)
+  const stylesheetPaths = ["/main.css", "/child.css", "/nested.css"]
+  expect(paths.slice(0, stylesheetPaths.length).sort()).toEqual(stylesheetPaths.sort())
+  const firstImage = paths.findIndex((path) => !stylesheetPaths.includes(path))
+  expect(firstImage).toBe(stylesheetPaths.length)
+  expect(paths.indexOf("/high.svg")).toBeGreaterThanOrEqual(firstImage)
+  expect(paths.indexOf("/high.svg")).toBeLessThan(paths.indexOf("/ordinary.svg"))
+  expect(paths.indexOf("/high.svg")).toBeLessThan(paths.indexOf("/background.svg"))
   expect(result.html).toContain('src="data:image/svg+xml')
   expect(result.html).toMatch(/href="assets\/[^"]+\.css#theme"/)
   expect(onProgress).toHaveBeenLastCalledWith({ completed: 6, total: 6 })

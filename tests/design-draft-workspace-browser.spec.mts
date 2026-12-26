@@ -311,6 +311,8 @@ try {
   assert.equal(await button("矢量图").getAttribute("aria-pressed"), "true")
 
   const createGroup = async (title: string): Promise<Locator> => {
+    await side.waitFor()
+    await button("新建分组").waitFor()
     await button("新建分组").click()
     await page.getByLabel("名称", { exact: true }).fill(title)
     await button("保存").click()

@@ -262,6 +262,7 @@ async function main() {
   try {
     fixtureServer = await startStaticServer()
   } catch (error) {
+    if (process.env.REQUIRE_DESIGN_CANVAS_E2E === "1") throw error
     console.warn(`SKIP design-canvas-p012-e2e: fixture server unavailable (${error instanceof Error ? error.message : String(error)})`)
     return
   }
@@ -275,6 +276,7 @@ async function main() {
         executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || (existsSync(chrome) ? chrome : undefined)
       })
     } catch (error) {
+      if (process.env.REQUIRE_DESIGN_CANVAS_E2E === "1") throw error
       console.warn(`SKIP design-canvas-p012-e2e: Chromium unavailable (${error instanceof Error ? error.message : String(error)})`)
       return
     }
@@ -501,15 +503,16 @@ async function main() {
     await exportPanel.getByRole("button", { name: "导出选中", exact: true }).click().catch(() => undefined)
     await selectLayer(page, fixture.frameId)
     const prototype = page.getByRole("region", { name: "原型交互" })
-    await prototype.locator("select").nth(0).selectOption("ON_CLICK")
+    await prototype.getByRole("combobox", { name: "触发器" }).selectOption("ON_CLICK")
     await waitForUi(page)
-    await prototype.locator("select").nth(1).selectOption("NAVIGATE")
+    await prototype.getByRole("combobox", { name: "动作" }).selectOption("NAVIGATE")
     await waitForUi(page)
-    await prototype.locator("select").nth(2).selectOption("DISSOLVE")
+    await prototype.getByRole("combobox", { name: "过渡" }).selectOption("DISSOLVE")
     await waitForUi(page)
-    await prototype.locator("select").nth(3).selectOption("VERTICAL")
+    await prototype.getByRole("combobox", { name: "滚动行为" }).selectOption("VERTICAL")
     await waitForUi(page)
     await prototype.getByRole("button", { name: "设为流程起点", exact: true }).click()
+    await waitForUi(page)
     const changesBeforePlay = await page.evaluate(() => (window as any).__designCanvasE2E.changes.length)
     await page.getByRole("button", { name: "播放原型", exact: true }).click()
     const play = page.getByRole("dialog", { name: "原型播放" })
@@ -523,6 +526,10 @@ async function main() {
     const viewForOverlays = page.locator('.canvas-view-popover[role="menu"]')
     await viewForOverlays.locator("label").filter({ hasText: "缩略图" }).locator("input").check()
     await viewForOverlays.locator("label").filter({ hasText: "轮廓视图" }).locator("input").check()
+    await page.getByRole("button", { name: "视图", exact: true }).click()
+    await viewForOverlays.waitFor({ state: "detached" })
+    await exportPanel.getByRole("button", { name: "×", exact: true }).click()
+    await exportPanel.waitFor({ state: "detached" })
     await page.locator(".canvas-minimap svg").waitFor()
     await page.locator("svg.canvas-outline-overlay").waitFor()
     await page.locator(".canvas-minimap svg").click({ position: { x: 80, y: 50 } })
@@ -530,7 +537,7 @@ async function main() {
 
     // M5 advanced vector editing, slices, text outlines and effects.
     await selectLayer(page, fixture.vectorId)
-    await page.getByRole("button", { name: "编辑对象", exact: true }).click()
+    await page.getByRole("button", { name: "编辑对象", exact: true }).first().click()
     const vectorEdit = page.locator(".vector-edit-panel")
     await vectorEdit.waitFor()
     for (const mode of ["NONE", "ANGLE", "ANGLE_AND_LENGTH"]) assert.equal(await vectorEdit.locator(`select option[value="${mode}"]`).count(), 1)

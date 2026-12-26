@@ -75,6 +75,8 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
   const flow = () => manifest.flows.find((item) => item.id === state.flowId) ?? manifest.flows[0]
   let pendingScreenId: string | undefined
   const pendingOverlayIds = new Set<string>()
+  let restoringScroll: { screenId: string; x: number; y: number } | undefined
+  let renderingScreen = false
   let lastInvocationKey = ""
   let consecutiveInvocations = 0
   const historyLimit = 64
@@ -195,10 +197,14 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     state.screenId = target
     const artifact = screens[target]
     if (!artifact) { pendingScreenId = target; requestRoot("screen", target); return }
+    const saved = state.scroll[target] ?? { x: 0, y: 0 }
+    restoringScroll = { screenId: target, x: saved.x, y: saved.y }
+    renderingScreen = true
     screenHost.innerHTML = sanitizeFragment(artifact.html)
     screenHost.dataset.currentScreen = target
-    const saved = state.scroll[target] ?? { x: 0, y: 0 }
-    screenHost.scrollLeft = saved.x; screenHost.scrollTop = saved.y
+    screenHost.scrollLeft = saved.x
+    screenHost.scrollTop = saved.y
+    renderingScreen = false
     applyBindings()
     pendingScreenId = undefined
     send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.ready, revision, flowId: state.flowId, screenId: target })
@@ -284,7 +290,16 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
       send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.error, code: "preview-asset-load", message: "Blob 图片资源加载失败，正在切换为内联资源" })
   }, true)
   targetWindow.open = (() => null) as typeof targetWindow.open
-  screenHost.addEventListener("scroll", () => { state.scroll[state.screenId] = { x: screenHost.scrollLeft, y: screenHost.scrollTop } }, { passive: true })
+  screenHost.addEventListener("scroll", () => {
+    if (renderingScreen) return
+    const expected = restoringScroll
+    if (expected && expected.screenId === state.screenId && screenHost.scrollLeft === expected.x && screenHost.scrollTop === expected.y) {
+      restoringScroll = undefined
+      return
+    }
+    restoringScroll = undefined
+    state.scroll[state.screenId] = { x: screenHost.scrollLeft, y: screenHost.scrollTop }
+  }, { passive: true })
   overlayHost.addEventListener("click", (event) => {
     const target = event.target
     for (const overlayId of [...state.overlays].reverse()) {
@@ -348,9 +363,12 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
       if (shell && typeof message.shellCss === "string") shell.textContent = message.shellCss
       const current = screens[state.screenId]
       if (current) {
-        screenHost.innerHTML = sanitizeFragment(current.html)
         const saved = state.scroll[state.screenId] ?? { x: 0, y: 0 }
+        restoringScroll = { screenId: state.screenId, x: saved.x, y: saved.y }
+        renderingScreen = true
+        screenHost.innerHTML = sanitizeFragment(current.html)
         screenHost.scrollTo(saved.x, saved.y)
+        renderingScreen = false
       }
       for (const overlayId of state.overlays) {
         const panel = overlayHost.querySelector<HTMLElement>(`[data-prototype-overlay="${CSS.escape(overlayId)}"] .prototype-overlay-panel`)

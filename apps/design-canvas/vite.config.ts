@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { createRequire } from "node:module"
 import { readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -7,6 +8,7 @@ import vue from "@vitejs/plugin-vue"
 import { defineConfig } from "vite"
 
 const outDir = fileURLToPath(new URL("../../out/design-canvas", import.meta.url))
+const require = createRequire(import.meta.url)
 
 function manifestFiles(
   directory: string,
@@ -55,9 +57,14 @@ export default defineConfig({
             throw new Error(`Missing canvas WebAssembly asset: ${asset}`)
           }
         }
+        const quickJsSource = require.resolve("@jitl/quickjs-wasmfile-release-sync/wasm")
+        const quickJsBytes = readFileSync(quickJsSource)
+        const quickJsSha256 = createHash("sha256").update(quickJsBytes).digest("hex")
+        const quickJs = files.find((entry) => entry.size === quickJsBytes.length && entry.sha256 === quickJsSha256)
+        if (!quickJs) throw new Error("Missing canvas QuickJS WebAssembly asset")
         writeFileSync(
           join(outDir, "manifest.json"),
-          JSON.stringify({ version: 1, files }, null, 2) + "\n"
+          JSON.stringify({ version: 1, files, required: { quickjsWasm: quickJs.path } }, null, 2) + "\n"
         )
       }
     }

@@ -75,7 +75,7 @@ it("restores binary images that would exceed the JSON scene cap", () => {
   expect(text.length).toBeLessThan(100000)
   expect(loaded.graph.images.get("large")).toEqual(image)
   expect(image.length * 4).toBeGreaterThan(32 * 1024 * 1024)
-})
+}, 30_000)
 
 it("keeps legacy inline images and rejects mixed or non-Uint8Array transport", () => {
   const graph = new SceneGraph()

@@ -11,6 +11,10 @@ import { CanvasFontCatalog } from "./font-catalog"
 import { installCanvasEditorProtocol } from "./editor-protocol"
 import { abortableCapture } from "../page-capture"
 
+export function isInteractivePreviewNavigationAllowed(targetUrl: string, internalUrl: string): boolean {
+  return targetUrl === internalUrl
+}
+
 export async function runInteractivePreview(
   request: CanvasInteractivePreviewRequest,
   signal: AbortSignal,
@@ -42,10 +46,21 @@ export async function runInteractivePreview(
     if (!accept(event, payload?.epoch)) return
     contents.send(CANVAS_PREVIEW.request, request)
   }
+  let settled = false
+  const resolvePending = (value: CanvasInteractivePreviewArtifact) => {
+    if (settled) return
+    settled = true
+    pending.resolve(value)
+  }
+  const rejectPending = (error: Error) => {
+    if (settled) return
+    settled = true
+    pending.reject(error)
+  }
   const result = (event: IpcMainEvent, payload?: { epoch?: string; result?: CanvasInteractivePreviewArtifact; error?: string }) => {
     if (!accept(event, payload?.epoch)) return
-    if (payload?.result) pending.resolve(payload.result)
-    else pending.reject(new Error(payload?.error || "画布交互预览编译失败"))
+    if (payload?.result) resolvePending(payload.result)
+    else rejectPending(new Error(payload?.error || "画布交互预览编译失败"))
   }
   const fontChannel = `${CANVAS_PREVIEW.fontRequest}:${epoch}`
   const fontHandler = async (event: IpcMainInvokeEvent, payload?: { family?: string; style?: string }) => {
@@ -54,16 +69,37 @@ export async function runInteractivePreview(
     if (typeof payload?.family !== "string" || typeof payload.style !== "string") return { status: "invalid" }
     return fonts.request(payload.family, payload.style)
   }
-  const gone = () => pending.reject(new Error("交互预览编译窗口已关闭"))
+  const gone = (_event?: Electron.Event, details?: { reason?: string; exitCode?: number }) => {
+    const reason = details?.reason || "unknown"
+    const exitCodeValue = details?.exitCode
+    const exitCode = Number.isFinite(exitCodeValue) ? `，exitCode=${exitCodeValue}` : ""
+    rejectPending(new Error(`交互预览编译窗口已关闭（reason=${reason}${exitCode}）`))
+  }
+  const destroyed = () => rejectPending(new Error("交互预览编译窗口已销毁"))
+  const failed = (
+    _event: Electron.Event,
+    errorCode: number,
+    errorDescription: string,
+    validatedURL: string,
+    isMainFrame: boolean
+  ) => {
+    if (isMainFrame) rejectPending(new Error(`交互预览加载失败（${errorCode} ${errorDescription}）：${validatedURL}`))
+  }
   contents.once("render-process-gone", gone)
-  contents.once("destroyed", gone)
+  contents.once("destroyed", destroyed)
+  contents.once("did-fail-load", failed)
   contents.setWindowOpenHandler(() => ({ action: "deny" }))
-  contents.on("will-frame-navigate", (event) => event.preventDefault())
+  const guardNavigation = (...args: unknown[]) => {
+    const event = args[0] as { preventDefault: () => void }
+    const details = args[1] as { url?: string } | undefined
+    if (!isInteractivePreviewNavigationAllowed(details?.url ?? "", url)) event.preventDefault()
+  }
+  ;(contents as any).on("will-frame-navigate", guardNavigation)
   ipcMain.on(CANVAS_PREVIEW.ready, ready)
   ipcMain.on(CANVAS_PREVIEW.result, result)
   ipcMain.handle(fontChannel, fontHandler)
   try {
-    void contents.loadURL(url).catch(pending.reject)
+    void contents.loadURL(url).catch((error) => rejectPending(error instanceof Error ? error : new Error(String(error))))
     const artifact = await abortableCapture(pending.promise, deadline)
     if (protocol.attemptedExternalUrls.length) throw new Error("交互预览编译器尝试访问外部资源")
     return artifact
@@ -73,7 +109,9 @@ export async function runInteractivePreview(
     ipcMain.removeHandler(fontChannel)
     if (!contents.isDestroyed()) {
       contents.removeListener("render-process-gone", gone)
-      contents.removeListener("destroyed", gone)
+      contents.removeListener("destroyed", destroyed)
+      contents.removeListener("did-fail-load", failed)
+      ;(contents as any).removeListener("will-frame-navigate", guardNavigation)
     }
     if (!window.isDestroyed()) window.destroy()
     protocol.dispose()

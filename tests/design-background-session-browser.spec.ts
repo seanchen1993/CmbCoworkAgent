@@ -89,9 +89,12 @@ declare global {
     liveOutputExecuted?: boolean
     resizePreviewFrame?: Element
     designRpc: (method: "open", sessionId: string) => Promise<DesignSessionSnapshot>
+    designSessionDefaults: () => { pendingUserInput: unknown; pendingUserInputs: unknown[]; readOnlyTurns: unknown[] }
+    designSessionRestore: (id: string) => { tabStates: Record<string, { pendingUserInput: unknown; pendingUserInputs: unknown[]; readOnlyTurns: unknown[] }> }
   }
 }
 
+async function main(): Promise<void> {
 const bundle = await build({
   stdin: {
     contents: `
@@ -108,6 +111,7 @@ const bundle = await build({
     import { openRequirementDesign, openRequirementDesignBatch, loadActiveRequirementDesignEntry } from './src/renderer/src/lib/requirement-design-entry';
     import { setRequirementNavigation, useRequirementProductStore } from './src/renderer/src/lib/requirement-product-store';
     import { createPromptDesignSession } from './src/renderer/src/components/design/session-client';
+    import { makeTabState, loadSessionById } from './src/renderer/src/components/design/design-session-bootstrap';
     window.openRequirementDesign = openRequirementDesign;
     window.openRequirementDesignBatch = openRequirementDesignBatch;
     window.openExistingRequirementDesign = (sessionId, requirementWorkspace) =>
@@ -117,6 +121,11 @@ const bundle = await build({
     });
     window.designAssociation = loadActiveRequirementDesignEntry;
     window.requirementDestination = () => useRequirementProductStore.getState().navigation?.requirementId;
+    window.designSessionDefaults = () => {
+      const state = makeTabState();
+      return { pendingUserInput: state.pendingUserInput, pendingUserInputs: state.pendingUserInputs, readOnlyTurns: state.readOnlyTurns };
+    };
+    window.designSessionRestore = (id) => loadSessionById(id);
     function Fixture() {
       const [show, setShow] = useState(true);
       const [browserOpen, setBrowserOpen] = useState(false);
@@ -508,6 +517,7 @@ try {
       )
       .catch(() => undefined)
   }
+  await page.addInitScript("window.__name = (target) => target")
   await page.addInitScript((captureWorkspace) => {
     // Electron's preload belongs to the host, not sandboxed template thumbnails.
     if (window !== window.top) return
@@ -594,6 +604,12 @@ try {
       groupListeners.add(fn)
       return () => groupListeners.delete(fn)
     }
+    sessions.getGroupFlowMap = async (groupId: string) => ({
+      groupId,
+      revision: "0",
+      nodes: [],
+      edges: []
+    })
     sessions.onGroupDeleteProgress = (fn: (event: unknown) => void) => {
       progress.add(fn)
       return () => progress.delete(fn)
@@ -791,7 +807,8 @@ try {
           return { success: true, dirPath, files: input.files.map(file => ({
             filename: file.filename, sourcePath: file.sourcePath, targetPath: `${dirPath}/${file.filename}`
           })) }
-        }
+        },
+        transferDraftAttachments: async () => ({ success: true })
       },
       skills: {
         list: async () => [{ name: "草稿技能", description: "完整草稿回归", path: "/skills/draft/SKILL.md", source: "user" }],
@@ -826,6 +843,80 @@ try {
         }
       },
       file: {
+        reservedJobs: new Map(),
+        acceptedAttachmentIds: new Set(),
+        reserveJobs: async (scope: any, items: any[]) => {
+          const tickets = items.map((item) => {
+            const ticket = {
+              token: `fixture-file-job-${item.attachmentId}-${item.attempt}`,
+              attachmentId: item.attachmentId,
+              attempt: item.attempt
+            }
+            window.api.file.reservedJobs.set(ticket.token, { item, scope })
+            return ticket
+          })
+          return tickets
+        },
+        activateJob: async () => {},
+        runJob: async (ticket: any) => {
+          const record = window.api.file.reservedJobs.get(ticket.token)
+          if (!record) throw new Error("文件任务已失效")
+          const source = record.item.source
+          const filePath = source.kind === "selected" || source.kind === "workspace"
+            ? source.filePath
+            : source.filename
+          const filename = filePath.split("/").at(-1) || "requirement.md"
+          const attachmentScope = record.scope.kind === "design-draft" ? "design-draft" : "design"
+          if (/\.(?:png|jpe?g|webp)$/i.test(filePath)) {
+            if (filePath.endsWith("/delayed.png"))
+              await new Promise<void>((resolve) => { window.releaseDesignImage = resolve })
+            const base64 = "UklGRhIAAABXRUJQVlA4TAUAAAAvAAAAAAA="
+            return {
+              attachmentId: ticket.attachmentId,
+              attachmentScope,
+              filename,
+              filePath,
+              content: "",
+              mimeType: "image/webp",
+              size: 32,
+              truncated: false,
+              image: {
+                id: "img-" + ticket.attachmentId,
+                filename,
+                mimeType: "image/webp",
+                width: 1,
+                height: 1,
+                byteLength: 32,
+                previewUrl: "data:image/webp;base64," + base64
+              }
+            }
+          }
+          return {
+            attachmentId: ticket.attachmentId,
+            attachmentScope,
+            filename,
+            filePath,
+            content: "需求附件内容",
+            mimeType: "text/markdown",
+            size: 20,
+            truncated: false
+          }
+        },
+        cancelJob: async (ticket: any) => { window.api.file.reservedJobs.delete(ticket.token) },
+        acceptJob: async (ticket: any) => { window.api.file.acceptedAttachmentIds.add(ticket.attachmentId) },
+        acceptJobs: async (tickets: any[]) => {
+          for (const ticket of tickets) window.api.file.acceptedAttachmentIds.add(ticket.attachmentId)
+        },
+        acceptedJobIds: async (_scope: any, tickets: any[]) =>
+          tickets.filter((ticket) => window.api.file.acceptedAttachmentIds.has(ticket.attachmentId)).map((ticket) => ticket.attachmentId),
+        forgetAcceptedJobs: async (_scope: any, tickets: any[]) => {
+          for (const ticket of tickets) window.api.file.acceptedAttachmentIds.delete(ticket.attachmentId)
+        },
+        allocateDraft: async (_scope: any, files: any[]) => files,
+        releaseDraftText: async () => {},
+        forgetClipboardImage: () => {},
+        clipboardImage: async () => null,
+        readClipboardImage: async () => new ArrayBuffer(0),
         selectDirectory: async () => ({ canceled: false, filePaths: ["/workspace/selected"] }),
         parseSelectedImage: async ({ filePath }: { filePath: string }) => {
           const fixture = window as unknown as { releaseDesignImage?: () => void }
@@ -878,8 +969,35 @@ try {
       }
     }
   }, captureWorkspace)
-  await page.addInitScript("window.__name = (target) => target")
   await page.goto(`http://127.0.0.1:${address.port}`)
+  assert.deepEqual(await page.evaluate(() => window.designSessionDefaults()), {
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: []
+  })
+  await page.evaluate(() => localStorage.setItem("design_session_v2_restore_defaults", JSON.stringify({
+    chatTabs: [{ id: "tab-restore", label: "恢复" }],
+    activeTabId: "tab-restore",
+    tabStates: {
+      "tab-restore": {
+        messages: [], html: "", variations: [], activeVariationId: null, selectedModelId: null,
+        tweaksOn: false, zoom: 100, comments: [], codeContext: null, designLink: null,
+        rightTab: "design", readOnlyTurns: [{
+          runId: "turn-1", prompt: "只读检查", answer: "已完成", createdAt: 1, artifactRevision: 0
+        }]
+      }
+    }
+  })))
+  assert.deepEqual(await page.evaluate(() => {
+    const state = Object.values(window.designSessionRestore("restore_defaults").tabStates)[0]
+    return { pendingUserInput: state.pendingUserInput, pendingUserInputs: state.pendingUserInputs, readOnlyTurns: state.readOnlyTurns }
+  }), {
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: [{
+      runId: "turn-1", prompt: "只读检查", answer: "已完成", createdAt: 1, artifactRevision: 0
+    }]
+  })
   const sidebar = page.getByRole("complementary", { name: "设计侧栏" })
   const draft = page.getByTestId("design-draft")
   const row = (id: string) => sidebar.locator(`[data-design-session-id="${id}"] [data-design-row]`)
@@ -979,7 +1097,8 @@ try {
     const input = page.locator("textarea").first()
     const send = page.getByRole("button", { name: "▶ 发送", exact: true })
     const upload = page.getByRole("button", { name: "添加附件", exact: true })
-    const screenshot = page.getByAltText("截图预览", { exact: true })
+    const composer = page.locator(".design-composer-box")
+    const attachmentChip = (filename: string) => composer.getByText(filename, { exact: true })
     await openRow(sessionId)
     assert.equal((await page.locator("header").first().locator(":scope > div").first().innerText()).trim(), "")
     const selectBatch = (paths: string[]) => page.evaluate((files) => {
@@ -999,30 +1118,44 @@ try {
     assert.equal(requests.length, 0)
     assert.equal(await input.inputValue(), "解析中不能发送")
     await page.evaluate(() => window.releaseDesignImage!())
-    await screenshot.waitFor()
-    assert.equal(manager.get(sessionId).state.attachedImage?.mimeType, "image/webp")
+    await attachmentChip("delayed.png").waitFor()
+    const delayedImage = manager.get(sessionId).state.attachedFiles?.find(file => file.filename === "delayed.png")
+    assert.equal(delayedImage?.image?.mimeType, "image/webp")
+    assert.equal(manager.get(sessionId).state.attachedImage, null)
 
     await selectBatch(["/workspace/requirement.md", "/workspace/mixed.png"])
     await upload.click()
-    await page.getByText("requirement.md", { exact: true }).waitFor()
+    await attachmentChip("requirement.md").waitFor()
     await selectScreenshot(["/workspace/mixed.png"])
-    await screenshot.waitFor()
+    await attachmentChip("mixed.png").waitFor()
     const firstDocument = manager.get(sessionId).state.attachedFiles?.[0]
     assert.ok(firstDocument, "the mixed batch retains its document")
     const docs = [1, 2, 3].map((number) => ({
-      ...firstDocument, filename: `limit-${number}.md`, filePath: `/workspace/limit-${number}.md`
+      ...firstDocument,
+      attachmentId: `limit-${number}`,
+      draftJobId: undefined,
+      draftJobAttempt: undefined,
+      filename: `limit-${number}.md`,
+      filePath: `/workspace/limit-${number}.md`
     }))
     manager.patch(sessionId, { attachedFiles: docs, attachedImage: null })
     await page.getByText("limit-3.md", { exact: true }).waitFor()
-    await screenshot.waitFor({ state: "detached" })
+    await attachmentChip("mixed.png").waitFor({ state: "detached" })
     await selectScreenshot(["/workspace/skipped.md", "/workspace/replacement.png", "/workspace/extra.jpg"])
-    await page.getByText("已附加：replacement.png", { exact: false }).waitFor()
-    await screenshot.waitFor()
-    assert.equal(manager.get(sessionId).state.attachedFiles?.length, 3)
+    await attachmentChip("skipped.md").waitFor()
+    await attachmentChip("replacement.png").waitFor()
+    await attachmentChip("extra.jpg").waitFor()
+    const retainedFiles = manager.get(sessionId).state.attachedFiles ?? []
+    assert.equal(retainedFiles.length, 6)
+    assert.deepEqual(retainedFiles.slice(0, 3).map(file => file.filename), docs.map(file => file.filename),
+      "existing document limit entries are retained when image jobs are added")
+    assert.equal(retainedFiles.filter(file => file.image).length, 2)
+    const pendingImageIds = retainedFiles.flatMap(file => file.image ? [file.image.id] : [])
     await send.click()
     await page.getByText("当前模型不支持图片输入", { exact: false }).waitFor()
     assert.equal(await input.inputValue(), "解析中不能发送")
     assert.equal(requests.length, 0)
+    assert.equal(manager.get(sessionId).state.attachedFiles?.length, 6)
 
     await page.getByRole("button", { name: "内置测试模型", exact: true }).click()
     await page.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).click()
@@ -1032,7 +1165,7 @@ try {
     await page.getByText(/(?:启动设计失败|保存设计失败).*模拟保存失败/).waitFor()
     rejectComposerFlush = false
     assert.equal(await input.inputValue(), "编辑未保存时保留截图")
-    await screenshot.waitFor()
+    await attachmentChip("replacement.png").waitFor()
     assert.equal(requests.length, 0)
 
     await input.fill("同步失败时保留截图")
@@ -1040,7 +1173,7 @@ try {
     await send.click()
     await page.getByText("模拟上下文同步失败", { exact: true }).waitFor()
     assert.equal(await input.inputValue(), "同步失败时保留截图")
-    await screenshot.waitFor()
+    await attachmentChip("replacement.png").waitFor()
     assert.equal(requests.length, 0)
     assert.equal(manager.get(sessionId).state.messages.length, 0)
 
@@ -1060,19 +1193,19 @@ try {
     })
     assert.equal(requests.length, 0)
     assert.equal(await input.inputValue(), "同步失败时保留截图")
-    await screenshot.waitFor()
+    await attachmentChip("replacement.png").waitFor()
 
     await send.click()
     await page.getByRole("button", { name: "跳过并生成", exact: true }).waitFor()
     assert.equal(requests.length, 1)
     assert.equal(requests[0].kind, "questions")
     assert.match(requests[0].prompt, /需求附件内容/)
-    assert.ok(requests[0].imageData)
+    assert.deepEqual(requests[0].attachmentImageIds, pendingImageIds)
     assert.equal(requests[0].modelId, "custom:draft")
-    assert.equal(requests[0].mimeType, "image/webp")
     assert.equal(manager.get(sessionId).state.messages.filter((message) => message.role === "user").length, 1)
     assert.equal(manager.get(sessionId).state.attachedImage, null)
-    await screenshot.waitFor({ state: "detached" })
+    assert.equal(manager.get(sessionId).state.attachedFiles, null)
+    await attachmentChip("replacement.png").waitFor({ state: "detached" })
     assert.equal(await input.inputValue(), "")
     emitters[0]({ type: "error", error: "截图回归结束" })
     completions[0]()
@@ -1173,7 +1306,7 @@ try {
       const state = manager.get(id).state
       assert.ok(patch?.targets.length)
       assert.ok(patch.targets.every(({ nodeId }) => nodeId?.startsWith("f_2:")))
-      const candidate = await executeDesignArtifactPatch({
+      const result = await executeDesignArtifactPatch({
         html: state.html, artifactPath, capturePath: artifactPath, workspacePath: captureWorkspace,
         artifactRevision: state.artifactRevision ?? 0, request: patch, instruction: prompt,
         tweaks: state.tweaks ?? null, signal: new AbortController().signal, status: () => {},
@@ -1194,6 +1327,9 @@ try {
           }) }
         }
       })
+      assert.equal(result.kind, "patch")
+      if (result.kind !== "patch") throw new Error("嵌入页面补丁未应用")
+      const candidate = result.candidate
       emitters[index]({ type: "done", html: candidate.html, artifactPath, tweaks: candidate.tweaks,
         patchResult: candidate })
       completions[index]()
@@ -1298,12 +1434,12 @@ try {
     }
 
     await newDesign(true)
-    const remove = chat.locator(".design-composer-box").getByRole("button", { name: "×", exact: true })
+    const remove = chat.locator(".design-composer-box").getByRole("button", { name: "移除", exact: true })
     await chat.getByText("requirement.md", { exact: true }).waitFor()
     await remove.click()
     assert.equal(await send.isDisabled(), true)
     await selectSkill()
-    await remove.click()
+    await chat.getByRole("button", { name: "取消会话技能", exact: true }).click()
     assert.equal(await send.isDisabled(), true)
     await input.fill("创建销售看板")
     await selectOutput("矢量图")
@@ -2815,7 +2951,7 @@ try {
   await page.getByText("页面参考", { exact: true }).first().waitFor()
   assert.equal(manager.get(referenceId).state.attachedFiles?.length, 2, "references survive reopening")
   await page.locator(".design-composer-box").getByText("页面参考", { exact: true }).last()
-    .locator("..").getByRole("button", { name: "×", exact: true }).click()
+    .locator("..").getByRole("button", { name: "移除", exact: true }).click()
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
   const referenceRequest = requests.at(-1)!
@@ -2856,6 +2992,16 @@ try {
   emitters.at(-1)!({ type: "error", error: "参考附件发送测试结束" })
   completions.at(-1)!()
   await page.getByText("参考附件发送测试结束", { exact: false }).waitFor()
+  assert.equal(manager.get(referenceId).state.attachedFiles?.length, 1,
+    "failed reference send restores the composer attachment")
+  const restoredReference = page.locator(".design-composer-box").getByText("页面参考", { exact: true }).last()
+  await restoredReference.locator("..").getByRole("button", { name: "移除", exact: true }).click()
+  await restoredReference.waitFor({ state: "detached" })
+  const referenceCleanupDeadline = Date.now() + 5000
+  while ((manager.get(referenceId).state.attachedFiles?.length ?? 0) !== 0) {
+    assert.ok(Date.now() < referenceCleanupDeadline, "restored reference attachment is removed")
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+  }
   assert.equal(await page.evaluate(() => {
     const fixture = window.importFixture
     const successfulIds = fixture.finished.filter(item => item.keep).map(item => item.requestId)
@@ -2899,7 +3045,7 @@ try {
   assert.equal(editingPage.state.inputValue, latestWebpageDraft,
     "editing a webpage carries the latest unsent text, including whitespace, into the new session")
   assert.equal(await page.locator("textarea").first().inputValue(), latestWebpageDraft)
-  assert.equal(editingPage.state.attachedFiles, null, "the editing baseline is not a reference attachment")
+  assert.equal(editingPage.state.attachedFiles?.length ?? 0, 0, "the editing baseline is not a reference attachment")
   assert.equal(manager.get(referenceId).state.selectedDesignSystemId, "wealth", "the source keeps its style")
   assert.equal(editingPage.meta.designSystemId, null, "the captured page has no system in the directory")
   assert.equal(editingPage.state.selectedDesignSystemId, null, "a new design system does not restyle the captured page")
@@ -2952,7 +3098,7 @@ try {
   const attachDraftScreenshot = async () => {
     await page.evaluate(() => { window.designAttachmentBatch = [{ filePath: "/workspace/draft.png", grant: "image-grant" }] })
     await page.getByRole("button", { name: "添加附件", exact: true }).click()
-    await composer.getByAltText("截图预览", { exact: true }).waitFor()
+    await composer.getByText("draft.png", { exact: true }).waitFor()
     await page.evaluate(() => { delete window.designAttachmentBatch })
   }
   await attachDraftScreenshot()
@@ -2999,10 +3145,13 @@ try {
   const completeDraftId = (await page.evaluate(() => localStorage.getItem("design_last_session")))!
   assert.notEqual(completeDraftId, editingPageId)
   const draftKeys = ["inputValue", "attachedFiles", "attachedImage", "codeContext", "selectedSkill", "selectedModelId"] as const
+  const completeDraftImage = completeDraft.attachedFiles?.find(file => file.filename === "draft.png")
+  assert.ok(completeDraftImage?.image, "the screenshot is retained as an attached file image")
+  assert.equal((completeDraftImage?.image as { mimeType?: string } | undefined)?.mimeType, "image/webp")
   for (const key of draftKeys)
     assert.deepEqual(manager.get(completeDraftId).state[key], completeDraft[key], `${key} survives webpage adoption`)
-  assert.equal(manager.get(completeDraftId).state.attachedFiles?.length, 2,
-    "the pending document and webpage reference are retained without adding the editing baseline as an attachment")
+  assert.equal(manager.get(completeDraftId).state.attachedFiles?.length, 3,
+    "the pending document, webpage reference and screenshot are retained without adding the editing baseline as an attachment")
   assert.equal(requests.length, runsBeforeDraftImport, "adoption does not send the pending composer")
   await reloadSession()
   await page.frameLocator('iframe[title="Design Preview"]').getByRole("heading", { name: "链接页面", exact: true }).waitFor()
@@ -3011,7 +3160,7 @@ try {
   await composer.getByText("页面参考", { exact: true }).waitFor()
   await composer.getByText("untitled-1.ts", { exact: true }).waitFor()
   await composer.getByText("草稿技能", { exact: true }).waitFor()
-  assert.equal(await composer.getByAltText("截图预览").getAttribute("src"), completeDraft.attachedImage!.previewUrl)
+  await composer.getByText("draft.png", { exact: true }).waitFor()
   await composer.getByRole("button", { name: "草稿模型（支持图片）", exact: true }).waitFor()
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
   await page.getByRole("button", { name: "■ 停止", exact: true }).waitFor()
@@ -3019,20 +3168,40 @@ try {
   assert.equal(completeDraftRequest.isIteration, true)
   assert.equal(completeDraftRequest.kind, "agent")
   assert.equal(completeDraftRequest.modelId, completeDraft.selectedModelId)
-  assert.equal(completeDraftRequest.imageData, completeDraft.attachedImage!.base64)
-  assert.equal(completeDraftRequest.mimeType, completeDraft.attachedImage!.mimeType)
+  assert.deepEqual(completeDraftRequest.attachmentImageIds, [completeDraftImage!.image!.id])
   assert.equal(completeDraftRequest.skill?.path, completeDraft.selectedSkill!.path)
   assert.match(completeDraftRequest.currentHtml!, /链接页面/)
   assert.match(completeDraftRequest.prompt, /requirement\.md/)
   assert.match(completeDraftRequest.prompt, /untitled-1\.ts/)
   const syncedDraft = await page.evaluate(id => window.importFixture.syncedContexts.filter(item => item.designSessionId === id), completeDraftId)
-  assert.equal(syncedDraft.find(item => item.kind === "attachments")?.files.length, 2)
+  assert.equal(syncedDraft.find(item => item.kind === "attachments")?.files.length, 3)
   assert.equal(syncedDraft.find((item) => item.kind === "code")?.files[0]?.content, completeDraft.codeContext![0].content)
   for (const key of draftKeys)
     assert.deepEqual(manager.get(editingPageId).state[key], completeDraft[key], "sending the new draft leaves the source draft intact")
   emitters.at(-1)!({ type: "error", error: "完整草稿发送测试结束" })
   completions.at(-1)!()
   await page.getByText("完整草稿发送测试结束", { exact: false }).waitFor()
+  assert.equal(manager.get(completeDraftId).state.attachedFiles?.length, 3,
+    "failed complete draft send restores all composer attachments")
+  await composer.getByText("draft.png", { exact: true }).waitFor()
+  const removeRestoredAttachment = async (filename: string) => {
+    const chip = composer.getByText(filename, { exact: true }).last()
+    await chip.locator("..").getByRole("button", { name: "移除", exact: true }).click()
+    await chip.waitFor({ state: "detached" })
+  }
+  await removeRestoredAttachment("requirement.md")
+  await removeRestoredAttachment("页面参考")
+  await removeRestoredAttachment("draft.png")
+  const restoredCode = composer.getByText("untitled-1.ts", { exact: true })
+  await restoredCode.locator("..").getByRole("button", { name: "移除", exact: true }).click()
+  await restoredCode.waitFor({ state: "detached" })
+  await composer.getByRole("button", { name: "取消会话技能", exact: true }).click()
+  const completeDraftCleanupDeadline = Date.now() + 5000
+  while ((manager.get(completeDraftId).state.attachedFiles?.length ?? 0) !== 0 ||
+    manager.get(completeDraftId).state.codeContext || manager.get(completeDraftId).state.selectedSkill) {
+    assert.ok(Date.now() < completeDraftCleanupDeadline, "restored composer attachments are removed")
+    await new Promise<void>((resolve) => setTimeout(resolve, 20))
+  }
   await attachDraftScreenshot()
   await page.locator("textarea").first().fill("按截图调整当前网页")
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
@@ -3751,3 +3920,9 @@ try {
   db.close()
   rmSync(captureWorkspace, { recursive: true, force: true })
 }
+}
+
+void main().catch((error) => {
+  console.error(error)
+  process.exitCode = 1
+})

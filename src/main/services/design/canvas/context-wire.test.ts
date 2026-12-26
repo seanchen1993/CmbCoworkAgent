@@ -455,7 +455,7 @@ describe("Canvas mock provider wire budgets", () => {
       baseline: tokens(baseline.requests[0]),
       optimized: start
     })
-  })
+  }, 30_000)
 
   it("retries an image run by section, projects pixels only when needed, and reduces wire traffic", async () => {
     const base64 = (

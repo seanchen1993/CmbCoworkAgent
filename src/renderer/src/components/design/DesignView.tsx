@@ -4130,6 +4130,7 @@ export function DesignView({
       const local =
         isIteration &&
         !image &&
+        attachmentImageIds.length === 0 &&
         !state.draftPreview &&
         (pageAssets.length > 0 ||
           (!skill &&
@@ -5350,7 +5351,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         briefConfirmation.current.sending)
     )
       return
-    const composerRevision = composerRevisionRef.current
+    let composerRevision = composerRevisionRef.current
     const submission = {
       sessionId: origin.sessionId,
       requestId: uuid(),
@@ -5554,13 +5555,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         if (localDraft.draftId) {
           const transferred = await window.api.design.transferDraftAttachments(localDraft.draftId, opened.id)
           if (!transferred.success) throw new Error(transferred.error || "迁移设计附件失败")
-          ComposerFileJobs.rekey(`design-draft:${localDraft.draftId}`, `design:${opened.id}`, {
-            kind: "design", designSessionId: opened.id, workspacePath: opened.workspacePath
-          })
-          effectiveAttachedFiles = (effectiveAttachedFiles ?? []).map((file) =>
-            file.attachmentScope === "design-draft" ? { ...file, attachmentScope: "design" as const } : file
-          )
-          updateTs(activeTabId, { attachedFiles: effectiveAttachedFiles })
+          if (!isCurrent()) return
+          if (effectiveAttachedFiles?.some((file) => file.attachmentScope === "design-draft")) {
+            ComposerFileJobs.rekey(`design-draft:${localDraft.draftId}`, `design:${opened.id}`, {
+              kind: "design", designSessionId: opened.id, workspacePath: opened.workspacePath
+            })
+            effectiveAttachedFiles = effectiveAttachedFiles.map((file) =>
+              file.attachmentScope === "design-draft" ? { ...file, attachmentScope: "design" as const } : file
+            )
+            updateTs(activeTabId, { attachedFiles: effectiveAttachedFiles })
+            composerRevision = composerRevisionRef.current
+          }
         }
         origin.sessionId = submission.sessionId = opened.id
         origin.workspaceRevision = opened.workspaceRevision
