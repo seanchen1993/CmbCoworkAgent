@@ -153,7 +153,8 @@ export class DesignGroupExpansionService {
           userMessage: page.prompt || `添加关联页面：${page.title}`,
           assistantMessage: "关联页面已创建。",
           routePath,
-          pageRole: page.pageRole
+          pageRole: page.pageRole,
+          operation: "group_expansion"
         })
         const route = this.deps.store.getSessionRoute(id)
         if (!route) throw new Error("关联页面路由注册失败")
