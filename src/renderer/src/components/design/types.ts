@@ -3,7 +3,10 @@ import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewpo
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
-import type { FileAttachment as BaseFileAttachment } from "@/types"
+import type {
+  FileAttachment as BaseFileAttachment,
+  UserInputRequest
+} from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
 import type { DesignDraftPreview, DesignGenerationMetrics } from "../../../../shared/design-progressive"
 import type { DesignLiveOutput } from "../../../../shared/design-live-output"
@@ -447,6 +450,7 @@ export interface TabState {
   variationPanelPosition: FloatingPanelPosition | null
   apiHistory: Array<{ role: "user" | "assistant"; content: string }>
   pendingApproval: DesignApprovalRequest | null
+  pendingUserInput?: UserInputRequest | null
 }
 
 export type { DesignGroupMeta, DesignGroupSummary } from "../../../../shared/managed-design-session"

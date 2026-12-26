@@ -228,6 +228,12 @@ import {
 } from "../../shared/thread-incarnation"
 import { DesignSessionStore } from "../services/design/session-store"
 import { DesignRunManager } from "../services/design/run-manager"
+import {
+  setDesignUserInputWindowAuthorizer,
+  subscribePendingUserInput,
+  subscribeRemovedUserInput,
+  cancelUserInputsForDesignRun
+} from "../services/user-input"
 import { DesignDraftPublisher } from "../services/design/draft-preview"
 import {
   prepareDesignDraftResume,
@@ -239,6 +245,7 @@ import {
 import {
   DesignPatchLayoutScopeError,
   DESIGN_PATCH_TOOLS,
+  DesignPatchProtocolError,
   normalizeDesignPatchReply,
   readDesignPatchStream
 } from "../services/design/patch-executor"
@@ -261,6 +268,7 @@ import {
   DESIGN_DECLARATIVE_TWEAKS_PROMPT,
   DESIGN_QUESTIONS_PROMPT,
   DESIGN_CREATION_SYSTEM_PROMPT,
+  DESIGN_READ_ONLY_SYSTEM_PROMPT,
   DESIGN_FRAMEWORK_EDITING_PROMPT,
   buildDesignCreationBasePrompt,
   buildDesignCreationArtifactInstruction,
@@ -2898,6 +2906,7 @@ export function registerDesignHandlers(
   )
   const canvasExecution = new CanvasExecutionHost()
   const subscribers = new Map<number, Set<string>>()
+  setDesignUserInputWindowAuthorizer((sessionId, windowId) => subscribers.get(windowId)?.has(sessionId) === true)
   const galleryOwners = new Set<number>()
   const runObservers = new Map<string, (change: DesignSessionChange) => void>()
   const publish = (change: DesignSessionChange) => {
@@ -3017,6 +3026,8 @@ export function registerDesignHandlers(
   }
 
   const manager = new DesignRunManager(sessionStore, {
+    cancelUserInputs: (sessionId, runId, reason) =>
+      cancelUserInputsForDesignRun(sessionId, runId, reason),
     continueBrief: (confirmation) => confirmBrief(confirmation),
     prepareCanvasDocuments: (request, snapshot) =>
       buildCanvasDocuments(snapshot.state.selectedDesignSystemId ?? undefined, request),
@@ -3222,6 +3233,80 @@ export function registerDesignHandlers(
         const oldest = ruleSummaries.keys().next().value
         if (oldest) ruleSummaries.delete(oldest)
       }
+      const executeReadOnlyAnswer = async (): Promise<void> => {
+        const controller = new AbortController()
+        const selected = getDesignModelConfig(request.modelId ?? snapshot.state.selectedModelId ?? undefined)
+        if (!selected) throw new Error("未配置设计模型")
+        activeSessions.set(runId, controller)
+        try {
+          const model = getModelInstance(
+            { ...selected, maxOutputTokens: Math.min(selected.maxOutputTokens ?? 4096, 4096) },
+            buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))
+          )
+          const patches = sessionStore.listAppliedPatches(snapshot.id, 20)
+          const patchSummary = [
+            snapshot.state.appliedPatch
+              ? `- 当前补丁：修订 ${snapshot.state.appliedPatch.revision}，${snapshot.state.appliedPatch.summary}`
+              : "- 当前补丁：无",
+            ...patches.map((patch) =>
+              `- 修订 ${patch.patch.revision}：${patch.patch.summary}，涉及 ${patch.patch.targetIds.length} 个目标`
+            )
+          ].slice(0, 21)
+          const recentMessages = snapshot.state.messages
+            .slice(-8)
+            .map((message) => `${message.role === "user" ? "用户" : "助手"}：${message.content.slice(0, 1200)}`)
+            .join("\n")
+          const currentHtml = (snapshot.state.html || "").slice(0, 24000)
+          const canvasEvidence = snapshot.state.canvas
+            ? JSON.stringify({
+                canvas: snapshot.state.canvas,
+                run: snapshot.state.canvasRun
+                  ? {
+                      committedBatches: snapshot.state.canvasRun.committedBatches,
+                      completedSections: snapshot.state.canvasRun.completedSections,
+                      latestRevision: snapshot.state.canvasRun.latestRevision
+                    }
+                  : null
+              })
+            : "无"
+          const evidence = [
+            `[会话] ${snapshot.meta.title}`,
+            `[产物] revision=${snapshot.state.artifactRevision ?? 0}; path=${snapshot.state.artifactPath ?? "未知"}; package=${snapshot.state.artifactPackage?.entryPath ?? "否"}`,
+            `[画布] ${canvasEvidence}`,
+            `[补丁历史]\n${patchSummary.join("\n")}`,
+            `[最近对话]\n${recentMessages || "无"}`,
+            `[当前 HTML（最多 24000 字符，若截断请明确说明）]\n${currentHtml || "当前没有 HTML 产物，可能是画布会话。"}`
+          ].join("\n\n")
+          const messages = [
+            new SystemMessage(DESIGN_READ_ONLY_SYSTEM_PROMPT),
+            new HumanMessage(`用户问题：${request.prompt}\n\n以下是只读证据。仅基于这些证据回答，不要修改页面。\n${evidence}`)
+          ]
+          capturePrompt(runId, DESIGN_READ_ONLY_SYSTEM_PROMPT)
+          try {
+            const stream = await model.stream(messages, { signal: controller.signal })
+            let answer = ""
+            for await (const chunk of stream) {
+              const token = extractDesignPublicText(chunk.content)
+              if (!token) continue
+              answer += token
+              emit({ type: "token", token })
+            }
+            if (controller.signal.aborted) {
+              emit({ type: "cancelled" })
+              return
+            }
+            emit({ type: "done", answer: answer.trim() || "当前没有可确认的只读信息。" })
+          } catch (error) {
+            if (controller.signal.aborted) {
+              emit({ type: "cancelled" })
+              return
+            }
+            throw error
+          }
+        } finally {
+          activeSessions.delete(runId)
+        }
+      }
       try {
         if (request.kind === "canvas") {
           const model = getCanvasDesignModelConfig(request.modelId)
@@ -3324,6 +3409,10 @@ export function registerDesignHandlers(
           }
           return
         }
+        if (request.kind === "answer") {
+          await executeReadOnlyAnswer()
+          return
+        }
         const assetIds = request.pageAssetIds ?? []
         if (
           !Array.isArray(assetIds) ||
@@ -3414,7 +3503,7 @@ export function registerDesignHandlers(
             )
               throw new DesignPatchScopeError("该对话需先将历史多方案合并为一个完整页面")
             const { context, style } = await contextForRun(runId, request.prompt)
-            const candidate = await executeDesignArtifactPatch({
+            const patchResult = await executeDesignArtifactPatch({
               html: snapshot.state.html,
               artifactPath: snapshot.state.artifactPath,
               capturePath:
@@ -3429,6 +3518,7 @@ export function registerDesignHandlers(
               artifactRevision: snapshot.state.artifactRevision ?? 0,
               request: request.patch,
               instruction: request.prompt + context,
+              intent: request.intent,
               pageAssets,
               tweaks: snapshot.state.tweaks ?? null,
               signal: controller.signal,
@@ -3702,6 +3792,12 @@ export function registerDesignHandlers(
                 localMetrics = patchMetrics
               }
             })
+            if (patchResult.kind === "answer") {
+              if (controller.signal.aborted) return
+              emit({ type: "done", answer: patchResult.message })
+              return
+            }
+            const candidate = patchResult.candidate
             if (controller.signal.aborted) return
             emit({
               type: "done",
@@ -3724,8 +3820,13 @@ export function registerDesignHandlers(
               emit({ type: "cancelled" })
               return
             }
+            if (error instanceof DesignPatchProtocolError && request.intent !== "modify") {
+              await executeReadOnlyAnswer()
+              return
+            }
             if (hasFrameTargets) throw error
             if (
+              error instanceof DesignPatchProtocolError ||
               !(error instanceof DesignPatchScopeError) ||
               error instanceof DesignPatchTargetError
             )
@@ -3868,6 +3969,28 @@ export function registerDesignHandlers(
       }
     }
   })
+  const unsubscribeDesignPendingUserInput = subscribePendingUserInput((request) => {
+    const binding = request.designBinding
+    if (!binding) return
+    manager.recordExternalEvent(binding.sessionId, binding.runId, {
+      type: "user_input_request",
+      userInput: request
+    })
+  })
+  const unsubscribeDesignRemovedUserInput = subscribeRemovedUserInput((_requestId, _threadId, request) => {
+    const binding = request.designBinding
+    if (!binding) return
+    manager.recordExternalEvent(binding.sessionId, binding.runId, {
+      type: "user_input_resolved",
+      userInput: request
+    })
+  })
+  if (typeof app.once === "function") {
+    app.once("will-quit", () => {
+      unsubscribeDesignPendingUserInput()
+      unsubscribeDesignRemovedUserInput()
+    })
+  }
   const groupExpansionService = new DesignGroupExpansionService({
     manager,
     store: sessionStore,
@@ -5686,10 +5809,7 @@ export function registerDesignHandlers(
       brief.skillReference ??
       brief.templateSkill ??
       resolveHostDesignSkillReference(snapshot.state.selectedSkill, snapshot.state.selectedSkill)
-        if (
-          capabilitySkill?.capabilities?.interactiveQuestions ||
-          capabilitySkill?.capabilities?.artifactMode === "group-package"
-        ) {
+        if (capabilitySkill?.capabilities?.artifactMode === "group-package") {
           const gate = sessionStore.getGateCheckpoint(id, "stage-minus-one")
           if (!gate || gate.status !== "answered")
             throw new Error("请先完成 Stage -1 输出模式选择")
@@ -5792,9 +5912,7 @@ export function registerDesignHandlers(
     const groupRequestedBy = multiPageMode === "multi" ? "explicit" : "auto"
     if (shouldGenerateGroup)
       brief.groupPackage = { enabled: true, requestedBy: groupRequestedBy }
-    const requiresDesignGate = Boolean(
-      skill?.capabilities?.interactiveQuestions || skill?.capabilities?.artifactMode === "group-package"
-    )
+    const requiresDesignGate = skill?.capabilities?.artifactMode === "group-package"
     if (requiresDesignGate && !sessionStore.getGateCheckpoint(snapshot.id, "stage-minus-one")) {
       designGateService.startGate({
         sessionId: snapshot.id,
@@ -8527,8 +8645,8 @@ export function registerDesignHandlers(
             skillContext = buildSelectedDesignSkillContext(selectedSkill.name, result.resolvedPath)
             if (privateStage) {
               skillContext += `\n\n[Host group-package contract]\n本次技能运行由宿主按分组包流程处理。先遵守已持久化的 Stage -1 输出模式，再生成洞察和页面候选。${buildGroupPackageArtifactInstruction(privateStage)}\nStage 2 页面选择由宿主强制确认，未选页面不得提交。`
-            } else if (selectedSkill.capabilities?.interactiveQuestions) {
-              skillContext += "\n\n[Host interactive-question contract]\n本技能允许交互式问题，但必须等待宿主持久化的门控答案后再生成最终产物。"
+            } else if (selectedSkill) {
+              skillContext += "\n\n[Host interactive-question contract]\n如果技能需要澄清、选择或用户决定，必须调用 request_user_input，等待用户真实回答后再生成或写入 HTML。不要只在文本中提出阻塞式问题，也不要等待宿主硬编码门控。"
             }
             console.log("[Design:Skill] Selected skill referenced without inline content:", {
               name: selectedSkill.name,
@@ -8869,10 +8987,19 @@ export function registerDesignHandlers(
                     ? ["execute", "task_output", "code_exec", "write_todos"]
                     : [],
             abortSignal: controller.signal,
-            enableRequestUserInput: Boolean(selectedSkill?.capabilities?.interactiveQuestions || selectedSkill?.capabilities?.artifactMode === "group-package"),
-            enableBotQuestionOptions: Boolean(selectedSkill?.capabilities?.interactiveQuestions || selectedSkill?.capabilities?.artifactMode === "group-package"),
-            designUserInputBinding: designSnapshot && event.sender
-              ? { sessionId: designSnapshot.id, runId: sessionId, windowId: event.sender.id }
+            enableRequestUserInput: Boolean(selectedSkill),
+            enableBotQuestionOptions: Boolean(selectedSkill),
+            allowDeferredUserInputRenderer: true,
+            requestUserInputConfig: {
+              allowAutoResolution: false,
+              autoResolutionType: "user_message"
+            },
+            designUserInputBinding: designSnapshot
+              ? {
+                  sessionId: designSnapshot.id,
+                  runId: sessionId,
+                  windowId: currentGateOwnerWindowId(designSnapshot.id, event.sender?.id ?? 0)
+                }
               : undefined,
             retryHooks: buildDesignModelRetryHooks(send, (obs) => htmlMeter.http(obs)),
             validateFileRead: assetRun

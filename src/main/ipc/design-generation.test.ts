@@ -1406,12 +1406,12 @@ describe("existing page generation", () => {
     )
   })
 
-  it("instructs the design agent to apply the selected skill without another questionnaire", async () => {
+  it("instructs the design agent to use the selected skill's interactive questions", async () => {
     const skill = { name: "销售报表", path: path.join(mocks.root, "SKILL.md") }
     fs.writeFileSync(skill.path, "先询问页面布局，默认双栏。")
     onTurn = async (turn) => {
       expect(turn.options.allowedSkillNames).toEqual([skill.name])
-      expect(turn.options.extraSystemPrompt).toContain("Skip any design questionnaire in the skill")
+      expect(turn.options.extraSystemPrompt).toContain("call request_user_input")
       expect(turn.message).toContain(skill.path)
       fs.writeFileSync(turn.draft, baseline)
       turn.options.onFileMutation!(turn.draft, "write")

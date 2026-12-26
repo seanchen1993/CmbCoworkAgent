@@ -130,6 +130,7 @@ function defaultLoadDirectEdit(): Promise<DirectEditRuntime> {
 }
 
 export interface DesignRunDependencies {
+  cancelUserInputs?: (sessionId: string, runId: string, reason: string) => void
   resolvePageAssets?: (
     snapshot: DesignSessionSnapshot,
     assetIds: readonly string[]
@@ -230,6 +231,7 @@ export class DesignRunManager {
           next.activeRunId = null
           next.state.generationState = "interrupted"
           next.state.pendingApproval = null
+          next.state.pendingUserInput = null
           if (next.state.draftPreview) {
             next.state.draftPreview.status = "incomplete"
             next.state.draftPreview.phase = "sections"
@@ -266,6 +268,7 @@ export class DesignRunManager {
       snapshot.state.liveOutput = null
     }
     snapshot.state.draftPreview ??= null
+    snapshot.state.pendingUserInput ??= null
     if (snapshot.state.tweaks === undefined) {
       snapshot.state.tweaks =
         snapshot.state.artifactMetadata?.tweaks ??
@@ -1368,10 +1371,11 @@ export class DesignRunManager {
       next.state.selectedModelId = request.modelId ?? next.state.selectedModelId
     }
     const canvas = request.kind === "canvas"
+    const answer = request.kind === "answer"
     const canvasSession = next.meta.kind === "canvas"
     const canvasClarification =
       canvasSession && request.kind === "questions" && this.isUntouchedCanvas(next)
-    if (canvasSession !== canvas && !canvasClarification)
+    if (canvasSession !== canvas && !canvasClarification && !answer)
       throw new Error("设计运行和会话类型不匹配")
     if (next.state.brief?.status === "pending" && request.kind !== "questions")
       throw new Error("请先确认需求或选择跳过澄清")
@@ -1428,7 +1432,7 @@ export class DesignRunManager {
         submittedUserMessage: request.submittedUserMessage,
         clearComposerOnStart: request.clearComposerOnStart
       }
-    } else if (!transition && !(request.kind === "questions" && next.state.brief)) {
+    } else if (!transition && !answer && !(request.kind === "questions" && next.state.brief)) {
       const normalized = this.normalizeHtmlRun(request, next)
       request = normalized.request
       recoveredDraft = normalized.recoveredDraft
@@ -1451,7 +1455,7 @@ export class DesignRunManager {
       output: new DesignLiveOutputTracker(Date.now, request.kind === "canvas"),
       pending: []
     }
-    if (request.kind !== "questions" && request.kind !== "canvas") {
+    if (request.kind !== "questions" && request.kind !== "canvas" && request.kind !== "answer") {
       // The renderer may already have cleared submitted pins. Its rollback contains
       // the complete original annotation queue, including directly sent drafts.
       const annotations = { ...next.state, ...request.rollback }
@@ -1475,6 +1479,7 @@ export class DesignRunManager {
     }
     if (
       !canvas &&
+      !answer &&
       next.state.singleVariant &&
       run.request.kind !== "questions" &&
       !run.request.prompt.includes(SINGLE_DESIGN_VARIANT_PROMPT)
@@ -1564,6 +1569,7 @@ export class DesignRunManager {
         : null
     } else if (
       !canvas &&
+      !answer &&
       run.request.isIteration &&
       next.state.tweaks &&
       !run.request.resumeFromDraft
@@ -1692,6 +1698,12 @@ export class DesignRunManager {
     while (this.executingSessions.has(id)) await this.executingSessions.get(id)
   }
 
+  recordExternalEvent(sessionId: string, runId: string, event: DesignRunEvent): void {
+    const run = this.active.get(sessionId)
+    if (!run || run.id !== runId) return
+    this.receive(run, event)
+  }
+
   private receive(run: ActiveRun, event: DesignRunEvent): void {
     if (this.active.get(run.request.designSessionId) !== run) return
     if (
@@ -1767,7 +1779,10 @@ export class DesignRunManager {
         "approval_resolved",
         "preview",
         "question",
-        "patch_status"
+        "patch_status",
+        "user_input_request",
+        "user_input_resolved",
+        "user_input_cancelled"
       ].includes(event.type)
     ) {
       try {
@@ -1803,6 +1818,8 @@ export class DesignRunManager {
     next.state.generationState = "error"
     next.state.liveOutput = null
     next.state.pendingApproval = null
+    next.state.pendingUserInput = null
+    this.deps.cancelUserInputs?.(id, run.id, "设计运行记录保存失败，任务已停止")
     if (next.state.draftPreview) {
       next.state.draftPreview.status = "incomplete"
       next.state.draftPreview.phase = "sections"
@@ -1898,6 +1915,11 @@ export class DesignRunManager {
       } else if (event.type === "approval_resolved") {
         if (!event.event || state.pendingApproval?._orchestratorRequestId === event.event)
           state.pendingApproval = null
+      } else if (event.type === "user_input_request") {
+        state.pendingUserInput = event.userInput ?? null
+      } else if (event.type === "user_input_resolved" || event.type === "user_input_cancelled") {
+        if (!event.userInput || state.pendingUserInput?.requestId === event.userInput.requestId)
+          state.pendingUserInput = null
       } else if (event.type === "done") {
         if (run.request.kind === "canvas") {
           const progress = state.canvasRun
@@ -1935,6 +1957,21 @@ export class DesignRunManager {
             assistant.content = "需求已整理，准备生成设计。"
             state.questions = []
           }
+        } else if (
+          run.request.kind === "answer" ||
+          (event.answer !== undefined && !event.html && !event.patchResult)
+        ) {
+          assistant.content = (event.answer ?? run.output.snapshot().text).trim() || "未能生成只读回答。"
+          state.lastCompletedRunId = run.id
+          state.generationState = "done"
+          state.retryPrompt = null
+          if (run.request.cleanUserMsg)
+            state.apiHistory = [
+              ...(state.apiHistory ?? []),
+              { role: "user", content: run.request.cleanUserMsg },
+              { role: "assistant", content: assistant.content }
+            ]
+          state.pendingUserInput = null
         } else {
           try {
             const variantIssue = designVariantPolicyIssue(event.html ?? "", !!state.singleVariant)
@@ -2119,6 +2156,8 @@ export class DesignRunManager {
       assistant.modelRetry = null
       state.pendingApproval = null
       next.activeRunId = null
+      next.state.pendingUserInput = null
+      this.deps.cancelUserInputs?.(next.id, run.id, "设计运行已结束")
     }
     assistant.reasoning = run.output.reasoning || undefined
     state.liveOutput = terminal ? null : run.output.snapshot()
@@ -2317,6 +2356,7 @@ export class DesignRunManager {
   stop(id: string): DesignSessionSnapshot {
     const run = this.active.get(id)
     if (run) {
+      this.deps.cancelUserInputs?.(id, run.id, "设计运行已停止")
       if (run.request.kind === "canvas") this.deps.abort(run.id)
       this.receive(run, { type: "cancelled" })
       if (run.request.kind !== "canvas") this.deps.abort(run.id)
@@ -2647,6 +2687,7 @@ export class DesignRunManager {
 
   interruptAll(): void {
     for (const run of [...this.active.values()]) {
+      this.deps.cancelUserInputs?.(run.request.designSessionId, run.id, "应用已退出，设计运行已中断")
       this.receive(run, { type: "interrupted" })
       this.deps.abort(run.id)
     }

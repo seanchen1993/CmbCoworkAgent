@@ -1131,6 +1131,24 @@ export class DesignSessionStore {
     return row ? JSON.parse(String(row.payload)) : null
   }
 
+  listAppliedPatches(id: string, limit = 20): DesignPatchJournal[] {
+    const boundedLimit = Math.max(
+      1,
+      Math.min(20, Number.isFinite(limit) ? Math.trunc(limit) : 20)
+    )
+    return this.rows(
+      "SELECT payload FROM design_patch_journal WHERE session_id=? AND status='applied' ORDER BY rowid DESC LIMIT ?",
+      [id, boundedLimit]
+    ).flatMap((row) => {
+      try {
+        const value = JSON.parse(String(row.payload))
+        return value && typeof value === "object" ? [value as DesignPatchJournal] : []
+      } catch {
+        return []
+      }
+    })
+  }
+
   editReceipt(id: string, commandId: string): DesignEditReceipt | null {
     const row = this.rows(
       "SELECT * FROM design_edit_receipts WHERE session_id=? AND command_id=?",

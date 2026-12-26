@@ -38,7 +38,7 @@ function pending(multiple = true, autoResolutionMs?: number) {
   return { result, request: getPendingUserInputForThread(threadId)! }
 }
 const answer = {
-  type: "options",
+  type: "options" as const,
   questionId: "format",
   options: questions[0].options.map((option, optionIndex) => ({ optionIndex, ...option }))
 }
@@ -142,5 +142,26 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
         }
       }
     })
+  })
+
+  it("rejects a design-bound response until a live window has rebound the request", () => {
+    const threadId = "design-bound"
+    threads.push(threadId)
+    void requestUserInput({
+      threadId,
+      kind: "design_skill_question",
+      questions,
+      allowDeferredRenderer: true,
+      designBinding: { sessionId: "ds_a", runId: "run_a", windowId: 0 }
+    }).catch(() => {})
+    const request = getPendingUserInputForThread(threadId)!
+    expect(
+      submitUserInputResponse({
+        requestId: request.requestId,
+        answers: { format: answer },
+        designBinding: { sessionId: "ds_a", runId: "run_a", windowId: 0 }
+      }, { windowId: 0 })
+    ).toBe(false)
+    expect(getPendingUserInputForThread(threadId)?.requestId).toBe(request.requestId)
   })
 })

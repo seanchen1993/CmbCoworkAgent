@@ -2770,6 +2770,7 @@ interface CustomAPI {
   }
   userInput: {
     sendResponse: (response: UserInputResponse) => void
+    rebindDesignRequest: (requestId: string, sessionId: string, runId: string) => Promise<UserInputRequest | null>
     getPending: (threadId: string) => Promise<UserInputRequest | null>
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void) => () => void
     onCancel: (

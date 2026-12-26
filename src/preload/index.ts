@@ -3657,6 +3657,8 @@ const api = {
     sendResponse: (response: UserInputResponse): void => {
       ipcRenderer.send("userInput:response", response)
     },
+    rebindDesignRequest: (requestId: string, sessionId: string, runId: string): Promise<UserInputRequest | null> =>
+      ipcRenderer.invoke("userInput:rebindDesignRequest", { requestId, sessionId, runId }) as Promise<UserInputRequest | null>,
     getPending: (threadId: string): Promise<UserInputRequest | null> =>
       ipcRenderer.invoke("userInput:getPending", threadId) as Promise<UserInputRequest | null>,
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void): (() => void) => {

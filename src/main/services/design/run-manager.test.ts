@@ -86,6 +86,51 @@ describe("background design conversations", () => {
     )
   })
 
+  it("completes a read-only answer without finalizing or mutating the artifact", async () => {
+    const finalize = vi.fn((event: DesignRunEvent) => event)
+    const h = harness({ finalize })
+    h.create()
+    h.manager.patch("ds_a", {
+      html: "<p>current</p>",
+      artifactPath: "/workspace/index.html",
+      artifactRevision: 4,
+      appliedPatch: { id: "p4", revision: 4, mode: "live", targetIds: ["title"], summary: "更新标题" }
+    })
+    const beforeRevision = h.manager.get("ds_a").state.artifactRevision
+    const emit = await h.start("ds_a", "answer", "answer")
+    emit({ type: "token", token: "只读回答" })
+    emit({ type: "done", answer: "只读回答" })
+    await vi.advanceTimersByTimeAsync(100)
+    const state = h.manager.get("ds_a").state
+    expect(finalize).not.toHaveBeenCalled()
+    expect(state.html).toBe("<p>current</p>")
+    expect(state.artifactRevision).toBe(beforeRevision)
+    expect(state.lastCompletedRunId).toBeTruthy()
+    expect(state.messages.at(-1)?.content).toBe("只读回答")
+  })
+
+  it("persists and clears a design-bound external user input request", async () => {
+    const h = harness()
+    h.create()
+    await h.start()
+    const runId = h.manager.get("ds_a").activeRunId!
+    const request = {
+      requestId: "input-1",
+      threadId: "design-main",
+      kind: "design_skill_question" as const,
+      questions: [{ header: "范围", id: "scope", question: "选择范围", options: [{ label: "首页", description: "" }] }],
+      createdAt: new Date().toISOString(),
+      designBinding: { sessionId: "ds_a", runId, windowId: 0 }
+    }
+    h.manager.recordExternalEvent("ds_a", runId, { type: "user_input_request", userInput: request })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.pendingUserInput?.requestId).toBe("input-1")
+    h.manager.recordExternalEvent("ds_a", runId, { type: "user_input_resolved", userInput: request })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.pendingUserInput).toBeNull()
+    h.manager.stop("ds_a")
+  })
+
   it("distinguishes a slash-menu template from a skill even after a questionnaire retry", async () => {
     const ref = { name: "销售", path: "/sales/SKILL.md" }
     const templateSkill = normalizeDesignSkillReference({ ...ref, source: "template" })!

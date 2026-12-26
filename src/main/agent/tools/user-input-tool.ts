@@ -151,6 +151,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         waitStarted = true
         const response = await requestUserInput({
           threadId: context.threadId,
+          kind: context.designBinding ? "design_skill_question" : undefined,
           questions: removeFreeformOptions(input.questions),
           autoResolutionMs,
           autoResolution: {
@@ -158,8 +159,8 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             message: userMessage
           },
           abortSignal: context.abortSignal,
-          allowDeferredRenderer: context.allowDeferredRenderer
-          ,designBinding: context.designBinding
+          allowDeferredRenderer: context.allowDeferredRenderer,
+          designBinding: context.designBinding
         })
         if (!context.abortSignal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({

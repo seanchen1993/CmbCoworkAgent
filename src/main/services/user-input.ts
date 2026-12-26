@@ -24,7 +24,11 @@ interface PendingUserInput {
 }
 
 type PendingUserInputListener = (request: Readonly<UserInputRequest>) => void
-type RemovedUserInputListener = (requestId: string, threadId: string) => void
+type RemovedUserInputListener = (
+  requestId: string,
+  threadId: string,
+  request: Readonly<UserInputRequest>
+) => void
 
 interface RequestUserInputParams {
   originalGroupSenderOnly?: boolean
@@ -53,6 +57,13 @@ const pendingUserInputThreads = new Map<string, string>()
 const pendingUserInputListeners = new Set<PendingUserInputListener>()
 const removedUserInputListeners = new Set<RemovedUserInputListener>()
 const USER_INPUT_ACK_TIMEOUT_MS = 5_000
+let designUserInputWindowAuthorizer: ((sessionId: string, windowId: number) => boolean) | undefined
+
+export function setDesignUserInputWindowAuthorizer(
+  authorizer: (sessionId: string, windowId: number) => boolean
+): void {
+  designUserInputWindowAuthorizer = authorizer
+}
 
 export function hasPendingUserInputForThread(threadId: string): boolean {
   return pendingUserInputThreads.has(threadId)
@@ -69,6 +80,22 @@ export function hasPendingUserInputForRuntimeThread(threadId: string): boolean {
 export function getPendingUserInputForThread(threadId: string): UserInputRequest | null {
   const requestId = pendingUserInputThreads.get(threadId)
   if (!requestId) return null
+  return pendingUserInputs.get(requestId)?.request ?? null
+}
+
+export function getPendingUserInputForDesignBinding(
+  sessionId: string,
+  runId?: string
+): UserInputRequest | null {
+  for (const pending of pendingUserInputs.values()) {
+    const binding = pending.request.designBinding
+    if (binding?.sessionId === sessionId && (runId === undefined || binding.runId === runId))
+      return pending.request
+  }
+  return null
+}
+
+export function getPendingUserInput(requestId: string): UserInputRequest | null {
   return pendingUserInputs.get(requestId)?.request ?? null
 }
 
@@ -146,7 +173,7 @@ function cleanupPending(requestId: string): PendingUserInput | undefined {
   })
   for (const listener of removedUserInputListeners) {
     try {
-      listener(requestId, pending.request.threadId)
+      listener(requestId, pending.request.threadId, pending.request)
     } catch (error) {
       console.warn("[UserInput] Removed listener failed:", error)
     }
@@ -307,6 +334,23 @@ export function acknowledgeUserInputRequest(requestId: string, threadId: string)
   return true
 }
 
+export function rebindDesignUserInputRequest(
+  requestId: string,
+  binding: { sessionId: string; runId: string },
+  windowId: number,
+  isAuthorizedWindow: (sessionId: string, windowId: number) => boolean
+): boolean {
+  const pending = pendingUserInputs.get(requestId)
+  if (!pending || pending.request.designBinding?.sessionId !== binding.sessionId ||
+      pending.request.designBinding.runId !== binding.runId || windowId <= 0)
+    return false
+  if (!getLiveWindows().some((window) => window.webContents.id === windowId)) return false
+  if (!isAuthorizedWindow(binding.sessionId, windowId)) return false
+  if (!designUserInputWindowAuthorizer?.(binding.sessionId, windowId)) return false
+  pending.request.designBinding = { ...pending.request.designBinding, windowId }
+  return true
+}
+
 export function submitUserInputResponse(
   response: UserInputResponse,
   options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
@@ -316,6 +360,7 @@ export function submitUserInputResponse(
   if (entry?.request.kind === "bot_conversation_action" && !options.desktopMainFrame && !response.ignored) return false
   const request = entry?.request
   if (request?.designBinding) {
+    if (request.designBinding.windowId <= 0) return false
     if (request.designBinding.windowId !== options.windowId) return false
     if (!response.designBinding || (
       response.designBinding.sessionId !== request.designBinding.sessionId ||
@@ -389,6 +434,23 @@ export function cancelUserInputsForThread(threadId: string, reason: string): num
     if (pending.request.threadId !== threadId) continue
     cleanupPending(requestId)
     sendToThread(threadId, "cancel", { requestId, reason })
+    pending.reject(new Error(reason))
+    count++
+  }
+  return count
+}
+
+export function cancelUserInputsForDesignRun(
+  sessionId: string,
+  runId: string,
+  reason: string
+): number {
+  let count = 0
+  for (const [requestId, pending] of pendingUserInputs) {
+    const binding = pending.request.designBinding
+    if (binding?.sessionId !== sessionId || binding.runId !== runId) continue
+    cleanupPending(requestId)
+    sendToThread(pending.request.threadId, "cancel", { requestId, reason })
     pending.reject(new Error(reason))
     count++
   }

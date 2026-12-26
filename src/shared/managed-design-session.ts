@@ -34,6 +34,8 @@ import type { DesignGroupRoute, DesignPageRole } from "./design-group-route"
 import type { DesignGroupExportResult } from "./design-group-export"
 import type { DesignGateCheckpoint, DesignGateStage, DesignGateAnswer } from "./design-gates"
 import { validateDesignSkillCapabilities, type DesignSkillCapabilities } from "./design-skill-capabilities"
+import type { DesignConversationIntent } from "./design-conversation-intent"
+import type { UserInputRequest } from "../main/types"
 
 export type { TabState, Message, SessionMeta }
 export type DesignOutputMode = "html" | "vector"
@@ -118,12 +120,13 @@ export function designVectorConstraint(
   return null
 }
 
-export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
+export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas" | "answer"
 export interface DesignRunRequest {
   expectedWorkspaceRevision?: number
   requestId: string
   designSessionId: string
   kind: DesignRunKind
+  intent?: DesignConversationIntent
   prompt: string
   canvasScenario?: CanvasScenario
   canvasPlanningProfile?: CanvasPlanningProfile
@@ -240,6 +243,8 @@ export interface DesignRunEvent {
     assetBackedPreview?: boolean
     fullEdit?: boolean
   }
+  answer?: string
+  userInput?: UserInputRequest
 }
 export interface DesignSessionSettings {
   memoryEnabled: boolean
@@ -618,11 +623,9 @@ export function firstDesignRunKind(
   options: { image?: boolean; skill?: DesignSkillReference | null } = {}
 ): "questions" | "canvas" | "image" | "agent" {
   const { image, skill } = options
-  if (
-    skill?.capabilities?.interactiveQuestions === true ||
-    skill?.capabilities?.artifactMode === "group-package" ||
-    ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
-  )
+  if (skill?.capabilities?.artifactMode === "group-package") return "questions"
+  if (skill && skill.source !== "template") return "agent"
+  if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
     return "questions"
   if (mode === "vector") return "canvas"
   return image && !skill ? "image" : "agent"
@@ -1087,6 +1090,7 @@ export function createDesignState(): TabState {
     artifactMetadata: null,
     variationPanelPosition: null,
     apiHistory: [],
-    pendingApproval: null
+    pendingApproval: null,
+    pendingUserInput: null
   }
 }

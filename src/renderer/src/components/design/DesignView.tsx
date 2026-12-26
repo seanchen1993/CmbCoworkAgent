@@ -161,6 +161,7 @@ import { getDrawElementLabel, pickStrokeIdForNotePoint } from "./drawUtils"
 import { PulsingDot } from "./common"
 import { MessageBubble } from "./MessageBubble"
 import { QuestionsPanel } from "./QuestionsPanel"
+import { UserInputRequestDialog } from "../chat/UserInputRequestDialog"
 import { S } from "./styles"
 import { getDesignSessionClient } from "./session-client"
 import {
@@ -200,6 +201,7 @@ import {
   type DesignSessionSeed,
   type DesignSessionSnapshot
 } from "../../../../shared/managed-design-session"
+import { classifyDesignConversationIntent } from "../../../../shared/design-conversation-intent"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type {
   DesignAssetPreviewTicket,
@@ -1509,6 +1511,7 @@ export function DesignView({
   const messageListRef = useRef<HTMLDivElement>(null)
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
   const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
+  const pendingDesignBindingRef = useRef<Record<string, NonNullable<TabState["pendingUserInput"]>["designBinding"]>>({})
   const artifactSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const artifactSaves = useRef(
     new Map<string, { save: PendingArtifactSave; promise: Promise<void> }>()
@@ -1519,6 +1522,17 @@ export function DesignView({
   const [openingRequirement, setOpeningRequirement] = useState(false)
 
   const ts = tabStates[activeTabId] ?? makeTabState()
+  useEffect(() => {
+    const request = ts.pendingUserInput
+    if (!request?.designBinding || !currentSessionId) return
+    void window.api.userInput
+      .rebindDesignRequest(request.requestId, request.designBinding.sessionId, request.designBinding.runId)
+      .then((rebound) => {
+        if (rebound?.designBinding)
+          pendingDesignBindingRef.current[request.requestId] = rebound.designBinding
+      })
+      .catch(() => undefined)
+  }, [currentSessionId, ts.pendingUserInput?.requestId])
   const createDesignSystemId =
     target.kind === "group"
       ? (group?.defaultDesignSystemId ?? null)
@@ -3916,10 +3930,8 @@ export function DesignView({
       if (!origin.isCurrent()) return
       try {
         const requestId = origin.composerRequest?.requestId ?? uuid()
-        const capabilityGate = request.firstTurn && Boolean(
-          request.skill?.capabilities?.interactiveQuestions ||
+        const capabilityGate = request.firstTurn &&
           request.skill?.capabilities?.artifactMode === "group-package"
-        )
         if (capabilityGate && !bypassGateRunIds.current.has(requestId)) {
           const existing = await getDesignSessionClient().getGateCheckpoint(origin.sessionId, "stage-minus-one")
           const checkpoint = existing?.status === "pending"
@@ -4119,6 +4131,7 @@ export function DesignView({
       return startManagedRun(
         {
           kind: local ? "patch" : "agent",
+          intent: classifyDesignConversationIntent(cleanUserMsg ?? prompt),
           prompt,
           isIteration,
           modelId,
@@ -5174,6 +5187,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     const draft = tabStatesRef.current[activeTabId]
     if (
       !draft ||
+      draft.pendingUserInput ||
       ["asking", "questions_ready", "generating"].includes(draft.generationState) ||
       (briefConfirmation.current?.sessionId === origin.sessionId &&
         briefConfirmation.current.sending)
@@ -5202,6 +5216,31 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         !findDesignCatalogModel(availableModels, modelId)?.inputModalities?.includes("image")
       ) {
         showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
+        return
+      }
+      if (classifyDesignConversationIntent(prompt) === "read_only") {
+        pendingSendRef.current = submission
+        try {
+          await startManagedRun(
+            {
+              kind: "answer",
+              intent: "read_only",
+              prompt,
+              cleanUserMsg: prompt,
+              modelId
+            },
+            {
+              ...origin,
+              isCurrent,
+              composerRequest: {
+                requestId: submission.requestId,
+                submittedUserMessage: { role: "user", content: prompt }
+              }
+            }
+          )
+        } finally {
+          if (pendingSendRef.current === submission) pendingSendRef.current = null
+        }
         return
       }
       const attachments = [
@@ -5513,7 +5552,19 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           )
         : undefined
 
-      if (firstTurn) {
+      const conversationIntent = classifyDesignConversationIntent(prompt)
+      if (conversationIntent === "read_only" && (hasExistingDesign || Boolean(stateBeforeSend?.canvas))) {
+        await startManagedRun(
+          {
+            kind: "answer",
+            intent: "read_only",
+            prompt,
+            cleanUserMsg: prompt,
+            modelId: selectedModelId
+          },
+          runOrigin
+        )
+      } else if (firstTurn) {
         const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", prompt, {
           image: Boolean(effectiveAttachedImage || effectiveVisualAttachments.length),
           skill: selectedSkill
@@ -5832,6 +5883,19 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     [activeTabId, showToast]
   )
 
+  const submitDesignUserInput = useCallback(
+    (response: import("../../../../main/types").UserInputResponse) => {
+      const request = tabStatesRef.current[activeTabId]?.pendingUserInput
+      if (!request || request.requestId !== response.requestId) return
+      const binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
+      window.api.userInput.sendResponse({
+        ...response,
+        ...(binding ? { designBinding: binding } : {})
+      })
+    },
+    [activeTabId]
+  )
+
   const changeOutputMode = (mode: DesignOutputMode) => {
     if (draft) return updateTs(activeTabId, { outputMode: mode })
     if (!currentSessionId) return
@@ -5848,13 +5912,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isAsking = ts.generationState === "asking"
   const isConfirmingBrief = confirmingBrief === currentSessionId && currentSessionId !== null
   const isBlocked =
-    isGenerating || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
+    isGenerating || Boolean(ts.pendingUserInput) || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
   const firstTurn = needsDesignBrief(ts)
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
-  const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading && !creating
+  const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading && !creating && !ts.pendingUserInput
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -7900,6 +7964,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 </div>
               )}
             </div>
+            <UserInputRequestDialog
+              request={ts.pendingUserInput ?? null}
+              onSubmit={submitDesignUserInput}
+            />
 
             {/* Bottom Input */}
             {composer}

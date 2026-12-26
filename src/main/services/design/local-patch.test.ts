@@ -15,6 +15,7 @@ import { preparePatchContext, DesignPatchScopeError, DesignPatchTargetError } fr
 import { applyDesignPatch } from "./patch-applier"
 import {
   executeDesignPatch,
+  DesignPatchProtocolError,
   DesignPatchLayoutScopeError,
   normalizeDesignPatchReply,
   DESIGN_PATCH_TOOLS,
@@ -378,7 +379,8 @@ describe("bounded patch model executor", () => {
     expect(DESIGN_PATCH_TOOLS.map((t) => t.function.name)).toEqual([
       "get_design_context",
       "submit_design_patch",
-      "request_design_scope"
+      "request_design_scope",
+      "answer_without_edit"
     ])
     expect(
       JSON.parse(
@@ -532,6 +534,8 @@ describe("bounded patch model executor", () => {
       }
     })
     expect(result.metrics.repairs).toBe(1)
+    expect(result.kind).toBe("patch")
+    if (result.kind !== "patch") throw new Error("expected patch result")
     expect(result.candidate.html).toContain("保留用户要求的新文案")
     expect(result.candidate.html).not.toContain("1200px")
     expect(status.mock.calls.some(([value]) => value.message.includes("正在自动调整宽度与换行"))).toBe(true)
@@ -569,6 +573,8 @@ describe("bounded patch model executor", () => {
     })
     expect(calls).toBe(3)
     expect(result.metrics).toMatchObject({ repairs: 1, expansions: 1 })
+    expect(result.kind).toBe("patch")
+    if (result.kind !== "patch") throw new Error("expected patch result")
     expect(result.candidate.html).toContain("新文案")
     expect(result.candidate.html).toContain("color:red")
   })
@@ -605,6 +611,8 @@ describe("bounded patch model executor", () => {
         }
       }
     })
+    expect(result.kind).toBe("patch")
+    if (result.kind !== "patch") throw new Error("expected patch result")
     expect(result.candidate.html).toContain("新文案")
     expect(result.metrics.expansions).toBe(1)
   })
@@ -614,6 +622,20 @@ describe("bounded patch model executor", () => {
     expect(error).toBeInstanceOf(Error)
     expect(error).not.toBeInstanceOf(DesignPatchScopeError)
     expect(complete).toHaveBeenCalledTimes(3)
+  })
+  it("wraps prose protocol replies and stops after one protocol repair retry", async () => {
+    const seen: string[] = []
+    const complete = vi.fn(async (messages: { content: string }[]) => {
+      seen.push(messages[1].content)
+      return { content: "我会先说明一下这个页面的情况。" }
+    })
+
+    const error = await executeDesignPatch({ ...options(), complete }).catch((value) => value)
+
+    expect(error).toBeInstanceOf(DesignPatchProtocolError)
+    expect(error).not.toBeInstanceOf(SyntaxError)
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(seen[1]).toContain("answer_without_edit")
   })
   it("requests full scope explicitly and honors cancellation", async () => {
     await expect(

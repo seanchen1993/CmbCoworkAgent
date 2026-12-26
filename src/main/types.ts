@@ -1263,7 +1263,7 @@ export interface UserInputRequest {
   requestId: string
   threadId: string
   /** A host-created, desktop-only choice bound to one Bot conversation operation. */
-  kind?: "bot_conversation_action" | "bot_result_confirmation"
+  kind?: "bot_conversation_action" | "bot_result_confirmation" | "design_skill_question"
   questions: UserInputQuestion[]
   autoResolutionMs?: number
   createdAt: string
