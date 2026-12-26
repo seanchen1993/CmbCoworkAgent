@@ -67,7 +67,10 @@ export function makeTabState(): TabState {
     artifactMetadata: null,
     variationPanelPosition: null,
     apiHistory: [],
-    pendingApproval: null
+    pendingApproval: null,
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: []
   }
 }
 
@@ -99,6 +102,7 @@ type PersistedTabState = {
   artifactPath?: string | null
   artifactMetadata?: DesignArtifactMetadata | null
   variationPanelPosition?: FloatingPanelPosition | null
+  readOnlyTurns?: TabState["readOnlyTurns"]
 }
 
 interface PersistedSession {
@@ -143,6 +147,9 @@ function deserializeTs(p: PersistedTabState): TabState {
     apiHistory: p.apiHistory ?? [],
     artifactPath: p.artifactPath ?? null,
     artifactMetadata: p.artifactMetadata ?? null,
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: p.readOnlyTurns ?? [],
     variationPanelPosition: p.variationPanelPosition ?? null,
     generationState: "idle", // always reset — never restore mid-stream
     activeMode: null,
