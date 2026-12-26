@@ -36,7 +36,7 @@ export function ProjectTaskBoard({
   client: BotClient
   onOpenWorkThread: OpenWorkThread
   onOpenProjectChat?: (projectId: string) => void
-  onRequestBindBot: (projectId: string) => void
+  onRequestBindBot?: (projectId: string) => void
   preferences?: BoardPreferences
   onPreferencesChange?: (patch: Partial<BoardPreferences>) => void
   deletedProject?: boolean
@@ -219,7 +219,7 @@ export function ProjectTaskBoard({
           <Plus className="size-4" />新建任务
         </Button>
       </div>
-      {creation === "bind" && projectId && (
+      {creation === "bind" && projectId && onRequestBindBot && (
         <div className="mx-4 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-border bg-muted/25 p-3">
           <Bot aria-hidden="true" className="size-5 text-muted-foreground" />
           <p className="flex-1 text-sm">先选一个负责 Bot，即可创建项目任务。</p>

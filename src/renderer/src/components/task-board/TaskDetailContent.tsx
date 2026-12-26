@@ -261,7 +261,7 @@ export function TaskDetailContent({
   const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
   const editFeatureGoal = isFeatureCard && canEditGoal && board && drafts.goal !== undefined
   const canEditTitle = !isFeatureCard && status !== "cancelled"
-  const { value: projectConfig } = useProjectBotConfig(client, work.projectId ?? undefined)
+  const { value: projectConfig } = useProjectBotConfig(client, isFeatureCard ? undefined : work.projectId ?? undefined)
   const spaceImConfigured = Boolean(
     work.projectId && projectConfig?.imChannels?.some(channel => channel.syncEnabled && channel.state === "active")
   )
@@ -712,7 +712,7 @@ export function TaskDetailContent({
               </Button>
             </span>
           )}
-          {(!isFeatureCard || (canEditGoal && board) || showZhaohuSync) && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+          {(!isFeatureCard || (canEditGoal && board)) && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
             <PopoverTrigger asChild>
               <Button
                 type="button"
@@ -728,7 +728,7 @@ export function TaskDetailContent({
             </PopoverTrigger>
             <PopoverContent
               align="end"
-              className={cn("rounded-xl p-1.5", isFeatureCard && showZhaohuSync ? "w-52" : "w-48")}
+              className="w-48 rounded-xl p-1.5"
               aria-label="任务更多操作"
               onCloseAutoFocus={event => {
                 if (isFeatureCard && goalInput.current) {
@@ -749,18 +749,6 @@ export function TaskDetailContent({
                   <Pencil className="size-3.5 text-muted-foreground" aria-hidden="true" />
                   编辑跟进要求
                 </button>
-              )}
-              {isFeatureCard && showZhaohuSync && board && (
-                <label className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs hover:bg-muted">
-                  推送执行结果到招乎
-                  <Switch
-                    checked={work.syncToGroup}
-                    disabled={busy || status === "done" || status === "cancelled"}
-                    onCheckedChange={syncToGroup =>
-                      void run(() => board.updateMeta({ ...boardOperation(work), meta: { syncToGroup } }))
-                    }
-                  />
-                </label>
               )}
               {canCancel && (
                 <button
@@ -1472,7 +1460,7 @@ export function TaskDetailContent({
                   <span>
                     <span className="font-medium">同步进展到招乎</span>
                     <span className="mt-0.5 block text-xs text-muted-foreground">
-                      开启后，任务阻塞、待验收与完成时同步推送到项目招乎渠道。
+                      按招乎通知设置推送到本项目已接入的渠道。
                     </span>
                   </span>
                   <Switch

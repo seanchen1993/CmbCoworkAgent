@@ -450,7 +450,9 @@ export class BotImChannelService {
           await host.withContextTransition(bot, target.threadId, commit, true)
         else commit()
       } else if (binding.kind === "dm") {
-        host.activatePersonalIm(install)
+        const project = host.activatePersonalIm(route, install)
+        binding = { ...binding, spaceProjectId: project?.projectId,
+          label: project ? host.projectName(project.projectId) : host.getBot(binding.botId).name }
       } else {
         install()
       }
@@ -475,7 +477,14 @@ export class BotImChannelService {
       }
       for (const event of host.imGateway.outstandingForBinding(route.id)) this.cancel(event)
     }
-    if (binding.state === "revoked" || binding.state === "expired") await host.discardPendingGroupCopy(route.id)
+    if (binding.state === "revoked" || binding.state === "expired") {
+      if (binding.kind === "dm") host.imGateway.clearProjectDmIntent(route.id)
+      await host.discardPendingGroupCopy(route.id)
+    }
+    if (binding.kind === "dm" && binding.state === "pending") {
+      const target = host.imGateway.projectDmIntent(route.id)
+      if (target) binding = { ...binding, spaceProjectId: target.projectId }
+    }
     return intention
       ? { ...binding, ...(intention.target.spaceConnect
           ? { spaceProjectId: intention.target.spaceConnect.projectId } : { contextMode: intention.target.mode }),
@@ -488,23 +497,27 @@ export class BotImChannelService {
     const { binding, principal, realm } = route
     const epoch = this.epoch
     if (principal !== this.identity() || realm !== this.realm)
-      throw new BotError("CONFLICT", "请使用项目群接入时的招乎账号。")
+      throw new BotError("CONFLICT", "请使用绑定该渠道时的招乎账号。")
     const value = await this.client.botBindingCommand({
       action: "revoke", bindingId: binding.id, expectedVersion: binding.version
     })
     if ("items" in value || value.botId !== binding.botId || value.id !== binding.id ||
-        value.kind !== "group" || value.state !== "revoked" || epoch !== this.epoch || principal !== this.identity())
-      throw new BotError("CONFLICT", "尚未确认项目群已解除，请刷新连接状态。")
+        value.kind !== binding.kind || value.state !== "revoked" || epoch !== this.epoch || principal !== this.identity())
+      throw new BotError("CONFLICT", "尚未确认渠道已解绑，请刷新连接状态。")
     await this.register(value, principal)
   }
 
-  async unbindSpaceImGroup(projectId: string) {
+  async unbindSpaceImChannel(projectId: string, kind: "group" | "dm") {
     const host = this.getHost()
     const config = host.getProjectConfig(projectId)
     if (!config) throw new BotError("NOT_FOUND", "请先为项目指定负责 Bot。")
-    const channel = config.imChannels?.find(item => item.channelType === "group")
+    const channel = config.imChannels?.find(item => item.channelType === kind && item.syncEnabled)
     const route = channel?.bindingId ? host.imGateway.binding(channel.bindingId) : null
-    if (route?.binding.state === "active") await this.revokeSpaceGrant(route)
+    if (route?.binding.state === "active") {
+      if (route.binding.kind !== kind || route.binding.botId !== config.defaultBotId)
+        throw new BotError("CONFLICT", "项目接入已变化，请刷新后重试。")
+      await this.revokeSpaceGrant(route)
+    }
     return host.getProjectConfig(projectId)!
   }
 
@@ -531,7 +544,7 @@ export class BotImChannelService {
             if (before && seen.has(before)) throw new Error("IM 绑定分页游标重复")
             if (before) seen.add(before)
           } while (before)
-          return items.filter(binding => !binding.spaceProjectId)
+          return kind === "dm" ? items : items.filter(binding => !binding.spaceProjectId)
         })
       )
       if (epoch !== this.epoch || principal !== this.identity())
@@ -739,7 +752,7 @@ export class BotImChannelService {
     if (conversationId !== undefined && (kind !== "group" || replace || selection?.mode !== "reconnect" ||
       this.currentGroup(botId, conversationId, principal)?.id !== selection.previousBindingId))
       throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
-    if (selection?.mode === "space_connect" && (kind !== "group" || replace))
+    if (selection?.mode === "space_connect" && (kind === "group" ? replace : selection.replaceBindingId))
       throw new BotError("INVALID_INPUT", "项目群换绑必须指定当前项目的群接入。")
     const requireUnbound = kind === "dm" && replace === null
     if (requireUnbound) {
@@ -761,6 +774,12 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "当前对话已接到招乎群，请先解除本群接入。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
+    if (kind === "dm" && selection?.mode === "space_connect") {
+      const config = await host.ensureProjectMainThread(selection.projectId)
+      if (config.spaceId !== selection.spaceId || config.defaultBotId !== bot.id ||
+          !this.currentSession(epoch, principal)) throw new BotError("CONFLICT", "项目或连接已变化，请重新接入私聊。")
+      commandLabel = `${host.projectName(selection.projectId)} · ${bot.name}`.slice(0, 100)
+    }
     if (kind === "group") {
       const choice = selection ?? { mode: "independent" as const }
       const saved = host.threadContexts.saved(key, bot.id, choice)
@@ -798,6 +817,8 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "网关返回了其他 Bot 或入口的绑定。")
     if (kind === "group")
       host.threadContexts.attach(key, botImScopeId(this.realm, principal, value.id))
+    else if (selection?.mode === "space_connect")
+      host.imGateway.reserveProjectDm(botImScopeId(this.realm, principal, value.id), selection.projectId, selection.spaceId)
     if (value.state !== "active" && ((kind === "dm" && !requireUnbound) || replace)) {
       // Generate the new proof first so a create failure leaves the old route intact.
       // Retrying uses the same create operation and the gateway's idempotent revoke.

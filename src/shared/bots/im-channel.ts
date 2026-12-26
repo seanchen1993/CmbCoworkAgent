@@ -248,7 +248,16 @@ export interface BotQuestionGroupShare {
   state: "ready" | "sent"
 }
 
+export type BotImNotificationKind = "appChat" | "taskProgress" | "featureProgress" | "featureReply"
+export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>>
+
 export interface BotImClient {
+  getNotificationSettings(): Promise<BotImNotificationSettings>
+  setNotification(
+    kind: BotImNotificationKind,
+    channel: "group" | "dm",
+    enabled: boolean
+  ): Promise<BotImNotificationSettings>
   createGroup?(input: import("./im-create-group").CreateZhaohuGroupInput): Promise<import("./im-create-group").CreateZhaohuGroupResult>
   searchGroupMembers?(bindingId: string, keyword: string, offset?: number, businessRole?: string): Promise<import("./im-mentions").BotImGroupMemberPage>
   /** Older hosts return just this member's roles. Newer hosts include filters across the whole binding. */

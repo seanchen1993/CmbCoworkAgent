@@ -26,6 +26,7 @@ import { BotImChannelService, type BotImGatewayClient } from "../services/im/bot
 import { ImGatewayCommandError } from "../services/im/gateway-ws-client"
 import { BotImGatewayStore, botImScopeId } from "./im-gateway-store"
 import {
+  APP_GROUP_MESSAGE_PREFIX,
   assertBotImBinding,
   assertBotImEvent,
   type BotImBinding,
@@ -1244,6 +1245,13 @@ describe("Bot conversation foundation", () => {
     const group = (await f.service.list(f.bot.id)).items.find(binding => binding.id === pending.id)!
     expect(group.localError).toBeUndefined()
     expect(f.host.getBot(f.bot.id).threadContext).toMatchObject({ mode: "connect_current", threadId: f.bot.threadId })
+    const bindingId = botImScopeId("realm", "owner", group.id)
+    expect(f.store.imGateway.publicationMode(bindingId)).toBe("key_updates")
+    f.host.setImNotification("appChat", "group", true)
+    expect(f.store.imGateway.publicationMode(bindingId)).toBe("sync_conversation")
+    expect(f.host.snapshot().imConversations?.find(item => item.id === bindingId)?.publicationMode).toBe("sync_conversation")
+    f.host.setImNotification("appChat", "group", false)
+    expect(f.store.imGateway.publicationMode(bindingId)).toBe("key_updates")
     const main = await f.host.sendProjectMessage("pay", { botId: f.bot.id, requestId: "space-message", message: "项目消息" })
     expect(main.threadId).toMatch(/^bot-space-[a-f0-9]{16}$/)
     expect(main).toMatchObject({ spaceId: config.spaceId })
@@ -4063,20 +4071,38 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.errors).toEqual([])
   })
 
-  it("mirrors only new main-thread replies to the owner's DM, never to groups", async () => {
+  it("mirrors only new main-thread App messages and replies to the owner's DM, never to groups", async () => {
     const f = fixture()
     f.host.send({ botId: f.bot.id, requestId: "before", message: "before binding" })
     await eventually(() => f.store.recentTasks()[0]?.state === "completed")
     const dm = await f.binding("dm"),
       group = await f.binding()
     f.host.send({ botId: f.bot.id, requestId: "after", message: "from App" })
-    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    await eventually(() => f.client.submitReply.mock.calls.length === 2)
     expect(f.calls.map((t) => t.threadId)).toEqual([f.bot.threadId, f.bot.threadId])
     expect(f.client.submitReply.mock.calls[0][0].conversationKey).toBe(dm.conversationKey)
-    expect(f.service.history(f.bot.id, dm.id).items.map((i) => i.text)).toEqual(["reply:from App"])
+    expect(f.service.history(f.bot.id, dm.id).items.map((i) => i.text)).toEqual(["reply:from App", "from App"])
     expect(f.service.history(f.bot.id, group.id).items).toEqual([])
+    f.host.setImNotification("appChat", "dm", false)
+    const local = f.host.send({ botId: f.bot.id, requestId: "local-only", message: "local only" })
+    await eventually(() => f.store.getTask(local.id).state === "completed")
+    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(2)
     expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true }])
     expect(f.errors).toEqual([])
+  })
+
+  it("withdraws unsent App messages and replies when DM sync is turned off", async () => {
+    const f = fixture()
+    const dm = await f.binding("dm")
+    f.service.disconnected()
+    const task = f.store.enqueue({ botId: f.bot.id, requestId: "offline", message: "offline text" })
+    f.store.transition(task.id, "running")
+    f.store.settle(task.id, "completed", null, "offline reply")
+    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(2)
+    f.host.setImNotification("appChat", "dm", false)
+    expect(f.service.history(f.bot.id, dm.id).items).toEqual([])
+    f.store.im.setOnline(f.bot.id, botImScopeId("realm", "owner", dm.id), true)
+    expect(f.store.im.beginDelivery()).toBeNull()
   })
 
   it("keeps App Bot failures in the owner's DM even with an active group binding", async () => {
@@ -4089,8 +4115,8 @@ describe("authenticated IM on the existing Bot host", () => {
 
     const dm = await f.binding("dm")
     f.host.send({ botId: f.bot.id, requestId: "after-dm", message: "Another private request" })
-    await eventually(() => f.client.submitReply.mock.calls.length === 1)
-    expect(f.client.submitReply.mock.calls[0][0]).toMatchObject({
+    await eventually(() => f.client.submitReply.mock.calls.length === 2)
+    expect(f.client.submitReply.mock.calls[1][0]).toMatchObject({
       conversationKey: dm.conversationKey,
       message: { content: expect.stringContaining(`错误原因：${failureText}`) }
     })
@@ -4172,8 +4198,10 @@ describe("authenticated IM on the existing Bot host", () => {
       const visible = f.store.enqueue({ botId: f.bot.id, requestId: "visible", message: "Deliver my report" })
       f.store.transition(visible.id, "running")
       f.store.settle(visible.id, "completed", null, "Your report", [file])
-      expect(f.db.exec("SELECT source_task_id,text FROM bot_im_outbox")[0].values).toEqual([[visible.id, "Your report"]])
-      expect(f.store.im.history(f.bot.id, localBinding.id).items).toHaveLength(1)
+      expect(f.db.exec("SELECT source_task_id,text FROM bot_im_outbox ORDER BY queue_seq")[0].values).toEqual([
+        [visible.id, APP_GROUP_MESSAGE_PREFIX + "Deliver my report"], [visible.id, "Your report"]
+      ])
+      expect(f.store.im.history(f.bot.id, localBinding.id).items).toHaveLength(2)
       expect(f.errors).toEqual([])
     } finally { await rm(directory, { recursive: true, force: true }) }
   })
@@ -4211,7 +4239,7 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.errors).toEqual([])
   })
 
-  it("shares personal tasks across DM and App, reports results once, and keeps group tasks separate", async () => {
+  it.each([true, false])("保留原私聊的任务答复，桌面任务通知开关为 %s", async (enabled) => {
     let workId = ""
     const f = fixture(async (task, host) => {
       if (task.origin.kind === "work_result")
@@ -4254,6 +4282,7 @@ describe("authenticated IM on the existing Bot host", () => {
       state: "active"
     })
     expect(work.source).toBeUndefined()
+    f.host.setImNotification("taskProgress", "dm", enabled)
     f.host.send({ botId: f.bot.id, requestId: "desktop-edit", message: "revise" })
     await eventually(
       () => f.calls.length === 6 && f.store.recentTasks().every((t) => t.state === "completed")
@@ -4274,7 +4303,10 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.calls.filter((t) => t.origin.kind === "work_result")).toHaveLength(3)
     const replies = f.service.history(f.bot.id, dm.id).items.filter((i) => i.kind === "bot")
     expect(replies.filter((i) => i.text.startsWith("notice:"))).toHaveLength(0)
-    expect(replies.filter((i) => i.text.startsWith("report:"))).toHaveLength(3)
+    const reports = replies.filter((i) => i.text.startsWith("report:"))
+    expect(reports).toHaveLength(enabled ? 3 : 2)
+    expect(reports.some((i) => i.text.includes("from DM"))).toBe(true)
+    expect(reports.some((i) => i.text.includes("from App"))).toBe(enabled)
     expect(replies.every((i) => i.text !== "handled:group")).toBe(true)
     expect(f.errors).toEqual([])
   })
@@ -4714,12 +4746,13 @@ describe("authenticated IM on the existing Bot host", () => {
     const reopened = new BotStore(f.db)
     reopened.recover()
     const replies = reopened.im.history(f.bot.id, botImScopeId("realm", "owner", dm.id)).items
-    expect(replies).toHaveLength(1)
-    expect(replies[0]).toMatchObject({ kind: "bot", state: "pending" })
-    expect(replies[0].text).toContain("应用已重启")
+    expect(replies).toHaveLength(2)
+    const reply = replies.find(item => item.kind === "bot")
+    expect(reply?.state).toBe("pending")
+    expect(reply?.text).toContain("应用已重启")
     reopened.recover()
     expect(reopened.im.history(f.bot.id, botImScopeId("realm", "owner", dm.id)).items).toHaveLength(
-      1
+      2
     )
     expect(f.calls).toHaveLength(0)
   })
@@ -5049,7 +5082,12 @@ describe("authenticated IM on the existing Bot host", () => {
     const second = f.store.enqueue({ botId: f.bot.id, requestId: "two", message: "two" })
     f.store.injectIntoRun(second.id, first.id)
     f.store.settleRun(first.id, [second.id], "completed", null, "combined reply")
-    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(1)
+    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(3)
+    for (const text of ["one", "two"]) {
+      const input = f.store.im.beginDelivery()!
+      expect(input.text).toBe(APP_GROUP_MESSAGE_PREFIX + text)
+      f.store.im.delivered(input.id, "accepted")
+    }
     const queued = f.store.im.beginDelivery()!
     expect(queued.text).toBe("combined reply")
     const reopened = new BotStore(f.db)
@@ -5837,7 +5875,8 @@ it.each(["group", "dm", "mirror"] as const)("hides host paths in %s replies whil
   const replies = f.client.submitReply.mock.calls.map(([reply]) => reply)
   expect(replies.some(reply => reply.message.content === "已创建：`hello.txt`，请查看附件。")).toBe(true)
   expect(replies.every(reply => !reply.message.content.includes("C:") && !reply.message.content.includes(".cmbcoworkagent"))).toBe(true)
-  expect(replies.every(reply => reply.deliveryId.endsWith(":public-text-v1"))).toBe(true)
+  expect(replies.filter(reply => !reply.message.content.startsWith(APP_GROUP_MESSAGE_PREFIX))
+    .every(reply => reply.deliveryId.endsWith(":public-text-v1"))).toBe(true)
   const stored = f.db.exec("SELECT text,files_json FROM bot_im_outbox WHERE text=?", [text])[0].values[0]
   expect(stored[0]).toBe(text)
   expect(stored[1]).toBeNull()
@@ -7590,6 +7629,9 @@ describe("desktop messages to a Zhaohu group", () => {
         fact: "明早 9 点",
         summary: "还差一份账单，明早 9 点给结论。"
       }
+      f.host.setImNotification("taskProgress", "group", false)
+      expect(f.store.im.confirmedGroupUpdate(task, change)).toBe(false)
+      f.host.setImNotification("taskProgress", "group", true)
       f.store.im.confirmedGroupUpdate(task, change)
       f.store.im.confirmedGroupUpdate(task, change)
       const updates = () =>

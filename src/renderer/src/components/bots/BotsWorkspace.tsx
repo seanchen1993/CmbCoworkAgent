@@ -1224,7 +1224,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
 
   const privateMainId = !selectedIm && !activeWorkId ? selected?.id : undefined
   const personalIm = privateMainId
-    ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId)
+    ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId && !entry.projectId)
     : undefined
   const carryGroupDraft = async (
     group: BotGroup,
@@ -2742,7 +2742,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
               onOpenGroup={id => updateView({ groupId: id, selectedId: null, groupDetailTab: "details", destination: null })}
               onOpenWork={destination => updateView({ destination })}
               onRequestBindBot={() => updateView({ surface: "board", boardEnabled: true, boardScope: "project",
-                boardProjectId: selectedProjectId, boardProjectTab: "overview", destination: null })} />
+                boardProjectId: selectedProjectId, boardProjectTab: "tasks", destination: null })} />
           ) : selectedIm && selected && !activeWorkId ? (
             <BotImConversation
               works={[...works.priority, ...works.items.filter(item => !works.priority.some(p => p.id === item.id))]}

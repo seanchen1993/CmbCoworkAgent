@@ -99,7 +99,11 @@ import type { UserInputRequest, UserInputResponse } from "../types"
 import { formatHookDateTime } from "../../shared/hook-time"
 import type { BotSpaceImChannel } from "../../shared/bots/work"
 import type { StoredBotImBinding } from "./im-gateway-store"
-import type { BotImBinding } from "../../shared/bots/im-channel"
+import type {
+  BotImBinding,
+  BotImNotificationKind,
+  BotImNotificationSettings
+} from "../../shared/bots/im-channel"
 import { WORK_IM_MILESTONES, workImMilestoneText, workImPushId, type WorkImMilestone, type WorkImPush } from "./work-im-sync"
 import { validWorkUserInputResponse, workUserInputFromRow, type WorkUserInput } from "./work-user-input"
 import type {
@@ -688,6 +692,10 @@ export class BotStore {
       db.run(`
       CREATE TABLE IF NOT EXISTS bot_meta (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO bot_meta VALUES (1, 0);
+      CREATE TABLE IF NOT EXISTS bot_im_notifications (
+        kind TEXT NOT NULL, channel TEXT NOT NULL, enabled INTEGER NOT NULL,
+        PRIMARY KEY (kind, channel)
+      );
       CREATE TABLE IF NOT EXISTS bot_activity (
         kind TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
         attention_version INTEGER NOT NULL, seen_version INTEGER NOT NULL,
@@ -1263,6 +1271,7 @@ export class BotStore {
         if (this.contexts.intent(id)?.target.spaceConnect) this.releaseSpaceMainGroup(id)
         else this.contexts.releaseDisconnectedMain(this.getBot(botId))
       } else {
+        this.db.run("DELETE FROM space_im_channels WHERE channel_type='dm' AND binding_id=?", [id])
         this.revokeSpaceImPushes("binding_id=?", [id])
       }
     })
@@ -1448,6 +1457,9 @@ export class BotStore {
   setGroupPublicationMode(botId: string, bindingId: string, mode?: BotGroupPublicationMode) {
     this.transaction(() => {
       this.appGroup(botId, bindingId)
+      if (mode && this.contexts.forBinding(botId, bindingId)?.mode === "connect_current" &&
+          (mode === "sync_conversation" || this.getImNotificationSettings().appChat.group))
+        throw new BotError("CONFLICT", "请在招乎通知设置中调整 App 对话同步。")
       this.imGateway.setPublicationMode(botId, bindingId, mode)
       if (mode) this.im.withdrawOptionalPosts(bindingId, mode)
     })
@@ -1766,7 +1778,8 @@ export class BotStore {
   /** A desktop project draft must never follow a rebind into a new thread or a public group. */
   requireDesktopProjectThread(botId: string, threadId: string, projectId?: string): BotProjectConfig {
     const config = this.requireProjectThread(botId, threadId, projectId)
-    if (config.imChannels?.some(channel => channel.channelType === "group" && channel.state === "active"))
+    if (config.imChannels?.some(channel => channel.channelType === "group" && channel.state === "active") &&
+        this.getImNotificationSettings().appChat.group)
       throw new BotError("CONFLICT", "项目已接入招乎群，请在群消息输入框确认后发送。")
     return config
   }
@@ -1811,26 +1824,42 @@ export class BotStore {
       [botId, conversationKey]).length > 0
   }
 
-  spaceImGroup(bindingId: string, botId: string): BotProjectConfig | null {
+  spaceImProject(bindingId: string, botId: string): BotProjectConfig | null {
     return this.projectConfigs(`AND EXISTS(SELECT 1 FROM space_im_channels c WHERE c.space_id=s.id
-      AND c.bot_id=? AND c.bot_id=s.default_bot_id AND c.channel_type='group' AND c.binding_id=? AND c.sync_enabled=1)`,
+      AND c.bot_id=? AND c.bot_id=s.default_bot_id AND c.binding_id=? AND c.sync_enabled=1)`,
       [botId, bindingId])[0] ?? null
+  }
+
+  activatePersonalIm(route: StoredBotImBinding, install: () => void) {
+    this.transaction(() => {
+      const target = this.imGateway.projectDmIntent(route.id)
+      if (target) {
+        const config = this.requireProjectConfig(target.projectId)
+        if (target.spaceId !== config.spaceId || route.binding.botId !== config.defaultBotId || !config.mainThreadId)
+          throw new BotError("CONFLICT", "项目或负责 Bot 已变化，请重新绑定私聊。")
+        this.upsertSpaceImChannel(config.spaceId, route)
+        this.imGateway.clearProjectDmIntent(route.id)
+      }
+      install()
+    })
   }
 
   setSpaceImDmSync(projectId: string, enabled: boolean): BotProjectConfig {
     return this.transaction(() => {
       const config = this.requireProjectConfig(projectId)
       const { spaceId, defaultBotId } = config
-      if (enabled) {
-        const grant = this.imGateway.personalGrant(defaultBotId)
-        if (!grant?.binding.conversationKey)
-          throw new BotError("CONFLICT", "该 Bot 尚未接入本人招乎私聊，请先在弹窗中完成私聊绑定。")
-        this.upsertSpaceImChannel(spaceId, grant)
-      } else {
-        this.db.run(`UPDATE space_im_channels SET sync_enabled=0,updated_at=?
-          WHERE space_id=? AND bot_id=? AND channel_type='dm'`, [this.now(), spaceId, defaultBotId])
-        this.revokeSpaceImPushes("space_id=? AND bot_id=? AND channel_type='dm'", [spaceId, defaultBotId])
-      }
+      const grant = this.imGateway.personalGrant(defaultBotId)
+      if (!grant?.binding.conversationKey)
+        throw new BotError("CONFLICT", "该 Bot 尚未接入本人招乎私聊，请先在弹窗中完成私聊绑定。")
+      const previous = this.spaceImProject(grant.id, defaultBotId)
+      if (enabled ? previous?.spaceId === spaceId : previous?.spaceId !== spaceId) return config
+      if (enabled && !config.mainThreadId) throw new BotError("CONFLICT", "请先打开项目会话。")
+      this.db.run("DELETE FROM space_im_channels WHERE channel_type='dm' AND binding_id=?", [grant.id])
+      this.db.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
+        WHERE binding_id=? AND state='pending' AND attempts=0`, [grant.id])
+      this.revokeSpaceImPushes("binding_id=?", [grant.id])
+      if (enabled) this.upsertSpaceImChannel(spaceId, grant)
+      this.db.run("UPDATE bot_im_personal_links SET activated_at=? WHERE binding_id=?", [this.now(), grant.id])
       this.changed()
       return this.requireProjectConfig(projectId)
     })
@@ -1906,11 +1935,49 @@ export class BotStore {
     this.contexts.detachSpaceGroup(bindingId)
   }
 
+  getImNotificationSettings(): BotImNotificationSettings {
+    const settings: BotImNotificationSettings = {
+      appChat: { group: false, dm: true },
+      taskProgress: { group: true, dm: true },
+      featureProgress: { group: true, dm: true },
+      featureReply: { group: false, dm: false }
+    }
+    for (const row of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications"))
+      settings[row.kind as BotImNotificationKind][row.channel as "group" | "dm"] = Boolean(row.enabled)
+    return settings
+  }
+
+  setImNotification(kind: BotImNotificationKind, channel: "group" | "dm", enabled: boolean) {
+    this.db.run(
+      "INSERT OR REPLACE INTO bot_im_notifications(kind,channel,enabled) VALUES(?,?,?)",
+      [kind, channel, Number(enabled)]
+    )
+    if (kind === "appChat" && !enabled) {
+      if (channel === "dm") this.im.withdrawAppDmPosts()
+      else {
+        for (const group of this.imGateway.groupConversations())
+          if (group.contextMode === "connect_current" && group.state === "active")
+            this.im.withdrawOptionalPosts(group.id, group.publicationMode ?? "key_updates")
+      }
+    }
+    this.changed()
+    return this.getImNotificationSettings()
+  }
+
+  private workImChannels(work: BotBoardWorkItem) {
+    if (!work.featureSlug && !work.syncToGroup) return
+    return this.getImNotificationSettings()[work.featureSlug ? "featureProgress" : "taskProgress"]
+  }
+
   workImRoute(push: WorkImPush): StoredBotImBinding | undefined {
     const work = this.getBoardWorkIfAttached(push.workId)
-    if (!work?.syncToGroup || work.spaceId !== push.spaceId || work.botId !== push.botId ||
+    if (!work || work.spaceId !== push.spaceId || work.botId !== push.botId ||
         work.deletionPending || work.deletionCommitted) return
-    return this.spaceImTargets(push.spaceId, push.botId).find(route => route.id === push.bindingId)
+    const channels = this.workImChannels(work)
+    if (!channels) return
+    return this.spaceImTargets(push.spaceId, push.botId).find(
+      (route) => route.id === push.bindingId && channels[route.binding.kind]
+    )
   }
 
   pendingWorkImPushes(realm: string, principal: string, busy: readonly string[], channelKey?: string): WorkImPush[] {
@@ -1957,11 +2024,14 @@ export class BotStore {
 
   private queueWorkImPushes(workId: string, milestone: WorkImMilestone): void {
     const work = this.getBoardWorkIfAttached(workId)
-    if (!work?.spaceId || !work.syncToGroup) return
+    if (!work?.spaceId || (work.featureSlug && milestone !== "done")) return
+    const channels = this.workImChannels(work)
+    if (!channels) return
     const projectName = work.workspace?.kind === "project" ? work.workspace.projectName : work.projectId ?? "项目"
     const qualifier = milestone === "blocked" ? work.blockedInfo?.requestId ?? work.blockedInfo?.kind ?? "" : ""
     for (const route of this.spaceImTargets(work.spaceId, work.botId)) {
       const kind = route.binding.kind
+      if (!channels[kind]) continue
       if (milestone === "cancelled" && !this.rows(`SELECT 1 FROM bot_work_im_pushes
         WHERE work_id=? AND channel_type=? AND binding_id=? AND status='sent' LIMIT 1`, [workId, kind, route.id]).length) continue
       const key = [workId, kind, route.id, milestone, work.boardEpoch, qualifier].join(":")
@@ -1999,7 +2069,7 @@ export class BotStore {
       JOIN bot_space_entities e ON e.space_id=s.id AND e.entity_type='harness_project'
       WHERE t.id=? AND t.project_knowledge_revoked=0 AND t.state IN ('running','waiting_user')
         AND (t.mock_source_json IS NULL OR EXISTS (SELECT 1 FROM space_im_channels c
-          WHERE c.space_id=t.space_id AND c.bot_id=t.bot_id AND c.channel_type='group' AND c.sync_enabled=1
+          WHERE c.space_id=t.space_id AND c.bot_id=t.bot_id AND c.sync_enabled=1
           AND c.binding_id=json_extract(t.mock_source_json,'$.bindingId')))
         AND json_extract(t.thread_context_json,'$.groupScopeId') IS NULL AND json_extract(t.origin_json,'$.groupId') IS NULL
         AND ((t.work_id IS NULL AND t.thread_id=s.main_thread_id) OR EXISTS (
@@ -2251,6 +2321,8 @@ export class BotStore {
   }
 
   updateBoardMetadata(work: BotBoardWorkItem, meta: BotBoardWorkMeta): BotBoardWorkItem {
+    if (work.featureSlug && meta.syncToGroup !== undefined)
+      throw new BotError("INVALID_INPUT", "特性通知由招乎通知设置统一管理")
     const fields = {
       title: meta.title, goal: meta.goal,
       sync_to_group: meta.syncToGroup === undefined ? undefined : Number(meta.syncToGroup)
@@ -5676,8 +5748,8 @@ export class BotStore {
   }
   private matchesTaskWorkAudience(work: BotWorkItem, task: BotTask): boolean {
     const source = task.mockSource
-    const spaceGrant = task.spaceId && source?.transport === "im" && !source.personal
-      ? this.spaceImGroup(source.bindingId, task.botId) : null
+    const spaceGrant = task.spaceId && source?.transport === "im"
+      ? this.spaceImProject(source.bindingId, task.botId) : null
     return matchesBotWorkAudience(work, spaceGrant && spaceGrant.spaceId === task.spaceId ? undefined : source,
       task.threadContext, task.spaceId)
   }
@@ -7582,8 +7654,8 @@ export class BotStore {
         )
       }
       const bot = this.getBot(input.botId)
-      const imProject = mockSource?.transport === "im" && !mockSource.personal
-        ? this.spaceImGroup(mockSource.bindingId, bot.id) : null
+      const imProject = mockSource?.transport === "im"
+        ? this.spaceImProject(mockSource.bindingId, bot.id) : null
       if (mockSource?.transport === "im" && this.contexts.intent(mockSource.bindingId)?.target.spaceConnect &&
           (!imProject || targetWork))
         throw new BotError("CONFLICT", "项目群接入已变化，请回到当前项目对话。")
@@ -7845,6 +7917,10 @@ export class BotStore {
         )
       const task = this.getTask(id)
       this.recordWorkResultCallbackSource(task)
+      if (origin.kind === "user" && !targetWork && !botTaskGroupId({ origin }) && !origin.appGroupBindingId &&
+          (!mockSource || (project && mockSource.desktopMessageId)) &&
+          (task.threadId === bot.threadId || task.threadId === project?.mainThreadId))
+        this.im.mirrorAppInput(task, cleanUserAttachmentContentForDisplay(this.replyInputBody(input.message, origin)))
       return task
     })
   }
@@ -10868,7 +10944,7 @@ export class BotStore {
   }
 
   private mirrorPersonalResult(task: BotTask, text: string, files?: BotDeliveredFile[]): void {
-    if (task.threadId.startsWith("bot-space-") || task.spaceId) return
+    if ((task.threadId.startsWith("bot-space-") || task.spaceId) && (task.origin.kind !== "user" || task.workId)) return
     if (task.workId && this.rows("SELECT 1 FROM bot_work_items WHERE id=? AND task_origin_kind='manual'", [task.workId]).length)
       return
     // Internal work belongs to its caller even after recovery bulk-fences the
@@ -15199,7 +15275,7 @@ export class BotStore {
     if (sync && this.imGateway.publicationMode(groupId) !== "sync_conversation")
       throw new BotError("CONFLICT", "群消息设置已变化，请确认输入框的发送位置。")
     const route = this.imGateway.binding(groupId)
-    if (this.contexts.intent(groupId)?.target.spaceConnect && !this.spaceImGroup(groupId, bot.id))
+    if (this.contexts.intent(groupId)?.target.spaceConnect && !this.spaceImProject(groupId, bot.id))
       throw new BotError("CONFLICT", "请在该项目的主对话发往项目专属招乎群。")
     if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
       throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")

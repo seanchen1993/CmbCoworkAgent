@@ -637,7 +637,8 @@ export interface BotSnapshot {
   /** Conversations with outstanding delegated work; does not imply their own turn is busy. */
   collaborationThreads?: string[]
   /** Verified owner DMs linked to the personal main conversation; no account identifiers. */
-  personalIm?: Array<{ botId: string; connected: boolean }>
+  personalIm?: Array<{ botId: string; connected: boolean; projectId?: string }>
+  syncAppChatToGroup?: boolean
   imConversations?: import("./im-channel").BotImConversation[]
   projectConversations?: BotProjectConversation[]
 }

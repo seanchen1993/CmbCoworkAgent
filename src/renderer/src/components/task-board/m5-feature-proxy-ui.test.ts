@@ -129,7 +129,7 @@ afterEach(() => {
 })
 
 describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
-  it("特性卡只有一页，隐藏默认跟进要求，配置招乎时在更多菜单控制结果推送", () => {
+  it("特性卡只有一页，隐藏默认跟进要求，已接入招乎时也不显示单卡推送开关", () => {
     const render = () => renderToStaticMarkup(createElement(TaskDetailContent, {
       client,
       work: boardWork({
@@ -146,7 +146,7 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(noImHtml).not.toContain("推送执行结果到招乎")
     mocks.projectConfig = configuredProject
     const withImHtml = render()
-    expect(withImHtml).toContain("推送执行结果到招乎")
+    expect(withImHtml).not.toContain("推送执行结果到招乎")
     expect(withImHtml).not.toMatch(/role="tablist"|定时计划/)
   })
 

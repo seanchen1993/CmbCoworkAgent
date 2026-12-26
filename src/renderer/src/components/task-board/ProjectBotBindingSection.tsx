@@ -1,10 +1,10 @@
-import { useId, useMemo, useState } from "react"
+import { useId, useMemo, useState, type ReactElement } from "react"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
-import { Switch } from "@/components/ui/switch"
 import { ProjectImBindingDialog, type CreateProjectImOptions } from "./ProjectImBindingDialogs"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BoardBotProfile } from "../../../../shared/bots/work"
+import type { BoardBotProfile, BotProjectConfig } from "../../../../shared/bots/work"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { BotAvatar } from "../bots/BotAvatar"
 import { cn } from "@/lib/utils"
@@ -15,11 +15,12 @@ const EMPTY_BOT = "__no_project_bot__"
 
 type BotPickerLayout = { portalContainer?: HTMLElement | null; triggerClassName?: string }
 
-export function BotPicker({ bots, id, value, onChange, optional, disabled, portalContainer, triggerClassName }: BotPickerLayout & {
+export function BotPicker({ bots, id, value, onChange, optional, disabled, placeholder, portalContainer, triggerClassName }: BotPickerLayout & {
   bots: BoardBotProfile[]
   id: string
   value: string
   onChange(value: string): void
+  placeholder?: string
   optional?: boolean
   disabled?: boolean
 }) {
@@ -27,10 +28,11 @@ export function BotPicker({ bots, id, value, onChange, optional, disabled, porta
   return (
     <Select value={value || (optional ? EMPTY_BOT : "")} onValueChange={next => onChange(next === EMPTY_BOT ? "" : next)} disabled={disabled}>
       <SelectTrigger id={id} className={cn("w-full bg-background text-foreground", triggerClassName)}>
-        <SelectValue placeholder="选择负责 Bot">{value && !available.some(bot => bot.id === value) ? "当前负责 Bot" : undefined}</SelectValue>
+        <SelectValue placeholder={placeholder ?? "选择负责 Bot"}>{value && !available.some(bot => bot.id === value) ? "当前负责 Bot" : undefined}</SelectValue>
       </SelectTrigger>
-      <SelectContent container={portalContainer} className="z-[70]">
+      <SelectContent container={portalContainer} data-bot-popup className="bot-workspace-select z-[70] min-w-44 rounded-xl">
         {optional && <SelectItem value={EMPTY_BOT}>暂不绑定</SelectItem>}
+        {!optional && !available.length && <SelectItem value={EMPTY_BOT} disabled>暂无可用 Bot</SelectItem>}
         {available.map(bot => (
           <SelectItem key={bot.id} value={bot.id} disabled={bot.archived || bot.deleting}>
             <span className="inline-flex items-center gap-2">
@@ -60,29 +62,9 @@ export function ProjectBotBindingSection(props: BindingProps) {
   const { value: bots, error: botsError } = useBoardBots(client)
   const config = useProjectBotConfig(client, props.mode === "edit" ? props.projectId : undefined)
   const [saving, setSaving] = useState(false)
-  const [dialog, setDialog] = useState<{ kind: "group" | "dm"; replaceBindingId?: string }>()
-  const [confirmUnbind, setConfirmUnbind] = useState(false)
   const id = useId()
   const locked = config.value?.hasTaskHistory === true
   const value = props.mode === "create" ? props.defaultBotId : config.value?.defaultBotId ?? ""
-  const needsImSnapshot = Boolean(props.mode === "edit" && value && client.im && client.projectConfig)
-  const readImSnapshot = useMemo(() => needsImSnapshot ? () => client.snapshot() : null, [client, needsImSnapshot])
-  const { value: snapshot, error: imError } = useBoardRead(client, readImSnapshot, "无法读取 Bot 招乎接入。")
-  const bot = snapshot?.bots.find(candidate => candidate.id === value)
-  const group = config.value?.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
-  const dm = config.value?.imChannels?.find(channel => channel.channelType === "dm")
-  const dmActive = dm?.syncEnabled === true && dm.state === "active"
-  const runIm = async (action: () => Promise<NonNullable<typeof config.value>>) => {
-    setSaving(true)
-    try {
-      await action()
-      config.refresh()
-    } catch (cause) {
-      toast.error(botErrorMessage(cause, "无法保存招乎接入。"))
-    } finally {
-      setSaving(false)
-    }
-  }
   const change = async (botId: string) => {
     if (props.mode === "create") {
       props.onChange(botId)
@@ -114,14 +96,14 @@ export function ProjectBotBindingSection(props: BindingProps) {
         {props.mode === "edit" && value && !locked &&
           <p className="text-xs text-muted-foreground">更换或解除绑定会保留原 Bot 的项目记忆，重新绑定原 Bot 后可继续管理。</p>}
         {harnessCard && locked && <p className="text-xs text-muted-foreground">该项目已有任务历史，一期暂不支持更换负责 Bot</p>}
-        {(botsError || config.error || imError) && <p role="alert" className="text-xs text-destructive">{botsError || config.error || imError}</p>}
+        {(botsError || config.error) && <p role="alert" className="text-xs text-destructive">{botsError || config.error}</p>}
       </div>
       {value && bots?.some(candidate => candidate.id === value) && client.im && client.projectConfig && props.mode === "create" && <fieldset className="mt-4 grid gap-2 text-sm" disabled={disabled}>
         <legend className="mb-2 font-medium">招乎接入</legend>
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={props.imOptions.dm}
             onChange={event => props.onImOptionsChange({ ...props.imOptions, dm: event.target.checked })} />
-          开启本人招乎私聊同步
+          接入本人招乎私聊
         </label>
         <label className="flex items-center gap-2">
           <input type="checkbox" checked={props.imOptions.group}
@@ -130,53 +112,180 @@ export function ProjectBotBindingSection(props: BindingProps) {
         </label>
       </fieldset>}
       {client.im && client.projectConfig && props.mode === "edit" && config.value && <div className="mt-4 space-y-3 border-t border-border pt-3">
-        <h3 className="text-sm font-medium">招乎接入</h3>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="min-w-0">
-            <p className="text-sm">项目专属招乎群</p>
-            <p className="truncate text-xs text-muted-foreground">
-              {group ? `${group.label || "已接入招乎群"} · ${group.connected ? "在线" : "离线"}` : "未接入"}
-            </p>
-          </div>
-          <div className="flex gap-2">
-            <Button type="button" size="sm" variant="outline" disabled={disabled || saving || !bot}
-              onClick={() => setDialog({ kind: "group", replaceBindingId: group?.externalBindingId })}>
-              {group ? "换绑" : "绑定招乎群"}
-            </Button>
-            {group && <Button type="button" size="sm" variant="outline" disabled={disabled || saving}
-              onClick={() => setConfirmUnbind(true)}>解绑</Button>}
-          </div>
-        </div>
-        {group && confirmUnbind && <div className="space-y-2 rounded-md border border-border p-2">
-          <p className="text-xs">解绑后会保留项目记忆、项目任务和待回答的问题。</p>
-          <div className="flex gap-2">
-            <Button type="button" size="sm" variant="destructive" disabled={disabled || saving} onClick={() => {
-              setConfirmUnbind(false)
-              void runIm(() => client.projectConfig!.unbindSpaceImGroup(props.projectId))
-            }}>确认解绑</Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmUnbind(false)}>取消</Button>
-          </div>
-        </div>}
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <label className="text-sm" htmlFor={id + "-dm"}>本人私聊同步</label>
-            <p className="text-xs text-muted-foreground">开启后，任务阻塞、待验收、完成时推送带 [项目名] 前缀的卡片到本人私聊。</p>
-          </div>
-          <Switch id={id + "-dm"} checked={dmActive} disabled={disabled || saving || (!dmActive && !bot)}
-            onCheckedChange={enabled => {
-              if (enabled && !snapshot?.personalIm?.some(item => item.botId === value)) setDialog({ kind: "dm" })
-              else void runIm(() => client.projectConfig!.setSpaceImDmSync(props.projectId, enabled))
-            }} />
-        </div>
-        {dialog && bot && <ProjectImBindingDialog client={client} bot={bot} onClose={() => setDialog(undefined)}
-          target={{ projectId: props.projectId, projectName: props.projectName || props.projectId,
-            spaceId: config.value.spaceId, initialKind: dialog.kind, replaceBindingId: dialog.replaceBindingId,
-            onBound: async () => {
-              if (dialog.kind === "dm") await client.projectConfig!.setSpaceImDmSync(props.projectId, true)
-              setDialog(undefined)
-              config.refresh()
-            } }} />}
+        <ProjectImChannels client={client} config={config.value} projectName={props.projectName}
+          disabled={disabled || saving} refresh={config.refresh} />
       </div>}
     </section>
+  )
+}
+
+export function ProjectImChannels({
+  client,
+  config,
+  projectName,
+  disabled,
+  refresh,
+  trigger
+}: {
+  trigger?: ReactElement
+  client: BotClient
+  config: BotProjectConfig
+  projectName?: string
+  disabled?: boolean
+  refresh(): void
+}) {
+  const { projectId, defaultBotId: value } = config
+  const [saving, setSaving] = useState(false)
+  const [panel, setPanel] = useState<
+    "channels" | { kind: "group" | "dm"; replaceBindingId?: string }
+  >()
+  const dialog = panel === "channels" ? undefined : panel
+  const [confirmUnbind, setConfirmUnbind] = useState<"group" | "dm">()
+  const active = !trigger || !!panel
+  const readImSnapshot = useMemo(() => (active ? () => client.snapshot() : null), [client, active])
+  const { value: snapshot, error: imError } = useBoardRead(
+    client,
+    readImSnapshot,
+    "无法读取 Bot 招乎接入。"
+  )
+  const bot = snapshot?.bots.find((candidate) => candidate.id === value)
+  const group = config.imChannels?.find(
+    (channel) => channel.channelType === "group" && channel.state === "active"
+  )
+  const dm = config.imChannels?.find((channel) => channel.channelType === "dm")
+  const dmActive = dm?.syncEnabled === true && dm.state === "active"
+  const unbind = async () => {
+    if (!confirmUnbind) return
+    setSaving(true)
+    try {
+      await client.projectConfig!.unbindSpaceImChannel(projectId, confirmUnbind)
+      setConfirmUnbind(undefined)
+      refresh()
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法解绑招乎渠道。"))
+    } finally {
+      setSaving(false)
+    }
+  }
+  const controls = (
+    <>
+      {imError && (
+        <p role="alert" className="text-xs text-destructive">
+          {imError}
+        </p>
+      )}
+      <h3 className="text-sm font-medium">招乎接入</h3>
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-sm">项目专属招乎群</p>
+          <p className="text-xs break-words text-muted-foreground">
+            {group
+              ? `${group.label || "已接入招乎群"} · ${group.connected ? "在线" : "离线"}`
+              : "未接入"}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={disabled || saving || !bot}
+            onClick={() => setPanel({ kind: "group", replaceBindingId: group?.externalBindingId })}
+          >
+            {group ? "换绑" : "绑定招乎群"}
+          </Button>
+          {group && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={disabled || saving}
+              aria-label="解绑招乎群"
+              onClick={() => setConfirmUnbind("group")}
+            >
+              解绑
+            </Button>
+          )}
+        </div>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="text-sm">本人私聊</p>
+          <p className="text-xs text-muted-foreground">
+            {dmActive ? dm.connected ? "已接入 · 在线" : "已接入 · 离线" : "未接入"}
+          </p>
+        </div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled || saving || (!dmActive && !bot)}
+          aria-label={dmActive ? "解绑本人私聊" : undefined}
+          onClick={() => dmActive ? setConfirmUnbind("dm") : setPanel({ kind: "dm" })}
+        >
+          {dmActive ? "解绑" : "绑定私聊"}
+        </Button>
+      </div>
+      {(confirmUnbind === "dm" ? dmActive : confirmUnbind === "group" && group) && (
+        <div className="space-y-2 rounded-md border border-border p-2">
+          <p className="text-xs">
+            {confirmUnbind === "dm"
+              ? "解绑后，你将无法通过本人私聊与 Bot 对话或接收通知。已有对话记录会保留。"
+              : "解绑招乎群后，项目记忆、项目任务和待回答的问题会保留。"}
+          </p>
+          <div className="flex gap-2">
+            <Button type="button" size="sm" variant="destructive" disabled={disabled || saving} onClick={unbind}>
+              确认解绑
+            </Button>
+            <Button type="button" size="sm" variant="ghost" disabled={saving} onClick={() => setConfirmUnbind(undefined)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+  return (
+    <>
+      {trigger ? (
+        <Popover
+          open={panel === "channels"}
+          onOpenChange={(open) => {
+            setConfirmUnbind(undefined)
+            setPanel(open ? "channels" : undefined)
+          }}
+        >
+          <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+          <PopoverContent
+            data-bot-settings
+            data-bot-popup
+            align="end"
+            className="bot-workspace-menu w-80 space-y-3 rounded-xl"
+          >
+            {controls}
+          </PopoverContent>
+        </Popover>
+      ) : (
+        controls
+      )}
+      {dialog && bot && (
+        <ProjectImBindingDialog
+          client={client}
+          bot={bot}
+          onClose={() => setPanel(undefined)}
+          target={{
+            projectId,
+            projectName: projectName || projectId,
+            spaceId: config.spaceId,
+            initialKind: dialog.kind,
+            replaceBindingId: dialog.replaceBindingId,
+            onBound: () => {
+              setPanel(undefined)
+              refresh()
+            }
+          }}
+        />
+      )}
+    </>
   )
 }

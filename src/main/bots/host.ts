@@ -597,6 +597,7 @@ export class LocalBotHost {
       activities: this.store.activities(),
       workActivity: this.store.workActivities(),
       personalIm: this.store.imGateway.personalStatuses(),
+      syncAppChatToGroup: this.getImNotificationSettings().appChat.group,
       imConversations: this.store.imGateway.groupConversations(),
       projectConversations: this.projectConversations(),
       backgroundThreads: [...new Set([
@@ -2087,7 +2088,12 @@ export class LocalBotHost {
   hasLinkedFeatureWork(projectId: string, slug: string) { return this.store.featureWorkId(projectId, slug) !== null }
   listActiveFeatureWorks() { return this.store.listActiveFeatureWorks() }
   workFeatureOwner(workId: string) { return this.store.workFeatureOwner(workId) }
-  syncFeatureProgress(projectId: string, slug: string, status: CatalogFeature["featureStatus"], silent = false) {
+  syncFeatureProgress(
+    projectId: string,
+    slug: string,
+    status: CatalogFeature["featureStatus"],
+    source: "snapshot" | "event" = "snapshot"
+  ) {
     const target = featureBoardStatus(status)
     if (this.stopping || !target) return
     const id = this.store.featureWorkId(projectId, slug)
@@ -2102,9 +2108,11 @@ export class LocalBotHost {
       if (changed) this.featureBoardChanged()
       return
     }
+    // A first snapshot establishes the baseline. Later reads and live events
+    // publish through the same board transition, whichever observes completion first.
     if (this.store.transitionBoardStatusWithCas(id, work.boardEpoch, work.boardStatus, target, {
       bumpEpoch: target === "done" || work.boardStatus === "done",
-      silent: silent || status === "archived"
+      silent: status === "archived" || (source === "snapshot" && previous?.featureStatus == null)
     })) this.changed()
   }
 
@@ -2284,9 +2292,10 @@ export class LocalBotHost {
     return this.store.telemetry
   }
   /** A new DM is installed online, so setImOnline cannot signal its first transition. */
-  activatePersonalIm(install: () => void): void {
+  activatePersonalIm(route: import("./im-gateway-store").StoredBotImBinding, install: () => void) {
     this.requireRunning()
-    this.updateImState(install)
+    this.updateImState(() => this.store.activatePersonalIm(route, install))
+    return this.store.spaceImProject(route.id, route.binding.botId)
   }
   /** Invalidate the group read model when authenticated binding metadata changes. */
   activateImGroup(...args: Parameters<BotStore["contexts"]["activate"]>): void {
@@ -2302,12 +2311,24 @@ export class LocalBotHost {
   spaceGroupHistoryRequests(botId: string, bindingId: string, ids: readonly string[]) {
     return this.store.spaceGroupHistoryRequests(botId, bindingId, ids)
   }
-  spaceImTargets(spaceId: string, botId: string) { return this.store.spaceImTargets(spaceId, botId) }
-  setSpaceImDmSync(projectId: string, enabled: boolean) {
+  getImNotificationSettings() {
+    return this.store.getImNotificationSettings()
+  }
+  setImNotification(...args: Parameters<BotStore["setImNotification"]>) {
     this.requireRunning()
+    const settings = this.store.setImNotification(...args)
+    this.changed()
+    return settings
+  }
+  spaceImTargets(spaceId: string, botId: string) { return this.store.spaceImTargets(spaceId, botId) }
+  async setSpaceImDmSync(projectId: string, enabled: boolean) {
+    this.requireRunning()
+    const target = enabled ? await this.ensureProjectMainThread(projectId) : this.store.requireProjectConfig(projectId)
+    const grant = this.imGateway.personalGrant(target.defaultBotId)
+    const previous = grant && this.store.spaceImProject(grant.id, target.defaultBotId)
     const config = this.updateImState(() => this.store.setSpaceImDmSync(projectId, enabled))
-    const dm = config.imChannels?.find(channel => channel.channelType === "dm")
-    if (!enabled && dm?.bindingId) botInteractionRoutes.invalidateBinding(dm.bindingId, config.spaceId)
+    if (grant && previous && (enabled ? previous.spaceId !== config.spaceId : previous.spaceId === config.spaceId))
+      botInteractionRoutes.invalidateBinding(grant.id, previous.spaceId)
     return config
   }
   projectName(projectId: string): string { return this.boardProjectNames?.get(projectId) ?? projectId }
@@ -2854,7 +2875,7 @@ export class LocalBotHost {
     const visible = features.filter(f => f.slug && f.location !== "archived" && f.featureStatus !== "archived")
     for (const { slug, location, featureStatus } of features) {
       if (slug && (location === "archived" || featureStatus === "archived"))
-        this.syncFeatureProgress(projectId, slug, "archived", true)
+        this.syncFeatureProgress(projectId, slug, "archived")
     }
     const missing = visible.filter(f => !this.store.featureWorkId(projectId, f.slug))
     if (missing.length) {
@@ -2885,7 +2906,7 @@ export class LocalBotHost {
           this.changed()
         }
       }
-      this.syncFeatureProgress(projectId, slug, featureStatus, true)
+      this.syncFeatureProgress(projectId, slug, featureStatus)
     }
   }
 

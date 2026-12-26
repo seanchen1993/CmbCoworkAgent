@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, expect, it, vi } from "vitest"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
 import type { BotProjectConfig, BotSpaceImChannel } from "../../../../shared/bots/work"
+import { BotConversationHeader } from "../bots/BotConversationHeader"
 import { BotImChannelDialog } from "../bots/BotImChannelDialog"
 import { BotProjectConversationRows } from "../bots/BotProjectConversationRows"
 import { DEFAULT_BOT_VIEW, useBotViewStore } from "../bots/view-store"
@@ -16,7 +17,7 @@ import { TaskDetailDrawer } from "./TaskDetailDrawer"
 import { boardWork } from "./board-test-fixture"
 
 const data = vi.hoisted(() => ({
-  value: undefined as BotProjectConfig | undefined,
+  value: undefined as BotProjectConfig | null | undefined,
   personalIm: [] as Array<{ botId: string; connected: boolean }>,
   embedded: vi.fn()
 }))
@@ -119,10 +120,12 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
   const view = { ...DEFAULT_BOT_VIEW, boardScope: "project" as const, boardProjectId: config.projectId, boardProjectTab: "chat" as const }
   useBotViewStore.getState().update(client.hostId, view)
   const hub = renderHub()
-  for (const label of ["概览", "任务 4", "对话", "项目对话内容", "任务视图", "Bots", "全部任务", "会话运行中", "收件箱", "非项目任务", 'aria-label="视图设置"']) expect(hub).toContain(label)
-  expect(hub).toContain("招乎群「审批群」")
-  expect(data.embedded).toHaveBeenCalledWith(expect.objectContaining({ hideProjectHeader: true }))
-  for (const removed of ["切换到旧版 Bots", "Bot 会话与管理", "启用任务看板"]) expect(hub).not.toContain(removed)
+  for (const label of ["项目助手", "任务 4", "项目对话内容", "任务视图", "Bots", "全部任务", "会话运行中", "收件箱", "非项目任务", 'aria-label="设置"']) expect(hub).toContain(label)
+  expect(hub).toContain('aria-label="群聊「审批群」在线"')
+  expect(hub).toContain('aria-label="项目对话说明"')
+  expect(hub).toContain('data-project-chat-actions=""')
+  expect(data.embedded).toHaveBeenCalledWith(expect.objectContaining({ projectActionsContainer: null }))
+  for (const removed of ["概览", ">对话<", "切换到旧版 Bots", "Bot 会话与管理", "启用任务看板"]) expect(hub).not.toContain(removed)
   const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
     client, projectId: config.projectId, projectName: "审批项目", featureCount: 1, onOpenWork: noop, onBindBot: noop,
     initialBoard: { kind: "harness", projectId: config.projectId, tab: "chat",
@@ -133,7 +136,18 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
   expect(data.embedded).toHaveBeenLastCalledWith(expect.objectContaining({
     embedded: true, destination: { kind: "project", projectId: config.projectId }
   }))
-  expect(data.embedded.mock.lastCall?.[0].hideProjectHeader).toBeFalsy()
+  expect(data.embedded.mock.lastCall?.[0].projectActionsContainer).toBeUndefined()
+})
+
+it("任务视图等待顶栏挂载时不重复显示会话标题，Bots 页面保留独立标题和操作", () => {
+  const props = { bot, hostId: client.hostId, open: false, onToggle: noop, triggerRef: null }
+  const embedded = renderToStaticMarkup(createElement(BotConversationHeader, {
+    ...props, projectTitle: "审批项目", actionsContainer: null
+  }))
+  expect(embedded).toBe("")
+  const standalone = renderToStaticMarkup(createElement(BotConversationHeader, props))
+  for (const label of ["项目助手", "查看 Bot 详情", "查看执行过程", "打开详情"]) expect(standalone).toContain(label)
+  expect(standalone).not.toContain("项目对话说明")
 })
 
 it("非项目任务与收件箱同级，项目列表不提供新建入口", () => {
@@ -146,21 +160,21 @@ it("非项目任务与收件箱同级，项目列表不提供新建入口", () =
   expect(hub).not.toContain("新建项目")
 })
 
-it("项目概览保留负责 Bot 的更换限制和招乎配置，任务数仅在标签和侧栏显示", () => {
-  data.value = { ...config, hasTaskHistory: true, imChannels: [group] }
+it("任务视图未绑定时直接选择负责 Bot，绑定后显示名称和渠道入口", () => {
+  data.value = null
   useBotViewStore.getState().update(client.hostId, {
-    surface: "board",
-    boardScope: "project",
-    boardProjectId: config.projectId,
-    boardProjectTab: "overview"
+    surface: "board", boardScope: "project", boardProjectId: config.projectId, boardProjectTab: "tasks"
   })
+  const unbound = renderHub()
+  expect(unbound).toContain("绑定 Bot")
+  expect(unbound).not.toMatch(/概览|接入招乎|绑定负责 Bot|项目助手/)
+  data.value = { ...config, hasTaskHistory: true, imChannels: [group] }
   const hub = renderHub()
-  expect(hub).toMatch(/负责 Bot<\/label><button[^>]*disabled/)
-  expect(hub).toContain("招乎接入")
+  expect(hub).toContain('title="项目助手"')
+  expect(hub).not.toContain("data-project-chat-actions")
+  expect(hub).toContain('aria-label="群聊「审批群」在线"')
   expect(hub).toContain("任务 4")
-  for (const label of ["该项目已有任务历史", "与项目 Bot 对话", "活跃任务"]) {
-    expect(hub).not.toContain(label)
-  }
+  expect(hub).not.toMatch(/概览|绑定 Bot|负责 Bot<\/label>|与项目 Bot 对话/)
 })
 
 it("UX shows the project binding choices and uses the existing dialog for a project group", () => {
@@ -168,25 +182,35 @@ it("UX shows the project binding choices and uses the existing dialog for a proj
   const edit = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
     mode: "edit", client, projectId: config.projectId, projectName: "审批项目"
   }))
-  for (const label of ["项目专属招乎群", "审批群 · 在线", "换绑", "解绑", "本人私聊同步"]) expect(edit).toContain(label)
+  for (const label of ["项目专属招乎群", "审批群 · 在线", "换绑", "解绑", "绑定私聊"]) expect(edit).toContain(label)
   const create = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
     mode: "create", client, defaultBotId: bot.id, onChange: noop, onImOptionsChange: noop,
     imOptions: { dm: true, group: true }
   }))
-  expect(create).toContain("开启本人招乎私聊同步")
+  expect(create).toContain("接入本人招乎私聊")
   expect(create).toContain("创建后绑定项目专属招乎群")
   const dialog = renderToStaticMarkup(createElement(BotImChannelDialog, { client, bot, onClose: noop, onOpenWork: noop,
     spaceProject: { projectId: config.projectId, projectName: "审批项目", spaceId: config.spaceId } }))
   expect(dialog).toContain("为项目「审批项目」接入招乎群")
-  expect(dialog).toContain("群消息将直连本项目主对话")
+  expect(dialog).toContain("群消息会进入当前项目对话")
   expect(dialog).toContain('aria-label="刷新"')
   expect(dialog).not.toContain("接入位置")
   expect(dialog).not.toContain("将群接到当前 Bot 对话")
   const dmDialog = renderToStaticMarkup(createElement(BotImChannelDialog, { client, bot, onClose: noop, onOpenWork: noop,
     spaceProject: { projectId: config.projectId, projectName: "审批项目", spaceId: config.spaceId, initialKind: "dm" } }))
-  expect(dmDialog).toContain("为「项目助手」接入本人招乎私聊")
-  expect(dmDialog).toContain("开启本人私聊同步")
+  expect(dmDialog).toContain("为项目「审批项目」接入本人招乎私聊")
+  expect(dmDialog).toContain("私聊消息会进入当前项目对话，与 Bot 页面的对话不互通")
   expect(dmDialog).not.toContain("接入位置")
+})
+
+it("项目页分别管理群聊和本人私聊的解绑", () => {
+  data.value = { ...config, imChannels: [group, { ...group, channelType: "dm", label: null }] }
+  const edit = renderToStaticMarkup(createElement(ProjectBotBindingSection, {
+    mode: "edit", client, projectId: config.projectId, projectName: "审批项目"
+  }))
+  expect(edit).toContain('aria-label="解绑招乎群"')
+  expect(edit).toContain('aria-label="解绑本人私聊"')
+  expect(edit).not.toMatch(/切回主对话|绑定私聊/)
 })
 
 it("UX shows the work sync switch only for a configured project channel", () => {
@@ -211,35 +235,37 @@ it("UX renders flat [任务视图 | Bots] switcher and ProjectZhaohuBadge states
   }))
   expect(switcher).toContain("任务视图")
   expect(switcher).toContain("Bots")
-  expect(switcher).toContain('aria-label="视图设置"')
+  expect(switcher).toContain('aria-label="设置"')
   expect(switcher).toContain('aria-label="任务视图有待处理事项"')
   expect(switcher).toContain('aria-label="Bots 有未读消息"')
 
   // Unconfigured project with bound bot -> 接入招乎
   data.value = { ...config, imChannels: [] }
   expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("接入招乎")
-  // Online active group -> 招乎群「审批群」
   data.value = { ...config, imChannels: [group] }
-  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("招乎群「审批群」")
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain('aria-label="群聊「审批群」在线"')
   // Offline active group
   data.value = { ...config, imChannels: [{ ...group, connected: false }] }
   expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("离线")
-  // DM sync only
-  data.value = {
-    ...config,
-    imChannels: [{ ...group, channelType: "dm", label: null, syncEnabled: true, state: "active" }]
-  }
-  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain("私聊同步中")
+  const dm = { ...group, channelType: "dm" as const, label: null }
+  data.value = { ...config, imChannels: [dm] }
+  expect(renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))).toContain('aria-label="私聊在线"')
+  data.value = { ...config, imChannels: [{ ...dm, connected: false }, group] }
+  const both = renderToStaticMarkup(createElement(ProjectZhaohuBadge, { client, projectId: config.projectId }))
+  expect(both).toContain('aria-label="群聊「审批群」在线，私聊离线"')
+  expect(both).toContain("bg-status-nominal")
+  expect(both).toContain("bg-status-warning")
+  expect(both.replace(/<[^>]*>/g, "")).toBe("群聊私聊")
 })
 
-it("UX saves an existing DM subscription directly and opens the remaining binding dialogs in order", async () => {
+it("UX asks before moving an existing DM to a new project", async () => {
   expect(await prepareCreatedProjectIm(client, config, "审批项目", { dm: true, group: true }))
     .toEqual({ config, projectName: "审批项目", kinds: ["dm", "group"] })
   expect(setSpaceImDmSync).not.toHaveBeenCalled()
   data.personalIm = [{ botId: bot.id, connected: false }]
   expect(await prepareCreatedProjectIm(client, config, "审批项目", { dm: true, group: true }))
-    .toEqual({ config, projectName: "审批项目", kinds: ["group"] })
-  expect(setSpaceImDmSync).toHaveBeenCalledExactlyOnceWith(config.projectId, true)
+    .toEqual({ config, projectName: "审批项目", kinds: ["dm", "group"] })
+  expect(setSpaceImDmSync).not.toHaveBeenCalled()
 })
 
 type BotBoardWorkItemStatus = ReturnType<typeof boardWork>["boardStatus"]

@@ -19,12 +19,7 @@ export async function prepareCreatedProjectIm(
   client: BotClient, config: BotProjectConfig, projectName: string, options: CreateProjectImOptions
 ): Promise<ProjectImBindingFlow> {
   const kinds: BindingKind[] = []
-  if (options.dm && client.projectConfig) {
-    const snapshot = await client.snapshot()
-    if (snapshot.personalIm?.some(item => item.botId === config.defaultBotId))
-      await client.projectConfig.setSpaceImDmSync(config.projectId, true)
-    else kinds.push("dm")
-  }
+  if (options.dm && client.projectConfig) kinds.push("dm")
   if (options.group) kinds.push("group")
   return { config, projectName, kinds }
 }
@@ -56,8 +51,5 @@ export function CreatedProjectImDialogs({ client, flow, onClose }: {
   }
   return <ProjectImBindingDialog key={kind} client={client} bot={bot} onClose={advance}
     target={{ projectId: flow.config.projectId, projectName: flow.projectName, spaceId: flow.config.spaceId,
-      initialKind: kind, onBound: async () => {
-        if (kind === "dm") await client.projectConfig!.setSpaceImDmSync(flow.config.projectId, true)
-        advance()
-      } }} />
+      initialKind: kind, onBound: advance }} />
 }

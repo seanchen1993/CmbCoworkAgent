@@ -65,6 +65,8 @@ export class BotImGatewayStore {
       CREATE TABLE IF NOT EXISTS bot_im_local_execution(task_id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS bot_im_personal_owners (
         bot_id TEXT PRIMARY KEY,realm TEXT NOT NULL,principal TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS bot_im_dm_intents (
+        binding_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, space_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS bot_im_personal_links (
         binding_id TEXT PRIMARY KEY,bot_id TEXT NOT NULL,activated_at INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS bot_im_personal_links_bot ON bot_im_personal_links(bot_id,activated_at);
@@ -184,13 +186,30 @@ export class BotImGatewayStore {
       ).length > 0
     )
   }
+  reserveProjectDm(bindingId: string, projectId: string, spaceId: string) {
+    if (this.binding(bindingId)?.binding.state === "active") return
+    this.db.run("INSERT OR IGNORE INTO bot_im_dm_intents VALUES(?,?,?)", [bindingId, projectId, spaceId])
+    const target = this.projectDmIntent(bindingId)
+    if (target?.projectId !== projectId || target.spaceId !== spaceId)
+      throw new BotError("CONFLICT", "私聊接入目标已变化，请重新生成指令。")
+  }
+  projectDmIntent(bindingId: string) {
+    const [row] = this.rows("SELECT * FROM bot_im_dm_intents WHERE binding_id=?", [bindingId])
+    return row && { projectId: String(row.project_id), spaceId: String(row.space_id) }
+  }
+  clearProjectDmIntent(bindingId: string) {
+    this.db.run("DELETE FROM bot_im_dm_intents WHERE binding_id=?", [bindingId])
+  }
   /** Capture only a binding already linked when this local turn was accepted. No history backfill. */
-  personalBinding(botId: string, acceptedAt: number): StoredBotImBinding | null {
-    return this.findPersonalBinding(botId, acceptedAt, false)
+  personalBinding(botId: string, acceptedAt: number, spaceId?: string | null): StoredBotImBinding | null {
+    const route = this.findPersonalBinding(botId, acceptedAt, false)
+    if (!route) return null
+    const targets = this.rows("SELECT space_id FROM space_im_channels WHERE binding_id=? AND channel_type='dm' AND sync_enabled=1", [route.id])
+    return targets.length <= 1 && targets[0]?.space_id === (spaceId ?? undefined) ? route : null
   }
   /** Management still needs the old remote grant while a channel switch is settling. */
   personalGrant(botId: string): StoredBotImBinding | null {
-    return this.findPersonalBinding(botId, Date.now(), true)
+    return this.findPersonalBinding(botId, Number.MAX_SAFE_INTEGER, true)
   }
   private findPersonalBinding(botId: string, acceptedAt: number, management: boolean): StoredBotImBinding | null {
     const rows = this.rows(
@@ -207,16 +226,22 @@ export class BotImGatewayStore {
     // A transient conflicting route must never fan private messages out to multiple destinations.
     return rows.length === 1 ? this.binding(String(rows[0].id)) : null
   }
-  personalStatuses(): Array<{ botId: string; connected: boolean }> {
+  personalStatuses(): Array<{ botId: string; connected: boolean; projectId?: string }> {
     return this.rows(
-      `SELECT r.bot_id,MIN(b.online) AS online FROM bot_im_personal_links l
+      `SELECT r.bot_id,MIN(b.online) AS online,e.entity_id AS project_id FROM bot_im_personal_links l
       JOIN bot_im_routes r ON r.id=l.binding_id JOIN bot_im_bindings b ON b.id=r.id
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
+      LEFT JOIN space_im_channels c ON c.binding_id=r.id AND c.bot_id=r.bot_id AND c.channel_type='dm' AND c.sync_enabled=1
+      LEFT JOIN bot_space_entities e ON e.space_id=c.space_id AND e.entity_type='harness_project'
       WHERE b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
       AND NOT EXISTS(SELECT 1 FROM bot_thread_contexts ctx JOIN bots owner ON owner.thread_id=ctx.thread_id
         WHERE owner.id=r.bot_id AND ctx.mode='connect_current')
       GROUP BY r.bot_id HAVING COUNT(*)=1`
-    ).map((row) => ({ botId: String(row.bot_id), connected: Boolean(row.online) }))
+    ).map((row) => ({
+      botId: String(row.bot_id),
+      connected: Boolean(row.online),
+      ...(row.project_id ? { projectId: String(row.project_id) } : {})
+    }))
   }
   quitNoticeBindings(realm: string, principal: string): { id: string; version: number; running: number }[] {
     return this.rows(`WITH running AS (
@@ -242,7 +267,7 @@ export class BotImGatewayStore {
       .map(row => ({ id: String(row.binding), version: Number(row.grant_version), running: Number(row.running) }))
   }
   groupConversations(): BotImConversation[] {
-    // One local metadata query; no network calls or transcript scans per sidebar row.
+    const mainSync = this.syncMainChat()
     return this.rows(
       `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.id') AS binding_id,
         json_extract(r.binding_json,'$.peerLabel') AS title,b.revoked,b.online,b.grant_version,b.created_at,b.publication_mode,
@@ -266,7 +291,7 @@ export class BotImGatewayStore {
       ...(row.thread_id ? { threadId: String(row.thread_id) } : {}),
       ...(row.space_project_id ? { spaceProjectId: String(row.space_project_id) } : {}),
       bindingVersion: Number(row.grant_version),
-      publicationMode: this.mode(row.publication_mode),
+      publicationMode: this.mode(row.publication_mode, row.mode === "connect_current" ? mainSync : undefined),
       ...(row.publication_mode == null ? { showPublicationUpgrade: true } : {}),
       title: String(row.title || "招乎群聊"),
       state: row.revoked ? "revoked" : "active",
@@ -281,11 +306,22 @@ export class BotImGatewayStore {
       }
     }))
   }
-  private mode(value: unknown): BotGroupPublicationMode {
+  private syncMainChat(): boolean {
+    return this.rows("SELECT 1 FROM bot_im_notifications WHERE kind='appChat' AND channel='group' AND enabled=1").length > 0
+  }
+  private mode(value: unknown, mainSync?: boolean): BotGroupPublicationMode {
+    if (mainSync !== undefined) {
+      if (mainSync) return "sync_conversation"
+      return value === "manual" ? value : "key_updates"
+    }
     return value === "sync_conversation" || value === "manual" ? value : "key_updates"
   }
   publicationMode(id: string): BotGroupPublicationMode {
-    return this.mode(this.rows("SELECT publication_mode FROM bot_im_bindings WHERE id=?", [id])[0]?.publication_mode)
+    const [row] = this.rows(`SELECT b.publication_mode,ctx.mode FROM bot_im_bindings b
+      LEFT JOIN bot_im_context_conversations c ON c.binding_id=b.id
+      LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=c.bot_id
+      WHERE b.id=?`, [id])
+    return this.mode(row?.publication_mode, row?.mode === "connect_current" ? this.syncMainChat() : undefined)
   }
   setPublicationMode(botId: string, id: string, mode?: BotGroupPublicationMode): void {
     if (mode !== undefined && mode !== this.mode(mode))
@@ -633,6 +669,7 @@ export class BotImGatewayStore {
       "DELETE FROM bot_im_continuations WHERE owner_bot_id=? OR task_id IN (SELECT id FROM bot_tasks WHERE bot_id=?)",
       [botId, botId]
     )
+    this.db.run("DELETE FROM bot_im_dm_intents WHERE binding_id IN (SELECT id FROM bot_im_routes WHERE bot_id=?)", [botId])
     this.db.run("DELETE FROM bot_im_personal_links WHERE bot_id=?", [botId])
     this.db.run("DELETE FROM bot_im_personal_owners WHERE bot_id=?", [botId])
     this.db.run(

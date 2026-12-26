@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
-import { MessageCircle, MoreHorizontal, Pin, PinOff, Settings2 } from "lucide-react"
+import { MoreHorizontal, Pin, PinOff, Settings2 } from "lucide-react"
 import { toast } from "sonner"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -11,12 +11,11 @@ import { closeDocumentPanel, useDocumentPanelOpen } from "@/lib/document-preview
 import { useThreadContext } from "@/lib/thread-context"
 import type { BotClient, BotDefinition, BotSnapshot } from "../../../../shared/bots/contracts"
 import { botProjectBrowserScope, type BotProjectConfig, type BotWorkSummary } from "../../../../shared/bots/work"
-import { ProjectImBindingDialog } from "../task-board/ProjectImBindingDialogs"
+import { ProjectChannelMenu } from "../task-board/ProjectZhaohuBadge"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { BotConversation } from "./BotConversation"
 import { BotConversationDetails, type ProjectConversationScope } from "./BotConversationDetails"
 import { BotConversationHeader } from "./BotConversationHeader"
-import { BotDetailRow } from "./BotDetailsPane"
 import { BotRecentActivity } from "./BotRecentActivity"
 import { BotWorkPreview } from "./BotWorkPreview"
 import { BotWorkQuestions } from "./BotWorkQuestions"
@@ -30,7 +29,7 @@ const BotEditor = lazy(() => import("./BotEditor").then(m => ({ default: m.BotEd
 type Preview = { id: string; title: string; trigger: HTMLButtonElement; progress: boolean }
 
 export function ProjectBotConversation({
-  client, bot, snapshot, project, config, title, hideProjectHeader, onOpenWork, onOpenBot,
+  client, bot, snapshot, project, config, title, projectActionsContainer, onOpenWork, onOpenBot,
   onOpenGroup, onSettings, onBound
 }: {
   client: BotClient
@@ -39,7 +38,7 @@ export function ProjectBotConversation({
   project: ProjectConversationScope
   config: BotProjectConfig
   title: string
-  hideProjectHeader?: boolean
+  projectActionsContainer?: HTMLDivElement | null
   onOpenWork(id: string): void
   onOpenBot?(id: string): void
   onOpenGroup?(id: string): void
@@ -47,7 +46,9 @@ export function ProjectBotConversation({
   onBound(): void
 }) {
   const { threadId, spaceId, projectId } = project
-  const group = config.imChannels?.find(channel => channel.channelType === "group" && channel.state === "active")
+  const group = snapshot.syncAppChatToGroup ? config.imChannels?.find(
+    channel => channel.channelType === "group" && channel.state === "active"
+  ) : undefined
   const projectGroup = group?.bindingId ? snapshot.imConversations?.find(item =>
     item.id === group.bindingId && item.botId === bot.id && item.spaceProjectId === projectId &&
     item.threadId === threadId && item.state === "active") : undefined
@@ -68,7 +69,6 @@ export function ProjectBotConversation({
   const trigger = useRef<HTMLButtonElement>(null)
   const [tab, setTab] = useState<BotViewState["detailTab"]>("details")
   const [editor, setEditor] = useState<HTMLElement>()
-  const [binding, setBinding] = useState(false)
   const [preview, updatePreview] = useState<Preview>()
   const navigation = useRef(0)
   const captureWorkNavigation = useCallback(() => {
@@ -154,14 +154,14 @@ export function ProjectBotConversation({
       <div ref={workspace} className="bots-workspace bot-project-conversation" data-overlay={narrow || undefined}
         data-details-open={open} data-document-open={documentOpen || undefined}
         onKeyDown={event => {
-          if (event.key === "Escape" && !event.defaultPrevented && narrow && open && !preview && !editor && !binding &&
+          if (event.key === "Escape" && !event.defaultPrevented && narrow && open && !preview && !editor &&
             event.target instanceof Element && event.target.closest(".bot-details")) setOpen(false)
         }}
         style={{ "--bot-detail-width": `${clampBotPanelWidth("detail", view.detailWidth)}px`,
           ...(view.accentMode === "bot" ? botChatAccent(bot.color) : {}) } as CSSProperties}>
         <div className="bots-conversation" inert={narrow && open} data-bot-floating-chat={!group || undefined}>
           <BotConversationHeader bot={bot} hostId={client.hostId} open={open} triggerRef={trigger}
-            projectTitle={hideProjectHeader ? undefined : title} onToggle={() => setOpen(!open)} />
+            actionsContainer={projectActionsContainer} projectTitle={title} onToggle={() => setOpen(!open)} />
           <BotConversation bot={bot} projectConversation={project} client={client}
             workRevision={snapshot.revision} bots={snapshot.bots} groups={snapshot.groups}
             imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
@@ -182,10 +182,11 @@ export function ProjectBotConversation({
             projectMainThreadId={threadId} audience={audience} tasks={tasks} revision={snapshot.revision}
             directory={works} onReference={reference}
             onOpen={(work, button) => openPreview(work.id, button, work.title, true)} />}
-          imEntry={client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
-            description={group ? `${group.label || "已接入招乎群"}${group.connected ? "" : " · 离线"}` :
-              config.imChannels?.some(item => item.channelType === "dm" && item.syncEnabled && item.state === "active")
-                ? "私聊同步中" : undefined} onClick={() => setBinding(true)} />}
+          imEntry={
+            projectActionsContainer === undefined && !onSettings && (
+              <ProjectChannelMenu client={client} config={config} projectName={title} refresh={onBound} />
+            )
+          }
           menu={<Popover>
             <PopoverTrigger asChild>
               <button type="button" className="bot-icon-button" aria-label="更多项目操作"><MoreHorizontal size={20} /></button>
@@ -225,9 +226,6 @@ export function ProjectBotConversation({
           }} />}
         {editor && <Suspense fallback={null}><BotEditor bot={bot} client={client} sharedProfile
           onClose={() => setEditor(undefined)} onSaved={() => setEditor(undefined)} returnFocusTo={editor} /></Suspense>}
-        {binding && <ProjectImBindingDialog client={client} bot={bot} onClose={() => setBinding(false)}
-          target={{ projectId, projectName: title, spaceId, initialKind: "group", replaceBindingId: group?.externalBindingId,
-            onBound: () => { setBinding(false); onBound() } }} />}
       </div>
     </TooltipProvider>
   )

@@ -71,7 +71,7 @@ export function ProjectDetailTabs({ client, projectId, projectName, featureCount
       <TabsContent value="chat" className="mt-0 min-h-0 min-w-0 flex-1 data-[state=active]:flex">
         <BoardBotConversation embedded projectName={projectName} client={client} destination={{ kind: "project", projectId }}
           onOpenWork={destination => { if (destination.kind === "work") void openFromChat(destination.workId, destination.botId) }}
-          onRequestBindBot={onBindBot} />
+          onEditProject={onBindBot} />
       </TabsContent>
     </Tabs>
   )

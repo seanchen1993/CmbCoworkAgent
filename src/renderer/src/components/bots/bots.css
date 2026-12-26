@@ -84,7 +84,8 @@
   --accent-foreground: var(--bot-text);
   color: var(--foreground);
 }
-.bot-memory-switch[data-state="checked"] > span {
+.bot-memory-switch[data-state="checked"] > span,
+.bot-workspace-menu [role="switch"][data-state="checked"] > span {
   border-color: var(--primary-foreground);
   background: var(--primary-foreground);
 }
@@ -554,6 +555,21 @@
 /* Keep the board heading and both surface switchers aligned below the window controls. */
 .bot-hub-top-inset {
   flex: 0 0 max(16px, var(--titlebar-inset-top, 0px));
+}
+[data-project-chat-actions]:not(:empty) {
+  display: flex;
+  align-items: center;
+}
+button + [data-project-chat-actions]:not(:empty)::before {
+  content: "";
+  height: 18px;
+  margin: 0 8px 0 12px;
+  border-left: 1px solid var(--bot-line);
+}
+@container (width < 750px) {
+  [data-project-chat-actions] .bot-personal-header-actions { gap: 0; }
+  [data-project-chat-actions] .bot-icon-button { width: 30px; height: 30px; }
+  button + [data-project-chat-actions]:not(:empty)::before { margin: 0 4px 0 8px; }
 }
 /* Search replaces the view switcher without moving the conversation list. */
 .bot-hub-toolbar {

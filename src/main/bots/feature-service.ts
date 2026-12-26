@@ -386,7 +386,7 @@ export function refreshFeatureStage(host: LocalBotHost, projectId: string, slug:
       stageName: stage?.name ?? null, stageStatus: stage?.status ?? null,
       featureStatus, updatedAt: Date.now()
     }
-    host.syncFeatureProgress(projectId, slug, nativeStatus, !observeCompletion && !previous)
+    host.syncFeatureProgress(projectId, slug, nativeStatus, observeCompletion ? "event" : "snapshot")
     if (previous?.stageName === current.stageName && previous?.stageStatus === current.stageStatus &&
         previous?.featureStatus === current.featureStatus) return
     host.featureStages.set(key, current)
@@ -500,7 +500,7 @@ export function bindManagedFeatureSession(
 function notice(
   host: LocalBotHost,
   source: ExecutionOwnerContext,
-  kind: "attention" | "result",
+  kind: "attention" | "featureProgress" | "featureReply" | "app",
   key: string,
   text: string,
   workspace?: string,
@@ -513,20 +513,30 @@ function notice(
     .digest("hex")
   const body = `【${owner.title}】${text}`.slice(0, 30000)
   const publicText = botImReplyText(body, [], workspace ? [workspace] : [])
+  const channels =
+    kind === "attention"
+      ? { group: true, dm: true }
+      : kind === "app"
+        ? undefined
+        : host.getImNotificationSettings()[kind]
   // The originating Bot replies from the stop receipt. Keep other audiences informed.
-  const pushToIm = kind === "attention" || !work.spaceId || work.syncToGroup
-  if (pushToIm && task && (!task.mockSource ||
-    (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))) {
+  const origin = task?.mockSource ?? task?.origin.groupReplySource
+  if (
+    task &&
+    channels?.[origin && !origin.personal ? "group" : "dm"] &&
+    (!task.mockSource ||
+      (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))
+  ) {
     host.imChannel.featureNotice(task, id, publicText)
   }
   if (
     (!task || (task.spaceId && !task.mockSource)) &&
     work.spaceId &&
-    pushToIm &&
+    channels &&
     typeof host.spaceImTargets === "function"
   ) {
     for (const route of host.spaceImTargets(work.spaceId, owner.botId)) {
-      if (route.id === stopSource?.bindingId) continue
+      if (!channels[route.binding.kind] || route.id === stopSource?.bindingId) continue
       const payload =
         route.binding.kind === "dm"
           ? `[${host.projectName?.(owner.projectId) ?? owner.projectName}] ${publicText}`
@@ -585,8 +595,17 @@ export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSo
   }
   const message =
     MANAGED_RUN_STATUS_LABELS[run.status] + (run.failureReason ? "。" + run.failureReason : "")
-  notice(host, source, "result", [run.runId, run.status].join("/"), message, run.workspacePath,
-    run.status === "cancelled" ? stopSource : undefined)
+  // The feature card publishes completion once the project confirms the final stage.
+  const kind = run.status === "completed" && source.work.spaceId ? "app" : "featureProgress"
+  notice(
+    host,
+    source,
+    kind,
+    [run.runId, run.status].join("/"),
+    message,
+    run.workspacePath,
+    run.status === "cancelled" ? stopSource : undefined
+  )
   host.featureStore.finish(
     op.id,
     run.status === "failed" || run.status === "corrupt" ? message : undefined,
@@ -741,7 +760,7 @@ export function recoverFeatureOperations(host: LocalBotHost, operations: Feature
       const source = executionOwner(host, op)
       if (!op.runId) requireCommandSource(host, source.task)
       const reason = "应用已重启，本轮项目交办已中断。请核对项目会话后继续。"
-      notice(host, source, "result", op.id + "/interrupted", reason)
+      notice(host, source, "featureProgress", op.id + "/interrupted", reason)
       host.featureStore.finish(op.id, reason)
     } catch (error) {
       host.featureStore.finish(op.id, error instanceof Error ? error.message : "来源已失效")
@@ -937,7 +956,7 @@ export async function startFeatureTurn(
             const key = createHash("sha256")
               .update(JSON.stringify([op.id, threadId, callId]))
               .digest("hex")
-            if (task && (!current.work.spaceId || current.work.syncToGroup) && (!source || featureImBinding(host, current)))
+            if (task && (!source || featureImBinding(host, current)))
               host.imChannel.publishFiles(task, key, copies)
             const created_at = new Date()
             if (replyThreadId && getThreadCore(replyThreadId)) {
@@ -1012,7 +1031,7 @@ export async function startFeatureTurn(
       notice(
         host,
         current,
-        "result",
+        "featureReply",
         `${op.id}/${request.userMessageId}/result`,
         reply,
         thread.workspace

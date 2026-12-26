@@ -2041,6 +2041,7 @@ describe("Bot Runtime integration", () => {
         else expect(reminder).toContain("bot_work_update")
         if (variant === "answer") {
           expect(botTurnContext?.text).toContain("直接在最终回复中回答")
+          expect(botTurnContext?.text).toContain("用 bot_deliver_files 随答复交付")
           expect(botTurnContext?.text).toContain("不得修改任务状态")
           expect(botTurnContext?.text).not.toContain('bot_work_update(status="in_progress")')
         }

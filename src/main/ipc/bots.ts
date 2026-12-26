@@ -182,9 +182,10 @@ export function registerBotHandlers(
     if (typeof enabled !== "boolean") throw new BotError("INVALID_INPUT", "私聊同步选项无效")
     return desktopHost(event, hostId).setSpaceImDmSync(botIdentifier(projectId), enabled)
   })
-  ipcMain.handle("bots:projectConfig:unbindSpaceImGroup", (event, hostId, projectId) => {
+  ipcMain.handle("bots:projectConfig:unbindSpaceImChannel", (event, hostId, projectId, kind) => {
     desktopHost(event, hostId)
-    return imChannel().unbindSpaceImGroup(botIdentifier(projectId))
+    if (kind !== "group" && kind !== "dm") throw new BotError("INVALID_INPUT", "项目渠道无效")
+    return imChannel().unbindSpaceImChannel(botIdentifier(projectId), kind)
   })
   ipcMain.handle("bots:board:sidebar", (event, hostId, ids?: string[]) => desktopHost(event, hostId).board.sidebar(ids))
   ipcMain.handle("bots:board:hasAttention", (event, hostId) => desktopHost(event, hostId).board.hasAttention())
@@ -398,6 +399,14 @@ export function registerBotHandlers(
     }
     return getBotBrowserService().hasOpenPages(botWorkBrowserScope(work.id, work.botId))
   })
+  ipcMain.handle("bots:im:notifications", (event, hostId) => desktopHost(event, hostId).getImNotificationSettings())
+  ipcMain.handle("bots:im:set-notification", (event, hostId, kind, channel, enabled) => {
+    const host = desktopHost(event, hostId)
+    if ((kind !== "appChat" && kind !== "taskProgress" && kind !== "featureProgress" && kind !== "featureReply") ||
+        (channel !== "group" && channel !== "dm") || typeof enabled !== "boolean")
+      throw new BotError("INVALID_INPUT", "招乎通知选项无效")
+    return host.setImNotification(kind, channel, enabled)
+  })
   ipcMain.handle("bots:im:file-statuses", (event, hostId, botId, threadId, callId) => {
     if (typeof callId !== "string" || !callId || callId.length > 40000)
       throw new BotError("INVALID_INPUT", "附件交付标识无效")
@@ -566,8 +575,9 @@ export function registerBotHandlers(
       }
       host.getBot(target.botId)
     }
-    if (kind !== "group" && selection !== undefined) throw new BotError("INVALID_INPUT", "群上下文选择无效")
     const choice = parseImGroupSelection(selection)
+    if (kind !== "group" && choice && (choice.mode !== "space_connect" || choice.replaceBindingId))
+      throw new BotError("INVALID_INPUT", "私聊接入目标选择无效")
     return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
       conversationId === undefined ? undefined : botIdentifier(conversationId))
   })

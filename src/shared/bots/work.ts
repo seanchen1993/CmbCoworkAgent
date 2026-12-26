@@ -395,7 +395,7 @@ export interface BotProjectConfigClient {
   clear(projectId: string): Promise<void>
   ensureMainThread(projectId: string): Promise<BotProjectConfig>
   setSpaceImDmSync(projectId: string, enabled: boolean): Promise<BotProjectConfig>
-  unbindSpaceImGroup(projectId: string): Promise<BotProjectConfig>
+  unbindSpaceImChannel(projectId: string, kind: "group" | "dm"): Promise<BotProjectConfig>
 }
 export interface SaveBotWorkWakeupInput extends Omit<BotScheduleInput, "name" | "message"> {
   workId: string

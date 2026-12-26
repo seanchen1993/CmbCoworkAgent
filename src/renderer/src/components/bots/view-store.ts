@@ -44,7 +44,7 @@ export type BotReturnTarget = HarnessBoardReturn | {
   kind: "bots-board"
   scope: BotBoardScope
   projectId: string | null
-  tab: "tasks" | "overview" | "chat"
+  tab: "tasks" | "chat"
   preferences: BoardPreferences
 }
 export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
@@ -62,7 +62,7 @@ export interface BotViewState {
   boardEnabled?: boolean
   boardScope: BotBoardScope
   boardProjectId: string | null
-  boardProjectTab: "tasks" | "overview" | "chat"
+  boardProjectTab: "tasks" | "chat"
   expandedBoardProjects: string[]
   selectedBoardWorkId: string | null
   boardSearch: string

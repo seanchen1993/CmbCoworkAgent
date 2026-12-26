@@ -260,7 +260,8 @@ export class BotMockChannelStore {
     if (!keepPosition) {
       this.run(`UPDATE bot_im_outbox AS o SET publication_parent=(SELECT COALESCE(json_extract(t.mock_source_json,'$.desktopMessageId'),
           json_extract(t.origin_json,'$.groupReplySource.desktopMessageId')) FROM bot_tasks t WHERE t.id=o.source_task_id)
-        WHERE rowid=last_insert_rowid() AND delivery_kind NOT GLOB 'stage:*'`)
+        WHERE rowid=last_insert_rowid() AND delivery_kind NOT GLOB 'stage:*'
+          AND delivery_kind NOT IN ('dm_reply','dm_input')`)
       this.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
         WHERE rowid=last_insert_rowid() AND publication_parent IS NOT NULL AND EXISTS
         (SELECT 1 FROM bot_im_outbox post WHERE post.id=bot_im_outbox.publication_parent AND post.reason_code='app_sync_disabled')`)
@@ -750,7 +751,9 @@ export class BotMockChannelStore {
       const binding = this.active(source.bindingId)
       if (!this.owner.imGateway.isPersonalBinding(binding.id))
         throw new BotError("CONFLICT", "个人主会话关联不可用")
-      return this.owner.getBot(binding.botId).threadId
+      const project = this.owner.spaceImProject(binding.id, binding.botId)
+      if (project && !project.mainThreadId) throw new BotError("CONFLICT", "项目主会话尚未就绪")
+      return project?.mainThreadId ?? this.owner.getBot(binding.botId).threadId
     }
     return String(row.thread_id)
   }
@@ -901,6 +904,14 @@ export class BotMockChannelStore {
       ]
     )
     this.changed()
+  }
+
+  withdrawAppDmPosts(): void {
+    this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='app_sync_disabled'
+      WHERE state='pending' AND attempts=0 AND EXISTS (
+        SELECT 1 FROM bot_im_outbox input WHERE input.id='im-input-'||o.source_task_id
+        AND input.binding_id=o.binding_id AND input.delivery_kind='dm_input'
+      )`)
   }
 
   withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
@@ -1089,6 +1100,21 @@ export class BotMockChannelStore {
     return false
   }
 
+  mirrorAppInput(task: BotTask, text: string): void {
+    if (!this.owner.getImNotificationSettings().appChat.dm) return
+    const route = this.owner.imGateway.personalBinding(task.botId, task.createdAt, task.spaceId)
+    if (!route) return
+    const [convo] = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [route.id])
+    if (!convo) return
+    this.enqueue(
+      `INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,
+        reply_to_message_id,source_task_id,text,state,created_at,delivery_kind)
+        VALUES(?,?,?,?,?,?,?,?,'pending',?,'dm_input')`,
+      [`im-input-${task.id}`, task.botId, route.id, route.binding.version, String(convo.id),
+        `app-${task.id}`, task.id, APP_GROUP_MESSAGE_PREFIX + (text.trim() || "分享了附件"), this.now()]
+    )
+  }
+
   /** Mirror new personal replies and their work attachments; never copy group/external transcripts. */
   mirrorPersonal(task: BotTask, text: string, files?: BotDeliveredFile[],
     review?: {
@@ -1100,9 +1126,11 @@ export class BotMockChannelStore {
       throw new BotError("INVALID_INPUT", "成果附件来源与文件不匹配")
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     const mainThread = this.owner.getBot(task.botId).threadId
+    const appChat = task.origin.kind === "user" && !task.workId
+    const projectChat = appChat && !!task.spaceId
     if (
       this.transport !== "im" ||
-      task.mockSource ||
+      (task.mockSource && !(projectChat && task.mockSource.desktopMessageId)) ||
       task.origin.appGroupBindingId || task.origin.groupReplySource || task.threadContext?.groupScopeId ||
       (task.workId
         ? !files?.length ||
@@ -1110,21 +1138,37 @@ export class BotMockChannelStore {
           Boolean(work.source) ||
           work.parentThreadId !== mainThread ||
           (work.conversation && work.conversation.state !== "bound")
-        : task.threadId !== mainThread) ||
+        : !projectChat && task.threadId !== mainThread) ||
       this.rows("SELECT injected_into FROM bot_tasks WHERE id=?", [task.id])[0]?.injected_into ||
       !text.trim()
     )
       return
-    const route = this.owner.imGateway.personalBinding(task.botId, task.createdAt)
+    const route = this.owner.imGateway.personalBinding(task.botId, task.createdAt, task.spaceId)
     if (!route) return
+    // Only mirror the answer to a turn already shared with this exact destination.
+    if (appChat && (!this.owner.getImNotificationSettings().appChat.dm || !this.rows(
+      "SELECT 1 FROM bot_im_outbox WHERE id=? AND binding_id=? AND grant_version=? AND state!='blocked'",
+      [`im-input-${task.id}`, route.id, route.binding.version]
+    ).length)) return
     const binding = this.get(task.botId, route.id)
     if (binding.revoked || binding.kind !== "dm") return
+    // Personal work answers through the main conversation. Keep the reply to the requesting DM.
+    if (task.origin.kind === "work_result" && !files?.length && !this.owner.getImNotificationSettings().taskProgress.dm) {
+      const requestedHere = this.rows(
+        `SELECT 1 FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?
+          AND json_extract(mock_source_json,'$.personal')=1
+          AND json_extract(mock_source_json,'$.bindingId')=?
+          AND json_extract(mock_source_json,'$.grantVersion')=?`,
+        [task.origin.executionTaskId, task.botId, task.origin.workId, binding.id, binding.grantVersion]
+      )
+      if (!requestedHere.length) return
+    }
     const convo = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [
       binding.id
     ])[0]
     if (!convo) return
     this.enqueue(
-      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [
         `im-personal-${task.id}`,
         task.botId,
@@ -1136,7 +1180,8 @@ export class BotMockChannelStore {
         task.workId ?? (task.origin.kind === "work_result" ? task.origin.workId : null),
         task.workId ? "" : text.trim().slice(0, 60000),
         "pending",
-        this.now()
+        this.now(),
+        task.mockSource?.desktopMessageId ? "dm_reply" : "final"
       ]
     )
     // A resumed review may refer to the same retained result. Reuse its exact
@@ -1351,6 +1396,7 @@ export class BotMockChannelStore {
     if (this.transport !== "im" || !task.workId || task.spaceId || proof?.personal || proof?.transport !== "im" ||
         !this.groupReplyAllowed(task)) throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
     const mode = this.owner.imGateway.publicationMode(proof.bindingId)
+    if (!this.owner.getImNotificationSettings().taskProgress.group) return
     if (mode === "manual" || (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId))) return
     const key = createHash("sha256").update(JSON.stringify([proof.bindingId,proof.grantVersion,task.workId,
       proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId,change.kind,change.fact.trim()])).digest("hex")
@@ -1844,7 +1890,7 @@ ${help.instruction.slice(0, 500)}
       conversationId: String(row.conversation_id),
       replyToMessageId: String(row.reply_to_message_id),
       sourceTaskId: String(row.source_task_id),
-      ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync") ? { fromApp: true as const } : {}),
+      ...((row.delivery_kind === "app_message" || row.delivery_kind === "app_sync" || row.delivery_kind === "dm_input") ? { fromApp: true as const } : {}),
       ...(row.receipt_version != null ? { receiptVersion: Number(row.receipt_version) } : {}),
       ...(mentions ? { mentionMemberRefs: mentions.mentionMemberRefs,
         ...(mentions.nativeAt ? { nativeAt: true as const, mentionText: mentions.mentionText, replyLabels: mentions.replyLabels } : {}),
@@ -2040,7 +2086,7 @@ ${help.instruction.slice(0, 500)}
       `SELECT * FROM (
         SELECT * FROM (SELECT 'event-'||e.event_id AS id,'user' AS kind,json_extract(e.payload_json,'$.text') AS text,json_extract(e.payload_json,'$.senderId') AS sender,json_extract(e.payload_json,'$.replyToMessageId') AS reply,COALESCE(t.state,e.execution_state) AS state,t.work_id,e.created_at,NULL AS files_json,t.thread_id,NULL AS progress,NULL AS reason_code,0 AS attempts,0 AS retry_requested,0 AS can_retry_text,NULL AS grant_version,NULL AS mention_labels,NULL AS mention_progress
           FROM bot_mock_events e LEFT JOIN bot_tasks t ON t.id=e.task_id WHERE e.binding_id=? AND (e.created_at<? OR (e.created_at=? AND 'event-'||e.event_id<?)) ORDER BY e.created_at DESC,e.event_id DESC LIMIT 41)
-        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version,
+        UNION ALL SELECT * FROM (SELECT id,CASE WHEN delivery_kind IN ('app_message','app_sync','dm_input') THEN 'app' ELSE 'bot' END,text,'Bot',reply_to_message_id,state,work_id,created_at,files_json,COALESCE(thread_id,(SELECT thread_id FROM bot_tasks WHERE id=source_task_id),(SELECT thread_id FROM bot_work_items WHERE id=work_id),(SELECT thread_id FROM bot_mock_conversations WHERE id=conversation_id)),progress,reason_code,attempts,retry_requested,(${textRetryStatus}),grant_version,
           ${this.transport === "im" ? "json_extract(mention_refs_json,'$.labels')" : "NULL"},
           ${this.transport === "im" && binding.kind === "group" ? mentionProgress : "NULL"}
           FROM bot_mock_outbox WHERE binding_id=? AND COALESCE(reason_code,'') NOT IN ('app_sync_disabled','optional_withdrawn','actionable_question','action_resolved') AND (created_at<? OR (created_at=? AND id<?)) ORDER BY created_at DESC,id DESC LIMIT 41)

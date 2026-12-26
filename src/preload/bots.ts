@@ -29,7 +29,7 @@ export const localBotsApi: BotClient = {
     clear: (id) => ipcRenderer.invoke("bots:projectConfig:clear", LOCAL_BOT_HOST_ID, id),
     ensureMainThread: (id) => ipcRenderer.invoke("bots:projectConfig:ensureMainThread", LOCAL_BOT_HOST_ID, id),
     setSpaceImDmSync: (id, enabled) => ipcRenderer.invoke("bots:projectConfig:setSpaceImDmSync", LOCAL_BOT_HOST_ID, id, enabled),
-    unbindSpaceImGroup: (id) => ipcRenderer.invoke("bots:projectConfig:unbindSpaceImGroup", LOCAL_BOT_HOST_ID, id)
+    unbindSpaceImChannel: (id, kind) => ipcRenderer.invoke("bots:projectConfig:unbindSpaceImChannel", LOCAL_BOT_HOST_ID, id, kind)
   },
   board: {
     correctStatus: input => ipcRenderer.invoke("bots:board:correctStatus", LOCAL_BOT_HOST_ID, input),
@@ -109,6 +109,9 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:conversation:unlink", LOCAL_BOT_HOST_ID, botId, workId, version)
   },
   im: {
+    getNotificationSettings: () => ipcRenderer.invoke("bots:im:notifications", LOCAL_BOT_HOST_ID),
+    setNotification: (kind, channel, enabled) =>
+      ipcRenderer.invoke("bots:im:set-notification", LOCAL_BOT_HOST_ID, kind, channel, enabled),
     searchGroupMembers: (bindingId, keyword, offset, businessRole) =>
       ipcRenderer.invoke("bots:im:group-members", LOCAL_BOT_HOST_ID, bindingId, keyword, offset, businessRole),
     setMemberRoles: (bindingId, version, ref, roles) =>
