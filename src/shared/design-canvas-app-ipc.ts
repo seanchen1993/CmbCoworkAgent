@@ -7,6 +7,7 @@ export const CANVAS_API = {
   setTheme: "design:canvas-set-theme",
   refresh: "design:canvas-refresh",
   flush: "design:canvas-flush",
+  inspect: "design:canvas-inspect",
   detach: "design:canvas-detach",
   preview: "design:canvas-preview",
   history: "design:canvas-history",

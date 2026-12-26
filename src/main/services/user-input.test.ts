@@ -8,6 +8,7 @@ import {
   summarizePendingUserInputForRuntimeThread,
   getPendingUserInputForThread,
   submitUserInputResponse,
+  submitUserInputResponseWithResult,
   cancelUserInputsForThread
 } from "./user-input"
 
@@ -163,5 +164,13 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
       }, { windowId: 0 })
     ).toBe(false)
     expect(getPendingUserInputForThread(threadId)?.requestId).toBe(request.requestId)
+  })
+
+  it("returns a stable rejection code for a lost or stale design request", () => {
+    const result = submitUserInputResponseWithResult({
+      requestId: "missing-request",
+      answers: {}
+    })
+    expect(result).toEqual({ accepted: false, code: "request_rejected_or_expired" })
   })
 })

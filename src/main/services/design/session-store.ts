@@ -58,6 +58,16 @@ export interface DesignEditReceipt {
   hash: string
   revision: number
 }
+export interface DesignChangeHistory {
+  id: string
+  sessionId: string
+  revision: number
+  kind: "patch" | "agent" | "direct" | "canvas"
+  action: string
+  summary: string
+  diff: Record<string, unknown>
+  createdAt: number
+}
 export interface CanvasHead {
   source: CanvasSourceKind
   revision: number
@@ -229,6 +239,13 @@ export class DesignSessionStore {
         session_id TEXT NOT NULL, command_id TEXT NOT NULL, hash TEXT NOT NULL,
         revision INTEGER NOT NULL, PRIMARY KEY(session_id, command_id)
       );
+      CREATE TABLE IF NOT EXISTS design_change_history (
+        session_id TEXT NOT NULL, id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
+        kind TEXT NOT NULL, action TEXT NOT NULL, summary TEXT NOT NULL,
+        diff_json TEXT NOT NULL, created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS design_change_history_order
+        ON design_change_history(session_id, created_at DESC);
     `)
     runSchemaMigration(db, "design-session-settings-v1", () => {
       db.run(`ALTER TABLE design_sessions ADD COLUMN settings_json TEXT NOT NULL DEFAULT '{}';
@@ -926,7 +943,8 @@ export class DesignSessionStore {
     editReceipt?: DesignEditReceipt,
     canvasCommit?: CanvasCommit,
     trustedOrigin?: DesignRequirementOrigin,
-    route?: Pick<DesignGroupRoute, "routePath" | "pageRole" | "sourceEntryPath">
+    route?: Pick<DesignGroupRoute, "routePath" | "pageRole" | "sourceEntryPath">,
+    changeHistory?: DesignChangeHistory
   ): ReturnType<typeof placement> {
     const { messages, ...state } = snapshot.state
     this.db.run("BEGIN IMMEDIATE")
@@ -1086,6 +1104,25 @@ export class DesignSessionStore {
         snapshot.id,
         messages.length
       ])
+      if (changeHistory) {
+        this.db.run(
+          "INSERT OR REPLACE INTO design_change_history VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          [
+            snapshot.id,
+            changeHistory.id,
+            changeHistory.revision,
+            changeHistory.kind,
+            changeHistory.action,
+            changeHistory.summary.slice(0, 1_000),
+            JSON.stringify(changeHistory.diff),
+            changeHistory.createdAt
+          ]
+        )
+        this.db.run(
+          "DELETE FROM design_change_history WHERE session_id=? AND id NOT IN (SELECT id FROM design_change_history WHERE session_id=? ORDER BY created_at DESC LIMIT 50)",
+          [snapshot.id, snapshot.id]
+        )
+      }
       if (events.length)
         this.db.run("INSERT INTO design_session_events VALUES (?, ?, ?)", [
           snapshot.id,
@@ -1143,6 +1180,29 @@ export class DesignSessionStore {
       try {
         const value = JSON.parse(String(row.payload))
         return value && typeof value === "object" ? [value as DesignPatchJournal] : []
+      } catch {
+        return []
+      }
+    })
+  }
+
+  listChangeHistory(id: string, limit = 50): DesignChangeHistory[] {
+    const boundedLimit = Math.max(1, Math.min(50, Math.trunc(limit || 50)))
+    return this.rows(
+      "SELECT * FROM design_change_history WHERE session_id=? ORDER BY created_at DESC LIMIT ?",
+      [id, boundedLimit]
+    ).flatMap((row) => {
+      try {
+        return [{
+          id: String(row.id),
+          sessionId: String(row.session_id),
+          revision: Number(row.revision),
+          kind: String(row.kind) as DesignChangeHistory["kind"],
+          action: String(row.action),
+          summary: String(row.summary),
+          diff: JSON.parse(String(row.diff_json)) as Record<string, unknown>,
+          createdAt: Number(row.created_at)
+        }]
       } catch {
         return []
       }
@@ -1267,6 +1327,7 @@ export class DesignSessionStore {
         "design_patch_journal",
         "design_artifact_outbox",
         "design_edit_receipts",
+        "design_change_history",
         "design_canvas_head",
         "design_canvas_history",
         "design_canvas_receipts"

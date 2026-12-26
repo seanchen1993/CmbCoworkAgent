@@ -251,6 +251,7 @@ import {
   readDesignPatchStream
 } from "../services/design/patch-executor"
 import { DesignPatchScopeError, DesignPatchTargetError } from "../services/design/patch-context"
+import { buildReadOnlyHtmlEvidence } from "../services/design/read-only-context"
 import { decorateDesignNodes } from "../../shared/design-node-ids"
 import { installDesignEditDataRuntime } from "../../shared/design-edit-data"
 import type { DesignPatchMetrics } from "../../shared/design-patch"
@@ -3241,26 +3242,31 @@ export function registerDesignHandlers(
         if (!selected) throw new Error("未配置设计模型")
         activeSessions.set(runId, controller)
         try {
+          emit({ type: "model_activity", activity: { scope: `${runId}:answer:evidence`, label: "整理页面证据" } })
           const model = getModelInstance(
             { ...selected, maxOutputTokens: Math.min(selected.maxOutputTokens ?? 4096, 4096) },
             buildDesignModelRetryHooks((data) => emit(data as DesignRunEvent))
           )
           const patches = sessionStore.listAppliedPatches(snapshot.id, 20)
+          const changes = sessionStore.listChangeHistory(snapshot.id, 50)
           const patchSummary = [
             snapshot.state.appliedPatch
               ? `- 当前补丁：修订 ${snapshot.state.appliedPatch.revision}，${snapshot.state.appliedPatch.summary}`
               : "- 当前补丁：无",
             ...patches.map((patch) =>
               `- 修订 ${patch.patch.revision}：${patch.patch.summary}，涉及 ${patch.patch.targetIds.length} 个目标`
-            )
+            ),
+            ...changes.map((change) => `- ${change.kind} 修订 ${change.revision}：${change.summary}`)
           ].slice(0, 21)
           const recentMessages = snapshot.state.messages
             .slice(-8)
             .map((message) => `${message.role === "user" ? "用户" : "助手"}：${message.content.slice(0, 1200)}`)
             .join("\n")
-          const currentHtml = (snapshot.state.html || "").slice(0, 24000)
+          const htmlEvidence = buildReadOnlyHtmlEvidence(snapshot.state.html || "", request.prompt)
           const canvasEvidence = snapshot.state.canvas
-            ? JSON.stringify({
+            ? JSON.stringify(await canvasDocuments.readReadOnlySummary(snapshot.id, {
+              selection: undefined
+              }).catch(() => ({
                 canvas: snapshot.state.canvas,
                 run: snapshot.state.canvasRun
                   ? {
@@ -3268,23 +3274,94 @@ export function registerDesignHandlers(
                       completedSections: snapshot.state.canvasRun.completedSections,
                       latestRevision: snapshot.state.canvasRun.latestRevision
                     }
-                  : null
-              })
+                  : null,
+                selection: "unknown"
+              })))
             : "无"
+          const attachments = (request.attachments ?? snapshot.state.attachedFiles ?? []).slice(0, 12).map((file) =>
+            `- ${file.filename}${file.filePath ? ` path=${file.filePath}` : ""}\n${file.content.slice(0, 1200)}`
+          ).join("\n") || "无"
+          const requestAttachments = [
+            request.attachmentImageIds?.length ? `图片附件 ID：${request.attachmentImageIds.join(", ")}` : "",
+            request.imageData ? `当前截图已提供（${request.mimeType ?? "image"}，${request.imageData.length} 字符）` : "",
+            request.imageDataList?.length ? `图片数据 ${request.imageDataList.length} 张` : "",
+            request.canvasImages?.length ? `画布图片 ${request.canvasImages.length} 张` : ""
+          ].filter(Boolean).join("\n") || "无"
+          const annotations = request.readOnlyAnnotations
+            ? JSON.stringify(request.readOnlyAnnotations).slice(0, 8_000)
+            : JSON.stringify({ comments: snapshot.state.comments, drawStrokes: snapshot.state.drawStrokes, drawNotes: snapshot.state.drawNotes }).slice(0, 8_000)
+          let pageAssetEvidence: unknown = request.pageAssetNotes ?? {}
+          if (request.pageAssetIds?.length && snapshot.state.artifactPath) {
+            try {
+              const layout = resolveDesignLayout({
+                sessionId: snapshot.id,
+                workspacePath: snapshot.workspacePath,
+                artifactPath: snapshot.state.artifactPath,
+                artifactPackage: snapshot.state.artifactPackage
+              })
+              pageAssetEvidence = Array.from(
+                resolveDesignPageAssets(layout, request.pageAssetIds.slice(0, 8)).entries()
+              ).map(([assetId, metadata]) => ({
+                assetId,
+                ...metadata,
+                ...request.pageAssetNotes?.[assetId]
+              }))
+            } catch (error) {
+              console.warn("[Design] Read-only page asset evidence unavailable", error)
+            }
+          }
+          let resolvedReadOnlyImages: Array<{ base64: string; mimeType: string }> = []
+          if (request.attachmentImageIds?.length) {
+            try {
+              resolvedReadOnlyImages = await resolveDesignAttachmentImages(
+                snapshot.id,
+                undefined,
+                request.attachmentImageIds
+              )
+            } catch (error) {
+              console.warn("[Design] Read-only image evidence unavailable", error)
+            }
+          }
+          const referenceImages = [
+            ...(request.imageData && request.mimeType
+              ? [{ base64: request.imageData, mimeType: request.mimeType }]
+              : []),
+            ...(request.imageDataList ?? []),
+            ...resolvedReadOnlyImages
+          ].filter(
+            (image, index, all) =>
+              typeof image.base64 === "string" &&
+              image.base64.length > 0 &&
+              typeof image.mimeType === "string" &&
+              ["image/png", "image/jpeg", "image/webp"].includes(image.mimeType) &&
+              all.findIndex((candidate) => candidate.base64 === image.base64) === index
+          ).slice(0, 8)
           const evidence = [
             `[会话] ${snapshot.meta.title}`,
             `[产物] revision=${snapshot.state.artifactRevision ?? 0}; path=${snapshot.state.artifactPath ?? "未知"}; package=${snapshot.state.artifactPackage?.entryPath ?? "否"}`,
             `[画布] ${canvasEvidence}`,
             `[补丁历史]\n${patchSummary.join("\n")}`,
+            `[附件与页面资产]\n${attachments}\n本次请求上下文：${requestAttachments}\n页面资产：${JSON.stringify(pageAssetEvidence).slice(0, 4_000)}`,
+            `[批注与绘制]\n${annotations}`,
             `[最近对话]\n${recentMessages || "无"}`,
-            `[当前 HTML（最多 24000 字符，若截断请明确说明）]\n${currentHtml || "当前没有 HTML 产物，可能是画布会话。"}`
+            `[结构化 HTML 证据（约 32KB 上限）]\n${htmlEvidence.text}`
           ].join("\n\n")
           const messages = [
             new SystemMessage(DESIGN_READ_ONLY_SYSTEM_PROMPT),
-            new HumanMessage(`用户问题：${request.prompt}\n\n以下是只读证据。仅基于这些证据回答，不要修改页面。\n${evidence}`)
+            referenceImages.length && selected.inputModalities?.includes("image")
+              ? new HumanMessage({
+                  content: [
+                    { type: "text", text: `用户问题：${request.prompt}\n\n以下是只读证据。仅基于这些证据回答，不要修改页面。\n${evidence}` },
+                    ...referenceImages.map((image) =>
+                      createModelImageBlock(`data:${image.mimeType};base64,${image.base64}`)
+                    )
+                  ]
+                })
+              : new HumanMessage(`用户问题：${request.prompt}\n\n以下是只读证据。仅基于这些证据回答，不要修改页面。\n${evidence}`)
           ]
           capturePrompt(runId, DESIGN_READ_ONLY_SYSTEM_PROMPT)
           try {
+            emit({ type: "model_activity", activity: { scope: `${runId}:answer:analysis`, label: "分析问题" } })
             const stream = await model.stream(messages, { signal: controller.signal })
             let answer = ""
             for await (const chunk of stream) {
@@ -3297,6 +3374,7 @@ export function registerDesignHandlers(
               emit({ type: "cancelled" })
               return
             }
+            emit({ type: "model_activity", activity: { scope: `${runId}:answer:answer`, label: "生成回答", completed: true } })
             emit({ type: "done", answer: answer.trim() || "当前没有可确认的只读信息。" })
           } catch (error) {
             if (controller.signal.aborted) {
@@ -3822,10 +3900,12 @@ export function registerDesignHandlers(
               emit({ type: "cancelled" })
               return
             }
-            if (error instanceof DesignPatchProtocolError && request.intent !== "modify") {
+            if (error instanceof DesignPatchProtocolError && request.intent === "read_only") {
               await executeReadOnlyAnswer()
               return
             }
+            if (error instanceof DesignPatchProtocolError && request.intent === "ambiguous")
+              throw new Error("模型无法判断这是解释问题还是页面修改，请明确说明“只回答”或“修改页面”。")
             if (hasFrameTargets) throw error
             if (
               error instanceof DesignPatchProtocolError ||

@@ -598,6 +598,7 @@ export interface DesignCanvasApi<Session> {
   ): Promise<{ applied: boolean }>
   refresh(request: CanvasAttachment): Promise<void>
   flush(request: CanvasAttachment): Promise<void>
+  inspect(request: { sessionId: string; selection?: string[] }): Promise<unknown>
   detach(request: CanvasAttachment): Promise<void>
   getPreview(request: { sessionId: string; revision?: number }): Promise<Uint8Array | null>
   history(

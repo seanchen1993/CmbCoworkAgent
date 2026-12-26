@@ -181,6 +181,50 @@ export class CanvasDocumentService {
     return this.images.bytes(this.current(id).workspace, id, assetId)
   }
 
+  async readReadOnlySummary(id: string, options: { selection?: string[] } = {}) {
+    const { workspace, head } = this.current(id)
+    const document = await this.files.read(workspace, id, head.revision, head.sha256)
+    const graph = document.scene.graph as {
+      rootId?: string
+      nodes?: { entries?: Array<[string, Record<string, unknown>]> }
+    }
+    const entries = Array.isArray(graph.nodes?.entries) ? graph.nodes.entries : []
+    const selected = new Set(options.selection ?? [])
+    const nodes = entries.slice(0, 100).map(([id, node]) => ({
+      id,
+      name: typeof node.name === "string" ? node.name : id,
+      type: typeof node.type === "string" ? node.type : "unknown",
+      parentId: typeof node.parentId === "string" ? node.parentId : null,
+      text: typeof node.text === "string" ? node.text.slice(0, 240) : "",
+      x: typeof node.x === "number" ? node.x : 0,
+      y: typeof node.y === "number" ? node.y : 0,
+      width: typeof node.width === "number" ? node.width : 0,
+      height: typeof node.height === "number" ? node.height : 0,
+      selected: selected.has(id)
+    }))
+    const pages = entries
+      .filter(([, node]) => node.type === "CANVAS" || node.type === "PAGE")
+      .slice(0, 12)
+      .map(([id, node]) => ({ id, name: typeof node.name === "string" ? node.name : id }))
+    let textBytes = 0
+    const text = nodes.flatMap((node) => {
+      if (!node.text || textBytes >= 4_000) return []
+      const remaining = 4_000 - textBytes
+      const value = node.text.slice(0, remaining)
+      textBytes += value.length
+      return [{ id: node.id, text: value }]
+    })
+    return {
+      revision: head.revision,
+      pageId: document.scene.pageId || "unknown",
+      selection: options.selection?.slice(0, 50) ?? "unknown",
+      pages,
+      layers: nodes,
+      text,
+      truncated: entries.length > 100
+    }
+  }
+
   async replay(sessionId?: string) {
     await Promise.all(
       this.sessions
@@ -417,7 +461,8 @@ export class CanvasDocumentService {
       const { workspace, head } = this.current(id)
       const doc = await this.files.read(workspace, id, head.revision, head.sha256)
       const hydrated = await this.files.hydrate(workspace, doc)
-      return { head, json: JSON.stringify(hydrated.scene), images: hydrated.images }
+      const diagnostics = await this.files.readDiagnostics(workspace, id, head.revision)
+      return { head, json: JSON.stringify(hydrated.scene), images: hydrated.images, diagnostics }
     })
   }
 

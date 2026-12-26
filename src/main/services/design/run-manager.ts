@@ -62,6 +62,8 @@ import type {
   DesignPatchJournal,
   DesignEditReceipt
 } from "./session-store"
+import type { DesignChangeHistory } from "./session-store"
+import { summarizeHtmlChange } from "./html-change-summary"
 import type { DirectEditCandidate } from "./direct-edit"
 import {
   parseDesignEditCommand,
@@ -240,6 +242,7 @@ export class DesignRunManager {
           next.state.generationState = "interrupted"
           next.state.pendingApproval = null
           next.state.pendingUserInput = null
+          next.state.pendingUserInputs = []
           if (next.state.draftPreview) {
             next.state.draftPreview.status = "incomplete"
             next.state.draftPreview.phase = "sections"
@@ -284,6 +287,13 @@ export class DesignRunManager {
     }
     snapshot.state.draftPreview ??= null
     snapshot.state.pendingUserInput ??= null
+    snapshot.state.pendingUserInputs ??= snapshot.state.pendingUserInput
+      ? [snapshot.state.pendingUserInput]
+      : []
+    if (!snapshot.state.pendingUserInput && snapshot.state.pendingUserInputs.length)
+      snapshot.state.pendingUserInput = snapshot.state.pendingUserInputs[0]
+    snapshot.state.readOnlyTurns ??= []
+    snapshot.state.readOnlyTurns = snapshot.state.readOnlyTurns.slice(-6)
     if (snapshot.state.tweaks === undefined) {
       snapshot.state.tweaks =
         snapshot.state.artifactMetadata?.tweaks ??
@@ -1363,6 +1373,20 @@ export class DesignRunManager {
     return { request, recoveredDraft, resumeDraft }
   }
 
+  private injectReadOnlyContext(request: DesignRunRequest, snapshot: DesignSessionSnapshot): DesignRunRequest {
+    if (request.kind === "answer") return request
+    const turns = (snapshot.state.readOnlyTurns ?? []).slice(-6)
+    if (!turns.length) return request
+    const context = turns
+      .map((turn) => `用户：${turn.prompt.slice(0, 1_600)}\n只读回答：${turn.answer.slice(0, 1_800)}`)
+      .join("\n---\n")
+      .slice(0, 10_000)
+    return {
+      ...request,
+      prompt: `${request.prompt}\n\n[最近只读问答上下文]\n${context}\n[当前指令优先，以上内容仅用于理解用户引用的方案，不要重复执行旧指令]`
+    }
+  }
+
   start(
     request: DesignRunRequest,
     userInitiated = true,
@@ -1418,14 +1442,20 @@ export class DesignRunManager {
       next.state.selectedModelId = request.modelId ?? next.state.selectedModelId
     }
     const canvas = request.kind === "canvas"
-    const answer = request.kind === "answer"
+    let answer = request.kind === "answer"
     const canvasSession = next.meta.kind === "canvas"
     const canvasClarification =
       canvasSession && request.kind === "questions" && this.isUntouchedCanvas(next)
     if (canvasSession !== canvas && !canvasClarification && !answer)
       throw new Error("设计运行和会话类型不匹配")
+    if (answer && !canvasSession && !next.state.html.trim() && !next.state.draftPreview?.html.trim()) {
+      request = { ...request, kind: "questions", intent: undefined }
+      answer = false
+    }
     if (next.state.brief?.status === "pending" && request.kind !== "questions")
       throw new Error("请先确认需求或选择跳过澄清")
+    if (request.kind === "answer") request = { ...request, clearComposerOnStart: false }
+    if (request.kind !== "answer") request = this.injectReadOnlyContext(request, next)
     if (replaced) {
       const last = next.state.messages.at(-1)
       if (last) {
@@ -1551,7 +1581,7 @@ export class DesignRunManager {
       next.state.attachedCanvasImages = []
       next.state.attachedFiles = null
       next.state.codeContext = null
-      next.state.selectedSkill = null
+      if (request.skillPersistence !== "session") next.state.selectedSkill = null
     }
     if (submittedUserMessage) {
       const userMessage = clone(submittedUserMessage)
@@ -1751,6 +1781,22 @@ export class DesignRunManager {
     while (this.executingSessions.has(id)) await this.executingSessions.get(id)
   }
 
+  async waitForRunCompletion(
+    id: string,
+    runId: string,
+    signal?: AbortSignal,
+    timeoutMs = 30 * 60_000
+  ): Promise<DesignSessionSnapshot> {
+    const started = Date.now()
+    while (true) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("设计运行已取消", "AbortError")
+      const snapshot = this.get(id)
+      if (snapshot.activeRunId !== runId) return snapshot
+      if (Date.now() - started >= timeoutMs) throw new Error("Design 运行等待超时")
+      await new Promise((resolve) => setTimeout(resolve, 40))
+    }
+  }
+
   recordExternalEvent(sessionId: string, runId: string, event: DesignRunEvent): void {
     const run = this.active.get(sessionId)
     if (!run || run.id !== runId) return
@@ -1872,6 +1918,7 @@ export class DesignRunManager {
     next.state.liveOutput = null
     next.state.pendingApproval = null
     next.state.pendingUserInput = null
+    next.state.pendingUserInputs = []
     this.deps.cancelUserInputs?.(id, run.id, "设计运行记录保存失败，任务已停止")
     if (next.state.draftPreview) {
       next.state.draftPreview.status = "incomplete"
@@ -1902,6 +1949,7 @@ export class DesignRunManager {
     let terminal = false
     let continueGenerating = false
     let patchJournal: DesignPatchJournal | undefined
+    let changeHistory: DesignChangeHistory | undefined
     for (let event of events) {
       if (terminal) break
       if (event.type === "preview" && event.preview && run.request.kind !== "canvas") {
@@ -1969,10 +2017,22 @@ export class DesignRunManager {
         if (!event.event || state.pendingApproval?._orchestratorRequestId === event.event)
           state.pendingApproval = null
       } else if (event.type === "user_input_request") {
-        state.pendingUserInput = event.userInput ?? null
+      if (event.userInput) {
+        const queue = state.pendingUserInputs ?? []
+        if (!queue.some((item) => item.requestId === event.userInput!.requestId))
+          state.pendingUserInputs = [...queue, event.userInput!]
+        state.pendingUserInput = (state.pendingUserInputs ?? [])[0] ?? null
+      }
       } else if (event.type === "user_input_resolved" || event.type === "user_input_cancelled") {
-        if (!event.userInput || state.pendingUserInput?.requestId === event.userInput.requestId)
+        if (event.userInput) {
+          state.pendingUserInputs = (state.pendingUserInputs ?? []).filter(
+            (item) => item.requestId !== event.userInput!.requestId
+          )
+          state.pendingUserInput = state.pendingUserInputs[0] ?? null
+        } else {
+          state.pendingUserInputs = []
           state.pendingUserInput = null
+        }
       } else if (event.type === "done") {
         if (run.request.kind === "canvas") {
           const progress = state.canvasRun
@@ -2024,7 +2084,21 @@ export class DesignRunManager {
               { role: "user", content: run.request.cleanUserMsg },
               { role: "assistant", content: assistant.content }
             ]
+          state.pendingUserInputs = []
           state.pendingUserInput = null
+          if (assistant.content && run.request.kind === "answer") {
+            state.readOnlyTurns = [
+              ...(state.readOnlyTurns ?? []),
+              {
+                runId: run.id,
+                prompt: run.request.cleanUserMsg ?? run.request.prompt,
+                answer: assistant.content,
+                createdAt: Date.now(),
+                artifactRevision: state.artifactRevision ?? 0,
+                canvasRevision: state.canvas?.revision
+              }
+            ].slice(-6)
+          }
         } else {
           try {
             const variantIssue = designVariantPolicyIssue(event.html ?? "", !!state.singleVariant)
@@ -2100,6 +2174,16 @@ export class DesignRunManager {
             )
               throw new Error("页面还有未完成区块，已保留草稿")
             state.html = event.html
+            changeHistory = {
+              id: randomUUID(),
+              sessionId: next.id,
+              revision: (state.artifactRevision ?? 0) + 1,
+              kind: event.patchResult ? "patch" : "agent",
+              action: event.patchResult ? "apply" : "commit",
+              summary: event.patchResult?.patch.summary ?? "完整设计页面已更新",
+              diff: { ...summarizeHtmlChange(run.snapshot?.state.html ?? "", event.html) },
+              createdAt: Date.now()
+            }
             if (run.annotations) {
               state.annotationHistory = [...(state.annotationHistory ?? []), run.annotations]
             }
@@ -2209,6 +2293,7 @@ export class DesignRunManager {
       assistant.modelRetry = null
       state.pendingApproval = null
       next.activeRunId = null
+      next.state.pendingUserInputs = []
       next.state.pendingUserInput = null
       this.deps.cancelUserInputs?.(next.id, run.id, "设计运行已结束")
     }
@@ -2221,7 +2306,11 @@ export class DesignRunManager {
       terminal ? { id: run.id, status: state.generationState } : undefined,
       patchJournal,
       undefined,
-      next.id
+      next.id,
+      undefined,
+      undefined,
+      undefined,
+      changeHistory
     )
     if (terminal) {
       const status = state.generationState === "done" ? "completed" : state.generationState === "error" ? "failed" : state.generationState === "cancelled" ? "cancelled" : "interrupted"
@@ -2404,6 +2493,17 @@ export class DesignRunManager {
     if (journal.patch.mode === "reload") next.state.reloadKey++
     next.state.canUndoPatch = !undo || this.store.hasOtherPatch(id, "undo", journal.id)
     next.state.canRedoPatch = undo || this.store.hasOtherPatch(id, "redo", journal.id)
+    const assistantMessage = {
+      id: randomUUID(),
+      role: "assistant" as const,
+      content: next.state.appliedPatch.summary,
+      tags: ["patch-history"]
+    }
+    next.state.messages.push(assistantMessage)
+    next.state.apiHistory = [
+      ...(next.state.apiHistory ?? []),
+      { role: "assistant", content: next.state.appliedPatch.summary }
+    ]
     return this.commit(next, [{ type: "patch_history", operation }], undefined, undefined, {
       ...journal,
       action: operation
@@ -2933,7 +3033,8 @@ export class DesignRunManager {
     keepPinnedId?: string,
     canvasCommit?: CanvasCommit,
     trustedOrigin?: DesignRequirementOrigin,
-    route?: { routePath: string; pageRole: DesignPageRole; sourceEntryPath: string }
+    route?: { routePath: string; pageRole: DesignPageRole; sourceEntryPath: string },
+    changeHistory?: DesignChangeHistory
   ): DesignSessionSnapshot {
     const current = this.sessions.get(next.id)
     if (current && next.seq < current.seq) {
@@ -2989,7 +3090,8 @@ export class DesignRunManager {
       editReceipt,
       canvasCommit,
       trustedOrigin,
-      route
+      route,
+      changeHistory
     )
     Object.assign(next.meta, membership)
     this.committedInSession.add(next.id)

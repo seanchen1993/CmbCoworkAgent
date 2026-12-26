@@ -1,21 +1,31 @@
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
-import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
+import type {
+  CanvasImageRef,
+  CanvasRunProgress,
+  CanvasSessionMeta,
+  CanvasViewportState
+} from "../../../../shared/design-canvas"
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
-import type {
-  FileAttachment as BaseFileAttachment,
-  UserInputRequest
-} from "@/types"
+import type { FileAttachment as BaseFileAttachment, UserInputRequest } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
-import type { DesignDraftPreview, DesignGenerationMetrics } from "../../../../shared/design-progressive"
+import type {
+  DesignDraftPreview,
+  DesignGenerationMetrics
+} from "../../../../shared/design-progressive"
 import type { DesignLiveOutput } from "../../../../shared/design-live-output"
 import type { DesignTweaksState } from "../../../../shared/design-tweaks"
-import type { DesignAppliedPatch, DesignPatchMetrics, DesignPatchStatus } from "../../../../shared/design-patch"
+import type {
+  DesignAppliedPatch,
+  DesignPatchMetrics,
+  DesignPatchStatus
+} from "../../../../shared/design-patch"
 import type { DesignArtifactPackageRef } from "../../../../shared/design-package"
 import type { ModelInputModality } from "../../../../shared/model-catalog"
 import type { ModelRetryInfo } from "../../../../shared/model-retry-settings"
 import type { DesignSkillCapabilities } from "../../../../shared/design-skill-capabilities"
+import type { DesignReadOnlyTurn } from "../../../../shared/managed-design-session"
 
 export type FileAttachment = BaseFileAttachment & {
   /** A captured page kept as a per-message reference, rather than a generated design. */
@@ -451,6 +461,8 @@ export interface TabState {
   apiHistory: Array<{ role: "user" | "assistant"; content: string }>
   pendingApproval: DesignApprovalRequest | null
   pendingUserInput?: UserInputRequest | null
+  pendingUserInputs?: UserInputRequest[]
+  readOnlyTurns?: DesignReadOnlyTurn[]
 }
 
 export type { DesignGroupMeta, DesignGroupSummary } from "../../../../shared/managed-design-session"

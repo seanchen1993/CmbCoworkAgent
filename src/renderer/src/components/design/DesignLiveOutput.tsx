@@ -39,7 +39,7 @@ export function DesignLiveOutput({ output, questionCount }: { output: LiveOutput
   const toolName = output.toolName
   const toolLabel = toolName === "edit_file" ? "修改文件" : toolName && (getChineseLabel(toolName) ?? toolName)
   const toolProgress = output.canvasToolProgress
-  const phaseLabel = isQuestions && output.phase === "model" ? "正在生成问题" : labels[output.phase]
+  const phaseLabel = output.activityLabel ?? (isQuestions && output.phase === "model" ? "正在生成问题" : labels[output.phase])
   const heading = toolProgress?.stage === "generating"
     ? canvasToolPreparationLabels[toolName ?? ""] ?? `正在准备工具参数${toolLabel ? ` · ${toolLabel}` : ""}`
     : `${phaseLabel}${toolLabel ? ` · ${toolLabel}` : ""}`

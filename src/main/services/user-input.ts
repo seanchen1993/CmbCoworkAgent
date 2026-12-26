@@ -384,6 +384,14 @@ export function submitUserInputResponse(
   return true
 }
 
+export function submitUserInputResponseWithResult(
+  response: UserInputResponse,
+  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
+): { accepted: boolean; code?: string } {
+  const accepted = submitUserInputResponse(response, options)
+  return accepted ? { accepted: true } : { accepted: false, code: "request_rejected_or_expired" }
+}
+
 /** Only the additive Bot protocol is checked here; legacy single-choice callers retain their contract. */
 function validMultipleChoiceResponse(
   request: UserInputRequest,

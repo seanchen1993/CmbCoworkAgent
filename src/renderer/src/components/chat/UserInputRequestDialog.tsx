@@ -29,6 +29,8 @@ interface UserInputRequestDialogProps {
   useComposerForSingleAnswer?: boolean
   draft?: UserInputDraft | null
   onDraftChange?: (update: (draft: UserInputDraft) => UserInputDraft) => void
+  submitting?: boolean
+  submitError?: string | null
 }
 
 export interface UserInputRequestDialogLayout {
@@ -50,7 +52,9 @@ export function UserInputRequestDialog({
   presentation = "workbench",
   useComposerForSingleAnswer = false,
   draft,
-  onDraftChange
+  onDraftChange,
+  submitting = false,
+  submitError = null
 }: UserInputRequestDialogProps): React.JSX.Element | null {
   const dialogRef = useRef<HTMLDivElement>(null)
   const titleId = useId()
@@ -90,6 +94,14 @@ export function UserInputRequestDialog({
     setLocalDraft(emptyUserInputDraft(request?.requestId ?? ""))
     setCollapsed(false)
   }, [request?.requestId])
+
+  useEffect(() => {
+    if (!request || presentation === "bot") return
+    const node = dialogRef.current?.querySelector<HTMLElement>(
+      "button:not([aria-label*='折叠']):not([aria-label*='切换']), textarea, input"
+    )
+    node?.focus()
+  }, [request?.requestId, presentation])
 
   useEffect(() => {
     if (!request?.autoResolutionMs) {
@@ -299,10 +311,10 @@ export function UserInputRequestDialog({
     <div
       ref={dialogRef}
       className={cn(
-        "absolute z-30 flex items-stretch overflow-hidden rounded-[calc(1.5rem+1px)] border border-primary/25 bg-background shadow-[0_-12px_30px_rgba(15,23,42,0.08)] transition-[inset,min-height,max-height] duration-200",
+          "absolute z-30 flex max-h-[min(70vh,520px)] min-h-0 items-stretch overflow-hidden rounded-[calc(1.5rem+1px)] border border-primary/25 bg-background shadow-[0_-12px_30px_rgba(15,23,42,0.08)] transition-[inset,min-height,max-height] duration-200",
         collapsed
           ? "-inset-x-px -top-px bottom-12"
-          : "-inset-x-px bottom-12 min-h-[320px] max-h-[520px]"
+          : "-inset-x-px bottom-12"
       )}
     >
       <div
@@ -480,14 +492,15 @@ export function UserInputRequestDialog({
                 ))}
               </nav>
               <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" size="sm" onClick={handleIgnore}>
+                <Button type="button" variant="outline" size="sm" onClick={handleIgnore} disabled={submitting}>
                   跳过全部问题
                 </Button>
-                <Button type="button" size="sm" onClick={handleSubmit} disabled={!canSubmit}>
+                <Button type="button" size="sm" onClick={handleSubmit} disabled={!canSubmit || submitting}>
                   提交
                 </Button>
               </div>
             </div>
+            {submitError && <div role="alert" className="border-t border-destructive/30 px-4 py-2 text-xs text-destructive">{submitError}</div>}
           </>
         )}
       </div>

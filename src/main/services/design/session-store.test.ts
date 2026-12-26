@@ -38,6 +38,33 @@ function seed(): DesignSessionSnapshot {
 }
 
 describe("durable design storage", () => {
+  it("keeps bounded unified change history and removes it with the session", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      const snapshot = seed()
+      snapshot.activeRunId = null
+      snapshot.state.html = "<html><body>history</body></html>"
+      store.save(snapshot, [], undefined, undefined, undefined, undefined, undefined, undefined, undefined, {
+        id: "change-1",
+        sessionId: snapshot.id,
+        revision: 1,
+        kind: "agent",
+        action: "commit",
+        summary: "页面已更新",
+        diff: { changedSections: ["body"] },
+        createdAt: 1
+      })
+      expect(store.listChangeHistory(snapshot.id)).toMatchObject([
+        { id: "change-1", summary: "页面已更新", diff: { changedSections: ["body"] } }
+      ])
+      store.remove(snapshot.id)
+      expect(store.listChangeHistory(snapshot.id)).toEqual([])
+    } finally {
+      db.close()
+    }
+  })
+
   it("keeps a logical route across title/group changes and cleans it on dissolve/delete", () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     try {

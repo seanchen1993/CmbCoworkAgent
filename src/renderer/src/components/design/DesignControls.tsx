@@ -271,7 +271,8 @@ export function ContextPill({
   badge,
   statusColor,
   onRemove,
-  onClick
+  onClick,
+  removeLabel = "移除"
 }: {
   icon: string
   label: string
@@ -280,6 +281,7 @@ export function ContextPill({
   statusColor: string
   onRemove?: () => void
   onClick?: () => void
+  removeLabel?: string
 }) {
   return (
     <div
@@ -302,6 +304,8 @@ export function ContextPill({
       {badge && <span style={{ fontSize: 10 }}>{badge}</span>}
       {onRemove && (
         <button
+          aria-label={removeLabel}
+          title={removeLabel}
           onClick={(e) => {
             e.stopPropagation()
             onRemove()

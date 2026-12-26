@@ -5,7 +5,8 @@ import {
   getPendingUserInput,
   getPendingUserInputForThread,
   rebindDesignUserInputRequest,
-  submitUserInputResponse
+  submitUserInputResponse,
+  submitUserInputResponseWithResult
 } from "../services/user-input"
 
 export function isUserInputResponse(value: unknown): value is UserInputResponse {
@@ -58,6 +59,16 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
       return rebound ? getPendingUserInput(input.requestId) : null
     }
   )
+
+  ipcMain.handle("userInput:submit", (event, response: unknown) => {
+    const senderWindow = BrowserWindow.getAllWindows().find((win) => win.webContents.id === event.sender.id)
+    if (!senderWindow || !isUserInputResponse(response))
+      return { accepted: false, code: "invalid_request" }
+    return submitUserInputResponseWithResult(response, {
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      windowId: senderWindow.webContents.id
+    })
+  })
 
   ipcMain.on("userInput:ack", (event, ack: unknown) => {
     const senderWindow = BrowserWindow.getAllWindows().find(

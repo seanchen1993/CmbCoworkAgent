@@ -196,6 +196,7 @@ import {
   designVectorConstraint,
   firstDesignRunKind,
   normalizeDesignSkillReference,
+  shouldUseReadOnlyAnswer,
   type DesignRunRequest,
   type DesignRequirementWorkspace,
   type DesignOutputMode,
@@ -219,6 +220,7 @@ import { TweaksFloatingPanel } from "./TweaksFloatingPanel"
 import { DesignPreviewFrame } from "./DesignPreviewFrame"
 import { DesignGenerationWaiting } from "./DesignGenerationWaiting"
 import { DesignLiveOutput } from "./DesignLiveOutput"
+import { buildDesignAttachmentContext } from "./design-attachment-context"
 import { TweaksParameterPanel } from "./TweaksParameterPanel"
 import { useDesignTweaks } from "./use-design-tweaks"
 import { useDesignDirectEdit } from "./use-design-direct-edit"
@@ -1172,6 +1174,9 @@ export function DesignView({
       ? loadSessionById(currentSessionId).tabStates
       : { [SINGLE_DESIGN_TAB_ID]: draft?.state ?? makeTabState() }
   )
+  const [submittingDesignInput, setSubmittingDesignInput] = useState(false)
+  const [designInputSubmitError, setDesignInputSubmitError] = useState<string | null>(null)
+  const [userInputLayout, setUserInputLayout] = useState<{ height: number; top: number; bottom: number } | null>(null)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
   const [confirmingBrief, setConfirmingBrief] = useState<string | null>(null)
@@ -1516,6 +1521,7 @@ export function DesignView({
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
   const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
   const pendingDesignBindingRef = useRef<Record<string, NonNullable<TabState["pendingUserInput"]>["designBinding"]>>({})
+  const pendingDesignRebindRef = useRef(new Map<string, Promise<import("../../../../main/types").UserInputRequest | null>>())
   const artifactSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const artifactSaves = useRef(
     new Map<string, { save: PendingArtifactSave; promise: Promise<void> }>()
@@ -1527,16 +1533,22 @@ export function DesignView({
 
   const ts = tabStates[activeTabId] ?? makeTabState()
   useEffect(() => {
-    const request = ts.pendingUserInput
+    const request = ts.pendingUserInputs?.[0] ?? ts.pendingUserInput
     if (!request?.designBinding || !currentSessionId) return
-    void window.api.userInput
+    const pending = window.api.userInput
       .rebindDesignRequest(request.requestId, request.designBinding.sessionId, request.designBinding.runId)
       .then((rebound) => {
         if (rebound?.designBinding)
           pendingDesignBindingRef.current[request.requestId] = rebound.designBinding
+        return rebound
       })
-      .catch(() => undefined)
-  }, [currentSessionId, ts.pendingUserInput?.requestId])
+      .catch(() => null)
+    pendingDesignRebindRef.current.set(request.requestId, pending)
+    void pending.finally(() => {
+      if (pendingDesignRebindRef.current.get(request.requestId) === pending)
+        pendingDesignRebindRef.current.delete(request.requestId)
+    })
+  }, [currentSessionId, ts.pendingUserInputs?.[0]?.requestId, ts.pendingUserInput?.requestId])
   const createDesignSystemId =
     target.kind === "group"
       ? (group?.defaultDesignSystemId ?? null)
@@ -3988,7 +4000,7 @@ export function DesignView({
                 ...origin.composerRequest.submittedUserMessage,
                 id: requestId
               },
-              clearComposerOnStart: true
+              clearComposerOnStart: request.kind === "answer" ? false : true
             })
           },
           () => origin.isCurrent() && !attachmentLoadingRef.current
@@ -5282,16 +5294,36 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
         return
       }
-      if (classifyDesignConversationIntent(prompt) === "read_only") {
+      if (shouldUseReadOnlyAnswer(prompt, draft)) {
         pendingSendRef.current = submission
         try {
+          await getDesignSessionClient().flushCanvas()
+          if (!isCurrent()) return
           await startManagedRun(
             {
               kind: "answer",
               intent: "read_only",
               prompt,
               cleanUserMsg: prompt,
-              modelId
+              modelId,
+              attachmentImageIds: designAttachmentImageIds(draft.attachedFiles),
+              attachments: draft.attachedFiles ?? undefined,
+              imageData: draft.attachedImage?.base64,
+              mimeType: draft.attachedImage?.mimeType,
+            imageDataList: draft.attachedImage
+              ? [{ base64: draft.attachedImage.base64, mimeType: draft.attachedImage.mimeType }]
+              : undefined,
+              pageAssetIds: draft.attachedPageAssets?.map((asset) => asset.assetId),
+              pageAssetNotes: Object.fromEntries(
+                (draft.attachedPageAssets ?? []).map((asset) => [asset.assetId, { role: asset.role, note: asset.note }])
+              ),
+              canvasImages: draft.attachedCanvasImages,
+              readOnlyAnnotations: {
+                comments: draft.comments,
+                drawStrokes: draft.drawStrokes,
+                drawNotes: draft.drawNotes,
+                drawElementHints: draft.drawElementHints
+              }
             },
             {
               ...origin,
@@ -5574,16 +5606,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             )
           })()
         : ""
-      const inlineFilesSuffix =
-        effectiveAttachedFiles && effectiveAttachedFiles.length > 0
-          ? "\n\n---\n[Attached files — " +
-            effectiveAttachedFiles.length +
-            " file(s)]\n" +
-            effectiveAttachedFiles
-              .filter((f) => f.content.trim().length > 0)
-              .map((f) => `### ${f.filename}${f.truncated ? " (truncated)" : ""}\n${f.content}`)
-              .join("\n\n")
-          : ""
+      const attachmentContext = buildDesignAttachmentContext(effectiveAttachedFiles ?? [], syncedContext)
+      const inlineFilesSuffix = attachmentContext.inline ? `\n\n---\n${attachmentContext.inline}` : ""
       const creationContext = !hasDesignProgress
         ? buildDesignCreationContext(stateBeforeSend?.creationSelection)
         : ""
@@ -5593,7 +5617,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         workspaceFilesSuffix +
         workspaceFileSummarySuffix +
         (useSkillContext ? "" : inlineCodeSuffix) +
-        (useSkillContext ? "" : inlineFilesSuffix)
+        inlineFilesSuffix
       const runOrigin: DesignRunOrigin = {
         ...origin,
         isCurrent,
@@ -5616,22 +5640,39 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           )
         : undefined
 
-      const conversationIntent = classifyDesignConversationIntent(prompt)
-      if (conversationIntent === "read_only" && (hasExistingDesign || Boolean(stateBeforeSend?.canvas))) {
+      if (shouldUseReadOnlyAnswer(prompt, stateBeforeSend)) {
         await startManagedRun(
           {
             kind: "answer",
             intent: "read_only",
             prompt,
             cleanUserMsg: prompt,
-            modelId: selectedModelId
+            modelId: selectedModelId,
+            attachmentImageIds: designAttachmentImageIds(effectiveVisualAttachments),
+            attachments: effectiveAttachedFiles ?? undefined,
+            imageData: effectiveAttachedImage?.base64,
+            mimeType: effectiveAttachedImage?.mimeType,
+            imageDataList: effectiveAttachedImage
+              ? [{ base64: effectiveAttachedImage.base64, mimeType: effectiveAttachedImage.mimeType }]
+              : undefined,
+            pageAssetIds: pageAssets.map((asset) => asset.assetId),
+            pageAssetNotes: Object.fromEntries(pageAssets.map((asset) => [asset.assetId, { role: asset.role, note: asset.note }])),
+            canvasImages: stateBeforeSend?.attachedCanvasImages,
+            readOnlyAnnotations: {
+              comments: stateBeforeSend?.comments,
+              drawStrokes: stateBeforeSend?.drawStrokes,
+              drawNotes: stateBeforeSend?.drawNotes,
+              drawElementHints: stateBeforeSend?.drawElementHints
+            }
           },
           runOrigin
         )
       } else if (firstTurn) {
         const kind = firstDesignRunKind(stateBeforeSend.outputMode ?? "html", prompt, {
           image: Boolean(effectiveAttachedImage || effectiveVisualAttachments.length),
-          skill: selectedSkill
+          skill: selectedSkill,
+          hasExistingDesign: hasExistingDesign,
+          briefPending: stateBeforeSend?.brief?.status === "pending"
         })
         await startManagedRun(
           {
@@ -5958,14 +5999,26 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   )
 
   const submitDesignUserInput = useCallback(
-    (response: import("../../../../main/types").UserInputResponse) => {
-      const request = tabStatesRef.current[activeTabId]?.pendingUserInput
+    async (response: import("../../../../main/types").UserInputResponse) => {
+      const current = tabStatesRef.current[activeTabId]
+      const request = current?.pendingUserInputs?.find((item) => item.requestId === response.requestId) ?? current?.pendingUserInput
       if (!request || request.requestId !== response.requestId) return
-      const binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
-      window.api.userInput.sendResponse({
-        ...response,
-        ...(binding ? { designBinding: binding } : {})
-      })
+      setSubmittingDesignInput(true)
+      setDesignInputSubmitError(null)
+      try {
+        const rebind = pendingDesignRebindRef.current.get(request.requestId)
+        if (rebind) await rebind
+        const binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
+        const result = await window.api.userInput.submitResponse({
+          ...response,
+          ...(binding ? { designBinding: binding } : {})
+        })
+        if (!result.accepted) throw new Error("输入请求已失效，请重新等待技能提问")
+      } catch (error) {
+        setDesignInputSubmitError(error instanceof Error ? error.message : String(error))
+      } finally {
+        setSubmittingDesignInput(false)
+      }
     },
     [activeTabId]
   )
@@ -5989,14 +6042,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isAsking = ts.generationState === "asking"
   const isConfirmingBrief = confirmingBrief === currentSessionId && currentSessionId !== null
   const isBlocked =
-    isGenerating || Boolean(ts.pendingUserInput) || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
+    isGenerating || Boolean(ts.pendingUserInputs?.length || ts.pendingUserInput) || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
   const firstTurn = needsDesignBrief(ts)
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
   const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading &&
-    !designFileJobs.hasUnresolved() && !creating && !ts.pendingUserInput
+    !designFileJobs.hasUnresolved() && !creating && !(ts.pendingUserInputs?.length || ts.pendingUserInput)
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -7272,6 +7325,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       : undefined
                 }
                 statusColor="var(--status-info)"
+                title="会话技能，点击 × 可取消并在后续回合重新选择"
+                removeLabel="取消会话技能"
                 onRemove={() => updateTs(activeTabId, { selectedSkill: null })}
               />
             )}
@@ -8058,7 +8113,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 <div
                   ref={messageListRef}
                   className="design-conversation-messages"
-                  style={S.messageList}
+                  style={{ ...S.messageList, paddingBottom: userInputLayout ? userInputLayout.height + 24 : undefined }}
                 >
                   {ts.messages.map((msg, i) => (
                     <MessageBubble
@@ -8087,8 +8142,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               )}
             </div>
             <UserInputRequestDialog
-              request={ts.pendingUserInput ?? null}
+              request={ts.pendingUserInputs?.[0] ?? ts.pendingUserInput ?? null}
               onSubmit={submitDesignUserInput}
+              submitting={submittingDesignInput}
+              submitError={designInputSubmitError}
+              onLayoutChange={setUserInputLayout}
             />
 
             {/* Bottom Input */}

@@ -42,6 +42,34 @@ describe("canvas durable revisions", () => {
     id = (await service.create({ requestId: "unit", workspace })).id
   })
 
+  it("returns bounded read-only layer evidence and marks unavailable selection as unknown", async () => {
+    const entries = Array.from({ length: 120 }, (_, index) => [
+      `layer-${index}`,
+      {
+        id: `layer-${index}`,
+        name: `Layer ${index}`,
+        type: index < 12 ? "PAGE" : "TEXT",
+        text: "文本".repeat(200),
+        x: index,
+        y: index,
+        width: 100,
+        height: 40
+      }
+    ])
+    const scene = JSON.stringify({
+      ...EMPTY_CANVAS_SCENE,
+      revision: 1,
+      graph: { nodes: { entries } }
+    })
+    await service.commitCandidate(id, "read-only-summary", 0, scene)
+
+    const summary = await service.readReadOnlySummary(id)
+    expect(summary.selection).toBe("unknown")
+    expect(summary.pages).toHaveLength(12)
+    expect(summary.layers).toHaveLength(100)
+    expect(summary.text.reduce((size, item) => size + item.text.length, 0)).toBeLessThanOrEqual(4_000)
+  })
+
   it("creates a grouped blank revision once and checks immutable replay options after a move and restart", async () => {
     const group = manager.createGroup({ title: "Canvas" })
     const options = { workspace, requestId: "grouped", groupId: group.id, preferredModelId: "custom:one",

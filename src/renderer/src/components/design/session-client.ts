@@ -138,6 +138,11 @@ export class DesignSessionClient {
       throw new Error("画布已切换，无法确认编辑已保存")
   }
 
+  async inspectCanvas(sessionId: string, selection?: string[]): Promise<unknown> {
+    await this.flushCanvas(sessionId)
+    return window.api.design.canvas.inspect({ sessionId, selection })
+  }
+
   connect(): void {
     if (this.connected) return
     this.connected = true

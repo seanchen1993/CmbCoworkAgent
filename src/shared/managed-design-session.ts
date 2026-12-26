@@ -121,12 +121,37 @@ export function designVectorConstraint(
 }
 
 export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas" | "answer"
+
+export interface DesignReadOnlyAnnotations {
+  comments?: Array<{
+    id?: string
+    text: string
+    anchor?: unknown
+    pageX?: number
+    pageY?: number
+  }>
+  drawStrokes?: Array<{ id?: string; points: Array<{ x: number; y: number }>; anchor?: unknown }>
+  drawNotes?: Array<{ id?: string; text: string; anchor?: unknown; pageX?: number; pageY?: number }>
+  drawElementHints?: Array<{ strokeId: string; elements: string[] }>
+}
+
+export interface DesignReadOnlyTurn {
+  runId: string
+  prompt: string
+  answer: string
+  createdAt: number
+  artifactRevision: number
+  canvasRevision?: number
+}
+
 export interface DesignRunRequest {
   expectedWorkspaceRevision?: number
   requestId: string
   designSessionId: string
   kind: DesignRunKind
   intent?: DesignConversationIntent
+  skillPersistence?: "session" | "one_shot"
+  readOnlyAnnotations?: DesignReadOnlyAnnotations
   prompt: string
   canvasScenario?: CanvasScenario
   canvasPlanningProfile?: CanvasPlanningProfile
@@ -626,16 +651,40 @@ export function normalizeDesignSkillReference(
     normalizedCapabilities = undefined
   }
   return source === "template"
-    ? { name, path, source, ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}) }
+    ? {
+        name,
+        path,
+        source,
+        ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {})
+      }
     : { name, path, ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}) }
+}
+
+export function shouldUseReadOnlyAnswer(
+  prompt: string,
+  state: Pick<TabState, "html" | "draftPreview" | "canvas" | "brief"> | undefined
+): boolean {
+  if (!state || state.brief?.status === "pending") return false
+  if (!state.html?.trim() && !state.draftPreview?.html?.trim() && !(state.canvas && state.canvas.revision > 0)) return false
+  return classifyDesignConversationIntent(prompt) === "read_only"
 }
 
 export function firstDesignRunKind(
   mode: DesignOutputMode,
   prompt: string,
-  options: { image?: boolean; skill?: DesignSkillReference | null } = {}
+  options: {
+    image?: boolean
+    skill?: DesignSkillReference | null
+    hasExistingDesign?: boolean
+    briefPending?: boolean
+  } = {}
 ): "questions" | "canvas" | "image" | "agent" {
   const { image, skill } = options
+  if (
+    options.briefPending ||
+    (!options.hasExistingDesign && classifyDesignConversationIntent(prompt) === "read_only")
+  )
+    return "questions"
   if (skill?.capabilities?.artifactMode === "group-package") return "questions"
   if (skill && skill.source !== "template") return "agent"
   if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
@@ -1104,6 +1153,8 @@ export function createDesignState(): TabState {
     variationPanelPosition: null,
     apiHistory: [],
     pendingApproval: null,
-    pendingUserInput: null
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: []
   }
 }

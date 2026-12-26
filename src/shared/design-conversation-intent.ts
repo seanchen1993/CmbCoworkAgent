@@ -34,15 +34,30 @@ function hasEditImperativeAfterProhibition(text: string): boolean {
   })
 }
 
+export function isDesignContinuationEdit(prompt: string): boolean {
+  const text = typeof prompt === "string" ? prompt.trim() : ""
+  if (!text) return false
+  const continuation =
+    /(?:按你(?:刚才|刚刚)?说的|按(?:刚才|刚刚)的?方案|就按方案\s*[一二三四五\d]+|按第\s*[一二三四五\d]+\s*个?方案|according to (?:your )?(?:previous )?suggestion|apply (?:option|方案)\s*[1-9])/i.test(
+      text
+    )
+  const edit =
+    /(?:改|调整|修改|编辑|实现|应用|采用|替换|更新|change|edit|apply|update|modify)/i.test(text)
+  return continuation && edit
+}
+
 export function classifyDesignConversationIntent(prompt: string): DesignConversationIntent {
   const text = typeof prompt === "string" ? prompt.trim() : ""
   if (!text) return "ambiguous"
+  if (isDesignContinuationEdit(text)) return "modify"
   const hasNoEditProhibition = NO_EDIT_PROHIBITION_PATTERNS.some((pattern) => pattern.test(text))
-  if (hasNoEditProhibition)
-    return hasEditImperativeAfterProhibition(text) ? "modify" : "read_only"
+  if (hasNoEditProhibition) return hasEditImperativeAfterProhibition(text) ? "modify" : "read_only"
   if (READ_ONLY_PATTERNS.some((pattern) => pattern.test(text))) return "read_only"
   if (POSITIVE_EDIT_PATTERNS.some((pattern) => pattern.test(text))) return "modify"
-  if (/[?？]/.test(text) && /(?:什么|哪些|哪里|为什么|为何|多少|是否|怎么|what|why|where|which|how|how much)/i.test(text))
+  if (
+    /[?？]/.test(text) &&
+    /(?:什么|哪些|哪里|为什么|为何|多少|是否|怎么|what|why|where|which|how|how much)/i.test(text)
+  )
     return "read_only"
   return "ambiguous"
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { classifyDesignConversationIntent } from "./design-conversation-intent"
+import { classifyDesignConversationIntent, isDesignContinuationEdit } from "./design-conversation-intent"
 
 describe("classifyDesignConversationIntent", () => {
   it("routes change summaries and measurements to read-only", () => {
@@ -27,5 +27,11 @@ describe("classifyDesignConversationIntent", () => {
 
   it("keeps ordinary unclear messages ambiguous", () => {
     expect(classifyDesignConversationIntent("继续看看")).toBe("ambiguous")
+  })
+
+  it("recognizes references to the preceding read-only answer as edits", () => {
+    expect(isDesignContinuationEdit("按你刚才说的改")).toBe(true)
+    expect(classifyDesignConversationIntent("就按方案 2 改")).toBe("modify")
+    expect(classifyDesignConversationIntent("按方案 2")).toBe("ambiguous")
   })
 })

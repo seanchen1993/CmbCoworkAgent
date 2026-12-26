@@ -174,8 +174,8 @@ try {
   await upload.click()
   assert.equal((await events()).at(-1)?.kind, "file")
   await trigger.click()
-  await menu.getByRole("menuitem", { name: "导入 Figma .fig" }).waitFor()
-  await menu.getByRole("menuitem", { name: "导入 Pixso 到新画布" }).waitFor()
+  assert.equal(await menu.getByRole("menuitem", { name: "导入 Figma .fig" }).count(), 0)
+  assert.equal(await menu.getByRole("menuitem", { name: "导入 Pixso 到新画布" }).count(), 0)
   assert.equal(
     await menu.getByRole("menuitem", { name: /关联代码|关联页面模板|页面图片/ }).count(),
     0
@@ -189,6 +189,7 @@ try {
     () => Reflect.get(window, "uploadEvents").at(-1).kind === "canvas-image"
   )
   await page.getByRole("button", { name: "切换禁用", exact: true }).click()
+  await page.getByRole("button", { name: "切换格式", exact: true }).click()
   await trigger.click()
   assert.equal(
     await menu

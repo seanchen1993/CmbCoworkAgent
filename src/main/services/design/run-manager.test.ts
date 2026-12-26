@@ -5,6 +5,7 @@ import {
   createDesignState,
   firstDesignRunKind,
   normalizeDesignSkillReference,
+  shouldUseReadOnlyAnswer,
   type DesignBrief,
   type DesignRunEvent,
   type DesignRunRequest,
@@ -85,6 +86,19 @@ describe("background design conversations", () => {
     expect(firstDesignRunKind(mode, "直接生成截图页面", { image: true })).toBe(
       mode === "vector" ? "canvas" : "image"
     )
+    expect(firstDesignRunKind(mode, "页面现在是什么颜色？", { hasExistingDesign: false })).toBe("questions")
+    expect(firstDesignRunKind(mode, "直接生成", { briefPending: true, hasExistingDesign: true })).toBe("questions")
+  })
+
+  it("routes read-only answers only for a non-blank, non-pending artifact", () => {
+    const question = "页面现在是什么颜色？"
+    const pending = { id: "brief", revision: 0, prompt: "", userPrompt: "", status: "pending" as const }
+    const confirmed = { id: "brief", revision: 1, prompt: "", userPrompt: "", status: "confirmed" as const }
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: undefined, brief: undefined })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: { source: "blank", revision: 0 }, brief: confirmed })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: { source: "blank", revision: 1 }, brief: confirmed })).toBe(true)
+    expect(shouldUseReadOnlyAnswer(question, { html: "<html></html>", draftPreview: null, canvas: undefined, brief: pending })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "<html></html>", draftPreview: null, canvas: undefined, brief: confirmed })).toBe(true)
   })
 
   it("completes a read-only answer without finalizing or mutating the artifact", async () => {
@@ -108,6 +122,20 @@ describe("background design conversations", () => {
     expect(state.artifactRevision).toBe(beforeRevision)
     expect(state.lastCompletedRunId).toBeTruthy()
     expect(state.messages.at(-1)?.content).toBe("只读回答")
+  })
+
+  it("persists bounded read-only turns and injects them into the next edit", async () => {
+    const h = harness()
+    h.create()
+    h.manager.patch("ds_a", { html: "<p>current</p>", artifactRevision: 1, artifactPath: "/workspace/index.html" })
+    const answer = await h.start("ds_a", "answer-context", "answer")
+    answer({ type: "done", answer: "方案 2 是把按钮改成蓝色" })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.readOnlyTurns).toHaveLength(1)
+    const edit = await h.start("ds_a", "edit-context", "agent")
+    expect(h.execute).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining("方案 2 是把按钮改成蓝色") }), expect.any(String), expect.any(Function), expect.anything())
+    edit({ type: "error", error: "stop" })
+    await vi.advanceTimersByTimeAsync(100)
   })
 
   it("persists and clears a design-bound external user input request", async () => {

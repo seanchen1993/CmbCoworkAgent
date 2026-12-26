@@ -1275,6 +1275,12 @@ export function registerDesignCanvasHandlers(options: {
   ipcMain.handle(CANVAS_API.flush, (event, request) =>
     controller.flush(senderWindow(event, options.isOwner), request)
   )
+  ipcMain.handle(CANVAS_API.inspect, async (event, request: { sessionId: string; selection?: string[] }) => {
+    senderWindow(event, options.isOwner)
+    if (!options.canOpen(event.sender.id, request?.sessionId) && !options.canPreview?.(event.sender.id))
+      throw new Error("此窗口未打开设计画布")
+    return options.documents.readReadOnlySummary(request.sessionId, { selection: request.selection })
+  })
   ipcMain.handle(CANVAS_API.detach, (event, request) =>
     controller.detach(senderWindow(event, options.isOwner), request)
   )
