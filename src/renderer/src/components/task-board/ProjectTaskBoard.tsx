@@ -28,9 +28,10 @@ const TaskCreateDialog = lazy(() => import("./TaskCreateDialog").then(module => 
 const TaskDetailDrawer = lazy(() => import("./TaskDetailDrawer").then(module => ({ default: module.TaskDetailDrawer })))
 
 export function ProjectTaskBoard({
-  scope, projectId, client, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
+  scope, projectId, client, embedded = false, onOpenWorkThread, onOpenProjectChat, onRequestBindBot,
   preferences = EMPTY_BOARD_PREFERENCES, onPreferencesChange, deletedProject = false, hideViewSettings = false
 }: {
+  embedded?: boolean
   scope: BotBoardScope
   projectId?: string
   client: BotClient
@@ -185,8 +186,8 @@ export function ProjectTaskBoard({
 
   if (!board) return <p className="p-5 text-sm text-muted-foreground">当前 Bot 服务未提供任务看板。</p>
   return (
-    <section aria-label="任务看板" className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-      <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border px-4 py-3">
+    <section aria-label="任务看板" className={cn("flex min-h-0 min-w-0 flex-1 flex-col", !embedded && "bg-background")}>
+      <div className={cn("flex shrink-0 flex-wrap items-center gap-3 px-4 py-3", !embedded && "border-b border-border")}>
         <div className="relative min-w-32 flex-1 sm:max-w-60">
           <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
           <Input className="h-9 pl-8" aria-label="搜索任务" placeholder="搜索任务" value={search} maxLength={160}
@@ -196,7 +197,12 @@ export function ProjectTaskBoard({
           <Switch checked={hideChatOrigin} onCheckedChange={checked => update({ hideChatOrigin: checked })} />
           隐藏聊天交办
         </label>
-        {!hideViewSettings && (
+        {embedded ? (
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+            <Switch checked={showClosedColumns} onCheckedChange={checked => update({ showClosedColumns: checked })} />
+            显示已完成和已取消的任务
+          </label>
+        ) : !hideViewSettings && (
           <Popover>
             <PopoverTrigger asChild>
               <Button type="button" size="icon" variant="ghost" className="size-8 text-muted-foreground hover:text-foreground" aria-label="视图设置" title="视图设置">
@@ -215,7 +221,7 @@ export function ProjectTaskBoard({
             </PopoverContent>
           </Popover>
         )}
-        <Button className="ml-auto" size="sm" disabled={creation !== "ready"} onClick={() => setCreating(true)}>
+        <Button className="ml-auto" size="sm" variant={embedded ? "outline" : "default"} disabled={creation !== "ready"} onClick={() => setCreating(true)}>
           <Plus className="size-4" />新建任务
         </Button>
       </div>
@@ -233,7 +239,7 @@ export function ProjectTaskBoard({
         {error}<Button size="sm" variant="outline" onClick={query.refresh}>重试</Button>
       </div>}
       {!page && !error && <p role="status" className="px-4 pt-3 text-sm text-muted-foreground">正在读取任务…</p>}
-      <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 py-3">
+      <div className={cn("flex min-h-0 flex-1 gap-3 overflow-x-auto px-4 pb-3", !embedded && "pt-3")}>
         {columns.map(status => {
           const column = page?.[status]
           const items = hiddenDeletedIds.size
@@ -246,6 +252,7 @@ export function ProjectTaskBoard({
               className={cn(
                 "flex min-w-60 flex-1 flex-col rounded-xl border border-border bg-muted/30",
                 showClosedColumns && "min-w-56",
+                embedded && "min-w-[210px] bg-muted/50",
                 acceptsDrag && "border-primary bg-primary/5"
               )}
               onDragOver={acceptsDrag ? event => {
@@ -258,6 +265,10 @@ export function ProjectTaskBoard({
                 setDragged(null)
               } : undefined}>
               <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
+                {embedded && <span aria-hidden="true" className={cn("size-2 rounded-full", {
+                  todo: "bg-muted-foreground/60", in_progress: "bg-status-info", in_review: "bg-status-warning",
+                  blocked: "bg-destructive", done: "bg-status-nominal", cancelled: "bg-muted-foreground/60"
+                }[status])} />}
                 <h3 className="text-sm font-semibold">{BOARD_LABELS[status]}</h3>
                 {column && <span className="text-xs tabular-nums text-muted-foreground">{visible.length + aged.length}{column.nextCursor ? "+" : ""}</span>}
               </div>

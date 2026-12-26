@@ -82,8 +82,13 @@ export function ProjectBotConversation({
   // The same chat can be embedded between two other panels. Measure its available width.
   const [narrow, setNarrow] = useState(true)
   const [panelOpen, setPanelOpen] = useState<boolean>()
-  const closeTrigger = useRef<HTMLButtonElement>(null)
   const open = !documentOpen && !!panelOpen
+  // Presence can mount the button after the parent layout effect has run.
+  const closeTrigger = useCallback((button: HTMLButtonElement | null) => {
+    if (button && narrow && open && !document.activeElement?.closest(".bot-details")) {
+      button.focus({ preventScroll: true })
+    }
+  }, [narrow, open])
   useLayoutEffect(() => {
     const element = workspace.current!
     const resize = () => {
@@ -103,13 +108,11 @@ export function ProjectBotConversation({
   }, [view.detailOpen])
   const restoreFocus = useRef(false)
   useLayoutEffect(() => {
-    if (open && narrow && !document.activeElement?.closest(".bot-details")) {
-      closeTrigger.current?.focus({ preventScroll: true })
-    } else if (!open && restoreFocus.current) {
+    if (!open && restoreFocus.current) {
       trigger.current?.focus({ preventScroll: true })
       restoreFocus.current = false
     }
-  }, [open, narrow])
+  }, [open])
   const setOpen = (next: boolean) => {
     if (next) closeDocumentPanel()
     restoreFocus.current = !next

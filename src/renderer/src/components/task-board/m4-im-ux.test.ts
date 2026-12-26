@@ -131,12 +131,12 @@ it("UX-② mounts project chat in both tab surfaces and preserves the return tab
     initialBoard: { kind: "harness", projectId: config.projectId, tab: "chat",
       preferences: { search: "", hideChatOrigin: false, selectedWorkId: null } }, children: null
   }))
-  for (const label of ["特性列表", "任务看板", "对话", "项目对话内容"]) expect(tabs).toContain(label)
+  for (const label of ["特性列表", "任务看板", "项目助手", "项目对话内容", 'aria-label="项目对话说明"', 'data-project-chat-actions=""']) expect(tabs).toContain(label)
   expect(data.embedded).toHaveBeenCalledTimes(2)
   expect(data.embedded).toHaveBeenLastCalledWith(expect.objectContaining({
     embedded: true, destination: { kind: "project", projectId: config.projectId }
   }))
-  expect(data.embedded.mock.lastCall?.[0].projectActionsContainer).toBeUndefined()
+  expect(data.embedded.mock.lastCall?.[0].projectActionsContainer).toBeNull()
 })
 
 it("任务视图等待顶栏挂载时不重复显示会话标题，Bots 页面保留独立标题和操作", () => {

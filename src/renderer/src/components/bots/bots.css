@@ -5124,6 +5124,11 @@ button.bot-inline-mention:focus-visible {
 .bot-project-conversation {
   min-height: 0;
 }
+/* Embedded project panels sit below the window title bar. */
+.bot-project-conversation .bot-detail-actions {
+  -webkit-app-region: no-drag;
+  padding-right: 0;
+}
 .bot-project-conversation > .bots-conversation {
   container: project-chat / inline-size;
 }
