@@ -215,7 +215,7 @@ try {
   await button("展开设计侧栏").click()
   assert.equal((await side.boundingBox())?.width, 300)
   await input.fill("保留我的草稿")
-  await button("上传文件").click()
+  await button("添加附件").click()
   const file = draft.getByText("brief.md", { exact: true })
   await file.waitFor()
   await button("矢量图").click()
@@ -312,11 +312,14 @@ try {
     await button("新建分组").click()
     await page.getByLabel("名称", { exact: true }).fill(title)
     await button("保存").click()
-    await workspace.getByRole("heading", { name: title }).waitFor()
-    await workspace.getByText("分组中暂无设计").waitFor()
-    return side
+    const groupRow = side
       .locator("[data-design-group-id]")
       .filter({ has: page.getByTitle(title, { exact: true }) })
+    await groupRow.waitFor()
+    await groupRow.getByTitle(title, { exact: true }).click()
+    await workspace.getByRole("heading", { name: title }).waitFor()
+    await workspace.getByText("分组中暂无设计").waitFor()
+    return groupRow
   }
   const other = await createGroup("另一个分组")
   const parent = await createGroup("产品工作台")

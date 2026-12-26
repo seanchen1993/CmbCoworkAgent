@@ -2050,6 +2050,10 @@ try {
   console.log("PASS first-generation composer template association, cancellation, persistence, removal and package entry selection")
   await input.fill("直接生成一个测试页面")
   await page.getByRole("button", { name: "▶ 发送", exact: true }).click()
+  await page.waitForFunction(async () => {
+    const snapshot = await window.designRpc("open", "ds_browser")
+    return snapshot.state.generationState === "generating" && Boolean(snapshot.activeRunId)
+  })
   await page
     .getByRole("button", { name: "■ 停止", exact: true })
     .waitFor()
@@ -2593,8 +2597,15 @@ try {
   await page.getByRole("button", { name: "上传需求文件", exact: true }).click()
   await page.getByTestId("design-draft").getByText("requirement.md", { exact: true }).waitFor()
   await page.keyboard.press("Escape")
+  await page.getByRole("button", { name: "上传需求文件", exact: true }).waitFor({ state: "detached" })
   assert.equal(manager.list().length, originalCount, "draft configuration never persists a session")
   await input.fill("直接生成工作台")
+  await page.waitForFunction(() => {
+    const send = Array.from(document.querySelectorAll("button")).find(
+      (button) => button.textContent?.trim() === "▶ 发送"
+    ) as HTMLButtonElement | undefined
+    return Boolean(send && !send.disabled)
+  })
   await page.getByRole("button", { name: "▶ 发送", exact: true }).evaluate(button => {
     const send = button as HTMLButtonElement
     send.click()
