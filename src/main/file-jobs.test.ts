@@ -11,9 +11,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
 import { registerBotFileJobAdapter, registerFileJobs, type FileJobAdapter } from "./file-jobs"
 import { trackChatDocumentNavigation } from "./ipc/chat-attachment-window"
+import { readDesignAttachmentSource, releaseDesignAttachment } from "./services/design/design-attachment-store"
 
-const { select } = vi.hoisted(() => ({ select: vi.fn() }))
+const { select, parseDesignFile } = vi.hoisted(() => ({ select: vi.fn(), parseDesignFile: vi.fn() }))
 vi.mock("electron", () => ({ dialog: { showOpenDialog: select } }))
+vi.mock("./file-attachment-parser/client", () => ({
+  getFileAttachmentParserClient: () => ({ parse: parseDesignFile })
+}))
 
 const initial = { count: 0, bytes: 0, chars: 0, images: 0 }
 const scope = { kind: "bot", botId: "member" }
@@ -45,6 +49,10 @@ describe("file job IPC with native selection and workspace adapters", () => {
       filename: request.filename, content: new TextDecoder().decode(request.bytes), filePath: "",
       size: request.bytes.byteLength, truncated: false, mimeType: "text/plain"
     }))
+    parseDesignFile.mockReset().mockResolvedValue({
+      filename: "brief.txt", filePath: "", content: "design attachment", mimeType: "text/plain",
+      size: 17, truncated: false
+    })
     rollback.mockReset().mockResolvedValue(undefined)
     adapter = { receiptOwner: { threadId: "thread", workspacePath: root, incarnation: { token: "first", legacyCreatedAt: 0 } },
       assertCurrent() { if (!allowed) throw new Error("workspace changed") },
@@ -137,6 +145,34 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(matchFileJobHandoffs(legacy, "design-scope", [ticket], false)).toEqual(["design-image"])
     expect(matchFileJobHandoffs(legacy, "thread-scope", [ticket], false)).toEqual([])
     legacy.close()
+  })
+
+  it("keeps the Design job id on disk and rejects a document with zero text quota", async () => {
+    const previousHome = process.env.CMB_COWORK_AGENT_HOME
+    process.env.CMB_COWORK_AGENT_HOME = root
+    const designScope = { kind: "design" as const, designSessionId: "ds_file_job", workspacePath: null }
+    const bytes = new TextEncoder().encode("design attachment")
+    try {
+      const item = { attachmentId: "design-job-attachment", attempt: 1,
+        source: { kind: "bytes" as const, filename: "brief.txt", size: bytes.byteLength } }
+      const [ticket] = await call("reserve", designScope, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      const file = await call("run", ticket, bytes.buffer, 100) as { attachmentId?: string }
+      expect(file.attachmentId).toBe(item.attachmentId)
+      await expect(readDesignAttachmentSource({ kind: "design", id: designScope.designSessionId }, item.attachmentId))
+        .resolves.toEqual(Buffer.from(bytes))
+      await call("accept", ticket)
+      await releaseDesignAttachment({ kind: "design", id: designScope.designSessionId }, item.attachmentId)
+
+      const zero = { attachmentId: "design-zero-quota", attempt: 1,
+        source: { kind: "bytes" as const, filename: "brief.txt", size: bytes.byteLength } }
+      const [zeroTicket] = await call("reserve", designScope, [zero], initial) as FileJobTicket[]
+      await call("activate", zeroTicket)
+      await expect(call("run", zeroTicket, bytes.buffer, 0)).rejects.toThrow("附件正文额度已用尽")
+    } finally {
+      if (previousHome === undefined) delete process.env.CMB_COWORK_AGENT_HOME
+      else process.env.CMB_COWORK_AGENT_HOME = previousHome
+    }
   })
 
   it("limits retained preview memory and lifetime independently of admission", () => {

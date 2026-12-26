@@ -33,6 +33,7 @@ import {
 } from "../../../../shared/design-assets"
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { designPageAssetRequest } from "./session-client"
+import { getDesignSlashMode } from "@/lib/design-slash-picker"
 import {
   prepareDesignPreview,
   commitPreparedDesignPreview,
@@ -174,7 +175,7 @@ import {
 } from "@/lib/composer-file-jobs"
 import type { FileJobScope } from "../../../../shared/file-jobs"
 import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../../../shared/attachment-budget-policy"
-import { designAttachmentImageIds, hasVisualDesignAttachments, stripDesignVisualAttachments } from "@/lib/design-composer-attachments"
+import { designAttachmentImageIds, hasInFlightDesignAttachmentRows, hasUnresolvedDesignAttachmentRows, hasVisualDesignAttachments, matchesDesignAttachmentIdentity, stripDesignVisualAttachments } from "@/lib/design-composer-attachments"
 import { resolveDesignGroupRoute } from "../../../../shared/design-group-route"
 import { createStageMinusOneGate } from "../../../../shared/design-question-gates"
 import type { DesignGateCheckpoint } from "../../../../shared/design-gates"
@@ -1274,6 +1275,9 @@ export function DesignView({
     mode: DesignSystemLibraryMode
     id?: string | null
     sessionId?: string
+  const [skillsLoading, setSkillsLoading] = useState(false)
+  const [skillsError, setSkillsError] = useState<string | null>(null)
+  const [skillsLoaded, setSkillsLoaded] = useState(false)
   } | null>(null)
   const [marketOverlay, setMarketOverlay] = useState<{
     open: boolean
@@ -1800,7 +1804,8 @@ export function DesignView({
       tabId: string,
       patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>),
       meta?: Partial<SessionMeta>,
-      render = true
+      render = true,
+      throwOnPersistFailure = false
     ) => {
       const current = tabStatesRef.current[tabId] ?? makeTabState()
       const updates = typeof patch === "function" ? patch(current) : patch
@@ -1832,13 +1837,14 @@ export function DesignView({
       if (id) {
         const inputRevision =
           updates.inputValue === undefined ? null : unsavedInputRevisionRef.current
-        void getDesignSessionClient()
+        const persistence = getDesignSessionClient()
           .patch(id, updates, meta)
           .then(() => {
             if (inputRevision !== null && unsavedInputRevisionRef.current === inputRevision)
               unsavedInputRevisionRef.current = null
           })
-          .catch((error) => {
+        if (throwOnPersistFailure) return persistence
+        void persistence.catch((error) => {
             const message = (error instanceof Error ? error.message : String(error)).replace(
               /^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/,
               ""
@@ -1858,6 +1864,7 @@ export function DesignView({
   const designFileJobs = useComposerFileJobs({
     scope: designFileJobScope,
     key: currentSessionId ? `design:${currentSessionId}` : draft ? `design-draft:${draft.draftId}` : "design:none",
+      return Promise.resolve()
     context: () => ({ modelId: tabStatesRef.current[activeTabId]?.selectedModelId ?? undefined,
       userTextChars: tabStatesRef.current[activeTabId]?.inputValue.length ?? 0 }),
     budget: () => {
@@ -1876,7 +1883,16 @@ export function DesignView({
     },
     holds: ticket => (tabStatesRef.current[activeTabId]?.attachedFiles ?? []).some(file => fileJobId(file) === ticket.attachmentId),
     retract: (id) => updateTs(activeTabId, previous => ({ attachedFiles: (previous.attachedFiles ?? []).filter(file => fileJobId(file) !== id) })),
-    publish: (_file, insert) => updateTs(activeTabId, previous => ({ attachedFiles: insert(previous.attachedFiles ?? []) })),
+    publish: async (_file, insert) => {
+      await updateTs(
+        activeTabId,
+        previous => ({ attachedFiles: insert(previous.attachedFiles ?? []) }),
+        undefined,
+        true,
+        true
+      )
+    },
+    onError: (_id, error) => showToast(error.message),
     validate: (file) => {
       if (!file.filename || file.content.length > DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars)
         throw new Error(`附件正文超过 ${DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars.toLocaleString()} 字符上限`)
@@ -1906,7 +1922,9 @@ export function DesignView({
   })
 
   const commitArtifactSave = useCallback(
-    (save: PendingArtifactSave, apply = updateTs) => {
+    (save: PendingArtifactSave, apply: (tabId: string, patch: Partial<TabState> | ((prev: TabState) => Partial<TabState>)) => void = (tabId, patch) => {
+      void updateTs(tabId, patch)
+    }) => {
       const saves = artifactSaves.current
       const previous = saves.get(save.artifactId)
       const promise = (previous?.promise.catch(() => undefined) ?? Promise.resolve()).then(() =>
@@ -2083,15 +2101,17 @@ export function DesignView({
     try {
       const pluginSkillsPromise =
         typeof window.api.skills.listPlugins === "function"
-          ? window.api.skills.listPlugins().catch(() => [])
+          ? window.api.skills.listPlugins()
           : Promise.resolve([])
 
       const templatesPromise =
         typeof window.api.design.listTemplates === "function"
-          ? window.api.design.listTemplates().catch(() => [])
+          ? window.api.design.listTemplates()
           : Promise.resolve([])
       const [skills, pluginSkills, disabledList, templates] = await Promise.all([
         window.api.skills.list(),
+    setSkillsLoading(true)
+    setSkillsError(null)
         pluginSkillsPromise,
         window.api.skills.getDisabled(),
         templatesPromise
@@ -2125,8 +2145,12 @@ export function DesignView({
             .map((skill) => ({ ...skill, source: "skill" as const }))
         ].sort((a, b) => a.name.localeCompare(b.name, "zh-CN"))
       )
-    } catch {
-      setAllSkills([])
+      setSkillsLoaded(true)
+    } catch (error) {
+      setSkillsLoaded(true)
+      setSkillsError(error instanceof Error ? error.message : "技能列表加载失败")
+    } finally {
+      setSkillsLoading(false)
     }
   }, [])
 
@@ -4268,10 +4292,26 @@ export function DesignView({
     [activeTabId, showToast, updateTs]
   )
 
-  const handleDocAttach = useCallback(
-    async (requirement = false) => {
+  const queueDesignAttachments = useCallback(
+    async ({
+      inputs: directInputs,
+      requirement = false,
+      select
+    }: {
+      inputs?: ComposerFileInput[]
+      requirement?: boolean
+      select?: () => Promise<{
+        canceled: boolean
+        files: Array<{ filePath: string; grant: string }>
+        error?: string
+      }>
+    }): Promise<string[]> => {
       const sessionId = currentSessionIdRef.current
-      if (attachmentLoadingRef.current || pendingSendRef.current) return
+      if (attachmentLoadingRef.current || pendingSendRef.current) return []
+      if (isVectorCanvas && (!currentSessionId || readyCanvasSession !== currentSessionId)) {
+        showToast("请等待画布加载完成后再上传附件")
+        return []
+      }
       const opId = ++attachmentOpIdRef.current
       const isCurrent = () =>
         attachmentOpIdRef.current === opId && currentSessionIdRef.current === sessionId
@@ -4280,34 +4320,36 @@ export function DesignView({
       const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
       try {
         if (!designFileJobScope) throw new Error("设计草稿尚未就绪")
-        const result = await window.api.file.select(designFileJobScope)
-        if (!isCurrent() || result.canceled) return
-        if (result.error) showToast(result.error)
-        const inputs: ComposerFileInput[] = result.files.map((file) => ({
-          kind: "selected",
-          filePath: file.filePath,
-          grant: file.grant
-        }))
+        let inputs = directInputs
+        if (!inputs && select) {
+          const result = await select()
+          if (!isCurrent() || result.canceled) return []
+          if (result.error) throw new Error(result.error)
+          if (!result.files.length) throw new Error("未选择附件")
+          inputs = result.files.map((file) => ({ kind: "selected", filePath: file.filePath, grant: file.grant }))
+        }
+        if (!inputs?.length) throw new Error("未检测到附件")
+        if (requirement && inputs.length !== 1) throw new Error("参考需求一次只能上传一个文件")
         const addedJobIds = await designFileJobs.controller.add(inputs)
         if (requirement && isCurrent()) {
           const currentFiles = tabStatesRef.current[activeTabId]?.attachedFiles ?? []
           const attachment = addedJobIds
             .map(id => currentFiles.find(file => fileJobId(file) === id))
             .find(file => file && !file.image && !file.embeddedImages?.length)
-          if (attachment) {
-            updateDraft({ selection: null })
-            const selection = tabStatesRef.current[activeTabId]?.creationSelection ?? emptySelection()
-            updateTs(activeTabId, {
-              creationSelection: {
-                ...selection,
-                requirement: {
-                  ...emptySelection().requirement,
-                  mode: "upload",
-                  path: attachment.attachmentId ? null : attachment.filePath,
-                  attachment
-                }
+          if (!attachment) throw new Error("需求文件读取失败，请重试")
+          updateDraft({ selection: null })
+          const selection = tabStatesRef.current[activeTabId]?.creationSelection ?? emptySelection()
+          await updateTs(activeTabId, {
+            creationSelection: {
+              ...selection,
+              requirement: {
+                ...emptySelection().requirement,
+                mode: "upload",
+                path: attachment.attachmentId ? null : attachment.filePath,
+                attachment
               }
             })
+        if (!isCurrent()) return []
           }
         }
       } catch (error) {
@@ -4320,7 +4362,17 @@ export function DesignView({
         }
       }
     },
-    [activeTabId, designFileJobScope, designFileJobs.controller, updateDraft, updateTs, showToast]
+    [activeTabId, currentSessionId, designFileJobScope, designFileJobs.controller, isVectorCanvas,
+      readyCanvasSession, showToast, updateDraft, updateTs]
+  )
+
+  const handleDocAttach = useCallback(
+    (options: { requirement?: boolean } = {}) =>
+      void queueDesignAttachments({
+        requirement: options.requirement,
+        select: () => window.api.file.select(designFileJobScope!)
+      }),
+    [designFileJobScope, queueDesignAttachments]
   )
 
   const handleRetry = useCallback(async () => {
@@ -4329,8 +4381,10 @@ export function DesignView({
     if (attachmentLoadingRef.current) {
       showToast("正在读取附件，请稍候再重试")
       return
+        return addedJobIds
     }
     try {
+        return []
       if (!(await flushRunEditors(origin.isCurrent))) return
       await getDesignSessionClient().retry(origin.sessionId, uuid())
     } catch (error) {
@@ -4790,8 +4844,8 @@ ${commentLines}${variantNote}`
               const notePoint = resolvedNoteMap.get(note.id) ?? { x: note.pageX, y: note.pageY }
               const strokeId = pickStrokeIdForNotePoint(strokesInput, notePoint, null)
               return strokeId ? { ...note, strokeId } : { ...note, strokeId: undefined }
-            })
-          }
+            }
+          }, undefined, true, true)
         })
         void queryCanvasRpc<{
           anchor?: DesignElementAnchor
@@ -5203,6 +5257,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       origin.isCurrent() &&
       pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
+    if (designFileJobs.controller.hasUnresolved()) {
+      showToast("附件尚未处理完成，请重试或移除失败附件")
+      return
+    }
     const prompt = designComposerPrompt(draft)
     if (!prompt) return
     if (draft.canvas) {
@@ -5694,7 +5752,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     workspacePath,
     showToast,
     syncContextFilesToWorkspace,
-    buildCommentPrompt
+    buildCommentPrompt,
+    designFileJobs.controller
   ])
 
   // ── Continue (submit answers) ─────────────────────────────
@@ -5770,7 +5829,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   // ── Slash-command skill picker ────────────────────────────
   // Triggered when the input value is just "/" optionally followed by a filter word
   const slashMatch = inputValue.match(/^\/(\S*)$/)
-  const isSlashMode = !isVectorCanvas && ts.outputMode !== "vector" && !!slashMatch
+  const slashMode = getDesignSlashMode(inputValue, isVectorCanvas, ts.outputMode)
+  const isVectorSlashMode = slashMode === "vector"
+  const isSlashMode = slashMode === "html"
   const slashQuery = (slashMatch?.[1] ?? "").toLowerCase()
   const filteredSkills = isSlashMode
     ? allSkills.filter(
@@ -5825,11 +5886,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 : prev.selectedSkill
           }))
         }
-      } catch {
-        /* skill content optional */
+      } catch (error) {
+        showToast(error instanceof Error ? `技能内容读取失败：${error.message}` : "技能内容读取失败")
       }
     },
-    [activeTabId, updateTs, setInputValue]
+    [activeTabId, showToast, updateTs, setInputValue]
   )
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -5876,6 +5937,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       setTabStates(next)
       void getDesignSessionClient()
         .saveBriefAnswer({ sessionId: id, briefId: state.brief?.id, questionId, value })
+    if (isVectorSlashMode) {
+      if (e.key === "Escape") {
+        e.preventDefault()
+        setInputValue("")
+      }
+      return
+    }
         .catch((error) => {
           if (currentSessionIdRef.current === id) showToast(String(error))
         })
@@ -5897,7 +5965,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   )
 
   const changeOutputMode = (mode: DesignOutputMode) => {
-    if (draft) return updateTs(activeTabId, { outputMode: mode })
+    if (draft) {
+      void updateTs(activeTabId, { outputMode: mode })
+      return
+    }
     if (!currentSessionId) return
     void getDesignSessionClient()
       .setOutputMode(currentSessionId, mode)
@@ -5918,7 +5989,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
   const vectorConstraint = designVectorConstraint(ts)
-  const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading && !creating && !ts.pendingUserInput
+  const canSend = Boolean(designComposerPrompt(ts, inputValue)) && !attachmentLoading &&
+    !designFileJobs.hasUnresolved() && !creating && !ts.pendingUserInput
   const showPageTemplate =
     !isVectorCanvas &&
     ts.outputMode !== "vector" &&
@@ -6984,7 +7056,45 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           ))}
         </div>
       )}
-      {isSlashMode && filteredSkills.length === 0 && slashQuery && (
+      {isVectorSlashMode && (
+        <div
+          role="status"
+          style={{
+            position: "absolute",
+            bottom: "calc(100% + 4px)",
+            left: 12,
+            right: 12,
+            background: "var(--background-elevated)",
+            border: "1px solid var(--border)",
+            borderRadius: 10,
+            padding: "10px 14px",
+            fontSize: 12,
+            color: "var(--muted-foreground)",
+            zIndex: 200
+          }}
+        >
+          技能仅支持 HTML 模式，请切换到 HTML 后使用 / 选择技能
+        </div>
+      )}
+      {isSlashMode && skillsLoading && (
+        <div role="status" style={{ position: "absolute", bottom: "calc(100% + 4px)", left: 12, right: 12, background: "var(--background-elevated)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 14px", fontSize: 12, color: "var(--muted-foreground)", zIndex: 200 }}>
+          正在加载技能…
+        </div>
+      )}
+      {isSlashMode && !skillsLoading && skillsError && (
+        <div role="alert" style={{ position: "absolute", bottom: "calc(100% + 4px)", left: 12, right: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, background: "var(--background-elevated)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 14px", fontSize: 12, color: "var(--status-critical)", zIndex: 200 }}>
+          <span>技能加载失败：{skillsError}</span>
+          <button type="button" onClick={() => void loadAvailableSkills()} style={{ color: "var(--foreground)", textDecoration: "underline" }}>
+            重试
+          </button>
+        </div>
+      )}
+      {isSlashMode && skillsLoaded && !skillsLoading && !skillsError && filteredSkills.length === 0 && !slashQuery && (
+        <div role="status" style={{ position: "absolute", bottom: "calc(100% + 4px)", left: 12, right: 12, background: "var(--background-elevated)", border: "1px solid var(--border)", borderRadius: 10, padding: "10px 14px", fontSize: 12, color: "var(--muted-foreground)", zIndex: 200 }}>
+          暂无可用技能
+        </div>
+      )}
+      {isSlashMode && skillsLoaded && !skillsLoading && !skillsError && filteredSkills.length === 0 && slashQuery && (
         <div
           style={{
             position: "absolute",
@@ -7082,7 +7192,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           (showPageTemplate && hasPageTemplate) ||
           ts.selectedSkill ||
           ts.codeContext ||
-          (ts.attachedFiles && ts.attachedFiles.length > 0)) && (
+          (ts.attachedFiles && ts.attachedFiles.length > 0) ||
+          hasUnresolvedDesignAttachmentRows(designFileJobs.rows)) && (
           <div style={{ padding: "8px 12px 0", display: "flex", flexWrap: "wrap", gap: 6 }}>
             {showPageTemplate && hasPageTemplate && (
               <div
@@ -7180,18 +7291,24 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               const stateLabel = row.state === "waiting" ? "等待读取" : row.state === "reading" ? "读取中" :
                 row.state === "saving" ? "保存中" : row.state === "failed" ? "读取失败" : "已取消"
               return (
-                <ContextPill
-                  key={`job:${row.id}:${row.attempt}`}
-                  icon={row.state === "failed" ? "⚠️" : "📄"}
-                  label={row.filename}
-                  badge={row.canRetry ? `${stateLabel} · 重试` : stateLabel}
-                  title={row.error}
-                  statusColor={row.state === "failed" ? "var(--status-critical)" : "var(--status-info)"}
-                  onClick={row.canRetry ? () => void designFileJobs.retry(row.id) : undefined}
-                  onRemove={() => row.state === "waiting" || row.state === "reading"
-                    ? designFileJobs.cancel(row.id)
-                    : designFileJobs.remove(row.id)}
-                />
+                <React.Fragment key={`job:${row.id}:${row.attempt}`}>
+                  <ContextPill
+                    icon={row.state === "failed" ? "⚠️" : "📄"}
+                    label={row.filename}
+                    badge={row.canRetry ? `${stateLabel} · 重试` : stateLabel}
+                    title={row.error}
+                    statusColor={row.state === "failed" ? "var(--status-critical)" : "var(--status-info)"}
+                    onClick={row.canRetry ? () => void designFileJobs.retry(row.id) : undefined}
+                    onRemove={() => row.state === "waiting" || row.state === "reading"
+                      ? designFileJobs.cancel(row.id)
+                      : designFileJobs.remove(row.id)}
+                  />
+                  {row.state === "failed" && row.error && (
+                    <span role="alert" aria-live="polite" style={{ alignSelf: "center", fontSize: 11, color: "var(--status-critical)" }}>
+                      {row.error}
+                    </span>
+                  )}
+                </React.Fragment>
               )
             })}
             {ts.attachedFiles &&
@@ -7221,8 +7338,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       if (
                         !prev.canvas &&
                         selection?.requirement.mode === "upload" &&
-                        f.filePath &&
-                        selection.requirement.attachment?.filePath === f.filePath
+                        matchesDesignAttachmentIdentity(f, selection.requirement.attachment)
                       ) {
                         return {
                           attachedFiles,
@@ -7308,13 +7424,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               })
             }
             void paste.inputs.then((inputs) => {
-              if (inputs.length) void designFileJobs.controller.add(inputs).catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+              if (inputs.length) void queueDesignAttachments({ inputs })
             })
           }}
           onDrop={(event) => {
             event.preventDefault()
             const inputs: ComposerFileInput[] = Array.from(event.dataTransfer.files ?? []).map((file) => ({ kind: "file", file }))
-            if (inputs.length) void designFileJobs.controller.add(inputs).catch((error) => showToast(error instanceof Error ? error.message : String(error)))
+            if (inputs.length) void queueDesignAttachments({ inputs })
           }}
           onDragOver={(event) => event.preventDefault()}
           onKeyDown={handleKeyDown}
@@ -7348,7 +7464,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               mode={ts.outputMode}
               onImportFig={isDraft ? imports.fig : undefined}
               onCanvasImages={isVectorCanvas ? () => void pickCanvasImages("attach") : undefined}
-              attachmentLoading={attachmentLoading || creating || (isVectorCanvas && isBlocked)}
+              attachmentLoading={attachmentLoading || hasInFlightDesignAttachmentRows(designFileJobs.rows) || creating || (isVectorCanvas && isBlocked)}
               importDisabled={actionBusy}
               showContextActions={!isVectorCanvas}
               onAssociateTemplate={
@@ -7357,7 +7473,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                   : undefined
               }
               templateDisabled={actionBusy || !showPageTemplate}
-              onUploadFile={() => void handleDocAttach()}
+              onUploadFile={() => handleDocAttach()}
               pageAssetsDisabled={!ts.artifactPath || !ts.html}
               onPageAssets={() => void importPageAssets()}
               onImportPrototypeZip={imports.pixso}
@@ -7728,7 +7844,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               update={updateDraft}
               patch={(patch) => updateTs(activeTabId, patch)}
               disabled={actionBusy}
-              upload={() => void handleDocAttach(true)}
+              upload={() => handleDocAttach({ requirement: true })}
             />
           ) : null
         }

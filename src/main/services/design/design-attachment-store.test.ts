@@ -24,6 +24,19 @@ describe("design attachment store", () => {
     expect(await readDesignAttachmentSource(scope, file.attachmentId!)).toEqual(Buffer.from(bytes))
   })
 
+  it("accepts a validated caller attachment id and rejects unsafe ids", async () => {
+    const scope = { kind: "design-draft" as const, id: "draft-test" }
+    const bytes = new TextEncoder().encode("hello").buffer
+    const file = await stageDesignAttachment(scope, "需求.md", bytes, {
+      filename: "需求.md", filePath: "", mimeType: "text/markdown", content: "hello", size: bytes.byteLength, truncated: false
+    }, [], "job-attachment")
+    expect(file.attachmentId).toBe("job-attachment")
+    await expect(readDesignAttachmentSource(scope, "job-attachment")).resolves.toEqual(Buffer.from(bytes))
+    await expect(stageDesignAttachment(scope, "需求.md", bytes, {
+      filename: "需求.md", filePath: "", mimeType: "text/markdown", content: "hello", size: bytes.byteLength, truncated: false
+    }, [], "../unsafe")).rejects.toThrow("设计附件归属无效")
+  })
+
   it("transfers draft bytes into the session scope", async () => {
     const draft = { kind: "design-draft" as const, id: "draft-test" }
     const session = { kind: "design" as const, id: "ds_test" }

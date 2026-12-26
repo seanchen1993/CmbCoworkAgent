@@ -72,7 +72,8 @@ interface JobOptions {
   deferRecovery?: boolean
   workspacePath?: string | null
   retract(id: string, attempt?: number): void
-  publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
+  publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void | Promise<void>
+  onError?(id: string, error: Error): void
   validate?(file: FileAttachment): void
   policy?: AttachmentBudgetPolicy
 }
@@ -216,9 +217,12 @@ export class ComposerFileJobs {
         }
         this.forgetReceipts(scope, [ticket])
       }
-    } catch {
-      if (this.live) for (const row of this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id)))
-        this.patch(row.id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+    } catch (error) {
+      if (this.live) for (const row of this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id))) {
+        const failure = error instanceof Error ? error : new Error("未能确认附件保存结果，请重试核对。")
+        this.patch(row.id, { state: "failed", error: failure.message, canRetry: true })
+        try { options.onError?.(row.id, failure) } catch { /* Error reporting must not change job state. */ }
+      }
     } finally { this.recovering = false }
   }
   private forgetReceipts(scope: FileJobScope, tickets: FileJobTicket[]) {
@@ -435,11 +439,13 @@ export class ComposerFileJobs {
     await Promise.all(running)
   }
   private fail(id: string, error: unknown) {
+    const failure = error instanceof Error ? error : new Error(String(error || "文件解析失败"))
     const input = this.inputs.get(id)
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
     if (!canRetry) this.inputs.delete(id)
-    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry, receiptToken: undefined })
+    this.patch(id, { state: "failed", error: failure.message, canRetry, receiptToken: undefined })
+    try { this.options().onError?.(id, failure) } catch { /* Error reporting must not change job state. */ }
   }
   private async run(ticket: FileJobTicket, scope: FileJobScope) {
     const { attachmentId: id, attempt } = ticket
@@ -469,7 +475,7 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, attachmentId: id, draftJobId: id, draftJobAttempt: attempt }
+      const tagged: TaggedFile = { ...result, attachmentId: result.attachmentId ?? id, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath
@@ -479,7 +485,7 @@ export class ComposerFileJobs {
       ComposerFileJobs.saving.set(this.key, this)
       this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })
       if (!this.live) throw new Error("草稿已关闭，请重新选择附件。")
-      publish(tagged, files => {
+      await publish(tagged, files => {
         const ordered = orderedComposerFileRows([...files, tagged], this.rows, true)
         return ordered.flatMap(row => "file" in row ? [row.file] : [])
       })
@@ -496,7 +502,9 @@ export class ComposerFileJobs {
           // The commit result is unknown. Keep its original descriptor and proof until verified.
           this.transfers.delete(id)
           this.tickets.delete(id)
-          this.patch(id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+          const failure = new Error("未能确认附件保存结果，请重试核对。")
+          this.patch(id, { state: "failed", error: failure.message, canRetry: true })
+          try { this.options().onError?.(id, failure) } catch { /* Error reporting must not change job state. */ }
           return
         }
         if (!accepted.includes(id)) throw error

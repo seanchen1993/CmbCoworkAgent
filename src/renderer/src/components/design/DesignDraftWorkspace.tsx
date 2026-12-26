@@ -8,6 +8,7 @@ import { emptySelection, type DesignDraftState } from "./use-design-draft"
 import type { DesignCreationSelection, TabState } from "./types"
 import { DesignOutputSelector, EmptyState } from "./DesignControls"
 import { designVectorConstraint } from "../../../../shared/managed-design-session"
+import { matchesDesignAttachmentIdentity } from "@/lib/design-composer-attachments"
 
 export function DesignDraftWorkspace({
   state,
@@ -62,7 +63,7 @@ export function DesignDraftSettings({
       creationSelection: { ...selection, requirement },
       ...(old && {
         attachedFiles:
-          draft.state.attachedFiles?.filter((file) => file.filePath !== old.filePath) ?? []
+          draft.state.attachedFiles?.filter((file) => !matchesDesignAttachmentIdentity(file, old)) ?? []
       })
     })
   }

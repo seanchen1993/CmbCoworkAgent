@@ -76,17 +76,18 @@ function captureDesignFileJobAdapter(scope: DesignScope, _event: IpcMainInvokeEv
     async workspaceSource(filePath) {
       throw new Error(`设计附件不允许使用工作区路径：${filePath}`)
     },
-    async run({ filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
+    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
       assertCurrent()
       if (isChatImagePath(filename)) {
         const parsed: FileAttachment = {
           filename, filePath: "", content: "", mimeType: "image/webp", size: bytes.byteLength,
           truncated: false
         }
-        const staged = await stageDesignAttachment(attachmentScope, filename, bytes, { ...parsed, image: undefined }, [])
+        const staged = await stageDesignAttachment(attachmentScope, filename, bytes, { ...parsed, image: undefined }, [], item.attachmentId)
         if (jobToken && staged.attachmentId) registerPendingDesignAsset(getDb(), jobToken, staged.attachmentId)
         return staged
       }
+      if (maxLength <= 0) throw new Error("附件正文额度已用尽，请减少附件或切换模型后重试")
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
       const parsed = await getFileAttachmentParserClient().parse({
         kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
@@ -96,7 +97,7 @@ function captureDesignFileJobAdapter(scope: DesignScope, _event: IpcMainInvokeEv
       const fitted = textLimitWithImages && parsed.embeddedImageCount
         ? fitDocumentExcerpt(parsed, await textLimitWithImages(parsed.embeddedImageCount))
         : parsed
-      const staged = await stageDesignAttachment(attachmentScope, filename, bytes, fitted, parsed.documentImages ?? [])
+      const staged = await stageDesignAttachment(attachmentScope, filename, bytes, fitted, parsed.documentImages ?? [], item.attachmentId)
       if (jobToken && staged.attachmentId) registerPendingDesignAsset(getDb(), jobToken, staged.attachmentId)
       return staged
     },

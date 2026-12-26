@@ -91,9 +91,10 @@ export async function stageDesignAttachment(
   filename: string,
   bytes: ArrayBuffer,
   parsed: FileAttachment,
-  documentImages: DocumentImage[] = []
+  documentImages: DocumentImage[] = [],
+  requestedAttachmentId?: string
 ): Promise<FileAttachment> {
-  const attachmentId = randomUUID()
+  const attachmentId = requestedAttachmentId ? safe(requestedAttachmentId) : randomUUID()
   const dir = root(scope)
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const writtenPaths: string[] = []

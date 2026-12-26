@@ -16,3 +16,20 @@ export function stripDesignVisualAttachments(files: readonly FileAttachment[]) {
     embeddedImageCount: undefined
   }))
 }
+
+export function matchesDesignAttachmentIdentity(
+  candidate: Pick<FileAttachment, "attachmentId" | "filePath">,
+  target: Pick<FileAttachment, "attachmentId" | "filePath"> | null | undefined
+) {
+  if (!target) return false
+  if (target.attachmentId) return candidate.attachmentId === target.attachmentId
+  return Boolean(target.filePath) && candidate.filePath === target.filePath
+}
+
+export function hasUnresolvedDesignAttachmentRows(rows: readonly { state: string }[]) {
+  return rows.some(row => row.state !== "ready")
+}
+
+export function hasInFlightDesignAttachmentRows(rows: readonly { state: string }[]) {
+  return rows.some(row => row.state === "waiting" || row.state === "reading" || row.state === "saving")
+}
