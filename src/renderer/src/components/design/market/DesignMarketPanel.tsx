@@ -61,7 +61,7 @@ export function DesignMarketPanel({
   onAssetsChanged,
   onOpenNewDesign
 }: {
-  mode: "standalone" | "overlay"
+  mode: "standalone" | "overlay" | "embedded"
   initialSystemId?: string | null
   selectedLocalSystemId?: string | null
   onClose?: () => void
@@ -122,7 +122,7 @@ export function DesignMarketPanel({
       setCatalog({
         actor: null,
         online: false,
-        offlineReason: "设计市场接口未就绪",
+        offlineReason: "设计资源接口未就绪",
         categories: DESIGN_MARKET_CATEGORIES,
         scenarios: DESIGN_MARKET_SCENARIOS,
         categoryCounts: { 全部: 0 },
@@ -417,7 +417,7 @@ export function DesignMarketPanel({
         setBanner({
           message: target.draftOnly
             ? `已删除设计系统草稿「${target.name}」`
-            : `已从设计市场删除「${target.name}」`
+            : `已从设计资源删除「${target.name}」`
         })
         await Promise.all([loadMyUploads(), loadCatalog(query, category)])
         return
@@ -435,7 +435,7 @@ export function DesignMarketPanel({
       setBanner({
         message: target.draftOnly
           ? `已删除模板草稿「${target.name}」`
-          : `已从设计市场删除模板「${target.name}」`
+          : `已从设计资源删除模板「${target.name}」`
       })
       if (route.view === "template_detail") {
         const sysRes = await api.getSystemDetail(target.systemId)
@@ -468,8 +468,8 @@ export function DesignMarketPanel({
       <header className="shrink-0 border-b border-border bg-background-elevated px-6 py-4 lg:px-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-6">
-            <h1 className="text-xl font-semibold text-foreground">设计市场</h1>
-            <nav className="flex items-center gap-5 text-xs font-medium" aria-label="设计市场导航">
+            <h1 className="text-xl font-semibold text-foreground">设计资源</h1>
+            <nav className="flex items-center gap-5 text-xs font-medium" aria-label="设计资源导航">
               <button
                 type="button"
                 onClick={() => {
@@ -1033,16 +1033,16 @@ export function DesignMarketPanel({
                 </DialogTitle>
                 <DialogDescription>
                   {pendingConfirm.kind === "uninstall_system"
-                    ? `卸载后将移除「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从「新建设计」的设计系统选择器中移除。你在设计市场中的上传与历史发布记录不受影响，如需使用可随时重新下载。`
+                    ? `卸载后将移除「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从「新建设计」的设计系统选择器中移除。你在设计资源中的上传与历史发布记录不受影响，如需使用可随时重新下载。`
                     : pendingConfirm.kind === "uninstall_template"
                       ? `卸载后将移除模板「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从本地模板选择器中移除。已另存为本地自定义模板的副本及市场历史记录不受影响，如需使用可随时重新下载。`
                       : pendingConfirm.kind === "delete_system"
                         ? pendingConfirm.draftOnly
                           ? `删除后将永久移除尚未发布的设计系统草稿「${pendingConfirm.name}」，此操作不可恢复。`
-                          : `删除后将从设计市场永久删除「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该设计系统（已下载到本地的副本不受影响）。此操作不可恢复。`
+                          : `删除后将从设计资源永久删除「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该设计系统（已下载到本地的副本不受影响）。此操作不可恢复。`
                         : pendingConfirm.draftOnly
                           ? `删除后将永久移除尚未发布的模板草稿「${pendingConfirm.name}」，此操作不可恢复。`
-                          : `删除后将从设计市场永久删除模板「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该模板（已下载到本地的模板副本不受影响）。此操作不可恢复。`}
+                          : `删除后将从设计资源永久删除模板「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该模板（已下载到本地的模板副本不受影响）。此操作不可恢复。`}
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter className="mt-4 gap-2">

@@ -48,7 +48,7 @@ export function DesignMarketDownloaded({
         </h3>
         {downloaded.systems.length === 0 ? (
           <p className="rounded-xl border border-dashed border-border bg-background-elevated p-6 text-xs text-muted-foreground">
-            本机尚未下载设计市场的设计系统。
+            本机尚未下载设计资源的设计系统。
           </p>
         ) : (
           <div className="space-y-2.5">
@@ -144,7 +144,7 @@ export function DesignMarketDownloaded({
         </h3>
         {downloaded.templates.length === 0 ? (
           <p className="rounded-xl border border-dashed border-border bg-background-elevated p-6 text-xs text-muted-foreground">
-            本机尚未下载设计市场的模板。
+            本机尚未下载设计资源的模板。
           </p>
         ) : (
           <div className="space-y-2.5">

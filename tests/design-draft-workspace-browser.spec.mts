@@ -158,7 +158,7 @@ try {
   assert.deepEqual(await page.evaluate(() => Reflect.get(window, "designGuideUrls")), [DESIGN_GUIDE_URL, DESIGN_GUIDE_URL])
   const draftHeader = page.locator("header").first()
   assert.equal(await draftHeader.getByRole("button", { name: "导入", exact: true }).count(), 0)
-  assert.equal(await draftHeader.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
+  assert.equal(await draftHeader.getByRole("button", { name: "设计资源", exact: true }).count(), 0)
   assert.equal(await draftHeader.getByRole("button", { name: "设计系统库", exact: true }).count(), 0)
   await page.getByRole("button", { name: "设计设置", exact: true }).click()
   assert.equal(await page.getByRole("radio").count(), 0)

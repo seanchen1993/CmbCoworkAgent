@@ -203,7 +203,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
   private async request(route: string, actor: Actor, options: RequestInit = {}): Promise<Response> {
     if (!this.baseUrl) throw new MarketServiceError(503, "OFFLINE", "插件市场服务地址未配置")
     const token = actor && this.credential(actor)
-    if (!token) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+    if (!token) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计资源")
     const url = new URL(this.baseUrl + route)
     if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
       throw new MarketServiceError(503, "OFFLINE", "插件市场服务必须使用 HTTPS")
@@ -507,7 +507,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
 
   private async deleteAsset(kind: Kind, id: string, actor: Actor): Promise<void> {
     return this.mutate(id, async () => {
-      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计资源")
       const [systemRows, templateRows] = await Promise.all([
         this.list("system", actor),
         this.list("template", actor)

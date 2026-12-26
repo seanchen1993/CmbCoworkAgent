@@ -20,7 +20,7 @@ export function DesignMarketOverlay({
       role="dialog"
       data-cmb-modal-dialog="true"
       aria-modal="true"
-      aria-label="设计市场浮层"
+      aria-label="设计资源浮层"
       className="fixed inset-0 z-50 flex flex-col bg-background"
     >
       <DesignMarketPanel

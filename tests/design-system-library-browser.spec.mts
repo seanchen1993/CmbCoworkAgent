@@ -173,7 +173,7 @@ try {
   await page.getByRole("button", { name: "关闭", exact: true }).first().click()
   await page.getByRole("button", { name: "查看本次规范", exact: true }).click()
   const inspectAgain = page.getByRole("dialog", { name: "本次设计使用的规范", exact: true })
-  await inspectAgain.getByRole("button", { name: "浏览设计市场", exact: true }).click()
+  await inspectAgain.getByRole("button", { name: "浏览设计资源", exact: true }).click()
   await page.getByTestId("market-requested").waitFor()
   await inspectAgain.getByRole("button", { name: "关闭", exact: true }).click()
   await picker.click()

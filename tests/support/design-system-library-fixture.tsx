@@ -56,7 +56,7 @@ export function Fixture() {
             onManage={() => setDialogMode("manage")}
             onClose={() => setSelected(null)}
           />
-          {marketRequested && <output data-testid="market-requested">浏览设计市场</output>}
+          {marketRequested && <output data-testid="market-requested">浏览设计资源</output>}
         </>
       )}
     </>

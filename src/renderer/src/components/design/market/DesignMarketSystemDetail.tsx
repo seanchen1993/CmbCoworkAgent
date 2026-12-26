@@ -124,7 +124,7 @@ export function DesignMarketSystemDetail({
     <div className="space-y-5">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <button type="button" className="hover:text-foreground" onClick={onBack}>
-          设计市场
+          设计资源
         </button>
         <span>&gt;</span>
         <span className="font-medium text-foreground">{system.name}</span>

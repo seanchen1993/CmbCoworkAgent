@@ -70,6 +70,7 @@ import { workflowResultIsString } from "../../../shared/workflow-card"
 import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
 import type { OrdinaryPreviewSession } from "../components/panels/RightPanel"
 import { compactWorkspaceRequestPath } from "./resource-preview-paths"
+import type { MarketPanelTab } from "../../../shared/market-navigation"
 
 const MAX_WORKER_FOCUS_MESSAGES = 2_000
 const MAX_WORKER_SIGNATURE_CHARS = 512
@@ -1380,7 +1381,7 @@ interface AppState {
   marketInitialSkillSearchQuery: string | null
   marketInitialSkillDetailName: string | null
   marketInitialSkillFilters: string[] | null
-  marketInitialTab: string | null
+  marketInitialTab: MarketPanelTab | null
 
   // Thread actions
   loadThreads: (options?: ThreadDirectoryLoadOptions) => Promise<void>
@@ -1461,7 +1462,7 @@ interface AppState {
   setMarketInitialSkillDetailName: (name: string | null) => void
   setMainView: (view: MainView) => void
   setMarketInitialSkillFilters: (filters: string[] | null) => void
-  setMarketInitialTab: (tab: string | null) => void
+  setMarketInitialTab: (tab: MarketPanelTab | null) => void
 
   // Plugin state sync — increment to trigger RightPanel refresh
   pluginVersion: number
@@ -3150,7 +3151,27 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setMainView: (view) => {
-    if (view === "scheduled" || view === "market" || view === "design-market" || view === "bots") {
+    if (view === "design-market") {
+      set({
+        mainView: "market",
+        marketInitialTab: "design",
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        customizeInitialTab: null,
+        customizeInitialSection: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+      return
+    }
+    if (view === "scheduled" || view === "market" || view === "bots") {
       set({
         mainView: view,
         showCustomizeView: false,

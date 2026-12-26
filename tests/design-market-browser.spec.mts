@@ -168,6 +168,7 @@ const bundle = buildSync({
   target: "es2022",
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
+  loader: { ".png": "dataurl", ".avif": "dataurl" },
   define: { "process.env.NODE_ENV": '"development"', "import.meta.url": "location.href", "import.meta.env": "{}" }
 }).outputFiles[0].contents
 
@@ -485,11 +486,11 @@ try {
   const openMarket = async (): Promise<void> => {
     const header = page.locator("header").first()
     const systemEntry = header.getByRole("button", { name: /^(选择设计系统：|设计系统库$)/ }).first()
-    assert.equal(await header.getByRole("button", { name: "设计市场", exact: true }).count(), 0)
+    assert.equal(await header.getByRole("button", { name: "设计资源", exact: true }).count(), 0)
     await systemEntry.click()
     await page
       .getByRole("dialog")
-      .getByRole("button", { name: "浏览设计市场", exact: true })
+      .getByRole("button", { name: "浏览设计资源", exact: true })
       .click()
   }
   await page.getByRole("button", { name: "设计设置" }).click()
@@ -497,7 +498,7 @@ try {
   await draftFile.waitFor()
   await page.keyboard.press("Escape")
   await openMarket()
-  await page.getByRole("dialog", { name: "设计市场浮层" }).waitFor()
+  await page.getByRole("dialog", { name: "设计资源浮层" }).waitFor()
   await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
   await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "下载模板" }).click()
   await page.getByText(/已下载模板「筛选表格」/).waitFor()
@@ -512,7 +513,7 @@ try {
   await draft.getByRole("button", { name: "选择模板", exact: true }).click()
   const templates = page.getByRole("dialog", { name: "关联页面模板" })
   await templates.getByRole("button", { name: "选择模板", exact: true }).click()
-  await templates.getByText("来自设计市场", { exact: true }).waitFor()
+  await templates.getByText("来自设计资源", { exact: true }).waitFor()
   await templates.getByRole("button", { name: "选择筛选表格模板预览", exact: true }).click()
   await templates.getByLabel("市场模板入口页").selectOption("detail.html")
   await templates.getByRole("button", { name: "关联此模板" }).click()
@@ -531,12 +532,12 @@ try {
   const v200Local = localStore.listAllSystemInfos().find((s) => s.marketVersion === "2.0.0")!
   await systemPicker.click()
   await page.getByLabel("切换已下载版本").selectOption(v200Local.id)
-  await page.getByText(/设计市场 · v2.0.0 · 只读/).waitFor()
+  await page.getByText(/设计资源 · v2.0.0 · 只读/).waitFor()
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await draft.getByRole("button", { name: "选择模板", exact: true }).click()
   await templates.getByRole("button", { name: "选择模板", exact: true }).click()
   await templates.getByText(/最低适配 v1\.2\.0/).first().waitFor()
-  assert.equal(await templates.getByRole("button", { name: /筛选表格.*来自设计市场/ }).isDisabled(), true)
+  assert.equal(await templates.getByRole("button", { name: /筛选表格.*来自设计资源/ }).isDisabled(), true)
   await templates.getByRole("button", { name: "取消", exact: true }).click()
   await page.getByRole("button", { name: "刷新本地资产", exact: true }).click()
   // Switch back to v1.2.0 and pick template inside editor's DesignTemplateDialog
@@ -550,7 +551,7 @@ try {
 
   // Scenario 5: Uninstall compatible systems -> 需补齐设计系统 -> repair restores + stale picker reset
   await page.getByRole("button", { name: "进入独立市场", exact: true }).click()
-  const nav = page.getByRole("navigation", { name: "设计市场导航" })
+  const nav = page.getByRole("navigation", { name: "设计资源导航" })
   await nav.getByRole("button", { name: /^已下载/ }).click()
   const sysSection = page.locator("section").filter({ hasText: "已下载的设计系统" })
   const v200Row = sysSection
@@ -580,7 +581,7 @@ try {
   await page.getByRole("button", { name: "保存", exact: true }).click()
   await page.getByRole("heading", { name: "市场入口分组" }).waitFor()
   await openMarket()
-  const overlay = page.getByRole("dialog", { name: "设计市场浮层" })
+  const overlay = page.getByRole("dialog", { name: "设计资源浮层" })
   await overlay.getByRole("button", { name: /^已下载/ }).click()
   page.once("dialog", dialog => {
     assert.match(dialog.message(), /替换草稿/)
@@ -595,10 +596,10 @@ try {
   assert.equal(marketDraft.state.selectedDesignSystemId, repairedV120.id)
   assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceCalls").prompts), 0)
   await openMarket()
-  const overlayDialog = page.getByRole("dialog", { name: "设计市场浮层" })
+  const overlayDialog = page.getByRole("dialog", { name: "设计资源浮层" })
   await overlayDialog.waitFor()
   await overlayDialog
-    .getByRole("navigation", { name: "设计市场导航" })
+    .getByRole("navigation", { name: "设计资源导航" })
     .getByRole("button", { name: /^已下载/ })
     .click()
   const overlayV120Row = overlayDialog

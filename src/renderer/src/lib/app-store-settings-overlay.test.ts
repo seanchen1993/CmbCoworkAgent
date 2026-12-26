@@ -137,13 +137,14 @@ describe("settings overlay navigation", () => {
       })
       useAppStore.getState().setMainView(targetView)
       expect(useAppStore.getState()).toMatchObject({
-        mainView: targetView,
+        mainView: targetView === "design-market" ? "market" : targetView,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
         showClaudeCodeView: false,
         showDashboardView: false
       })
+      if (targetView === "design-market") expect(useAppStore.getState().marketInitialTab).toBe("design")
     }
   })
 })

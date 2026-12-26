@@ -128,7 +128,7 @@ export function DesignMarketHome({
 
           {loading ? (
             <div className="rounded-xl border border-dashed border-border bg-background-elevated p-12 text-center text-sm text-muted-foreground">
-              正在加载设计市场…
+              正在加载设计资源…
             </div>
           ) : systems.length === 0 ? (
             <div className="rounded-xl border border-dashed border-border bg-background-elevated p-12 text-center text-sm text-muted-foreground">
