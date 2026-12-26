@@ -6,6 +6,7 @@ import {
   type DesignSessionChange,
   type DesignSessionSnapshot
 } from "../../../shared/managed-design-session"
+import type { DesignGoalProjection } from "../../../shared/design-goal"
 
 function snapshot(seq: number, text: string, id = "ds_a"): DesignSessionSnapshot {
   return {
@@ -241,6 +242,21 @@ describe("design view reconnect", () => {
     await h.client.open("ds_a")
     expect(h.client.get("ds_a")!.state.messages[0].content).toBe("完整内容")
     expect(notify).toHaveBeenCalledTimes(3)
+  })
+
+  it("accepts a same-seq goal projection push without polling IPC", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    h.client.ingest(snapshot(1, "设计"))
+    const projection = { state: null, events: [], latestCheckpoint: null } as DesignGoalProjection
+    h.change({
+      id: "ds_a",
+      seq: 1,
+      meta: h.client.get("ds_a")!.meta,
+      snapshot: { ...h.client.get("ds_a")!, goal: projection }
+    })
+    expect(h.client.get("ds_a")?.goal).toEqual(projection)
+    expect(h.api.open).not.toHaveBeenCalled()
   })
 
   it("keeps parallel metadata updates in place and moves a session only on a new submission", async () => {

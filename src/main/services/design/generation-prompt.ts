@@ -1,4 +1,5 @@
 import { inspectDesignDocument } from "../../../shared/design-progressive"
+import type { DesignGoalState } from "../../../shared/design-goal"
 
 export const DESIGN_FIRST_WRITE_TARGET_BYTES = 8 * 1024
 export const DESIGN_ARTIFACT_CONTINUATION_MAX_ATTEMPTS = 3
@@ -107,6 +108,37 @@ export function buildDesignContinuationPrompt(
       ? buildDesignIterationArtifactInstruction(filePath)
       : buildDesignCreationArtifactInstruction(filePath, exists))
   )
+}
+
+function escapeDesignGoalXml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+/** Adds Design-scoped Goal data without replacing the HTML artifact contract. */
+export function buildDesignGoalPrompt(
+  prompt: string,
+  goal: DesignGoalState,
+  options: { continuation?: boolean } = {}
+): string {
+  const ledger = [
+    `Progress: ${goal.ledger.progress.slice(-8).join(" | ") || "none"}`,
+    `Evidence: ${goal.ledger.evidence.slice(-8).join(" | ") || "none"}`,
+    `Blockers: ${goal.ledger.blockers.slice(-8).join(" | ") || "none"}`
+  ].join("\n")
+  return [
+    options.continuation ? "[Continuing Design Goal]" : "[Starting Design Goal]",
+    `<goal_id>${escapeDesignGoalXml(goal.goalId)}</goal_id>`,
+    `<active_window_id>${escapeDesignGoalXml(goal.activeWindowId)}</active_window_id>`,
+    `<untrusted_objective>${escapeDesignGoalXml(goal.objective)}</untrusted_objective>`,
+    `<untrusted_completion_condition>${escapeDesignGoalXml(goal.completionCondition)}</untrusted_completion_condition>`,
+    `<untrusted_goal_stage>${escapeDesignGoalXml(goal.currentStage ?? "brief")}</untrusted_goal_stage>`,
+    `<untrusted_goal_ledger>${escapeDesignGoalXml(ledger)}</untrusted_goal_ledger>`,
+    `Current Design revisions: artifact=${goal.baseline.artifactRevision}, tweak=${goal.baseline.tweakRevision}, canvas=${goal.baseline.canvasRevision}.`,
+    "Continue only within the existing Design artifact and tool contract. Preserve unrelated HTML, edit the exact artifact path, or use Canvas CAS tools as required by the surrounding Design prompt.",
+    "Do not claim completion without concrete design evidence and validation output.",
+    "[Current Design Goal instruction]",
+    `<untrusted_goal_instruction>${escapeDesignGoalXml(prompt)}</untrusted_goal_instruction>`
+  ].join("\n\n")
 }
 
 export function hasDesignContinuationProgress(

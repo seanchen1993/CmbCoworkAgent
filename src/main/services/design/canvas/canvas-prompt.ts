@@ -1,4 +1,5 @@
 import type { CanvasLayoutDiagnostic, CanvasRunProgress, CanvasScenario } from "../../../../shared/design-canvas"
+import type { DesignGoalState } from "../../../../shared/design-goal"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import { canvasTextPrefix, type createCanvasDocumentStore } from "./context-documents"
 
@@ -84,5 +85,32 @@ ${canvasTextPrefix(preferenceText, 1600) || "Treat the user's message as the req
 ${RULES[input.scenario]}
 Selection at start (re-read if changed): ${JSON.stringify((input.selection ?? []).slice(0, 6).map(({ id, name }) => ({ id, name: canvasTextPrefix(name, 64) })))}
 Recent diagnostics: ${JSON.stringify((input.diagnostics ?? []).slice(0, 4).map(({ nodeId, kind, severity }) => ({ nodeId, kind, severity })))}${continuationLines.length ? "\n[Continuation state]\n" + continuationLines.join("\n") : ""}`
+  ].join("\n\n")
+}
+
+function escapeCanvasGoalXml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+/** Appends a bounded Goal contract while retaining the native Canvas tool contract. */
+export function buildCanvasGoalPrompt(prompt: string, goal: DesignGoalState, continuation = false): string {
+  const ledger = [
+    `Progress: ${goal.ledger.progress.slice(-8).join(" | ") || "none"}`,
+    `Evidence: ${goal.ledger.evidence.slice(-8).join(" | ") || "none"}`,
+    `Blockers: ${goal.ledger.blockers.slice(-8).join(" | ") || "none"}`
+  ].join("\n")
+  return [
+    continuation ? "[Continuing Design Goal]" : "[Starting Design Goal]",
+    `<goal_id>${escapeCanvasGoalXml(goal.goalId)}</goal_id>`,
+    `<active_window_id>${escapeCanvasGoalXml(goal.activeWindowId)}</active_window_id>`,
+    `<untrusted_objective>${escapeCanvasGoalXml(goal.objective)}</untrusted_objective>`,
+    `<untrusted_completion_condition>${escapeCanvasGoalXml(goal.completionCondition)}</untrusted_completion_condition>`,
+    `<untrusted_goal_stage>${escapeCanvasGoalXml(goal.currentStage ?? "brief")}</untrusted_goal_stage>`,
+    `<untrusted_goal_ledger>${escapeCanvasGoalXml(ledger)}</untrusted_goal_ledger>`,
+    `Current Canvas revisions: artifact=${goal.baseline.artifactRevision}, tweak=${goal.baseline.tweakRevision}, canvas=${goal.baseline.canvasRevision}.`,
+    "Use the existing Canvas transaction contract, read the current revision, preserve unrelated layers, use baseRevision for every edit, and run canvas_check_layout before reporting progress.",
+    "Do not claim completion without concrete Canvas evidence and validation output.",
+    "[Current Design Goal instruction]",
+    `<untrusted_goal_instruction>${escapeCanvasGoalXml(prompt)}</untrusted_goal_instruction>`
   ].join("\n\n")
 }

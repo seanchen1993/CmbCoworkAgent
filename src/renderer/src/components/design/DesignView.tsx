@@ -34,6 +34,8 @@ import {
 import { DesignPageAssetChips } from "./DesignPageAssetChips"
 import { designPageAssetRequest } from "./session-client"
 import { getDesignSlashMode } from "@/lib/design-slash-picker"
+import { parseDesignGoalSlashCommand, type DesignGoalProjection } from "../../../../shared/design-goal"
+import { DesignGoalPanel } from "./DesignGoalPanel"
 import {
   prepareDesignPreview,
   commitPreparedDesignPreview,
@@ -1227,6 +1229,7 @@ export function DesignView({
     committing: boolean
   } | null>(null)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
+  const [designGoalProjection, setDesignGoalProjection] = useState<DesignGoalProjection | null>(null)
   const [openAttempt, setOpenAttempt] = useState(0)
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
   const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
@@ -1275,14 +1278,14 @@ export function DesignView({
   const [modelDialogOpen, setModelDialogOpen] = useState(false)
   const [modelDialogSelectedId, setModelDialogSelectedId] = useState<string | undefined>(undefined)
   const [allSkills, setAllSkills] = useState<SkillInfo[]>([])
+  const [skillsLoading, setSkillsLoading] = useState(false)
+  const [skillsError, setSkillsError] = useState<string | null>(null)
+  const [skillsLoaded, setSkillsLoaded] = useState(false)
   const [designSystems, setDesignSystems] = useState<DesignSystemInfo[]>([])
   const [systemLibrary, setSystemLibrary] = useState<{
     mode: DesignSystemLibraryMode
     id?: string | null
     sessionId?: string
-  const [skillsLoading, setSkillsLoading] = useState(false)
-  const [skillsError, setSkillsError] = useState<string | null>(null)
-  const [skillsLoaded, setSkillsLoaded] = useState(false)
   } | null>(null)
   const [marketOverlay, setMarketOverlay] = useState<{
     open: boolean
@@ -1636,6 +1639,37 @@ export function DesignView({
   const packageVersion = ts.artifactPackage?.version ?? null
   const currentSession = currentSessionId ? getDesignSessionClient().get(currentSessionId) : undefined
   useEffect(() => {
+    const client = getDesignSessionClient()
+    if (!currentSessionId) {
+      setDesignGoalProjection(null)
+      return
+    }
+    let cancelled = false
+    const applySnapshot = (): boolean => {
+      const snapshot = client.get(currentSessionId)
+      if (snapshot?.goal === undefined) return false
+      if (!cancelled) setDesignGoalProjection(snapshot.goal ?? null)
+      return true
+    }
+    const loadInitial = async () => {
+      if (applySnapshot()) return
+      try {
+        const projection = await client.getGoalState(currentSessionId)
+        if (!cancelled) setDesignGoalProjection(projection)
+      } catch {
+        if (!cancelled) setDesignGoalProjection(null)
+      }
+    }
+    void loadInitial()
+    const unsubscribe = client.subscribe(() => {
+      applySnapshot()
+    })
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [currentSessionId])
+  useEffect(() => {
     if (
       !currentSessionId ||
       gateCheckpoint ||
@@ -1864,6 +1898,7 @@ export function DesignView({
             showToast(`保存设计失败：${message}`)
           })
       }
+      return Promise.resolve()
     },
     [showToast, draft]
   )
@@ -1876,7 +1911,6 @@ export function DesignView({
   const designFileJobs = useComposerFileJobs({
     scope: designFileJobScope,
     key: currentSessionId ? `design:${currentSessionId}` : draft ? `design-draft:${draft.draftId}` : "design:none",
-      return Promise.resolve()
     context: () => ({ modelId: tabStatesRef.current[activeTabId]?.selectedModelId ?? undefined,
       userTextChars: tabStatesRef.current[activeTabId]?.inputValue.length ?? 0 }),
     budget: () => {
@@ -2110,6 +2144,8 @@ export function DesignView({
   )
 
   const loadAvailableSkills = useCallback(async (): Promise<void> => {
+    setSkillsLoading(true)
+    setSkillsError(null)
     try {
       const pluginSkillsPromise =
         typeof window.api.skills.listPlugins === "function"
@@ -2122,8 +2158,6 @@ export function DesignView({
           : Promise.resolve([])
       const [skills, pluginSkills, disabledList, templates] = await Promise.all([
         window.api.skills.list(),
-    setSkillsLoading(true)
-    setSkillsError(null)
         pluginSkillsPromise,
         window.api.skills.getDisabled(),
         templatesPromise
@@ -3992,6 +4026,7 @@ export function DesignView({
         await getDesignSessionClient().start(
           {
             ...request,
+            skillPersistence: request.skillPersistence ?? (request.skill ? "session" : undefined),
             requestId,
             designSessionId: origin.sessionId,
             expectedWorkspaceRevision: origin.workspaceRevision,
@@ -4349,6 +4384,7 @@ export function DesignView({
         if (!inputs?.length) throw new Error("未检测到附件")
         if (requirement && inputs.length !== 1) throw new Error("参考需求一次只能上传一个文件")
         const addedJobIds = await designFileJobs.controller.add(inputs)
+        if (!isCurrent()) return []
         if (requirement && isCurrent()) {
           const currentFiles = tabStatesRef.current[activeTabId]?.attachedFiles ?? []
           const attachment = addedJobIds
@@ -4366,12 +4402,13 @@ export function DesignView({
                 path: attachment.attachmentId ? null : attachment.filePath,
                 attachment
               }
-            })
-        if (!isCurrent()) return []
-          }
+            }
+          }, undefined, true, true)
         }
+        return addedJobIds
       } catch (error) {
         if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
+        return []
       } finally {
         release?.()
         if (isCurrent()) {
@@ -4399,10 +4436,8 @@ export function DesignView({
     if (attachmentLoadingRef.current) {
       showToast("正在读取附件，请稍候再重试")
       return
-        return addedJobIds
     }
     try {
-        return []
       if (!(await flushRunEditors(origin.isCurrent))) return
       await getDesignSessionClient().retry(origin.sessionId, uuid())
     } catch (error) {
@@ -4862,8 +4897,8 @@ ${commentLines}${variantNote}`
               const notePoint = resolvedNoteMap.get(note.id) ?? { x: note.pageX, y: note.pageY }
               const strokeId = pickStrokeIdForNotePoint(strokesInput, notePoint, null)
               return strokeId ? { ...note, strokeId } : { ...note, strokeId: undefined }
-            }
-          }, undefined, true, true)
+            })
+          }
         })
         void queryCanvasRpc<{
           anchor?: DesignElementAnchor
@@ -5228,6 +5263,43 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     )
   }, [activeTabId, updateTs, startGeneration, buildDrawPrompt, queryCanvasRpc])
 
+  const goalDraftSessionRef = useRef<string | null>(null)
+  const handleDesignGoalCommand = useCallback(async (message: string) => {
+    const client = getDesignSessionClient()
+    let sessionId = currentSessionId
+    const materializingDraft = !sessionId && Boolean(draft)
+    try {
+      const command = parseDesignGoalSlashCommand(message)
+      if (!sessionId && draft && command.type !== "set") {
+        showToast("当前草稿尚未创建设计会话，只有 /goal <objective> 可以创建会话")
+        return
+      }
+      if (!sessionId && draft) {
+        const materialized = await ensureDraftSession(selectedDesignSystem)
+        sessionId = materialized.id
+        await client.open(sessionId)
+        if (goalDraftSessionRef.current !== sessionId && draft.draftId) {
+          const transferred = await window.api.design.transferDraftAttachments(draft.draftId, sessionId)
+          if (!transferred.success) throw new Error(transferred.error || "迁移设计附件失败")
+          goalDraftSessionRef.current = sessionId
+        }
+      }
+      if (!sessionId) {
+        showToast("当前没有可用的设计会话，请先打开或创建设计")
+        return
+      }
+      const result = await client.goalControl(sessionId, message)
+      setDesignGoalProjection(result.projection)
+      if (result.notice) showToast(result.notice)
+      if (sessionId !== currentSessionId) {
+        updateTs(activeTabId, { inputValue: "" })
+        if (materializingDraft) showDesignSession(sessionId, "ai")
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : String(error))
+    }
+  }, [activeTabId, currentSessionId, draft, ensureDraftSession, selectedDesignSystem, showDesignSession, showToast, updateTs])
+
   // ── Send message ──────────────────────────────────────────
 
   const handleSend = useCallback(async () => {
@@ -5252,8 +5324,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       localImportRef.current
     )
       return
+    const rawGoalCommand = tabStatesRef.current[activeTabId]?.inputValue?.trim() ?? ""
+    if (parseDesignGoalSlashCommand(rawGoalCommand).type !== "none") {
+      await handleDesignGoalCommand(rawGoalCommand)
+      return
+    }
     if (attachmentLoadingRef.current) {
       showToast("正在读取附件，请稍候再发送")
+      return
+    }
+    if (designFileJobs.controller.hasUnresolved()) {
+      showToast("附件尚未处理完成，请重试或移除失败附件")
       return
     }
     const draft = tabStatesRef.current[activeTabId]
@@ -5275,10 +5356,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       origin.isCurrent() &&
       pendingSendRef.current === submission &&
       composerRevisionRef.current === composerRevision
-    if (designFileJobs.controller.hasUnresolved()) {
-      showToast("附件尚未处理完成，请重试或移除失败附件")
-      return
-    }
     const prompt = designComposerPrompt(draft)
     if (!prompt) return
     if (draft.canvas) {
@@ -5358,7 +5435,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const firstTurn = needsDesignBrief(draft)
         await startManagedRun(
           {
-            kind: firstTurn ? firstDesignRunKind("vector", prompt) : "canvas",
+            kind: firstTurn ? firstDesignRunKind("vector", prompt, {
+              hasExistingDesign: Boolean(draft.canvasRun?.latestRevision),
+              briefPending: draft.brief?.status === "pending"
+            }) : "canvas",
             prompt,
             modelId,
             canvasPlanningProfile:
@@ -5800,7 +5880,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     showToast,
     syncContextFilesToWorkspace,
     buildCommentPrompt,
-    designFileJobs.controller
+    designFileJobs.controller,
+    handleDesignGoalCommand
   ])
 
   // ── Continue (submit answers) ─────────────────────────────
@@ -5942,6 +6023,13 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
+    if (isVectorSlashMode) {
+      if (e.key === "Escape") {
+        e.preventDefault()
+        setInputValue("")
+      }
+      return
+    }
     if (isSlashMode) {
       if (e.key === "Escape") {
         e.preventDefault()
@@ -5984,13 +6072,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       setTabStates(next)
       void getDesignSessionClient()
         .saveBriefAnswer({ sessionId: id, briefId: state.brief?.id, questionId, value })
-    if (isVectorSlashMode) {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        setInputValue("")
-      }
-      return
-    }
         .catch((error) => {
           if (currentSessionIdRef.current === id) showToast(String(error))
         })
@@ -7576,6 +7657,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               />
             )}
           </div>
+          <button
+            type="button"
+            className="design-chrome-control"
+            disabled={!inputValue.trim() || isBlocked || isGenerating || isAsking}
+            onClick={() => void handleDesignGoalCommand(`/goal ${inputValue.trim()}`)}
+            title="把当前描述设为 Design Goal"
+          >
+            设为 Goal
+          </button>
           {isGenerating || isAsking ? (
             <button onClick={handleCancel} style={S.cancelBtn}>
               {isAsking ? "停止提问" : "■ 停止"}
@@ -7910,6 +8000,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           ) : null
         }
       >
+        {designGoalProjection?.state && isVectorCanvas && !conversationOpen && (
+          <DesignGoalPanel
+            projection={designGoalProjection}
+            canvasOnly
+            onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+            onRevealChat={() => onConversationOpenChange(true)}
+          />
+        )}
         {currentSessionId && !isVectorCanvas && (
           <button
             type="button"
@@ -8077,6 +8175,10 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           </DesignDraftWorkspace>
         ) : (
           <div className="design-conversation" data-welcome={isWelcome}>
+            <DesignGoalPanel
+              projection={designGoalProjection}
+              onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+            />
             {!isVectorCanvas && firstTurn && (
               <div className="px-4 py-2">
                 <DesignOutputSelector

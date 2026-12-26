@@ -8,7 +8,14 @@ export const DESIGN_EVENTS = {
   runInterrupted: "design.run.interrupted",
   importCompleted: "design.import.completed",
   artifactCommitted: "design.artifact.committed",
-  sessionDeleted: "design.session.deleted"
+  sessionDeleted: "design.session.deleted",
+  goalStarted: "design.goal.started",
+  goalStageCompleted: "design.goal.stage_completed",
+  goalPaused: "design.goal.paused",
+  goalResumed: "design.goal.resumed",
+  goalBlocked: "design.goal.blocked",
+  goalCompleted: "design.goal.completed",
+  goalCheckpointCreated: "design.goal.checkpoint_created"
 } as const
 
 export type DesignEventName = (typeof DESIGN_EVENTS)[keyof typeof DESIGN_EVENTS]
@@ -50,6 +57,12 @@ export interface DesignEventFact {
     durationMs?: number
     errorCode?: string
     status?: string
+    goalId?: string
+    mode?: "html" | "vector" | string
+    stage?: string
+    turnsUsed?: number
+    revision?: number
+    verdict?: string
   }
 }
 

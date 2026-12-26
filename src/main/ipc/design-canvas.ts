@@ -136,7 +136,8 @@ export class DesignCanvasController {
       patch?: (id: string, state: CanvasViewportState) => void
       read?: (id: string) => CanvasViewportState | undefined
     },
-    private readonly execution = false
+    private readonly execution = false,
+    private readonly onUserMutation?: (sessionId: string, revision: number) => void
   ) {}
 
   private duringTransition<T>(task: () => Promise<T>) {
@@ -681,6 +682,7 @@ export class DesignCanvasController {
           else await this.acknowledge(lease)
         }
         this.status(lease, "committed", revision)
+        if (!this.execution) this.onUserMutation?.(lease.sessionId, revision)
         this.schedulePreview(lease, revision)
       } catch (error) {
         this.status(lease, "error", undefined, "编辑未保存，已恢复到上次提交：" + String(error))
@@ -705,6 +707,7 @@ export class DesignCanvasController {
         request.baseRevision
       )
       await this.load(lease)
+      if (!this.execution) this.onUserMutation?.(lease.sessionId, revision)
       this.schedulePreview(lease, revision)
       return revision
     })
@@ -1041,6 +1044,7 @@ export class DesignCanvasController {
           { hash, result, sectionId: batch.sectionId, ...options }
         )
         durable = result
+        if (!options.runId && !this.execution) this.onUserMutation?.(lease.sessionId, result.revision)
         await this.acknowledge(lease)
         if (options.selectBinding && result.bindings[options.selectBinding]) {
           const state = (await this.host.command({ type: "get_state" })) as CanvasState
@@ -1120,11 +1124,12 @@ export function registerDesignCanvasHandlers(options: {
   readViewport?: (id: string) => CanvasViewportState | undefined
   copyStagedEntry?: DesignPackageService["copyStagedEntry"]
   readHtmlSession?: (source: HtmlSessionSource) => DesignSessionSnapshot
+  onUserMutation?: (sessionId: string, revision: number) => void
 }) {
   const controller = new DesignCanvasController(options.documents, options.host, {
     patch: options.patchViewport,
     read: options.readViewport
-  })
+  }, false, options.onUserMutation)
   const emitCanvasImportFacts = (
     sessionIds: readonly string[],
     request: { jobId: string; commandId: string },

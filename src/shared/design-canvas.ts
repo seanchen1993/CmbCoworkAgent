@@ -646,6 +646,9 @@ export interface CanvasRunProgress {
   referenceNotes?: string
   viewPlan?: CanvasViewPlan
   layoutPlan?: CanvasLayoutPlan
+  /** Latest canvas_check_layout result retained for Goal checkpoints. */
+  diagnostics?: CanvasLayoutDiagnostic[]
+  layoutChecked?: boolean
   outcome?: "completed" | "inspection" | "partial"
 }
 

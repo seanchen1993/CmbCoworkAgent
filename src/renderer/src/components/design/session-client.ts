@@ -35,6 +35,7 @@ import {
   type SessionMeta,
   type TabState
 } from "../../../../shared/managed-design-session"
+import type { DesignGoalControlResult, DesignGoalEvent, DesignGoalProjection } from "../../../../shared/design-goal"
 import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignGroupRoute, DesignPageRole } from "../../../../shared/design-group-route"
 import type { DesignGroupFlowMap } from "../../../../shared/design-group-flow"
@@ -129,6 +130,21 @@ export class DesignSessionClient {
     return this.api.cancelGate({ sessionId, stage })
   }
 
+  goalControl(sessionId: string, message: string): Promise<DesignGoalControlResult> {
+    if (!this.api.goalControl) return Promise.reject(new Error("当前应用不支持 Design Goal"))
+    return this.api.goalControl(sessionId, message)
+  }
+
+  getGoalState(sessionId: string): Promise<DesignGoalProjection> {
+    if (!this.api.getGoalState) return Promise.resolve({ state: null, events: [], latestCheckpoint: null })
+    return this.api.getGoalState(sessionId)
+  }
+
+  getGoalEvents(sessionId: string, limit?: number): Promise<DesignGoalEvent[]> {
+    if (!this.api.getGoalEvents) return Promise.resolve([])
+    return this.api.getGoalEvents(sessionId, limit)
+  }
+
   async flushCanvas(sessionId?: string) {
     const attachment = this.canvasAttachment
     if (sessionId && attachment?.sessionId !== sessionId) throw new Error("画布尚未就绪")
@@ -158,10 +174,12 @@ export class DesignSessionClient {
     if ((this.versions.get(change.id) ?? -1) > change.seq) return
     // A mutation can arrive through both the change event and its IPC reply.
     // Still accept a full open reply after a metadata-only event at the same seq.
+    const carriesGoalProjection = change.goal !== undefined || change.snapshot?.goal !== undefined
     if (
       this.versions.get(change.id) === change.seq &&
       !change.deleted &&
-      (!change.snapshot || this.snapshots.get(change.id)?.seq === change.seq)
+      (!change.snapshot || this.snapshots.get(change.id)?.seq === change.seq) &&
+      !carriesGoalProjection
     )
       return
     if (change.metadataOnly) {

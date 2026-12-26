@@ -171,6 +171,9 @@ export interface DesignRunDependencies {
   publishGroups?: (change: DesignGroupsChanged) => void
   canvasSettled?: (id: string) => void
   runSettled?: (id: string) => void
+  beforeUserMutation?: (id: string, reason: string) => void
+  afterSessionSaveInTransaction?: (snapshot: DesignSessionSnapshot, request?: DesignRunRequest) => void
+  onRuntimeRestore?: () => void
   maxConcurrent?: number
 }
 
@@ -495,6 +498,12 @@ export class DesignRunManager {
     return clone(this.ensureLoaded(id))
   }
 
+  /** Returns the run request currently owning a session, when one exists. */
+  getActiveRun(id: string): { id: string; request: DesignRunRequest } | null {
+    const run = this.active.get(id)
+    return run ? { id: run.id, request: clone(run.request) } : null
+  }
+
   /** Check the main-process import origin without cloning the whole document for every asset. */
   capturePreviewPath(id: string): string | undefined {
     const { state, workspacePath } = this.ensureLoaded(id)
@@ -672,6 +681,7 @@ export class DesignRunManager {
       if (!placementOnly) await this.deps.validateDirectEdit?.(candidate, before)
       this.assertEditTargetCurrent(id, before)
       const next = this.get(id)
+      this.deps.beforeUserMutation?.(id, "direct edit")
       next.state.html = candidate.html
       if (candidate.pageImages?.length) {
         next.state.assetBackedPreview = true
@@ -711,7 +721,20 @@ export class DesignRunManager {
         undefined,
         journal,
         { commandId: command.commandId, hash, revision: next.state.artifactRevision },
-        id
+        id,
+        undefined,
+        undefined,
+        undefined,
+        {
+          id: randomUUID(),
+          sessionId: id,
+          revision: next.state.artifactRevision,
+          kind: "direct",
+          action: "edit",
+          summary: candidate.summary,
+          diff: { ...summarizeHtmlChange(before.state.html, candidate.html) },
+          createdAt: Date.now()
+        }
       )
     } finally {
       this.editing.delete(id)
@@ -1139,6 +1162,7 @@ export class DesignRunManager {
         isSingleDesignVariant(next.state, next.meta)
       )
       if (issue) throw new Error(issue)
+      this.deps.beforeUserMutation?.(id, "HTML artifact edit")
       next.state.artifactRevision = (next.state.artifactRevision ?? 0) + 1
       next.state.appliedPatch = null
       next.state.patchStatus = null
@@ -1203,6 +1227,7 @@ export class DesignRunManager {
       if (!next.state.tweaks) throw new Error("设计没有可调参数")
       next.state.tweaks = editTweaks(next.state.tweaks, command)
     }
+    this.deps.beforeUserMutation?.(id, "design tweak")
     return this.commit(next, [
       {
         type: "tweaks_changed",
@@ -2036,8 +2061,13 @@ export class DesignRunManager {
       } else if (event.type === "done") {
         if (run.request.kind === "canvas") {
           const progress = state.canvasRun
-          if (progress && event.canvasOutcome)
-            state.canvasRun = { ...progress, outcome: event.canvasOutcome }
+          if (progress && (event.canvasOutcome || event.canvasLayoutChecked !== undefined || event.canvasLayoutDiagnostics))
+            state.canvasRun = {
+              ...progress,
+              ...(event.canvasOutcome ? { outcome: event.canvasOutcome } : {}),
+              ...(event.canvasLayoutChecked !== undefined ? { layoutChecked: event.canvasLayoutChecked } : {}),
+              ...(event.canvasLayoutDiagnostics ? { diagnostics: event.canvasLayoutDiagnostics } : {})
+            }
           const summary = event.canvasSummary?.trim().slice(0, 4000)
           assistant.content =
             summary ||
@@ -2480,6 +2510,7 @@ export class DesignRunManager {
         value
       })
     }
+    this.deps.beforeUserMutation?.(id, `patch ${operation}`)
     next.state.html = undo ? journal.beforeHtml : journal.afterHtml
     next.state.artifactRevision = revision + 1
     next.state.appliedPatch = {
@@ -2915,6 +2946,7 @@ export class DesignRunManager {
   }
 
   interruptAll(): void {
+    this.deps.onRuntimeRestore?.()
     for (const run of [...this.active.values()]) {
       this.deps.cancelUserInputs?.(run.request.designSessionId, run.id, "应用已退出，设计运行已中断")
       this.receive(run, { type: "interrupted" })
@@ -3091,7 +3123,8 @@ export class DesignRunManager {
       canvasCommit,
       trustedOrigin,
       route,
-      changeHistory
+      changeHistory,
+      { afterSaveInTransaction: () => this.deps.afterSessionSaveInTransaction?.(next, request) }
     )
     Object.assign(next.meta, membership)
     this.committedInSession.add(next.id)

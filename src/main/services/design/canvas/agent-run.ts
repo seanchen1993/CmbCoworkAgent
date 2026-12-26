@@ -1,7 +1,7 @@
 import { AIMessage, AIMessageChunk, HumanMessage, ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type {
-  CanvasContextDocument, CanvasRunProgress, CanvasScenario
+  CanvasContextDocument, CanvasLayoutDiagnostic, CanvasRunProgress, CanvasScenario
 } from "../../../../shared/design-canvas"
 import type { CanvasLayoutPlan, CanvasPlanningProfile, CanvasViewPlan } from "../../../../shared/design-canvas-plan"
 import { isContextCompactionStreamPayload } from "../../../../shared/context-compaction-events"
@@ -107,7 +107,7 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
     let attemptedEdit = false
     let latestRevision = "pageId" in layout ? layout.revision : options.continuation?.latestRevision ?? 0
     const startRevision = latestRevision
-    let lastLayoutCheck: { revision: number; complete: boolean } | undefined
+    let lastLayoutCheck: { revision: number; complete: boolean; diagnostics: CanvasLayoutDiagnostic[] } | undefined
     const hasActiveSelection = "selection" in selection && Boolean(selection.selection?.length)
     const existingArtboardCount = "artboardCount" in state ? state.artboardCount ?? 0 : 0
     const requiresInitialViewPlan = options.planningProfile === "requirement-prototype" && existingArtboardCount === 0
@@ -158,8 +158,8 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
         return true
       },
       allowSection: (sectionId) => Boolean(plannedSections?.includes(sectionId)),
-      onLayout: (_diagnostics, revision, complete) => {
-        lastLayoutCheck = { revision, complete }
+      onLayout: (diagnostics, revision, complete) => {
+        lastLayoutCheck = { revision, complete, diagnostics }
       }
     })
     const allowedToolNames = canvasModelToolNames(tools, { vision: options.vision })
@@ -304,8 +304,11 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       signal.throwIfAborted()
       if ("layout" in checked && checked.layout) {
         const result = scanCanvasLayout(checked.layout, { pageId: checked.pageId, limit: 1, plannedLayout: layoutPlan })
-        lastLayoutCheck = { revision: checked.revision,
-          complete: !checked.truncated && !result.scanTruncated && result.counts.error === 0 }
+        lastLayoutCheck = {
+          revision: checked.revision,
+          complete: !checked.truncated && !result.scanTruncated && result.counts.error === 0,
+          diagnostics: result.diagnostics
+        }
       }
     }
     const verified = lastLayoutCheck?.revision === latestRevision && lastLayoutCheck.complete
@@ -313,7 +316,13 @@ export async function executeCanvasAgent(options: CanvasExecutionOptions) {
       (completedWork && !verified) || (attemptedEdit && !completedWork)
       ? "partial"
       : completedWork ? "completed" : "inspection"
-    options.emit({ type: "done", canvasSummary: summary, canvasOutcome })
+    options.emit({
+      type: "done",
+      canvasSummary: summary,
+      canvasOutcome,
+      canvasLayoutChecked: Boolean(lastLayoutCheck),
+      canvasLayoutDiagnostics: lastLayoutCheck?.diagnostics ?? []
+    })
   } catch (error) {
     if (signal.aborted) options.emit({ type: "cancelled" })
     else throw error

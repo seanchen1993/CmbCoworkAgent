@@ -228,6 +228,8 @@ import {
 } from "../../shared/thread-incarnation"
 import { DesignSessionStore } from "../services/design/session-store"
 import { DesignRunManager } from "../services/design/run-manager"
+import { DesignGoalManager } from "../services/design/design-goal-manager"
+import { DesignGoalRunner } from "../services/design/design-goal-runner"
 import { designModeTelemetry } from "../services/design/design-mode-telemetry"
 import {
   setDesignUserInputWindowAuthorizer,
@@ -2911,7 +2913,16 @@ export function registerDesignHandlers(
   setDesignUserInputWindowAuthorizer((sessionId, windowId) => subscribers.get(windowId)?.has(sessionId) === true)
   const galleryOwners = new Set<number>()
   const runObservers = new Map<string, (change: DesignSessionChange) => void>()
+  let designGoalRunner: DesignGoalRunner | undefined
+  const withGoalProjection = (snapshot: DesignSessionSnapshot): DesignSessionSnapshot =>
+    designGoalRunner ? { ...snapshot, goal: designGoalRunner.projection(snapshot.id) } : snapshot
   const publish = (change: DesignSessionChange) => {
+    if (change.snapshot && designGoalRunner) {
+      change = {
+        ...change,
+        snapshot: withGoalProjection(change.snapshot)
+      }
+    }
     runObservers.get(change.id)?.(change)
     for (const window of BrowserWindow.getAllWindows()) {
       if (canvasExecution.owns(window)) continue
@@ -2989,6 +3000,7 @@ export function registerDesignHandlers(
       })
   }
   const sessionStore = new DesignSessionStore(getDb(), pushGrants)
+  const designGoalManager = new DesignGoalManager()
   const designGateService = new DesignGateService(
     sessionStore,
     undefined,
@@ -3038,6 +3050,14 @@ export function registerDesignHandlers(
       void canvasController.refreshSession(id)
     },
     runSettled: notifyDesignSessionIdle,
+    beforeUserMutation: (id, reason) => {
+      const snapshot = manager.get(id)
+      if (designGoalManager.getActive(id)) designGoalManager.pause(id, reason, snapshot)
+    },
+    afterSessionSaveInTransaction: (snapshot, request) => {
+      designGoalManager.persistRunCommitInTransaction(snapshot, request)
+    },
+    onRuntimeRestore: () => designGoalManager.pauseActiveGoalsForRuntimeRestore(),
     assertSessionAvailable: (id) => {
       assertDesignSessionNotDeleting(id)
       designPackageService.assertSessionAvailable(id)
@@ -4051,6 +4071,48 @@ export function registerDesignHandlers(
       }
     }
   })
+  designGoalRunner = new DesignGoalRunner({
+    manager,
+    goals: designGoalManager,
+    getSession: (id) => manager.get(id),
+    startRun: async (request, snapshot) => {
+      if (!snapshot.state.canvas) return manager.start(request)
+      const owner = BrowserWindow.getAllWindows().find(
+        (window) =>
+          !window.isDestroyed() &&
+          !window.webContents.isDestroyed() &&
+          (!isCanvasOwner || isCanvasOwner(window)) &&
+          subscribers.get(window.webContents.id)?.has(snapshot.id)
+      )
+      if (!owner) throw new Error("画布窗口未打开或尚未完成加载，无法运行 Design Goal")
+      return canvasController.prepareRun(owner, snapshot.id, async (canvasTarget) => {
+        const current = manager.get(snapshot.id).state
+        const canvasReferences = validateCanvasReferences(current)
+        const canvasImages = await canvasDocuments.imageReferences(
+          snapshot.id,
+          current.attachedCanvasImages ?? []
+        )
+        canvasDocuments.assertRunSubmissionAllowed(snapshot.id)
+        return manager.start({
+          ...request,
+          canvasTarget,
+          canvasReferences,
+          canvasDocuments: undefined,
+          canvasPreferences: undefined,
+          canvasImages
+        })
+      })
+    }
+  })
+  designGoalManager.setOnChange((id) => {
+    try {
+      const snapshot = manager.get(id)
+      publish({ id: snapshot.id, seq: snapshot.seq, meta: snapshot.meta, snapshot: withGoalProjection(snapshot) })
+    } catch {
+      // The design session may be deleted while a goal event is being persisted.
+    }
+  })
+  designGoalManager.pauseActiveGoalsForRuntimeRestore("应用启动恢复，需显式 /goal resume")
   const unsubscribeDesignPendingUserInput = subscribePendingUserInput((request) => {
     const binding = request.designBinding
     if (!binding) return
@@ -4447,6 +4509,12 @@ export function registerDesignHandlers(
     withGroupCreation,
     readSessionGroup: (id) => manager.getSummary(id).meta.groupId ?? null,
     isOwner: isCanvasOwner,
+    onUserMutation: (id, revision) => {
+      const snapshot = manager.get(id)
+      if (designGoalManager.getActive(id)) {
+        designGoalManager.pause(id, `用户画布编辑提交 revision ${revision}`, snapshot)
+      }
+    },
     resolveDesignSystem: (id) => getDesignSystemById(id).info,
     workspace: () => workspaces.parent(),
     workspaces,
@@ -5122,7 +5190,29 @@ export function registerDesignHandlers(
         designPackageService.sweepStaleStagingDirs(snapshot.workspacePath)
       if (sessionStore.listWorkspaceRelocations().some((entry) => entry.id === id))
         retryWorkspaceRelocation(id)
-      return snapshot
+      return withGoalProjection(snapshot)
+    }
+  )
+  ipcMain.handle(
+    "design:session-goal-control",
+    async (event, input: { sessionId: string; message: string }) => {
+      requireCanvasSubscriber(event, input.sessionId)
+      if (!designGoalRunner) throw new Error("Design Goal runtime is not ready")
+      return designGoalRunner.control(input.sessionId, input.message)
+    }
+  )
+  ipcMain.handle(
+    "design:session-goal-state",
+    (event, sessionId: string) => {
+      requireCanvasSubscriber(event, sessionId)
+      return designGoalRunner?.projection(sessionId) ?? designGoalManager.emptyProjection()
+    }
+  )
+  ipcMain.handle(
+    "design:session-goal-events",
+    (event, sessionId: string, limit?: number) => {
+      requireCanvasSubscriber(event, sessionId)
+      return designGoalRunner?.events(sessionId, limit) ?? []
     }
   )
   ipcMain.handle(
@@ -6085,6 +6175,13 @@ export function registerDesignHandlers(
       const prior = sessionStore.findRequest(turn.requestId)
       if (prior?.sessionId === turn.id && snapshot.state.lastCompletedRunId === prior.runId)
         return snapshot
+      const activeGoal = designGoalManager.getActive(turn.id)
+      if (activeGoal) {
+        const activeRun = manager.getActiveRun(turn.id)
+        designGoalManager.pause(turn.id, "remote Design message preempted the active goal", snapshot)
+        if (activeRun?.request.goalTurn) manager.stop(turn.id)
+        throw new Error("Design Goal 已自动暂停：收到远程设计消息，请在桌面发送 /goal resume。")
+      }
       if (snapshot.activeRunId || runObservers.has(turn.id))
         throw new Error("设计会话正在运行，请等待完成")
       const userPrompt = turn.message.trim()
@@ -6168,8 +6265,18 @@ export function registerDesignHandlers(
       designPackageService.assertSessionAvailable(request.designSessionId)
       if (request.canvasScenario && !CANVAS_SCENARIOS.includes(request.canvasScenario))
         throw new Error("无效的画布场景")
-      const snapshot = manager.get(request.designSessionId)
+      let snapshot = manager.get(request.designSessionId)
       workspaces.resolveSession(snapshot, request.expectedWorkspaceRevision)
+      const activeGoal = designGoalManager.getActive(request.designSessionId)
+      if (activeGoal) {
+        const activeRun = manager.getActiveRun(request.designSessionId)
+        designGoalManager.pause(request.designSessionId, "ordinary Design message requires explicit /goal resume", snapshot)
+        if (activeRun?.request.goalTurn) {
+          manager.stop(request.designSessionId)
+          throw new Error("Design Goal 已暂停：收到用户消息，请发送 /goal resume。")
+        }
+        snapshot = manager.get(request.designSessionId)
+      }
       const { state } = snapshot
       const firstHtmlOrVectorPrompt =
         !state.canvas &&

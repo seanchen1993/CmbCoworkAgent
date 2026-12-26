@@ -20,6 +20,23 @@ export interface DesignModeTelemetry {
   importCompleted(input: DesignModeTelemetryBase & { requestId?: string; jobId?: string; commandId?: string; importSource?: string; importMode: DesignImportMode }): void
   artifactCommitted(input: DesignModeTelemetryBase & { artifactRevision: number; artifactKind?: string }): void
   sessionDeleted(input: DesignModeTelemetryBase): void
+  goalStarted(input: DesignGoalTelemetryInput): void
+  goalStageCompleted(input: DesignGoalTelemetryInput): void
+  goalPaused(input: DesignGoalTelemetryInput): void
+  goalResumed(input: DesignGoalTelemetryInput): void
+  goalBlocked(input: DesignGoalTelemetryInput): void
+  goalCompleted(input: DesignGoalTelemetryInput): void
+  goalCheckpointCreated(input: DesignGoalTelemetryInput): void
+}
+
+export interface DesignGoalTelemetryInput extends DesignModeTelemetryBase {
+  goalId: string
+  mode: "html" | "vector"
+  stage?: string
+  turnsUsed?: number
+  revision?: number
+  verdict?: string
+  errorCode?: string
 }
 
 const safe = (value: unknown, max = 160): string | undefined => {
@@ -96,8 +113,28 @@ export function createDesignModeTelemetry(): DesignModeTelemetry {
     sessionDeleted(input) {
       const sessionId = stablePart(input.designSessionId)
       emit(DESIGN_EVENTS.sessionDeleted, input, { dedupeKey: `session:${sessionId}` })
-    }
-  }
+    },
+    ...Object.fromEntries(([
+      ["goalStarted", DESIGN_EVENTS.goalStarted],
+      ["goalStageCompleted", DESIGN_EVENTS.goalStageCompleted],
+      ["goalPaused", DESIGN_EVENTS.goalPaused],
+      ["goalResumed", DESIGN_EVENTS.goalResumed],
+      ["goalBlocked", DESIGN_EVENTS.goalBlocked],
+      ["goalCompleted", DESIGN_EVENTS.goalCompleted],
+      ["goalCheckpointCreated", DESIGN_EVENTS.goalCheckpointCreated]
+    ] as const).map(([method, eventName]) => [method, (input: DesignGoalTelemetryInput) => {
+      emit(eventName, input, {
+        goalId: stablePart(input.goalId),
+        mode: input.mode,
+        ...(input.stage ? { stage: safe(input.stage, 40) } : {}),
+        ...(Number.isFinite(input.turnsUsed) ? { turnsUsed: Math.max(0, Math.floor(input.turnsUsed!)) } : {}),
+        ...(Number.isFinite(input.revision) ? { revision: Math.max(0, Math.floor(input.revision!)) } : {}),
+        ...(input.verdict ? { verdict: safe(input.verdict, 40) } : {}),
+        ...(input.errorCode ? { errorCode: safe(input.errorCode, 80) } : {}),
+        dedupeKey: `${eventName}:${stablePart(input.designSessionId)}:${stablePart(input.goalId)}:${input.turnsUsed ?? input.revision ?? "event"}`
+      })
+    }]))
+  } as DesignModeTelemetry
 }
 
 export const designModeTelemetry = createDesignModeTelemetry()

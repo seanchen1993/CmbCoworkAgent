@@ -5334,6 +5334,10 @@ const api = {
       return () => ipcRenderer.removeListener(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
     }) satisfies DesignSystemLibraryApi["onSystemExtractionProgress"],
     sessions: {
+      goalControl: (sessionId, message) =>
+        ipcRenderer.invoke("design:session-goal-control", { sessionId, message }),
+      getGoalState: (sessionId) => ipcRenderer.invoke("design:session-goal-state", sessionId),
+      getGoalEvents: (sessionId, limit) => ipcRenderer.invoke("design:session-goal-events", sessionId, limit),
       listGroups: () => ipcRenderer.invoke("design:groups-list"),
       createGroup: (request) => ipcRenderer.invoke("design:group-create", request),
       renameGroup: (request) => ipcRenderer.invoke("design:group-rename", request),

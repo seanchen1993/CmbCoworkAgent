@@ -104,6 +104,11 @@ export interface CanvasSessionHeadItem {
   revision: number
 }
 
+export interface DesignSessionSaveOptions {
+  /** Runs after all Design session rows have been written, before COMMIT. */
+  afterSaveInTransaction?: () => void
+}
+
 type Row = Record<string, unknown>
 
 function placement(row: Row) {
@@ -944,7 +949,8 @@ export class DesignSessionStore {
     canvasCommit?: CanvasCommit,
     trustedOrigin?: DesignRequirementOrigin,
     route?: Pick<DesignGroupRoute, "routePath" | "pageRole" | "sourceEntryPath">,
-    changeHistory?: DesignChangeHistory
+    changeHistory?: DesignChangeHistory,
+    options?: DesignSessionSaveOptions
   ): ReturnType<typeof placement> {
     const { messages, ...state } = snapshot.state
     this.db.run("BEGIN IMMEDIATE")
@@ -1151,6 +1157,7 @@ export class DesignSessionStore {
           completedRun.status,
           completedRun.id
         ])
+      options?.afterSaveInTransaction?.()
       this.db.run("COMMIT")
       snapshot.workspaceRevision = workspaceRevision
       return membership
