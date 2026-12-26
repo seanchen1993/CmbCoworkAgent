@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import type { WorkspaceCalls } from "./support/design-workspace-api"
 import { chromium, type Locator } from "playwright"
 import { designBrowserStyles } from "./support/design-browser-styles"
@@ -65,6 +66,7 @@ const bundle = await build({
     "import.meta.url": "location.href"
   },
   plugins: [
+    createDesignVectorPreviewEsbuildPlugin(),
     {
       name: "non-design-boundaries",
       setup(builder) {

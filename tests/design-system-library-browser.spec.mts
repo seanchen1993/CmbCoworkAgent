@@ -5,7 +5,8 @@ import path from "node:path"
 import http from "node:http"
 import { fileURLToPath } from "node:url"
 import { designBrowserStyles } from "./support/design-browser-styles"
-import { buildSync } from "esbuild"
+import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { chromium } from "playwright"
 import { DesignSystemLibrary } from "../src/main/services/design/system-library"
 import {
@@ -34,7 +35,7 @@ const builtin = {
   path: "/builtin/DESIGN.md"
 }
 const builtinContent = "# 内置示例\n\n正文 14px，按钮圆角 8px。"
-const bundle = buildSync({
+const bundle = (await build({
   entryPoints: [
     fileURLToPath(new URL("./support/design-system-library-fixture.tsx", import.meta.url))
   ],
@@ -49,8 +50,9 @@ const bundle = buildSync({
     "process.env.NODE_ENV": '"development"',
     "import.meta.url": "location.href",
     "import.meta.env": "{}"
-  }
-}).outputFiles[0].contents
+  },
+  plugins: [createDesignVectorPreviewEsbuildPlugin()]
+})).outputFiles[0].contents
 const css = await designBrowserStyles()
 const server = http.createServer((request, response) => {
   if (request.url === "/app.js") {

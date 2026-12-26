@@ -8,7 +8,8 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import AdmZip from "adm-zip"
 import { designBrowserStyles } from "./support/design-browser-styles"
-import { buildSync } from "esbuild"
+import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { chromium } from "playwright"
 import type {
   DesignMarketActor,
@@ -159,7 +160,7 @@ const transport = new DesignMarketHttpClient(marketUrl, (actor) =>
 )
 
 // Bundle React UI fixture
-const bundle = buildSync({
+const bundle = (await build({
   entryPoints: [fileURLToPath(new URL("./support/design-market-fixture.tsx", import.meta.url))],
   bundle: true,
   write: false,
@@ -169,8 +170,9 @@ const bundle = buildSync({
   jsx: "automatic",
   tsconfig: "tsconfig.web.json",
   loader: { ".png": "dataurl", ".avif": "dataurl" },
-  define: { "process.env.NODE_ENV": '"development"', "import.meta.url": "location.href", "import.meta.env": "{}" }
-}).outputFiles[0].contents
+  define: { "process.env.NODE_ENV": '"development"', "import.meta.url": "location.href", "import.meta.env": "{}" },
+  plugins: [createDesignVectorPreviewEsbuildPlugin()]
+})).outputFiles[0].contents
 
 const css = await designBrowserStyles()
 const uiServer = http.createServer((request, response) => {

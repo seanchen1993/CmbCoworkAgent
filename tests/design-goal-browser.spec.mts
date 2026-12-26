@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { chromium } from "playwright"
 import { designBrowserStyles } from "./support/design-browser-styles"
 
@@ -59,21 +60,24 @@ const bundle = await build({
     "import.meta.env": JSON.stringify({}),
     "import.meta.url": "location.href"
   },
-  plugins: [{
-    name: "fixture-boundaries",
-    setup(builder) {
-      builder.onResolve({ filter: /\/lib\/thread-context$/ }, (args) =>
-        args.importer.endsWith("/ThreadSearchDialog.tsx") || args.importer.endsWith("/ThreadSidebar.tsx")
-          ? { path: "inactive-thread", namespace: "fixture" }
-          : undefined
-      )
-      builder.onLoad({ filter: /^inactive-thread$/, namespace: "fixture" }, () => ({
-        contents: "export const useThreadStateSelector = () => null; export const useThreadContext = () => ({ cleanupThread: () => {} }); export const useThreadStateSummaries = () => ({}); export const useAllStreamLoadingStates = () => ({})"
-      }))
-      builder.onLoad({ filter: /\/use-requirement-sidebar\.ts$/ }, () => ({ contents: "export const useRequirementSidebar = () => ({ directory: { setVisible: () => {} }, view: { rows: [] } })", loader: "tsx" }))
-      builder.onLoad({ filter: /\/RequirementEntryView\.tsx$/ }, () => ({ contents: "export const RequirementEntryView = () => <div>需求列表夹具</div>", loader: "tsx" }))
+  plugins: [
+    createDesignVectorPreviewEsbuildPlugin(),
+    {
+      name: "fixture-boundaries",
+      setup(builder) {
+        builder.onResolve({ filter: /\/lib\/thread-context$/ }, (args) =>
+          args.importer.endsWith("/ThreadSearchDialog.tsx") || args.importer.endsWith("/ThreadSidebar.tsx")
+            ? { path: "inactive-thread", namespace: "fixture" }
+            : undefined
+        )
+        builder.onLoad({ filter: /^inactive-thread$/, namespace: "fixture" }, () => ({
+          contents: "export const useThreadStateSelector = () => null; export const useThreadContext = () => ({ cleanupThread: () => {} }); export const useThreadStateSummaries = () => ({}); export const useAllStreamLoadingStates = () => ({})"
+        }))
+        builder.onLoad({ filter: /\/use-requirement-sidebar\.ts$/ }, () => ({ contents: "export const useRequirementSidebar = () => ({ directory: { setVisible: () => {} }, view: { rows: [] } })", loader: "tsx" }))
+        builder.onLoad({ filter: /\/RequirementEntryView\.tsx$/ }, () => ({ contents: "export const RequirementEntryView = () => <div>需求列表夹具</div>", loader: "tsx" }))
+      }
     }
-  }]
+  ]
 })
 
 const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined })

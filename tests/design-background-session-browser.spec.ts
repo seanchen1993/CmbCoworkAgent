@@ -4,6 +4,7 @@ import { createServer } from "node:http"
 import { DatabaseSync } from "node:sqlite"
 import { basename, dirname, resolve } from "node:path"
 import { build, transformSync } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { prepareEditableSource } from "../src/main/services/design/direct-edit"
@@ -154,6 +155,7 @@ const bundle = await build({
     "process.env.NODE_ENV": '"test"'
   },
   plugins: [
+    createDesignVectorPreviewEsbuildPlugin(),
     {
       name: "fixture-app-store",
       setup(builder) {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { resolve } from "node:path"
 import { designBrowserStyles } from "./support/design-browser-styles"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { chromium } from "playwright"
 import { buildDesignCanvasRuntimeScript } from "../src/main/services/design/canvas-runtime-script"
 import {
@@ -117,7 +118,8 @@ const bundle = await build({
     "import.meta.hot": "undefined",
     "import.meta.env": JSON.stringify({ VITE_DESIGN_GUIDE_URL: DESIGN_GUIDE_URL }),
     "import.meta.url": "location.href"
-  }
+  },
+  plugins: [createDesignVectorPreviewEsbuildPlugin()]
 })
 
 function contrast(first: string, second: string): number {

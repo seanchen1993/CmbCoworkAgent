@@ -7,6 +7,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { _electron, type ConsoleMessage, type ElectronApplication, type Page } from "playwright"
 import {
   CANVAS_API,
@@ -100,6 +101,7 @@ try {
     bundle: true, platform: "browser", jsx: "automatic", outfile: overlayBundle,
     alias: { "@": resolve("src/renderer/src") },
     define: { "process.env.NODE_ENV": '"test"' },
+    plugins: [createDesignVectorPreviewEsbuildPlugin()],
     stdin: { resolveDir: process.cwd(), loader: "tsx", contents: `
       import { useState } from "react"
       import { createRoot } from "react-dom/client"

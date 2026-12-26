@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { build } from "esbuild"
+import { createDesignVectorPreviewEsbuildPlugin } from "../scripts/design-vector-preview-runtime-plugin"
 import { chromium, type Browser, type Page } from "playwright"
 import type { WorkspaceCalls } from "./support/design-workspace-api"
 import { designBrowserStyles } from "./support/design-browser-styles"
@@ -114,7 +115,8 @@ const fixture = await build({
     "import.meta.hot": "undefined",
     "import.meta.url": "location.href",
     "import.meta.env": JSON.stringify({ DEV: false, VITE_LEANSTAR_REVIEW_GATEWAY_URL: origin })
-  }
+  },
+  plugins: [createDesignVectorPreviewEsbuildPlugin()]
 })
 async function verifyCanvas(page: Page): Promise<void> {
   await page.route(`${origin}/**`, (route) => {

@@ -1,18 +1,9 @@
 import { resolve } from "node:path"
 import { defineConfig } from "vitest/config"
+import { createDesignVectorPreviewVitestStubPlugin } from "./scripts/design-vector-preview-runtime-plugin"
 
 export default defineConfig({
-  plugins: [
-    {
-      name: "design-canvas-vector-preview-runtime-test",
-      resolveId(id: string) {
-        return id === "virtual:design-canvas-vector-preview-runtime" ? "\0design-canvas-vector-preview-runtime-test" : undefined
-      },
-      load(id: string) {
-        return id === "\0design-canvas-vector-preview-runtime-test" ? "export default \"\"" : undefined
-      }
-    }
-  ],
+  plugins: [createDesignVectorPreviewVitestStubPlugin()],
   resolve: {
     alias: {
       "@": resolve(__dirname, "src/renderer/src"),
