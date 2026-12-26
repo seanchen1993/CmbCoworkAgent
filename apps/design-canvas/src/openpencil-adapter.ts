@@ -8,12 +8,17 @@ import { createSVGNodes } from "@open-pencil/core/io/formats/svg"
 import { exportFigFile, parseFigFile } from "@open-pencil/core/io/formats/fig"
 import { headlessRenderNodes, headlessRenderThumbnail } from "@open-pencil/core/io/formats/raster"
 import type { SceneGraph, SceneNode } from "@open-pencil/scene-graph"
+import type { LayoutGrid, SharedStyleKind, VariableType, VariableValue } from "@open-pencil/scene-graph"
 import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
 import { instanceOverrideFields, recordInstanceOverride } from "@open-pencil/scene-graph/instances"
+import { createInstanceOverrideState } from "@open-pencil/scene-graph/instances/overrides"
+import { getSharedStyles, internalCanvas, newSharedStyleId, sharedStyleDetachPatch, sharedStylePatch, sharedStyleTypeForKind } from "@open-pencil/scene-graph/shared-styles"
+import { defaultTokenImportOptions, planTokenImport, readDesignTokens } from "@open-pencil/core/io/formats/design-tokens"
 import { reactive, watch } from "vue"
-import { CANVAS_LAYOUT_MODES, CANVAS_MAX_GRID_TRACKS, isCanvasGridTrack, isCanvasLayoutContainer } from "../../../src/shared/design-canvas"
+import { CANVAS_LAYOUT_MODES, CANVAS_MAX_GRID_TRACKS, isCanvasGridPosition, isCanvasGridTrack, isCanvasLayoutContainer, type CanvasDiagnostic, type CanvasDiagnosticsState, type CanvasDiagnosticSource } from "../../../src/shared/design-canvas"
 import { isCanvasGradientType, parseCanvasPaint } from "../../../src/shared/design-canvas-paint"
 import { prototypePlugin } from "../../../src/shared/design-canvas-split"
+import { PROTOTYPE_INTERACTION_KEY, PROTOTYPE_VIEW_KEY, readPrototypeMetadata, type PrototypeAction, type PrototypeViewMetadata } from "../../../src/shared/design-canvas-prototype"
 import { fontFamilyKey } from "../../../src/shared/design-canvas-fonts"
 import {
   canvasBatchFingerprint,
@@ -37,6 +42,13 @@ import { createFontNotice } from "./font-notice"
 import { createImportViewport, firstImportPage } from "./import-viewport"
 import { canvasRgbHex, readableCanvasColor } from "../../../src/shared/design-canvas-theme"
 import type { CanvasPresentationTheme } from "./theme"
+import { executeCanvasExport, type CanvasExportRequest } from "./export/export-targets"
+import { parsePrototypeData, writePrototypeData, type PrototypeDataV1 } from "./components/PrototypeInteractionEditor"
+import { parseSliceRegions, writeSliceRegions, type SliceRegion } from "./components/SliceTool"
+import { reverseVectorNetwork, setSelectedVertexMirroring, setVectorPathClosed, updateVectorRegionFill } from "./components/VectorEditPanel"
+import { canConvertTextToOutline, outlineConversionPatch, validateOutlineNetwork } from "./components/TextOutlineCommand"
+import { textNodeToOutlinePath } from "../node_modules/@open-pencil/core/dist/canvas/text/outlines/glyphs.js"
+import { pathToNetwork } from "../node_modules/@open-pencil/core/dist/canvas/paths/network.js"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
 
 const MAX_FIG_BYTES = 32 * 1024 * 1024
@@ -116,6 +128,9 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"], curren
           (key !== "fontSize" || nodeType === "TEXT") &&
           (key !== "itemSpacing" || layoutContainer)
         break
+      case "cornerSmoothing":
+        valid = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
+        break
       case "opacity":
         valid = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1
         break
@@ -132,7 +147,37 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"], curren
         valid = layoutContainer && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384
         break
       case "strokeWeight":
+      case "borderTopWeight":
+      case "borderRightWeight":
+      case "borderBottomWeight":
+      case "borderLeftWeight":
         valid = typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384
+        break
+      case "strokeMiterLimit":
+        valid = typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 100
+        break
+      case "independentStrokeWeights":
+      case "itemReverseZIndex":
+      case "strokesIncludedInLayout":
+        valid = typeof value === "boolean"
+        break
+      case "primaryAxisAlign":
+        valid = layoutContainer && typeof value === "string" && ["MIN", "CENTER", "MAX", "SPACE_BETWEEN"].includes(value)
+        break
+      case "counterAxisAlignContent":
+        valid = layoutContainer && typeof value === "string" && ["AUTO", "SPACE_BETWEEN"].includes(value)
+        break
+      case "layoutPositioning":
+        valid = (value === "AUTO" || value === "ABSOLUTE")
+        break
+      case "layoutDirection":
+        valid = layoutContainer && typeof value === "string" && ["AUTO", "LTR", "RTL"].includes(value)
+        break
+      case "minWidth":
+      case "maxWidth":
+      case "minHeight":
+      case "maxHeight":
+        valid = value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384)
         break
       case "fontWeight":
         valid =
@@ -147,6 +192,36 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"], curren
           nodeType === "TEXT" &&
           typeof value === "string" &&
           ["LEFT", "CENTER", "RIGHT", "JUSTIFIED"].includes(value)
+        break
+      case "textAutoResize":
+        valid = nodeType === "TEXT" && ["NONE", "HEIGHT", "WIDTH_AND_HEIGHT"].includes(String(value))
+        break
+      case "textTruncation":
+        valid = nodeType === "TEXT" && ["DISABLED", "ENDING"].includes(String(value))
+        break
+      case "maxLines":
+        valid = nodeType === "TEXT" && (value === null || (Number.isSafeInteger(value) && (value as number) >= 1 && (value as number) <= 10_000))
+        break
+      case "textCase":
+        valid = nodeType === "TEXT" && ["ORIGINAL", "UPPER", "LOWER", "TITLE"].includes(String(value))
+        break
+      case "paragraphIndent":
+      case "listSpacing":
+        valid = nodeType === "TEXT" && typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 16_384
+        break
+      case "fontVariations":
+        valid = nodeType === "TEXT" && Array.isArray(value) && value.length <= 64 && value.every((item) =>
+          item && typeof item === "object" && typeof (item as { axis?: unknown }).axis === "string" &&
+          (item as { axis: string }).axis.length > 0 && (item as { axis: string }).axis.length <= 8 &&
+          typeof (item as { value?: unknown }).value === "number" && Number.isFinite((item as { value: number }).value)
+        )
+        break
+      case "fontFeatures":
+        valid = nodeType === "TEXT" && Array.isArray(value) && value.length <= 128 && value.every((item) =>
+          item && typeof item === "object" && typeof (item as { tag?: unknown }).tag === "string" &&
+          (item as { tag: string }).tag.length > 0 && (item as { tag: string }).tag.length <= 32 &&
+          typeof (item as { enabled?: unknown }).enabled === "boolean"
+        )
         break
       case "fill":
       case "stroke": {
@@ -177,6 +252,18 @@ function validatedProperties(input: unknown, nodeType: SceneNode["type"], curren
       case "gridTemplateColumns":
         valid = layoutContainer && Array.isArray(value) && value.length >= 1 &&
           value.length <= CANVAS_MAX_GRID_TRACKS && value.every(isCanvasGridTrack)
+        break
+      case "gridPosition":
+        valid = value === null || isCanvasGridPosition(value)
+        break
+      case "layoutGrids":
+        valid = layoutContainer && Array.isArray(value) && value.length <= 32 && value.every((grid) => {
+          if (!grid || typeof grid !== "object") return false
+          const item = grid as Partial<LayoutGrid>
+          return (item.pattern === undefined || ["COLUMNS", "ROWS", "GRID", "STRIPES"].includes(item.pattern)) &&
+            (item.visible === undefined || typeof item.visible === "boolean") &&
+            [item.count, item.offset, item.sectionSize, item.gutterSize].every((number) => number === undefined || number === null || (typeof number === "number" && Number.isFinite(number)))
+        })
         break
       case "fontFamily":
         valid =
@@ -440,6 +527,42 @@ function applyOperation(
       graph.updateNode(source.id, { pluginData: next })
       break
     }
+    case "set_prototype_view": {
+      const node = editable(operation.nodeId)
+      if (typeof operation.metadata !== "object" || !operation.metadata) throw new Error("原型视图元数据无效")
+      const metadata = { version: 1, ...operation.metadata }
+      const encoded = JSON.stringify(metadata)
+      if (encoded.length > 64 * 1024) throw new Error("原型视图元数据过大")
+      const next = (node.pluginData ?? []).filter((entry) => !(entry.pluginId === prototypePlugin && entry.key === PROTOTYPE_VIEW_KEY))
+      next.push({ pluginId: prototypePlugin, key: PROTOTYPE_VIEW_KEY, value: encoded })
+      graph.updateNode(node.id, { pluginData: next })
+      break
+    }
+    case "set_prototype_action": {
+      const node = editable(operation.nodeId)
+      const action = operation.action
+      if (!action || typeof action !== "object" || typeof action.type !== "string") throw new Error("原型动作无效")
+      const existing = readPrototypeMetadata<{ version?: number; triggers?: unknown[] }>(node, PROTOTYPE_INTERACTION_KEY)
+      const triggers = Array.isArray(existing?.triggers) ? [...existing.triggers] : []
+      const trigger = { id: `trigger-${node.id}-${operation.index ?? triggers.length}`, sourceNodeId: node.id, event: "click", actions: [action] }
+      if (operation.index !== undefined && Number.isSafeInteger(operation.index) && operation.index >= 0 && operation.index < triggers.length) triggers[operation.index] = trigger
+      else triggers.push(trigger)
+      const encoded = JSON.stringify({ version: 1, triggers })
+      if (encoded.length > 256 * 1024) throw new Error("原型交互数据过大")
+      const next = (node.pluginData ?? []).filter((entry) => !(entry.pluginId === prototypePlugin && entry.key === PROTOTYPE_INTERACTION_KEY))
+      next.push({ pluginId: prototypePlugin, key: PROTOTYPE_INTERACTION_KEY, value: encoded })
+      graph.updateNode(node.id, { pluginData: next })
+      break
+    }
+    case "remove_prototype_action": {
+      const node = editable(operation.nodeId)
+      const existing = readPrototypeMetadata<{ version?: number; triggers?: unknown[] }>(node, PROTOTYPE_INTERACTION_KEY)
+      const triggers = Array.isArray(existing?.triggers) ? existing.triggers.filter((_item, index) => index !== operation.index) : []
+      const next = (node.pluginData ?? []).filter((entry) => !(entry.pluginId === prototypePlugin && entry.key === PROTOTYPE_INTERACTION_KEY))
+      if (triggers.length) next.push({ pluginId: prototypePlugin, key: PROTOTYPE_INTERACTION_KEY, value: JSON.stringify({ version: 1, triggers }) })
+      graph.updateNode(node.id, { pluginData: next })
+      break
+    }
     case "image_fill": {
       const node = editable(operation.nodeId)
       const bytes = operation.bytes
@@ -539,6 +662,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     loadFont: loadOfflineFace,
     state: reactive(createDefaultEditorState(graph.getPages()[0].id))
   })
+  ;(editor.state as { showRulers?: boolean }).showRulers = true
   const importViewport = createImportViewport(editor)
   let presentation: CanvasPresentationTheme | undefined
   let pagePaint: {
@@ -548,6 +672,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let selection: { surface: string; theme: CanvasPresentationTheme; color: ReturnType<typeof solid>; foreground: ReturnType<typeof solid> } | undefined
 
   function getRenderState() {
+    refreshViewSettings()
     const state = editor.state
     if (!presentation) return state
     const { properties, theme } = presentation
@@ -591,6 +716,54 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     readOnly: false, saving: false, canUndo: false, canRedo: false, version: 0,
     documentVersion: 0, replacing: false, message: "", fontNotice: [] as string[]
   })
+  const view = reactive({
+    showRulers: true,
+    showPixelGrid: Boolean((editor.state as { showPixelGrid?: boolean }).showPixelGrid),
+    showSizeLabels: Boolean((editor.state as { showSizeLabels?: boolean }).showSizeLabels),
+    showMinimap: false,
+    showOutline: false,
+    guidesLocked: false,
+    measurementMode: String((editor.state as { measurementMode?: unknown }).measurementMode ?? "off"),
+    playMode: false
+  })
+  const diagnostics = reactive<CanvasDiagnosticsState>({ items: [], source: "scene", truncated: false })
+  const refreshViewSettings = () => {
+    view.showRulers = Boolean((editor.state as { showRulers?: boolean }).showRulers)
+    view.showPixelGrid = Boolean((editor.state as { showPixelGrid?: boolean }).showPixelGrid)
+    view.showSizeLabels = Boolean((editor.state as { showSizeLabels?: boolean }).showSizeLabels)
+    view.measurementMode = String((editor.state as { measurementMode?: unknown }).measurementMode ?? "off")
+  }
+  const setViewSetting = (key: "showRulers" | "showPixelGrid" | "showSizeLabels" | "showMinimap" | "showOutline", value: boolean) => {
+    if (key === "showMinimap" || key === "showOutline") {
+      view[key] = value
+      ui.version++
+      return
+    }
+    ;(editor.state as unknown as Record<string, unknown>)[key] = value
+    view[key] = value
+    editor.requestRender()
+    refresh()
+  }
+  const setDiagnostics = (items: unknown, source: CanvasDiagnosticSource) => {
+    const next = Array.isArray(items) ? items.flatMap((item): CanvasDiagnostic[] => {
+      if (typeof item === "string") return [{ code: "IMPORT", severity: "warning", message: item }]
+      if (!item || typeof item !== "object") return []
+      const value = item as Partial<CanvasDiagnostic>
+      if (typeof value.message !== "string") return []
+      const severity = value.severity === "error" || value.severity === "info" ? value.severity : "warning"
+      return [{ code: typeof value.code === "string" ? value.code : "IMPORT", severity, message: value.message, ...(typeof value.nodeId === "string" ? { nodeId: value.nodeId } : {}), ...(typeof value.pageId === "string" ? { pageId: value.pageId } : {}) }]
+    }) : []
+    diagnostics.items = next
+    diagnostics.source = source
+    diagnostics.truncated = false
+  }
+  const stopMeasurement = watch(
+    () => (editor.state as { measurementMode?: unknown }).measurementMode,
+    () => {
+      refreshViewSettings()
+      ui.version++
+    }
+  )
   const fontNotice = createFontNotice(notify ? {
     getItem: (key) => localStorage.getItem(key),
     setItem: (key, value) => localStorage.setItem(key, value)
@@ -697,6 +870,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     reportViewport(editor.state)
   })
   const refresh = () => {
+    refreshViewSettings()
     ui.version++
     reportImageSelection()
   }
@@ -859,6 +1033,277 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       return undefined
     }
   }
+
+  const guideOwner = (ownerId?: string) => {
+    const id = ownerId ?? editor.state.currentPageId
+    const node = editor.graph.getNode(id)
+    return node && (node.type === "CANVAS" || node.type === "FRAME" || node.type === "COMPONENT") && editor.graph.pageOf(id) === editor.state.currentPageId ? node : undefined
+  }
+  const addGuide = (axis: "x" | "y", position: number, ownerId?: string) => {
+    if (view.guidesLocked || ui.readOnly || ui.saving || ui.replacing || !Number.isFinite(position)) return undefined
+    const owner = guideOwner(ownerId)
+    if (!owner) return undefined
+    const id = editor.addGuide(owner.id, axis, position)
+    if (id) refresh()
+    return id ?? undefined
+  }
+  const removeGuide = (guideId: string, ownerId?: string) => {
+    if (view.guidesLocked || ui.readOnly || ui.saving || ui.replacing) return false
+    const owner = guideOwner(ownerId)
+    const removed = owner ? editor.removeGuide(owner.id, guideId) : false
+    if (removed) refresh()
+    return removed
+  }
+  const toggleGuidesLocked = (value = !view.guidesLocked) => {
+    view.guidesLocked = value
+    refresh()
+    return value
+  }
+  const clearGuides = () => {
+    if (view.guidesLocked || ui.readOnly || ui.saving || ui.replacing) return false
+    const pageId = editor.state.currentPageId
+    const owners = [...editor.graph.getAllNodes()].filter((node) =>
+      (node.type === "CANVAS" || node.type === "FRAME" || node.type === "COMPONENT") &&
+      editor.graph.pageOf(node.id) === pageId && node.guides.length > 0
+    )
+    if (!owners.length) return false
+    const changed = runEdit("清除全部指南", () => {
+      owners.forEach((node) => editor.graph.updateNode(node.id, { guides: [] }))
+      return true
+    })
+    if (changed !== undefined) {
+      editor.requestRender()
+      return true
+    }
+    return false
+  }
+  const getGuideOwners = () => [...editor.graph.getAllNodes()].filter((node) =>
+    (node.type === "CANVAS" || node.type === "FRAME" || node.type === "COMPONENT") &&
+    editor.graph.pageOf(node.id) === editor.state.currentPageId && node.guides.length > 0
+  )
+
+  const componentAction = <T>(label: string, action: () => T): T | undefined => runEdit(label, action)
+  const setExportSettings = (nodeId: string, settings: SceneNode["exportSettings"] | SceneNode["exportSettings"][number] | null) => componentAction("编辑导出设置", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || isLayerLocked(nodeId)) return false
+    const next = settings === null ? [] : Array.isArray(settings) ? structuredClone(settings) : [structuredClone(settings)]
+    const patch = { exportSettings: next }
+    editor.graph.updateNode(nodeId, patch)
+    recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, patch))
+    return true
+  })
+  const executeExport = (request: CanvasExportRequest) => executeCanvasExport(editor.graph, request)
+  const setSliceRegions = (pageId: string, regions: readonly SliceRegion[]) => componentAction("编辑切片", () => {
+    const page = editor.graph.getNode(pageId)
+    if (!page || page.type !== "CANVAS" || isLayerLocked(pageId)) return false
+    editor.graph.updateNode(pageId, { pluginData: writeSliceRegions(page, regions) })
+    return true
+  })
+  const getSliceRegions = (pageId = editor.state.currentPageId) => parseSliceRegions(editor.graph.getNode(pageId))
+  const removeSliceRegion = (id: string, pageId = editor.state.currentPageId) => {
+    const page = editor.graph.getNode(pageId)
+    if (!page) return undefined
+    return setSliceRegions(pageId, getSliceRegions(pageId).filter((region) => region.id !== id))
+  }
+  const setVectorRegionFill = (nodeId: string, regionIndex: number, fills: NonNullable<SceneNode["vectorNetwork"]>["regions"][number]["fills"]) => componentAction("编辑矢量区域填充", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node?.vectorNetwork || isLayerLocked(nodeId)) return false
+    const vectorNetwork = updateVectorRegionFill(node.vectorNetwork, regionIndex, fills)
+    editor.graph.updateNode(nodeId, { vectorNetwork })
+    recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, { vectorNetwork }))
+    return true
+  })
+  const setNodeEditMirroring = (mode: import("@open-pencil/scene-graph").HandleMirroring, indices: readonly number[]) => {
+    const state = editor.state.nodeEditState
+    if (!state) return false
+    return Boolean(runEdit("编辑顶点句柄", () => {
+      editor.setNodeEditNetwork(state, setSelectedVertexMirroring(editor.getLiveNetwork(state), indices, mode))
+      return true
+    }))
+  }
+  const updateNodeEditPath = (operation: "reverse" | "close" | "open") => {
+    const state = editor.state.nodeEditState
+    if (!state) return false
+    return Boolean(runEdit(operation === "reverse" ? "反转路径" : operation === "close" ? "闭合路径" : "打开路径", () => {
+      const network = editor.getLiveNetwork(state)
+      editor.setNodeEditNetwork(state, operation === "reverse" ? reverseVectorNetwork(network) : setVectorPathClosed(network, operation === "close"))
+      return true
+    }))
+  }
+  const convertTextToOutline = (nodeId: string) => componentAction("文字转轮廓", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || !canConvertTextToOutline(node)) {
+      ui.message = "文字为空，无法转换为轮廓"
+      return undefined
+    }
+    const renderer = editor.renderer
+    if (!renderer) {
+      ui.message = "字体渲染器尚未就绪，无法转换为轮廓"
+      return undefined
+    }
+    let path: ReturnType<typeof textNodeToOutlinePath> = null
+    try {
+      path = textNodeToOutlinePath(renderer, node)
+      if (!path) {
+        ui.message = "缺少字体或文字轮廓为空"
+        return undefined
+      }
+      const vectorNetwork = pathToNetwork(renderer, path, { x: 0, y: 0 })
+      if (!validateOutlineNetwork(vectorNetwork)) {
+        ui.message = "文字轮廓为空，已保留原文本"
+        return undefined
+      }
+      const patch = outlineConversionPatch(node, vectorNetwork)
+      editor.graph.updateNode(nodeId, patch)
+      recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, patch))
+      return nodeId
+    } catch (error) {
+      ui.message = `文字转轮廓失败：${error instanceof Error ? error.message : String(error)}`
+      return undefined
+    } finally {
+      path?.delete()
+    }
+  })
+  const getPrototypeData = (nodeId: string) => parsePrototypeData(editor.graph.getNode(nodeId))
+  const setPrototypeData = (nodeId: string, data: PrototypeDataV1) => componentAction("编辑原型交互", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || isLayerLocked(nodeId)) return false
+    editor.graph.updateNode(nodeId, { pluginData: writePrototypeData(node, data) })
+    recordInstanceOverride(editor.graph, nodeId, ["pluginData"])
+    return true
+  })
+  const setFlowStartingPoint = (nodeId: string, value = true) => {
+    const data = getPrototypeData(nodeId)
+    return setPrototypeData(nodeId, { ...data, flowStartingPoint: value })
+  }
+  const setPrototypeView = (nodeId: string, metadata: PrototypeViewMetadata) => componentAction("设置原型视图", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || isLayerLocked(nodeId)) return false
+    const pluginData = (node.pluginData ?? []).filter((entry) => !(entry.pluginId === prototypePlugin && entry.key === PROTOTYPE_VIEW_KEY))
+    pluginData.push({ pluginId: prototypePlugin, key: PROTOTYPE_VIEW_KEY, value: JSON.stringify(metadata) })
+    editor.graph.updateNode(nodeId, { pluginData })
+    recordInstanceOverride(editor.graph, nodeId, ["pluginData"])
+    return true
+  })
+  const setPrototypeAction = (nodeId: string, action: PrototypeAction) => componentAction("设置原型动作", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || isLayerLocked(nodeId)) return false
+    const current = readPrototypeMetadata<{ version?: number; triggers?: unknown[] }>(node, PROTOTYPE_INTERACTION_KEY)
+    const triggers = Array.isArray(current?.triggers) ? [...current.triggers] : []
+    triggers.push({ id: globalThis.crypto?.randomUUID?.() ?? `trigger-${Date.now()}`, sourceNodeId: nodeId, event: "click", actions: [action] })
+    const pluginData = (node.pluginData ?? []).filter((entry) => !(entry.pluginId === prototypePlugin && entry.key === PROTOTYPE_INTERACTION_KEY))
+    pluginData.push({ pluginId: prototypePlugin, key: PROTOTYPE_INTERACTION_KEY, value: JSON.stringify({ version: 1, triggers }) })
+    editor.graph.updateNode(nodeId, { pluginData })
+    recordInstanceOverride(editor.graph, nodeId, ["pluginData"])
+    return true
+  })
+  const startPlayMode = (nodeId?: string) => {
+    void nodeId
+    editor.startPlay()
+    view.playMode = true
+    ui.version++
+  }
+  const stopPlayMode = () => {
+    editor.stopPlay()
+    view.playMode = false
+    ui.version++
+  }
+  const navigatePlayMode = (nodeId: string) => {
+    if (editor.graph.getNode(nodeId)) editor.select([nodeId])
+  }
+  const createComponent = () => componentAction("创建组件", () => editor.createComponentFromSelection())
+  const createComponentSet = () => componentAction("创建组件集", () => editor.createComponentSetFromComponents())
+  const createInstance = (componentId: string, x?: number, y?: number, parentId?: string) => componentAction("创建实例", () => editor.createInstanceFromComponent(componentId, x, y, parentId))
+  const detachInstance = () => componentAction("分离实例", () => editor.detachInstance())
+  const goToMainComponent = () => editor.goToMainComponent()
+  const focusComponent = (componentId: string) => editor.focusComponent(componentId)
+  const switchInstanceVariant = (instanceId: string, propertyName: string, value: string) => componentAction("切换变体", () => editor.switchInstanceVariant(instanceId, propertyName, value))
+  const addVariant = (nodeId: string) => componentAction("新增变体", () => editor.addVariant(nodeId))
+  const duplicateVariant = (variantId: string) => componentAction("复制变体", () => editor.duplicateVariant(variantId))
+  const removeVariant = (variantId: string) => componentAction("删除变体", () => editor.removeVariant(variantId))
+  const setVariantPropertyValue = (variantId: string, propertyId: string, value: string) => componentAction("设置变体属性", () => editor.setVariantPropertyValue(variantId, propertyId, value))
+  const createComponentProperty = (ownerId: string, name: string, type: Parameters<typeof editor.createComponentProperty>[2], defaultValue = "") => componentAction("创建组件属性", () => editor.createComponentProperty(ownerId, name, type, defaultValue))
+  const renameComponentProperty = (ownerId: string, propertyId: string, name: string) => componentAction("重命名组件属性", () => editor.renameComponentProperty(ownerId, propertyId, name))
+  const deleteComponentProperty = (ownerId: string, propertyId: string) => componentAction("删除组件属性", () => editor.deleteComponentProperty(ownerId, propertyId))
+  const bindComponentProperty = (nodeId: string, field: Parameters<typeof editor.bindComponentProperty>[1], propertyId: string | null) => componentAction("绑定组件属性", () => editor.bindComponentProperty(nodeId, field, propertyId))
+  const exposeComponentProperty = (nodeId: string, field: Parameters<typeof editor.exposeComponentProperty>[1], name: string) => componentAction("暴露组件属性", () => editor.exposeComponentProperty(nodeId, field, name))
+  const setInstanceComponentProperty = (instanceId: string, propertyId: string, value: string) => componentAction("编辑实例属性", () => editor.setInstanceComponentProperty(instanceId, propertyId, value))
+  const resetInstanceOverrides = (instanceId: string) => componentAction("重置实例覆盖", () => editor.graph.updateNode(instanceId, { instanceOverrides: createInstanceOverrideState() }))
+
+  const createVariableCollection = (name: string) => componentAction("新建变量集合", () => {
+    const collection = editor.graph.createCollection(name)
+    editor.addCollection(collection)
+    return collection.id
+  })
+  const removeVariableCollection = (id: string) => componentAction("删除变量集合", () => editor.removeCollection(id))
+  const renameVariableCollection = (id: string, name: string) => componentAction("重命名变量集合", () => editor.renameCollection(id, name))
+  const addVariableMode = (collectionId: string, name: string) => componentAction("新增变量模式", () => editor.addMode(collectionId, name))
+  const removeVariableMode = (collectionId: string, modeId: string) => componentAction("删除变量模式", () => editor.removeMode(collectionId, modeId))
+  const renameVariableMode = (collectionId: string, modeId: string, name: string) => componentAction("重命名变量模式", () => editor.renameMode(collectionId, modeId, name))
+  const setDefaultVariableMode = (collectionId: string, modeId: string) => componentAction("设置默认模式", () => editor.setDefaultMode(collectionId, modeId))
+  const createVariable = (collectionId: string, name: string, type: VariableType, value: VariableValue) => componentAction("新建变量", () => {
+    const variable = editor.graph.createVariable(name, type, collectionId, value)
+    editor.addVariable(variable)
+    const collection = editor.graph.variableCollections.get(collectionId)
+    const modeId = collection?.defaultModeId
+    if (modeId) editor.updateVariableValue(variable.id, modeId, value)
+    return variable.id
+  })
+  const removeVariable = (id: string) => componentAction("删除变量", () => editor.removeVariable(id))
+  const renameVariable = (id: string, name: string) => componentAction("重命名变量", () => editor.renameVariable(id, name))
+  const updateVariableValue = (id: string, modeId: string, value: VariableValue) => componentAction("编辑变量值", () => editor.updateVariableValue(id, modeId, value))
+  const bindNodeVariable = (nodeId: string, field: string, variableId: string) => componentAction("绑定变量", () => editor.graph.bindVariable(nodeId, field, variableId))
+  const unbindNodeVariable = (nodeId: string, field: string) => componentAction("解除变量绑定", () => editor.graph.unbindVariable(nodeId, field))
+  const setNodeVariableMode = (nodeId: string, collectionId: string, modeId: string | null) => componentAction("切换变量模式", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node) return
+    const modes = { ...node.variableModes }
+    if (modeId) modes[collectionId] = modeId
+    else delete modes[collectionId]
+    editor.graph.updateNode(nodeId, { variableModes: modes })
+  })
+
+  const createLocalStyle = (kind: SharedStyleKind, name: string, sourceNodeId?: string) => componentAction("新建本地样式", () => {
+    const source = sourceNodeId ? editor.graph.getNode(sourceNodeId) : editor.graph.getNode(editor.state.currentPageId)
+    const parent = internalCanvas(editor.graph)
+    const styleId = newSharedStyleId()
+    const type = kind === "text" ? "TEXT" : "RECTANGLE"
+    const fields = kind === "fill" ? { fills: structuredClone(source?.fills ?? []) } : kind === "stroke" ? { strokes: structuredClone(source?.strokes ?? []) } : kind === "effect" ? { effects: structuredClone(source?.effects ?? []) } : kind === "grid" ? { layoutGrids: structuredClone(source?.layoutGrids ?? []) } : { fontFamily: source?.fontFamily, fontSize: source?.fontSize, fontWeight: source?.fontWeight, textCase: source?.textCase, textDecoration: source?.textDecoration, fills: structuredClone(source?.fills ?? []) }
+    const node = editor.graph.createNode(type, parent.id, { name, sharedStyleType: sharedStyleTypeForKind(kind), ...fields })
+    node.source.id = styleId
+    return { id: styleId, nodeId: node.id, name, type: sharedStyleTypeForKind(kind) }
+  })
+  const removeLocalStyle = (styleNodeId: string) => componentAction("删除本地样式", () => editor.graph.deleteNode(styleNodeId))
+  const applyLocalStyle = (kind: SharedStyleKind, styleId: string, nodeIds: readonly string[]) => componentAction("应用本地样式", () => {
+    const style = [...editor.graph.getAllNodes()].find((node) => node.source.id === styleId && node.sharedStyleType === sharedStyleTypeForKind(kind))
+    for (const nodeId of nodeIds) {
+      const node = editor.graph.getNode(nodeId)
+      if (!node || isLayerLocked(nodeId)) continue
+      const patch = sharedStylePatch(kind, node, styleId, style ?? null)
+      editor.graph.updateNode(nodeId, patch)
+      recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, patch))
+    }
+  })
+  const detachLocalStyle = (kind: SharedStyleKind, nodeIds: readonly string[]) => componentAction("解除本地样式", () => nodeIds.forEach((id) => {
+    const node = editor.graph.getNode(id)
+    if (node && !isLayerLocked(id)) editor.graph.updateNode(id, sharedStyleDetachPatch(kind))
+  }))
+  const listLocalStyles = (kind: SharedStyleKind) => getSharedStyles(editor.graph, kind)
+  const updateLayoutGrids = (nodeId: string, layoutGrids: LayoutGrid[]) => componentAction("编辑布局网格", () => {
+    const node = editor.graph.getNode(nodeId)
+    if (!node || !isCanvasLayoutContainer(node.type) || isLayerLocked(nodeId)) return
+    editor.graph.updateNode(nodeId, { layoutGrids: structuredClone(layoutGrids) })
+    recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, { layoutGrids }))
+  })
+  const importDesignTokensJson = (json: string) => componentAction("导入设计令牌", () => {
+    let parsed: unknown
+    try { parsed = JSON.parse(json) } catch { throw new Error("设计令牌 JSON 无效") }
+    if (!parsed || typeof parsed !== "object") throw new Error("设计令牌 JSON 必须是对象")
+    const bundle = readDesignTokens([{ path: "tokens.json", text: json }])
+    if (bundle.issues.length) throw new Error("设计令牌文件存在无效引用")
+    const plan = planTokenImport(editor.graph, bundle, defaultTokenImportOptions(editor.graph, bundle))
+    return editor.importDesignTokens(plan)
+  })
 
   const state = (): CanvasState => ({
     revision,
@@ -1075,8 +1520,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
             }
           : undefined
         openFontDocument(command.documentId ?? loaded.graph.rootId)
-        if (!command.message && "diagnostics" in loaded && loaded.diagnostics.length)
-          ui.message = loaded.diagnostics[0].message
+        setDiagnostics(command.diagnostics ?? ("diagnostics" in loaded ? loaded.diagnostics : []), "scene")
+        if (!command.message && diagnostics.items.length) ui.message = diagnostics.items[0].message
         return replace(
           loaded.graph,
           pageRetained ? selection.pageId : loaded.pageId,
@@ -1125,6 +1570,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         const diagnostics = (await diagnoseFonts(decoded)).map(({ message }) => message)
         signal.throwIfAborted()
         openFontDocument(decoded.rootId)
+        setDiagnostics(diagnostics, "fig")
         return { state: replace(decoded, page.id, revision + 1, undefined, "page"), diagnostics }
       }
       case "capture_png": {
@@ -1159,6 +1605,70 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       editor.requestRepaint()
     },
     ui,
+    view,
+    diagnostics,
+    setViewSetting,
+    addGuide,
+    removeGuide,
+    toggleGuidesLocked,
+    clearGuides,
+    getGuideOwners,
+    createComponent,
+    createComponentSet,
+    createInstance,
+    detachInstance,
+    goToMainComponent,
+    focusComponent,
+    switchInstanceVariant,
+    addVariant,
+    duplicateVariant,
+    removeVariant,
+    setVariantPropertyValue,
+    createComponentProperty,
+    renameComponentProperty,
+    deleteComponentProperty,
+    bindComponentProperty,
+    exposeComponentProperty,
+    setInstanceComponentProperty,
+    resetInstanceOverrides,
+    createVariableCollection,
+    removeVariableCollection,
+    renameVariableCollection,
+    addVariableMode,
+    removeVariableMode,
+    renameVariableMode,
+    setDefaultVariableMode,
+    createVariable,
+    removeVariable,
+    renameVariable,
+    updateVariableValue,
+    bindNodeVariable,
+    unbindNodeVariable,
+    setNodeVariableMode,
+    createLocalStyle,
+    removeLocalStyle,
+    applyLocalStyle,
+    detachLocalStyle,
+    listLocalStyles,
+    updateLayoutGrids,
+    importDesignTokensJson,
+    setExportSettings,
+    executeExport,
+    getSliceRegions,
+    setSliceRegions,
+    removeSliceRegion,
+    setVectorRegionFill,
+    setNodeEditMirroring,
+    updateNodeEditPath,
+    convertTextToOutline,
+    getPrototypeData,
+    setPrototypeData,
+    setPrototypeView,
+    setPrototypeAction,
+    setFlowStartingPoint,
+    startPlayMode,
+    stopPlayMode,
+    navigatePlayMode,
     dismissFontNotice() {
       fontNotice.dismiss()
       ui.fontNotice = []
@@ -1179,6 +1689,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       stopFontLoads()
       stopHistory()
       stopGradientInvalidation()
+      stopMeasurement()
       stopViewport()
       stopSelection()
       stopPage()

@@ -14,12 +14,17 @@ import { InspectorInput } from "./inspector/InspectorInput"
 import { ConstraintsDiagram } from "./inspector/ConstraintsDiagram"
 import { SelectionColorsEditor } from "./inspector/SelectionColorsEditor"
 import { EffectsEditor } from "./inspector/EffectsEditor"
-import { AutoLayoutEditor } from "./inspector/AutoLayoutEditor"
+import { AutoLayoutEditor, gridPositionPatch } from "./inspector/AutoLayoutEditor"
 import { TypographyEditor } from "./inspector/TypographyEditor"
+import { StyleRunsEditor } from "./inspector/StyleRunsEditor"
+import { LayoutGridEditor } from "./inspector/LayoutGridEditor"
+import { PrototypeInteractionEditor } from "./PrototypeInteractionEditor"
+import { VectorEditPanel } from "./VectorEditPanel"
+import { TextOutlineCommand } from "./TextOutlineCommand"
 import { applyInstanceSafeNodeChanges, independentCornerPatch, resizeWithAspectRatio, runInspectorEdit } from "./inspector/inspector-edit"
 
-const numericFields = new Set(["x", "y", "width", "height", "rotation", "cornerRadius", "opacity", "strokeWeight", "fontSize", "fontWeight"])
-type NumericField = "x" | "y" | "width" | "height" | "cornerRadius" | "opacity" | "strokeWeight" | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft" | "itemSpacing" | "gridRowGap" | "gridColumnGap" | "fontSize" | "fontWeight"
+const numericFields = new Set(["x", "y", "width", "height", "rotation", "cornerRadius", "cornerSmoothing", "opacity", "strokeWeight", "fontSize", "fontWeight"])
+type NumericField = "x" | "y" | "width" | "height" | "cornerRadius" | "cornerSmoothing" | "opacity" | "strokeWeight" | "paddingTop" | "paddingRight" | "paddingBottom" | "paddingLeft" | "itemSpacing" | "gridRowGap" | "gridColumnGap" | "fontSize" | "fontWeight"
 
 function parseNumber(value: string): number | undefined {
   try {
@@ -101,7 +106,7 @@ export const PropertiesPanel = defineComponent({
       }
       const appearance = h("section", { class: "inspector-section" }, [
         h("div", { class: "inspector-section-header" }, [h("h3", "外观")]),
-        h("div", { class: "property-grid" }, [number("圆角", "cornerRadius"), number("不透明度", "opacity")]),
+        h("div", { class: "property-grid" }, [number("圆角", "cornerRadius"), number("圆角平滑", "cornerSmoothing"), number("不透明度", "opacity")]),
         h("div", { class: "inspector-toggle-row" }, [
           h("button", { type: "button", class: aspectLocked ? "active" : "", disabled, title: "锁定宽高比", "aria-label": "锁定宽高比", onClick: toggleAspect }, [h(CanvasIcon, { name: aspectLocked ? "link" : "unlink", size: 14 }), "锁定比例"]),
           h("button", { type: "button", class: independentCorners ? "active" : "", disabled, title: "独立圆角", "aria-label": "独立圆角", onClick: toggleCorners }, [h(CanvasIcon, { name: "corners", size: 14 }), "独立圆角"])
@@ -114,7 +119,8 @@ export const PropertiesPanel = defineComponent({
       const parent = node.parentId ? editor.graph.getNode(node.parentId) : undefined
       const parentSizingHint = parent && parent.type !== "CANVAS" && parent.layoutMode !== "NONE" ? h("section", { class: "inspector-section child-sizing-hint" }, [h("h3", "父容器尺寸"), h("div", { class: "property-grid" }, [
         h("label", ["水平", h("select", { value: node.layoutGrow > 0 ? "FILL" : "FIXED", disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL" ? { layoutGrow: 1 } : { layoutGrow: 0 }, "设置子图层水平尺寸") }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([value, text]) => h("option", { value }, text)))]),
-        h("label", ["垂直", h("select", { value: node.layoutAlignSelf === "STRETCH" ? "FILL" : "FIXED", disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL" ? { layoutAlignSelf: "STRETCH" } : { layoutAlignSelf: "AUTO" }, "设置子图层垂直尺寸") }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([value, text]) => h("option", { value }, text)))])
+        h("label", ["垂直", h("select", { value: node.layoutAlignSelf === "STRETCH" ? "FILL" : "FIXED", disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL" ? { layoutAlignSelf: "STRETCH" } : { layoutAlignSelf: "AUTO" }, "设置子图层垂直尺寸") }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([value, text]) => h("option", { value }, text)))]),
+        parent.layoutMode === "GRID" ? h("label", ["网格位置", h("input", { type: "text", value: node.gridPosition ? [node.gridPosition.column, node.gridPosition.row, node.gridPosition.columnSpan, node.gridPosition.rowSpan].join(",") : "", placeholder: "列,行,列跨度,行跨度", disabled, "data-property": "gridPosition", onChange: (event: Event) => { const patch = gridPositionPatch((event.target as HTMLInputElement).value, parent.layoutMode); if (patch) updateDirect(patch, "编辑子图层网格位置") } })]) : null
       ])]) : null
       if (nodes.length > 1) return aside([h("h2", `已选择 ${nodes.length} 个图层`), h("div", { class: "layer-properties-badge" }, [layerIcon(presentation.icon), presentation.description]), alignmentBar, h(SelectionColorsEditor, { adapter, ids, disabled }), h("section", { class: "property-grid" }, [number("X", "x"), number("Y", "y"), number("W", "width"), number("H", "height"), number("不透明度", "opacity")])])
       const geometry = [number("X", "x"), number("Y", "y"), number("W", "width"), number("H", "height"), control("∠", "rotation" as keyof CanvasProperties, node.rotation, "number")]
@@ -125,12 +131,16 @@ export const PropertiesPanel = defineComponent({
         node.parentId && editor.graph.isContainer(node.parentId) && editor.graph.getNode(node.parentId)?.type !== "CANVAS" ? h("section", { class: "inspector-section" }, [h("h3", "约束"), h(ConstraintsDiagram, { adapter, nodeId: node.id, horizontal: node.horizontalConstraint, vertical: node.verticalConstraint, disabled })]) : null,
         parentSizingHint,
         isCanvasLayoutContainer(node.type) ? h(AutoLayoutEditor, { adapter, node, disabled }) : null,
+        isCanvasLayoutContainer(node.type) ? h(LayoutGridEditor, { adapter, node, disabled }) : null,
         spec ? h(ChartEditor, { spec, disabled, onChange: (patch: Partial<typeof spec>) => updateChart(editor, adapter.runEdit, node.id, { ...spec, ...patch }) }) : null,
         h(SelectionColorsEditor, { adapter, ids, disabled }),
         h(PaintEditor, { key: node.id + ":fills", adapter, node, target: "fills", disabled }), h(PaintEditor, { key: node.id + ":strokes", adapter, node, target: "strokes", disabled }),
-        node.type === "TEXT" && node.styleRuns.length > 0 ? h("details", { class: "inspector-section" }, [h("summary", "富文本样式段"), ...node.styleRuns.map((run, runIndex) => h("details", { key: run.start }, [h("summary", node.text.slice(run.start, run.start + run.length).slice(0, 36)), h(PaintEditor, { adapter, node, target: "style_run_fills", runIndex, disabled })]))]) : null,
+        node.type === "TEXT" && node.styleRuns.length > 0 ? h(StyleRunsEditor, { adapter, node, disabled }) : null,
         effectEditor,
-        node.type === "TEXT" ? h(TypographyEditor, { adapter, node, disabled }) : null
+        node.type === "TEXT" ? h(TypographyEditor, { adapter, node, disabled }) : null,
+        node.type === "TEXT" ? h("section", { class: "inspector-section" }, [h(TextOutlineCommand, { adapter, nodeId: node.id })]) : null,
+        h(PrototypeInteractionEditor, { adapter }),
+        editor.state.nodeEditState ? h(VectorEditPanel, { adapter }) : null
       ])
     }
   }

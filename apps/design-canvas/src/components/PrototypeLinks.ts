@@ -2,6 +2,8 @@ import { computed, defineComponent, h, onScopeDispose, ref, watch, type PropType
 import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
 import { prototypePlugin } from "../../../../src/shared/design-canvas-split"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
+import { parsePrototypeData } from "./PrototypeInteractionEditor"
+import { readPrototypeMetadata, readPrototypeView } from "../../../../src/shared/design-canvas-prototype"
 
 /** Local board navigation. No source URL, executable handler or page script survives import. */
 export const PrototypeLinks = defineComponent({
@@ -33,13 +35,20 @@ export const PrototypeLinks = defineComponent({
       void ui.version
       const graph = editor.graph
       const page = editor.state.currentPageId
-      const entries: { id: string; target: string }[] = []
+      const entries: { id: string; target: string; kind?: string; broken?: boolean }[] = []
       for (const node of graph.nodes.values()) {
-        const target = node.pluginData?.find(
-          (entry) => entry.pluginId === prototypePlugin && entry.key === "target"
-        )?.value
-        if (target && graph.getNode(target)?.type === "FRAME" && graph.pageOf(target) === page && graph.pageOf(node.id) === page)
-          entries.push({ id: node.id, target })
+        const legacy = node.pluginData?.find((entry) => entry.pluginId === prototypePlugin && entry.key === "target")?.value
+        const modern = readPrototypeMetadata<{ triggers?: Array<{ actions?: Array<{ type?: string; targetScreenId?: string; overlayId?: string }> }> }>(node, "interaction")
+        const modernTargets = (modern?.triggers ?? []).flatMap((trigger) => (trigger.actions ?? []).flatMap((action) => [action.targetScreenId, action.overlayId]))
+        const targets = [legacy, ...parsePrototypeData(node).interactions.map((interaction) => interaction.destinationId), ...modernTargets]
+          .filter((target, index, all): target is string => Boolean(target) && all.indexOf(target) === index)
+        for (const target of targets) {
+          const resolvedTarget = target.includes(":") ? target.split(":").pop()! : target
+          const targetNode = graph.getNode(resolvedTarget)
+          if (targetNode?.type === "FRAME" && graph.pageOf(node.id) === page)
+            entries.push({ id: node.id, target: resolvedTarget, kind: readPrototypeView(targetNode)?.kind })
+          else if (!targetNode) entries.push({ id: node.id, target: resolvedTarget, broken: true })
+        }
       }
       return entries
     })
@@ -103,7 +112,8 @@ export const PrototypeLinks = defineComponent({
             )
           : null
       ])
-      if (!active.value) return controls
+      const broken = bindings.value.filter((binding) => binding.broken).length
+      if (!active.value) return [controls, broken ? h("span", { class: "prototype-link-diagnostics", role: "status" }, `有 ${broken} 条断开的原型链接`) : null]
       const paths = []
       const buttons = []
       for (const { from, to, id, source, target, name } of links.value) {

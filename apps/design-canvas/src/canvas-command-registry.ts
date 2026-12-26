@@ -4,12 +4,19 @@ import { commandLabels, customCommandLabels } from "./canvas-i18n"
 import type { ChartInsertType, ChartSpec } from "./charts/chart-types"
 
 export type CanvasCommandId = EditorCommandId | "chart.insert" | "chart.update"
+export type CanvasViewSettingId = "showRulers" | "showPixelGrid" | "showSizeLabels"
 export type CanvasAdapter = ReturnType<typeof createOpenPencilAdapter>
 export type OpenPencilCommandRunner = (id: EditorCommandId) => void
 export type CanvasCommandPayload = { chartType?: ChartInsertType; frameId?: string; spec?: ChartSpec }
 export type CanvasCommandHandlers = {
   insertChart?: (type: ChartInsertType) => boolean | void
   updateChart?: (frameId: string, spec: ChartSpec) => boolean | void
+}
+
+export function toggleCanvasViewSetting(adapter: CanvasAdapter, key: CanvasViewSettingId): boolean {
+  const value = !adapter.view[key]
+  adapter.setViewSetting(key, value)
+  return value
 }
 
 const VIEW_COMMANDS = new Set<EditorCommandId>([
@@ -72,6 +79,16 @@ export function runCanvasCommand(
     adapter.history("redo")
     return true
   }
+  if (id === "selection.createComponent") { adapter.createComponent(); return true }
+  if (id === "selection.createComponentSet") { adapter.createComponentSet(); return true }
+  if (id === "selection.createInstance") {
+    const component = [...adapter.editor.state.selectedIds].map((nodeId) => adapter.editor.graph.getNode(nodeId)).find((node) => node?.type === "COMPONENT")
+    if (!component) return false
+    adapter.createInstance(component.id)
+    return true
+  }
+  if (id === "selection.detachInstance") { adapter.detachInstance(); return true }
+  if (id === "selection.goToMainComponent") { void adapter.goToMainComponent(); return true }
   if (isCanvasCommandBlocked(adapter) && !isCanvasViewCommand(id)) return false
   runOpenPencilCommand(id)
   return true

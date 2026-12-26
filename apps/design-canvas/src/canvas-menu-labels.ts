@@ -18,6 +18,11 @@ export const canvasMenuGroups = [
   {
     label: "对象",
     items: [
+      "selection.createComponent",
+      "selection.createComponentSet",
+      "selection.createInstance",
+      "selection.detachInstance",
+      "selection.goToMainComponent",
       "selection.group",
       "selection.ungroup",
       "selection.frameSelection",
@@ -49,5 +54,14 @@ export const canvasMenuGroups = [
     ]
   }
 ] as const satisfies readonly { label: string; items: readonly EditorCommandId[] }[]
+
+export const canvasViewMenuLabels = {
+  showRulers: "标尺",
+  showPixelGrid: "像素网格",
+  showSizeLabels: "尺寸标签",
+  showMinimap: "缩略图",
+  showOutline: "轮廓视图",
+  measurementHint: "按住 Alt/Option 可测量间距"
+} as const
 
 export { commandLabels, customCommandLabels }

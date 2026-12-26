@@ -16,6 +16,15 @@ import { PropertiesPanel } from "./components/PropertiesPanel"
 import { PrototypeLinks } from "./components/PrototypeLinks"
 import { ThemedCanvasSurface } from "./components/ThemedCanvasSurface"
 import { CanvasContextMenu } from "./components/CanvasContextMenu"
+import { ImportDiagnosticsPanel } from "./components/ImportDiagnosticsPanel"
+import { ComponentsPanel } from "./components/ComponentsPanel"
+import { DesignSystemPanel } from "./components/DesignSystemPanel"
+import { ExportPanel } from "./components/ExportPanel"
+import { PlayModeOverlay } from "./components/PlayModeOverlay"
+import { Minimap } from "./components/Minimap"
+import { OutlineOverlay } from "./components/OutlineOverlay"
+import { SliceOverlay } from "./components/SliceOverlay"
+import { SliceTool } from "./components/SliceTool"
 import { renderCanvasShell } from "./components/CanvasShell"
 import { insertChart as insertChartInEditor } from "./charts"
 import { subscribeCanvasTheme, type CanvasPresentationTheme } from "./theme"
@@ -88,6 +97,7 @@ async function mount() {
         setup() {
           provideEditor(adapter.editor)
           const sidebars = reactive(managed ? loadSidebarState() : { layers: false, properties: false })
+          const drawers = reactive({ components: false, designSystem: false, export: false, slices: false })
           function toggleSidebar(side: Sidebar, button: HTMLButtonElement) {
             if (!sidebars[side]) {
               const panelId = button.getAttribute("aria-controls")
@@ -122,11 +132,25 @@ async function mount() {
                     sidebars,
                     toggleSidebar,
                     onInsertChart: (type) => insertChartInEditor(adapter.editor, adapter.runEdit, type)
+                    ,onPlayMode: () => adapter.startPlayMode([...adapter.editor.state.selectedIds][0])
+                    ,onTogglePanel: (panel) => {
+                      drawers[panel] = !drawers[panel]
+                      for (const key of Object.keys(drawers) as (keyof typeof drawers)[]) if (key !== panel) drawers[key] = false
+                    }
                   }),
                   h(LayersPanel, { adapter, collapsed: sidebars.layers }),
                   h("div", { class: "editor-stage" }, [
                     surface(),
                     h(PrototypeLinks, { adapter }),
+                    h(OutlineOverlay, { adapter }),
+                    h(SliceOverlay, { adapter }),
+                    adapter.view.showMinimap ? h(Minimap, { adapter }) : null,
+                    h(PlayModeOverlay, { adapter }),
+                    h(ImportDiagnosticsPanel, { adapter }),
+                    drawers.components ? h(ComponentsPanel, { adapter, onClose: () => { drawers.components = false } }) : null,
+                    drawers.designSystem ? h(DesignSystemPanel, { adapter, onClose: () => { drawers.designSystem = false } }) : null,
+                    drawers.export ? h(ExportPanel, { adapter, onClose: () => { drawers.export = false } }) : null,
+                    drawers.slices ? h(SliceTool, { adapter, onClose: () => { drawers.slices = false } }) : null,
                     h(CanvasToolDock, { adapter, chooseTool: tools.chooseTool }),
                     h(CanvasContextMenu, { adapter })
                   ]),

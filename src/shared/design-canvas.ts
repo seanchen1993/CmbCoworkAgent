@@ -79,6 +79,29 @@ export interface CanvasGridTrack {
   value: number
 }
 
+export interface CanvasGridPosition {
+  column: number
+  row: number
+  columnSpan: number
+  rowSpan: number
+}
+
+export interface CanvasFontVariation {
+  axis: string
+  value: number
+}
+
+export interface CanvasFontFeature {
+  tag: string
+  enabled: boolean
+}
+
+export interface CanvasStyleRun {
+  start: number
+  length: number
+  style: Record<string, unknown>
+}
+
 export function isCanvasGridTrack(value: unknown): value is CanvasGridTrack {
   if (!value || typeof value !== "object") return false
   const track = value as Partial<CanvasGridTrack>
@@ -92,6 +115,15 @@ export function isCanvasGridTrack(value: unknown): value is CanvasGridTrack {
   )
 }
 
+export function isCanvasGridPosition(value: unknown): value is CanvasGridPosition {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const position = value as Partial<CanvasGridPosition>
+  return Number.isSafeInteger(position.column) && position.column! >= 0 && position.column! < CANVAS_MAX_GRID_TRACKS &&
+    Number.isSafeInteger(position.row) && position.row! >= 0 && position.row! < CANVAS_MAX_GRID_TRACKS &&
+    Number.isSafeInteger(position.columnSpan) && position.columnSpan! >= 1 && position.columnSpan! <= CANVAS_MAX_GRID_TRACKS &&
+    Number.isSafeInteger(position.rowSpan) && position.rowSpan! >= 1 && position.rowSpan! <= CANVAS_MAX_GRID_TRACKS
+}
+
 export interface CanvasProperties {
   name?: string
   x?: number
@@ -99,12 +131,27 @@ export interface CanvasProperties {
   width?: number
   height?: number
   cornerRadius?: number
+  cornerSmoothing?: number
   layoutMode?: (typeof CANVAS_LAYOUT_MODES)[number]
   itemSpacing?: number
   gridTemplateRows?: CanvasGridTrack[]
   gridTemplateColumns?: CanvasGridTrack[]
   gridRowGap?: number
   gridColumnGap?: number
+  gridPosition?: CanvasGridPosition | null
+  layoutGrids?: Array<{
+    visible?: boolean
+    color?: { r: number; g: number; b: number; a: number }
+    pattern?: "COLUMNS" | "ROWS" | "GRID" | "STRIPES"
+    axis?: "X" | "Y"
+    type?: "MIN" | "CENTER" | "MAX" | "STRETCH"
+    alignment?: "MIN" | "CENTER" | "MAX" | "STRETCH"
+    count?: number | null
+    numSections?: number
+    offset?: number
+    sectionSize?: number
+    gutterSize?: number
+  }>
   text?: string
   fontSize?: number
   fontFamily?: string
@@ -120,10 +167,35 @@ export interface CanvasProperties {
   fill?: string
   stroke?: string
   strokeWeight?: number
+  strokeMiterLimit?: number
+  independentStrokeWeights?: boolean
+  borderTopWeight?: number
+  borderRightWeight?: number
+  borderBottomWeight?: number
+  borderLeftWeight?: number
+  primaryAxisAlign?: "MIN" | "CENTER" | "MAX" | "SPACE_BETWEEN"
+  counterAxisAlignContent?: "AUTO" | "SPACE_BETWEEN"
+  minWidth?: number | null
+  maxWidth?: number | null
+  minHeight?: number | null
+  maxHeight?: number | null
+  layoutPositioning?: "AUTO" | "ABSOLUTE"
+  itemReverseZIndex?: boolean
+  strokesIncludedInLayout?: boolean
+  layoutDirection?: "AUTO" | "LTR" | "RTL"
   shadow?: CanvasShadow
   fills?: CanvasPaintInput[]
   strokes?: CanvasStrokeInput[]
   effects?: CanvasShadow[]
+  textAutoResize?: "NONE" | "HEIGHT" | "WIDTH_AND_HEIGHT"
+  textTruncation?: "DISABLED" | "ENDING"
+  maxLines?: number | null
+  textCase?: "ORIGINAL" | "UPPER" | "LOWER" | "TITLE"
+  paragraphIndent?: number
+  listSpacing?: number
+  fontVariations?: CanvasFontVariation[]
+  fontFeatures?: CanvasFontFeature[]
+  styleRuns?: CanvasStyleRun[]
 }
 
 export interface CanvasShadow {
@@ -278,6 +350,7 @@ export type CanvasCommand =
       preserveView?: boolean
       restoreSelection?: CanvasLayerSelection
       fitImport?: CanvasImportFocus
+      diagnostics?: CanvasDiagnostic[]
     }
   | { type: "set_read_only"; value: boolean }
   | { type: "set_target"; pageId: string; selectedNodeIds: string[] }
@@ -382,6 +455,15 @@ export interface CanvasDiagnostic {
   severity: "info" | "warning" | "error"
   message: string
   nodeId?: string
+  pageId?: string
+}
+
+export type CanvasDiagnosticSource = "pixso" | "fig" | "scene" | "sketch"
+
+export interface CanvasDiagnosticsState {
+  items: CanvasDiagnostic[]
+  source: CanvasDiagnosticSource
+  truncated: boolean
 }
 
 export interface CanvasImportPageSummary {

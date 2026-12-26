@@ -28,6 +28,7 @@ import {
 import { runInspectorEdit, applyInstanceSafeNodeChanges } from "./inspector/inspector-edit"
 import { CanvasIcon } from "./icons/CanvasIcon"
 import type { CanvasIconName } from "./icons/canvas-icon-registry"
+import { ViewMenu } from "./ViewMenu"
 
 const toolProps = {
   adapter: {
@@ -62,6 +63,8 @@ export const CanvasToolbar = defineComponent({
     ...toolProps,
     sidebars: { type: Object as PropType<SidebarState>, required: true },
     toggleSidebar: { type: Function as PropType<(side: Sidebar, button: HTMLButtonElement) => void>, required: true },
+    onTogglePanel: Function as PropType<(panel: "components" | "designSystem" | "export" | "slices") => void>,
+    onPlayMode: Function as PropType<() => void>,
     onInsertChart: Function as PropType<(type: ChartInsertType) => void>
   },
   setup(props) {
@@ -357,6 +360,13 @@ export const CanvasToolbar = defineComponent({
             ])
           ]),
           h("div", { class: "pixso-toolbar-utility", role: "group", "aria-label": "视图和编辑历史" }, [
+            h(ViewMenu, { adapter }),
+            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "组件", "aria-label": "组件", onClick: () => props.onTogglePanel?.("components") }, "组件") : null,
+            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "设计系统", "aria-label": "设计系统", onClick: () => props.onTogglePanel?.("designSystem") }, "令牌") : null,
+            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "导出", "aria-label": "导出", onClick: () => props.onTogglePanel?.("export") }, "导出") : null,
+            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "切片", "aria-label": "切片", onClick: () => props.onTogglePanel?.("slices") }, "切片") : null,
+            props.onPlayMode ? h("button", { type: "button", class: "pixso-tool-button", title: "播放原型", "aria-label": "播放原型", onClick: props.onPlayMode }, "播放") : null,
+            (() => { const textNode = selectedNodes().find((node) => node.type === "TEXT"); return textNode ? h("button", { type: "button", class: "pixso-tool-button", title: "文字转轮廓", "aria-label": "文字转轮廓", onClick: () => adapter.convertTextToOutline(textNode.id) }, "轮廓") : null })(),
             iconButton("undo", commandLabel("edit.undo"), () => runCommand("edit.undo"), { disabled: !commandEnabled(adapter, "edit.undo") }),
             iconButton("redo", commandLabel("edit.redo"), () => runCommand("edit.redo"), { disabled: !commandEnabled(adapter, "edit.redo") }),
             h("div", { class: ["pixso-zoom-tool", zoomExpanded && "is-open"] }, [

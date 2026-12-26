@@ -1,4 +1,5 @@
 import type { SceneNode } from "@open-pencil/scene-graph"
+import { newGuideId } from "@open-pencil/scene-graph/guides"
 import { defineComponent, h, nextTick, onScopeDispose, reactive, ref, watch, type PropType, type VNode } from "vue"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
 import { describeLayer, layerIcon } from "./layer-presentation"
@@ -7,6 +8,15 @@ import { CanvasIcon } from "./icons/CanvasIcon"
 function stopPropagation(event: Event) { event.stopPropagation() }
 
 type DropMode = "inside" | "before" | "after" | ""
+
+export function canDeletePage(pageCount: number): boolean { return pageCount > 1 }
+export function duplicatePageName(name: string, existing: readonly string[]): string {
+  const base = `${name || "页面"} 副本`
+  if (!existing.includes(base)) return base
+  let index = 2
+  while (existing.includes(`${base} ${index}`)) index++
+  return `${base} ${index}`
+}
 
 export const LayersPanel = defineComponent({
   props: {
@@ -25,6 +35,52 @@ export const LayersPanel = defineComponent({
     let pendingReveal: { sequence: number; pageId: string; layerId: string } | undefined
 
     const canEdit = (id: string) => !ui.saving && !ui.readOnly && !ui.replacing && !adapter.isLayerLocked(id)
+    const pageEditBlocked = () => ui.saving || ui.readOnly || ui.replacing
+    const addPage = () => {
+      if (pageEditBlocked()) return
+      adapter.runEdit("新增页面", () => editor.addPage(`Page ${editor.getPages().length + 1}`))
+    }
+    const renameCurrentPage = () => {
+      const page = editor.graph.getNode(editor.state.currentPageId)
+      if (!page || pageEditBlocked()) return
+      const name = window.prompt("页面名称", page.name)?.trim()
+      if (name && name !== page.name) adapter.runEdit("重命名页面", () => editor.renamePage(page.id, name))
+    }
+    const deleteCurrentPage = () => {
+      const pages = editor.getPages()
+      if (!canDeletePage(pages.length) || pageEditBlocked()) return
+      adapter.runEdit("删除页面", () => editor.deletePage(editor.state.currentPageId))
+    }
+    const duplicateCurrentPage = () => {
+      const page = editor.graph.getNode(editor.state.currentPageId)
+      if (!page || pageEditBlocked()) return
+      const snapshot = editor.snapshotPage(page.id)
+      const name = duplicatePageName(page.name, editor.getPages().map((item) => item.name))
+      const duplicateId = adapter.runEdit("复制页面", () => {
+        const newPageId = editor.addPage(name)
+        const pageSnapshot = snapshot.nodes.get(page.id)
+        if (pageSnapshot) {
+          const { id: _id, parentId: _parentId, childIds: _childIds, name: _name, guides: pageGuides, ...pageProperties } = structuredClone(pageSnapshot)
+          editor.graph.updateNode(newPageId, {
+            ...pageProperties,
+            name,
+            guides: pageGuides.map((guide) => ({ ...guide, id: newGuideId() }))
+          })
+        }
+        const cloneChildren = (parentId: string, childIds: readonly string[]) => {
+          for (const childId of childIds) {
+            const child = snapshot.nodes.get(childId)
+            if (!child) continue
+            const { id: _id, parentId: _parentId, childIds: nested, guides, ...properties } = structuredClone(child)
+            const created = editor.graph.createNode(child.type, parentId, { ...properties, childIds: [], guides: guides.map((guide) => ({ ...guide, id: newGuideId() })) })
+            cloneChildren(created.id, nested)
+          }
+        }
+        cloneChildren(newPageId, pageSnapshot?.childIds ?? [])
+        return newPageId
+      })
+      if (duplicateId) void editor.switchPage(duplicateId)
+    }
     const toggleCollapsed = (id: string) => {
       const pageId = editor.state.currentPageId
       const ids = collapsed.get(pageId) ?? new Set<string>()
@@ -163,7 +219,12 @@ export const LayersPanel = defineComponent({
       void ui.version
       const pages = editor.getPages(); const page = editor.graph.getNode(editor.state.currentPageId)
       return h("aside", { ref: panel, id: "canvas-layers-panel", class: "editor-sidebar editor-layers", "aria-label": "图层树", hidden: props.collapsed }, [
-        h("label", { class: "page-picker" }, ["页面", h("select", { value: editor.state.currentPageId, disabled: ui.saving || ui.replacing, onChange: (event: Event) => { const picker = event.target as HTMLSelectElement; void editor.switchPage(picker.value).catch((error) => { picker.value = editor.state.currentPageId; ui.message = String(error) }) } }, pages.map(({ id, name }) => h("option", { key: id, value: id }, name)))]),
+        h("div", { class: "page-picker-row" }, [h("label", { class: "page-picker" }, ["页面", h("select", { value: editor.state.currentPageId, disabled: ui.saving || ui.replacing, onChange: (event: Event) => { const picker = event.target as HTMLSelectElement; void editor.switchPage(picker.value).catch((error) => { picker.value = editor.state.currentPageId; ui.message = String(error) }) } }, pages.map(({ id, name }) => h("option", { key: id, value: id }, name)))]), h("div", { class: "page-actions", role: "group", "aria-label": "页面操作" }, [
+          h("button", { type: "button", title: "新增页面", "aria-label": "新增页面", disabled: pageEditBlocked(), onClick: addPage }, "+"),
+          h("button", { type: "button", title: "复制页面", "aria-label": "复制页面", disabled: pageEditBlocked(), onClick: duplicateCurrentPage }, "⧉"),
+          h("button", { type: "button", title: "重命名页面", "aria-label": "重命名页面", disabled: pageEditBlocked(), onClick: renameCurrentPage }, "改"),
+          h("button", { type: "button", title: "删除页面", "aria-label": "删除页面", disabled: pageEditBlocked() || !canDeletePage(pages.length), onClick: deleteCurrentPage }, "−")
+        ])]),
         h("div", { class: "layers-heading" }, [h("h2", "图层"), search.value && h("span", { class: "layer-search-count" }, "筛选中")]),
         h("label", { class: "layer-search" }, [h("span", { class: "sr-only" }, "搜索图层"), h(CanvasIcon, { name: "search", size: 14 }), h("input", { type: "search", value: search.value, placeholder: "搜索图层", "aria-label": "搜索图层", onInput: (event: Event) => { search.value = (event.target as HTMLInputElement).value } }), search.value ? h("button", { type: "button", title: "清除搜索", "aria-label": "清除搜索", onClick: () => { search.value = "" } }, h(CanvasIcon, { name: "close", size: 14 })) : null]),
         page?.childIds.length ? h("ul", page.childIds.map((id) => layer(id, 0, page, page.locked))) : h("p", { class: "editor-empty" }, search.value ? "没有匹配的图层" : "绘制一个图层开始设计")

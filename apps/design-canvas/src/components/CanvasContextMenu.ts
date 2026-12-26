@@ -107,7 +107,7 @@ export const CanvasContextMenu = defineComponent({
         "aria-label": "画布菜单",
         style: { left: `${menu.x}px`, top: `${menu.y}px` },
         onPointerdown: (event: PointerEvent) => event.stopPropagation()
-      }, canvasMenuGroups.flatMap((group, groupIndex) => [
+      }, [...canvasMenuGroups.flatMap((group, groupIndex) => [
         groupIndex ? h("span", { class: "context-menu-separator", role: "separator" }) : null,
         h("div", { class: "context-menu-group-label" }, group.label),
         ...group.items.map((id) => h("button", {
@@ -121,7 +121,10 @@ export const CanvasContextMenu = defineComponent({
           h("span", { class: "context-menu-label" }, commandLabel(id)),
           h("kbd", { class: "context-menu-shortcut" }, shortcutHint(id))
         ]))
-      ]))
+      ]), (() => {
+        const text = [...adapter.editor.state.selectedIds].map((id) => adapter.editor.graph.getNode(id)).find((node) => node?.type === "TEXT")
+        return text ? h("button", { type: "button", role: "menuitem", onClick: () => { close(); adapter.convertTextToOutline(text.id) } }, [h(CanvasIcon, { name: "more", size: 15 }), h("span", { class: "context-menu-label" }, "文字转轮廓")]) : null
+      })()])
     }
   }
 })

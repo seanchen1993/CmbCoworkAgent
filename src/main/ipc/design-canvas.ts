@@ -183,13 +183,14 @@ export class DesignCanvasController {
     options: { message?: string; fitImport?: CanvasImportFocus } = {}
   ) {
     const preserveView = lease.ready
-    const { head, json, images } = await this.documents.load(lease.sessionId)
+    const { head, json, images, diagnostics } = await this.documents.load(lease.sessionId)
     const { message, fitImport } = options
     const initialImport = head.source !== "blank" && head.revision === 0
     const loaded = await this.host.command({
       type: "load_scene_json",
       json,
       images,
+      diagnostics,
       durable: true,
       documentId: `${lease.sessionId}/${lease.attachmentId}`,
       canUndo: head.cursor > 0,

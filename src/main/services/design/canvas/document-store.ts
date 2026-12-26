@@ -413,6 +413,27 @@ export class CanvasDocumentStore {
     await writeCanvasFile(join(directory, revision + ".json"), JSON.stringify(diagnostics))
   }
 
+  async readDiagnostics(workspace: string, id: string, revision: number): Promise<CanvasDiagnostic[]> {
+    if (!Number.isSafeInteger(revision) || revision < 0) return []
+    try {
+      const path = join(await this.root(workspace, id), "diagnostics", revision + ".json")
+      const stat = await lstat(path)
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return []
+      const value: unknown = JSON.parse(await readFile(path, "utf8"))
+      if (!Array.isArray(value)) return []
+      return value.filter((item): item is CanvasDiagnostic => {
+        if (!item || typeof item !== "object") return false
+        const diagnostic = item as Partial<CanvasDiagnostic>
+        return typeof diagnostic.code === "string" &&
+          (diagnostic.severity === "info" || diagnostic.severity === "warning" || diagnostic.severity === "error") &&
+          typeof diagnostic.message === "string"
+      })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+      throw error
+    }
+  }
+
   async discardDiagnostics(workspace: string, id: string, revision: number) {
     const directory = join(await this.root(workspace, id), "diagnostics")
     await ensureDirectory(directory, false)
