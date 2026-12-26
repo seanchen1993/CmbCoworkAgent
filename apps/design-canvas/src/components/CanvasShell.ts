@@ -8,7 +8,7 @@ export function renderCanvasShell(
     class: "editor-shell",
     "data-layers-collapsed": String(props.layersCollapsed),
     "data-properties-collapsed": String(props.propertiesCollapsed)
-  }, children)
+  }, [children, h("div", { class: "canvas-plugin-panel-slot", "data-canvas-plugin-slot": "true", "aria-hidden": "true" })])
 }
 
 export const CanvasShell = defineComponent({

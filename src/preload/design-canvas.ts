@@ -3,6 +3,26 @@ import { DESIGN_CANVAS_CHANNELS } from "../shared/design-canvas-editor-ipc"
 import { DESIGN_CANVAS_HOST, DESIGN_CANVAS_SCHEME, type CanvasCommandRequest, type CanvasEditorChange, type CanvasFontResult, type DesignCanvasBridge } from "../shared/design-canvas"
 import { isCanvasEditorThemeUpdate } from "../shared/design-canvas-theme"
 
+// Keep this preload entry self-contained. Electron sandboxed preloads cannot
+// resolve Rollup shared chunks emitted for multiple preload entry points.
+const CANVAS_PLUGIN_IPC_CHANNELS = {
+  list: "canvas-plugin:list",
+  start: "canvas-plugin:start",
+  stop: "canvas-plugin:stop",
+  restart: "canvas-plugin:restart",
+  state: "canvas-plugin:state",
+  openManager: "canvas-plugin:open-manager",
+  modalVisibility: "canvas-plugin:modal-visibility",
+  openView: "canvas-plugin:open-view",
+  event: "canvas-plugin:event",
+  storageGet: "canvas-plugin:client-storage-get",
+  storageSet: "canvas-plugin:client-storage-set",
+  storageDelete: "canvas-plugin:client-storage-delete",
+  storageKeys: "canvas-plugin:client-storage-keys",
+  uiOutbound: "canvas-plugin:ui-outbound"
+  ,crashReport: "canvas-plugin:crash-report"
+} as const
+
 const CANVAS_MAX_ASSETS_BYTES = 256 * 1024 * 1024
 const unsafeImageKeys = new Set(["__proto__", "constructor", "prototype"])
 
@@ -58,6 +78,9 @@ const fontRequests = new Map<string, {
   timer: ReturnType<typeof setTimeout>
   resolve: (result: CanvasFontResult) => void
 }>()
+const canvasUrl = new URL(location.href)
+const canvasEpoch = canvasUrl.searchParams.get("epoch") ?? ""
+let pluginIncarnation = 0
 
 const bridge: DesignCanvasBridge = {
   change: (payload) => ipcRenderer.send(DESIGN_CANVAS_CHANNELS.change, normalizeChange(payload)),
@@ -89,10 +112,31 @@ const bridge: DesignCanvasBridge = {
     const receive = (_event: Electron.IpcRendererEvent, requestId: string) => listener(requestId)
     ipcRenderer.on(DESIGN_CANVAS_CHANNELS.cancel, receive)
     return () => ipcRenderer.removeListener(DESIGN_CANVAS_CHANNELS.cancel, receive)
-  }
+  },
+  onPluginState: (listener) => {
+    const receive = (_event: Electron.IpcRendererEvent, payload: unknown) => listener(payload as Parameters<typeof listener>[0])
+    ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.state, receive)
+    return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.state, receive)
+  },
+  listPlugins: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.list) as Promise<import("../shared/design-canvas-plugin").CanvasPluginRecord[]>,
+  openPluginManager: () => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.openManager),
+  startPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.start, { id: pluginId, editorEpoch: canvasEpoch, incarnation: pluginIncarnation }),
+  stopPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.stop, pluginId),
+  restartPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.restart, { id: pluginId, editorEpoch: canvasEpoch, incarnation: pluginIncarnation })
+  ,
+  setPluginModalVisibility: (visible) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
+  emitPluginEvent: (event) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.event, event),
+  setPluginIncarnation: (incarnation) => { pluginIncarnation = incarnation },
+  openPluginView: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id: pluginId }),
+  pluginStorageGet: (pluginId, key) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageGet, { id: pluginId, key }),
+  pluginStorageSet: (pluginId, key, value) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageSet, { id: pluginId, key, value }),
+  pluginStorageDelete: (pluginId, key) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id: pluginId, key }),
+  pluginStorageKeys: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, pluginId),
+  emitPluginUiMessage: (pluginId, value) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.uiOutbound, { pluginId, value })
+  ,emitPluginCrash: (pluginId, error) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.crashReport, { pluginId, error })
 }
 const { cancel, onCommand, ready, sendResult } = bridge
-const url = new URL(location.href)
+const url = canvasUrl
 const epoch = url.searchParams.get("epoch")
 const managed = url.searchParams.has("managed")
 if (managed) {

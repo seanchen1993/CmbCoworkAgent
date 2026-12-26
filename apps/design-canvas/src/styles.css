@@ -723,6 +723,22 @@ body,
   font-size: 11px;
   white-space: nowrap;
 }
+.canvas-plugin-toolbar-menu {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.canvas-plugin-toolbar-menu > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.canvas-plugin-toolbar-menu > summary::-webkit-details-marker { display: none; }
+.canvas-plugin-toolbar-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+}
 .pixso-toolbar-menu-separator {
   height: 1px;
   margin: 5px 4px;
@@ -850,3 +866,9 @@ body,
 .design-vector-preview-diagnostics { max-height:180px; overflow:auto; border-top:1px solid var(--border,#e5e7eb); background:var(--background,#fff); padding:8px 10px; font-size:11px; }
 .design-vector-preview-fallback { position:relative; flex:1; min-height:0; flex-direction:column; }
 .design-vector-preview-fallback img { max-width:100%; max-height:100%; object-fit:contain; }
+.canvas-plugin-panel-slot {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 20;
+}

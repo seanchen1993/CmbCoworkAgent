@@ -29,6 +29,11 @@ import { runInspectorEdit, applyInstanceSafeNodeChanges } from "./inspector/insp
 import { CanvasIcon } from "./icons/CanvasIcon"
 import type { CanvasIconName } from "./icons/canvas-icon-registry"
 import { ViewMenu } from "./ViewMenu"
+import type { DesignCanvasBridge } from "../../../../src/shared/design-canvas"
+
+declare global {
+  interface Window { designCanvasBridge?: DesignCanvasBridge }
+}
 
 const toolProps = {
   adapter: {
@@ -75,6 +80,21 @@ export const CanvasToolbar = defineComponent({
     const openMenu = ref<PixsoToolbarMenuId | null>(null)
     const menuPosition = ref({ left: 8, top: 50 })
     const fileInput = ref<HTMLInputElement | null>(null)
+    const pluginStates = reactive(new Map<string, { id: string; name: string; status: string; buttons: Array<{ name: string; command: string }> }>())
+    const applyPluginState = (event: { plugin?: { id: string; manifest?: { name?: string; relaunchButtons?: Array<{ name: string; command: string }> }; status?: string } }) => {
+      const plugin = event.plugin
+      if (!plugin) return
+      if (plugin.status === "not_installed") {
+        pluginStates.delete(plugin.id)
+        return
+      }
+      pluginStates.set(plugin.id, {
+        id: plugin.id,
+        name: plugin.manifest?.name ?? plugin.id,
+        status: plugin.status ?? "",
+        buttons: plugin.manifest?.relaunchButtons ?? []
+      })
+    }
 
     const blocked = () => ui.saving || ui.readOnly || ui.replacing
     const selectedNodes = () => editor.getSelectedNodes()
@@ -202,11 +222,15 @@ export const CanvasToolbar = defineComponent({
     }
     const onWindowKeydown = (event: KeyboardEvent) => { if (event.key === "Escape") closeMenu() }
     onMounted(() => {
+      const bridge = window.designCanvasBridge
+      const stopPluginState = bridge?.onPluginState?.(applyPluginState)
+      void bridge?.listPlugins?.().then((items) => items.forEach((plugin) => applyPluginState({ plugin }))).catch(() => undefined)
       window.addEventListener("pointerdown", onOutsidePointer, true)
       window.addEventListener("keydown", onWindowKeydown, true)
       window.addEventListener("blur", closeMenu)
       window.addEventListener("resize", closeMenu)
       window.addEventListener("scroll", closeMenu, true)
+      onScopeDispose(() => stopPluginState?.())
     })
     onScopeDispose(() => {
       window.removeEventListener("pointerdown", onOutsidePointer, true)
@@ -361,10 +385,28 @@ export const CanvasToolbar = defineComponent({
           ]),
           h("div", { class: "pixso-toolbar-utility", role: "group", "aria-label": "视图和编辑历史" }, [
             h(ViewMenu, { adapter }),
+            h("details", { class: "canvas-plugin-toolbar-menu" }, [
+              h("summary", { class: "pixso-tool-button", title: "画板插件", "aria-label": "画板插件" }, "插件"),
+              h("div", { class: "pixso-toolbar-menu canvas-plugin-toolbar-dropdown", role: "menu" }, [
+                ...[...pluginStates.values()].filter((plugin) => ["running", "installed_enabled", "dev_linked", "crashed"].includes(plugin.status)).flatMap((plugin) => [
+                  h("div", { class: "canvas-plugin-toolbar-row", key: plugin.id }, [
+                    h("span", { class: "canvas-plugin-toolbar-name" }, `${plugin.name} · ${plugin.status}`),
+                    plugin.status === "running"
+                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.stopPlugin?.(plugin.id) }, "停止")
+                      : h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id) }, "运行"),
+                    plugin.status === "crashed"
+                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.restartPlugin?.(plugin.id) }, "重启")
+                      : null
+                  ])
+                ]),
+                h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.openPluginManager?.() }, "打开插件管理")
+              ])
+            ]),
             props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "组件", "aria-label": "组件", onClick: () => props.onTogglePanel?.("components") }, "组件") : null,
             props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "设计系统", "aria-label": "设计系统", onClick: () => props.onTogglePanel?.("designSystem") }, "令牌") : null,
             props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "导出", "aria-label": "导出", onClick: () => props.onTogglePanel?.("export") }, "导出") : null,
             props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "切片", "aria-label": "切片", onClick: () => props.onTogglePanel?.("slices") }, "切片") : null,
+            ...[...pluginStates.values()].flatMap((plugin) => plugin.buttons.map((button) => h("button", { type: "button", class: "pixso-tool-button", title: `${plugin.name} · ${button.name}`, "aria-label": `${plugin.name} · ${button.name}`, onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id) }, button.name))),
             props.onPlayMode ? h("button", { type: "button", class: "pixso-tool-button", title: "播放原型", "aria-label": "播放原型", onClick: props.onPlayMode }, "播放") : null,
             (() => { const textNode = selectedNodes().find((node) => node.type === "TEXT"); return textNode ? h("button", { type: "button", class: "pixso-tool-button", title: "文字转轮廓", "aria-label": "文字转轮廓", onClick: () => adapter.convertTextToOutline(textNode.id) }, "轮廓") : null })(),
             iconButton("undo", commandLabel("edit.undo"), () => runCommand("edit.undo"), { disabled: !commandEnabled(adapter, "edit.undo") }),
@@ -388,6 +430,7 @@ export const CanvasToolbar = defineComponent({
               }, [h(CanvasIcon, { name: "chevronDownSmall", size: 12, strokeWidth: 1.4 })])
             ]),
             ui.saving ? h("span", { class: "editor-status-chip", role: "status" }, canvasUiText.saving) : null,
+            pluginStates.size ? h("span", { class: "editor-status-chip", role: "status", title: [...pluginStates.values()].map((item) => `${item.name}: ${item.status}`).join("\n") }, `插件 ${[...pluginStates.values()].filter((item) => item.status === "running").length}`) : null,
             ui.message ? h("span", { class: "editor-message", role: "status", title: ui.message }, ui.message) : null,
             ui.fontNotice.length ? h("div", { class: "editor-font-notice" }, [
               h("span", { role: "status", title: ui.fontNotice.join("、") }, canvasUiText.fontFallback + ui.fontNotice.join("、")),

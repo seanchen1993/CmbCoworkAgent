@@ -5,6 +5,7 @@ import { CanvasRoot, CanvasSurface } from "@open-pencil/vue/canvas"
 import { createApp, defineComponent, h, reactive } from "vue"
 import type {
   CanvasCommandResponse,
+  CanvasCommandValue,
   DesignCanvasBridge
 } from "../../../src/shared/design-canvas-poc"
 import { createOpenPencilAdapter, prepareCanvasEngine } from "./openpencil-adapter"
@@ -29,6 +30,9 @@ import { renderCanvasShell } from "./components/CanvasShell"
 import { insertChart as insertChartInEditor } from "./charts"
 import { subscribeCanvasTheme, type CanvasPresentationTheme } from "./theme"
 import { installHostFonts } from "./offline-fonts"
+import { createCanvasPluginSdk } from "./plugin/plugin-sdk"
+import { QuickJSPluginRuntime } from "./plugin/quickjs-runtime"
+import { loadCanvasQuickJSModule } from "./plugin/quickjs-browser-loader"
 import { loadSidebarState, saveSidebarState, type Sidebar } from "./sidebar-preferences"
 import "./styles.css"
 
@@ -42,7 +46,7 @@ async function mount() {
   const bridge = window.designCanvasBridge
   const params = new URL(location.href).searchParams
   const editorEpoch = params.get("epoch") ?? ""
-  const managed = params.has("managed") && bridge
+  const managed = params.has("managed") && bridge ? bridge : undefined
   let theme: CanvasPresentationTheme | undefined
   let updateEditorTheme: ((theme: CanvasPresentationTheme) => void) | undefined
   const themeSubscription = managed && managed.onTheme
@@ -70,12 +74,64 @@ async function mount() {
     const adapter = createOpenPencilAdapter(
       managed ? (change) => managed.change({ ...change, editorEpoch }) : undefined
     )
+    const pluginBridge = managed ? createCanvasPluginSdk(adapter, editorEpoch) : undefined
+    const quickjsRuntimes = new Map<string, QuickJSPluginRuntime>()
+    adapter.setPluginIncarnationHandler((incarnation) => {
+      pluginBridge?.setIncarnation(incarnation)
+      managed?.setPluginIncarnation?.(incarnation)
+    })
+    const pendingPluginEvents = new Map<string, import("./plugin/plugin-events").CanvasPluginEventChange>()
+    let pluginEventScheduled = false
+    let pluginEventDepth = 0
+    const queuePluginEvent = (event: import("./plugin/plugin-events").CanvasPluginEventChange) => {
+      const key = event.nodeId ? `${event.type}:${event.nodeId}` : event.type
+      pendingPluginEvents.set(key, event)
+      if (pluginEventScheduled) return
+      pluginEventScheduled = true
+      queueMicrotask(() => {
+        pluginEventScheduled = false
+        const events = [...pendingPluginEvents.values()]
+        pendingPluginEvents.clear()
+        if (pluginEventDepth > 8) return
+        pluginEventDepth++
+        try {
+          for (const item of events) {
+            pluginBridge?.dispatch(item)
+            managed?.emitPluginEvent?.(item)
+          }
+        } finally {
+          pluginEventDepth--
+        }
+      })
+    }
+    const stopPluginSelection = pluginBridge
+      ? adapter.editor.onEditorEvent("selection:changed", () => queuePluginEvent({ type: "selectionchange", nodeIds: [...adapter.editor.state.selectedIds] }))
+      : undefined
+    const stopPluginPage = pluginBridge
+      ? adapter.editor.onEditorEvent("page:changed", () => queuePluginEvent({ type: "currentpagechange", nodeIds: [adapter.editor.state.currentPageId] }))
+      : undefined
+    const stopPluginDocument = pluginBridge
+      ? adapter.editor.onEditorEvent("history:changed", () => queuePluginEvent({ type: "documentchange", nodeIds: [...adapter.editor.state.selectedIds], flags: ["content"], revision: adapter.ui.version }))
+      : undefined
+    const stopPluginCreated = pluginBridge
+      ? adapter.editor.onEditorEvent("node:created", (node) => queuePluginEvent({ type: "node:created", nodeId: node.id }))
+      : undefined
+    const stopPluginUpdated = pluginBridge
+      ? adapter.editor.onEditorEvent("node:updated", (id, changes) => queuePluginEvent({ type: "node:updated", nodeId: id, changes: Object.keys(changes) }))
+      : undefined
+    const stopPluginDeleted = pluginBridge
+      ? adapter.editor.onEditorEvent("node:deleted", (id) => queuePluginEvent({ type: "node:deleted", nodeId: id }))
+      : undefined
+    const stopPluginEvents = [stopPluginCreated, stopPluginUpdated, stopPluginDeleted]
     updateEditorTheme = adapter.setPresentationTheme
     if (theme) updateEditorTheme(theme)
     const contextLost = (event: Event) => {
       event.preventDefault()
+      adapter.bumpPluginIncarnation()
+      queuePluginEvent({ type: "context-lost" })
       managed && managed.change({ type: "context-lost", editorEpoch })
     }
+    const contextRestored = () => adapter.bumpPluginIncarnation()
     const { editor } = adapter
     const tools = createCanvasToolShortcuts(() => editor.state.activeTool,
       (tool, options) => {
@@ -167,10 +223,17 @@ async function mount() {
       stopCommands?.()
       stopCancel?.()
       themeSubscription?.dispose()
+      stopPluginSelection?.()
+      stopPluginPage?.()
+      stopPluginDocument?.()
+      for (const stop of stopPluginEvents) stop?.()
       window.removeEventListener("pagehide", dispose)
       window.removeEventListener("webglcontextlost", contextLost, true)
+      window.removeEventListener("webglcontextrestored", contextRestored, true)
       document.removeEventListener("visibilitychange", visibilityChanged)
       for (const controller of requests.values()) controller.abort()
+      for (const runtime of quickjsRuntimes.values()) runtime.dispose()
+      quickjsRuntimes.clear()
       app.unmount()
       adapter.dispose()
     }
@@ -181,7 +244,49 @@ async function mount() {
       requests.set(requestId, controller)
       let response: CanvasCommandResponse
       try {
-        const value = await adapter.execute(command, controller.signal)
+        let value: CanvasCommandValue
+        if (command.type === "plugin_start") {
+          const runtime = await QuickJSPluginRuntime.create({
+            moduleLoader: loadCanvasQuickJSModule,
+            bridge: pluginBridge!,
+            pluginId: command.pluginId,
+            permissions: command.permissions,
+            editorEpoch: command.editorEpoch,
+            incarnation: command.incarnation,
+            html: command.html ?? "",
+            storage: {
+              get: (key) => managed?.pluginStorageGet?.(command.pluginId, key) ?? null,
+              set: (key, next) => managed?.pluginStorageSet?.(command.pluginId, key, next),
+              delete: (key) => managed?.pluginStorageDelete?.(command.pluginId, key),
+              keys: () => managed?.pluginStorageKeys?.(command.pluginId) ?? []
+            },
+            onUiMessage: (message) => managed?.emitPluginUiMessage?.(command.pluginId, message),
+            onShowUI: (_html, options) => {
+              if (options?.visible === false) return
+              void managed?.openPluginView?.(command.pluginId)
+            },
+            onClose: () => { void managed?.stopPlugin?.(command.pluginId) },
+            onCrash: (error) => managed?.emitPluginCrash?.(command.pluginId, { message: error.message, stack: error.stack })
+          })
+          quickjsRuntimes.get(command.pluginId)?.dispose()
+          quickjsRuntimes.set(command.pluginId, runtime)
+          await runtime.evaluate(command.source, `${command.pluginId}/main.js`)
+          value = { pluginResult: { ready: true } }
+        } else if (command.type === "plugin_stop") {
+          quickjsRuntimes.get(command.pluginId)?.dispose()
+          quickjsRuntimes.delete(command.pluginId)
+          value = { pluginResult: { stopped: true } }
+        } else if (command.type === "plugin_ui_message") {
+          await quickjsRuntimes.get(command.pluginId)?.dispatchUiMessage(command.value)
+          value = { pluginResult: { delivered: true } }
+        } else if (command.type === "plugin_event") {
+          const runtime = command.pluginId ? quickjsRuntimes.get(command.pluginId) : undefined
+          const event = command.value && typeof command.value === "object" ? command.value as { type?: string } : undefined
+          if (runtime && event?.type) await runtime.dispatchEvent(event.type, command.value)
+          value = { pluginResult: { delivered: true } }
+        } else {
+          value = await adapter.execute(command, controller.signal)
+        }
         controller.signal.throwIfAborted()
         response = { editorEpoch, requestId, ok: true, value }
       } catch (error) {
@@ -200,6 +305,7 @@ async function mount() {
     const stopCancel = bridge?.cancel((id) => requests.get(id)?.abort())
     window.addEventListener("pagehide", dispose, { once: true })
     window.addEventListener("webglcontextlost", contextLost, true)
+    window.addEventListener("webglcontextrestored", contextRestored, true)
     if (managed) {
       document.addEventListener("visibilitychange", visibilityChanged)
     }

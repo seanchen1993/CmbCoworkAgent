@@ -79,6 +79,10 @@ export class DesignCanvasEditorHost {
     return this.active?.view.webContents
   }
 
+  get editorEpoch(): string | undefined {
+    return this.active?.epoch
+  }
+
   get attemptedExternalUrls(): readonly string[] {
     return this.protocol?.attemptedExternalUrls ?? []
   }

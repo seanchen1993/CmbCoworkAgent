@@ -7010,7 +7010,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   }
 
   const headerActions = {
-    onLibrary: () => setSystemLibrary({ mode: "manage" })
+    onLibrary: () => setSystemLibrary({ mode: "manage" }),
+    onCanvasPlugins: () => window.dispatchEvent(new Event("cmb-open-canvas-plugin-manager"))
   }
   const submitGroupExpansion = async () => {
     if (!currentSessionId || !expandPageTitle.trim() || !expandPageRoute.trim()) return

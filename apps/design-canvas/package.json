@@ -21,6 +21,7 @@
     "@vue/compiler-sfc": "3.5.47",
     "parse5": "8.1.1",
     "postcss-value-parser": "4.2.0",
+    "quickjs-emscripten": "^0.32.0",
     "tailwindcss": "4.3.5",
     "vue": "3.5.47"
   },

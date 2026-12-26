@@ -711,6 +711,9 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   let remote = false
   let dirty = false
   let domInsertLocked = false
+  let pluginRequestHandler: ((request: Extract<CanvasCommand, { type: "plugin_request" }>) => Promise<unknown>) | undefined
+  let pluginIncarnation = 0
+  let pluginIncarnationHandler: ((incarnation: number) => void) | undefined
   let animation = 0
   const ui = reactive({
     readOnly: false, saving: false, canUndo: false, canRedo: false, version: 0,
@@ -1400,6 +1403,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     fontGeneration++
     fontRetries = 0
     ui.replacing = true
+    pluginIncarnation++
+    pluginIncarnationHandler?.(pluginIncarnation)
     clearGradientEdit()
     try {
       editor.replaceGraph(newGraph)
@@ -1435,6 +1440,9 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
         editor.setReadOnly(command.value)
         reportImageSelection()
         return state()
+      case "plugin_request":
+        if (!pluginRequestHandler) throw new Error("PLUGIN_NOT_FOUND")
+        return { pluginResult: await pluginRequestHandler(command) }
       case "set_target": {
         const graph = editor.graph
         const page = graph.getNode(command.pageId)
@@ -1604,6 +1612,21 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       presentation = theme
       editor.requestRepaint()
     },
+    setPluginRequestHandler(handler: (request: Extract<CanvasCommand, { type: "plugin_request" }>) => Promise<unknown>) {
+      pluginRequestHandler = handler
+    },
+    setPluginIncarnationHandler(handler: (incarnation: number) => void) {
+      pluginIncarnationHandler = handler
+      handler(pluginIncarnation)
+    },
+    bumpPluginIncarnation() {
+      pluginIncarnation++
+      pluginIncarnationHandler?.(pluginIncarnation)
+      return pluginIncarnation
+    },
+    getPluginIncarnation() {
+      return pluginIncarnation
+    },
     ui,
     view,
     diagnostics,
@@ -1681,6 +1704,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     execute,
     dispose() {
       disposed = true
+      pluginRequestHandler = undefined
+      pluginIncarnationHandler = undefined
       importViewport.cancel()
       clearTimeout(fontTimer)
       stopFontUpdates()

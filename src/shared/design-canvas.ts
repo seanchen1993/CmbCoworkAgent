@@ -29,6 +29,23 @@ import type {
   CanvasPixsoImportStage
 } from "./design-canvas-pixso-ipc"
 import type { DesignPageAssetMimeType, DesignPageAssetRole } from "./design-assets"
+export type {
+  CanvasPluginEnvelope,
+  CanvasPluginErrorCode,
+  CanvasPluginManifest,
+  CanvasPluginPermission,
+  CanvasPluginRecord,
+  CanvasPluginStateEvent,
+  CanvasPluginStatus,
+  CanvasPluginSource
+} from "./design-canvas-plugin"
+export {
+  CANVAS_PLUGIN_PROTOCOL,
+  CANVAS_PLUGIN_PROTOCOL_VERSION,
+  CANVAS_PLUGIN_IPC_CHANNELS,
+  CANVAS_PLUGIN_PERMISSIONS,
+  RESERVED_CANVAS_PLUGIN_IDS
+} from "./design-canvas-plugin"
 import type {
   CanvasEditorThemeUpdate,
   CanvasThemeSnapshot,
@@ -361,6 +378,29 @@ export type CanvasCommand =
   | { type: "set_target"; pageId: string; selectedNodeIds: string[] }
   | { type: "set_viewport"; viewport: CanvasViewportState }
   | { type: "ack_edit"; revision: number; canUndo: boolean; canRedo: boolean; message?: string }
+  | {
+      type: "plugin_request"
+      pluginId: string
+      requestId: number
+      path: string
+      method: string
+      values: unknown[]
+      permissions?: import("./design-canvas-plugin").CanvasPluginPermission[]
+      editorEpoch?: string
+      incarnation?: number
+    }
+  | {
+      type: "plugin_start"
+      pluginId: string
+      source: string
+      html?: string
+      permissions: import("./design-canvas-plugin").CanvasPluginPermission[]
+      editorEpoch: string
+      incarnation: number
+    }
+  | { type: "plugin_stop"; pluginId: string }
+  | { type: "plugin_ui_message"; pluginId: string; value: unknown }
+  | { type: "plugin_event"; pluginId?: string; value: unknown }
   | { type: "import_fig"; bytes: Uint8Array }
 
 export interface CanvasCommandRequest {
@@ -377,6 +417,7 @@ export type CanvasCommandValue =
   | { json: string; images: CanvasBinaryImages }
   | { bytes: Uint8Array }
   | { state: CanvasState; diagnostics: string[] }
+  | { pluginResult: unknown }
   | { disposed: true }
 
 export type CanvasCommandResponse = {
@@ -400,6 +441,22 @@ export interface DesignCanvasBridge {
   sendResult(response: CanvasCommandResponse): void
   cancel(listener: (requestId: string) => void): () => void
   onTheme?(listener: (update: CanvasEditorThemeUpdate) => void): () => void
+  onPluginState?(listener: (event: import("./design-canvas-plugin").CanvasPluginStateEvent) => void): () => void
+  openPluginManager?(): void
+  listPlugins?(): Promise<import("./design-canvas-plugin").CanvasPluginRecord[]>
+  startPlugin?(pluginId: string): Promise<unknown>
+  stopPlugin?(pluginId: string): Promise<unknown>
+  restartPlugin?(pluginId: string): Promise<unknown>
+  setPluginModalVisibility?(visible: boolean): void
+  emitPluginEvent?(event: unknown): void
+  setPluginIncarnation?(incarnation: number): void
+  openPluginView?(pluginId: string): Promise<unknown>
+  pluginStorageGet?(pluginId: string, key: string): Promise<string | null>
+  pluginStorageSet?(pluginId: string, key: string, value: string): Promise<void>
+  pluginStorageDelete?(pluginId: string, key: string): Promise<void>
+  pluginStorageKeys?(pluginId: string): Promise<string[]>
+  emitPluginUiMessage?(pluginId: string, value: unknown): void
+  emitPluginCrash?(pluginId: string, error: { message: string; stack?: string }): void
 }
 
 /** Sort object keys so a replay does not depend on IPC caller property order. */

@@ -68,6 +68,18 @@ import type { DesignPackageService } from "../services/design/design-package"
 import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 import type { CompiledDomScene } from "../services/design/canvas/dom-to-scene"
 import { isCanvasInteractivePreviewRequest } from "../../shared/design-canvas-preview-ipc"
+
+/** Flushes the active canvas before a plugin runtime is stopped or uninstalled. */
+export async function flushCanvasForPlugin(host: DesignCanvasEditorHost = getDesignCanvasEditorHost()): Promise<void> {
+  if (host.webContents && !host.webContents.isDestroyed()) await host.command({ type: "flush_edit" })
+  const deadline = Date.now() + 16_000
+  while (host.webContents && !host.webContents.isDestroyed() && Date.now() < deadline) {
+    const state = await host.command({ type: "get_state" })
+    if (!("saving" in state) || !state.saving) return
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  if (host.webContents && !host.webContents.isDestroyed()) throw new Error("画布未确认保存")
+}
 import {
   isCanvasThemeSequence,
   isCanvasThemeSnapshot,

@@ -60,6 +60,7 @@ export function DesignWorkspaceHeader({
   context,
   children,
   onLibrary,
+  onCanvasPlugins,
   session
 }: {
   session?: boolean
@@ -69,6 +70,7 @@ export function DesignWorkspaceHeader({
   context?: ReactNode
   children?: ReactNode
   onLibrary?: () => void
+  onCanvasPlugins?: () => void
 }) {
   const canGoBack = useDesignWorkspaceController((state) => state.canGoBack)
   const canGoForward = useDesignWorkspaceController((state) => state.canGoForward)
@@ -79,7 +81,7 @@ export function DesignWorkspaceHeader({
   const [width, setWidth] = useState(0)
   const hideContext = width > 0 && width < 700
   const hasChildren = Children.toArray(children).length > 0
-  const hasOverflow = hasChildren || Boolean(onLibrary) || Boolean(hideContext && context)
+  const hasOverflow = hasChildren || Boolean(onLibrary) || Boolean(onCanvasPlugins) || Boolean(hideContext && context)
   const compact = hasOverflow && width > 0 && width < (session ? 1050 : context ? 820 : 600)
   const [open, setOpen] = useState(false)
   useLayoutEffect(() => {
@@ -99,6 +101,11 @@ export function DesignWorkspaceHeader({
       }}
     >
       设计系统库
+    </button>
+  ) : null
+  const plugins = onCanvasPlugins ? (
+    <button type="button" className="design-chrome-control" onClick={() => { setOpen(false); onCanvasPlugins() }}>
+      画板插件
     </button>
   ) : null
   return (
@@ -172,12 +179,14 @@ export function DesignWorkspaceHeader({
             {hideContext && context && <div className="contents">{context}</div>}
             {hasChildren && children}
             {library}
+            {plugins}
           </PopoverContent>
         </Popover>
-      ) : hasChildren || library ? (
+      ) : hasChildren || library || plugins ? (
         <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
           {hasChildren && children}
           {library}
+          {plugins}
         </div>
       ) : null}
     </header>

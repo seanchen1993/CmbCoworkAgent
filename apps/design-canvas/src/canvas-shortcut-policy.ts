@@ -7,6 +7,11 @@ import { runCanvasCommand, type CanvasCommandId } from "./canvas-command-registr
 type CanvasAdapter = ReturnType<typeof createOpenPencilAdapter>
 
 const textControlSelector = "input, textarea, select, [contenteditable]:not([contenteditable='false'])"
+let pluginUiFocused = false
+
+export function setCanvasPluginUiFocused(focused: boolean): void {
+  pluginUiFocused = focused
+}
 
 export const pixsoShortcutAliases = [
   ["Mod+Shift+U", "selection.booleanUnion"],
@@ -91,6 +96,7 @@ export function createManagedShortcutPolicy(
 
   const ignore = (event: KeyboardEvent): boolean => {
     if (isTextControl(event) || editor.state.editingTextId) return true
+    if (pluginUiFocused && isMutatingShortcut(event)) return true
     if (!adapter.ui.saving && !adapter.ui.readOnly && !adapter.ui.replacing) return false
     return isMutatingShortcut(event)
   }

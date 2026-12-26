@@ -129,6 +129,7 @@ const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
 let shutdownDesignCanvas = () => Promise.resolve()
+let disposeCanvasPluginHandlers: () => void = () => undefined
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -433,6 +434,7 @@ import { closeHarnessJsonCodecWorker } from "./harness-board/json-codec-client"
 import { registerUserInputHandlers } from "./ipc/user-input"
 import { registerBuiltinRobotHandlers } from "./ipc/builtin-robot"
 import { registerBuiltinBrowserIpc } from "./ipc/browser"
+import { registerCanvasPluginHandlers } from "./ipc/design-canvas-plugin"
 import {
   beginBuiltinBrowserAppQuitCleanup,
   disposeBuiltinBrowserForMainWindowEvent
@@ -1301,6 +1303,7 @@ if (browserNativeMessagingHostLaunch) {
     const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
     designServices.capabilities = design.capabilities
     shutdownDesignCanvas = design.shutdownCanvas
+    disposeCanvasPluginHandlers = registerCanvasPluginHandlers(ipcMain).dispose
     registerRequirementHandlers(ipcMain, getChatWindow, {
       read: design.readRequirementDesignPage,
       inspect: design.inspectRequirementDesignPage
@@ -1997,6 +2000,7 @@ if (browserNativeMessagingHostLaunch) {
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
       shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
+      Promise.resolve().then(() => disposeCanvasPluginHandlers()),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

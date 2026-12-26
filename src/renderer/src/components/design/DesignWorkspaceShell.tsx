@@ -11,6 +11,7 @@ import { getDesignSessionClient } from "./session-client"
 import { cleanupDeletedDesigns } from "./use-persistent-requirement-design-entry"
 import { guardDesignNavigation, reportDesignError, useDesignWorkspaceController } from "./use-design-workspace-controller"
 import { getDesignWorkspaceContentKey, type DesignWorkspaceShellState } from "./use-design-workspace-shell"
+import { CanvasPluginManagerDialog } from "./CanvasPluginManagerDialog"
 
 function DirectoryDialog({
   action,
@@ -217,6 +218,16 @@ function DirectoryDialog({
 export function DesignWorkspaceShell({ workspace }: { workspace: DesignWorkspaceShellState }): React.JSX.Element {
   const { target, error, conversationOpen, onConversationOpenChange, confirmImportCancellation, ready, loadFailed, retry, action, act, directory, showToast, toast, isVectorCanvas } = workspace
   const key = getDesignWorkspaceContentKey(workspace)
+  const [pluginManagerOpen, setPluginManagerOpen] = useState(false)
+  useEffect(() => {
+    const open = () => setPluginManagerOpen(true)
+    window.addEventListener("cmb-open-canvas-plugin-manager", open)
+    const stopIpc = window.api.designCanvasPlugins?.onOpenManager?.(open)
+    return () => {
+      window.removeEventListener("cmb-open-canvas-plugin-manager", open)
+      stopIpc?.()
+    }
+  }, [])
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
@@ -274,6 +285,7 @@ export function DesignWorkspaceShell({ workspace }: { workspace: DesignWorkspace
         </Dialog>
       )}
       {action && <DirectoryDialog action={action} directory={directory} close={() => act(null)} />}
+      <CanvasPluginManagerDialog open={pluginManagerOpen} onOpenChange={setPluginManagerOpen} />
     </div>
   )
 }

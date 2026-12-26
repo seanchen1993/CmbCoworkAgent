@@ -16,6 +16,11 @@ import type {
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type {
+  CanvasPluginPermission,
+  CanvasPluginRecord,
+  CanvasPluginStateEvent
+} from "../shared/design-canvas-plugin"
+import type {
   DesignImportPageAssetsRequest,
   DesignImportPageAssetsResult
 } from "../shared/design-assets"
@@ -2512,6 +2517,38 @@ interface CustomAPI {
       filePath: string,
       content: string
     ) => Promise<{ success: boolean; error?: string }>
+  }
+  designCanvasPlugins: {
+    list: () => Promise<CanvasPluginRecord[]>
+    get: (id: string) => Promise<CanvasPluginRecord | null>
+    inspectZip: (buffer: ArrayBuffer) => Promise<unknown>
+    pickZip: () => Promise<{ canceled: boolean; fileName?: string; buffer?: ArrayBuffer; inspection?: unknown }>
+    installZip: (buffer: ArrayBuffer, options?: { allowDowngrade?: boolean; grantedPermissions?: CanvasPluginPermission[] }) => Promise<CanvasPluginRecord>
+    pickDevDir: () => Promise<{ canceled: boolean; rootDir?: string }>
+    linkDev: (rootDir: string) => Promise<CanvasPluginRecord>
+    unlinkDev: (id: string) => Promise<CanvasPluginRecord | null>
+    setEnabled: (id: string, enabled: boolean) => Promise<CanvasPluginRecord>
+    start: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => Promise<CanvasPluginRecord | null>
+    stop: (id: string) => Promise<CanvasPluginRecord | null>
+    restart: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => Promise<CanvasPluginRecord | null>
+    permissions: (id: string) => Promise<CanvasPluginPermission[]>
+    grantPermission: (id: string, permission: CanvasPluginPermission) => Promise<CanvasPluginRecord>
+    revokePermission: (id: string, permission: CanvasPluginPermission) => Promise<CanvasPluginRecord>
+    setNetworkDomains: (id: string, domains: string[]) => Promise<CanvasPluginRecord>
+    networkFetch: (id: string, request: { url: string; method?: string; headers?: Record<string, string>; body?: string | Uint8Array }) => Promise<{ status: number; headers: Record<string, string>; body: Uint8Array }>
+    rollback: (id: string) => Promise<CanvasPluginRecord>
+    logs: (id: string) => Promise<string[]>
+    uninstall: (id: string, clearStorage?: boolean) => Promise<CanvasPluginRecord>
+    storageGet: (id: string, key: string) => Promise<string | null>
+    storageSet: (id: string, key: string, value: string) => Promise<void>
+    storageDelete: (id: string, key: string) => Promise<void>
+    storageClear: (id: string) => Promise<void>
+    openView: (id: string, bounds?: Electron.Rectangle) => Promise<{ ok: boolean }>
+    closeView: (id: string) => Promise<{ ok: boolean }>
+    setModalVisibility: (visible: boolean) => void
+    onState: (callback: (event: CanvasPluginStateEvent) => void) => () => void
+    onCrash: (callback: (event: unknown) => void) => () => void
+    onOpenManager: (callback: () => void) => () => void
   }
   chatx: {
     getConfig: () => Promise<ChatXConfig>

@@ -3,7 +3,7 @@ import type { createOpenPencilAdapter } from "./openpencil-adapter"
 import { commandLabels, customCommandLabels } from "./canvas-i18n"
 import type { ChartInsertType, ChartSpec } from "./charts/chart-types"
 
-export type CanvasCommandId = EditorCommandId | "chart.insert" | "chart.update"
+export type CanvasCommandId = EditorCommandId | "chart.insert" | "chart.update" | `plugin:${string}:${string}`
 export type CanvasViewSettingId = "showRulers" | "showPixelGrid" | "showSizeLabels"
 export type CanvasAdapter = ReturnType<typeof createOpenPencilAdapter>
 export type OpenPencilCommandRunner = (id: EditorCommandId) => void
@@ -61,6 +61,7 @@ export function runCanvasCommand(
   payload?: CanvasCommandPayload,
   handlers?: CanvasCommandHandlers
 ): boolean {
+  if (id.startsWith("plugin:")) return false
   if (id === "chart.insert") {
     if (isCanvasCommandBlocked(adapter) || !payload?.chartType || !handlers?.insertChart) return false
     return handlers.insertChart(payload.chartType) !== false
@@ -90,6 +91,6 @@ export function runCanvasCommand(
   if (id === "selection.detachInstance") { adapter.detachInstance(); return true }
   if (id === "selection.goToMainComponent") { void adapter.goToMainComponent(); return true }
   if (isCanvasCommandBlocked(adapter) && !isCanvasViewCommand(id)) return false
-  runOpenPencilCommand(id)
+  runOpenPencilCommand(id as EditorCommandId)
   return true
 }

@@ -74,6 +74,47 @@ import type {
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
 import { DESIGN_MARKET_DOWNLOAD_PROGRESS, type DesignMarketApi } from "../shared/design-market"
+import type {
+  CanvasPluginPermission,
+  CanvasPluginRecord,
+  CanvasPluginStateEvent
+} from "../shared/design-canvas-plugin"
+// Keep the main preload entry self-contained. This avoids a shared Rollup
+// chunk that sandboxed Electron preloads cannot resolve at runtime.
+const CANVAS_PLUGIN_IPC_CHANNELS = {
+  list: "canvas-plugin:list",
+  get: "canvas-plugin:get",
+  inspectZip: "canvas-plugin:inspect-zip",
+  installZip: "canvas-plugin:install-zip",
+  pickZip: "canvas-plugin:pick-zip",
+  pickDevDir: "canvas-plugin:pick-dev-dir",
+  linkDev: "canvas-plugin:link-dev",
+  unlinkDev: "canvas-plugin:unlink-dev",
+  setEnabled: "canvas-plugin:set-enabled",
+  start: "canvas-plugin:start",
+  stop: "canvas-plugin:stop",
+  restart: "canvas-plugin:restart",
+  rollback: "canvas-plugin:rollback",
+  permissions: "canvas-plugin:get-permissions",
+  grantPermission: "canvas-plugin:grant-permission",
+  revokePermission: "canvas-plugin:revoke-permission",
+  domains: "canvas-plugin:set-network-domains",
+  logs: "canvas-plugin:get-logs",
+  uninstall: "canvas-plugin:uninstall",
+  storageGet: "canvas-plugin:client-storage-get",
+  storageSet: "canvas-plugin:client-storage-set",
+  storageDelete: "canvas-plugin:client-storage-delete",
+  storageClear: "canvas-plugin:client-storage-clear",
+  storageKeys: "canvas-plugin:client-storage-keys",
+  state: "canvas-plugin:state",
+  crash: "canvas-plugin:crash",
+  crashReport: "canvas-plugin:crash-report",
+  openManager: "canvas-plugin:open-manager",
+  modalVisibility: "canvas-plugin:modal-visibility",
+  openView: "canvas-plugin:open-view",
+  closeView: "canvas-plugin:close-view",
+  networkFetch: "canvas-plugin:network-fetch"
+} as const
 import {
   DESIGN_SYSTEM_EXTRACTION_PROGRESS,
   type DesignSystemLibraryApi,
@@ -3530,6 +3571,51 @@ const api = {
         success: boolean
         error?: string
       }>
+  },
+  designCanvasPlugins: {
+    list: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.list) as Promise<CanvasPluginRecord[]>,
+    get: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.get, id) as Promise<CanvasPluginRecord | null>,
+    inspectZip: (buffer: ArrayBuffer) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.inspectZip, buffer) as Promise<unknown>,
+    pickZip: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.pickZip) as Promise<{ canceled: boolean; fileName?: string; inspection?: unknown; buffer?: ArrayBuffer }>,
+    installZip: (buffer: ArrayBuffer, options: { allowDowngrade?: boolean; grantedPermissions?: CanvasPluginPermission[] } = {}) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.installZip, { buffer, ...options }) as Promise<CanvasPluginRecord>,
+    pickDevDir: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.pickDevDir) as Promise<{ canceled: boolean; rootDir?: string }>,
+    linkDev: (rootDir: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.linkDev, rootDir) as Promise<CanvasPluginRecord>,
+    unlinkDev: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.unlinkDev, id) as Promise<CanvasPluginRecord | null>,
+    setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setEnabled, { id, enabled }) as Promise<CanvasPluginRecord>,
+    start: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.start, { id, ...context }) as Promise<CanvasPluginRecord>,
+    stop: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.stop, id) as Promise<CanvasPluginRecord | null>,
+    restart: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.restart, { id, ...context }) as Promise<CanvasPluginRecord>,
+    permissions: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.permissions, id) as Promise<CanvasPluginPermission[]>,
+    grantPermission: (id: string, permission: CanvasPluginPermission) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.grantPermission, { id, permission }) as Promise<CanvasPluginRecord>,
+    revokePermission: (id: string, permission: CanvasPluginPermission) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.revokePermission, { id, permission }) as Promise<CanvasPluginRecord>,
+    setNetworkDomains: (id: string, domains: string[]) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.domains, { id, domains }) as Promise<CanvasPluginRecord>,
+    networkFetch: (id: string, request: { url: string; method?: string; headers?: Record<string, string>; body?: string | Uint8Array }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.networkFetch, { id, request }),
+    rollback: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.rollback, id) as Promise<CanvasPluginRecord>,
+    logs: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.logs, id) as Promise<string[]>,
+    uninstall: (id: string, clearStorage = false) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.uninstall, { id, clearStorage }) as Promise<CanvasPluginRecord>,
+    storageGet: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageGet, { id, key }) as Promise<string | null>,
+    storageSet: (id: string, key: string, value: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageSet, { id, key, value }) as Promise<void>,
+    storageDelete: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id, key }) as Promise<void>,
+    storageClear: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageClear, id) as Promise<void>,
+    storageKeys: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, id) as Promise<string[]>,
+    openView: (id: string, bounds?: Electron.Rectangle) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, bounds }) as Promise<{ ok: boolean }>,
+    closeView: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.closeView, id) as Promise<{ ok: boolean }>,
+    setModalVisibility: (visible: boolean) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
+    onState: (callback: (event: CanvasPluginStateEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginStateEvent) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)
+    },
+    onCrash: (callback: (event: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.crash, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.crash, handler)
+    },
+    onOpenManager: (callback: () => void) => {
+      const handler = () => callback()
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.openManager, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.openManager, handler)
+    }
   },
   sandbox: {
     getMode: (): Promise<"none" | "unelevated" | "readonly" | "elevated"> =>
