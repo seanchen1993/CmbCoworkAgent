@@ -1181,6 +1181,7 @@ export function DesignView({
   const [userInputLayout, setUserInputLayout] = useState<{ height: number; top: number; bottom: number } | null>(null)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
+  const [canvasMode, setCanvasMode] = useState<"editor" | "preview">("editor")
   const [confirmingBrief, setConfirmingBrief] = useState<string | null>(null)
   const [gateCheckpoint, setGateCheckpoint] = useState<DesignGateCheckpoint | null>(null)
   const [gateAnswers, setGateAnswers] = useState<Record<string, string | string[]>>({})
@@ -1580,6 +1581,9 @@ export function DesignView({
   const visibleHtml = visibleDraft?.html ?? ts.html
   const hasPreviewContent = Boolean(visibleHtml.trim())
   const isVectorCanvas = Boolean(ts.canvas)
+  useEffect(() => {
+    setCanvasMode("editor")
+  }, [currentSessionId])
   const showCanvasPanel =
     isVectorCanvas ||
     hasPreviewContent ||
@@ -8265,6 +8269,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             revision={ts.canvas?.revision}
             running={isGenerating}
             active={!sessionOpening}
+            mode={canvasMode}
+            onModeChange={setCanvasMode}
             onImageSelection={setReplaceableSession}
             onReadyChange={setReadyCanvasSession}
           />

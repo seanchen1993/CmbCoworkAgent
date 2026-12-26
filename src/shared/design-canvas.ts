@@ -36,6 +36,8 @@ import type {
 } from "./design-canvas-theme"
 import type { CanvasDomImportSummary, CanvasDomPreviewKind } from "./design-canvas-dom-snapshot"
 import type { CanvasLayoutPlan, CanvasViewPlan } from "./design-canvas-plan"
+import type { CanvasInteractivePreviewArtifact, CanvasInteractivePreviewRequest } from "./design-canvas-preview-ipc"
+export type { CanvasInteractivePreviewArtifact, CanvasInteractivePreviewRequest } from "./design-canvas-preview-ipc"
 export const DESIGN_CANVAS_CAPTURE_SCHEME = "design-canvas-capture"
 export const DESIGN_CANVAS_SCHEME = "design-canvas"
 export const DESIGN_CANVAS_HOST = "editor"
@@ -221,6 +223,9 @@ export type CanvasOperation =
   | (CanvasCreate & { type: "create_text"; properties: CanvasProperties & { text: string } })
   | { type: "update_node"; nodeId: string; properties: CanvasProperties }
   | { type: "set_prototype_link"; nodeId: string; targetNodeId: string | null }
+  | { type: "set_prototype_view"; nodeId: string; metadata: Record<string, unknown> }
+  | { type: "set_prototype_action"; nodeId: string; action: Record<string, unknown>; index?: number }
+  | { type: "remove_prototype_action"; nodeId: string; index: number }
   | { type: "delete_node"; nodeId: string }
   | (CanvasCreate & { type: "create_vector"; svg: string })
   | { type: "image_fill"; nodeId: string; bytes: Uint8Array; fillIndex?: number }
@@ -683,6 +688,7 @@ export interface DesignCanvasApi<Session> {
   inspect(request: { sessionId: string; selection?: string[] }): Promise<unknown>
   detach(request: CanvasAttachment): Promise<void>
   getPreview(request: { sessionId: string; revision?: number }): Promise<Uint8Array | null>
+  getInteractivePreview(request: CanvasInteractivePreviewRequest): Promise<CanvasInteractivePreviewArtifact>
   history(
     request: CanvasAttachment & { action: "undo" | "redo"; commandId: string; baseRevision: number }
   ): Promise<number>

@@ -2,6 +2,17 @@ import { resolve } from "node:path"
 import { defineConfig } from "vitest/config"
 
 export default defineConfig({
+  plugins: [
+    {
+      name: "design-canvas-vector-preview-runtime-test",
+      resolveId(id: string) {
+        return id === "virtual:design-canvas-vector-preview-runtime" ? "\0design-canvas-vector-preview-runtime-test" : undefined
+      },
+      load(id: string) {
+        return id === "\0design-canvas-vector-preview-runtime-test" ? "export default \"\"" : undefined
+      }
+    }
+  ],
   resolve: {
     alias: {
       "@": resolve(__dirname, "src/renderer/src"),
@@ -22,6 +33,7 @@ export default defineConfig({
       "src/renderer/src/components/design/can-use-canvas-attachments.test.ts",
       "src/renderer/src/components/design/design-attachment-payload.test.ts",
       "src/renderer/src/components/design/design-dark-theme-policy.test.ts",
+      "src/renderer/src/components/design/vector-preview-player.test.tsx",
       "src/renderer/src/components/panels/git-panel-file-tree.test.ts",
       "src/renderer/src/lib/**/*.test.ts",
       "src/renderer/src/lib/agent-git-commit-selection.test.ts",

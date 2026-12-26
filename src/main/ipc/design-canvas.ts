@@ -67,6 +67,7 @@ import type { HtmlSessionSource } from "../services/design/canvas/html-session-i
 import type { DesignPackageService } from "../services/design/design-package"
 import type { DesignSessionSnapshot } from "../../shared/managed-design-session"
 import type { CompiledDomScene } from "../services/design/canvas/dom-to-scene"
+import { isCanvasInteractivePreviewRequest } from "../../shared/design-canvas-preview-ipc"
 import {
   isCanvasThemeSequence,
   isCanvasThemeSnapshot,
@@ -1302,6 +1303,22 @@ export function registerDesignCanvasHandlers(options: {
       throw new Error("此窗口未打开设计画廊")
     const result = await options.documents.preview(request?.sessionId, request?.revision)
     return result ? Uint8Array.from(result) : null
+  })
+  ipcMain.handle(CANVAS_API.interactivePreview, async (event, request) => {
+    if (!isCanvasInteractivePreviewRequest(request)) throw new Error("交互预览请求无效")
+    senderWindow(event, options.isOwner)
+    if (
+      !options.canOpen(event.sender.id, request?.sessionId) &&
+      !options.canPreview?.(event.sender.id)
+    )
+      throw new Error("此窗口未打开设计画廊")
+    return options.documents.interactivePreview(request?.sessionId, {
+      revision: request?.revision,
+      flowId: request?.flowId,
+      mode: request?.mode,
+      screenIds: request?.screenIds,
+      overlayIds: request?.overlayIds
+    })
   })
   ipcMain.handle(CANVAS_API.stageImport, (event, request) => {
     const owner = senderWindow(event, options.isOwner)

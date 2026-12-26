@@ -213,13 +213,57 @@ export function createCanvasAgentTools(context: {
     }
     let assetBytes = 0
     const operations: CanvasOperation[] = []
+    const usedBindings = new Set(args.operations.map((operation) => operation.binding).filter((value): value is string => Boolean(value)))
     for (const [index, operation] of args.operations.entries()) {
       abort.throwIfAborted()
       const parsed = operationSchema.safeParse(operation)
       if (!parsed.success) throw invalid("操作 " + (index + 1) + " (" + operation.type + "): " +
         parsed.error.issues.map((issue) => issue.path.join(".") + " " + issue.message).join("; ").slice(0, 500))
       const op = parsed.data
-      if (op.type !== "image_fill") { operations.push(op); continue }
+      if (op.type !== "image_fill") {
+        operations.push(op)
+        // The planning tools use the shell title as the stable bridge between
+        // CanvasLayoutPlan and the frame created in this batch. Persist the
+        // view role immediately after the frame is created, while `$binding`
+        // still resolves to the newly-created node inside the same batch.
+        if (op.type === "create_frame" && op.parentId === currentPageId && layoutPlan) {
+          const shell = layoutPlan.shells.find((candidate) =>
+            candidate.parentId === currentPageId && candidate.title === op.properties?.name
+          )
+          if (shell) {
+            let bindingName = op.binding ?? (shell.viewId.replace(/[^a-zA-Z0-9_]/g, "_").replace(/^[^a-zA-Z]+/, "v_") || `view_${shell.viewId}`)
+            const baseBindingName = bindingName
+            let bindingSuffix = 2
+            if (op.binding && usedBindings.has(bindingName))
+              throw invalid(`绑定名 ${bindingName} 在同一批次中重复，请使用唯一 binding`)
+            while (usedBindings.has(bindingName)) bindingName = `${baseBindingName}_${bindingSuffix++}`
+            if (!op.binding || bindingName !== op.binding) {
+              // The parsed operation is mutable and remains structurally
+              // compatible with CanvasOperation. The adapter resolves this
+              // binding for the following metadata operation.
+              ;(op as typeof op & { binding: string }).binding = bindingName || `view_${shell.viewId}`
+            }
+            usedBindings.add(bindingName)
+            const viewItem = viewPlan?.items.find((item) => item.id === shell.viewId)
+            operations.push({
+              type: "set_prototype_view",
+              nodeId: `$${op.binding}`,
+              metadata: {
+                version: 1,
+                planId: shell.viewId,
+                kind: viewItem?.kind ?? (shell.overlay?.kind ?? "screen"),
+                ...(shell.baseScreenId ? { baseScreenId: shell.baseScreenId } : {}),
+                ...(viewItem?.triggerLabel || shell.overlay?.anchorLabel
+                  ? { triggerLabel: viewItem?.triggerLabel ?? shell.overlay?.anchorLabel }
+                  : {}),
+                ...(shell.overlay?.anchorRect ? { anchorRect: shell.overlay.anchorRect } : {}),
+                ...(shell.overlay ? { backdrop: shell.overlay.backdrop } : {}),
+              }
+            })
+          }
+        }
+        continue
+      }
       if (Boolean(op.assetId) === Boolean(op.imageBase64))
         throw invalid("图片填充须提供一个 assetId 或旧格式 imageBase64")
       let bytes: Uint8Array
@@ -238,6 +282,8 @@ export function createCanvasAgentTools(context: {
       checkCanvasImagePixels(bytes)
       operations.push({ type: "image_fill", nodeId: op.nodeId, bytes, fillIndex: op.fillIndex })
     }
+    if (operations.length > limit || Buffer.byteLength(JSON.stringify(operations)) > CANVAS_BATCH_MAX_BYTES)
+      throw invalid(`注入原型视图元数据后批次超过 ${limit} 个操作或大小限制，请拆分画布批次`)
     return access.applyBatch({ ...args, protocol: DESIGN_CANVAS_PROTOCOL, operations }, abort, context.runId)
   }
 

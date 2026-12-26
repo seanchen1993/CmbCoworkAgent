@@ -10,6 +10,7 @@ export const CANVAS_API = {
   inspect: "design:canvas-inspect",
   detach: "design:canvas-detach",
   preview: "design:canvas-preview",
+  interactivePreview: "design:canvas-interactive-preview",
   history: "design:canvas-history",
   stageImport: "design:canvas-stage-import",
   commitImport: "design:canvas-commit-import",

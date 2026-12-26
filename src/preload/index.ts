@@ -5243,6 +5243,7 @@ const api = {
       inspect: (request: { sessionId: string; selection?: string[] }) => ipcRenderer.invoke(CANVAS_API.inspect, request),
       detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
       getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),
+      getInteractivePreview: (request) => ipcRenderer.invoke(CANVAS_API.interactivePreview, request),
       history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),
       stageImport: (request) => ipcRenderer.invoke(CANVAS_API.stageImport, request),
       commitImport: (request) => ipcRenderer.invoke(CANVAS_API.commitImport, request),

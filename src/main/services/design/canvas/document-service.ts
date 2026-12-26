@@ -31,6 +31,7 @@ import type {
   SerializedCanvasScene,
   CanvasDocument
 } from "../../../../shared/design-canvas"
+import type { CanvasInteractivePreviewArtifact, CanvasInteractivePreviewRequest } from "../../../../shared/design-canvas-preview-ipc"
 import {
   createDesignState,
   type DesignCreationOptions,
@@ -46,6 +47,7 @@ import {
   normalizeCanvasSceneBundle,
   parseCanvasScene
 } from "./document-store"
+import { runInteractivePreview } from "./interactive-preview-host"
 
 export const EMPTY_CANVAS_SCENE: SerializedCanvasScene = {
   version: 1,
@@ -72,6 +74,7 @@ export class CanvasDocumentService {
   private readonly starting = new Set<string>()
   private readonly deleting = new Set<string>()
   private readonly tails = new Map<string, Promise<unknown>>()
+  private readonly previewRuns = new Map<string, AbortController>()
 
   constructor(
     private readonly sessions: DesignSessionStore,
@@ -787,6 +790,30 @@ export class CanvasDocumentService {
       this.manager.commitCanvas(id, { ...head, baseRevision: revision, previewRevision: revision })
       await this.project(id)
     })
+  }
+
+  async interactivePreview(id: string, options: Omit<CanvasInteractivePreviewRequest, "sessionId" | "sceneJson" | "images"> = {}): Promise<CanvasInteractivePreviewArtifact> {
+    const previous = this.previewRuns.get(id)
+    previous?.abort()
+    const controller = new AbortController()
+    this.previewRuns.set(id, controller)
+    try {
+      const loaded = await this.load(id)
+      const requestedRevision = options.revision ?? loaded.head.revision
+      if (requestedRevision !== loaded.head.revision) throw new Error("画布修订已变化，请重新加载预览")
+      const artifact = await runInteractivePreview({
+        ...options,
+        sessionId: id,
+        revision: requestedRevision,
+        sceneJson: loaded.json,
+        images: loaded.images
+      }, controller.signal)
+      const current = this.current(id).head
+      if (current.revision !== requestedRevision) throw new Error("画布在预览编译期间发生变化")
+      return artifact
+    } finally {
+      if (this.previewRuns.get(id) === controller) this.previewRuns.delete(id)
+    }
   }
 
   move(id: string, target: string, workspacePolicyVersion?: number, retainOldWorkspace = false) {

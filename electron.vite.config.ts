@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
 import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
+import { buildSync } from "esbuild"
 // import {app} from "electron"
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
@@ -97,6 +98,33 @@ function optionalMmjModule() {
   }
 }
 
+function vectorPreviewRuntimeModule() {
+  const virtualId = "virtual:design-canvas-vector-preview-runtime"
+  const resolvedId = `\0${virtualId}`
+  const source = resolve("src/renderer/src/lib/vector-preview-runtime.ts")
+  return {
+    name: "design-canvas-vector-preview-runtime",
+    resolveId(id: string) {
+      return id === virtualId ? resolvedId : null
+    },
+    load(id: string) {
+      if (id !== resolvedId) return null
+      const result = buildSync({
+        entryPoints: [source],
+        bundle: true,
+        format: "iife",
+        globalName: "DesignCanvasVectorPreviewRuntime",
+        target: "es2020",
+        write: false,
+        minifySyntax: false,
+        minifyWhitespace: false
+      })
+      const code = result.outputFiles[0]?.text ?? ""
+      return `export default ${JSON.stringify(code)}`
+    }
+  }
+}
+
 // Some page scripts and workers run serialized functions in a second JavaScript realm.
 // Preserve their identifiers and expressions when reducing production bundle size.
 const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
@@ -146,7 +174,8 @@ export default defineConfig(({ command }) => ({
           index: "src/preload/index.ts",
           "design-canvas": "src/preload/design-canvas.ts",
           "design-canvas-import": "src/preload/design-canvas-import.ts",
-          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts"
+          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts",
+          "design-canvas-preview": "src/preload/design-canvas-preview.ts"
         },
         formats: ["cjs"]
       }
@@ -171,7 +200,7 @@ export default defineConfig(({ command }) => ({
         "@renderer": resolve("src/renderer/src")
       }
     },
-    plugins: [optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
+    plugins: [optionalMmjModule(), vectorPreviewRuntimeModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
     server: {
       host: "127.0.0.1",
       fs: {
