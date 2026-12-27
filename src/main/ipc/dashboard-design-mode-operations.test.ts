@@ -1,7 +1,12 @@
-import { describe, expect, it } from "vitest"
-import { buildDesignModeEventQuery, indexFirstDesignSessionCreations, makeMockDesignModeOperations, DESIGN_MODE_EVENT_SOURCE_FIELDS } from "./dashboard"
+import { describe, expect, it, vi } from "vitest"
+import { buildDesignModeEventQuery, indexFirstDesignSessionCreations, makeMockDesignModeOperations, DESIGN_MODE_EVENT_SOURCE_FIELDS } from "./dashboard-design-mode-operations"
 import { aggregateDesignOperations, DESIGN_EVENTS, type DesignEventFact } from "../../shared/design-mode-operations"
 import { DASHBOARD_UNCLASSIFIED_ORG } from "./dashboard-org-fields"
+
+vi.mock("electron", () => {
+  throw new Error("dashboard-design-mode-operations must not import electron")
+})
+
 describe("dashboard design-mode operations contract", () => {
   it("keeps the ES event contract and attribution buckets deterministic", () => {
     const event: DesignEventFact = {
