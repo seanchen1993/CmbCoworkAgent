@@ -13,6 +13,19 @@ function storageWith(value?: string) {
 }
 
 describe("Bots 看板视图状态", () => {
+  it("首次关闭项目引导后，重载和切换主机都保留已读状态", async () => {
+    vi.resetModules()
+    const storage = storageWith(JSON.stringify({ state: { hosts: {} }, version: 1 }))
+    vi.stubGlobal("window", { localStorage: storage })
+    const { useBotViewStore } = await import("./view-store")
+    expect(useBotViewStore.getState().projectGuideSeen).toBeFalsy()
+    useBotViewStore.setState({ projectGuideSeen: true })
+    useBotViewStore.getState().update("other", { surface: "board" })
+    vi.resetModules()
+    const reloaded = await import("./view-store")
+    expect(reloaded.useBotViewStore.getState().projectGuideSeen).toBe(true)
+  })
+
   it("原地迁移 v1 的旧会话选择、宽度和各 Bot 的任务记录", async () => {
     vi.resetModules()
     const legacy = {

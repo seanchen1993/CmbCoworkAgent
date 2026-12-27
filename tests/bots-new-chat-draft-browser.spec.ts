@@ -371,6 +371,12 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     await page.getByRole("button", { name: "Return synthetic Bots", exact: true }).click()
     // Both hub surfaces reserve the same space, including during search and at reduced macOS zoom.
     await page.evaluate(() => Reflect.get(window, "fixture").hub("bots"))
+    const guide = page.getByRole("dialog", { name: "了解 Bot 与项目" })
+    await guide.getByRole("button", { name: "我知道了" }).click()
+    await guide.waitFor({ state: "detached" })
+    assert.equal(await page.evaluate(() =>
+      JSON.parse(localStorage.getItem("cmb-bots-view-v1")!).state.projectGuideSeen
+    ), true)
     const hubTop = (inset: number) =>
       page.locator(".bot-hub-toolbar").evaluate((toolbar, top) => {
         const sidebar = toolbar.closest<HTMLElement>(".bots-sidebar")!
@@ -388,6 +394,13 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     assert.equal(await hubTop(54), 54)
     await page.getByRole("button", { name: "任务视图", exact: true }).click()
     await page.getByLabel("任务看板导航").waitFor()
+    assert.equal(await guide.count(), 0)
+    await page.getByRole("button", { name: "设置", exact: true }).click()
+    await page.getByRole("button", { name: "了解 Bot 与项目" }).click()
+    await guide.waitFor()
+    await page.locator("[data-bot-settings]").waitFor({ state: "detached" })
+    await page.keyboard.press("Escape")
+    await guide.waitFor({ state: "detached" })
     assert.equal(await hubTop(0), 16)
     assert.equal(await hubTop(40), 40)
     await page.evaluate(() => Reflect.get(window, "fixture").hub(null))
@@ -448,10 +461,8 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     assert.equal(await authoredDraft(), "Synthetic unsent draft retained during navigation")
     // New chat state does not write or serialize File references through view persistence.
     assert.deepEqual(
-      await page.evaluate(() =>
-        Object.keys(JSON.parse(localStorage.getItem("cmb-bots-view-v1") || "{}").state || {})
-      ),
-      []
+      await page.evaluate(() => JSON.parse(localStorage.getItem("cmb-bots-view-v1")!).state),
+      { hosts: {}, projectGuideSeen: true }
     )
     // Session-only edits also work while the existing preferences storage is unavailable.
     await page.evaluate(() => {

@@ -1,10 +1,11 @@
-import { useId, type ReactNode, type Ref } from "react"
+import { useId, useRef, useState, type ReactNode, type Ref } from "react"
 import { createPortal } from "react-dom"
 import { FolderOpen, Info, PanelRight } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import { BotAvatar } from "./BotAvatar"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
+import { BotProjectGuide } from "./BotProjectGuide"
 
 const connectionLabels = { online: "招乎", offline: "离线", revoked: "已解除接入" }
 
@@ -37,18 +38,25 @@ export function BotConversationTitle({
 }
 
 export function ProjectConversationHint({ className = "" }: { className?: string }) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  const [open, setOpen] = useState(false)
   return (
     <Tooltip>
       <TooltipTrigger
+        ref={trigger}
         type="button"
         aria-label="项目对话说明"
+        aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
         className={`grid size-6 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-inherit ${className}`}
       >
         <Info size={15} aria-hidden="true" />
       </TooltipTrigger>
       <TooltipContent side="bottom" className="bot-control-tooltip max-w-[18em]">
-        Bot 在当前项目使用独立的上下文，与 Bot 页面的对话不互通
+        当前项目的对话上下文、任务和工作区独立于 Bot 的其他对话。
+        <span className="mt-1 block font-medium">点击查看 Bot 与项目的关系</span>
       </TooltipContent>
+      <BotProjectGuide open={open} onClose={() => setOpen(false)} returnFocus={trigger} />
     </Tooltip>
   )
 }

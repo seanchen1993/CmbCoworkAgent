@@ -247,7 +247,7 @@ export function enterBotsHubPatch(view: BotViewState | undefined): Partial<BotVi
   }
 }
 
-type PersistedBotViews = { hosts: Record<string, BotViewState> }
+type PersistedBotViews = { hosts: Record<string, BotViewState>; projectGuideSeen?: boolean }
 
 export function migrateBotViews(persisted: unknown): PersistedBotViews {
   const previous = persisted as { hosts?: Record<string, Partial<BotViewState>> } | undefined
@@ -286,8 +286,7 @@ export const clampBotPanelWidth = (kind: "sidebar" | "detail", width: number): n
       ? 264
       : 320
 
-interface BotViewStore {
-  hosts: Record<string, BotViewState>
+interface BotViewStore extends PersistedBotViews {
   newChatDrafts: Record<string, BotNewChatDraft>
   updateNewChat(hostId: string, draft: BotNewChatDraft | undefined): void
   update(hostId: string, patch: Partial<BotViewState>): void
@@ -295,7 +294,7 @@ interface BotViewStore {
 
 /** Conversation drafts/streams still belong to ThreadContext after the composer hands off. */
 export const useBotViewStore = create<BotViewStore>()((set, get, api) =>
-  persist<BotViewStore, [], [], Pick<BotViewStore, "hosts">>(
+  persist<BotViewStore, [], [], PersistedBotViews>(
     (persistedSet) => ({
       hosts: {},
       newChatDrafts: {},
@@ -332,7 +331,7 @@ export const useBotViewStore = create<BotViewStore>()((set, get, api) =>
       name: "cmb-bots-view-v1",
       version: 1,
       migrate: migrateBotViews,
-      partialize: (state) => ({ hosts: state.hosts })
+      partialize: ({ hosts, projectGuideSeen }) => ({ hosts, projectGuideSeen })
     }
   )(set, get, api)
 )

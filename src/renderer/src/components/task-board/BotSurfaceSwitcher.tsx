@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react"
-import { Info, Settings2 } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { ChevronRight, Info, Settings2 } from "lucide-react"
 import { toast } from "sonner"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
@@ -8,7 +8,8 @@ import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
 import { cn } from "@/lib/utils"
-import type { BotSurfacePreference } from "../bots/view-store"
+import { useBotViewStore, type BotSurfacePreference } from "../bots/view-store"
+import { BotProjectGuide } from "../bots/BotProjectGuide"
 
 const SURFACES = [
   { value: "board", label: "任务视图", notice: "任务视图有待处理事项" },
@@ -142,6 +143,10 @@ export function BotSurfaceSwitcher({
   onToggleClosedColumns?(checked: boolean): void
   className?: string
 }) {
+  const settings = useRef<HTMLButtonElement>(null)
+  const [panel, setPanel] = useState<"settings" | "guide" | null>(() =>
+    useBotViewStore.getState().projectGuideSeen ? null : "guide"
+  )
   return (
     <div className={cn("bot-surface-switcher flex min-w-0 flex-1 items-center gap-2 [-webkit-app-region:no-drag]", className)}>
       <div
@@ -175,9 +180,10 @@ export function BotSurfaceSwitcher({
           </button>
         ))}
       </div>
-      <Popover>
+      <Popover open={panel === "settings"} onOpenChange={open => setPanel(open ? "settings" : null)}>
         <PopoverTrigger asChild>
           <Button
+            ref={settings}
             type="button"
             variant="ghost"
             size="icon"
@@ -191,6 +197,7 @@ export function BotSurfaceSwitcher({
         <PopoverContent
           data-bot-settings
           data-bot-popup
+          onCloseAutoFocus={event => { if (panel === "guide") event.preventDefault() }}
           align="start"
           className="bot-workspace-menu max-h-[var(--radix-popover-content-available-height)] w-[min(22.5rem,calc(100vw-1rem))] overflow-y-auto rounded-xl"
           aria-label="设置"
@@ -225,8 +232,17 @@ export function BotSurfaceSwitcher({
               <NotificationSettings im={im} />
             </section>
           )}
+          <div className="mt-3 border-t border-border pt-2">
+            <button type="button" aria-haspopup="dialog" onClick={() => setPanel("guide")}
+              className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-[13px] hover:bg-accent focus-visible:bg-accent">
+              <Info size={16} aria-hidden="true" />
+              了解 Bot 与项目
+              <ChevronRight size={15} className="ml-auto text-muted-foreground" aria-hidden="true" />
+            </button>
+          </div>
         </PopoverContent>
       </Popover>
+      <BotProjectGuide open={panel === "guide"} onClose={() => setPanel(null)} returnFocus={settings} />
     </div>
   )
 }
