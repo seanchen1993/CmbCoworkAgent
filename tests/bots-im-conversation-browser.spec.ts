@@ -196,6 +196,8 @@ async function main() {
                     "./BotConversationDetails",
                     "./BotImConversationRows",
                     "./BotDeliveredFile",
+                    "./BotFileMenu",
+                    "./BotImFileShare",
                     "./BotBrowserPanel",
                     "./BotBrowserPages",
                     "./BotWorkReference",

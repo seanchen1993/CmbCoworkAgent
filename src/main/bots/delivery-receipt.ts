@@ -116,6 +116,19 @@ function readDeliveryBatch(threadId: string, assistantMessageId: string, callId:
   return { result, files, receipt: JSON.parse(result.content as string) as DeliveryReceiptMetadata }
 }
 
+/** Group-main cards can only forward their original, in-workspace snapshot.
+ * Independent task results have their own review and publication flow. */
+export function readImGroupDelivery(source: BotDeliveredFileSource, workspace: string) {
+  const batch = readDeliveryBatch(source.threadId, source.assistantMessageId, source.callId)
+  const file = batch.files[source.fileIndex]
+  if (!file?.attachmentPath || file.attachmentRoot || batch.receipt.receiptWorkId !== undefined ||
+      !isWorkspaceFilePath(workspace, file.filePath) || !isWorkspaceFilePath(workspace, file.attachmentPath))
+    throw unavailable()
+  const { digest, path } = readDeliverySnapshot(file, workspace, "", batch.receipt)
+  if (basename(path) !== file.name || basename(file.filePath) !== file.name) throw unavailable()
+  return { file, digest, path }
+}
+
 function markdownSource(
   receipt: DeliveryReceiptMetadata,
   fileIndex: number,

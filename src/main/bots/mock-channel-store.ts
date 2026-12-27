@@ -1,5 +1,6 @@
 import { isMemberRef, MAX_GROUP_MENTIONS, type BotGroupMention } from "../../shared/bots/im-mentions"
-import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
+import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
+import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import type { BotWorkResultPublication } from "./work-result-settlement"
 import { botImReplyText } from "../services/im/bot-reply-text"
 import { segmentImMarkdownText } from "../services/im/reply-segmentation"
@@ -1568,7 +1569,7 @@ ${help.instruction.slice(0, 500)}
     )
     if (this.db.getRowsModified()) this.changed()
   }
-  publishFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex = 0, receiptIds?: string[]): void {
+  publishFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex = 0, receiptIds?: string[]) {
     if (this.transport !== "im" || !files.length) return
     if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
       throw new BotError("INVALID_INPUT", "交付附件记录无效")
@@ -1610,7 +1611,58 @@ ${help.instruction.slice(0, 500)}
       })
       this.changed()
     })
+    return target.state
   }
+  // A card and its library entry refer to the same retained version. A changed
+  // file or a new binding is a different publication, even with the same name.
+  private sharedFileId(scope: BotImFileScope, file: Pick<BotDeliveredFile, "filePath" | "attachmentPath">) {
+    return "im-share-file-" + createHash("sha256").update(JSON.stringify([
+      scope.botId, scope.bindingId, scope.bindingVersion, scope.threadId, file.filePath, file.attachmentPath
+    ])).digest("hex")
+  }
+
+  /** A one-way share has no Bot task, no model reply and no dependency on the App sync mode. */
+  publishSharedFile(scope: BotImFileScope, file: BotDeliveredFile): BotFileDeliveryStatus {
+    const { botId, bindingId, bindingVersion, threadId } = scope
+    const files = JSON.stringify({ kind: "bot-file-delivery", files: [file] })
+    if (this.transport !== "im" || !file.attachmentPath || !parseBotFileDelivery(files) || file.size > BOT_IM_FILE_MAX_BYTES)
+      throw new BotError("INVALID_INPUT", "请选择可发送的群文件，单个文件不超过 50 MiB。")
+    const id = this.sharedFileId(scope, file)
+    return this.transaction(() => {
+      const { conversationId } = this.owner.imFileWorkspace(scope)
+      const previous = this.rows("SELECT * FROM bot_mock_outbox WHERE id=?", [id])[0]
+      if (previous) {
+        const receipt = this.fileStatus(previous)
+        if (!receipt || !sameBotDeliveredFile(receipt.file, file)) throw new BotError("CONFLICT", "文件记录已变化，请刷新。")
+        return receipt
+      }
+      if (!this.get(botId, bindingId).online) throw new BotError("CONFLICT", "招乎群当前离线，请连接后重试。")
+      const callKey = createHash("sha256").update(id).digest("hex")
+      this.enqueue(`INSERT INTO bot_mock_outbox
+        (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,text,state,created_at,delivery_kind,files_json,file_delivery_id,call_key,thread_id)
+        VALUES(?,?,?,?,?,?,?,'','pending',?,?,?,?,?,?)`, [
+        id, botId, bindingId, bindingVersion, conversationId, `app-${id}`, id, this.now(),
+        `file:${callKey}:0`, files, `${id}:file:0`, callKey, threadId
+      ])
+      this.changed()
+      return { id, file, state: "pending", progress: 0 }
+    })
+  }
+
+  groupFileStatuses(scope: BotImFileScope, files: Pick<BotDeliveredFile, "filePath" | "attachmentPath">[], callId: string) {
+    const { botId, bindingId, bindingVersion, threadId } = scope
+    this.owner.imFileWorkspace(scope)
+    const manual = files.map(file => this.sharedFileId(scope, file))
+    const key = createHash("sha256").update(callId).digest("hex")
+    // Both lookups are indexed. Never mix delivery states from other groups or a prior grant.
+    const rows = this.rows(`SELECT * FROM bot_mock_outbox WHERE bot_id=? AND call_key=? AND thread_id=?
+        AND binding_id=? AND grant_version=?
+      UNION ALL SELECT * FROM bot_mock_outbox WHERE id IN (SELECT value FROM json_each(?))
+        AND binding_id=? AND grant_version=? ORDER BY created_at DESC`,
+      [botId, key, threadId, bindingId, bindingVersion, JSON.stringify(manual), bindingId, bindingVersion])
+    return rows.flatMap(row => this.fileStatus(row) ?? [])
+  }
+
   fileStatuses(botId: string, threadId: string, callId: string): BotFileDeliveryStatus[] {
     this.owner.getBot(botId)
     const callKey = createHash("sha256").update(callId).digest("hex")

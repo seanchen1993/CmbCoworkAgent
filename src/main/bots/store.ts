@@ -62,7 +62,7 @@ import { groupTurnFacts, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-gr
 import { groupTaskExternalDirectory } from "./paths"
 import { readStageReply } from "./stage-publication"
 import { getThreadCore } from "../db"
-import type { BotGroupStageSource, BotStageShareDetails } from "../../shared/bots/im-channel"
+import type { BotGroupStageSource, BotStageShareDetails, BotImFileScope } from "../../shared/bots/im-channel"
 import { verifiedWorkResultThread } from "./work-result-thread"
 import { botTraceParent } from "./trace-attribution"
 import type { BotTraceAttribution } from "../../shared/bots/telemetry"
@@ -15167,6 +15167,17 @@ export class BotStore {
   retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
     if (this.imAttachmentContext(botId, bindingId).scope !== scope) throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
     return this.transaction(() => inputs.map(({attachment, path}) => this.retainInputFile(botId, attachment, path, undefined, undefined, scope)))
+  }
+  /** Only a dedicated group owns a browsable workspace. Never fall back to a shared main thread. */
+  imFileWorkspace({ botId, bindingId, bindingVersion, threadId }: BotImFileScope) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    const context = this.contexts.forBinding(botId, bindingId)
+    if (bot.archived || bot.deleting || group.threadId !== threadId || threadId === bot.threadId ||
+        group.scope.grantVersion !== bindingVersion || this.contexts.intent(bindingId)?.target.spaceConnect ||
+        (context && (context.mode !== "independent" || context.threadId !== threadId)))
+      throw new BotError("CONFLICT", "本群资料库不可用或接入已变化，请重新打开群聊。")
+    return { workspaceId: `mock-${context?.groupScopeId ?? bindingId}`, conversationId: group.scope.conversationId }
   }
   imAttachmentContext(botId: string, bindingId: string) {
     const group = this.desktopWorkGroup(botId, bindingId)

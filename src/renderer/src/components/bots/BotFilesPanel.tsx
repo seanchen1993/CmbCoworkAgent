@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  Download,
   File,
   Loader2,
-  MoreHorizontal,
   Plus,
   RefreshCw,
+  Search,
+  Send,
   Share2
 } from "lucide-react"
 import { BotDetailCard } from "./BotDetailsPane"
@@ -17,8 +17,12 @@ import {
   DialogTitle,
   DialogDescription
 } from "@/components/ui/dialog"
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { emitOpenResourcePreview } from "@/lib/resource-preview-events"
+import { BotFileAction, BotFileMenu } from "./BotFileMenu"
+import { beginOpenResourcePreviewIntent, emitOpenResourcePreview, type OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
+import { BotFileDeliveryPreview } from "./BotMessageFilePreview"
+import { BotImFileShare } from "./BotImFileShare"
+import { imFileScope, type BotImConversation } from "../../../../shared/bots/im-channel"
+import type { WorkspaceFileScanEntry } from "../../../../shared/workspace-file-scan"
 import { botLibraryGroups } from "@/lib/bot-library-view"
 import type { BotClient, BotDefinition, BotFilePage } from "../../../../shared/bots/contracts"
 
@@ -29,6 +33,7 @@ type BotFilesPanelProps = {
   peers?: BotDefinition[]
   client: BotClient
   group?: { id: string; name: string }
+  imGroup?: BotImConversation
   conversationThreadId?: string
   projectMainThreadId?: string
   refreshKey?: string
@@ -36,17 +41,28 @@ type BotFilesPanelProps = {
 
 export function BotFilesPanel(props: BotFilesPanelProps) {
   // Never reuse a page, scan cursor or open menu across two workspaces of the same Bot.
+  if (props.imGroup) {
+    const scope = imFileScope(props.imGroup)
+    if (!scope || scope.botId !== props.bot?.id || scope.threadId === props.bot.threadId || props.group ||
+        props.projectMainThreadId || !props.client.im?.listGroupFiles) return null
+    return <WorkspaceFiles key={JSON.stringify([props.client.hostId, scope])} {...props} />
+  }
   const scope = props.projectMainThreadId ?? props.group?.id ?? props.conversationThreadId ?? props.bot?.id
   return <WorkspaceFiles key={scope} {...props} />
 }
 
 function WorkspaceFiles({
-  bot, peers = [], client, group, conversationThreadId, projectMainThreadId, refreshKey = ""
+  bot, peers = [], client, group, imGroup, conversationThreadId, projectMainThreadId, refreshKey = ""
 }: BotFilesPanelProps) {
   const botId = bot?.id
   const groupId = group?.id
+  // The keyed parent remounts us on every change of thread or binding version.
+  const [scope] = useState(() => imGroup && imFileScope(imGroup))
+  const [query, setQuery] = useState("")
+  const [shareFile, setShareFile] = useState<WorkspaceFileScanEntry>()
+  const [preview, setPreview] = useState<OpenResourcePreviewDetail | null>(null)
   const threadId =
-    projectMainThreadId ?? conversationThreadId ?? (group ? `group-files-${group.id}` : (bot?.threadId ?? ""))
+    scope?.threadId ?? projectMainThreadId ?? conversationThreadId ?? (group ? `group-files-${group.id}` : (bot?.threadId ?? ""))
   const [page, setPage] = useState<BotFilePage | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -64,9 +80,20 @@ function WorkspaceFiles({
     let disposed = false
     setLoading(true)
     setError(null)
-    void (async () => {
+    const load = async () => {
       let next: BotFilePage
-      if (projectMainThreadId !== undefined) {
+      if (scope) {
+        const term = query.trim().toLocaleLowerCase()
+        let start = cursor
+        // Keep only one matching page. A search may have to advance past non-matching pages.
+        do {
+          next = await client.im!.listGroupFiles!(scope, start)
+          if (disposed || !term) break
+          next = { ...next, files: next.files.filter(item => !item.is_dir && item.path.toLocaleLowerCase().includes(term)) }
+          // The scanner advances internally and reuses its scan ID within a segment.
+          start = next.cursor ?? undefined
+        } while (start && !next.files.length)
+      } else if (projectMainThreadId !== undefined) {
         if (!botId || groupId) throw new Error("项目资料归属无效")
         next = await client.listFiles(botId, cursor, undefined, undefined, projectMainThreadId)
       } else if (groupId) {
@@ -82,19 +109,23 @@ function WorkspaceFiles({
       }
       scan.current = next.cursor
       setPage(next)
-    })()
+    }
+    const run = () => void load()
       .catch((cause) => {
         if (disposed) return
-        if (projectMainThreadId !== undefined) setPage(null)
+        if (scope || projectMainThreadId !== undefined) setPage(null)
         setError(message(cause))
       })
       .finally(() => {
         if (!disposed) setLoading(false)
       })
+    const timer = scope && query && !cursor ? setTimeout(run, 200) : undefined
+    if (!timer) run()
     return () => {
       disposed = true
+      clearTimeout(timer)
     }
-  }, [botId, groupId, client, cursor, revision, projectMainThreadId])
+  }, [botId, groupId, client, cursor, revision, projectMainThreadId, scope, query])
   useEffect(
     () => () => {
       if (scan.current) void client.cancelFileList(scan.current).catch(() => {})
@@ -104,7 +135,7 @@ function WorkspaceFiles({
   const refresh = useCallback(async () => {
     const previousScan = scan.current
     scan.current = null
-    if (previousScan) await client.cancelFileList(previousScan)
+    if (previousScan) void client.cancelFileList(previousScan).catch(() => {})
     setCursor(undefined)
     setRevision((value) => value + 1)
   }, [client])
@@ -128,7 +159,7 @@ function WorkspaceFiles({
     }
   }
   return (
-    <BotDetailCard className="bot-files-panel" title="最近修改" label="工作资料" actions={
+    <BotDetailCard className="bot-files-panel" title={scope ? "本群资料" : "最近修改"} label="工作资料" actions={
         <>
           <button
             className="bot-icon-button"
@@ -142,11 +173,14 @@ function WorkspaceFiles({
             className="bot-icon-button"
             aria-label="添加资料"
             title={projectMainThreadId ? "复制文件到当前项目目录" : "添加资料"}
-            disabled={mutating || !bot || bot.archived || bot.deleting}
+            disabled={mutating || !bot || bot.archived || bot.deleting || (!!scope && !client.im?.importGroupFiles)}
             onClick={() =>
               void mutate(async () => {
                 if (!bot) return
-                await client.importFiles(bot.id, group?.id, undefined, undefined, projectMainThreadId)
+                if (scope) {
+                  if (!(await client.im!.importGroupFiles!(scope)).length) return
+                  setQuery("")
+                } else await client.importFiles(bot.id, group?.id, undefined, undefined, projectMainThreadId)
                 await refresh()
               })
             }
@@ -155,6 +189,16 @@ function WorkspaceFiles({
           </button>
         </>
       }>
+      {scope && <div className="bot-im-library">
+        <label><Search size={14} aria-hidden="true" />
+          <input type="search" aria-label="搜索本群资料" placeholder="搜索文件名或路径" value={query} onChange={event => {
+            setPage(null)
+            setQuery(event.currentTarget.value)
+            void refresh()
+          }} />
+        </label>
+        <p>添加资料不会自动发送到招乎群。</p>
+      </div>}
       {loading && (
         <div className="flex justify-center py-5">
           <Loader2 className="animate-spin" size={18} />
@@ -167,7 +211,7 @@ function WorkspaceFiles({
       )}
       {!loading && page && files.length === 0 && (
         <p className="bot-detail-empty">
-          {page.cursor ? "本页没有文件，可继续查看下一页。" : "暂无资料"}
+          {page.cursor ? "本页没有文件，可继续查看下一页。" : query.trim() ? "未找到匹配的文件" : "暂无资料"}
         </p>
       )}
       <div className="bot-file-list">
@@ -179,13 +223,19 @@ function WorkspaceFiles({
                 <button
                   className="bot-file-name"
                   title={file.path}
-                  onClick={() =>
+                  onClick={() => {
+                    if (scope) return void mutate(async () => {
+                      const intentId = beginOpenResourcePreviewIntent(threadId)
+                      const result = await client.im!.previewGroupFile!(scope, relativeId(file.path))
+                      setPreview({ intentId, threadId, filePath: result.filePath, workspacePathKind: "absolute",
+                        externalPreviewGrant: result.grant })
+                    })
                     emitOpenResourcePreview({
                       threadId,
                       filePath: relativeId(file.path),
                       workspacePathKind: "relative"
                     })
-                  }
+                  }}
                 >
                   <File size={20} strokeWidth={1.4} aria-hidden="true" />
                   <span className="bot-library-file-label">
@@ -200,32 +250,26 @@ function WorkspaceFiles({
                     )}
                   </span>
                 </button>
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <button className="bot-icon-button" aria-label={`${file.path}的操作`}>
-                      <MoreHorizontal size={16} />
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent
-                    data-bot-popup
-                    align="end"
-                    className="bot-workspace-menu w-44 rounded-xl p-1.5"
-                  >
-                    <button
-                      className="flex items-center gap-2 rounded-md p-2 text-sm hover:bg-accent w-full"
-                      onClick={() =>
-                        void mutate(() =>
-                          group
-                            ? client.exportGroupFile(group.id, relativeId(file.path))
-                            : client.exportFile(bot!.id, relativeId(file.path), undefined, undefined, undefined, projectMainThreadId)
-                        )
-                      }
+                <BotFileMenu
+                  name={file.path}
+                  saveDisabled={mutating || (!!scope && !client.im?.exportGroupFile)}
+                  onSave={() => void mutate(() => {
+                    const id = relativeId(file.path)
+                    if (scope) return client.im!.exportGroupFile!(scope, id)
+                    if (group) return client.exportGroupFile(group.id, id)
+                    return client.exportFile(bot!.id, id, undefined, undefined, undefined, projectMainThreadId)
+                  })}
+                >
+                  {scope ? (
+                    <BotFileAction
+                      disabled={mutating || !client.im?.sendGroupFile || file.size === undefined || !file.modified_at}
+                      onClick={() => setShareFile(file)}
                     >
-                      <Download size={14} />
-                      保存到本机
-                    </button>
-                    {projectMainThreadId === undefined && peers.length > 0 && <button
-                      className="flex items-center gap-2 rounded-md p-2 text-sm hover:bg-accent w-full"
+                      <Send size={14} />
+                      发送到群
+                    </BotFileAction>
+                  ) : projectMainThreadId === undefined && peers.length > 0 && (
+                    <BotFileAction
                       disabled={!bot}
                       onClick={() => {
                         setTarget("")
@@ -234,9 +278,9 @@ function WorkspaceFiles({
                     >
                       <Share2 size={14} />
                       分享给 Bot
-                    </button>}
-                  </PopoverContent>
-                </Popover>
+                    </BotFileAction>
+                  )}
+                </BotFileMenu>
               </div>
             ))}
           </section>
@@ -246,11 +290,21 @@ function WorkspaceFiles({
         <button
           className="bot-files-next"
           disabled={loading}
-          onClick={() => setCursor(page.cursor!)}
+          onClick={() => {
+            if (cursor === page.cursor) setRevision(value => value + 1)
+            else setCursor(page.cursor!)
+          }}
         >
           下一页
         </button>
       )}
+      {scope && imGroup && preview && <BotFileDeliveryPreview client={client} threadId={threadId}
+        name={imGroup.title} botId={scope.botId} imConversationId={scope.bindingId} presentation="dialog"
+        request={preview} clear={() => setPreview(null)} />}
+      {scope && imGroup && shareFile?.size !== undefined && shareFile.modified_at &&
+        <BotImFileShare group={imGroup} client={client} name={shareFile.path.split(/[\\/]/).pop() || shareFile.path} size={shareFile.size}
+          source={{ kind: "library", fileId: relativeId(shareFile.path), size: shareFile.size, modifiedAt: shareFile.modified_at }}
+          onClose={() => setShareFile(undefined)} />}
       {sharing && (
         <Dialog
           open

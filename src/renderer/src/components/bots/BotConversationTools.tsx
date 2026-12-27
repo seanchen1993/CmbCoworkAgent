@@ -704,14 +704,19 @@ export function BotConversationTools({
         if (!files) return null
         return (
           <BotDeliveredFiles
+            key={JSON.stringify([threadId, assistantMessageId, tool.id, imConversationId, conversation?.bindingVersion])}
             files={files}
             callId={tool.id}
             client={client}
             botId={botId}
             groupId={groupId}
             imConversationId={imConversationId}
+            imGroup={!groupId && !projectOwnerThreadId && !publicationWorkId &&
+              conversation?.id === imConversationId && conversation?.threadId === threadId &&
+              conversation?.botId === botId ? conversation : undefined}
             threadId={threadId}
             projectMainThreadId={projectOwnerThreadId}
+            groupMessageId={imConversationId ? assistantMessageId : undefined}
             assistantMessageId={desktopWorkId || (projectOwnerThreadId && publicationWorkId) ? assistantMessageId : undefined}
           />
         )
@@ -749,6 +754,7 @@ export function BotConversationTools({
       client,
       groupId,
       imConversationId,
+      conversation,
       projectMainThreadId,
       projectOwnerThreadId,
       publicationWorkId,

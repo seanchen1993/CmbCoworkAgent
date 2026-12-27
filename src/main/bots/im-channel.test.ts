@@ -28,6 +28,7 @@ import { BotImGatewayStore, botImScopeId } from "./im-gateway-store"
 import {
   assertBotImBinding,
   assertBotImEvent,
+  imFileScope,
   type BotImBinding,
   type BotImEvent
 } from "../../shared/bots/im-channel"
@@ -760,6 +761,26 @@ describe("Bot conversation foundation", () => {
     expect(f.client.submitReply).toHaveBeenCalledTimes(1)
   })
 
+
+  it.each(["independent", "copy_private_history", "connect_current"] as const)(
+    "exposes only group-owned file libraries after binding (%s)", async mode => {
+      const f = setup()
+      const pending = await f.service.create(f.bot.id, "group", "library", undefined,
+        mode === "copy_private_history" ? { mode, workIds: [] } : { mode })
+      const binding = await f.active(pending, "目标群")
+      const id = botImScopeId("realm", "owner", binding.id)
+      const group = f.host.snapshot().imConversations!.find(item => item.id === id)!
+      const scope = imFileScope(group)
+      if (mode === "connect_current") {
+        expect(scope).toBeUndefined()
+        expect(() => f.host.imFileWorkspace({
+          bindingId: id, botId: f.bot.id, bindingVersion: binding.version, threadId: f.bot.threadId
+        })).toThrow()
+      } else {
+        expect(scope?.threadId).not.toBe(f.bot.threadId)
+        expect(f.host.imFileWorkspace(scope!).workspaceId).toBe(`mock-${group.groupScopeId ?? id}`)
+      }
+    })
 
   it.each(["independent", "copy_private_history", "connect_current"] as const)(
     "keeps the business background inside the verified group, including App discussions (%s)", async mode => {
@@ -7461,6 +7482,60 @@ describe("Zhaohu member mentions", () => {
 })
 
 describe("desktop messages to a Zhaohu group", () => {
+  it.each(["app", "sync", "group"] as const)("reports the real file publication route for %s", async intent => {
+    const f = fixture(undefined, undefined, () => false)
+    const group = await f.binding(), id = botImScopeId("realm", "owner", group.id)
+    await f.binding("dm")
+    f.service.stop()
+    f.store.im.setOnline(f.bot.id, id, true)
+    f.store.setGroupPublicationMode(f.bot.id, id, "sync_conversation")
+    const root = intent === "group"
+      ? f.store.getTask(f.store.sendImConversation(f.bot.id, id, "direct", "生成报告").targetTaskId)
+      : f.store.sendAppGroupConversation(f.bot.id, id, "local", "生成报告", intent)
+    f.store.transition(root.id, "running")
+    const file = { name: "test.md", filePath: "/test.md", attachmentPath: "/retained/test.md", size: 1 }
+    expect(f.host.publishImFiles(root.id, "call", [file])).toBe(intent === "app" ? "app_only" : "queued")
+    expect(f.host.imFileStatuses(f.bot.id, root.threadId, "call")).toHaveLength(intent === "app" ? 0 : 1)
+  })
+
+  it("delivers a group file once across card and library without creating a Bot turn or private mirror", async () => {
+    const f = fixture()
+    const { routes, finished } = simulateFileDelivery(f.client)
+    const group = await f.binding()
+    const other = await f.binding()
+    const personal = await f.binding("dm")
+    const id = botImScopeId("realm", "owner", group.id)
+    const scope = imFileScope(f.host.snapshot().imConversations!.find(g => g.id === id)!)!
+    expect(f.host.imFileWorkspace(scope).workspaceId).toBe(`mock-${id}`)
+    for (const invalid of [
+      { ...scope, bindingId: botImScopeId("realm", "owner", other.id) },
+      { ...scope, bindingId: botImScopeId("realm", "owner", personal.id) },
+      { ...scope, botId: "another" },
+      { ...scope, threadId: f.bot.threadId },
+      { ...scope, bindingVersion: scope.bindingVersion + 1 }
+    ]) expect(() => f.host.imFileWorkspace(invalid)).toThrow()
+    const dir = await mkdtemp(join(tmpdir(), "im-local-file-"))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    const name = "测试文档.md", filePath = join(dir, name)
+    const { snapshotBotDeliveryFile } = await import("./file-copy")
+    await writeFile(filePath, "group-only contents")
+    const file = { name, filePath, ...await snapshotBotDeliveryFile(dir, filePath, new AbortController().signal) }
+    f.host.setGroupPublicationMode(f.bot.id, id, "manual")
+    expect(f.host.imGroupFileStatuses(scope, [file], "tool")).toEqual([])
+    const posted = f.host.sendImGroupFile(scope, file)
+    expect(f.host.sendImGroupFile(scope, { ...file }).id).toBe(posted.id)
+    await eventually(() => finished.length === 1)
+    expect(routes).toEqual([group.conversationKey])
+    expect(f.host.imGroupFileStatuses(scope, [file], "tool")).toMatchObject([{ id: posted.id }])
+    expect(f.host.imGroupFileStatuses(scope, [{...file,attachmentPath:"another-version"}], "tool")).toEqual([])
+    expect(f.host.imFileStatuses(scope.botId, scope.threadId, posted.id)).toMatchObject([{ id: posted.id }])
+    expect(f.calls).toHaveLength(0)
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+    expect(f.errors).toEqual([])
+    await f.service.revoke(f.bot.id, group.id, group.version)
+    expect(() => f.host.sendImGroupFile(scope, file)).toThrow()
+  })
+
   it.each(["app", "sync", "group"] as const)("keeps the selected input local or posts the exact file once for %s", async intent => {
     const f = fixture(undefined, undefined, () => false)
     const binding = await f.binding(), other = await f.binding()

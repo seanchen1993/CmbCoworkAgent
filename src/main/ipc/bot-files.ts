@@ -33,7 +33,8 @@ import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import type { LocalBotHost } from "../bots/host"
 import { BotError } from "../../shared/bots/contracts"
 import { isDesktopOrSpaceWork } from "../../shared/bots/work"
-import { botImExternalId } from "../../shared/bots/im-channel"
+import { botImExternalId, type BotImFileScope } from "../../shared/bots/im-channel"
+import { imFileContext, imLibraryPath, parseImFileScope, sendImGroupFile } from "../bots/im-group-files"
 import { botIdentifier } from "../../shared/bots/validation"
 import { getThreadCore } from "../db"
 import { verifyWorkConversationThread } from "../bots/conversation-link-authority"
@@ -457,13 +458,17 @@ export function registerBotFileHandlers(
     event: IpcMainInvokeEvent,
     hostId: unknown,
     botId: unknown,
-    groupId: unknown,
-    maxFiles: unknown,
-    asAttachments: boolean,
-    maxChars: unknown = DEFAULT_ATTACHMENT_TOTAL_CHARS,
-    workId?: unknown,
-    imBindingId?: string,
-    projectMainThreadId?: string
+    { groupId, maxFiles, asAttachments, maxChars = DEFAULT_ATTACHMENT_TOTAL_CHARS,
+      workId, imBindingId, projectMainThreadId, imLibrary }: {
+      groupId?: unknown
+      maxFiles?: unknown
+      asAttachments: boolean
+      maxChars?: unknown
+      workId?: unknown
+      imBindingId?: string
+      projectMainThreadId?: string
+      imLibrary?: BotImFileScope
+    }
   ): Promise<string[] | FileAttachment[]> => {
     const limit = maxFiles === undefined ? 20 : maxFiles
     const maxLimit = asAttachments ? MAX_ATTACHMENT_PICKER_FILES : 20
@@ -477,6 +482,7 @@ export function registerBotFileHandlers(
     )
       throw new BotError("INVALID_INPUT", "附件字符预算无效")
     const host = hostFor(hostId), id = botIdentifier(botId)
+    const library = imLibrary && imFileContext(host, imLibrary)
     const im = imBindingId ? host.imAttachmentContext(id, imBindingId) : undefined
     const { bot, workspace, group, work, validate, validateLive, storageOwner } = im && imBindingId ? {
       validateLive: undefined,
@@ -487,6 +493,10 @@ export function registerBotFileHandlers(
           throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
         return host.getBot(id)
       }
+    } : library ? {
+      bot: host.getBot(id), workspace: library.workspace, group: undefined, work: undefined,
+      validateLive: undefined, storageOwner: undefined,
+      validate: () => { imageWindow(event); library.validate(); return host.getBot(id) }
     } : context(hostId, botId, groupId, workId, projectMainThreadId, asAttachments ? "composer" : "library")
     if (bot.archived) throw new BotError("CONFLICT", "请先恢复 Bot")
     if (!asAttachments && validateLive) await validateLive()
@@ -571,15 +581,20 @@ export function registerBotFileHandlers(
     desktopWindow(event)
     if (!Number.isInteger(count) || count < 1 || count > MAX_ATTACHMENT_PICKER_FILES)
       throw new BotError("INVALID_INPUT", "每条消息最多添加 3 个文件。")
-    return importFiles(event, hostId, botId, undefined, count, true, chars, undefined, botIdentifier(bindingId))
+    return importFiles(event, hostId, botId, {
+      maxFiles: count, asAttachments: true, maxChars: chars, imBindingId: botIdentifier(bindingId)
+    })
   })
   ipcMain.handle("bots:files:import", (event, hostId, botId, groupId, maxFiles, workId, projectThread) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, false, DEFAULT_ATTACHMENT_TOTAL_CHARS, workId,
-      undefined, libraryThread(event, projectThread))
+    importFiles(event, hostId, botId, {
+      groupId, maxFiles, asAttachments: false, workId, projectMainThreadId: libraryThread(event, projectThread)
+    })
   )
   ipcMain.handle("bots:files:attach", (event, hostId, botId, maxFiles, maxChars, groupId, workId, projectThread) =>
-    importFiles(event, hostId, botId, groupId, maxFiles, true, maxChars, workId, undefined,
-      projectThread === undefined ? undefined : botIdentifier(projectThread))
+    importFiles(event, hostId, botId, {
+      groupId, maxFiles, asAttachments: true, maxChars, workId,
+      projectMainThreadId: projectThread === undefined ? undefined : botIdentifier(projectThread)
+    })
   )
   ipcMain.handle("bots:files:attach-workspace", async (event, hostId: unknown, botId: unknown,
     threadId: unknown, value: unknown, maxChars: unknown, workId: unknown, inspectOnly?: boolean, existingBytes?: number) => {
@@ -949,6 +964,48 @@ export function registerBotFileHandlers(
   }
   const imageWindow = (event: IpcMainInvokeEvent) =>
     getMainWindow ? assertChatAttachmentWindow(event, getMainWindow) : desktopWindow(event)
+  ipcMain.handle("bots:im:files:list", (event, hostId, target, next) => {
+    imageWindow(event)
+    const { workspace, validate } = imFileContext(hostFor(hostId), target)
+    return listFiles(event, workspace, next, () => { imageWindow(event); validate() })
+  })
+  ipcMain.handle("bots:im:files:preview", async (event, hostId, target, id) => {
+    imageWindow(event)
+    const { scope, workspace, validate } = imFileContext(hostFor(hostId), target)
+    const filePath = await imLibraryPath(workspace, fileId(id))
+    imageWindow(event)
+    validate()
+    attachCleanup(event)
+    // The grant registry reuses a scope. Opening a second file must not retarget an earlier grant.
+    const key = createHash("sha256").update(JSON.stringify([scope, filePath])).digest("hex")
+    const grant = issueExternalFileReadGrant(workspace, event.sender.id, [relative(workspace, filePath)],
+      `bot-im-file:${key}`, { ownerThreadId: scope.threadId })
+    if ("error" in grant) throw new BotError("CONFLICT", grant.error)
+    return { filePath, grant: grant.grant }
+  })
+  ipcMain.handle("bots:im:files:export", async (event, hostId, target, id) => {
+    imageWindow(event)
+    const { workspace, validate } = imFileContext(hostFor(hostId), target)
+    const path = await imLibraryPath(workspace, fileId(id))
+    return exportFile(event, workspace, path, () => { imageWindow(event); validate() })
+  })
+  ipcMain.handle("bots:im:files:import", (event, hostId, target) => {
+    imageWindow(event)
+    const scope = parseImFileScope(target)
+    return importFiles(event, hostId, scope.botId, { asAttachments: false, imLibrary: scope })
+  })
+  ipcMain.handle("bots:im:files:send", (event, hostId, target, source) => {
+    imageWindow(event)
+    return sendImGroupFile(hostFor(hostId), target, source, () => imageWindow(event))
+  })
+  ipcMain.handle("bots:im:files:statuses", (event, hostId, target, files, callId) => {
+    imageWindow(event)
+    if (!Array.isArray(files) || files.length > 8 || typeof callId !== "string" || !callId || callId.length > 40000)
+      throw new BotError("INVALID_INPUT", "附件交付标识无效")
+    return hostFor(hostId).imGroupFileStatuses(parseImFileScope(target), files.map(file => ({
+      filePath: fileId(file?.filePath), attachmentPath: fileId(file?.attachmentPath)
+    })), callId)
+  })
   const readImagePreview = (event: IpcMainInvokeEvent, read: () => Promise<DraftAttachmentImage[]>) => {
     imageWindow(event)
     return withBotImagePreview(async () => {
