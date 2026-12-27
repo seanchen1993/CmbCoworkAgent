@@ -2,7 +2,13 @@ import { createElement, type ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotBoardPage, BotBoardPendingApproval, BotBoardWorkItem, BotBoardWorkSummary } from "../../../../shared/bots/work"
+import type {
+  BotBoardTimeline,
+  BotBoardPage,
+  BotBoardPendingApproval,
+  BotBoardWorkItem,
+  BotBoardWorkSummary
+} from "../../../../shared/bots/work"
 import { DEFAULT_BOT_VIEW, migrateBotViews, useBotViewStore } from "../bots/view-store"
 import { boardWork } from "./board-test-fixture"
 import { BotsHubView } from "./BotsHubView"
@@ -16,6 +22,7 @@ import {
 const mocks = vi.hoisted(() => ({
   inboxItems: [] as BotBoardWorkSummary[],
   inboxLoaded: true,
+  timeline: undefined as BotBoardTimeline | undefined,
   approvalKinds: {} as Record<string, BotBoardPendingApproval["kind"]>,
   detailWork: undefined as BotBoardWorkItem | undefined,
   pendingApproval: undefined as BotBoardPendingApproval | null | undefined,
@@ -79,6 +86,7 @@ vi.mock("./use-task-board", async importOriginal => {
           refresh: vi.fn()
         }
       }
+      if (fallback === "无法读取任务进展。") return { value: mocks.timeline, refresh: vi.fn() }
       if (fallback === "无法读取待审批操作。") {
         return { value: mocks.pendingApproval, refresh: vi.fn() }
       }
@@ -120,6 +128,7 @@ function emptyPage(overrides: Partial<BotBoardPage> = {}): BotBoardPage {
 afterEach(() => {
   mocks.inboxItems = []
   mocks.inboxLoaded = true
+  mocks.timeline = undefined
   mocks.approvalKinds = {}
   mocks.detailWork = undefined
   mocks.pendingApproval = undefined
@@ -286,7 +295,91 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
     expect(render("approval")).not.toContain('data-board-primary-action="accept-review"')
   })
 
-  it("TaskAttentionInbox 左侧渲染 2 行清单与胶囊，右侧直接复用 TaskDetailContent，清空时展示空态", () => {
+  it("验收时展示本次成果、附件和后续问答，任务要求和较早讨论默认收起", () => {
+    const attachment = (name: string) => ({
+      file: { name, filePath: "/" + name, size: 24 },
+      source: { assistantMessageId: name, callId: name, fileIndex: 0, threadId: "thread-1" }
+    })
+    const first = attachment("初稿.md")
+    const revised = attachment("修订.md")
+    const extra = attachment("说明.md")
+    mocks.detailWork = boardWork({
+      boardStatus: "in_review",
+      attachments: [extra, revised, first],
+      reviewInfo: { kind: "delivery", summary: "修订后的成果", sinceAt: 4 }
+    })
+    mocks.inboxItems = [mocks.detailWork]
+    const comment = { kind: "comment", actor: "bot", fromStatus: null, toStatus: null } as const
+    mocks.timeline = {
+      beforeId: null,
+      commentCount: 4,
+      items: [
+        { ...comment, id: 1, createdAt: 1, body: "旧成果", attachments: [first] },
+        {
+          id: 2,
+          createdAt: 2,
+          actor: "bot",
+          kind: "status",
+          body: "提交了成果",
+          fromStatus: "in_progress",
+          toStatus: "in_review"
+        },
+        { ...comment, id: 3, createdAt: 4, body: "修订后的成果", attachments: [revised] },
+        { ...comment, id: 4, createdAt: 5, actor: "user", body: "如何理解" },
+        { ...comment, id: 5, createdAt: 6, body: "补充说明", attachments: [extra] }
+      ]
+    }
+    const html = renderToStaticMarkup(
+      createElement(TaskAttentionInbox, { client, onOpenWorkThread: vi.fn() })
+    )
+    const [visible, ...context] = html.split("<details")
+    expect(visible).toContain("修订后的成果")
+    expect(visible).toContain("修订.md")
+    expect(visible).toContain("补充说明")
+    expect(visible).toContain("说明.md")
+    expect(visible).not.toMatch(/旧成果|初稿.md|提交了成果/)
+    expect(context.join("")).toContain("旧成果")
+    expect(html).toContain("相关讨论（1）")
+    expect(html).toContain("任务要求")
+    expect(html).not.toMatch(/<textarea|<details[^>]* open|快捷确认|切换任务状态/)
+    for (const label of ["提问", "退回修改", "确认完成", "任务详情"]) expect(html).toContain(label)
+  })
+
+  it("收到与原成果同文的回复时不把补充答复当成新交付", () => {
+    mocks.detailWork = boardWork({
+      boardStatus: "in_review",
+      reviewInfo: { kind: "delivery", summary: "报告已提交", sinceAt: 2 }
+    })
+    mocks.inboxItems = [mocks.detailWork]
+    const comment = { kind: "comment", actor: "bot", fromStatus: null, toStatus: null } as const
+    mocks.timeline = {
+      beforeId: null,
+      commentCount: 3,
+      items: [
+        { ...comment, id: 1, createdAt: 1, body: "报告已提交" },
+        {
+          id: 2,
+          createdAt: 2,
+          actor: "bot",
+          kind: "status",
+          body: "报告已提交",
+          fromStatus: "in_progress",
+          toStatus: "in_review"
+        },
+        { ...comment, id: 3, createdAt: 3, actor: "user", body: "确认提交了吗" },
+        { ...comment, id: 4, createdAt: 4, body: "报告已提交" }
+      ]
+    }
+    const html = renderToStaticMarkup(
+      createElement(TaskAttentionInbox, { client, onOpenWorkThread: vi.fn() })
+    )
+    const [visible] = html.split("<details")
+    expect(visible).toContain("确认提交了吗")
+    expect(visible.match(/报告已提交/g)).toHaveLength(2)
+    expect(html).not.toContain("相关讨论")
+  })
+
+  it("收件箱列表展示待办类型，审批区只展示本次决策，清空时展示空态", () => {
     const gitWork = boardWork({
       id: "work-git",
       taskKey: "PROJ-12",
@@ -317,7 +410,8 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
       gitCommit: {
         workspacePath: "/workspace",
         independentWork: true,
-        suggestedMessage: "refactor: clean task board"
+        suggestedMessage: "refactor: clean task board",
+        suggestedFilePaths: ["TaskAttentionInbox.tsx"]
       }
     }
 
@@ -327,19 +421,18 @@ describe("V2.1-B 「待我介入」双视图切换与收件箱", () => {
       onOpenWorkThread: vi.fn(),
       onOpenAllActive: vi.fn()
     }))
-    // Left pane rows & pills
     expect(html).toContain("提交重构代码")
     expect(html).toContain("PROJ-12")
     expect(html).toContain("测试项目")
     expect(html).toContain("Git 提交确认")
     expect(html).toContain("确认周报内容")
     expect(html).toContain("待确认成果")
-    // Right pane reuses TaskDetailContent directly (inDialog=false)
     expect(html).toContain("待你确认 Git 提交")
+    expect(html).toContain("TaskAttentionInbox.tsx")
     expect(html).toContain("查看提交并确认")
     expect(html).toContain("暂不提交")
-    expect(html).toContain("进展与讨论")
-    expect(html).toContain("定时与同步")
+    expect(html).toContain("任务详情")
+    expect(html).not.toMatch(/进展与讨论|定时与同步|切换任务状态|评论或补充指令/)
 
     // Empty state when all items cleared
     mocks.inboxItems = []

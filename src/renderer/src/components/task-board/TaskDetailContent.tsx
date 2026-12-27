@@ -68,6 +68,7 @@ import {
 import { useBoardRead, useProjectBotConfig } from "./use-task-board"
 import { TaskCommentTimeline, TaskDeliveryFiles, TaskStickyComposer } from "./TaskProgressComments"
 import { decideFeatureHumanGate, FeatureStatusLine, openBoardFeature, TaskFeatureSection } from "./TaskFeatureSection"
+import { InboxTaskPreview } from "./InboxTaskPreview"
 import { TaskWakeupSection } from "./TaskWakeupSection"
 
 function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
@@ -195,6 +196,7 @@ export interface TaskDetailContentProps {
   initialTab?: TaskDetailTab
   initialPrompt?: BoardMovePrompt
   readEventId?: number
+  inbox?: { onOpenDetails(): void; drawerOpen: boolean }
   inDialog?: boolean
   closeButton?: ReactNode
   onOpenWorkThread: OpenWorkThread
@@ -212,6 +214,7 @@ export function TaskDetailContent({
   initialTab = "overview",
   initialPrompt,
   readEventId,
+  inbox,
   inDialog = false,
   closeButton,
   onOpenWorkThread,
@@ -261,12 +264,16 @@ export function TaskDetailContent({
   const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
   const editFeatureGoal = isFeatureCard && canEditGoal && board && drafts.goal !== undefined
   const canEditTitle = !isFeatureCard && status !== "cancelled"
-  const { value: projectConfig } = useProjectBotConfig(client, isFeatureCard ? undefined : work.projectId ?? undefined)
+  const { value: projectConfig } = useProjectBotConfig(
+    client,
+    isFeatureCard || inbox ? undefined : (work.projectId ?? undefined)
+  )
   const spaceImConfigured = Boolean(
     work.projectId && projectConfig?.imChannels?.some(channel => channel.syncEnabled && channel.state === "active")
   )
   const showZhaohuSync = Boolean(board && spaceImConfigured)
   const showBrowserTab = Boolean(
+    !inbox &&
     !isFeatureCard &&
     work.threadInitialized &&
     status !== "done" &&
@@ -651,20 +658,26 @@ export function TaskDetailContent({
       : [])
   ]
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
-      {!isFeatureCard && (
-        <BotMessageFilePreview
-          presentation="dialog"
-          client={client}
-          botId={botId}
-          threadId={work.threadId}
-          projectMainThreadId={work.spaceId ? work.parentThreadId : undefined}
-          projectWorkId={work.spaceId ? work.id : undefined}
-          name={work.title}
-        />
-      )}
-      {/* Clean single-row top header */}
+  const filePreview = !isFeatureCard && !inbox?.drawerOpen && (
+    <BotMessageFilePreview
+      presentation="dialog"
+      client={client}
+      botId={botId}
+      threadId={work.threadId}
+      projectMainThreadId={work.spaceId ? work.parentThreadId : undefined}
+      projectWorkId={work.spaceId ? work.id : undefined}
+      name={work.title}
+    />
+  )
+  const decisionClass = inbox
+    ? "space-y-4"
+    : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
+  const decisionTitleClass = inbox
+    ? "text-sm font-semibold"
+    : "text-xs font-semibold text-status-warning"
+  // Both surfaces use the same decision handlers and composer. Only the drawer exposes task management.
+  const sections = {
+    header: !inbox && (
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           {board && targets.length ? (
@@ -797,9 +810,9 @@ export function TaskDetailContent({
           {closeButton}
         </div>
       </header>
-
-      {/* Compact title + focused action area */}
-      <div className="shrink-0 space-y-3 px-5 pt-4 pb-3">
+    ),
+    context: !inbox && (
+      <>
         {mergedFeatureSnapshot ? (
           <div className="space-y-1.5">
             <div className="flex items-start gap-1">
@@ -863,6 +876,10 @@ export function TaskDetailContent({
             <Button type="button" size="sm" variant="ghost" onClick={() => setBlockReason(null)}>取消</Button>
           </form>
         )}
+      </>
+    ),
+    confirmations: (
+      <>
         {confirmFinish && targets.includes("done") && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
             <span className="mr-auto">完成任务将停用后续定时计划。</span>
@@ -894,93 +911,126 @@ export function TaskDetailContent({
             </div>
           </div>
         )}
-
+      </>
+    ),
+    decisions: (
+      <>
         {/* Priority 1: request_user_input / blocked */}
-        {showQuestionCard && (() => {
-          const hasEmbeddedCard = Boolean(question || blocked?.kind === "browser")
-          return (
-            <section
-              aria-label="需要你处理"
-              className={cn(
-                "[--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]",
-                hasEmbeddedCard
-                  ? "space-y-2"
-                  : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5"
-              )}
-            >
-              {!hasEmbeddedCard && (
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-status-warning">
-                    需要你处理 · {waitingForQuestion ? "待回答问题" : "任务已阻塞"}
-                  </p>
-                  {blocked && <p className="whitespace-pre-wrap break-words text-sm text-foreground">{blocked.reason}</p>}
-                  {!blocked && featureQuestionAttention?.detail && (
-                    <p className="whitespace-pre-wrap break-words text-sm text-foreground">{featureQuestionAttention.detail}</p>
-                  )}
-                  {blocked?.actionHint && blocked.kind !== "user_input" && (
-                    <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
-                  )}
-                </div>
-              )}
-              {(waitingForQuestion || question) && (
-                <div className="space-y-2" aria-busy={answering}>
-                  {(questionReadError || sendError) && (
-                    <p role="alert" className="text-xs text-destructive">{questionReadError || sendError}</p>
-                  )}
-                  {questionReadError && (
-                    <Button size="sm" variant="outline" onClick={refreshQuestion}>重新读取问题</Button>
-                  )}
-                  {answering && <p role="status" className="text-xs text-muted-foreground">正在提交回答…</p>}
-                  {question && (
-                    <div inert={answering}>
-                      <UserInputRequestDialog
-                        key={question.request.requestId}
-                        request={question.request}
-                        presentation="bot"
-                        useComposerForSingleAnswer
-                        onSubmit={response => {
-                          void answerQuestion(response).catch(cause => setQuestionSendError({
-                            requestId: response.requestId,
-                            message: botErrorMessage(cause, "无法提交回答。")
-                          })).finally(onChanged)
-                        }}
-                      />
-                    </div>
-                  )}
-                  {!questionReadError && pendingQuestion == null && (
-                    <p className="text-xs text-muted-foreground">
-                      {pendingQuestion === undefined ? "正在读取待回答的问题…" : "当前没有待回答的问题。"}
+        {showQuestionCard &&
+          (() => {
+            const hasEmbeddedCard = Boolean(question || blocked?.kind === "browser")
+            return (
+              <section
+                aria-label="需要你处理"
+                className={cn(
+                  "[--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]",
+                  hasEmbeddedCard || inbox
+                    ? "space-y-2"
+                    : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5"
+                )}
+              >
+                {!hasEmbeddedCard && (
+                  <div className="space-y-1">
+                    <p className={decisionTitleClass}>
+                      需要你处理 · {waitingForQuestion ? "待回答问题" : "任务已阻塞"}
                     </p>
-                  )}
-                </div>
-              )}
-              {blocked?.kind === "browser" && (
-                <BotBrowserHelpCard
-                  client={client}
-                  scopeId={botWorkBrowserScope(work.id, work.botId)}
-                  instruction={blocked.reason}
-                />
-              )}
-              {blocked?.kind === "legacy_needs_user" && (
-                <Button size="sm" variant="outline" className="rounded-lg" onClick={() => onOpenWorkThread(work, "parent")}>
-                  前往原主会话处理
-                </Button>
-              )}
-            </section>
-          )
-        })()}
+                    {blocked && (
+                      <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                        {blocked.reason}
+                      </p>
+                    )}
+                    {!blocked && featureQuestionAttention?.detail && (
+                      <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                        {featureQuestionAttention.detail}
+                      </p>
+                    )}
+                    {blocked?.actionHint && blocked.kind !== "user_input" && (
+                      <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                        {blocked.actionHint}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {(waitingForQuestion || question) && (
+                  <div className="space-y-2" aria-busy={answering}>
+                    {(questionReadError || sendError) && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {questionReadError || sendError}
+                      </p>
+                    )}
+                    {questionReadError && (
+                      <Button size="sm" variant="outline" onClick={refreshQuestion}>
+                        重新读取问题
+                      </Button>
+                    )}
+                    {answering && (
+                      <p role="status" className="text-xs text-muted-foreground">
+                        正在提交回答…
+                      </p>
+                    )}
+                    {question && (
+                      <div inert={answering}>
+                        <UserInputRequestDialog
+                          key={question.request.requestId}
+                          request={question.request}
+                          presentation="bot"
+                          useComposerForSingleAnswer
+                          onSubmit={(response) => {
+                            void answerQuestion(response)
+                              .catch((cause) =>
+                                setQuestionSendError({
+                                  requestId: response.requestId,
+                                  message: botErrorMessage(cause, "无法提交回答。")
+                                })
+                              )
+                              .finally(onChanged)
+                          }}
+                        />
+                      </div>
+                    )}
+                    {!questionReadError && pendingQuestion == null && (
+                      <p className="text-xs text-muted-foreground">
+                        {pendingQuestion === undefined
+                          ? "正在读取待回答的问题…"
+                          : "当前没有待回答的问题。"}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {blocked?.kind === "browser" && (
+                  <BotBrowserHelpCard
+                    client={client}
+                    scopeId={botWorkBrowserScope(work.id, work.botId)}
+                    instruction={blocked.reason}
+                  />
+                )}
+                {blocked?.kind === "legacy_needs_user" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-lg"
+                    onClick={() => onOpenWorkThread(work, "parent")}
+                  >
+                    前往原主会话处理
+                  </Button>
+                )}
+              </section>
+            )
+          })()}
 
         {/* Priority 2: approval / git_commit (both regular and native feature session) */}
         {showApprovalCard && (
-          <section
-            aria-label="待批准操作"
-            className="space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
-          >
+          <section aria-label="待批准操作" className={decisionClass}>
             {pendingApproval?.kind === "tool" ? (
               <>
-                <div className="flex items-center gap-2 text-xs font-semibold text-status-warning">
-                  <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 truncate">待你批准本机操作 · {pendingApproval.toolName}</span>
+                <div className={cn("flex items-center gap-2", decisionTitleClass)}>
+                  <AlertTriangle
+                    className="size-4 shrink-0 text-status-warning"
+                    aria-hidden="true"
+                  />
+                  <span className={inbox ? "min-w-0 break-words" : "min-w-0 truncate"}>
+                    待你批准本机操作 · {pendingApproval.toolName}
+                  </span>
                 </div>
                 <code className="block break-all rounded-lg border border-border/70 bg-background/85 px-2.5 py-2 font-mono text-xs text-foreground">
                   {pendingApproval.summary}
@@ -1027,13 +1077,25 @@ export function TaskDetailContent({
               </>
             ) : pendingApproval?.kind === "git_commit" ? (
               <>
-                <div className="flex items-center gap-2 text-xs font-semibold text-status-warning">
+                <div className={cn("flex items-center gap-2", decisionTitleClass)}>
                   <GitCommitHorizontal className="size-4 shrink-0" aria-hidden="true" />
                   <span>待你确认 Git 提交</span>
                 </div>
                 <p className="break-words text-sm text-foreground">
                   {pendingApproval.gitCommit?.suggestedMessage || pendingApproval.summary}
                 </p>
+                {inbox && !!pendingApproval.gitCommit?.suggestedFilePaths?.length && (
+                  <details className="text-xs text-muted-foreground">
+                    <summary className="cursor-pointer hover:text-foreground">
+                      建议提交的文件（{pendingApproval.gitCommit.suggestedFilePaths.length}）
+                    </summary>
+                    <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto break-all font-mono">
+                      {pendingApproval.gitCommit.suggestedFilePaths.map((path) => (
+                        <li key={path}>{path}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
                 {pendingApproval.gitCommit?.reviewReason &&
                   pendingApproval.gitCommit.reviewReason !== (pendingApproval.gitCommit.suggestedMessage || pendingApproval.summary) && (
                     <p className="break-words text-xs text-muted-foreground">
@@ -1128,14 +1190,9 @@ export function TaskDetailContent({
 
         {/* Priority 3: human_gate */}
         {showHumanGateCard && pendingHumanGate && (
-          <section
-            aria-label="特性门禁待确认"
-            className="space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
-          >
+          <section aria-label="特性门禁待确认" className={decisionClass}>
             <div className="space-y-1">
-              <p className="text-xs font-semibold text-status-warning">
-                特性门禁待确认 · {pendingHumanGate.label}
-              </p>
+              <p className={decisionTitleClass}>特性门禁待确认 · {pendingHumanGate.label}</p>
               {pendingHumanGate.detail && (
                 <p className="whitespace-pre-wrap break-words text-sm text-foreground">
                   {pendingHumanGate.detail}
@@ -1195,7 +1252,7 @@ export function TaskDetailContent({
               onChanged()
               onResolved?.()
             }}
-            className="mb-0"
+            className={inbox ? "mb-0 border-0 bg-transparent p-0 shadow-none" : "mb-0"}
           />
         )}
 
@@ -1213,7 +1270,10 @@ export function TaskDetailContent({
             </div>
           </section>
         )}
-
+      </>
+    ),
+    statusActions: !inbox && (
+      <>
         {/* Status action bars */}
         {isFeatureCard && (isManagedRunning || sessionRunning || canLaunchFeature) && (
           <div className="flex flex-wrap items-center gap-2">
@@ -1360,11 +1420,14 @@ export function TaskDetailContent({
             任务已取消，保留只读历史记录。可在右上角菜单中彻底删除。
           </div>
         )}
-
-        {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      </div>
-
-      {!isFeatureCard && <div role="tablist" aria-label="任务详情分舱" className="flex shrink-0 items-center gap-5 border-b border-border px-5">
+      </>
+    ),
+    tabs: !inbox && !isFeatureCard && (
+      <div
+        role="tablist"
+        aria-label="任务详情分舱"
+        className="flex shrink-0 items-center gap-5 border-b border-border px-5"
+      >
         {detailTabs.map(tab => {
           const active = effectiveTab === tab.id
           return (
@@ -1390,9 +1453,9 @@ export function TaskDetailContent({
             </button>
           )
         })}
-      </div>}
-
-      {/* Single smooth scrolling body — zero nested scrollbars */}
+      </div>
+    ),
+    body: !inbox && (
       <div className={discussing ? "flex min-h-0 flex-1 flex-col" : cn(
         "min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4", isFeatureCard && "border-t border-border"
       )}>
@@ -1484,9 +1547,10 @@ export function TaskDetailContent({
           </div>
         )}
       </div>
-
-      {/* Sticky bottom composer */}
+    ),
+    composer: (
       <TaskStickyComposer
+        inbox={!!inbox}
         client={client}
         work={isFeatureCard ? { ...work, featureSnapshot: mergedFeatureSnapshot } : work}
         onChanged={onChanged}
@@ -1504,12 +1568,16 @@ export function TaskDetailContent({
         inputRef={commentInput}
         disabled={busy || answering || (waitingForQuestion && (pendingQuestion === undefined || !!questionReadError))}
         revisionMode={revisionMode}
-        reviewActions={!isFeatureCard && status === "in_review" ? {
-          onAccept: () => move("done"),
-          onSetRevisionMode: focusRevisionInput,
-          acceptDisabled: busy || !board || pending,
-          primaryAccept: !hasFocusedDecisionCard
-        } : undefined}
+        reviewActions={
+          !isFeatureCard && status === "in_review" && !(inbox && question)
+            ? {
+                onAccept: () => move("done"),
+                onSetRevisionMode: focusRevisionInput,
+                acceptDisabled: busy || !board || pending,
+                primaryAccept: !hasFocusedDecisionCard
+              }
+            : undefined
+        }
         blockedActions={!isFeatureCard && status === "blocked" && !showQuestionCard ? {
           questionMode: blockedQuestionMode,
           onSetQuestionMode: next => {
@@ -1524,6 +1592,63 @@ export function TaskDetailContent({
         } : undefined}
         featureTarget={sessionsReady ? featureTarget : undefined}
       />
+    )
+  }
+  const message = error && (
+    <p role="alert" className="text-xs text-destructive">
+      {error}
+    </p>
+  )
+
+  if (inbox) {
+    const decision = hasFocusedDecisionCard || showFailedFeatureCard
+    const showComposer =
+      question?.request.questions.length === 1 ||
+      (!decision && !isFeatureCard && (status === "in_review" || status === "blocked"))
+    return (
+      <>
+        {filePreview}
+        <InboxTaskPreview
+          client={client}
+          bot={bot}
+          work={work}
+          projectName={resolvedProjectName}
+          feature={mergedFeatureSnapshot}
+          timeline={timeline}
+          historyError={historyError}
+          onRetry={refreshHistory}
+          onMore={timeline?.beforeId ? loadMore : undefined}
+          loadingMore={loadingMore}
+          onOpenDetails={inbox.onOpenDetails}
+          decisions={decision ? sections.decisions : null}
+          footer={
+            error || confirmFinish || confirmCancel || showComposer ? (
+              <>
+                {message}
+                {sections.confirmations}
+                {showComposer && !confirmFinish && !confirmCancel && sections.composer}
+              </>
+            ) : null
+          }
+        />
+      </>
+    )
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      {filePreview}
+      {sections.header}
+      <div className="shrink-0 space-y-3 px-5 pt-4 pb-3">
+        {sections.context}
+        {sections.confirmations}
+        {sections.decisions}
+        {sections.statusActions}
+        {message}
+      </div>
+      {sections.tabs}
+      {sections.body}
+      {sections.composer}
     </div>
   )
 }

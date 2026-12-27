@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { CheckCircle2 } from "lucide-react"
+import { Bot, CheckCircle2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotBoardPage, BotBoardPendingApproval, BotBoardWorkSummary } from "../../../../shared/bots/work"
 import { BOARD_COLUMNS, BOARD_LABELS, formatBoardRelativeTime } from "./board-format"
 import type { OpenWorkThread } from "./board-actions"
-import { TaskDetailContent } from "./TaskDetailContent"
+import { BotAvatar } from "../bots/BotAvatar"
+import { TaskDetailDrawer } from "./TaskDetailDrawer"
+import { TaskDetailContent, type TaskDetailContentProps } from "./TaskDetailContent"
 import { nextBoardQuery, useBoardBots, useBoardRead, useBoardWork } from "./use-task-board"
 
 export interface AttentionPill {
@@ -174,6 +176,12 @@ export function TaskAttentionInbox({
 
   const detail = useBoardWork(client, activeWorkId)
   const { value: bots } = useBoardBots(client)
+  const botsById = useMemo(() => new Map(bots?.map((bot) => [bot.id, bot])), [bots])
+  const openThread: OpenWorkThread = (work, target) => {
+    if (target === "parent" && work.projectId && onOpenProjectChat)
+      onOpenProjectChat(work.projectId)
+    else onOpenWorkThread(work, target)
+  }
 
   const refreshAll = useCallback(() => {
     refreshList()
@@ -230,19 +238,17 @@ export function TaskAttentionInbox({
   }
 
   return (
-    <section aria-label="待处理收件箱" className="flex min-h-0 min-w-0 flex-1 bg-background">
+    <section
+      aria-label="待处理收件箱"
+      className="flex min-h-0 min-w-0 flex-1 bg-background [--accent:var(--bot-hover)] [--accent-foreground:var(--bot-text)] [--foreground:var(--bot-text)]"
+    >
       {/* Left Queue Pane */}
       <aside
         aria-label="待处理队列"
-        className="flex min-h-0 w-80 shrink-0 flex-col border-r border-border bg-muted/15"
+        className="@container/queue flex min-h-0 w-[clamp(13rem,29%,19rem)] max-w-[40%] shrink-0 flex-col border-r border-border"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3.5 py-2.5 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground">
-            待处理 <span className="tabular-nums text-muted-foreground">{items.length}</span>
-          </span>
-          <span className="text-[11px]" title="选中任务后按 ⌘Enter / Ctrl+Enter 执行主确认动作">
-            ⌘↵ 快捷确认
-          </span>
+        <div className="px-4 pb-2 pt-5 text-xs font-medium text-muted-foreground">
+          待处理 <span className="tabular-nums">{items.length}</span>
         </div>
 
         {listError && (
@@ -259,9 +265,14 @@ export function TaskAttentionInbox({
             正在读取待处理事项…
           </p>
         ) : (
-          <div role="listbox" aria-label="收件箱待处理列表" className="min-h-0 flex-1 overflow-y-auto p-1.5 space-y-0.5">
+          <div
+            role="listbox"
+            aria-label="收件箱待处理列表"
+            className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 space-y-1"
+          >
             {items.map(work => {
               const selected = work.id === activeWorkId
+              const bot = botsById.get(work.botId)
               const pill = attentionPillForWork(work, approvalKinds[work.id])
               const projectName = projectNameFor(work)
               const waitingTime = formatBoardRelativeTime(attentionWaitingSince(work))
@@ -280,45 +291,55 @@ export function TaskAttentionInbox({
                     setSelectedWorkId(work.id)
                   }}
                   className={cn(
-                    "group relative flex w-full flex-col gap-1.5 rounded-lg px-3 py-2.5 text-left transition-colors",
-                    selected
-                      ? "bg-accent text-foreground shadow-2xs"
-                      : "text-foreground/90 hover:bg-muted/60"
+                    "flex w-full items-center gap-3 rounded-xl p-3 text-left transition-colors @max-[235px]/queue:gap-2 @max-[235px]/queue:px-2",
+                    selected ? "bg-muted" : "hover:bg-muted/60"
                   )}
                 >
-                  {selected && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute inset-y-2 left-0 w-0.5 rounded-full bg-primary"
-                    />
-                  )}
-                  {/* Line 1: title + compact waiting time */}
-                  <div className="flex items-center justify-between gap-2">
-                    {work.unreadEventId && <span aria-label="未读" className="size-2 shrink-0 rounded-full bg-primary" />}
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium leading-snug">
-                      {work.title}
-                    </span>
-                    <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
-                      {waitingTime}
-                    </span>
-                  </div>
-                  {/* Line 2: taskKey (+ projectName) + single concise attention pill */}
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-                      <span className="tabular-nums">{work.taskKey}</span>
-                      {projectName ? ` · ${projectName}` : ""}
-                    </span>
-                    <span
-                      className={cn(
-                        "shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium leading-none",
-                        pill.tone === "primary"
-                          ? "border-primary/25 bg-primary/10 text-primary"
-                          : "border-status-warning/35 bg-status-warning/10 text-status-warning"
+                  <span className="relative shrink-0 @max-[235px]/queue:hidden">
+                    {bot ? (
+                      <BotAvatar color={bot.color} shape={bot.shape} size={30} animated={false} />
+                    ) : (
+                      <Bot className="size-7 text-muted-foreground" aria-hidden="true" />
+                    )}
+                    {work.unreadEventId && (
+                      <span
+                        aria-label="未读"
+                        className={cn(
+                          "absolute -right-0.5 -top-0.5 size-2 rounded-full bg-[var(--bot-unread)] ring-2",
+                          selected ? "ring-muted" : "ring-background"
+                        )}
+                      />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1 space-y-1">
+                    <span className="flex items-center gap-2">
+                      <span
+                        className="min-w-0 flex-1 truncate text-sm font-medium"
+                        title={work.title}
+                      >
+                        {work.title}
+                      </span>
+                      {work.unreadEventId && (
+                        <span
+                          className="hidden size-2 shrink-0 rounded-full bg-[var(--bot-unread)] @max-[235px]/queue:block"
+                          aria-label="未读"
+                        />
                       )}
-                    >
-                      {pill.label}
+                      <span className="shrink-0 text-[11px] text-muted-foreground">
+                        {waitingTime}
+                      </span>
                     </span>
-                  </div>
+                    <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span
+                        className="min-w-0 flex-1 truncate"
+                        title={[bot?.name, projectName].filter(Boolean).join(" · ")}
+                      >
+                        {bot?.name || "Bot"}
+                        {projectName && ` · ${projectName}`}
+                      </span>
+                      <span className="shrink-0 font-medium text-foreground/75">{pill.label}</span>
+                    </span>
+                  </span>
                 </button>
               )
             })}
@@ -326,7 +347,6 @@ export function TaskAttentionInbox({
         )}
       </aside>
 
-      {/* Right Detail Pane (reusing TaskDetailContent directly) */}
       <div ref={detailPaneRef} className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
         {detail.error && (
           <div role="alert" className="flex items-center gap-2 border-b border-border px-5 py-3 text-sm text-destructive">
@@ -337,21 +357,15 @@ export function TaskAttentionInbox({
           </div>
         )}
         {detail.value ? (
-          <TaskDetailContent
+          <InboxSelection
             key={detail.value.id}
             client={client}
             work={detail.value}
-            bot={bots?.find(bot => bot.id === detail.value?.botId)}
+            bot={botsById.get(detail.value.botId)}
             projectName={projectNameFor(detail.value)}
-            inDialog={false}
             readEventId={!detail.error && readTarget?.id === detail.value.id ? readTarget.eventId : undefined}
             onChanged={refreshAll}
-            onResolved={refreshAll}
-            onDeleted={refreshAll}
-            onOpenWorkThread={(work, target) => {
-              if (target === "parent" && work.projectId && onOpenProjectChat) onOpenProjectChat(work.projectId)
-              else onOpenWorkThread(work, target)
-            }}
+            onOpenWorkThread={openThread}
           />
         ) : activeWorkId && !detail.error ? (
           <div className="flex flex-1 items-center justify-center p-6">
@@ -362,5 +376,25 @@ export function TaskAttentionInbox({
         ) : null}
       </div>
     </section>
+  )
+}
+
+function InboxSelection({
+  readEventId,
+  ...props
+}: Pick<
+  TaskDetailContentProps,
+  "client" | "work" | "bot" | "projectName" | "readEventId" | "onChanged" | "onOpenWorkThread"
+>) {
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  return (
+    <>
+      <TaskDetailContent
+        {...props}
+        readEventId={readEventId}
+        inbox={{ onOpenDetails: () => setDrawerOpen(true), drawerOpen }}
+      />
+      {drawerOpen && <TaskDetailDrawer {...props} onClose={() => setDrawerOpen(false)} />}
+    </>
   )
 }
