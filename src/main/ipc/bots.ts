@@ -195,8 +195,6 @@ export function registerBotHandlers(
     desktopHost(event, hostId).board.query(input))
   ipcMain.handle("bots:board:get", (event, hostId, workId) =>
     desktopHost(event, hostId).board.get(botIdentifier(workId)))
-  ipcMain.handle("bots:board:features:workId", (event, hostId, projectId, slug) =>
-    desktopHost(event, hostId).featureWorkId(projectId, slug))
   ipcMain.handle("bots:board:features:detail", (event, hostId, workId) =>
     desktopHost(event, hostId).getBoardWorkFeatureDetail(workId))
   ipcMain.handle("bots:board:wakeups:list", (event, hostId, workId) =>

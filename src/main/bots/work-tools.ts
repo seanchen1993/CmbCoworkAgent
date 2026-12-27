@@ -137,10 +137,11 @@ export function createBotWorkTools(
       const receipt = await action(host)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
-        const outcome = receipt as { outcome?: string; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
+        const outcome = receipt as { outcome?: string; accepted?: boolean; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
         let confirmed = outcome != null && outcome.continued !== false && outcome.reviewPaused !== false && !outcome.cleanupPending
         if (isBotHandoffCall({ name, args })) confirmed = acceptedBotDispatch(name, args, JSON.stringify(envelope))
-        else if (name === "bot_feature_update") confirmed = outcome?.outcome === "stopped" || outcome?.outcome === "already_idle"
+        else if (name === "bot_feature_update") confirmed =
+          outcome?.accepted === true || outcome?.outcome === "stopped" || outcome?.outcome === "already_idle"
         if (confirmed) return attempt.confirmed(envelope)
       }
       return JSON.stringify(envelope)
@@ -251,9 +252,11 @@ export function createBotWorkTools(
               name: "bot_feature_update",
               metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
               description:
-                "在项目主对话操作特性。以特性详情的 availableActions 为准，指定 threadId 时以该会话的可用操作为准。start 开启托管，省略 threadId 新建，传入则复用所选会话。返回 completed 或 stopped 时按实际结果报告。send 仅向运行中的会话补充 message，默认当前托管会话，queued 表示尚未送达。stop 默认停止托管及关联轮次，指定会话时若由当前托管驱动会一并停止托管，否则只中断该会话。按 outcome 和 verifiedIdle 报告结果。人工待办请引导至「收件箱」或招乎卡片。",
+                "在项目主对话操作特性，默认当前项目。先读 bot_feature_read，按特性或所选会话的 availableActions 执行。start 立即托管，schedule 预约托管，均可指定 threadId 复用会话，省略则新建。cancel_schedule 只取消指定预约。send 仅向运行中会话补充要求，默认当前托管会话，queued 表示尚未送达。stop 默认停止托管及关联轮次，指定会话时仅中断该会话及驱动它的托管。按 state、outcome 和 verifiedIdle 报告实际结果。人工待办请引导至「收件箱」或招乎卡片。",
               schema: z.object({
-                action: z.enum(["start", "send", "stop"]),
+                action: z.enum(["start", "schedule", "cancel_schedule", "send", "stop"]),
+                scheduledAt: z.string().optional().describe("仅 schedule 必填，北京时间 YYYY-MM-DD HH:mm:ss"),
+                scheduleId: id.optional().describe("仅 cancel_schedule 必填，取自最新的 schedule.scheduleId"),
                 remainingRequest,
                 finding,
                 confirmation: confirmationSchema.extend({ kind: z.enum(["new", "continue"]) })
@@ -263,16 +266,21 @@ export function createBotWorkTools(
                 slug: id,
                 requestKey: key.describe("每次操作使用新标识，同一操作重试沿用原标识"),
                 modelSelection: z.enum(["default", "ultra", "idle-ultra"]).optional()
-                  .describe("仅 start 可用。使用默认模型，用户指定时选 ultra 码豆模型PRO 或 idle-ultra 闲时模型 Ultra"),
-                message: z.string().trim().min(1).max(30000).optional(),
+                  .describe("仅 start、schedule 可用。默认模型可省略，ultra 为码豆模型PRO，idle-ultra 为闲时模型 Ultra"),
+                message: z.string().trim().min(1).max(30000).optional()
+                  .describe("send 必填。start、schedule 可选，追加到阶段默认指令之后。"),
                 threadId: id.optional()
               }).strict().superRefine((input, ctx) => {
                 if (input.action === "send" && !input.message)
                   ctx.addIssue({ code: "custom", message: "补充要求必须提供 message" })
-                if (input.action !== "start" && input.modelSelection !== undefined)
-                  ctx.addIssue({ code: "custom", message: "仅启动托管可选择模型" })
-                if (input.action === "stop" && input.message !== undefined)
-                  ctx.addIssue({ code: "custom", message: "停止操作不接受 message" })
+                if (!["start", "schedule"].includes(input.action) && input.modelSelection !== undefined)
+                  ctx.addIssue({ code: "custom", message: "仅启动或预约托管可选择模型" })
+                if ((input.action === "stop" || input.action === "cancel_schedule") && input.message !== undefined)
+                  ctx.addIssue({ code: "custom", message: "停止或取消预约不接受 message" })
+                if (input.action === "schedule" ? !input.scheduledAt : input.scheduledAt !== undefined)
+                  ctx.addIssue({ code: "custom", message: "仅预约托管时须指定 scheduledAt" })
+                if (input.action === "cancel_schedule" ? !input.scheduleId || input.threadId : input.scheduleId !== undefined)
+                  ctx.addIssue({ code: "custom", message: "取消预约须指定 scheduleId，不传 threadId" })
               })
             }
           )] : [])

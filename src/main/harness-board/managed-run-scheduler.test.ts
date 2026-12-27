@@ -44,7 +44,7 @@ afterEach(() => {
 describe("managed run reservations", () => {
   it("persists model changes across restart and launches with the latest selection", async () => {
     const scheduler = make()
-    const row = scheduler.create({ ...input, modelSelection: "ultra" }, now)
+    const row = scheduler.create({ ...input, modelSelection: "ultra" }, now, "bot-operation")
     expect(make().get("project", "feature")?.modelSelection).toBe("ultra")
     scheduler.reschedule({ ...row, modelSelection: "default" }, now)
     expect(make().get("project", "feature")?.modelSelection).toBe("default")
@@ -56,7 +56,7 @@ describe("managed run reservations", () => {
     restarted.initialize(callbacks, now)
     await restarted.tick(due)
     expect(callbacks.start).toHaveBeenCalledWith(
-      expect.objectContaining({ modelSelection: "ultra", existingThreadId: "origin" })
+      expect.objectContaining({ modelSelection: "ultra", existingThreadId: "origin", botOperationId: "bot-operation" })
     )
     await vi.waitFor(() => expect(restarted.get("project", "feature")).toBeNull())
   })

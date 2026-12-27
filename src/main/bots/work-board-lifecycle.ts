@@ -55,8 +55,9 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
 }
 
 const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
-const featureStartSchema = z.object({
-  mode: z.enum(["manage", "session"]),
+const featureOptionsSchema = z.object({
+  workspacePath: z.string().trim().min(1).optional(),
+  scheduledAt: z.string().trim().min(1).optional(),
   threadId: identifier.optional(),
   modelSelection: modelSelectionSchema.optional(),
   message: z.string().trim().min(1).max(30000).optional()
@@ -66,7 +67,7 @@ export function parseBoardOperation(input: unknown): BotBoardWorkOperation {
   return parse(operation.strict(), input)
 }
 export function parseBoardStartWork(input: unknown): BotBoardStartWorkInput {
-  return parse(operation.extend({ featureStart: featureStartSchema.optional() }).strict(), input)
+  return parse(operation.extend({ featureStart: featureOptionsSchema.extend({ mode: z.enum(["manage", "session"]) }).optional() }).strict(), input)
 }
 export function parseBoardCorrection(input: unknown): BotBoardCorrection {
   return parse(z.union([
@@ -84,10 +85,8 @@ export function parseBoardComment(input: unknown): BotBoardCommentInput {
 }
 export function parseBoardControlFeature(input: unknown): BotBoardControlFeatureInput {
   return parse(operation.extend({
-    action: z.enum(["manage", "session", "stop", "interrupt"]),
-    modelSelection: modelSelectionSchema.optional(),
-    threadId: identifier.optional(),
-    message: z.string().trim().min(1).max(30000).optional()
+    ...featureOptionsSchema.shape,
+    action: z.enum(["manage", "session", "stop", "interrupt"])
   }).strict(), input)
 }
 export function parseBoardMeta(input: unknown) {

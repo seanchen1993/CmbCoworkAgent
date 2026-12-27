@@ -6,8 +6,10 @@ import {
   type BotBoardStartWorkInput,
   type BotBoardWorkItem
 } from "../../shared/bots/work"
+import type { ManagedRunSchedule } from "../../shared/managed-run-schedule"
+import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
 import type { ManagedRunModelSelection } from "../../shared/managed-run-model"
-import { activeSchedule, checkFeatureInput, hasDecision, readFeatureControl, runningFeature, stopFeatureTarget } from "./feature-control"
+import { featureSchedule, checkFeatureInput, hasDecision, readFeatureControl, runningFeature, stopFeatureTarget } from "./feature-control"
 import { steerFeatureTurn } from "./feature-steering"
 import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
 import { HARNESS_SOURCE } from "../../shared/harness-board-types"
@@ -19,6 +21,7 @@ import {
 } from "../services/im/feature-binding-service"
 import {
   startManagedRun,
+  validateManagedRunStart,
   stopManagedRun,
   withIdleManagedFeature
 } from "../harness-board/auto-mode-controller"
@@ -44,6 +47,7 @@ import {
   boardFeatureTaskId,
   checkFeatureThread,
   featureDelivery,
+  executionOwner,
   listAccessibleFeatureThreads,
   readFeatureSnapshotFull,
   readPublicFeatureThread,
@@ -54,7 +58,9 @@ export type FeatureCommand =
   | { action: "list"; projectId?: string; activeOnly?: boolean; offset?: number }
   | { action: "read"; projectId?: string; slug: string; threadId?: string; cursor?: string }
   | {
-      action: "start" | "send" | "stop"
+      action: "start" | "send" | "stop" | "schedule" | "cancel_schedule"
+      scheduledAt?: string
+      scheduleId?: string
       projectId?: string
       slug: string
       requestKey: string
@@ -103,7 +109,10 @@ export async function executeFeatureAction(params: {
   task?: BotTask
   catalog: typeof desktopFeatureCatalog | typeof imFeatureBindingService
   authorize: () => void
-  action: FeatureOperation
+  action: Exclude<FeatureOperation, "cancel_schedule">
+  workspacePath?: string
+  scheduledAt?: string
+  scheduledStartId?: string
   requestKey: string
   message?: string
   threadId?: string
@@ -117,7 +126,7 @@ export async function executeFeatureAction(params: {
   const projectId = work.projectId!
   const slug = work.featureSlug!
   const goal = work.goal?.trim()
-  const followupGoal = goal && goal !== DEFAULT_FEATURE_GOAL ? goal : undefined
+  const followupGoal = !params.scheduledStartId && goal && goal !== DEFAULT_FEATURE_GOAL ? goal : undefined
   const checkProject = () => host.assertProjectWritable(scope, projectId)
   checkProject()
   const ownerId = workFeatureOwnerId(work.id)
@@ -136,7 +145,7 @@ export async function executeFeatureAction(params: {
     : await withCurrentHarnessFeature(
         projectId,
         slug,
-        () => catalog.validateFeature(projectId, slug),
+        () => catalog.validateFeature(projectId, slug, params.workspacePath),
         (feature) => {
           authorize()
           checkProject()
@@ -176,7 +185,8 @@ export async function executeFeatureAction(params: {
     params.threadId ?? null,
     params.message ?? null,
     params.runId ?? null,
-    params.modelSelection ?? null
+    params.modelSelection ?? null,
+    params.workspacePath, params.scheduledAt, params.scheduledStartId
   ])
   if (!fresh) {
     if (receipt.error) throw new Error(receipt.error)
@@ -185,25 +195,32 @@ export async function executeFeatureAction(params: {
   const featureId = owner.slug
   try {
     verifySelected()
-    if (params.action === "manage") {
+    if (params.action === "manage" || params.action === "schedule") {
+      const start = {
+        projectId,
+        featureId,
+        workspacePath: params.scheduledStartId ? workspace : (selected?.workspace ?? workspace),
+        modelSelection: params.modelSelection ?? "default",
+        initialUserMessage: followupGoal
+          ? [params.message, "跟进要求：" + followupGoal].filter(Boolean).join("\n\n")
+          : params.message,
+        existingThreadId: params.threadId
+      }
+      if (params.action === "schedule") {
+        if (!params.scheduledAt) throw new Error("请选择预约时间")
+        validateManagedRunStart(start)
+        managedRunScheduler.create({ ...start, scheduledAt: params.scheduledAt }, new Date(), receipt.id)
+        store.finish(receipt.id)
+        return { operation: store.receipt(receipt.id) }
+      }
       const run = await startManagedRun(
-        {
-          projectId,
-          featureId,
-          workspacePath: workspace,
-          modelSelection: params.modelSelection ?? "default",
-          initialUserMessage: followupGoal
-            ? [params.message, "跟进要求：" + followupGoal].filter(Boolean).join("\n\n")
-            : params.message,
-          existingThreadId: params.threadId,
-          delivery: featureDelivery()
-        },
+        { ...start, scheduledStartId: params.scheduledStartId, delivery: featureDelivery() },
         {
           operationId: receipt.id,
           authorize: () => {
             authorize()
             verifySelected()
-            if (project) {
+            if (project || params.scheduledStartId) {
               const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
               if (snapshot.sessionRunning || hasDecision(snapshot.attentions))
                 throw new Error("已有执行或人工待办，请重新查看特性")
@@ -222,6 +239,7 @@ export async function executeFeatureAction(params: {
         store.finish(receipt.id, undefined, run.status === "cancelled" ? "stopped" : undefined)
       if (run.status === "failed" || run.status === "corrupt")
         throw new Error(run.failureReason || "托管启动失败")
+      if (params.scheduledStartId) return { operation: store.receipt(receipt.id), run }
     } else if (params.action === "stop") {
       const runningRunId = runningFeature(projectId, featureId)?.runId
       const latestOwnedRunId = store.latestRun(owner.id)
@@ -340,6 +358,39 @@ export async function executeFeatureAction(params: {
   }
 }
 
+function commandCatalog(task?: BotTask) {
+  return task && (task.mockSource || isSpaceGroupRequest(task) || task.threadContext?.groupScopeId)
+    ? imFeatureBindingService
+    : desktopFeatureCatalog
+}
+
+export async function startScheduledBotFeature(schedule: ManagedRunSchedule) {
+  const { getLocalBotHost } = await import("./local-service")
+  const host = getLocalBotHost()
+  if (!schedule.botOperationId) throw new Error("缺少 Bot 托管预约来源")
+  const source = host.featureStore.receipt(schedule.botOperationId)
+  const { owner, task, work } = executionOwner(host, source)
+  if (source.action !== "schedule" || source.state !== "finished" ||
+      owner.projectId !== schedule.projectId || owner.slug !== schedule.featureId)
+    throw new Error("托管预约与原特性不匹配")
+  const threadId = schedule.existingThreadId
+  const result = await executeFeatureAction({
+    host, work, scope: owner, taskId: source.taskId, task,
+    catalog: commandCatalog(task),
+    authorize: () => { executionOwner(host, source) },
+    // The scheduler claims each launch. Rescheduling a failed launch keeps the same scheduleId.
+    action: "manage", requestKey: randomUUID(), scheduledStartId: schedule.scheduleId,
+    workspacePath: schedule.workspacePath, message: schedule.initialUserMessage,
+    modelSelection: schedule.modelSelection, threadId,
+    projectCommand: task ? {
+      args: [schedule.scheduleId],
+      incarnation: threadId ? projectFeatureThread(host, owner.projectId, owner.slug, threadId).incarnation : undefined
+    } : undefined
+  })
+  if (!result.run) throw new Error("预约托管未启动，请检查特性状态")
+  return result.run
+}
+
 export function assertBoardFeatureCommentAllowed(
   work: Pick<BotBoardWorkItem, "projectId" | "featureSlug">,
   targetThreadId?: string
@@ -385,7 +436,9 @@ export async function startBoardFeatureWork(
     taskId: boardFeatureTaskId(input.operationId),
     catalog: desktopFeatureCatalog,
     authorize: () => {},
-    action: featureStart.mode,
+    action: featureStart.mode === "manage" && featureStart.scheduledAt ? "schedule" : featureStart.mode,
+    workspacePath: featureStart.workspacePath,
+    scheduledAt: featureStart.scheduledAt,
     threadId: featureStart.mode === "manage" ? featureStart.threadId : undefined,
     requestKey: input.operationId,
     modelSelection: featureStart.mode === "manage" ? (featureStart.modelSelection ?? "default") : undefined,
@@ -460,7 +513,9 @@ export async function controlBoardFeatureWork(
     taskId: boardFeatureTaskId(input.operationId),
     catalog: desktopFeatureCatalog,
     authorize: () => {},
-    action: input.action,
+    action: input.action === "manage" && input.scheduledAt ? "schedule" : input.action,
+    workspacePath: input.workspacePath,
+    scheduledAt: input.scheduledAt,
     requestKey: input.operationId,
     modelSelection: input.action === "manage" ? (input.modelSelection ?? "default") : undefined,
     threadId: input.threadId,
@@ -504,10 +559,7 @@ export async function runBotFeatureCommand(
   const task = authorize()
   const store = host.featureStore
   const scope = { botId: task.botId, audience: botTaskAudience(task) }
-  const isGroup =
-    isSpaceGroupRequest(task) ||
-    Boolean((task.mockSource && !task.mockSource.personal) || task.threadContext?.groupScopeId)
-  const catalog = task.mockSource || isGroup ? imFeatureBindingService : desktopFeatureCatalog
+  const catalog = commandCatalog(task)
   const projectId = input.projectId ?? (task.spaceId ? host.projectChoices(scope)?.[0] : undefined)
   if (!projectId) throw new BotError("INVALID_INPUT", "请指定项目")
   const readable = () => {
@@ -522,7 +574,7 @@ export async function runBotFeatureCommand(
       const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
       return { projectId, slug, title,
         stageName: snapshot.stageName ?? null, stageStatus: snapshot.stageStatus ?? null,
-        managed: !!runningFeature(projectId, slug), schedule: activeSchedule(projectId, slug),
+        managed: !!runningFeature(projectId, slug), schedule: featureSchedule(projectId, slug, true),
         hasRunningSession: !!snapshot.sessionRunning, hasPendingAttention: hasDecision(snapshot.attentions) }
     })
     const filtered = input.activeOnly
@@ -567,14 +619,21 @@ export async function runBotFeatureCommand(
     host.assertProjectWritable(scope, projectId)
   }
   writable()
-  if (!input.requestKey?.trim() || !slug.trim() || !["start", "send", "stop"].includes(input.action) ||
+  const launching = input.action === "start" || input.action === "schedule"
+  if (!input.requestKey?.trim() || !slug.trim() ||
+      (!launching && !["send", "stop", "cancel_schedule"].includes(input.action)) ||
       (input.action === "send" && !input.message?.trim()) ||
-      (input.action === "stop" && input.message !== undefined) ||
-      (input.action !== "start" && input.modelSelection !== undefined))
-    throw new BotError("INVALID_INPUT", "请检查操作参数，补充要求必须提供消息")
+      ((input.action === "stop" || input.action === "cancel_schedule") && input.message !== undefined) ||
+      (!launching && input.modelSelection !== undefined) ||
+      (input.action === "cancel_schedule" && input.threadId !== undefined) ||
+      (input.action === "schedule" ? !input.scheduledAt : input.scheduledAt !== undefined) ||
+      (input.action === "cancel_schedule" ? !input.scheduleId : input.scheduleId !== undefined))
+    throw new BotError("INVALID_INPUT", "请检查特性操作参数")
   const action = input.action === "start" ? "manage" : input.action === "send" ? "continue"
-    : input.threadId ? "interrupt" : "stop"
+    : input.action === "stop" ? (input.threadId ? "interrupt" : "stop") : input.action
   const args = [projectId, slug, input.action, input.threadId, input.message, input.modelSelection]
+  if (input.action === "schedule") args.push(input.scheduledAt)
+  if (input.action === "cancel_schedule") args.push(input.scheduleId)
   const stops = host.featureTurns.stops.get(taskId)
   const cached = stops?.get(input.requestKey)
   if (cached) {
@@ -589,6 +648,19 @@ export async function runBotFeatureCommand(
       return { action: input.action, projectId, slug, accepted: false, state }
     }
     const result = { action: input.action, projectId, slug, accepted: true }
+    if (input.action === "cancel_schedule") return { ...result, outcome: "schedule_cancelled" }
+    if (input.action === "schedule") {
+      const schedule = managedRunScheduler.get(projectId, slug)
+      if (schedule?.botOperationId !== record.id)
+        return { ...result, accepted: false, state: "expired" }
+      return {
+        ...result,
+        accepted: schedule.status === "pending",
+        state: schedule.status,
+        scheduledAt: schedule.scheduledAt,
+        scheduleId: schedule.scheduleId
+      }
+    }
     if (input.action === "start") {
       if (!record.threadId) return result
       return {
@@ -632,12 +704,24 @@ export async function runBotFeatureCommand(
   const access = await catalog.featureAccess(projectId, slug)
   writable()
   if (!access.valid) throw new BotError("CONFLICT", access.message)
+  if (action === "cancel_schedule") {
+    if (!owner) throw new Error("未找到关联的特性卡")
+    const { receipt } = store.begin(owner, taskId, input.requestKey, action, args)
+    try {
+      managedRunScheduler.cancel({ projectId, featureId: slug, scheduleId: input.scheduleId! })
+      store.finish(receipt.id)
+      return accepted(store.receipt(receipt.id))
+    } catch (error) {
+      store.finish(receipt.id, error instanceof Error ? error.message : "取消预约失败")
+      throw error
+    }
+  }
   const detail = await readFeatureControl(host, projectId, slug, owner?.workId, true, true)
   writable()
   const selected = input.threadId ? detail.sessions.find(s => s.threadId === input.threadId) : undefined
   if (input.threadId && !selected) throw new Error("所选会话不属于此 Feature 或已被替换")
   if (!(selected ?? detail).availableActions.includes(input.action))
-    throw new Error(input.action === "start" ? detail.startBlockedReason ?? "当前无法启动托管"
+    throw new Error(launching ? detail.startBlockedReason ?? "请先取消已有预约，再重新预约"
       : hasDecision(detail.attentions) ? "请先处理人工待办" : "目标会话当前无法接收补充要求")
   const threadId = input.threadId ?? (input.action === "send" ? detail.sessions.find(s => s.managed)?.threadId : undefined)
   const expectedRunId = threadId && input.action === "send" ? getLocalThreadRunLease(threadId)?.runId : undefined
@@ -650,6 +734,7 @@ export async function runBotFeatureCommand(
   const result = await executeFeatureAction({
     host, work: linked, scope, taskId, task, catalog, authorize: writable,
     action, requestKey: input.requestKey, message: input.message, threadId, modelSelection: input.modelSelection,
+    scheduledAt: input.scheduledAt,
     steerOnly: true, projectCommand: { args, expectedRunId, incarnation, managedRunId }
   })
   return accepted(result.operation)

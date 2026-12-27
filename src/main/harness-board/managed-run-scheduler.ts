@@ -64,7 +64,7 @@ export class ManagedRunScheduler {
     return this.store.hasActiveProject(projectId)
   }
 
-  create(input: ManagedRunScheduleInput, now = new Date()): ManagedRunSchedule {
+  create(input: ManagedRunScheduleInput, now = new Date(), botOperationId?: string): ManagedRunSchedule {
     this.assertFuture(input.scheduledAt, now)
     if (!input.workspacePath?.trim()) throw new Error("请选择本次托管使用的会话工作区")
     if (this.get(input.projectId, input.featureId)) {
@@ -80,6 +80,7 @@ export class ManagedRunScheduler {
       modelSelection: resolveManagedRunModelSelection(input.modelSelection),
       scheduledAt: input.scheduledAt,
       scheduleId: randomUUID(),
+      botOperationId,
       status: "pending",
       createdAt: timestamp,
       updatedAt: timestamp

@@ -37,7 +37,6 @@ const dependencies = vi.hoisted(() => ({
   assertScheduleCanStart: vi.fn()
 }))
 vi.mock("../bots/feature-service", () => ({
-  useNativeManagedFeatureExecution: () => false,
   bindManagedFeatureSession: dependencies.botBind,
   startFeatureTurn: dependencies.botTurn,
   publishFeatureRun: dependencies.botChanged
@@ -312,6 +311,8 @@ describe("start managed mode with an existing session", () => {
       async (id, request, _delivery, _context, startStream) => {
         startStream()
         expect(id).toBe(operationId)
+        if (request.threadId === "origin")
+          expect(request.message).toContain("请继续实现\n\n补充测试用例")
         expect(claimed).toHaveBeenCalledTimes(1)
         return { threadId: request.threadId, completion: Promise.resolve() }
       }
@@ -322,6 +323,7 @@ describe("start managed mode with an existing session", () => {
         featureId: "feature",
         existingThreadId: "origin",
         workspacePath: root,
+        initialUserMessage: "补充测试用例",
         delivery
       },
       { operationId, authorize: vi.fn(), created: claimed }

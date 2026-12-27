@@ -432,7 +432,7 @@ it.each([true, false])("shares project history with group and project child, wri
   expect(io.workflowBusy).not.toHaveBeenCalled()
   expect(await runBotFeatureCommand(host, "job", { action: "read", slug: feature.slug }))
     .toMatchObject({ stageName: "设计", sessions: [{ threadId: "native", status: "idle" }],
-      managedRunStatus: "none", availableActions: main ? ["start"] : [] })
+      managedRunStatus: "none", availableActions: main ? ["start", "schedule"] : [] })
   io.access.mockResolvedValueOnce({ valid: false, message: "远程访问已关闭" })
   await expect(runBotFeatureCommand(host, "job", { action: "read", ...feature })).rejects.toThrow("远程访问已关闭")
   expect(io.page).toHaveBeenCalledTimes(1)
@@ -477,10 +477,10 @@ it("identifies the last managed session without turning interrupted or failed se
   rows.get("other")!.status = "error"
   io.latestRun.mockReturnValue({ runId: "stopped", status: "cancelled", currentSession: { threadId: "previous" } })
   expect(await runBotFeatureCommand(host, "job", { action: "read", ...feature })).toMatchObject({
-    managedRunStatus: "cancelled", managedThreadId: "previous", availableActions: ["start"],
+    managedRunStatus: "cancelled", managedThreadId: "previous", availableActions: ["start", "schedule"],
     sessions: [
-      { threadId: "other", status: "failed", availableActions: ["start"] },
-      { threadId: "previous", status: "interrupted", availableActions: ["start"] }
+      { threadId: "other", status: "failed", availableActions: ["start", "schedule"] },
+      { threadId: "previous", status: "interrupted", availableActions: ["start", "schedule"] }
     ]
   })
   expect(io.page).not.toHaveBeenCalled()
@@ -1104,6 +1104,35 @@ it("discards an expired project decision after a restart while keeping its nativ
   expect(notice).not.toHaveBeenCalled()
 })
 
+it("未绑定 Bot 渠道时，问题、门禁和托管重试均不借用项目会话的招乎授权", async () => {
+  projectMain()
+  vi.spyOn(host, "spaceImTargets").mockReturnValue([])
+  io.grant.mockReturnValue({ state: "active" })
+  const op = host.featureStore.begin(owner, "job", "managed", "manage", {}).receipt
+  host.featureStore.active(op.id, undefined, "run")
+  child("stage", "run")
+  bindManagedFeatureSession({ projectId: "project", featureId: "report", runId: "run", nodeId: "prd" }, "stage", op.id)
+  await startFeatureTurn(op.id, { threadId: "stage", message: "生成报表", userMessageId: "turn" }, {} as AgentRunDelivery)
+  expect(botInteractionRoutes.has("stage")).toBe(true)
+  expect(botInteractionRoutes.get("stage")).toBeNull()
+  expect(botInteractionRoutes.forQuestion("stage")).toBeNull()
+  const decision = notificationService.create({
+    kind: "decision", type: "biz_retry", title: "重试", message: "请选择下一步",
+    targets: ["app_view", "im"],
+    payload: { projectId: "project", featureId: "report", sourceThreadId: "stage", runId: "run" }
+  })
+  const { botFeatureDecisionRoutes } = await import("../services/im/bot-interaction-route")
+  expect(botFeatureDecisionRoutes.has(decision.notificationId)).toBe(true)
+  expect(botFeatureDecisionRoutes.get(decision.notificationId)).toBeNull()
+  notificationService.finish(decision.notificationId, {
+    status: "resolved", channel: "desktop", reasonCode: "confirmed", result: "继续"
+  })
+  expect(botFeatureDecisionRoutes.has(decision.notificationId)).toBe(false)
+  context.onRunTerminated?.({ outcome: "success", code: "normal" })
+  resolveTurn()
+  await vi.waitFor(() => expect(host.featureTurns.activity(owner.id)).toBeUndefined())
+})
+
 it.each(["before", "during"])("关闭特性结果通知（%s）不影响问题、门禁和托管重试", async when => {
   const mute = () => store.setImNotification("featureProgress", "group", false)
   if (when === "before") mute()
@@ -1246,12 +1275,12 @@ function projectMain() {
 
 it.each(["pending", "starting"])("includes a %s reservation without starting or cancelling it", async status => {
   projectMain()
-  const schedule = { status, scheduledAt: "2026-12-21 09:00:00" }
+  const schedule = { scheduleId: "reservation", status, scheduledAt: "2026-12-21 09:00:00" }
   io.schedule.mockReturnValue(schedule)
   expect(await runBotFeatureCommand(host, "job", { action: "list", activeOnly: true }))
     .toMatchObject({ items: [{ slug: feature.slug, schedule, managed: false }] })
   expect(await runBotFeatureCommand(host, "job", { ...feature, action: "read" }))
-    .toMatchObject({ schedule, availableActions: [] })
+    .toMatchObject({ schedule, availableActions: status === "pending" ? ["cancel_schedule"] : [] })
   await expect(runBotFeatureCommand(host, "job", { ...feature, action: "start", requestKey: "start" }))
     .rejects.toThrow(schedule.scheduledAt)
   await runBotFeatureCommand(host, "job", { ...feature, action: "stop", requestKey: "stop" })

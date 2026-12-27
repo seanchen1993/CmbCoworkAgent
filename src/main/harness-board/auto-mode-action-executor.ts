@@ -253,9 +253,8 @@ export async function startPreparedManagedAgentRun(
 
   let handle: Awaited<ReturnType<typeof startAgentRun>>
   try {
-    const features = botOperationId ? await import("../bots/feature-service") : undefined
-    if (features && botOperationId &&
-      (request.managedExecution === false || !features.useNativeManagedFeatureExecution(botOperationId))) {
+    if (botOperationId) {
+      const features = await import("../bots/feature-service")
       handle = await features.startFeatureTurn(botOperationId, request, resolvedDelivery, execution, startStream)
     } else {
       startStream()
@@ -330,11 +329,9 @@ export async function prepareManagedHarnessSessionGrant(
   threadId: string
 ): Promise<void> {
   if (input.botOperationId) {
-    const { bindManagedFeatureSession, useNativeManagedFeatureExecution } = await import("../bots/feature-service")
-    if (!useNativeManagedFeatureExecution(input.botOperationId)) {
-      bindManagedFeatureSession(input, threadId, input.botOperationId)
-      return
-    }
+    const { bindManagedFeatureSession } = await import("../bots/feature-service")
+    bindManagedFeatureSession(input, threadId, input.botOperationId)
+    return
   }
   const grant = await materializeHarnessFeatureThreadGrant({
     projectId: input.projectId,

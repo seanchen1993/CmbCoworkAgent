@@ -1814,6 +1814,10 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) {
       managedRunScheduler.initialize({
         async start(schedule) {
+          if (schedule.botOperationId) {
+            const { startScheduledBotFeature } = await import("./bots/feature-command")
+            return startScheduledBotFeature(schedule)
+          }
           const window = mainWindow
           if (!window || window.isDestroyed()) {
             throw new Error("没有可用的应用主窗口，无法开始托管")

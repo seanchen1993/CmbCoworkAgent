@@ -13,10 +13,6 @@ import type { HarnessBoardReturn } from "../bots/view-store"
 import { toast } from "sonner"
 import { EMPTY_BOARD_PREFERENCES, readBoardWork, type OpenWorkThread } from "../task-board/board-actions"
 
-export function featureBoardTaskEntry(projectId: string, selectedWorkId: string): HarnessBoardReturn {
-  return { kind: "harness", projectId, tab: "tasks", preferences: { ...EMPTY_BOARD_PREFERENCES, selectedWorkId } }
-}
-
 export function ProjectDetailTabs({ client, projectId, projectName, featureCount, initialBoard, onOpenWork, onBindBot, children }: {
   client: BotClient
   projectId: string

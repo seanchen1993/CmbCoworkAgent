@@ -18,18 +18,19 @@ import {
 } from "./feature-service"
 import type { LocalBotHost } from "./host"
 
-type Action = "start" | "send" | "stop"
+type Action = "start" | "schedule" | "cancel_schedule" | "send" | "stop"
 
 export function runningFeature(projectId: string, slug: string) {
   const run = managedRunStore.findRunningRun(projectId, slug)?.snapshot
   return run?.status === "running" ? run : undefined
 }
 
-export function activeSchedule(projectId: string, slug: string) {
+export function featureSchedule(projectId: string, slug: string, activeOnly = false) {
   const schedule = managedRunScheduler.get(projectId, slug)
-  if (schedule?.status === "pending" || schedule?.status === "starting")
-    return { status: schedule.status, scheduledAt: schedule.scheduledAt }
-  return undefined
+  if (!schedule || (activeOnly && schedule.status !== "pending" && schedule.status !== "starting"))
+    return undefined
+  const { scheduleId, status, scheduledAt } = schedule
+  return { scheduleId, status, scheduledAt }
 }
 
 export function hasDecision(attentions: BotWorkFeatureAttention[]) {
@@ -53,7 +54,7 @@ export async function readFeatureControl(
 ) {
   const snapshot = await readFeatureSnapshotFull(host, projectId, slug, workId, projectAccess)
   const run = runningFeature(projectId, slug)
-  const schedule = activeSchedule(projectId, slug)
+  const schedule = featureSchedule(projectId, slug)
   const waiting = hasDecision(snapshot.attentions)
   const terminal = snapshot.featureStatus === "done" || snapshot.featureStatus === "archived"
   const sessions = snapshot.sessions.map((session) => {
@@ -95,7 +96,7 @@ export async function readFeatureControl(
   let startBlockedReason: string | undefined
   if (snapshot.featureStatus === "archived") startBlockedReason = "该特性已归档"
   else if (terminal) startBlockedReason = "该特性已完成"
-  else if (schedule) startBlockedReason = `已预约托管，启动时间为 ${schedule.scheduledAt}（北京时间）`
+  else if (schedule?.status === "pending" || schedule?.status === "starting") startBlockedReason = `已预约托管，启动时间为 ${schedule.scheduledAt}（北京时间）`
   else if (waiting) startBlockedReason = "请先处理该特性的人工待办"
   else if (sessions.some((s) => s.status === "unknown")) startBlockedReason = "部分会话状态无法核实"
   else if (run) startBlockedReason = "该特性已在托管中"
@@ -105,7 +106,11 @@ export async function readFeatureControl(
   const availableActions: Action[] = []
   if (writable && !startBlockedReason) {
     availableActions.push("start")
-    for (const session of sessions) session.availableActions.push("start")
+    if (!schedule) availableActions.push("schedule")
+    for (const session of sessions) session.availableActions.push(...availableActions)
+  }
+  if (writable && workId && schedule && schedule.status !== "starting") {
+    availableActions.push("cancel_schedule")
   }
   if (sessions.some((s) => s.managed && s.availableActions.includes("send")))
     availableActions.push("send")

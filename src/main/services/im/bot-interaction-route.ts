@@ -145,8 +145,9 @@ export const botInteractionRoutes = new BotInteractionRoutes()
 /** A managed retry waits after its execution turn has ended. Scope its route to
  * the pending decision, not to a live runtime or to all future Feature turns. */
 class BotFeatureDecisionRoutes {
-  private routes = new Map<string, BotInteractionRoute>()
-  register(id: string, route: BotInteractionRoute): void {
+  // A Bot-owned decision without a channel must stay local, even if the thread has a native grant.
+  private routes = new Map<string, BotInteractionRoute | undefined>()
+  register(id: string, route: BotInteractionRoute | undefined): void {
     this.routes.set(id, route)
   }
   clear(): void {

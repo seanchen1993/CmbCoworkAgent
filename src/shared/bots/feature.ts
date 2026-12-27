@@ -1,6 +1,7 @@
 export interface BotFeatureSession {
   threadId: string
   title: string
+  workspacePath?: string
   phase:
     | "idle"
     | "running"

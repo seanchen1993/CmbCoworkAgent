@@ -35,7 +35,6 @@ export const localBotsApi: BotClient = {
     correctStatus: input => ipcRenderer.invoke("bots:board:correctStatus", LOCAL_BOT_HOST_ID, input),
     markRead: (id, through) => ipcRenderer.invoke("bots:board:markRead", LOCAL_BOT_HOST_ID, id, through),
     timeline: (id, beforeId) => ipcRenderer.invoke("bots:board:timeline", LOCAL_BOT_HOST_ID, id, beforeId),
-    featureWorkId: (projectId, slug) => ipcRenderer.invoke("bots:board:features:workId", LOCAL_BOT_HOST_ID, projectId, slug),
     getFeatureDetail: (workId) => ipcRenderer.invoke("bots:board:features:detail", LOCAL_BOT_HOST_ID, workId),
     sidebar: (ids) => ipcRenderer.invoke("bots:board:sidebar", LOCAL_BOT_HOST_ID, ids),
     hasAttention: () => ipcRenderer.invoke("bots:board:hasAttention", LOCAL_BOT_HOST_ID),

@@ -1,4 +1,4 @@
-import { featureBoardTaskEntry, ProjectDetailTabs } from "./ProjectDetailTabs"
+import { ProjectDetailTabs } from "./ProjectDetailTabs"
 import { ProjectIndicators, type ProjectReviewState } from "./ProjectIndicators"
 import { ProjectBotBindingSection } from "../task-board/ProjectBotBindingSection"
 import { CreatedProjectImDialogs, EMPTY_PROJECT_IM_OPTIONS, prepareCreatedProjectIm,
@@ -125,7 +125,6 @@ import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
 import { ManagedRunScheduleBadge } from "./ManagedRunScheduleBadge"
 import { useManagedRunSchedule, useManagedRunScheduleIndex } from "@/lib/use-managed-run-schedule"
-import { FeatureBotLinkButton } from "./FeatureBotLinkButton"
 import { ManagedRunStartDialog } from "./ManagedRunStartDialog"
 import { buildManagedRunSessionOptions } from "@/lib/managed-run-session-options"
 import {
@@ -5923,7 +5922,6 @@ function FeatureDetailPage({
   fallbackFeatureTitle,
   onBackToList,
   onBackToProject,
-  onOpenBoardTask,
   onEditDeployUnits,
   knowledgeBases,
   knowledgeBaseLoadFailed,
@@ -5948,7 +5946,6 @@ function FeatureDetailPage({
   fallbackFeatureTitle?: string
   onBackToList: () => void
   onBackToProject: () => void
-  onOpenBoardTask(projectId: string, workId: string): void
   onEditDeployUnits: () => void
   knowledgeBases: KnowledgeBaseListResult | null
   knowledgeBaseLoadFailed: boolean
@@ -7010,15 +7007,6 @@ function FeatureDetailPage({
                         Mock
                       </span>
                     )}
-                    <div className="ml-auto">
-                      <FeatureBotLinkButton
-                        key={detailKey}
-                        projectId={detail.project.projectId}
-                        slug={detail.run.slug}
-                        onOpenBoardTask={workId => onOpenBoardTask(detail.project.projectId, workId)}
-                        disabled={projectInteractionDisabled || detail.run.featureStatus === "archived"}
-                      />
-                    </div>
                   </div>
                   <p className="mt-1.5 max-w-3xl text-xs leading-5 text-muted-foreground">
                     {detail.run.source?.label ? `${detail.run.source.label}` : ""}
@@ -7938,7 +7926,6 @@ export function HarnessBoardView({
   onOpenBoardWork = () => {}
 }: HarnessBoardViewProps = {}): React.JSX.Element {
   const [initialBoard] = useState(initialBoardEntry)
-  const [featureBoardEntry, setFeatureBoardEntry] = useState<HarnessBoardReturn>()
   const [initialCatalogSnapshot] = useState(readHarnessBoardCatalogCache)
   const [projects, setProjects] = useState<HarnessProjectListItem[]>(
     () => initialCatalogSnapshot?.projects ?? []
@@ -10883,18 +10870,12 @@ export function HarnessBoardView({
     })
   }, [searchNavigation, isViewingSession, selectedFeature, selectedProjectSession, selectThread])
 
-  const openFeatureBoardTask = (projectId: string, workId: string) => {
-    setFeatureBoardEntry(featureBoardTaskEntry(projectId, workId))
-    handleBackToProject()
-  }
-
   const handleBackToProjectList = useCallback((): void => {
     cancelThreadSearchNavigation()
     projectSidebarSearchAnchorRef.current = null
     setSelectedProjectSession(null)
     setSelectedFeature(null)
     setSelectedProjectId(null)
-    setFeatureBoardEntry(undefined)
     setIsViewingSession(false)
   }, [])
 
@@ -11662,7 +11643,6 @@ export function HarnessBoardView({
           fallbackFeatureTitle={fallbackFeatureSummary?.title ?? selectedFeature.slug}
           onBackToList={handleBackToProjectList}
           onBackToProject={handleBackToProject}
-          onOpenBoardTask={openFeatureBoardTask}
           onEditDeployUnits={openFeatureDeployUnitEditDialog}
           knowledgeBases={knowledgeBaseResult}
           knowledgeBaseLoadFailed={knowledgeBaseLoadFailed}
@@ -11787,7 +11767,7 @@ export function HarnessBoardView({
           }}
           onOpenLeanTokenSettings={handleOpenDeployUnitSettings}
           onOpenFeature={openFeatureDetail}
-          initialBoard={featureBoardEntry?.projectId === selectedProject.projectId ? featureBoardEntry : initialBoard}
+          initialBoard={initialBoard}
           onOpenBoardWork={onOpenBoardWork}
         />
         <FeatureCreateDialog

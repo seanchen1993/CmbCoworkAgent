@@ -8,7 +8,7 @@ import { MANAGED_RUN_STATUS_LABELS } from "../../shared/harness-board-types"
 import type { BotFeatureSession } from "../../shared/bots/feature"
 import { botTaskAudience, type BotTask } from "../../shared/bots/contracts"
 import type { LocalBotHost } from "./host"
-import { parseWorkFeatureOwnerId, workFeatureOwnerId, type FeatureOwner, type FeatureReceipt } from "./feature-store"
+import { workFeatureOwnerId, type FeatureOwner, type FeatureReceipt } from "./feature-store"
 import { currentLocalBotHost, getLocalBotHost } from "./local-service"
 import {
   getFeatureThreadSummaries,
@@ -220,6 +220,7 @@ function sessionStatus(
   return {
     threadId,
     title: thread.row.title || "项目会话",
+    workspacePath: thread.workspace,
     phase,
     nodeId,
     ...(typeof thread.row.updated_at === "number" ? { updatedAt: thread.row.updated_at } : {}),
@@ -420,7 +421,7 @@ interface ExecutionOwnerContext {
   work: BotBoardWorkItem
   replyThreadId: string
 }
-function executionOwner(host: LocalBotHost, op: FeatureReceipt): ExecutionOwnerContext {
+export function executionOwner(host: LocalBotHost, op: FeatureReceipt): ExecutionOwnerContext {
   const owner = host.featureStore.owner(op.followId)
   const bot = host.getBot(owner.botId)
   if (bot.archived || bot.deleting)
@@ -463,18 +464,9 @@ function requireCommandSource(host: LocalBotHost, task?: BotTask) {
     throw new Error("原招乎绑定已解除")
 }
 
-/** Once the work releases dispatch, an existing managed run keeps using its native path. */
 function featureWorkDispatchStopped(host: LocalBotHost, workId: string): boolean {
   const work = host.workFeatureOwner(workId)
   return !work || work.dispatchStopped || work.boardStatus === "cancelled"
-}
-
-export function useNativeManagedFeatureExecution(operationId: string): boolean {
-  const host = currentLocalBotHost()
-  const op = host?.featureStore.findReceipt(operationId)
-  if (!host || !op) return true
-  const workId = parseWorkFeatureOwnerId(op.followId)
-  return !workId || featureWorkDispatchStopped(host, workId)
 }
 
 export function bindManagedFeatureSession(
@@ -709,7 +701,12 @@ export function observeDecisions() {
       : active
         ? host.featureStore.findReceipt(active)
         : undefined
-    if (!op || op.state !== "active") return
+    if (!op) return
+    const pending = change === "created" && note.status === "pending"
+    const botRetry = pending && note.type === "biz_retry" && isNotificationPendingForTarget(note, "im")
+    // Keep the decision local if the originating Bot or its thread is no longer available.
+    if (botRetry) botFeatureDecisionRoutes.register(note.notificationId, undefined)
+    if (op.state !== "active") return
     let source: ReturnType<typeof executionOwner>, thread: ProjectThread
     try {
       source = executionOwner(host, op)
@@ -719,9 +716,8 @@ export function observeDecisions() {
       return
     }
     const { owner, task } = source
-    const pending = change === "created" && note.status === "pending"
     host.featureStore.setDecision(op, note.notificationId, note.sourceThreadId, pending)
-    if (pending && note.type === "biz_retry" && isNotificationPendingForTarget(note, "im")) {
+    if (botRetry) {
       const route = featureDecisionRoute(host, op, note.notificationId, note.sourceThreadId)
       if (route) botFeatureDecisionRoutes.register(note.notificationId, route)
     }
@@ -800,10 +796,8 @@ export async function startFeatureTurn(
     if (op.runId && current.feature.runId !== op.runId) throw new Error("托管会话归属已变化")
     return currentOwner
   }
-  if (op.runId && useNativeManagedFeatureExecution(operationId)) {
-    startStream?.()
-    return startAgentRun(request, delivery, base)
-  }
+  if (op.runId && featureWorkDispatchStopped(host, owner.workId))
+    throw new Error("看板任务已停止派发")
   const currentOwner = verify()
   if (!op.runId) requireCommandSource(host, task)
   if (store.receipt(op.id).state !== "active") throw new Error("原 Feature 操作已结束")

@@ -26,7 +26,7 @@ export interface FeatureOwner extends FeatureScope {
   projectName: string
   title: string
 }
-export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt"
+export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt" | "schedule" | "cancel_schedule"
 export interface FeatureReceipt {
   id: string
   followId: string

@@ -14,13 +14,11 @@ async function main() {
 import {createRoot} from "react-dom/client";
 import {BotWorkPanel} from "./src/renderer/src/components/bots/BotWorkPanel";
 import "./src/renderer/src/components/bots/bots.css";
-import {FeatureBotLinkButton} from "./src/renderer/src/components/harness-board/FeatureBotLinkButton";
 import {useState} from "react";
 const root=createRoot(document.getElementById("root"));
 window.created=[];
 const client={
   works:{create:async input=>{window.created.push(input);return {work:{id:"created-"+input.operationId}}}},
-  board:{featureWorkId:async (project,slug)=>project==="p" && slug==="export" ? "feature-work" : null},
   subscribe:()=>()=>{}
 };
 window.api={bots:client};
@@ -36,8 +34,6 @@ function Panel({group,revoked}) {
       current:{current:{botId:"bot",audience:group||"desktop"}},more(){},refresh(){}}}/>
 }
 window.scope=(group,revoked=false)=>root.render(<Panel key={group||"private"} group={group} revoked={revoked}/>);
-window.openFeature=()=>root.render(<FeatureBotLinkButton projectId="p" slug="export"
-  onOpenBoardTask={workId=>window.boardTask=workId}/>);
 window.scope("group-a");`
     },
     bundle: true,
@@ -115,12 +111,8 @@ window.scope("group-a");`
     await page.evaluate(() => (window as any).scope("group-a", true))
     await addTask.waitFor({ state: "detached" })
     await page.getByRole("button", { name: /周会通知/ }).waitFor()
-    // Project Features now navigate through the single board task, not a second Bot task list.
-    await page.evaluate(() => (window as any).openFeature())
-    await page.getByRole("button", { name: "查看看板任务" }).click()
-    assert.equal(await page.evaluate(() => (window as any).boardTask), "feature-work")
     assert.deepEqual(errors, [])
-    console.log("PASS: task search, private/group creation, read-only group and linked Feature navigation")
+    console.log("PASS: task search, private/group creation, read-only group")
   } finally {
     await browser.close()
   }

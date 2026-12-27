@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import {
   AlertTriangle,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -28,6 +29,11 @@ import { Switch } from "@/components/ui/switch"
 import { AgentGitCommitDialog } from "@/components/chat/AgentGitCommitDialog"
 import { Input } from "@/components/ui/input"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
+import { ManagedRunStartDialog } from "@/components/harness-board/ManagedRunStartDialog"
+import { ManagedRunScheduleBadge } from "@/components/harness-board/ManagedRunScheduleBadge"
+import { useManagedRunSchedule } from "@/lib/use-managed-run-schedule"
+import { MANAGED_RUN_MODEL_OPTIONS, type ManagedRunModelSelection } from "../../../../shared/managed-run-model"
+import { formatGmt8Timestamp } from "../../../../shared/gmt8-time"
 import { BizRetryDecisionCard } from "@/components/harness-board/BizRetryNotice"
 import { refreshAppNotifications } from "@/lib/harness-notifications"
 import { cn } from "@/lib/utils"
@@ -55,7 +61,6 @@ import {
   boardOperation,
   boardMoveAction,
   type BoardMovePrompt,
-  FEATURE_MODEL_OPTIONS,
   NEW_FEATURE_SESSION_TARGET,
   isFeatureBoardWork,
   mergeFeatureSnapshot,
@@ -231,6 +236,8 @@ export function TaskDetailContent({
   const work = savedWork && savedWork.version > currentWork.version ? savedWork : currentWork
   const [menuOpen, setMenuOpen] = useState(false)
   const [featureStartMenuOpen, setFeatureStartMenuOpen] = useState(false)
+  const [featureModel, setFeatureModel] = useState<ManagedRunModelSelection>("default")
+  const [settingsWorkspace, setSettingsWorkspace] = useState<string>()
   const [selectedFeatureThreadId, setSelectedFeatureThreadId] = useState<string | null>(null)
   const [statusOpen, setStatusOpen] = useState(false)
   const [confirmFinish, setConfirmFinish] = useState(initialPrompt === "finish")
@@ -321,9 +328,13 @@ export function TaskDetailContent({
   const runningFeatureSession = featureSessions.find(session => session.phase === "running")
   const sessionRunning = Boolean(runningFeatureSession || mergedFeatureSnapshot?.sessionRunning)
   const canSelectSession = status !== "cancelled" && mergedFeatureSnapshot?.featureStatus !== "archived"
-  const canLaunchFeature = isFeatureCard && canSelectSession && !isManagedRunning && !sessionRunning
+  const reservation = useManagedRunSchedule(
+    isFeatureCard && !inbox ? work.projectId ?? undefined : undefined, work.featureSlug ?? undefined
+  )
+  const canLaunchFeature = isFeatureCard && canSelectSession && !isManagedRunning && !sessionRunning &&
+    !reservation.schedule && !reservation.error
   const sessionsReady = !!mergedFeatureSnapshot?.sessions && !featureDetailError
-  const launchDisabled = busy || !sessionsReady || (status === "todo" ? !board : !board?.controlFeature)
+  const launchDisabled = busy || reservation.loading || !sessionsReady || (status === "todo" ? !board : !board?.controlFeature)
   const featureTarget = resolveFeatureTarget(mergedFeatureSnapshot, selectedFeatureThreadId)
 
   const featureAttentions = mergedFeatureSnapshot?.attentions ?? []
@@ -454,33 +465,34 @@ export function TaskDetailContent({
     refreshFeatureDetail()
   }
 
-  const startFeature = (featureStart: BotBoardFeatureStartOption) => {
-    if (!board || !canLaunchFeature) return
+  const openFeatureSettings = () => {
+    if (!work.projectId || !work.featureSlug) return
     setFeatureStartMenuOpen(false)
-    if (featureStart.mode === "manage") {
-      if (!featureTarget) {
-        setError("请选择要托管的项目会话，或选择新建会话。")
-        return
-      }
-      if (featureTarget !== NEW_FEATURE_SESSION_TARGET) featureStart = { ...featureStart, threadId: featureTarget }
-    }
-    if (status !== "todo") {
-      const { mode, ...options } = featureStart
-      controlFeature({ action: mode, ...options })
-      return
-    }
-    void run(() => board.start({ ...boardOperation(work), featureStart }), refreshAfterFeatureAction)
+    void run(async () => {
+      const detail = await window.api.harnessBoard.getRunDetail(work.projectId!, work.featureSlug!)
+      setSettingsWorkspace(detail.run.resolvedSessionWorkspacePath ?? "")
+    })
   }
 
-  const controlFeature = (
+  const controlFeature = async (
     input: Omit<BotBoardControlFeatureInput, "workId" | "operationId" | "expectedVersion">
   ) => {
-    if (!board?.controlFeature) return
+    if (!board?.controlFeature) return false
     setFeatureStartMenuOpen(false)
-    void run(
+    return run(
       () => board.controlFeature!({ ...boardOperation(work), ...input }),
       refreshAfterFeatureAction
     )
+  }
+
+  const startFeature = async (featureStart: BotBoardFeatureStartOption) => {
+    if (!board || !canLaunchFeature || launchDisabled) return false
+    setFeatureStartMenuOpen(false)
+    if (status !== "todo") {
+      const { mode, ...options } = featureStart
+      return controlFeature({ action: mode, ...options })
+    }
+    return run(() => board.start({ ...boardOperation(work), featureStart }), refreshAfterFeatureAction)
   }
 
   const performDelete = () => {
@@ -1275,6 +1287,14 @@ export function TaskDetailContent({
     statusActions: !inbox && (
       <>
         {/* Status action bars */}
+        {isFeatureCard && (reservation.schedule || reservation.error) && (
+          <ManagedRunScheduleBadge
+            schedule={reservation.schedule}
+            error={reservation.error}
+            onRetry={reservation.reload}
+            disabled={busy || !canSelectSession}
+          />
+        )}
         {isFeatureCard && (isManagedRunning || sessionRunning || canLaunchFeature) && (
           <div className="flex flex-wrap items-center gap-2">
             {isManagedRunning && (
@@ -1308,7 +1328,10 @@ export function TaskDetailContent({
                   className="rounded-l-lg rounded-r-none"
                   data-board-primary-action={hasFocusedDecisionCard ? undefined : status === "todo" ? "start" : "manage"}
                   disabled={launchDisabled}
-                  onClick={() => startFeature({ mode: "manage", modelSelection: "default" })}
+                  onClick={() => featureTarget ? startFeature({
+                    mode: "manage", modelSelection: featureModel,
+                    threadId: featureTarget === NEW_FEATURE_SESSION_TARGET ? undefined : featureTarget
+                  }) : openFeatureSettings()}
                 >
                   <Play className="size-3.5" aria-hidden="true" />
                   {showFailedFeatureCard || managedRun?.status === "failed" ? "重试托管" : status === "todo" ? "开始托管" : "继续托管"}
@@ -1320,7 +1343,7 @@ export function TaskDetailContent({
                       size="sm"
                       className="rounded-l-none rounded-r-lg border-l border-primary-foreground/20 px-2"
                       aria-label="更多启动方式"
-                      title="选择托管模型或单开当前阶段会话"
+                      title="托管设置与更多启动方式"
                       disabled={launchDisabled}
                     >
                       <ChevronDown className="size-3.5" aria-hidden="true" />
@@ -1328,18 +1351,31 @@ export function TaskDetailContent({
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-48 rounded-xl p-1.5" aria-label="特性启动方式">
                     <p className="px-2.5 py-1 text-[11px] font-medium text-muted-foreground">选择托管模型</p>
-                    {FEATURE_MODEL_OPTIONS.map(option => (
+                    {MANAGED_RUN_MODEL_OPTIONS.map(option => (
                       <button
                         key={option.value}
                         type="button"
                         disabled={launchDisabled}
                         className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
-                        onClick={() => startFeature({ mode: "manage", modelSelection: option.value })}
+                        aria-pressed={featureModel === option.value}
+                        onClick={() => {
+                          setFeatureModel(option.value)
+                          setFeatureStartMenuOpen(false)
+                        }}
                       >
-                        <span>{option.label}</span>
+                        <span>{option.name}</span>
+                        {featureModel === option.value && <Check className="size-3.5" aria-hidden="true" />}
                       </button>
                     ))}
                     <div className="my-1 border-t border-border" />
+                    <button
+                      type="button"
+                      disabled={launchDisabled}
+                      className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-muted disabled:opacity-50"
+                      onClick={openFeatureSettings}
+                    >
+                      托管设置…
+                    </button>
                     <button
                       type="button"
                       disabled={launchDisabled}
@@ -1350,6 +1386,39 @@ export function TaskDetailContent({
                     </button>
                   </PopoverContent>
                 </Popover>
+                {settingsWorkspace !== undefined && (
+                  <ManagedRunStartDialog
+                    sessions={featureSessions.map(session => ({
+                      threadId: session.threadId,
+                      title: session.title,
+                      workspacePath: session.workspacePath ?? "",
+                      lastActiveAt: session.updatedAt ? formatGmt8Timestamp(new Date(session.updatedAt)) : "",
+                      disabledReason: !session.workspacePath || session.phase === "unavailable" ? "会话不可用" : undefined
+                    }))}
+                    previousThreadId={managedRun?.currentThreadId}
+                    defaultWorkspacePath={settingsWorkspace}
+                    defaultUserMessage=""
+                    botSettings={{
+                      model: featureModel,
+                      threadId: featureTarget === NEW_FEATURE_SESSION_TARGET ? null : featureTarget,
+                      error
+                    }}
+                    updatingManagedRun={busy}
+                    onClose={() => setSettingsWorkspace(undefined)}
+                    onConfirm={async input => {
+                      const started = await startFeature({
+                        mode: "manage",
+                        threadId: input.existingThreadId,
+                        workspacePath: input.workspacePath,
+                        modelSelection: input.modelSelection,
+                        scheduledAt: input.scheduledAt,
+                        message: input.initialUserMessage
+                      })
+                      if (started) setFeatureModel(input.modelSelection)
+                      return started
+                    }}
+                  />
+                )}
               </div>
             )}
           </div>

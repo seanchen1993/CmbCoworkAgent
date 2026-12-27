@@ -6,7 +6,6 @@ import { canReadBotFeatures } from "./mock-runtime-policy"
 import { observeHarnessFeatureCatalogReads, onHarnessFeatureCatalogChange, type CatalogFeature } from "../harness-board/feature-catalog-lifecycle"
 import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
 import { botIdentifier } from "../../shared/bots/validation"
-import { getHarnessFeatureNameError } from "../../shared/harness-feature-name"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import {
   formatBotWorkFollowupClockHint,
@@ -2859,11 +2858,6 @@ export class LocalBotHost {
       if (current.defaultBotId !== config.defaultBotId) throw new BotError("CONFLICT", "项目负责 Bot 已更换，请重试")
       this.runtime.prepareProjectMainThread?.(this.getBot(current.defaultBotId), current, workspace)
     })
-  }
-
-  featureWorkId(projectId: unknown, slug: unknown) {
-    if (typeof slug !== "string" || getHarnessFeatureNameError(slug)) return null
-    return this.store.featureWorkId(botIdentifier(projectId), slug)
   }
 
   async syncProjectFeatures(projectId: string, features: readonly CatalogFeature[], isCurrent = () => true) {

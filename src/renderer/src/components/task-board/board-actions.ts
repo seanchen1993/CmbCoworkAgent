@@ -10,7 +10,6 @@ import type {
   BotWorkFeatureSnapshot,
   BotWorkQuestion
 } from "../../../../shared/bots/work"
-import type { ManagedRunModelSelection } from "../../../../shared/managed-run-model"
 import { botWorkTitle } from "../../../../shared/message-title"
 import type { UserInputResponse } from "@/types"
 import { boardStatusTargets, hasUnfinishedBoardExecution, isAgedChatWork } from "./board-format"
@@ -101,12 +100,6 @@ export const FEATURE_SESSION_PHASE_LABELS: Record<BotFeatureSession["phase"], st
   unavailable: "不可用",
   unknown: "状态暂不可用"
 }
-
-export const FEATURE_MODEL_OPTIONS: ReadonlyArray<{ value: ManagedRunModelSelection; label: string }> = [
-  { value: "default", label: "默认模型" },
-  { value: "ultra", label: "Pro 模型" },
-  { value: "idle-ultra", label: "闲时模型" }
-]
 
 const PRIORITY_FEATURE_SESSION_PHASES = new Set<BotFeatureSession["phase"]>([
   "running",

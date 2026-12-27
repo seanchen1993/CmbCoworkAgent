@@ -3,16 +3,15 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotWorkFeatureSnapshot } from "../../../../shared/bots/work"
-import { FeatureBotLinkButton } from "../harness-board/FeatureBotLinkButton"
-import { featureBoardTaskEntry, ProjectDetailTabs } from "../harness-board/ProjectDetailTabs"
+import { EMPTY_BOARD_PREFERENCES } from "./board-actions"
+import { ProjectDetailTabs } from "../harness-board/ProjectDetailTabs"
 import { ProjectTaskBoard } from "./ProjectTaskBoard"
 import { TaskCard } from "./TaskCard"
 import { TaskDetailDrawer } from "./TaskDetailDrawer"
 import { boardWork } from "./board-test-fixture"
 
 const data = vi.hoisted(() => ({
-  bound: true,
-  workId: "active-work" as string | null
+  bound: true
 }))
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 vi.mock("@radix-ui/react-dialog", async original => ({
@@ -25,47 +24,35 @@ vi.mock("../bots/use-bots", () => ({
 }))
 vi.mock("./use-task-board", async original => ({
   ...await original<typeof import("./use-task-board")>(),
-  useBoardRead: (_client: BotClient, _read: unknown, fallback: string) => ({
-    value: fallback.includes("特性卡") ? data.workId : undefined,
-    refresh: () => {}
-  }),
+  useBoardRead: () => ({ value: undefined, refresh: () => {} }),
   useTaskBoard: () => ({ detail: { value: undefined } }),
   useProjectBotConfig: () => ({ value: data.bound ? { defaultBotId: "bot-a" } : null }),
   useBoardSidebar: () => ({ value: undefined }),
   useHistoryProjectCount: () => undefined
 }))
 
-const client = { hostId: "local", board: { featureWorkId: vi.fn() } } as unknown as BotClient
+const client = { hostId: "local", board: {} } as unknown as BotClient
 const onOpenWorkThread = vi.fn()
 const noOp = () => {}
 afterEach(() => {
   data.bound = true
-  data.workId = "active-work"
   vi.unstubAllGlobals()
 })
 
 describe("M3 Feature 看板入口", () => {
-  it("项目看板不再提供手动导入，未关联的特性不显示建卡操作", () => {
+  it("项目看板不提供手动导入", () => {
     vi.stubGlobal("window", { api: { bots: client } })
     const board = renderToStaticMarkup(createElement(ProjectTaskBoard, {
       client, scope: "project", projectId: "p", onOpenWorkThread, onRequestBindBot: noOp
     }))
     expect(board).not.toContain("从 Feature 导入")
-    data.workId = null
-    expect(renderToStaticMarkup(createElement(FeatureBotLinkButton, {
-      projectId: "p", slug: "unlinked", onOpenBoardTask: noOp
-    }))).toBe("")
   })
 
-  it("F03 已关联的特性原位进入该项目的任务 Tab 并指定任务抽屉", () => {
-    vi.stubGlobal("window", { api: { bots: client } })
-    const button = renderToStaticMarkup(createElement(FeatureBotLinkButton, {
-      projectId: "p", slug: "linked", onOpenBoardTask: noOp
-    }))
-    expect(button).toContain("查看看板任务")
-    vi.unstubAllGlobals()
-    const initialBoard = featureBoardTaskEntry("p", "active-work")
-    expect(initialBoard).toMatchObject({ projectId: "p", tab: "tasks", preferences: { selectedWorkId: "active-work" } })
+  it("返回项目任务看板时恢复已选任务抽屉", () => {
+    const initialBoard = {
+      kind: "harness", projectId: "p", tab: "tasks",
+      preferences: { ...EMPTY_BOARD_PREFERENCES, selectedWorkId: "active-work" }
+    } as const
     const tabs = renderToStaticMarkup(createElement(ProjectDetailTabs, {
       client, projectId: "p", featureCount: 2, initialBoard, onOpenWork: noOp, onBindBot: noOp,
       children: null

@@ -86,7 +86,6 @@ const fixture = vi.hoisted(() => ({
   commentBoardWork: vi.fn(),
   controlFeatureWork: vi.fn(),
   listBoardWorkWakeups: vi.fn(),
-  featureWorkId: vi.fn(),
   getBoardWorkFeatureDetail: vi.fn(),
   saveBoardWorkWakeup: vi.fn(),
   deleteBoardWorkWakeup: vi.fn(),
@@ -313,17 +312,11 @@ it("routes task wakeup reads and writes only from the local desktop frame", () =
 it("exposes Feature board reads only to a local desktop frame", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
-  const requests = [
-    ["workId", fixture.featureWorkId, ["p", "f"]],
-    ["detail", fixture.getBoardWorkFeatureDetail, ["work"]],
-  ] as const
-  for (const [name, handler, args] of requests) {
-    const channel = `bots:board:features:${name}`
-    expect(() => register()(channel, "local", ...args)).toThrow("本机桌面")
-    expect(handler).not.toHaveBeenCalled()
-    call(channel, "local", ...args)
-    expect(handler).toHaveBeenCalledExactlyOnceWith(...args)
-  }
+  const channel = "bots:board:features:detail"
+  expect(() => register()(channel, "local", "work")).toThrow("本机桌面")
+  expect(fixture.getBoardWorkFeatureDetail).not.toHaveBeenCalled()
+  call(channel, "local", "work")
+  expect(fixture.getBoardWorkFeatureDetail).toHaveBeenCalledExactlyOnceWith("work")
 })
 
 it("validates board question identifiers and replies in the local desktop frame", () => {

@@ -182,8 +182,9 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     expect(todoHtml).toContain("发送消息并新建当前阶段会话")
     expect(todoHtml).toContain("开始托管")
     expect(todoHtml).toContain("默认模型")
-    expect(todoHtml).toContain("Pro 模型")
-    expect(todoHtml).toContain("闲时模型")
+    expect(todoHtml).toContain("码豆模型PRO")
+    expect(todoHtml).toContain("闲时模型 Ultra")
+    expect(todoHtml).toContain("托管设置…")
     expect(todoHtml).toContain("单开当前阶段会话")
 
     for (const boardStatus of ["todo", "done"] as const) {

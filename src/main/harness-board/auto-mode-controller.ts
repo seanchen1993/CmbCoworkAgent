@@ -582,7 +582,9 @@ async function inspectAndLaunch(
 
   const nextAction = toManagedRunSessionAction(feature.nextAction)
   if (initialUserMessage?.trim()) {
-    nextAction.userMessage = initialUserMessage.trim()
+    nextAction.userMessage = run.botOperationId
+      ? [nextAction.userMessage, initialUserMessage.trim()].join("\n\n")
+      : initialUserMessage.trim()
   }
   const workspacePath = decidedRun.workspacePath?.trim()
   if (!workspacePath) {

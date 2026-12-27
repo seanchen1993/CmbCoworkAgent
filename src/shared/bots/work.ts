@@ -352,12 +352,14 @@ export interface BotBoardWorkOperation {
   operationId: string
   expectedVersion: number
 }
-export type BotBoardFeatureStartOption = {
-  mode: "manage" | "session"
+interface BotBoardFeatureOptions {
+  workspacePath?: string
+  scheduledAt?: string
   threadId?: string
   modelSelection?: ManagedRunModelSelection
   message?: string
 }
+export type BotBoardFeatureStartOption = BotBoardFeatureOptions & { mode: "manage" | "session" }
 export type BotBoardStartWorkInput = BotBoardWorkOperation & {
   featureStart?: BotBoardFeatureStartOption
 }
@@ -368,11 +370,8 @@ export type BotBoardCommentInput = BotBoardWorkOperation & {
   /** Explicit review question. Older clients can still submit a revision via a comment. */
   questionOnly?: boolean
 }
-export type BotBoardControlFeatureInput = BotBoardWorkOperation & {
+export type BotBoardControlFeatureInput = BotBoardWorkOperation & BotBoardFeatureOptions & {
   action: "manage" | "session" | "stop" | "interrupt"
-  modelSelection?: ManagedRunModelSelection
-  threadId?: string
-  message?: string
 }
 export type BotBoardUpdateMetaInput = BotBoardWorkOperation & { meta: BotBoardWorkMeta }
 export type BotBoardRejectInput = BotBoardWorkOperation & { feedback: string }
@@ -455,7 +454,6 @@ export interface BotBoardClient {
   correctStatus(input: BotBoardCorrection): Promise<BotBoardWorkItem>
   markRead(workId: string, throughEventId: number): Promise<void>
   timeline(workId: string, beforeId?: number): Promise<BotBoardTimeline>
-  featureWorkId(projectId: string, slug: string): Promise<string | null>
   getFeatureDetail(workId: string): Promise<BotWorkFeatureSnapshot | null>
   listWakeups(workId: string): Promise<BotSchedule[]>
   saveWakeup(input: SaveBotWorkWakeupInput): Promise<BotSchedule>
