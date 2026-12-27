@@ -90,8 +90,9 @@ export const PrototypeLinks = defineComponent({
     const focus = (id: string) => adapter.importViewport.focus({ nodeIds: [id] })
     return () => {
       if (!bindings.value.length) return null
+      void adapter.view.showRulers
       const { zoom, panX, panY } = editor.state
-      const controls = h("div", { class: "prototype-controls" }, [
+      const controls = h("div", { class: "prototype-controls", "data-rulers-visible": adapter.view.showRulers ? "true" : "false" }, [
         h(
           "button",
           {

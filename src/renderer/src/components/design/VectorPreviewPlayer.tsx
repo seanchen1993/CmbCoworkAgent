@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type {
   CanvasInteractivePreviewArtifact,
   CanvasPreviewOverlayArtifact,
@@ -53,6 +53,15 @@ type RewrittenArtifact = {
   overlaysById: Record<string, CanvasPreviewOverlayArtifact>
 }
 
+type ScreenNavigationEntry = {
+  screenId: string
+  canvasPageId: string
+  title: string
+  width: number
+  height: number
+  order: number
+}
+
 export function VectorPreviewPlayer({
   sessionId,
   revision,
@@ -61,6 +70,7 @@ export function VectorPreviewPlayer({
   onClose
 }: VectorPreviewPlayerProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null)
+  const stageRef = useRef<HTMLDivElement>(null)
   const resourcesRef = useRef<DesignPreviewResources | null>(null)
   const pathsRef = useRef(new Map<string, string>())
   const resourceModeRef = useRef<boolean | undefined>(undefined)
@@ -275,7 +285,7 @@ export function VectorPreviewPlayer({
   }, [dataAssets, loadRoot, postCommand])
 
   useEffect(() => {
-    const element = iframeRef.current?.parentElement
+    const element = stageRef.current
     if (!element) return
     const update = () => setViewport({ width: element.clientWidth, height: element.clientHeight })
     update()
@@ -285,18 +295,36 @@ export function VectorPreviewPlayer({
   }, [srcDoc])
 
   const screensByPage = useMemo(() => {
-    const groups = new Map<string, CanvasPreviewScreenArtifact[]>()
-    for (const screen of artifact ? Object.values(artifact.screensById) : []) {
+    const groups = new Map<string, ScreenNavigationEntry[]>()
+    for (const screen of artifact?.manifest.screens ?? []) {
       const list = groups.get(screen.canvasPageId) ?? []
-      list.push(screen); groups.set(screen.canvasPageId, list)
+      list.push({
+        screenId: screen.id,
+        canvasPageId: screen.canvasPageId,
+        title: screen.title,
+        width: screen.width,
+        height: screen.height,
+        order: screen.order
+      })
+      groups.set(screen.canvasPageId, list)
     }
+    for (const list of groups.values()) list.sort((a, b) => a.order - b.order)
     return [...groups]
   }, [artifact])
-  const selected = artifact?.screensById[selectedScreenId ?? ""] ?? Object.values(artifact?.screensById ?? {})[0]
+  const selectedMeta = artifact?.manifest.screens.find((screen) => screen.id === selectedScreenId) ?? artifact?.manifest.screens[0]
+  const selected = artifact?.screensById[selectedMeta?.id ?? ""]
+  const screenWidth = selectedMeta?.width ?? selected?.width ?? 1
+  const screenHeight = selectedMeta?.height ?? selected?.height ?? 1
+  const deviceBezel = deviceFrame ? 12 : 1
+  const stagePadding = 48
+  const availableWidth = Math.max(1, viewport.width - stagePadding - deviceBezel * 2)
+  const availableHeight = Math.max(1, viewport.height - stagePadding - deviceBezel * 2)
   const scale = zoomMode === "100%" ? 1 : zoomMode === "fit-width"
-    ? Math.max(0.1, Math.min(2, (viewport.width - 32) / Math.max(1, selected?.width ?? 1)))
-    : Math.max(0.1, Math.min(2, Math.min((viewport.width - 32) / Math.max(1, selected?.width ?? 1), (viewport.height - 32) / Math.max(1, selected?.height ?? 1))))
+    ? Math.max(0.1, Math.min(2, availableWidth / Math.max(1, screenWidth)))
+    : Math.max(0.1, Math.min(2, Math.min(availableWidth / Math.max(1, screenWidth), availableHeight / Math.max(1, screenHeight))))
   const currentZoom = zoomMode === "100%" ? 1 : scale
+  const scaledWidth = Math.round(screenWidth * currentZoom)
+  const scaledHeight = Math.round(screenHeight * currentZoom)
 
   const selectScreen = (screenId: string) => {
     selectedRef.current = screenId
@@ -312,7 +340,11 @@ export function VectorPreviewPlayer({
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (target?.matches("input,textarea,select,[contenteditable=true]")) return
-      if (event.key === "Escape") { postCommand("back"); return }
+      if (event.key === "Escape") {
+        if (onClose) onClose()
+        else postCommand("back")
+        return
+      }
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
       const list = artifact?.manifest.screens ?? []
       const index = list.findIndex((item) => item.id === selectedScreenId)
@@ -321,7 +353,7 @@ export function VectorPreviewPlayer({
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [artifact, postCommand, selectedScreenId])
+  }, [artifact, onClose, postCommand, selectedScreenId])
 
   if (error && fallbackPreview) return <div className="design-vector-preview-fallback"><img src={fallbackPreview} alt="画布预览" /><span role="alert">交互预览失败，已显示静态预览</span></div>
   return <div className="design-vector-preview-player" data-testid="vector-preview-player">
@@ -329,23 +361,35 @@ export function VectorPreviewPlayer({
       <select aria-label="预览流程" value={flowId} onChange={(event) => { flowIdRef.current = event.target.value; setFlowId(event.target.value); postCommand("set-flow", { flowId: event.target.value }) }}>
         {(artifact?.manifest.flows ?? []).map((flow) => <option key={flow.id} value={flow.id}>{flow.name}</option>)}
       </select>
+      <div className="design-vector-preview-toolbar-spacer" />
       <button type="button" onClick={() => postCommand("back")}>后退</button>
       <button type="button" onClick={() => postCommand("reset")}>重置</button>
       <button type="button" aria-pressed={hotspots} onClick={() => { const value = !hotspots; setHotspots(value); postCommand("set-hotspots", { enabled: value }) }}>热点</button>
       <select aria-label="缩放" value={zoomMode} onChange={(event) => setZoomMode(event.target.value as ZoomMode)}>
         <option value="fit-screen">适应屏幕</option><option value="fit-width">适应宽度</option><option value="100%">100%</option>
       </select>
+      <output className="design-vector-preview-zoom-readout" aria-label="当前缩放">{Math.round(currentZoom * 100)}%</output>
       <button type="button" aria-pressed={deviceFrame} onClick={() => setDeviceFrame((value) => !value)}>设备框</button>
       <button type="button" onClick={() => setDiagnosticsOpen((value) => !value)}>诊断{artifact?.diagnostics.length ? ` (${artifact.diagnostics.length})` : ""}</button>
-      {onClose && <button type="button" onClick={onClose}>关闭预览</button>}
+      {onClose && <button className="design-vector-preview-primary" type="button" onClick={onClose}>退出预览</button>}
     </div>
     {revisionBanner && <div className="design-vector-preview-banner" role="status">画布已更新，当前页面与滚动位置已保留 <button type="button" onClick={() => setRevisionBanner(false)}>知道了</button></div>}
     <div className="design-vector-preview-pages" aria-label="画布页面导航">
-      {screensByPage.map(([pageId, items]) => <div key={pageId} className="design-vector-preview-page-group"><span>{artifact?.manifest.canvasPages.find((page) => page.id === pageId)?.name ?? pageId}</span>{items.map((screen) => <button key={screen.screenId} type="button" aria-current={screen.screenId === selectedScreenId} onClick={() => selectScreen(screen.screenId)}>{artifact?.manifest.screens.find((item) => item.id === screen.screenId)?.title ?? screen.screenId}</button>)}</div>)}
+      {screensByPage.map(([pageId, items]) => <div key={pageId} className="design-vector-preview-page-group"><span>{artifact?.manifest.canvasPages.find((page) => page.id === pageId)?.name ?? pageId}</span>{items.map((screen) => <button key={screen.screenId} type="button" aria-current={screen.screenId === selectedScreenId} onClick={() => selectScreen(screen.screenId)}>{screen.title || screen.screenId}</button>)}</div>)}
     </div>
-    <div className="design-vector-preview-stage">
+    <div ref={stageRef} className="design-vector-preview-stage">
       {pending && <div className="design-vector-preview-skeleton" role="status">正在编译预览…</div>}
-      {!pending && srcDoc && <iframe ref={iframeRef} title="矢量画板交互预览" sandbox={VECTOR_PREVIEW_IFRAME_SANDBOX} srcDoc={srcDoc} onLoad={() => { iframeMountedRef.current = true }} onError={() => setDataAssets(true)} style={{ width: `${Math.max(1, selected?.width ?? 1)}px`, height: `${Math.max(1, selected?.height ?? 1)}px`, transform: `scale(${currentZoom})`, transformOrigin: "center center", border: deviceFrame ? "12px solid #202124" : "1px solid var(--border)", borderRadius: deviceFrame ? 24 : 4 }} />}
+      {!pending && srcDoc && <div
+        className="design-vector-preview-artboard-shell"
+        data-device-frame={deviceFrame}
+        style={{
+          width: `${scaledWidth + deviceBezel * 2}px`,
+          height: `${scaledHeight + deviceBezel * 2}px`,
+          "--design-preview-bezel": `${deviceBezel}px`
+        } as CSSProperties}
+      >
+        <iframe ref={iframeRef} title="矢量画板交互预览" sandbox={VECTOR_PREVIEW_IFRAME_SANDBOX} srcDoc={srcDoc} onLoad={() => { iframeMountedRef.current = true }} onError={() => setDataAssets(true)} style={{ width: `${Math.max(1, screenWidth)}px`, height: `${Math.max(1, screenHeight)}px`, transform: `scale(${currentZoom})`, transformOrigin: "top left" }} />
+      </div>}
       {error && <div className="design-vector-preview-error" role="alert">{error}<button type="button" onClick={() => setDataAssets(true)}>改用内联资源重试</button></div>}
     </div>
     {diagnosticsOpen && <aside className="design-vector-preview-diagnostics" aria-label="预览诊断">{(artifact?.diagnostics ?? []).map((item, index) => <div key={`${item.code}-${index}`}><strong>{item.code}</strong> {item.message}</div>)}</aside>}

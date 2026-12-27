@@ -622,7 +622,7 @@ export interface DesignApprovalCommand {
 
 /** Older session-only clients can omit group support. The desktop bridge requires both APIs. */
 export interface DesignSessionApi extends Partial<DesignGroupApi> {
-  goalControl?: (sessionId: string, message: string) => Promise<import("./design-goal").DesignGoalControlResult>
+  goalControl?: (sessionId: string, message: string, options?: { modelId?: string }) => Promise<import("./design-goal").DesignGoalControlResult>
   getGoalState?: (sessionId: string) => Promise<DesignGoalProjection>
   getGoalEvents?: (sessionId: string, limit?: number) => Promise<DesignGoalEvent[]>
   openCommitReview?: (request: {
@@ -681,6 +681,7 @@ export interface DesignSessionApi extends Partial<DesignGroupApi> {
   delete: (id: string) => Promise<void>
   markRead: (id: string, seq: number) => Promise<void>
   onChange: (listener: (change: DesignSessionChange) => void) => () => void
+  onCanvasPreviewMode?: (listener: (event: { sessionId: string; mode: "preview" | "editor" }) => void) => () => void
 }
 export const DESIGN_UI_FIELDS = [
   "canvasViewport",

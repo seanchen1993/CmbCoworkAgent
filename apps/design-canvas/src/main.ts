@@ -188,7 +188,10 @@ async function mount() {
                     sidebars,
                     toggleSidebar,
                     onInsertChart: (type) => insertChartInEditor(adapter.editor, adapter.runEdit, type)
-                    ,onPlayMode: () => adapter.startPlayMode([...adapter.editor.state.selectedIds][0])
+                    ,onPlayMode: () => {
+                      if (managed?.requestPreviewMode) managed.requestPreviewMode("preview")
+                      else adapter.startPlayMode([...adapter.editor.state.selectedIds][0])
+                    }
                     ,onTogglePanel: (panel) => {
                       drawers[panel] = !drawers[panel]
                       for (const key of Object.keys(drawers) as (keyof typeof drawers)[]) if (key !== panel) drawers[key] = false

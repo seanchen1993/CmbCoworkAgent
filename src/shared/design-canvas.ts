@@ -435,6 +435,7 @@ export interface CanvasEditorReadyPayload {
 
 export interface DesignCanvasBridge {
   change(payload: CanvasEditorChange & { editorEpoch: string }): void
+  requestPreviewMode?(mode: "preview" | "editor"): void
   requestFonts(editorEpoch: string, family?: string, style?: string): Promise<CanvasFontResult>
   ready(payload: CanvasEditorReadyPayload): void
   onCommand(listener: (request: CanvasCommandRequest) => void): () => void

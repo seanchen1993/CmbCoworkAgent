@@ -84,6 +84,10 @@ let pluginIncarnation = 0
 
 const bridge: DesignCanvasBridge = {
   change: (payload) => ipcRenderer.send(DESIGN_CANVAS_CHANNELS.change, normalizeChange(payload)),
+  requestPreviewMode: (mode) => {
+    if (mode !== "preview" && mode !== "editor") return
+    ipcRenderer.send(DESIGN_CANVAS_CHANNELS.requestPreviewMode, { editorEpoch: canvasEpoch, mode })
+  },
   requestFonts: (editorEpoch, family, style) =>
     new Promise<CanvasFontResult>((resolve) => {
       const requestId = globalThis.crypto.randomUUID()

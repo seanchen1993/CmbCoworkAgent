@@ -101,6 +101,16 @@ export const CanvasToolbar = defineComponent({
     const selectionLocked = () => selectedNodes().some((node) => adapter.isLayerLocked(node.id))
     const runCommand = (id: CanvasCommandId) => runCanvasCommand(adapter, id, runOpenPencilCommand)
     const closeMenu = () => { openMenu.value = null }
+    const closeDetailsMenus = (except?: Element) => {
+      document.querySelectorAll<HTMLDetailsElement>("details.pixso-toolbar-more[open], details.canvas-plugin-toolbar-menu[open]")
+        .forEach((details) => {
+          if (!except || !details.contains(except)) details.removeAttribute("open")
+        })
+    }
+    const closeAllMenus = () => {
+      closeMenu()
+      closeDetailsMenus()
+    }
     const toggleMenu = (id: PixsoToolbarMenuId, event: MouseEvent) => {
       if (openMenu.value === id) {
         closeMenu()
@@ -218,26 +228,37 @@ export const CanvasToolbar = defineComponent({
     const onOutsidePointer = (event: PointerEvent) => {
       const target = event.target
       if (!(target instanceof Element)) return
-      if (!target.closest(".pixso-split-tool, .pixso-toolbar-menu")) closeMenu()
+      if (target.closest(".pixso-split-tool, .pixso-toolbar-menu, .pixso-toolbar-more, .canvas-plugin-toolbar-menu")) {
+        closeDetailsMenus(target)
+      } else {
+        closeAllMenus()
+      }
     }
-    const onWindowKeydown = (event: KeyboardEvent) => { if (event.key === "Escape") closeMenu() }
+    const onWindowClick = (event: MouseEvent) => {
+      const target = event.target
+      if (target instanceof Element && target.closest(".pixso-toolbar-more .pixso-toolbar-menu-item, .canvas-plugin-toolbar-menu .pixso-toolbar-menu-item"))
+        closeDetailsMenus()
+    }
+    const onWindowKeydown = (event: KeyboardEvent) => { if (event.key === "Escape") closeAllMenus() }
     onMounted(() => {
       const bridge = window.designCanvasBridge
       const stopPluginState = bridge?.onPluginState?.(applyPluginState)
       void bridge?.listPlugins?.().then((items) => items.forEach((plugin) => applyPluginState({ plugin }))).catch(() => undefined)
       window.addEventListener("pointerdown", onOutsidePointer, true)
+      window.addEventListener("click", onWindowClick, true)
       window.addEventListener("keydown", onWindowKeydown, true)
-      window.addEventListener("blur", closeMenu)
-      window.addEventListener("resize", closeMenu)
-      window.addEventListener("scroll", closeMenu, true)
+      window.addEventListener("blur", closeAllMenus)
+      window.addEventListener("resize", closeAllMenus)
+      window.addEventListener("scroll", closeAllMenus, true)
       onScopeDispose(() => stopPluginState?.())
     })
     onScopeDispose(() => {
       window.removeEventListener("pointerdown", onOutsidePointer, true)
+      window.removeEventListener("click", onWindowClick, true)
       window.removeEventListener("keydown", onWindowKeydown, true)
-      window.removeEventListener("blur", closeMenu)
-      window.removeEventListener("resize", closeMenu)
-      window.removeEventListener("scroll", closeMenu, true)
+      window.removeEventListener("blur", closeAllMenus)
+      window.removeEventListener("resize", closeAllMenus)
+      window.removeEventListener("scroll", closeAllMenus, true)
     })
 
     const sidebarToggle = (side: Sidebar, name: string, icon: "panelLeft" | "panelRight") => {
@@ -261,6 +282,52 @@ export const CanvasToolbar = defineComponent({
       onClick,
       ...options
     }, [h(CanvasIcon, { name: icon, size: 18, strokeWidth: 1.4 })])
+    const secondaryPanelButton = (label: string, panel: "designSystem" | "export" | "slices") =>
+      props.onTogglePanel
+        ? h("button", {
+            type: "button",
+            class: ["pixso-tool-button", "pixso-text-button", "pixso-toolbar-secondary"],
+            title: label,
+            "aria-label": label,
+            onClick: () => props.onTogglePanel?.(panel)
+          }, label)
+        : null
+    const morePanelButton = (label: string, panel: "designSystem" | "export" | "slices") =>
+      props.onTogglePanel
+        ? h("button", {
+            type: "button",
+            class: "pixso-toolbar-menu-item",
+            onClick: () => props.onTogglePanel?.(panel)
+          }, label)
+        : null
+    const pluginButtons = (className: string) => [...pluginStates.values()].flatMap((plugin) =>
+      plugin.buttons.map((button) => h("button", {
+        type: "button",
+        class: className,
+        title: `${plugin.name} · ${button.name}`,
+        "aria-label": `${plugin.name} · ${button.name}`,
+        onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id)
+      }, button.name))
+    )
+    const toolbarMoreMenu = () => h("details", { class: "pixso-toolbar-more" }, [
+      h("summary", {
+        class: ["pixso-tool-button", "pixso-text-button"],
+        title: "更多工具",
+        "aria-label": "更多工具"
+      }, "更多"),
+      h("div", { class: "pixso-toolbar-menu pixso-toolbar-more-menu", role: "menu" }, [
+        morePanelButton("令牌", "designSystem"),
+        morePanelButton("导出", "export"),
+        morePanelButton("切片", "slices"),
+        ...[...pluginStates.values()].flatMap((plugin) => plugin.buttons.map((button) => h("button", {
+          type: "button",
+          class: "pixso-toolbar-menu-item",
+          title: `${plugin.name} · ${button.name}`,
+          "aria-label": `${plugin.name} · ${button.name}`,
+          onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id)
+        }, button.name)))
+      ])
+    ])
     const splitTool = (id: PixsoToolbarMenuId, main: { tool?: Tool; icon: CanvasIconName; label: string; dataTool?: Tool; disabled?: boolean; onClick: (event: MouseEvent) => void }, chevronLabel: string) => {
       const expanded = openMenu.value === id
       return h("div", { class: ["pixso-split-tool", expanded && "is-open"], role: "group" }, [
@@ -386,7 +453,7 @@ export const CanvasToolbar = defineComponent({
           h("div", { class: "pixso-toolbar-utility", role: "group", "aria-label": "视图和编辑历史" }, [
             h(ViewMenu, { adapter }),
             h("details", { class: "canvas-plugin-toolbar-menu" }, [
-              h("summary", { class: "pixso-tool-button", title: "画板插件", "aria-label": "画板插件" }, "插件"),
+              h("summary", { class: ["pixso-tool-button", "pixso-text-button"], title: "画板插件", "aria-label": "画板插件" }, "插件"),
               h("div", { class: "pixso-toolbar-menu canvas-plugin-toolbar-dropdown", role: "menu" }, [
                 ...[...pluginStates.values()].filter((plugin) => ["running", "installed_enabled", "dev_linked", "crashed"].includes(plugin.status)).flatMap((plugin) => [
                   h("div", { class: "canvas-plugin-toolbar-row", key: plugin.id }, [
@@ -402,13 +469,14 @@ export const CanvasToolbar = defineComponent({
                 h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.openPluginManager?.() }, "打开插件管理")
               ])
             ]),
-            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "组件", "aria-label": "组件", onClick: () => props.onTogglePanel?.("components") }, "组件") : null,
-            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "设计系统", "aria-label": "设计系统", onClick: () => props.onTogglePanel?.("designSystem") }, "令牌") : null,
-            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "导出", "aria-label": "导出", onClick: () => props.onTogglePanel?.("export") }, "导出") : null,
-            props.onTogglePanel ? h("button", { type: "button", class: "pixso-tool-button", title: "切片", "aria-label": "切片", onClick: () => props.onTogglePanel?.("slices") }, "切片") : null,
-            ...[...pluginStates.values()].flatMap((plugin) => plugin.buttons.map((button) => h("button", { type: "button", class: "pixso-tool-button", title: `${plugin.name} · ${button.name}`, "aria-label": `${plugin.name} · ${button.name}`, onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id) }, button.name))),
-            props.onPlayMode ? h("button", { type: "button", class: "pixso-tool-button", title: "播放原型", "aria-label": "播放原型", onClick: props.onPlayMode }, "播放") : null,
-            (() => { const textNode = selectedNodes().find((node) => node.type === "TEXT"); return textNode ? h("button", { type: "button", class: "pixso-tool-button", title: "文字转轮廓", "aria-label": "文字转轮廓", onClick: () => adapter.convertTextToOutline(textNode.id) }, "轮廓") : null })(),
+            props.onTogglePanel ? h("button", { type: "button", class: ["pixso-tool-button", "pixso-text-button"], title: "组件", "aria-label": "组件", onClick: () => props.onTogglePanel?.("components") }, "组件") : null,
+            secondaryPanelButton("令牌", "designSystem"),
+            secondaryPanelButton("导出", "export"),
+            secondaryPanelButton("切片", "slices"),
+            ...pluginButtons("pixso-tool-button pixso-text-button pixso-toolbar-secondary"),
+            toolbarMoreMenu(),
+            props.onPlayMode ? h("button", { type: "button", class: ["pixso-tool-button", "pixso-text-button"], title: "播放原型", "aria-label": "播放原型", onClick: props.onPlayMode }, "播放") : null,
+            (() => { const textNode = selectedNodes().find((node) => node.type === "TEXT"); return textNode ? h("button", { type: "button", class: ["pixso-tool-button", "pixso-text-button"], title: "文字转轮廓", "aria-label": "文字转轮廓", onClick: () => adapter.convertTextToOutline(textNode.id) }, "轮廓") : null })(),
             iconButton("undo", commandLabel("edit.undo"), () => runCommand("edit.undo"), { disabled: !commandEnabled(adapter, "edit.undo") }),
             iconButton("redo", commandLabel("edit.redo"), () => runCommand("edit.redo"), { disabled: !commandEnabled(adapter, "edit.redo") }),
             h("div", { class: ["pixso-zoom-tool", zoomExpanded && "is-open"] }, [

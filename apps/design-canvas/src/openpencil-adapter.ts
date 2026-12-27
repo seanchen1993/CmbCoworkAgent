@@ -47,11 +47,28 @@ import { parsePrototypeData, writePrototypeData, type PrototypeDataV1 } from "./
 import { parseSliceRegions, writeSliceRegions, type SliceRegion } from "./components/SliceTool"
 import { reverseVectorNetwork, setSelectedVertexMirroring, setVectorPathClosed, updateVectorRegionFill } from "./components/VectorEditPanel"
 import { canConvertTextToOutline, outlineConversionPatch, validateOutlineNetwork } from "./components/TextOutlineCommand"
+import { resolvePlayStartNodeId, resolvePlayTargetNodeId, restorePlayModeState, type PlayModeSavedState } from "./play-mode-state"
 import { textNodeToOutlinePath } from "../node_modules/@open-pencil/core/dist/canvas/text/outlines/glyphs.js"
 import { pathToNetwork } from "../node_modules/@open-pencil/core/dist/canvas/paths/network.js"
 export { prepareOfflineFonts as prepareCanvasEngine } from "./offline-fonts"
 
 const MAX_FIG_BYTES = 32 * 1024 * 1024
+
+export { resolvePlayStartNodeId, resolvePlayTargetNodeId, restorePlayModeState } from "./play-mode-state"
+export type { PlayModeSavedState } from "./play-mode-state"
+
+function focusPlayNode(editor: ReturnType<typeof createEditor>, nodeId: string) {
+  const node = editor.graph.getNode(nodeId)
+  if (!node || node.type === "CANVAS") {
+    editor.zoomToFit()
+    return
+  }
+  const bounds = getAxisAlignedWorldBounds(node, editor.graph)
+  if ([bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) && bounds.width > 0 && bounds.height > 0)
+    editor.zoomToBounds(bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height, {
+      insets: { left: 36, top: 36, right: 36, bottom: 36 }
+    })
+}
 
 function solid(value: unknown) {
   if (typeof value !== "string" || !/^#[0-9a-f]{6}$/i.test(value)) throw new Error("无效颜色")
@@ -727,7 +744,9 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     showOutline: false,
     guidesLocked: false,
     measurementMode: String((editor.state as { measurementMode?: unknown }).measurementMode ?? "off"),
-    playMode: false
+    playMode: false,
+    playNodeId: undefined as string | undefined,
+    playSavedState: undefined as PlayModeSavedState | undefined
   })
   const diagnostics = reactive<CanvasDiagnosticsState>({ items: [], source: "scene", truncated: false })
   const refreshViewSettings = () => {
@@ -1201,19 +1220,67 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     return true
   })
   const startPlayMode = (nodeId?: string) => {
-    void nodeId
+    if (view.playMode) {
+      if (nodeId) navigatePlayMode(nodeId)
+      return
+    }
+    const playNodeId = resolvePlayStartNodeId(
+      editor.graph,
+      editor.state.currentPageId,
+      nodeId,
+      [...editor.state.selectedIds]
+    )
+    view.playSavedState = {
+      tool: editor.state.activeTool,
+      selection: [...editor.state.selectedIds],
+      panX: editor.state.panX,
+      panY: editor.state.panY,
+      zoom: editor.state.zoom,
+      currentPageId: editor.state.currentPageId
+    }
+    const playPageId = editor.graph.pageOf(playNodeId)
+    if (playPageId && playPageId !== editor.state.currentPageId) {
+      editor.state.currentPageId = playPageId
+      editor.requestRender()
+    }
     editor.startPlay()
     view.playMode = true
+    view.playNodeId = playNodeId
+    editor.select(playNodeId === editor.state.currentPageId ? [] : [playNodeId])
+    focusPlayNode(editor, playNodeId)
     ui.version++
   }
   const stopPlayMode = () => {
+    const saved = view.playSavedState
     editor.stopPlay()
+    if (saved) {
+      if (editor.state.currentPageId !== saved.currentPageId) {
+        editor.state.currentPageId = saved.currentPageId
+        editor.requestRender()
+      }
+      restorePlayModeState(editor, saved)
+    }
     view.playMode = false
+    view.playNodeId = undefined
+    view.playSavedState = undefined
     ui.version++
   }
   const navigatePlayMode = (nodeId: string) => {
-    if (editor.graph.getNode(nodeId)) editor.select([nodeId])
+    if (!view.playMode) return
+    const resolved = resolvePlayTargetNodeId(editor.graph, nodeId, editor.state.currentPageId)
+    if (!resolved) return
+    view.playNodeId = resolved
+    editor.select([resolved])
+    focusPlayNode(editor, resolved)
+    ui.version++
   }
+  const onPlayEscape = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && view.playMode) {
+      event.preventDefault()
+      stopPlayMode()
+    }
+  }
+  if (typeof window !== "undefined") window.addEventListener("keydown", onPlayEscape, true)
   const createComponent = () => componentAction("创建组件", () => editor.createComponentFromSelection())
   const createComponentSet = () => componentAction("创建组件集", () => editor.createComponentSetFromComponents())
   const createInstance = (componentId: string, x?: number, y?: number, parentId?: string) => componentAction("创建实例", () => editor.createInstanceFromComponent(componentId, x, y, parentId))
@@ -1704,6 +1771,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     execute,
     dispose() {
       disposed = true
+      if (typeof window !== "undefined") window.removeEventListener("keydown", onPlayEscape, true)
       pluginRequestHandler = undefined
       pluginIncarnationHandler = undefined
       importViewport.cancel()

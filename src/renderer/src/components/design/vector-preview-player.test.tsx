@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { buildVectorPreviewCsp, replaceAssetPaths, VECTOR_PREVIEW_IFRAME_SANDBOX } from "../../lib/vector-preview-document"
 
 describe("VectorPreviewPlayer document contracts", () => {
+  const source = readFileSync(resolve(process.cwd(), "src/renderer/src/components/design/VectorPreviewPlayer.tsx"), "utf8")
+  const chrome = readFileSync(resolve(process.cwd(), "src/renderer/src/components/design/design-chrome.css"), "utf8")
   it("rewrites image and font paths in every fragment using one resource map", () => {
     const paths = new Map([
       ["preview-assets/images/logo.png", "blob:image-logo"],
@@ -38,5 +42,16 @@ describe("VectorPreviewPlayer document contracts", () => {
     expect(fragment).not.toContain("preview-assets/images/a.png")
     expect("__design_prototype_request_root").toContain("request_root")
     expect("__design_prototype_update_artifact").toContain("update_artifact")
+  })
+
+  it("keeps the preview viewport bounded and scales an explicit artboard shell", () => {
+    expect(source).toContain("ref={stageRef}")
+    expect(source).toContain("artifact?.manifest.screens")
+    expect(source).toContain("scaledWidth + deviceBezel * 2")
+    expect(source).toContain('transformOrigin: "top left"')
+    expect(chrome).toContain(".design-vector-preview-stage")
+    expect(chrome).toContain("flex: 1 1 0")
+    expect(chrome).toContain("overflow: auto")
+    expect(chrome).toContain("margin: auto")
   })
 })

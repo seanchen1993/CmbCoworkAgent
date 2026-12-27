@@ -130,9 +130,9 @@ export class DesignSessionClient {
     return this.api.cancelGate({ sessionId, stage })
   }
 
-  goalControl(sessionId: string, message: string): Promise<DesignGoalControlResult> {
+  goalControl(sessionId: string, message: string, options?: { modelId?: string }): Promise<DesignGoalControlResult> {
     if (!this.api.goalControl) return Promise.reject(new Error("当前应用不支持 Design Goal"))
-    return this.api.goalControl(sessionId, message)
+    return this.api.goalControl(sessionId, message, options)
   }
 
   getGoalState(sessionId: string): Promise<DesignGoalProjection> {

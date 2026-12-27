@@ -150,7 +150,12 @@ export class DesignCanvasController {
       read?: (id: string) => CanvasViewportState | undefined
     },
     private readonly execution = false,
-    private readonly onUserMutation?: (sessionId: string, revision: number) => void
+    private readonly onUserMutation?: (sessionId: string, revision: number) => void,
+    private readonly onPreviewModeRequest?: (
+      sessionId: string,
+      mode: "preview" | "editor",
+      window: BrowserWindow
+    ) => void
   ) {}
 
   private duringTransition<T>(task: () => Promise<T>) {
@@ -224,7 +229,8 @@ export class DesignCanvasController {
       bounds: lease.bounds,
       theme: lease.theme,
       onChange: (change) => this.onChange(lease, change),
-      onClosed: () => this.recover(lease)
+      onClosed: () => this.recover(lease),
+      onRequestPreviewMode: (mode) => this.onPreviewModeRequest?.(lease.sessionId, mode, lease.window)
     })
     const viewport = lease.lastViewport ?? this.viewState?.read?.(lease.sessionId)
     const head = await this.load(lease, {
@@ -1139,11 +1145,16 @@ export function registerDesignCanvasHandlers(options: {
   copyStagedEntry?: DesignPackageService["copyStagedEntry"]
   readHtmlSession?: (source: HtmlSessionSource) => DesignSessionSnapshot
   onUserMutation?: (sessionId: string, revision: number) => void
+  onPreviewModeRequest?: (
+    sessionId: string,
+    mode: "preview" | "editor",
+    window: BrowserWindow
+  ) => void
 }) {
   const controller = new DesignCanvasController(options.documents, options.host, {
     patch: options.patchViewport,
     read: options.readViewport
-  }, false, options.onUserMutation)
+  }, false, options.onUserMutation, options.onPreviewModeRequest)
   const emitCanvasImportFacts = (
     sessionIds: readonly string[],
     request: { jobId: string; commandId: string },

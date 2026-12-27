@@ -19,6 +19,7 @@ import {
   readPrototypeView,
   screenId,
   type PrototypeAction,
+  type PrototypeEvent,
   type PrototypeFlow,
   type PrototypeManifest,
   type PrototypeOverlay,
@@ -94,6 +95,9 @@ function overlayKind(value: unknown): PrototypeOverlay["kind"] | undefined {
 }
 
 function annotate(node: DesignNode, graph: SceneGraph): void {
+  // Text layers are projected as elements whose child is a text node. Annotating
+  // the wrapper keeps set-text and state bindings addressable without mutating
+  // the text node itself.
   if (node.type === "text") return
   const source = node.sourceSceneNode
   if (source?.id) {
@@ -102,6 +106,12 @@ function annotate(node: DesignNode, graph: SceneGraph): void {
     if (view?.fixed) node.attrs["data-prototype-fixed"] = "true"
   }
   for (const child of node.children) annotate(child, graph)
+}
+
+function prototypeEvent(value: unknown, nodeId: string, diagnostics: CanvasDiagnostic[]): PrototypeEvent | undefined {
+  if (value === "click" || value === "pointerdown" || value === "hover" || value === "focus" || value === "keydown" || value === "change") return value
+  diagnostics.push(diagnostic("prototype-unknown-event", `未识别的原型事件，已跳过：${String(value)}`, nodeId))
+  return undefined
 }
 
 function sanitizeHtml(html: string): string {
@@ -261,7 +271,12 @@ function buildManifest(graph: SceneGraph, revision: number): PrototypeManifest {
     if (!sourceFrame || (!screenByNode.has(sourceFrame.id) && !overlayByNode.has(sourceFrame.id))) continue
     const modern = readPrototypeMetadata<{ version?: number; triggers?: unknown[] }>(node, PROTOTYPE_INTERACTION_KEY)
     const legacy = readLegacyPrototypeData(node)
-    const values = Array.isArray(modern?.triggers) ? modern.triggers : legacy.interactions.map((item) => ({ id: item.id, sourceNodeId: node.id, event: item.trigger === "ON_HOVER" ? "hover" : "click", actions: [oldActionToModern(item)] }))
+    const values = Array.isArray(modern?.triggers) ? modern.triggers : legacy.interactions.map((item) => ({
+      id: item.id,
+      sourceNodeId: node.id,
+      event: item.trigger === "ON_HOVER" ? "hover" : item.trigger === "ON_PRESS" ? "pointerdown" : "click",
+      actions: [oldActionToModern(item)]
+    }))
     for (const value of values) {
       if (!value || typeof value !== "object") continue
       const item = value as Record<string, unknown>
@@ -279,7 +294,16 @@ function buildManifest(graph: SceneGraph, revision: number): PrototypeManifest {
         }
         return action
       })
-      triggers.push({ id: typeof item.id === "string" ? item.id : `trigger-${node.id}-${triggers.length}`, sourceNodeId: node.id, event: item.event === "hover" ? "hover" : item.event === "focus" ? "focus" : "click", ...(item.condition && typeof item.condition === "object" ? { condition: item.condition as PrototypeTrigger["condition"] } : {}), actions: resolved })
+      const event = prototypeEvent(item.event, node.id, diagnostics)
+      if (!event) continue
+      triggers.push({
+        id: typeof item.id === "string" ? item.id : `trigger-${node.id}-${triggers.length}`,
+        sourceNodeId: typeof item.sourceNodeId === "string" ? item.sourceNodeId : node.id,
+        event,
+        ...(typeof item.key === "string" && item.key ? { key: item.key } : {}),
+        ...(item.condition && typeof item.condition === "object" ? { condition: item.condition as PrototypeTrigger["condition"] } : {}),
+        actions: resolved
+      })
     }
   }
   const incoming = new Set<string>()
@@ -303,6 +327,7 @@ export async function compilePrototypePreview(request: CanvasInteractivePreviewR
   const revision = loaded.revision
   const diagnostics: CanvasDiagnostic[] = [...loaded.diagnostics]
   const manifest = buildManifest(graph, revision)
+  diagnostics.push(...manifest.diagnostics)
   const accumulator: AssetAccumulator = { assets: [], byHash: new Map() }
   const screensById: Record<string, CanvasPreviewScreenArtifact> = Object.create(null)
   const overlaysById: Record<string, CanvasPreviewOverlayArtifact> = Object.create(null)
@@ -339,7 +364,7 @@ export async function compilePrototypePreview(request: CanvasInteractivePreviewR
     overlayDocs.push(result.document)
     overlaysById[overlay.id] = { overlayId: overlay.id, html: result.html, width: asNumber(graph.getNode(overlay.nodeId)?.width, 1), height: asNumber(graph.getNode(overlay.nodeId)?.height, 1), assetIds: result.assets, diagnostics: [] }
   }
-  let shellCss = "*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:system-ui,sans-serif;background:transparent}"
+  let shellCss = "*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:system-ui,sans-serif;background:transparent}.prototype-hotspots [data-prototype-interactive=\"true\"]{outline:2px solid currentColor;outline-offset:2px;cursor:pointer}"
   if (screenDocs.length || overlayDocs.length) {
     const token = await tokenStylesheet(graph, { format: "css" })
     shellCss += token.css

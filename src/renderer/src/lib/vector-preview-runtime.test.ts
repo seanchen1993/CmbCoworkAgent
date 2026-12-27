@@ -32,19 +32,23 @@ const manifest = {
     { id: "screen-state", sourceNodeId: "screen-state", event: "click", actions: [{ type: "set-state", stateKey: "tier-screen", value: "screen", scope: "screen" }] },
     { id: "flow-state", sourceNodeId: "flow-state", event: "click", actions: [{ type: "set-state", stateKey: "tier-flow", value: "flow", scope: "flow" }] },
     { id: "global-state", sourceNodeId: "global-state", event: "click", actions: [{ type: "set-state", stateKey: "tier-global", value: "global", scope: "global" }] },
-    { id: "repeat", sourceNodeId: "repeat", event: "click", actions: [{ type: "set-state", stateKey: "repeat", value: true }] }
+    { id: "repeat", sourceNodeId: "repeat", event: "click", actions: [{ type: "set-state", stateKey: "repeat", value: true }] },
+    { id: "press-state", sourceNodeId: "press-control", event: "pointerdown", actions: [{ type: "set-state", stateKey: "pressed", value: "yes" }] },
+    { id: "change-state", sourceNodeId: "query", event: "change", actions: [{ type: "set-state", stateKey: "query-value", value: "typed" }] }
   ],
   stateBindings: [
     { stateKey: "choice", nodeId: "choice-state", property: "text" },
     { stateKey: "tier-screen", nodeId: "screen-tier-state", property: "text", scope: "screen" },
     { stateKey: "tier-flow", nodeId: "flow-tier-state", property: "text", scope: "flow" },
-    { stateKey: "tier-global", nodeId: "global-tier-state", property: "text", scope: "global" }
+    { stateKey: "tier-global", nodeId: "global-tier-state", property: "text", scope: "global" },
+    { stateKey: "pressed", nodeId: "pointer-state", property: "text" },
+    { stateKey: "query-value", nodeId: "query-state", property: "text" }
   ],
   diagnostics: []
 } as const
 
 const screens = {
-  "desktop:home": { screenId: "desktop:home", canvasPageId: "desktop", nodeId: "home", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="home"><button data-design-node="go">详情</button><button data-design-node="mobile">移动页</button><button data-design-node="open">弹窗</button><button data-design-node="dropdown" style="position:fixed;left:10px;bottom:0">菜单</button><button data-design-node="screen-state">屏幕状态</button><button data-design-node="flow-state">流程状态</button><button data-design-node="global-state">全局状态</button><button data-design-node="repeat">重复</button><span data-design-node="choice-state"></span><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span><a data-design-node="external" href="https://example.com">外链</a><form data-design-node="form"><input name="q"/><button type="submit">提交</button></form><div style="height:1200px">长页面</div></div>` },
+  "desktop:home": { screenId: "desktop:home", canvasPageId: "desktop", nodeId: "home", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="home"><button data-design-node="go">详情</button><button data-design-node="mobile">移动页</button><button data-design-node="open">弹窗</button><button data-design-node="dropdown" style="position:fixed;left:10px;bottom:0">菜单</button><button data-design-node="screen-state">屏幕状态</button><button data-design-node="flow-state">流程状态</button><button data-design-node="global-state">全局状态</button><button data-design-node="repeat">重复</button><button data-design-node="press-control">按下</button><span data-design-node="pointer-state"></span><span data-design-node="choice-state"></span><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span><span data-design-node="query-state"></span><a data-design-node="external" href="https://example.com">外链</a><form data-design-node="form"><input data-design-node="query" name="q"/><button type="submit">提交</button></form><div style="height:1200px">长页面</div></div>` },
   "desktop:detail": { screenId: "desktop:detail", canvasPageId: "desktop", nodeId: "detail", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="detail"><button data-design-node="back-home">首页</button><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span></div>` },
   "mobile:home": { screenId: "mobile:home", canvasPageId: "mobile", nodeId: "mobile-home", width: 390, height: 844, assetIds: [], diagnostics: [], html: `<div data-design-node="mobile-home">移动页面</div>` }
 }
@@ -182,5 +186,20 @@ describe("vector preview runtime behavior", () => {
     await fixture.page.locator('[data-design-node="detail"]').waitFor({ state: "attached" })
     expect(await fixture.page.locator('[data-design-node="global-tier-state"]').textContent()).toBe("global")
     expect(await fixture.page.locator('[data-design-node="flow-tier-state"]').textContent()).toBe("flow-unset")
+  })
+
+  it("restores native control state, pointerdown triggers and hotspot markers", async () => {
+    if (!fixture.page) return
+    await mount(fixture.page)
+    const press = fixture.page.locator('[data-design-node="press-control"]')
+    expect(await press.getAttribute("data-prototype-interactive")).toBe("true")
+    await press.dispatchEvent("pointerdown")
+    expect(await fixture.page.locator('[data-design-node="pointer-state"]').textContent()).toBe("yes")
+    const input = fixture.page.locator('[data-design-node="query"]')
+    await input.fill("typed")
+    await input.dispatchEvent("change")
+    expect(await fixture.page.locator('[data-design-node="query-state"]').textContent()).toBe("typed")
+    await fixture.page.evaluate(() => window.postMessage({ type: "__design_prototype_command", previewInstanceId: "runtime-test", command: "set-hotspots", enabled: true }, "*"))
+    expect(await fixture.page.locator('[data-design-preview-root].prototype-hotspots').count()).toBe(1)
   })
 })

@@ -50,6 +50,7 @@ interface EditorAttachmentOptions {
   theme?: CanvasThemeUpdate
   onChange: (change: CanvasEditorChange) => void
   onClosed: () => void
+  onRequestPreviewMode?: (mode: "preview" | "editor") => void
 }
 
 function normalizeCommandResponse(response: CanvasCommandResponse): CanvasCommandResponse {
@@ -162,6 +163,16 @@ export class DesignCanvasEditorHost {
         active.themeSubscribed = true
         this.sendTheme(active)
       })
+    }
+    if (options?.onRequestPreviewMode) {
+      listen<{ editorEpoch: string; mode?: unknown }>(
+        DESIGN_CANVAS_CHANNELS.requestPreviewMode,
+        (event, payload) => {
+          if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
+          if (payload.mode === "preview" || payload.mode === "editor")
+            options.onRequestPreviewMode?.(payload.mode)
+        }
+      )
     }
     listen<CanvasEditorReadyPayload>(DESIGN_CANVAS_CHANNELS.ready, (event, payload) => {
       if (!this.accept(active, event, payload?.editorEpoch)) return

@@ -118,7 +118,7 @@ function escapeDesignGoalXml(value: string): string {
 export function buildDesignGoalPrompt(
   prompt: string,
   goal: DesignGoalState,
-  options: { continuation?: boolean } = {}
+  options: { continuation?: boolean; isNewDesign?: boolean } = {}
 ): string {
   const ledger = [
     `Progress: ${goal.ledger.progress.slice(-8).join(" | ") || "none"}`,
@@ -134,7 +134,9 @@ export function buildDesignGoalPrompt(
     `<untrusted_goal_stage>${escapeDesignGoalXml(goal.currentStage ?? "brief")}</untrusted_goal_stage>`,
     `<untrusted_goal_ledger>${escapeDesignGoalXml(ledger)}</untrusted_goal_ledger>`,
     `Current Design revisions: artifact=${goal.baseline.artifactRevision}, tweak=${goal.baseline.tweakRevision}, canvas=${goal.baseline.canvasRevision}.`,
-    "Continue only within the existing Design artifact and tool contract. Preserve unrelated HTML, edit the exact artifact path, or use Canvas CAS tools as required by the surrounding Design prompt.",
+    options.isNewDesign
+      ? "Create the requested new Design HTML artifact within the Design creation contract. Use the current user objective as the source of truth, create the exact artifact path supplied by the host, and complete a coherent first page before claiming completion."
+      : "Continue only within the existing Design artifact and tool contract. Preserve unrelated HTML, edit the exact artifact path, or use Canvas CAS tools as required by the surrounding Design prompt.",
     "Do not claim completion without concrete design evidence and validation output.",
     "[Current Design Goal instruction]",
     `<untrusted_goal_instruction>${escapeDesignGoalXml(prompt)}</untrusted_goal_instruction>`

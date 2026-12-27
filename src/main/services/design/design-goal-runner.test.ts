@@ -11,12 +11,12 @@ import { buildDesignGoalPrompt } from "./generation-prompt"
 import * as evaluator from "../../agent/goals/evaluator"
 import { designModeTelemetry } from "./design-mode-telemetry"
 
-function snapshot(): DesignSessionSnapshot {
+function snapshot(selectedModelId: string | null = null, blank = false): DesignSessionSnapshot {
   return {
     id: "ds_runner",
     seq: 1,
     meta: { id: "ds_runner", title: "设计", createdAt: 1, updatedAt: 1 },
-    state: { ...createDesignState(), html: "<main></main>", artifactRevision: 2 },
+    state: { ...createDesignState(), selectedModelId, html: blank ? "" : "<main></main>", artifactRevision: blank ? 0 : 2 },
     workspacePath: "/workspace",
     activeRunId: null,
     lastSeenSeq: 1,
@@ -26,8 +26,8 @@ function snapshot(): DesignSessionSnapshot {
   }
 }
 
-function makeHarness(options: { canvas?: boolean; pending?: "approval" | "input" | "brief" } = {}) {
-  let current = snapshot()
+function makeHarness(options: { canvas?: boolean; blank?: boolean; pending?: "approval" | "input" | "brief"; selectedModelId?: string | null } = {}) {
+  let current = snapshot(options.selectedModelId ?? null, options.blank)
   if (options.canvas) {
     current = {
       ...current,
@@ -99,6 +99,170 @@ describe("DesignGoalRunner contracts", () => {
     }, { expectedActiveWindowId: "stale-window" })).toBeNull()
   })
 
+  it("uses the selected session model when starting a goal without a global evaluator", async () => {
+    const harness = makeHarness({ selectedModelId: "mimo" })
+    const resolve = vi.fn(() => ({ id: "mimo", model: "mimo", apiKey: "key" } as never))
+    const seenModelIds: Array<string | undefined> = []
+    const evaluate = vi.fn(async (_input: unknown, options: { modelId?: string }) => {
+      seenModelIds.push(options.modelId)
+      return { verdict: "complete" as const, reason: "已完成" }
+    })
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    const result = await runner.control(harness.current().id, "/goal 完成页面")
+    expect(result.startedRun).toBe(true)
+    expect(resolve).toHaveBeenCalledWith("mimo")
+    await vi.waitFor(() => expect(harness.goals.get(harness.current().id)?.status).toBe("complete"))
+    expect(seenModelIds).toEqual(["mimo"])
+  })
+
+  it("records and clears the initial goal instruction", async () => {
+    const harness = makeHarness({ selectedModelId: "mimo" })
+    const resolve = vi.fn(() => ({ id: "mimo", model: "mimo", apiKey: "key" } as never))
+    const evaluate = vi.fn(async () => ({ verdict: "complete" as const, reason: "已完成" }))
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    await runner.control(harness.current().id, "/goal 完成登录页")
+    await vi.waitFor(() => expect(harness.requests).toHaveLength(1))
+    expect(harness.requests[0]).toMatchObject({
+      cleanUserMsg: "完成登录页",
+      submittedUserMessage: { id: harness.requests[0].requestId, role: "user", content: "完成登录页" },
+      clearComposerOnStart: true
+    })
+  })
+
+  it("uses the creation prompt for a blank HTML goal instead of an existing-artifact prompt", async () => {
+    const harness = makeHarness({ blank: true, selectedModelId: "mimo" })
+    const resolve = vi.fn(() => ({ id: "mimo", model: "mimo", apiKey: "key" } as never))
+    const evaluate = vi.fn(async () => ({ verdict: "complete" as const, reason: "已完成" }))
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    await runner.control(harness.current().id, "/goal 创建一个登录页")
+    await vi.waitFor(() => expect(harness.requests).toHaveLength(1))
+    expect(harness.requests[0].firstTurn).toBe(true)
+    expect(harness.requests[0].prompt).toContain("Create the requested new Design HTML artifact")
+    expect(harness.requests[0].prompt).not.toContain("Continue only within the existing Design artifact")
+  })
+
+  it("pauses with visible input reason when a brief remains pending", async () => {
+    const harness = makeHarness({ pending: "brief", selectedModelId: "mimo" })
+    const evaluate = vi.fn(async () => ({ verdict: "complete" as const, reason: "已完成" }))
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: vi.fn(() => ({ id: "mimo", model: "mimo", apiKey: "key" } as never)),
+      evaluateGoal: evaluate as never
+    })
+    await runner.control(harness.current().id, "/goal 完成页面")
+    await vi.waitFor(() => expect(harness.goals.get(harness.current().id)?.status).toBe("paused"))
+    expect(harness.goals.get(harness.current().id)?.pausedReason).toMatch(/needs_user_input/)
+  })
+
+  it("keeps the global evaluator as the resolver authority over the selected model", async () => {
+    const harness = makeHarness({ selectedModelId: "mimo" })
+    const resolve = vi.fn((modelId?: string) => {
+      expect(modelId).toBe("mimo")
+      return { id: "global-evaluator", model: "global-model", apiKey: "key" } as never
+    })
+    const seenModelIds: Array<string | undefined> = []
+    const evaluate = vi.fn(async (_input: unknown, options: { modelId?: string }) => {
+      seenModelIds.push(options.modelId)
+      return { verdict: "complete" as const, reason: "已完成" }
+    })
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    const result = await runner.control(harness.current().id, "/goal 完成页面")
+    expect(result.startedRun).toBe(true)
+    expect(resolve).toHaveBeenCalledWith("mimo")
+    await vi.waitFor(() => expect(harness.goals.get(harness.current().id)?.status).toBe("complete"))
+    expect(seenModelIds).toEqual(["mimo"])
+  })
+
+  it("blocks a goal when neither a global evaluator nor a selected model is valid", async () => {
+    const harness = makeHarness({ selectedModelId: "missing-model" })
+    const resolve = vi.fn(() => null)
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve
+    })
+    const result = await runner.control(harness.current().id, "/goal 完成页面")
+    expect(result.notice).toMatch(/evaluator|评估器/i)
+    expect(result.startedRun).not.toBe(true)
+    expect(harness.manager.start).not.toHaveBeenCalled()
+    expect(resolve).toHaveBeenCalledWith("missing-model")
+  })
+
+  it("uses the latest selected model when resuming a goal", async () => {
+    const harness = makeHarness({ selectedModelId: "mimo" })
+    const initial = harness.goals.set(harness.current(), "完成页面")
+    harness.current().state.selectedModelId = "latest-model"
+    const resolve = vi.fn(() => ({ id: "latest-model", model: "latest-model", apiKey: "key" } as never))
+    const seenModelIds: Array<string | undefined> = []
+    const evaluate = vi.fn(async (_input: unknown, options: { modelId?: string }) => {
+      seenModelIds.push(options.modelId)
+      return { verdict: "complete" as const, reason: "已完成" }
+    })
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    expect(initial.status).toBe("active")
+    const result = await runner.control(harness.current().id, "/goal resume")
+    expect(result.startedRun).toBe(true)
+    expect(resolve).toHaveBeenCalledWith("latest-model")
+    await vi.waitFor(() => expect(harness.goals.get(harness.current().id)?.status).toBe("complete"))
+    expect(seenModelIds).toEqual(["latest-model"])
+  })
+
+  it("honors an explicit evaluator model override from goal control", async () => {
+    const harness = makeHarness({ selectedModelId: "mimo" })
+    const resolve = vi.fn(() => ({ id: "explicit-model", model: "explicit-model", apiKey: "key" } as never))
+    const seenModelIds: Array<string | undefined> = []
+    const evaluate = vi.fn(async (_input: unknown, options: { modelId?: string }) => {
+      seenModelIds.push(options.modelId)
+      return { verdict: "complete" as const, reason: "已完成" }
+    })
+    const runner = new DesignGoalRunner({
+      manager: harness.manager as never,
+      goals: harness.goals,
+      getSession: harness.current,
+      resolveEvaluatorConfig: resolve,
+      evaluateGoal: evaluate as never
+    })
+    const result = await runner.control(harness.current().id, "/goal 完成页面", { modelId: "explicit-model" })
+    expect(result.startedRun).toBe(true)
+    expect(resolve).toHaveBeenCalledWith("explicit-model")
+    expect(harness.goals.get(harness.current().id)?.modelId).toBe("explicit-model")
+    await vi.waitFor(() => expect(harness.goals.get(harness.current().id)?.status).toBe("complete"))
+    expect(seenModelIds).toEqual(["explicit-model"])
+  })
+
   it("runs a continue decision into a hidden continuation turn and records the final checkpoint", async () => {
     const harness = makeHarness()
     const goal = harness.goals.set(harness.current(), "完成登录页")
@@ -108,7 +272,11 @@ describe("DesignGoalRunner contracts", () => {
     try {
       await harness.runner.runTurn(harness.current().id, goal, goal.objective, false)
       expect(harness.requests).toHaveLength(2)
+      expect(harness.requests[0].clearComposerOnStart).toBe(true)
+      expect(harness.requests[0].submittedUserMessage?.content).toBe(goal.objective)
       expect(harness.requests[1].goalTurn?.hiddenContinuation).toBe(true)
+      expect(harness.requests[1].clearComposerOnStart).toBe(false)
+      expect(harness.requests[1].submittedUserMessage).toBeUndefined()
       expect(harness.requests[1].prompt).toContain("检查表单校验")
       expect(harness.goals.get(harness.current().id)?.status).toBe("complete")
       expect(harness.runner.projection(harness.current().id).latestCheckpoint).toMatchObject({
@@ -130,6 +298,7 @@ describe("DesignGoalRunner contracts", () => {
         status: "paused",
         pausedReason: "evaluator failed: network timeout"
       })
+      expect(harness.runner.projection(harness.current().id)?.state?.pausedReason).toBe("evaluator failed: network timeout")
     } finally {
       evaluate.mockRestore()
     }

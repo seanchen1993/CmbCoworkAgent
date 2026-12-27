@@ -10,5 +10,6 @@ export const DESIGN_CANVAS_CHANNELS = {
   fontResult: "design:canvas-editor-font-result",
   pluginState: "design:canvas-plugin-state",
   pluginOpenManager: "design:canvas-plugin-open-manager",
-  pluginModalVisibility: "design:canvas-plugin-modal-visibility"
+  pluginModalVisibility: "design:canvas-plugin-modal-visibility",
+  requestPreviewMode: "design:canvas-editor-request-preview-mode"
 } as const

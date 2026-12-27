@@ -389,7 +389,8 @@ describe("canvas IPC", () => {
       resolveDesignSystem: (id) => id === "fixture-system"
         ? { id, name: "Fixture", description: "", category: "Test", path: "/systems/fixture" }
         : undefined,
-      canOpen: (owner, id) => owner === 9 && id === "ds_allowed"
+      canOpen: (owner, id) => owner === 9 && id === "ds_allowed",
+      onPreviewModeRequest: (sessionId, mode, window) => window.webContents.send("design:canvas-preview-mode", { sessionId, mode })
     })
     const attach = handlers.get(CANVAS_API.attach)!
     const sender = {
@@ -398,6 +399,7 @@ describe("canvas IPC", () => {
       on: vi.fn(),
       isDestroyed: () => false,
       getZoomFactor: () => 1,
+      send: vi.fn(),
       id: 9,
       owner: {
         webContents: undefined as unknown, isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn(),
@@ -424,8 +426,11 @@ describe("canvas IPC", () => {
       bounds,
       theme: { sequence: 0, theme: light },
       onChange: expect.any(Function),
-      onClosed: expect.any(Function)
+      onClosed: expect.any(Function),
+      onRequestPreviewMode: expect.any(Function)
     })
+    host.attach.mock.calls[0][1].onRequestPreviewMode("preview")
+    expect(sender.send).toHaveBeenCalledWith("design:canvas-preview-mode", { sessionId: "ds_allowed", mode: "preview" })
     const setTheme = handlers.get(CANVAS_API.setTheme)!
     const themeRequest = { sessionId: "ds_allowed", attachmentId: result.attachmentId, sequence: 2, theme: dark }
     expect(() => setTheme({ sender, senderFrame: {} }, themeRequest)).toThrow("无效窗口")

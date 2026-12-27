@@ -5421,8 +5421,8 @@ const api = {
       return () => ipcRenderer.removeListener(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
     }) satisfies DesignSystemLibraryApi["onSystemExtractionProgress"],
     sessions: {
-      goalControl: (sessionId, message) =>
-        ipcRenderer.invoke("design:session-goal-control", { sessionId, message }),
+      goalControl: (sessionId, message, options) =>
+        ipcRenderer.invoke("design:session-goal-control", { sessionId, message, ...options }),
       getGoalState: (sessionId) => ipcRenderer.invoke("design:session-goal-state", sessionId),
       getGoalEvents: (sessionId, limit) => ipcRenderer.invoke("design:session-goal-events", sessionId, limit),
       listGroups: () => ipcRenderer.invoke("design:groups-list"),
@@ -5506,6 +5506,14 @@ const api = {
         const handler = (_event: unknown, change: DesignSessionChange) => listener(change)
         ipcRenderer.on("design:sessions-changed", handler)
         return () => ipcRenderer.removeListener("design:sessions-changed", handler)
+      },
+      onCanvasPreviewMode: (listener) => {
+        const handler = (_event: unknown, payload: { sessionId?: unknown; mode?: unknown }) => {
+          if ((payload.mode === "preview" || payload.mode === "editor") && typeof payload.sessionId === "string")
+            listener({ sessionId: payload.sessionId, mode: payload.mode })
+        }
+        ipcRenderer.on("design:canvas-preview-mode", handler)
+        return () => ipcRenderer.removeListener("design:canvas-preview-mode", handler)
       }
     } satisfies DesignSessionApi & DesignGroupApi,
     generate: (

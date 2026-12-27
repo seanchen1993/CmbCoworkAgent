@@ -1231,6 +1231,7 @@ export function DesignView({
   } | null>(null)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
   const [designGoalProjection, setDesignGoalProjection] = useState<DesignGoalProjection | null>(null)
+  const [goalDraftSessionId, setGoalDraftSessionId] = useState<string | null>(null)
   const [openAttempt, setOpenAttempt] = useState(0)
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
   const [deniedPreviewPath, setDeniedPreviewPath] = useState<string | null>(null)
@@ -1644,13 +1645,14 @@ export function DesignView({
   const currentSession = currentSessionId ? getDesignSessionClient().get(currentSessionId) : undefined
   useEffect(() => {
     const client = getDesignSessionClient()
-    if (!currentSessionId) {
+    const projectionSessionId = currentSessionId ?? goalDraftSessionId
+    if (!projectionSessionId) {
       setDesignGoalProjection(null)
       return
     }
     let cancelled = false
     const applySnapshot = (): boolean => {
-      const snapshot = client.get(currentSessionId)
+      const snapshot = client.get(projectionSessionId)
       if (snapshot?.goal === undefined) return false
       if (!cancelled) setDesignGoalProjection(snapshot.goal ?? null)
       return true
@@ -1658,7 +1660,7 @@ export function DesignView({
     const loadInitial = async () => {
       if (applySnapshot()) return
       try {
-        const projection = await client.getGoalState(currentSessionId)
+        const projection = await client.getGoalState(projectionSessionId)
         if (!cancelled) setDesignGoalProjection(projection)
       } catch {
         if (!cancelled) setDesignGoalProjection(null)
@@ -1672,7 +1674,25 @@ export function DesignView({
       cancelled = true
       unsubscribe()
     }
+  }, [currentSessionId, goalDraftSessionId])
+  useEffect(() => {
+    if (currentSessionId) setGoalDraftSessionId(null)
   }, [currentSessionId])
+  useEffect(() => {
+    const listener = window.api.design.sessions.onCanvasPreviewMode
+    if (!listener) return
+    const unsubscribe = listener((event) => {
+      if (event.sessionId !== currentSessionIdRef.current) return
+      if (event.mode === "editor") {
+        setCanvasMode("editor")
+        return
+      }
+      void getDesignSessionClient().flushCanvas(event.sessionId)
+        .then(() => setCanvasMode("preview"))
+        .catch((error) => showToast(`编辑尚未保存：${String(error)}`))
+    })
+    return unsubscribe
+  }, [showToast])
   useEffect(() => {
     if (
       !currentSessionId ||
@@ -5283,6 +5303,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const materialized = await ensureDraftSession(selectedDesignSystem)
         sessionId = materialized.id
         await client.open(sessionId)
+        setGoalDraftSessionId(sessionId)
         if (goalDraftSessionRef.current !== sessionId && draft.draftId) {
           const transferred = await window.api.design.transferDraftAttachments(draft.draftId, sessionId)
           if (!transferred.success) throw new Error(transferred.error || "迁移设计附件失败")
@@ -5293,17 +5314,28 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         showToast("当前没有可用的设计会话，请先打开或创建设计")
         return
       }
-      const result = await client.goalControl(sessionId, message)
+      const effectiveModelId = normalizeDesignModelId(ts.selectedModelId ?? creationOptions.preferredModelId ?? "") || undefined
+      const needsModelSync = Boolean(effectiveModelId) &&
+        (sessionId !== currentSessionIdRef.current || ts.selectedModelId !== effectiveModelId)
+      if (effectiveModelId && needsModelSync) {
+        await updateTs(activeTabId, { selectedModelId: effectiveModelId }, undefined, true, true)
+        await client.patch(sessionId, { selectedModelId: effectiveModelId })
+      }
+      const result = await client.goalControl(sessionId, message, { modelId: effectiveModelId })
       setDesignGoalProjection(result.projection)
       if (result.notice) showToast(result.notice)
-      if (sessionId !== currentSessionId) {
-        updateTs(activeTabId, { inputValue: "" })
-        if (materializingDraft) showDesignSession(sessionId, "ai")
+      if (result.startedRun) {
+        await updateTs(activeTabId, { inputValue: "" }, undefined, true, true)
+        if (sessionId !== currentSessionIdRef.current)
+          await client.patch(sessionId, { inputValue: "" })
+      }
+      if (materializingDraft) {
+        showDesignSession(sessionId, "ai")
       }
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error))
     }
-  }, [activeTabId, currentSessionId, draft, ensureDraftSession, selectedDesignSystem, showDesignSession, showToast, updateTs])
+  }, [activeTabId, creationOptions.preferredModelId, currentSessionId, draft, ensureDraftSession, selectedDesignSystem, showDesignSession, showToast, ts.selectedModelId, updateTs])
 
   // ── Send message ──────────────────────────────────────────
 
@@ -8013,7 +8045,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {designGoalProjection?.state && isVectorCanvas && !conversationOpen && (
           <DesignGoalPanel
             projection={designGoalProjection}
-            canvasOnly
+            canvasOnly={designGoalProjection.state.status === "active" && !designGoalProjection.state.pausedReason}
             onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
             onRevealChat={() => onConversationOpenChange(true)}
           />
@@ -8181,6 +8213,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               />
             }
           >
+            {designGoalProjection?.state && (
+              <DesignGoalPanel
+                projection={designGoalProjection}
+                onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+              />
+            )}
             {composer}
           </DesignDraftWorkspace>
         ) : (

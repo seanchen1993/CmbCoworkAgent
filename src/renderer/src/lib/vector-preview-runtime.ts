@@ -69,8 +69,8 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
   let overlayById = new Map(manifest.overlays.map((overlay) => [overlay.id, overlay]))
   let revision = options.revision
   const history: Array<{ screenId: string; scroll: { x: number; y: number }; overlays: string[] }> = []
-  const state: { flow: Record<string, unknown>; global: Record<string, unknown>; screen: Record<string, Record<string, unknown>>; scroll: Record<string, { x: number; y: number }>; overlays: string[]; screenId: string; flowId: string; hotspots: boolean; zoom: number } = {
-    flow: {}, global: {}, screen: {}, scroll: {}, overlays: [], screenId: "", flowId: manifest.flows[0]?.id ?? "default", hotspots: false, zoom: 1
+  const state: { flow: Record<string, unknown>; global: Record<string, unknown>; screen: Record<string, Record<string, unknown>>; controls: Record<string, Record<string, string | boolean>>; scroll: Record<string, { x: number; y: number }>; overlays: string[]; screenId: string; flowId: string; hotspots: boolean; zoom: number } = {
+    flow: {}, global: {}, screen: {}, controls: {}, scroll: {}, overlays: [], screenId: "", flowId: manifest.flows[0]?.id ?? "default", hotspots: false, zoom: 1
   }
   const flow = () => manifest.flows.find((item) => item.id === state.flowId) ?? manifest.flows[0]
   let pendingScreenId: string | undefined
@@ -106,6 +106,42 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
         else if (binding.property === "selected") element.setAttribute("aria-selected", String(Boolean(value)))
         else if (binding.property === "variant" && value !== undefined) element.dataset.prototypeVariant = String(binding.valueMap?.[String(value)] ?? value)
       }
+    }
+    applyControlState()
+  }
+  const controlKey = (element: HTMLElement): string | undefined => element.dataset.designNode ?? undefined
+  const controlValue = (element: HTMLElement): string | boolean | undefined => {
+    if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) return element.checked
+    if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) return element.value
+    return undefined
+  }
+  const applyControlState = () => {
+    const values = state.controls[state.screenId] ?? {}
+    for (const element of document.querySelectorAll<HTMLElement>("[data-design-node]")) {
+      const key = controlKey(element)
+      if (!key || values[key] === undefined) continue
+      const value = values[key]
+      if (element instanceof HTMLInputElement && (element.type === "checkbox" || element.type === "radio")) element.checked = value === true
+      else if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement || element instanceof HTMLSelectElement) element.value = String(value)
+    }
+  }
+  const rememberControlState = (event: Event) => {
+    const target = event.target
+    if (!(target instanceof HTMLElement)) return
+    const element = target.closest<HTMLElement>("[data-design-node]")
+    if (!element) return
+    const key = controlKey(element)
+    const value = controlValue(element)
+    if (!key || value === undefined) return
+    ;(state.controls[state.screenId] ??= {})[key] = value
+    const stateKey = element.dataset.stateKey ?? element.dataset.prototypeStateKey
+    if (stateKey) setState(stateKey, value)
+  }
+  const markInteractiveNodes = () => {
+    const interactive = new Set(triggers.map((trigger) => trigger.sourceNodeId))
+    for (const element of document.querySelectorAll<HTMLElement>("[data-design-node]")) {
+      const behaviour = `${element.dataset.behaviour ?? element.dataset.prototypeBehaviour ?? element.dataset.control ?? ""}`.toLowerCase()
+      if (interactive.has(element.dataset.designNode ?? "") || /(toggle|switch|checkbox|accordion|collapsible|tab)/.test(behaviour)) element.dataset.prototypeInteractive = "true"
     }
   }
   const anchorFor = (overlay: PrototypeOverlay): HTMLElement | null => {
@@ -183,6 +219,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     panel.innerHTML = sanitizeFragment(artifact.html)
     wrapper.appendChild(panel)
     overlayHost.appendChild(wrapper)
+    markInteractiveNodes()
     positionOverlay(panel, { ...overlay, ...(placement ? { placement } : {}) })
     state.overlays.push(overlayId)
   }
@@ -206,6 +243,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     screenHost.scrollTop = saved.y
     renderingScreen = false
     applyBindings()
+    markInteractiveNodes()
     pendingScreenId = undefined
     send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.ready, revision, flowId: state.flowId, screenId: target })
   }
@@ -217,6 +255,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     for (const overlayId of [...state.overlays]) closeOverlay(overlayId)
     state.flow = {}
     state.screen = {}
+    state.controls = {}
     state.scroll = {}
     renderScreen(flow()?.startScreenId ?? manifest.screens[0]?.id ?? "", false)
   }
@@ -233,7 +272,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
       history.length = 0
       syncHistoryDebug()
       for (const overlayId of [...state.overlays]) closeOverlay(overlayId)
-      state.flow = {}; state.global = {}; state.screen = {}; state.scroll = {}
+      state.flow = {}; state.global = {}; state.screen = {}; state.controls = {}; state.scroll = {}
       renderScreen(flow()?.startScreenId ?? manifest.screens[0]?.id ?? "", false)
     }
     else if (action.type === "open-overlay") openOverlay(action.overlayId, action.placement)
@@ -245,7 +284,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     else if (action.type === "select-option") { if (action.stateKey) setState(action.stateKey, action.value); if (action.textNodeId) document.querySelectorAll<HTMLElement>(`[data-design-node="${CSS.escape(action.textNodeId)}"]`).forEach((element) => { element.textContent = String(action.value) }); closeOverlay() }
     else if (action.type === "scroll-to") { if (action.nodeId) document.querySelector<HTMLElement>(`[data-design-node="${CSS.escape(action.nodeId)}"]`)?.scrollIntoView({ block: "center" }); else screenHost.scrollTo(action.x ?? 0, action.y ?? 0) }
   }
-  const triggerFor = (nodeId: string, event: string, key?: string): PrototypeTrigger[] => triggers.filter((trigger) => trigger.sourceNodeId === nodeId && (trigger.event === event || (event === "click" && trigger.event === "pointerdown")) && (!trigger.key || trigger.key === key))
+  const triggerFor = (nodeId: string, event: string, key?: string): PrototypeTrigger[] => triggers.filter((trigger) => trigger.sourceNodeId === nodeId && trigger.event === event && (!trigger.key || trigger.key === key))
   const invokeTrigger = (trigger: PrototypeTrigger, nodeId: string) => {
     const invocationKey = `${state.screenId}:${trigger.id}`
     consecutiveInvocations = invocationKey === lastInvocationKey ? consecutiveInvocations + 1 : 1
@@ -273,9 +312,14 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     if (explicit.length) explicit.forEach((trigger) => invokeTrigger(trigger, nodeId))
     else if (element) convenienceToggle(element)
   })
+  root.addEventListener("pointerdown", (event) => {
+    const nodeId = nearestNode(event)
+    if (nodeId) triggerFor(nodeId, "pointerdown").forEach((trigger) => invokeTrigger(trigger, nodeId))
+  })
   root.addEventListener("mouseover", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "hover").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
   root.addEventListener("focusin", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "focus").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
-  root.addEventListener("change", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "change").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
+  root.addEventListener("input", rememberControlState)
+  root.addEventListener("change", (event) => { rememberControlState(event); const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "change").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
   root.addEventListener("keydown", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "keydown", (event as KeyboardEvent).key).forEach((trigger) => invokeTrigger(trigger, nodeId)) })
   root.addEventListener("click", (event) => {
     const target = event.target
@@ -369,11 +413,16 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
         screenHost.innerHTML = sanitizeFragment(current.html)
         screenHost.scrollTo(saved.x, saved.y)
         renderingScreen = false
+        applyBindings()
+        markInteractiveNodes()
       }
       for (const overlayId of state.overlays) {
         const panel = overlayHost.querySelector<HTMLElement>(`[data-prototype-overlay="${CSS.escape(overlayId)}"] .prototype-overlay-panel`)
         const nextOverlay = overlays[overlayId]
-        if (panel && nextOverlay) panel.innerHTML = sanitizeFragment(nextOverlay.html)
+        if (panel && nextOverlay) {
+          panel.innerHTML = sanitizeFragment(nextOverlay.html)
+          markInteractiveNodes()
+        }
       }
       applyBindings()
       state.overlays.forEach((id) => {

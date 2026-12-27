@@ -106,6 +106,11 @@ function evaluatorFailureReason(error: unknown, signal?: AbortSignal): string {
   return `evaluator failed: ${safe || "unknown error"}`
 }
 
+function snapshotWithGoalModel(snapshot: DesignSessionSnapshot, modelId: string | undefined): DesignSessionSnapshot {
+  if (!modelId || snapshot.state.selectedModelId?.trim() === modelId) return snapshot
+  return { ...snapshot, state: { ...snapshot.state, selectedModelId: modelId } }
+}
+
 function deriveStage(snapshot: DesignSessionSnapshot): DesignGoalStage {
   const state = snapshot.state
   if (!state.canvas && !state.html.trim() && !state.draftPreview) return "brief"
@@ -166,7 +171,7 @@ export class DesignGoalRunner {
     return this.goals.projection(sessionId)
   }
 
-  async control(sessionId: string, message: string): Promise<DesignGoalControlResult> {
+  async control(sessionId: string, message: string, options?: { modelId?: string }): Promise<DesignGoalControlResult> {
     const command = parseDesignGoalSlashCommand(message)
     let snapshot = this.deps.getSession(sessionId)
     if (command.type === "none")
@@ -201,7 +206,8 @@ export class DesignGoalRunner {
     }
 
     const current = this.goals.get(sessionId)
-    if (!(this.deps.resolveEvaluatorConfig ?? resolveEvaluatorConfig)()) {
+    const effectiveModelId = options?.modelId?.trim() || snapshot.state.selectedModelId?.trim() || current?.modelId?.trim() || undefined
+    if (!(this.deps.resolveEvaluatorConfig ?? resolveEvaluatorConfig)(effectiveModelId)) {
       return {
         handled: true,
         notice: "Goal evaluator model is not configured. Please configure a valid goal evaluator model before starting or resuming a Design Goal.",
@@ -212,8 +218,9 @@ export class DesignGoalRunner {
       if (snapshot.activeRunId) {
         return { handled: true, notice: "当前设计仍在运行，请等待完成后再设置 Design Goal。", projection: this.goals.projection(sessionId) }
       }
-      const goal = this.goals.set(snapshot, command.text)
-      void this.runTurn(sessionId, goal, command.text, false).catch((error) => {
+      const goalSnapshot = snapshotWithGoalModel(snapshot, effectiveModelId)
+      const goal = this.goals.set(goalSnapshot, command.text)
+      void this.runTurn(sessionId, goal, command.text, false, undefined, { evaluatorModelOverride: options?.modelId?.trim() }).catch((error) => {
         console.warn(`[DesignGoal] initial turn failed: ${error instanceof Error ? error.message : String(error)}`)
       })
       return { handled: true, notice: "Design Goal 已启动。", projection: this.goals.projection(sessionId), startedRun: true }
@@ -222,9 +229,10 @@ export class DesignGoalRunner {
     if (command.type === "resume") {
       if (!current) return { handled: true, notice: "当前设计会话没有可恢复的 Goal。", projection: this.goals.projection(sessionId) }
       if (snapshot.activeRunId) return { handled: true, notice: "当前设计仍在运行，请等待完成后再恢复 Goal。", projection: this.goals.projection(sessionId) }
-      const goal = this.goals.resume(sessionId, snapshot)
+      const goalSnapshot = snapshotWithGoalModel(snapshot, effectiveModelId)
+      const goal = this.goals.resume(sessionId, goalSnapshot)
       if (!goal) return { handled: true, notice: "当前设计会话没有可恢复的 Goal。", projection: this.goals.projection(sessionId) }
-      void this.runTurn(sessionId, goal, goal.objective, true).catch((error) => {
+      void this.runTurn(sessionId, goal, goal.objective, true, undefined, { evaluatorModelOverride: options?.modelId?.trim() }).catch((error) => {
         console.warn(`[DesignGoal] resume turn failed: ${error instanceof Error ? error.message : String(error)}`)
       })
       return { handled: true, notice: "Design Goal 已恢复，正在继续。", projection: this.goals.projection(sessionId), startedRun: true }
@@ -242,7 +250,8 @@ export class DesignGoalRunner {
     goal: DesignGoalState,
     instruction: string,
     continuation: boolean,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { evaluatorModelOverride?: string }
   ): Promise<DesignSessionSnapshot> {
     const before = this.deps.getSession(sessionId)
     const latest = this.goals.get(sessionId)
@@ -261,20 +270,40 @@ export class DesignGoalRunner {
       this.goals.pause(sessionId, "Design Goal baseline is stale; send /goal resume to rebuild it.", before)
       return before
     }
-    this.deps.canStartRun?.(before)
+    try {
+      this.deps.canStartRun?.(before)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const reason = /brief|澄清|question|门控|gate/i.test(message)
+        ? `needs_user_input: ${message}`
+        : `Design Goal run failed: ${message}`
+      this.goals.pause(sessionId, reason, before)
+      return before
+    }
+    const isNewDesign = !before.state.canvas &&
+      !before.state.html.trim() &&
+      !before.state.draftPreview?.html?.trim()
     const prompt = before.state.canvas
       ? buildCanvasGoalPrompt(instruction, latest, continuation)
-      : buildDesignGoalPrompt(instruction, latest, { continuation })
+      : buildDesignGoalPrompt(instruction, latest, { continuation, isNewDesign })
+    const requestId = randomUUID()
+    const cleanUserMsg = instruction.trim()
     const request: DesignRunRequest = {
-      requestId: randomUUID(),
+      requestId,
       designSessionId: sessionId,
       kind: before.state.canvas ? "canvas" : "agent",
-      intent: "modify",
+      intent: isNewDesign ? undefined : "modify",
       prompt,
       modelId: before.state.selectedModelId ?? latest.modelId ?? undefined,
-      isIteration: Boolean(before.state.html || before.state.canvas),
-      firstTurn: !before.state.html && !before.state.canvas,
-      clearComposerOnStart: false,
+      isIteration: Boolean(before.state.html.trim() || before.state.draftPreview?.html?.trim() || before.state.canvas),
+      firstTurn: isNewDesign,
+      ...(continuation
+        ? { clearComposerOnStart: false }
+        : {
+            cleanUserMsg,
+            submittedUserMessage: { id: requestId, role: "user", content: cleanUserMsg },
+            clearComposerOnStart: true
+          }),
       goalTurn: {
         goalId: latest.goalId,
         activeWindowId: latest.activeWindowId,
@@ -300,7 +329,15 @@ export class DesignGoalRunner {
     }
     const runId = started.activeRunId
     if (!runId) return this.deps.getSession(sessionId)
-    const completed = await this.deps.manager.waitForRunCompletion(sessionId, runId, signal)
+    let completed: DesignSessionSnapshot
+    try {
+      completed = await this.deps.manager.waitForRunCompletion(sessionId, runId, signal)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      const reason = signal?.aborted ? "cancelled" : `Design Goal run failed: ${message}`
+      this.goals.pause(sessionId, reason, this.deps.getSession(sessionId))
+      return this.deps.getSession(sessionId)
+    }
     const current = this.goals.get(sessionId)
     if (!current || current.goalId !== latest.goalId || current.activeWindowId !== latest.activeWindowId) return completed
     if (completed.activeRunId || completed.state.pendingApproval) {
@@ -332,9 +369,10 @@ export class DesignGoalRunner {
       usedSkills: completed.state.selectedSkill?.name ? [completed.state.selectedSkill.name] : []
     }
     let decision: GoalJudgeDecision
+    const effectiveModelId = options?.evaluatorModelOverride?.trim() || completed.state.selectedModelId?.trim() || latest.modelId?.trim() || current.modelId?.trim() || undefined
     try {
       decision = await (this.deps.evaluateGoal ?? evaluateGoalWithModel)(evaluationInput, {
-        modelId: undefined,
+        modelId: effectiveModelId,
         abortSignal: signal
       })
     } catch (error) {
@@ -390,7 +428,7 @@ export class DesignGoalRunner {
         next.goalId === latestAfterEvaluation.goalId &&
         next.activeWindowId === latestAfterEvaluation.activeWindowId
       ) {
-        await this.runTurn(sessionId, next, outcome.continuationPrompt, true, signal)
+        await this.runTurn(sessionId, next, outcome.continuationPrompt, true, signal, options)
       }
     }
     return this.deps.getSession(sessionId)

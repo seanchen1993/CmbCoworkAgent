@@ -4076,7 +4076,10 @@ export function registerDesignHandlers(
     goals: designGoalManager,
     getSession: (id) => manager.get(id),
     startRun: async (request, snapshot) => {
-      if (!snapshot.state.canvas) return manager.start(request)
+      const isNewHtmlDesign = !snapshot.state.canvas &&
+        !snapshot.state.html.trim() &&
+        !snapshot.state.draftPreview?.html?.trim()
+      if (!snapshot.state.canvas && !isNewHtmlDesign) return manager.start(request)
       const owner = BrowserWindow.getAllWindows().find(
         (window) =>
           !window.isDestroyed() &&
@@ -4084,7 +4087,8 @@ export function registerDesignHandlers(
           (!isCanvasOwner || isCanvasOwner(window)) &&
           subscribers.get(window.webContents.id)?.has(snapshot.id)
       )
-      if (!owner) throw new Error("画布窗口未打开或尚未完成加载，无法运行 Design Goal")
+      if (!owner) throw new Error("设计窗口未打开或尚未完成加载，无法运行 Design Goal")
+      if (isNewHtmlDesign) return startFirstTurn(request, owner)
       return canvasController.prepareRun(owner, snapshot.id, async (canvasTarget) => {
         const current = manager.get(snapshot.id).state
         const canvasReferences = validateCanvasReferences(current)
@@ -4514,6 +4518,10 @@ export function registerDesignHandlers(
       if (designGoalManager.getActive(id)) {
         designGoalManager.pause(id, `用户画布编辑提交 revision ${revision}`, snapshot)
       }
+    },
+    onPreviewModeRequest: (sessionId, mode, window) => {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed())
+        window.webContents.send("design:canvas-preview-mode", { sessionId, mode })
     },
     resolveDesignSystem: (id) => getDesignSystemById(id).info,
     workspace: () => workspaces.parent(),
@@ -5195,10 +5203,10 @@ export function registerDesignHandlers(
   )
   ipcMain.handle(
     "design:session-goal-control",
-    async (event, input: { sessionId: string; message: string }) => {
+    async (event, input: { sessionId: string; message: string; modelId?: string }) => {
       requireCanvasSubscriber(event, input.sessionId)
       if (!designGoalRunner) throw new Error("Design Goal runtime is not ready")
-      return designGoalRunner.control(input.sessionId, input.message)
+      return designGoalRunner.control(input.sessionId, input.message, { modelId: input.modelId })
     }
   )
   ipcMain.handle(
@@ -5826,9 +5834,10 @@ export function registerDesignHandlers(
     const submission = {
       requestId: request.requestId,
       designSessionId: id,
-      cleanUserMsg: brief.userPrompt,
+      cleanUserMsg: request.cleanUserMsg ?? brief.userPrompt,
       submittedUserMessage: request.submittedUserMessage,
-      clearComposerOnStart: request.clearComposerOnStart
+      clearComposerOnStart: request.clearComposerOnStart,
+      goalTurn: request.goalTurn
     }
     if (!state.canvas && state.outputMode !== "vector") {
       assertAuthorized?.()
@@ -6038,6 +6047,8 @@ export function registerDesignHandlers(
     )
       throw new Error("当前会话已有设计基线，请继续编辑")
     if (!state.canvas) validateSelection(state)
+    if (state.brief?.status === "pending")
+      throw new Error("brief pending：请先完成设计澄清或选择跳过")
     const userPrompt =
       request.submittedUserMessage?.content ?? request.cleanUserMsg ?? request.prompt
     // Older clients submitted only the name and path. An explicit null still clears the selection.

@@ -51,4 +51,34 @@ describe("prototype preview compiler", () => {
     expect(artifact.screensById).toEqual({})
     expect(artifact.overlaysById).toEqual({})
   })
+
+  it("preserves pointer, keyboard and change events with key filters", async () => {
+    const graph = new SceneGraph()
+    const page = graph.getPages()[0]
+    const home = graph.createNode("FRAME", page.id, { name: "Home", width: 320, height: 200 })
+    const detail = graph.createNode("FRAME", page.id, { name: "Detail", width: 320, height: 200 })
+    const title = graph.createNode("TEXT", home.id, { text: "标题", width: 80, height: 24 })
+    graph.createNode("RECTANGLE", home.id, {
+      name: "interactive",
+      width: 80,
+      height: 30,
+      pluginData: [{
+        pluginId,
+        key: "interaction",
+        value: encode({ version: 1, triggers: [
+          { id: "press", event: "pointerdown", key: "Enter", actions: [{ type: "navigate", targetScreenId: detail.id }] },
+          { id: "change", event: "change", actions: [{ type: "set-state", stateKey: "changed", value: true }] },
+          { id: "unknown", event: "drag", actions: [{ type: "back" }] }
+        ] })
+      }]
+    })
+    const artifact = await compilePrototypePreview({ sessionId: "compiler-events", revision: 1, mode: "manifest", sceneJson: exportSceneJson(graph, page.id, 1), images: {} })
+    expect(artifact.manifest.triggers).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "press", event: "pointerdown", key: "Enter" }),
+      expect.objectContaining({ id: "change", event: "change" })
+    ]))
+    expect(artifact.manifest.triggers.some((trigger) => trigger.id === "unknown")).toBe(false)
+    expect(artifact.manifest.diagnostics.some((item) => item.code === "prototype-unknown-event")).toBe(true)
+    expect(artifact.screensById[`${page.id}:${home.id}`]?.html).toContain(`data-design-node="${title.id}"`)
+  })
 })
