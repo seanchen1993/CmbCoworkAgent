@@ -48,7 +48,8 @@ for (const key of ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", 
   env[key] = join(profile, key)
   await mkdir(env[key])
 }
-if (deferred) env.CMB_ATTACHMENT_ON_DEMAND = "1"
+// Legacy receipt and direct-delivery fixtures opt out. Deferred fixtures exercise the app default.
+if (!deferred) env.CMB_ATTACHMENT_ON_DEMAND = "0"
 env.HOME = env.USERPROFILE
 env.TMP = env.TEMP
 env.CMB_E2E_ELECTRON_BIN = createRequire(import.meta.url)("electron")
@@ -95,6 +96,7 @@ try {
   // Keep historical galleries outside the initial transcript viewport on large monitors too.
   await page.setViewportSize({ width: 1024, height: 600 })
   await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
+  assert.equal(await page.evaluate(() => window.api.attachmentOnDemand), deferred)
   // Only the isolated bridge may derive native paths. Test both entry points
   // before creating a conversation, so malformed requests cannot touch disk.
   assert.deepEqual(await page.evaluate(async () => {

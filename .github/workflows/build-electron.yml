@@ -75,6 +75,8 @@ jobs:
           src/main/pdf-attachment.test.ts
           src/main/pptx-attachment.test.ts
           src/main/file-job-manager.test.ts
+          src/main/file-jobs.test.ts
+          src/renderer/src/lib/attachment-cards.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
           src/main/models/attachment-text-budget.test.ts
@@ -667,6 +669,13 @@ jobs:
           npx electron-builder --${{ matrix.platform }} --publish=never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify default file programming in the packaged Windows app
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
+          node tests/support/file-program-flow.mjs --yolo
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

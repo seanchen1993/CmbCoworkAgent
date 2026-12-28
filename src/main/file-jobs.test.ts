@@ -21,6 +21,7 @@ import { parseFileBytes } from "./file-parser"
 import * as delivery from "./ordinary-attachment-delivery"
 import * as storage from "./storage"
 import * as workspace from "./workspace-chat-image"
+import { initializeQaHistory } from "./desktop-reader/history"
 import { DesktopQuestions } from "./desktop-reader/controller"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
 import { getDraftExcerpt, isDeferredBotEnabled } from "./draft-excerpts"
@@ -113,6 +114,8 @@ describe("file job IPC with native selection and workspace adapters", () => {
     }
     beforeEach(() => {
       metadata = "{}"
+      database.run("CREATE TABLE threads(thread_id TEXT PRIMARY KEY)")
+      initializeQaHistory(database)
       vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
       vi.spyOn(capabilities, "documentToolsFor").mockImplementation(id => id === "tools" ? "text" : "none")
       database.run("CREATE TABLE chat_attachment_parser_key(id INTEGER PRIMARY KEY, secret BLOB)")

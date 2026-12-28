@@ -275,6 +275,7 @@ describe("bounded @file attachment reads", () => {
     const staged = vi.fn(async (path: string, chars: number): Promise<FileAttachment> => ({
       filename: path.slice(1), filePath: path, botInputId: "input-" + paths.indexOf(path), truncated: false, size: 80,
       mimeType: path.endsWith(".png") ? "image/png" : "text/plain", content: "q".repeat(chars),
+      visualNotice: path.endsWith(".docx") ? "部分文档视觉内容未读取" : undefined,
       textSource: { firstAuthorOffset: chars ? 0 : null }, embeddedImageCount: path.endsWith(".docx") ? 1 : 0
     }))
     const previews = await inspectDraftWorkspaceMentions([existing], paths, true, inspect)
@@ -286,6 +287,7 @@ describe("bounded @file attachment reads", () => {
     const calls = paths.map((path, i) => [path, expected[i]])
     expect(inspect.mock.calls).toEqual(calls.map((call, i) => [...call, existing.size + i * 80]))
     expect(staged.mock.calls).toEqual(calls)
+    expect(result.warningMessage).toBeUndefined()
     expect(result.attachments.map(file => file.filename)).toEqual(["previous.txt", ...names])
     expect(result.attachments.reduce((sum, file) => sum + file.content.length, 0)).toBe(96_000)
     const { planAttachmentDelivery, summarizeAttachmentFiles, mentionForDisplay } = await import("../../../../shared/attachment-delivery")

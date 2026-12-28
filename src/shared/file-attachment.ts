@@ -253,10 +253,8 @@ export interface SelectedDocumentGrantParseRequest extends SelectedAttachmentFil
 }
 
 export function skippedDocumentImagesNotice(attachment: FileAttachment): string | undefined {
-  return [
-    attachment.embeddedImageCount ? "已附加正文，文档内嵌图片已跳过" : undefined,
-    attachment.visualNotice
-  ].filter(Boolean).join("。") || undefined
+  // These design and requirement inputs consume text only, unlike chat originals.
+  return attachment.embeddedImageCount ? "此处只使用文档文字。" : undefined
 }
 
 export interface SelectedImageGrantParseRequest {

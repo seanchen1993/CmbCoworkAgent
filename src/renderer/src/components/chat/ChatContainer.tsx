@@ -13151,12 +13151,10 @@ export function ChatContainer({
                                 onReselect={id => void handleAttachClick(undefined, id)} />
                               const { file: att, index: idx } = row
                               return <DraftAttachmentCard key={att.attachmentId ?? att.filename + idx}
-                                file={att} canReadMore={!!att.attachmentId && readableDraftIds.has(att.attachmentId)}
-                                textPreview={att.draftTextToken ? textPreview?.result?.[idx] : undefined}
+                                file={att}
                                 position={idx + 1}
                                 scope={selectionEntry && fileJobScope ? fileJobScope : undefined}
                                 restoreFocus={() => (botInputRef.current ?? inputRef.current)?.focus()}
-                                pendingText={Boolean(att.draftTextToken && !textPreview)}
                                 read={readAttachmentImages} onRemove={() => removeAttachment(idx)}
                                 reselectDisabled={attachmentLoading}
                                 onReselect={surface === "bot" && managedTurn?.attachFiles && !managedTurn.textOnlyReason

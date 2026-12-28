@@ -51,7 +51,6 @@ function ensureDevRuntime(project, build = runtime.bundle) {
 // the local development signer or the Electron child.
 function startDevRuntime() {
   delete process.env.CMB_FILE_RUNTIME_SIGNING_KEY
-  process.env.CMB_ATTACHMENT_ON_DEMAND ??= "1"
   const env = { ...process.env }
   for (const key of [
     "CI",

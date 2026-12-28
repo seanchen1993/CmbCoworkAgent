@@ -54,7 +54,7 @@ export function AttachmentDeliveryNotice({ check, name, onPresented, models, sel
       : `${textReason}，${first.scope.omittedImages} 张图片不会发送`
     : partial ? "部分正文不会随消息发送"
     : missingOriginal ? "部分文件只有文字摘要"
-    : pptx && !documents?.some(file => file.visualNotice === presentationImageNotice)
+    : pptx
       ? "幻灯片原图可能包含被裁掉的内容"
     : undefined
   const error = blocked ? "没有可发送的文字。请补充问题，或换用能看图的模型。"

@@ -1,4 +1,4 @@
-// Run against an isolated Electron dev build with a verified local runtime.
+// Set CHAT_ATTACHMENT_PACKAGED_EXECUTABLE to a packaged app, or use an isolated dev build.
 // After npm run dev has prepared B/C, in a separate checkout run:
 // npx electron-vite build --config electron.file-flow.config.mjs --outDir out3
 // Set CMB_E2E_OUT to the absolute out3 directory. Run:
@@ -11,7 +11,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { tmpdir } from "node:os"
 import { withFormatSession, reply, pickFile, loopbackTls } from "./format-session.mjs"
-assert.ok(process.env.CMB_E2E_OUT)
+assert.ok(process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE || process.env.CMB_E2E_OUT)
 const dir = await mkdtemp(join(tmpdir(), "local-file-flow-"))
 try {
   const tls = await loopbackTls(dir)
@@ -167,8 +167,9 @@ f.report(counts)`
     finished = true
     reply(body, res, "FLOW_OK")
   }
+  const route = process.argv.includes("--feature") ? "feature" : process.argv.includes("--project") ? "project" : "ordinary"
   await withFormatSession(
-    { route: "ordinary", respond, tls, onError: (e) => errors.push(e) },
+    { route, respond, tls, onError: (e) => errors.push(e) },
     async ({ app, page, chat, editor }) => {
       await page.evaluate(async (value) => {
         await window.api.sandbox.setMode("none")
@@ -192,6 +193,7 @@ f.report(counts)`
         await pickFile(app, chat, false, text)
         await chat.getByRole("button", { name: "移除附件 short.txt", exact: true }).waitFor()
       }
+      assert.doesNotMatch(await chat.innerText(), /已跳过隐藏区域|部分文档视觉内容未读取|部分公式没有保存计算结果|正文已截断|仅发送部分正文/)
       await editor.fill(tag)
       const start = Date.now()
       await editor.press("Enter")

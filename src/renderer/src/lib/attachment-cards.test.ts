@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
+import { DraftAttachmentCard } from "../components/chat/AttachmentCard"
+import { skippedDocumentImagesNotice } from "../../../shared/file-attachment"
 import { AttachmentFigureList } from "../components/chat/AttachmentFigureList"
 import { attachmentDisplayBlock, checkpointDisplayContent, displayControls } from "../../../shared/user-attachment-display"
 import { fileInfoPositions, attachmentLabelRanges, compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
@@ -8,6 +10,22 @@ import { previewSlots, splitAttachmentCards } from "./attachment-cards"
 import { attachmentModelName, describeRecipientDelivery } from "./attachment-preflight"
 
 describe("attachment card presentation", () => {
+  it.each(["docx", "xlsx", "pdf", "pptx", "html", "csv", "txt", "custom"])(
+    "keeps parser diagnostics off %s cards without hiding missing originals",
+    (ext) => {
+      const file = { filename: "report." + ext, filePath: "", content: "excerpt", size: 42,
+        mimeType: "application/octet-stream", truncated: true, visualNotice: "已跳过隐藏区域。部分文档视觉内容未读取" }
+      const render = (originalUnavailable?: true) => renderToStaticMarkup(createElement(DraftAttachmentCard, {
+        file: { ...file, originalUnavailable }, read: vi.fn(), onRemove: vi.fn(), onReselect: vi.fn()
+      }))
+      expect(render()).toContain("预览文档 " + file.filename)
+      expect(render()).not.toMatch(/隐藏区域|视觉内容|仅发送部分正文|仅文本/)
+      expect(render(true)).toContain("重新选择原文件")
+      expect(skippedDocumentImagesNotice(file)).toBeUndefined()
+      expect(skippedDocumentImagesNotice({ ...file, embeddedImageCount: 1 })).toBe("此处只使用文档文字。")
+    }
+  )
+
   it("separates only recorded labels, keeping adjacent text, duplicates and user examples", () => {
     const files = ["one", "two"].map(attachmentId => ({ attachmentId, filename: "报告.docx",
       content: "data", filePath: "", size: 4, mimeType: "application/docx", truncated: false }))

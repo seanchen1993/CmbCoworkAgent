@@ -10,7 +10,17 @@ Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28
 
 按项目要求安装 Node 依赖后直接运行 `npm run dev`。首次启动会下载并校验本机平台的 CPython 和 B、C 依赖，使用临时密钥签名，成功后发布到项目下的 `.dev-runtime/`。开发缓存独立于正式制品，无需本机 Python 或发布密钥。再次启动先验证签名和文件哈希，校验通过后复用。平台、锁文件或制备脚本变化时自动生成新缓存。若校验失败，按报错移走对应缓存目录再启动。
 
-开发时默认启用 `CMB_ATTACHMENT_ON_DEMAND`。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。使用支持文档工具的模型进行测试，C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。使用支持文档工具的模型进行测试，C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+
+### Windows 打包验证
+
+在项目根目录运行以下 PowerShell 命令，使用打包后的应用和本机模拟模型验证附件投递、工具调用及导出。测试使用独立配置目录，不传入按需开关。可对第一条脚本追加 `--project` 或 `--feature`，对第二条追加 `--group` 或 `--mixed`。测试需要可用的 OpenSSL 命令。
+
+```powershell
+$env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
+node tests/support/file-program-flow.mjs --yolo
+node tests/support/bot-program-flow.mjs
+```
 
 ## 开发分支手动构建
 

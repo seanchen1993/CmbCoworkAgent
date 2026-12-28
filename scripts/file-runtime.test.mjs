@@ -274,7 +274,7 @@ test("dev prepares both packs once, verifies reuse and keeps failed builds out o
   assert.equal(make.mock.callCount(), 2)
 })
 
-test("dev defaults on, respects explicit opt-out and does not pass signing credentials", (t) => {
+test("dev preparation leaves attachment policy to the app and does not pass signing credentials", (t) => {
   const previous = process.env
   process.env = {
     ...previous,
@@ -287,7 +287,7 @@ test("dev defaults on, respects explicit opt-out and does not pass signing crede
   delete process.env.CMB_ATTACHMENT_ON_DEMAND
   const spawn = t.mock.method(childProcess, "execFileSync", () => {})
   dev.startDevRuntime()
-  assert.equal(process.env.CMB_ATTACHMENT_ON_DEMAND, "1")
+  assert.equal(process.env.CMB_ATTACHMENT_ON_DEMAND, undefined)
   assert.equal(process.env.CMB_FILE_RUNTIME_SIGNING_KEY, undefined)
   const { env } = spawn.mock.calls[0].arguments[2]
   assert.equal(env.CMB_FILE_RUNTIME_SIGNING_KEY, undefined)

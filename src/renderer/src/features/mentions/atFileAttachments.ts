@@ -508,7 +508,6 @@ export async function resolveAtFileAttachments(
           const attachment = parsed
           if (!visualDocument && !attachment.image) throw new Error("@图片读取失败，请重新选择。")
           currentAttachmentChars += attachment.content.length
-          if (attachment.visualNotice) warningMessage = attachment.visualNotice
           currentAttachments.push(attachment)
           sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
           continue

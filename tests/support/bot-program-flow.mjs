@@ -1,4 +1,4 @@
-// Run with CMB_E2E_OUT pointing to an isolated electron.file-flow build.
+// Set CHAT_ATTACHMENT_PACKAGED_EXECUTABLE or point CMB_E2E_OUT to an isolated electron.file-flow build.
 // Optional CMB_E2E_XLSX stays local. Only worksheet names/counts are checked.
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
@@ -16,7 +16,7 @@ import {
 } from "./format-session.mjs"
 import { visualPdf, mixedWordDrawings } from "./document-attachment-fixtures.mjs"
 
-assert.ok(process.env.CMB_E2E_OUT)
+assert.ok(process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE || process.env.CMB_E2E_OUT)
 const dir = await mkdtemp(join(tmpdir(), "attachment-flow-"))
 try {
   const tls = await loopbackTls(dir)
@@ -108,6 +108,7 @@ try {
           .getByRole("button", { name: "移除附件 " + basename(file), exact: true })
           .waitFor()
       }
+      assert.doesNotMatch(await chat.innerText(), /已跳过隐藏区域|部分文档视觉内容未读取|部分公式没有保存计算结果|正文已截断|仅发送部分正文/)
       await editor.fill(question)
       if (route === "private")
         await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()

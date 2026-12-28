@@ -3,5 +3,7 @@
 if (process.argv.includes("--cmb-bot-browser-host")) {
   require("./bot-browser-host.js")
 } else {
+  // Set the same default before application imports and before spawning preload processes.
+  process.env.CMB_ATTACHMENT_ON_DEMAND ??= "1"
   require("./application.js")
 }

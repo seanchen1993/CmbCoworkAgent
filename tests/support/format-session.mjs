@@ -51,7 +51,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
       await mkdir(env[key])
     }
     if(tls) env.NODE_EXTRA_CA_CERTS=tls.caPath
-    env.CMB_ATTACHMENT_ON_DEMAND = "1"
+    const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
     env.HOME = env.USERPROFILE
     env.TMP = env.TEMP
     env.CMB_E2E_ELECTRON_BIN = createRequire(import.meta.url)("electron")
@@ -98,12 +98,11 @@ export async function withFormatSession({ route, direct = false, respond, onErro
     })
     await new Promise((done) => server.listen(0, "127.0.0.1", done))
     app = await _electron.launch({
-      executablePath:
-        process.platform === "win32"
-          ? join(root, "tests/support/electron-launcher.cmd")
-          : env.CMB_E2E_ELECTRON_BIN,
+      executablePath: packaged || (process.platform === "win32"
+        ? join(root, "tests/support/electron-launcher.cmd")
+        : env.CMB_E2E_ELECTRON_BIN),
       args: [
-        resolve(root, process.env.CMB_E2E_OUT, "main/index.js"),
+        ...(packaged ? [] : [resolve(root, process.env.CMB_E2E_OUT, "main/index.js")]),
         "--disable-gpu",
         "--proxy-server=http://127.0.0.1:9",
         "--user-data-dir=" + join(profile, "electron")
@@ -113,8 +112,20 @@ export async function withFormatSession({ route, direct = false, respond, onErro
       timeout: 60000
     })
     page = await app.firstWindow()
+    if (packaged) {
+      // Match the stream harness. Isolate the empty test profile from corporate SSO.
+      // The model, attachment, permission and file-runtime IPC handlers stay intact.
+      await app.evaluate(async ({ app, BrowserWindow, ipcMain }) => {
+        if (!app.isPackaged) throw Error("Expected packaged app")
+        ipcMain.removeHandler("open-login-page")
+        ipcMain.handle("open-login-page", () => undefined)
+        await BrowserWindow.getAllWindows()[0].loadFile(app.getAppPath() + "/out/renderer/index.html")
+      })
+    }
     await page.setViewportSize({ width: 1280, height: 780 })
     await page.waitForFunction(() => Boolean(window.api?.file?.parseBytes))
+    if (!(await page.evaluate(() => window.api.attachmentOnDemand)))
+      throw Error("Desktop attachment processing must be enabled by default")
     await page.evaluate(
       async ({ baseUrl, direct, models }) => {
         const api = window.api
