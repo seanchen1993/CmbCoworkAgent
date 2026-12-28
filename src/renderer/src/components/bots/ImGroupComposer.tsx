@@ -207,7 +207,11 @@ export function ImGroupComposer({
             </div>
             <DropdownMenuSeparator />
           </>}
-          {(Object.keys(modeHints) as BotGroupPublicationMode[]).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
+          {conversation.contextMode === "connect_current" && mode === "sync_conversation" ?
+            <div className="px-2.5 py-1.5 text-xs text-muted-foreground">在设置的「通过招乎接收」中，可关闭「Bot 对话」的群聊开关。</div> :
+            (Object.keys(modeHints) as BotGroupPublicationMode[]).filter(value =>
+              conversation.contextMode !== "connect_current" || value !== "sync_conversation"
+            ).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
             <span><strong>{publicationModeLabels[value]}</strong><small>{modeHints[value]}</small></span>
             {value === mode && !directOnce && <Check size={15} aria-label="已选"/>}
           </DropdownMenuItem>)}

@@ -44,7 +44,7 @@ export type BotReturnTarget = HarnessBoardReturn | {
   kind: "bots-board"
   scope: BotBoardScope
   projectId: string | null
-  tab: "tasks" | "overview" | "chat"
+  tab: "tasks" | "chat"
   preferences: BoardPreferences
 }
 export type BotConversationDestination = { kind: "work"; workId: string; botId: string; projectId?: string } |
@@ -62,11 +62,10 @@ export interface BotViewState {
   boardEnabled?: boolean
   boardScope: BotBoardScope
   boardProjectId: string | null
-  boardProjectTab: "tasks" | "overview" | "chat"
+  boardProjectTab: "tasks" | "chat"
   expandedBoardProjects: string[]
   selectedBoardWorkId: string | null
   boardSearch: string
-  hideChatOrigin: boolean
   activeProjectChatId: Record<string, string>
   returnTarget: BotReturnTarget | null
   destination: BotConversationDestination | null
@@ -138,7 +137,6 @@ export const DEFAULT_BOT_VIEW: BotViewState = {
   expandedBoardProjects: [],
   selectedBoardWorkId: null,
   boardSearch: "",
-  hideChatOrigin: false,
   activeProjectChatId: {},
   returnTarget: null,
   destination: null,
@@ -183,18 +181,14 @@ export function boardWorkConversation(work: BotBoardWorkItem, target: "execution
 export function boardPreferences(view: BotViewState): BoardPreferences {
   return {
     search: view.boardSearch,
-    hideChatOrigin: view.hideChatOrigin,
-    selectedWorkId: view.selectedBoardWorkId,
-    showClosedColumns: Boolean(view.showClosedBoardColumns)
+    selectedWorkId: view.selectedBoardWorkId
   }
 }
 
 export function boardPreferencesPatch(patch: Partial<BoardPreferences>): Partial<BotViewState> {
   return {
     ...(patch.search === undefined ? {} : { boardSearch: patch.search }),
-    ...(patch.hideChatOrigin === undefined ? {} : { hideChatOrigin: patch.hideChatOrigin }),
-    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId }),
-    ...(patch.showClosedColumns === undefined ? {} : { showClosedBoardColumns: patch.showClosedColumns })
+    ...(patch.selectedWorkId === undefined ? {} : { selectedBoardWorkId: patch.selectedWorkId })
   }
 }
 

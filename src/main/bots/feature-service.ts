@@ -386,7 +386,7 @@ export function refreshFeatureStage(host: LocalBotHost, projectId: string, slug:
       stageName: stage?.name ?? null, stageStatus: stage?.status ?? null,
       featureStatus, updatedAt: Date.now()
     }
-    host.syncFeatureProgress(projectId, slug, nativeStatus, !observeCompletion && !previous)
+    host.syncFeatureProgress(projectId, slug, nativeStatus, observeCompletion ? "event" : "snapshot")
     if (previous?.stageName === current.stageName && previous?.stageStatus === current.stageStatus &&
         previous?.featureStatus === current.featureStatus) return
     host.featureStages.set(key, current)
@@ -500,6 +500,7 @@ export function bindManagedFeatureSession(
 function notice(
   host: LocalBotHost,
   source: ExecutionOwnerContext,
+  kind: "attention" | "featureProgress" | "featureReply" | "app",
   key: string,
   text: string,
   workspace?: string,
@@ -512,19 +513,30 @@ function notice(
     .digest("hex")
   const body = `【${owner.title}】${text}`.slice(0, 30000)
   const publicText = botImReplyText(body, [], workspace ? [workspace] : [])
+  const channels =
+    kind === "attention"
+      ? { group: true, dm: true }
+      : kind === "app"
+        ? undefined
+        : host.getImNotificationSettings()[kind]
   // The originating Bot replies from the stop receipt. Keep other audiences informed.
-  if (task && (!task.mockSource ||
-    (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))) {
+  const origin = task?.mockSource ?? task?.origin.groupReplySource
+  if (
+    task &&
+    channels?.[origin && !origin.personal ? "group" : "dm"] &&
+    (!task.mockSource ||
+      (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))
+  ) {
     host.imChannel.featureNotice(task, id, publicText)
   }
   if (
     (!task || (task.spaceId && !task.mockSource)) &&
     work.spaceId &&
-    work.syncToGroup &&
+    channels &&
     typeof host.spaceImTargets === "function"
   ) {
     for (const route of host.spaceImTargets(work.spaceId, owner.botId)) {
-      if (route.id === stopSource?.bindingId) continue
+      if (!channels[route.binding.kind] || route.id === stopSource?.bindingId) continue
       const payload =
         route.binding.kind === "dm"
           ? `[${host.projectName?.(owner.projectId) ?? owner.projectName}] ${publicText}`
@@ -555,7 +567,7 @@ export function notifyDiscardedFeatureInput(host: LocalBotHost, operationId: str
   const op = host.featureStore.receipt(operationId)
   const source = executionOwner(host, op)
   if (source.task?.mockSource && !featureImBinding(host, source)) return
-  notice(host, source, operationId + "/discarded", "补充要求未送达原执行轮次，请核对当前会话。")
+  notice(host, source, "attention", operationId + "/discarded", "补充要求未送达原执行轮次，请核对当前会话。")
 }
 
 export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSource) {
@@ -583,8 +595,17 @@ export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSo
   }
   const message =
     MANAGED_RUN_STATUS_LABELS[run.status] + (run.failureReason ? "。" + run.failureReason : "")
-  notice(host, source, [run.runId, run.status].join("/"), message, run.workspacePath,
-    run.status === "cancelled" ? stopSource : undefined)
+  // The feature card publishes completion once the project confirms the final stage.
+  const kind = run.status === "completed" && source.work.spaceId ? "app" : "featureProgress"
+  notice(
+    host,
+    source,
+    kind,
+    [run.runId, run.status].join("/"),
+    message,
+    run.workspacePath,
+    run.status === "cancelled" ? stopSource : undefined
+  )
   host.featureStore.finish(
     op.id,
     run.status === "failed" || run.status === "corrupt" ? message : undefined,
@@ -594,7 +615,6 @@ export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSo
 function featureImBinding(host: LocalBotHost, source: ExecutionOwnerContext, purpose: "reply" | "question" = "reply") {
   const { owner, task, work } = source
   if (work.spaceId) {
-    if (!work.syncToGroup) return
     const targets = host.spaceImTargets(work.spaceId, owner.botId)
     const origin = task?.mockSource
     if (!origin) return targets[0]
@@ -662,6 +682,7 @@ function featureDecisionRoute(
           notice(
             host,
             source,
+            "attention",
             decisionId,
             "托管正在等待你选择下一步。招乎提示发送失败，请在 App 的项目模式中处理。"
           )
@@ -712,6 +733,7 @@ export function observeDecisions() {
       notice(
         host,
         source,
+        "attention",
         note.notificationId,
         `${note.type === "human_gate" ? "项目阶段等待确认" : "托管遇到问题，等待选择下一步"}。${note.message}\n请在 App 的项目模式中处理。`,
         thread.workspace
@@ -738,7 +760,7 @@ export function recoverFeatureOperations(host: LocalBotHost, operations: Feature
       const source = executionOwner(host, op)
       if (!op.runId) requireCommandSource(host, source.task)
       const reason = "应用已重启，本轮项目交办已中断。请核对项目会话后继续。"
-      notice(host, source, op.id + "/interrupted", reason)
+      notice(host, source, "featureProgress", op.id + "/interrupted", reason)
       host.featureStore.finish(op.id, reason)
     } catch (error) {
       host.featureStore.finish(op.id, error instanceof Error ? error.message : "来源已失效")
@@ -819,7 +841,7 @@ export async function startFeatureTurn(
       isCurrent,
       onQuestionUndeliverable: (requestId) => {
         if (target.binding.kind !== "group" || !isCurrent()) return
-        notice(host, verify(), "question/" + requestId, "项目会话正在等你回答。请在 App 中打开这项任务继续。")
+        notice(host, verify(), "attention", "question/" + requestId, "项目会话正在等你回答。请在 App 中打开这项任务继续。")
       },
       featureGate: source || work.spaceId ? {
         projectId: owner.projectId,
@@ -829,7 +851,7 @@ export async function startFeatureTurn(
         threadTitle: thread.row.title || "项目会话",
         publicText: (value) => botImReplyText(value, [], [thread.workspace]),
         onUndeliverable: (gateId) => {
-          if (isCurrent()) notice(host, verify(), gateId, "项目阶段等待确认。请在 App 的项目模式中处理。")
+          if (isCurrent()) notice(host, verify(), "attention", gateId, "项目阶段等待确认。请在 App 的项目模式中处理。")
         }
       } : undefined
     }
@@ -874,6 +896,7 @@ export async function startFeatureTurn(
         notice(
           host,
           ownerCtx,
+          "attention",
           "approval/" + approval.id,
           "项目会话正在等待本机操作审批。请在 App 的群内任务中打开对应的项目会话，确认后会继续执行。"
         )
@@ -933,7 +956,8 @@ export async function startFeatureTurn(
             const key = createHash("sha256")
               .update(JSON.stringify([op.id, threadId, callId]))
               .digest("hex")
-            if (task && (!source || featureImBinding(host, current))) host.imChannel.publishFiles(task, key, copies)
+            if (task && (!source || featureImBinding(host, current)))
+              host.imChannel.publishFiles(task, key, copies)
             const created_at = new Date()
             if (replyThreadId && getThreadCore(replyThreadId)) {
               upsertThreadMessages(replyThreadId, [
@@ -983,7 +1007,7 @@ export async function startFeatureTurn(
   }
   const settle = (failure?: unknown) => {
     try {
-      verify()
+      const current = verify()
       // A cancelled managed run has its own terminal notice or Bot stop receipt.
       if (cancelled && op.runId && store.receipt(op.id).terminalPhase === "stopped") return
       const error = cancelled
@@ -1006,7 +1030,8 @@ export async function startFeatureTurn(
       }
       notice(
         host,
-        ownerCtx,
+        current,
+        "featureReply",
         `${op.id}/${request.userMessageId}/result`,
         reply,
         thread.workspace

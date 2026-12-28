@@ -12,7 +12,7 @@ import { projectConversationSelection, useBotViewStore, DEFAULT_BOT_VIEW, type B
 import { useBoardRead, useProjectBotConfig } from "../task-board/use-task-board"
 
 export function BoardBotConversation({
-  client, destination, onOpenWork, onOpenBot, onOpenGroup, onReturn, returnLabel, embedded, hideProjectHeader, projectName, onRequestBindBot
+  client, destination, onOpenWork, onOpenBot, onOpenGroup, onReturn, returnLabel, embedded, projectActionsContainer, projectName, onEditProject, onRequestBindBot = onEditProject
 }: {
   client: BotClient
   destination: BotConversationDestination
@@ -22,8 +22,9 @@ export function BoardBotConversation({
   onReturn?: () => void
   returnLabel?: string
   embedded?: boolean
-  hideProjectHeader?: boolean
+  projectActionsContainer?: HTMLDivElement | null
   projectName?: string
+  onEditProject?: () => void
   onRequestBindBot?: () => void
 }) {
   const { snapshot, error: snapshotError, retry } = useBots(client)
@@ -110,8 +111,8 @@ export function BoardBotConversation({
   if (project && config.value) return (
     <ProjectBotConversation key={JSON.stringify([client.hostId, project.spaceId, project.threadId, bot.id])}
       client={client} bot={bot} snapshot={snapshot} project={project} config={config.value}
-      title={projectName || projectConversation?.projectName || "项目主会话"} hideProjectHeader={hideProjectHeader}
-      onOpenBot={onOpenBot} onOpenGroup={onOpenGroup} onSettings={onRequestBindBot} onBound={config.refresh}
+      title={projectName || projectConversation?.projectName || "项目主会话"} projectActionsContainer={projectActionsContainer}
+      onOpenBot={onOpenBot} onOpenGroup={onOpenGroup} onSettings={onEditProject} onBound={config.refresh}
       onOpenWork={id => onOpenWork({ kind: "work", workId: id, botId: bot.id, projectId: project.projectId })} />
   )
   const groupId = item?.threadContext?.groupScopeId ?? item?.source?.bindingId

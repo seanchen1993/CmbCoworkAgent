@@ -103,7 +103,8 @@ it("uses the saved group mode outside settings only when the current binding sup
 it("defaults existing groups to key updates and shows which messages the Bot can reference", () => {
   const html = connection(room)
   expect(html).toContain("<legend>App 里的哪些消息会发到本群？</legend>")
-  expect(html.match(/type="radio"/g)).toHaveLength(3)
+  expect(html.match(/type="radio"/g)).toHaveLength(2)
+  expect(html).not.toContain("同步工作交流")
   expect(html).toMatch(/checked=""[^>]*\/><span><strong>关键更新/)
   expect(html).toContain("群里交办的事，Bot 只报重点")
   expect(html).toContain("你来决定哪些进展发到群里")
@@ -115,10 +116,12 @@ it("defaults existing groups to key updates and shows which messages the Bot can
 
 it("describes what group members receive when syncing, without implying access to a separate Bot chat", () => {
   const synced = connection({ ...room, publicationMode: "sync_conversation" })
-  expect(synced).toContain("除了关键更新，群里还能看到你在 App 里直接发给「小 R」的消息和 Bot 的回复")
+  expect(synced).toContain("已开启「Bot 对话」群聊同步。群里能看到你在 App 里直接发给「小 R」的消息和 Bot 的回复")
+  expect(synced).not.toContain('type="radio"')
   expect(synced).toContain("开启同步前的聊天记录不会补发")
   expect(synced).not.toContain("原话不会自动发群")
   const separate = connection({ ...room, contextMode: "independent", publicationMode: "sync_conversation" })
+  expect(separate.match(/type="radio"/g)).toHaveLength(3)
   expect(separate).toContain("你在本群的 App 对话里发的消息和 Bot 的回复")
   expect(separate).not.toContain("直接发给「小 R」")
   expect(separate).not.toContain("可能提到你们在 App 聊过的事")

@@ -69,7 +69,6 @@ export class TaskBoardService {
         (input.projectId !== undefined && (typeof input.projectId !== "string" || !input.projectId.trim() || input.projectId.length > 512)) ||
         (input.scope === "project" && !input.projectId) ||
         (input.search !== undefined && (typeof input.search !== "string" || input.search.length > 160)) ||
-        (input.hideChatOrigin !== undefined && typeof input.hideChatOrigin !== "boolean") ||
         (input.activeCursor !== undefined && (!input.activeCursor || typeof input.activeCursor !== "object" ||
           Array.isArray(input.activeCursor) || Object.keys(input.activeCursor).some(key => !activeStatuses.includes(key as BotWorkActiveBoardStatus)))))
       throw new BotError("INVALID_INPUT", "看板查询参数无效")
@@ -85,10 +84,10 @@ export class TaskBoardService {
     const scope: Parameters<BotStore["boardPageRows"]>[0] = { kind, projectIds, projectId: input.projectId,
       runningIds: kind === "running" ? this.running().map(work => work.id) : [],
       approvalIds: kind === "attention" ? this.attentionIds(approvals) : [],
-      projectPrefixes: prefixes, hideChatOrigin: input.hideChatOrigin }
+      projectPrefixes: prefixes }
     const columns = BOT_WORK_BOARD_STATUSES.map(status => {
       const cursor = status === "done" ? input.doneCursor : status === "cancelled" ? input.cancelledCursor : input.activeCursor?.[status]
-      const context = [input.scope, input.projectId ?? "", search, status, input.hideChatOrigin ? "hide-chat" : ""]
+      const context = [input.scope, input.projectId ?? "", search, status]
       const before = readCursor(cursor, context)
       const limit = terminal(status) ? 30 : 50
       const excluded = kind === "running" && terminal(status)

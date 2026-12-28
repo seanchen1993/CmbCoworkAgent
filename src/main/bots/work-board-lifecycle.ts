@@ -10,7 +10,7 @@ import type { BotStore, PendingWorkUpdate } from "./store"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { isBoardCommentTurn, needsBoardResponse } from "./work-result-settlement"
-import { isWorkQuestion, matchesBoardExecution } from "./work-update-policy"
+import { matchesBoardExecution } from "./work-update-policy"
 
 export interface BotWorkCompletionVerificationResult {
   verified: boolean
@@ -57,6 +57,7 @@ export function parseBoardDraft(input: unknown): CreateBotDraftWorkInput {
 const modelSelectionSchema = z.enum(["default", "ultra", "idle-ultra"])
 const featureStartSchema = z.object({
   mode: z.enum(["manage", "session"]),
+  threadId: identifier.optional(),
   modelSelection: modelSelectionSchema.optional(),
   message: z.string().trim().min(1).max(30000).optional()
 }).strict()
@@ -361,7 +362,8 @@ export class BotWorkBoardLifecycle {
       return
     }
     if (state !== "completed") return
-    if (options.attachments?.length && !reviewPending && !task.mockSource && !work.featureSlug && !isWorkQuestion(task) &&
+    // Keep attachments on their reply independently of permission to change the review.
+    if (options.attachments?.length && !reviewPending && !task.mockSource && !work.featureSlug &&
         (work.boardStatus === "in_progress" || work.boardStatus === "in_review" ||
           (work.boardStatus === "blocked" && isBoardCommentTurn(task))) &&
         ((work.taskOriginKind === "manual" && ["user", "schedule", "notification"].includes(task.origin.kind)) ||
@@ -372,7 +374,7 @@ export class BotWorkBoardLifecycle {
       if (!reviewPending && !options.boardComment && needsBoardResponse(task, work)) {
         const answer = splitBotInlineReasoning(options.answer ?? "").body.trim()
         const body = answer && !isBotRoutineSilent(answer) ? answer :
-          options.attachments?.length && !isWorkQuestion(task) ? "已交付文件" : ""
+          options.attachments?.length ? "已交付文件" : ""
         if (body)
           this.store.recordWorkUpdateNote(task, { key: "answer", body: body.length <= 30000 ? body :
             body.slice(0, 29970) + "\n\n…其余内容见完整对话。" }, false)

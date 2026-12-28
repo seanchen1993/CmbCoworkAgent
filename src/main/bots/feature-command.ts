@@ -386,6 +386,7 @@ export async function startBoardFeatureWork(
     catalog: desktopFeatureCatalog,
     authorize: () => {},
     action: featureStart.mode,
+    threadId: featureStart.mode === "manage" ? featureStart.threadId : undefined,
     requestKey: input.operationId,
     modelSelection: featureStart.mode === "manage" ? (featureStart.modelSelection ?? "default") : undefined,
     message: featureStart.message

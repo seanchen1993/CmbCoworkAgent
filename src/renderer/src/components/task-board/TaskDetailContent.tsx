@@ -10,10 +10,10 @@ import {
   GitCommitHorizontal,
   MessageSquare,
   MoreHorizontal,
+  Pencil,
   Play,
   RefreshCw,
   RotateCcw,
-  SendHorizontal,
   Square,
   Trash2,
   XCircle
@@ -37,6 +37,7 @@ import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import {
   botWorkBrowserScope,
+  DEFAULT_FEATURE_GOAL,
   type BoardBotProfile,
   type BotBoardTimeline,
   type BotBoardControlFeatureInput,
@@ -55,18 +56,19 @@ import {
   boardMoveAction,
   type BoardMovePrompt,
   FEATURE_MODEL_OPTIONS,
-  FEATURE_SESSION_PHASE_LABELS,
+  NEW_FEATURE_SESSION_TARGET,
   isFeatureBoardWork,
   mergeFeatureSnapshot,
   openBoardExecution,
   readBoardQuestion,
-  resolveEffectiveFeatureTarget,
+  resolveFeatureTarget,
   resolveFeatureOpenThreadId,
   type OpenWorkThread
 } from "./board-actions"
 import { useBoardRead, useProjectBotConfig } from "./use-task-board"
 import { TaskCommentTimeline, TaskDeliveryFiles, TaskStickyComposer } from "./TaskProgressComments"
-import { decideFeatureHumanGate, openBoardFeature, TaskFeatureSection } from "./TaskFeatureSection"
+import { decideFeatureHumanGate, FeatureStatusLine, openBoardFeature, TaskFeatureSection } from "./TaskFeatureSection"
+import { InboxTaskPreview } from "./InboxTaskPreview"
 import { TaskWakeupSection } from "./TaskWakeupSection"
 
 function useBoardCommentHistory(client: BotClient, work: BotBoardWorkItem) {
@@ -194,6 +196,7 @@ export interface TaskDetailContentProps {
   initialTab?: TaskDetailTab
   initialPrompt?: BoardMovePrompt
   readEventId?: number
+  inbox?: { onOpenDetails(): void; drawerOpen: boolean }
   inDialog?: boolean
   closeButton?: ReactNode
   onOpenWorkThread: OpenWorkThread
@@ -211,6 +214,7 @@ export function TaskDetailContent({
   initialTab = "overview",
   initialPrompt,
   readEventId,
+  inbox,
   inDialog = false,
   closeButton,
   onOpenWorkThread,
@@ -220,7 +224,7 @@ export function TaskDetailContent({
   onDeleted
 }: TaskDetailContentProps) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
-  const [goalExpanded, setGoalExpanded] = useState(false)
+  const goalInput = useRef<HTMLTextAreaElement>(null)
   const [drafts, setDrafts] = useState<Partial<Record<TaskTextField, string>>>({})
   const [savedWork, setSavedWork] = useState<BotBoardWorkItem>()
   // Use the returned version immediately when switching fields before the board refreshes.
@@ -258,14 +262,18 @@ export function TaskDetailContent({
   const progress = boardProgress(work)
   const isFeatureCard = isFeatureBoardWork(work)
   const canEditGoal = status === "todo" || (isFeatureCard && status === "in_progress")
+  const editFeatureGoal = isFeatureCard && canEditGoal && board && drafts.goal !== undefined
   const canEditTitle = !isFeatureCard && status !== "cancelled"
-  const { value: projectConfig } = useProjectBotConfig(client, work.projectId ?? undefined)
+  const { value: projectConfig } = useProjectBotConfig(
+    client,
+    isFeatureCard || inbox ? undefined : (work.projectId ?? undefined)
+  )
   const spaceImConfigured = Boolean(
     work.projectId && projectConfig?.imChannels?.some(channel => channel.syncEnabled && channel.state === "active")
   )
   const showZhaohuSync = Boolean(board && spaceImConfigured)
-  const showScheduleTab = !isFeatureCard || showZhaohuSync
   const showBrowserTab = Boolean(
+    !inbox &&
     !isFeatureCard &&
     work.threadInitialized &&
     status !== "done" &&
@@ -273,10 +281,9 @@ export function TaskDetailContent({
     (!work.source || work.source.transport === "im") &&
     typeof client.browserPreview === "function"
   )
-  const effectiveTab: TaskDetailTab = !isFeatureCard && activeTab === "overview" ? "discussion"
-    : activeTab === "schedule" && !showScheduleTab ? "overview"
-    : activeTab === "browser" && !showBrowserTab ? "discussion" : activeTab
-  const discussing = !isFeatureCard && effectiveTab === "discussion"
+  const effectiveTab = isFeatureCard ? null
+    : activeTab === "overview" || (activeTab === "browser" && !showBrowserTab) ? "discussion" : activeTab
+  const discussing = effectiveTab === "discussion"
 
   const { id: workId, botId } = work
   const browserScope = botWorkBrowserScope(workId, botId)
@@ -313,11 +320,11 @@ export function TaskDetailContent({
   const isManagedRunning = managedRun?.status === "running"
   const runningFeatureSession = featureSessions.find(session => session.phase === "running")
   const sessionRunning = Boolean(runningFeatureSession || mergedFeatureSnapshot?.sessionRunning)
-  const canLaunchFeature = isFeatureCard && !isManagedRunning && !sessionRunning &&
-    mergedFeatureSnapshot?.featureStatus !== "archived" && status !== "cancelled"
-  const launchDisabled = busy || (status === "todo" ? !board : !board?.controlFeature)
-  const featureOpenThreadId = resolveFeatureOpenThreadId(mergedFeatureSnapshot)
-  const effectiveFeatureTarget = resolveEffectiveFeatureTarget(mergedFeatureSnapshot, selectedFeatureThreadId)
+  const canSelectSession = status !== "cancelled" && mergedFeatureSnapshot?.featureStatus !== "archived"
+  const canLaunchFeature = isFeatureCard && canSelectSession && !isManagedRunning && !sessionRunning
+  const sessionsReady = !!mergedFeatureSnapshot?.sessions && !featureDetailError
+  const launchDisabled = busy || !sessionsReady || (status === "todo" ? !board : !board?.controlFeature)
+  const featureTarget = resolveFeatureTarget(mergedFeatureSnapshot, selectedFeatureThreadId)
 
   const featureAttentions = mergedFeatureSnapshot?.attentions ?? []
   const featureQuestionAttention = featureAttentions.find(attention => attention.kind === "question")
@@ -400,7 +407,7 @@ export function TaskDetailContent({
   const runningOrBusy = pending || hasApproval
   const canDelete = !isFeatureCard && Boolean(board?.delete) &&
     (status === "todo" || (status === "in_progress" && !runningOrBusy) || status === "done" || status === "cancelled")
-  const showDisabledDeleteHint = status === "in_progress" && runningOrBusy
+  const showDisabledDeleteHint = !isFeatureCard && status === "in_progress" && runningOrBusy
   const canCancel = !isFeatureCard && status !== "done" && status !== "cancelled"
   const showCheckNow = !isFeatureCard && status === "in_progress" && !runningOrBusy && !work.dispatchStopped &&
     (effectiveTab === "schedule" || work.nextWakeupAt != null || work.lastCheck?.status === "waiting_external")
@@ -442,19 +449,27 @@ export function TaskDetailContent({
     })
   }
 
+  const refreshAfterFeatureAction = () => {
+    setSelectedFeatureThreadId(null)
+    refreshFeatureDetail()
+  }
+
   const startFeature = (featureStart: BotBoardFeatureStartOption) => {
     if (!board || !canLaunchFeature) return
+    setFeatureStartMenuOpen(false)
+    if (featureStart.mode === "manage") {
+      if (!featureTarget) {
+        setError("请选择要托管的项目会话，或选择新建会话。")
+        return
+      }
+      if (featureTarget !== NEW_FEATURE_SESSION_TARGET) featureStart = { ...featureStart, threadId: featureTarget }
+    }
     if (status !== "todo") {
-      controlFeature({ action: featureStart.mode, modelSelection: featureStart.modelSelection })
+      const { mode, ...options } = featureStart
+      controlFeature({ action: mode, ...options })
       return
     }
-    setFeatureStartMenuOpen(false)
-    void run(
-      () => board.start({ ...boardOperation(work), featureStart }),
-      () => {
-        refreshFeatureDetail()
-      }
-    )
+    void run(() => board.start({ ...boardOperation(work), featureStart }), refreshAfterFeatureAction)
   }
 
   const controlFeature = (
@@ -464,9 +479,7 @@ export function TaskDetailContent({
     setFeatureStartMenuOpen(false)
     void run(
       () => board.controlFeature!({ ...boardOperation(work), ...input }),
-      () => {
-        refreshFeatureDetail()
-      }
+      refreshAfterFeatureAction
     )
   }
 
@@ -535,9 +548,8 @@ export function TaskDetailContent({
   }
 
   const selectFeatureTarget = (threadId: string) => {
-    if (isManagedRunning && threadId !== managedRun?.currentThreadId) return
+    setError("")
     setSelectedFeatureThreadId(threadId)
-    requestAnimationFrame(() => commentInput.current?.focus())
   }
 
   useEffect(() => {
@@ -569,7 +581,7 @@ export function TaskDetailContent({
 
   const saveField = (field: TaskTextField, value: string) => {
     if (!board || busy || drafts[field] === undefined) return
-    const text = value.trim()
+    const text = value.trim() || (field === "goal" && isFeatureCard ? DEFAULT_FEATURE_GOAL : "")
     const clear = () => setDrafts(previous => ({ ...previous, [field]: undefined }))
     if (!text || value === work[field] || text === work[field]) {
       setError("")
@@ -587,23 +599,22 @@ export function TaskDetailContent({
     const title = field === "title"
     return (
       <textarea
+        ref={title ? undefined : goalInput}
         data-task-field={field}
-        aria-label={title ? "任务标题" : "任务要求"}
+        aria-label={title ? "任务标题" : isFeatureCard ? "跟进要求" : "任务要求"}
         rows={1}
         maxLength={title ? 160 : 30000}
         readOnly={busy}
         className={cn(
           "block resize-none rounded-lg px-2 py-1 outline-none [field-sizing:content] hover:bg-muted/50 focus:bg-background focus:ring-1 focus:ring-ring/40",
-          title || isFeatureCard
+          title
             ? "-mx-2 w-[calc(100%+1rem)] bg-transparent"
             : "max-h-36 min-h-14 w-full overflow-y-auto border border-border bg-muted/25 focus:ring-inset",
           title
             ? "-mt-1 max-h-32 text-lg font-semibold leading-snug tracking-tight"
-            : "mt-1 text-sm text-foreground/90",
-          !title && isFeatureCard && !goalExpanded && "max-h-12 overflow-hidden"
+            : "mt-1 text-sm text-foreground/90"
         )}
         value={drafts[field] ?? work[field]}
-        onFocus={() => { if (!title && isFeatureCard) setGoalExpanded(true) }}
         onChange={event => {
           const value = event.currentTarget.value
           setDrafts(previous => ({ ...previous, [field]: title ? value.replace(/\n/g, " ") : value }))
@@ -625,33 +636,48 @@ export function TaskDetailContent({
     )
   }
 
+  const taskTitle = (
+    <>
+      {inDialog && (
+        <DialogTitle className={canEditTitle && board ? "sr-only" : "min-w-0 break-words text-lg leading-snug"}>
+          {work.title}
+        </DialogTitle>
+      )}
+      {canEditTitle && board ? renderField("title") : !inDialog && (
+        <h2 className="min-w-0 break-words text-lg font-semibold leading-snug tracking-tight">{work.title}</h2>
+      )}
+    </>
+  )
   const conclusion = work.resultConclusion?.detail ?? work.resultConclusion?.summary
   const showConclusion = conclusion && (work.resultConclusion?.unavailableDependency || !timeline?.hasResultComment)
   const detailTabs: Array<{ id: TaskDetailTab; label: string; count?: number }> = [
-    ...(isFeatureCard ? [{ id: "overview" as const, label: "概览" }] : []),
-    { id: "discussion", label: "进展与讨论", count: isFeatureCard ? featureSessions.length : timeline?.commentCount },
-    ...(showScheduleTab
-      ? [{ id: "schedule" as const, label: isFeatureCard ? "同步设置" : "定时与同步" }]
-      : []),
+    { id: "discussion", label: "进展与讨论", count: timeline?.commentCount },
+    { id: "schedule", label: "定时与同步" },
     ...(showBrowserTab
       ? [{ id: "browser" as const, label: "浏览器", count: browserPageCount }]
       : [])
   ]
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
-      {!isFeatureCard && (
-        <BotMessageFilePreview
-          presentation="dialog"
-          client={client}
-          botId={botId}
-          threadId={work.threadId}
-          projectMainThreadId={work.spaceId ? work.parentThreadId : undefined}
-          projectWorkId={work.spaceId ? work.id : undefined}
-          name={work.title}
-        />
-      )}
-      {/* Clean single-row top header */}
+  const filePreview = !isFeatureCard && !inbox?.drawerOpen && (
+    <BotMessageFilePreview
+      presentation="dialog"
+      client={client}
+      botId={botId}
+      threadId={work.threadId}
+      projectMainThreadId={work.spaceId ? work.parentThreadId : undefined}
+      projectWorkId={work.spaceId ? work.id : undefined}
+      name={work.title}
+    />
+  )
+  const decisionClass = inbox
+    ? "space-y-4"
+    : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
+  const decisionTitleClass = inbox
+    ? "text-sm font-semibold"
+    : "text-xs font-semibold text-status-warning"
+  // Both surfaces use the same decision handlers and composer. Only the drawer exposes task management.
+  const sections = {
+    header: !inbox && (
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           {board && targets.length ? (
@@ -672,7 +698,7 @@ export function TaskDetailContent({
           ) : <Badge variant="outline" className={cn("shrink-0 rounded-full", STATUS_BADGE_STYLES[status])}>
             {BOARD_LABELS[status]}
           </Badge>}
-          {runtime && <span className="shrink-0 text-xs text-muted-foreground">{runtime}</span>}
+          {!isFeatureCard && runtime && <span className="shrink-0 text-xs text-muted-foreground">{runtime}</span>}
           <span className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">{work.taskKey}</span>
           {resolvedProjectName && (
             <>
@@ -684,25 +710,7 @@ export function TaskDetailContent({
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
-          {isFeatureCard ? (
-            <span title={featureOpenThreadId ? "打开当前项目会话" : "启动后可查看"}>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
-                disabled={!featureOpenThreadId}
-                onClick={() => {
-                  if (work.projectId && work.featureSlug && featureOpenThreadId) {
-                    openBoardFeature(work.projectId, work.featureSlug, featureOpenThreadId)
-                  }
-                }}
-              >
-                <MessageSquare className="size-3.5" aria-hidden="true" />
-                当前项目会话
-              </Button>
-            </span>
-          ) : (
+          {!isFeatureCard && (
             <span title={work.threadInitialized ? "查看完整执行对话" : "启动后可查看"}>
               <Button
                 type="button"
@@ -717,7 +725,7 @@ export function TaskDetailContent({
               </Button>
             </span>
           )}
-          {!isFeatureCard && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+          {(!isFeatureCard || (canEditGoal && board)) && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
             <PopoverTrigger asChild>
               <Button
                 type="button"
@@ -731,7 +739,30 @@ export function TaskDetailContent({
                 <MoreHorizontal className="size-4" aria-hidden="true" />
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="w-48 rounded-xl p-1.5" aria-label="任务更多操作">
+            <PopoverContent
+              align="end"
+              className="w-48 rounded-xl p-1.5"
+              aria-label="任务更多操作"
+              onCloseAutoFocus={event => {
+                if (isFeatureCard && goalInput.current) {
+                  event.preventDefault()
+                  goalInput.current.focus()
+                }
+              }}
+            >
+              {isFeatureCard && board && canEditGoal && (
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-muted"
+                  onClick={() => {
+                    setMenuOpen(false)
+                    setDrafts({ goal: work.goal === DEFAULT_FEATURE_GOAL ? "" : work.goal })
+                  }}
+                >
+                  <Pencil className="size-3.5 text-muted-foreground" aria-hidden="true" />
+                  编辑跟进要求
+                </button>
+              )}
               {canCancel && (
                 <button
                   type="button"
@@ -779,17 +810,34 @@ export function TaskDetailContent({
           {closeButton}
         </div>
       </header>
-
-      {/* Compact title + focused action area */}
-      <div className="shrink-0 space-y-3 px-5 pt-4 pb-3">
-        {inDialog && (
-          <DialogTitle className={canEditTitle && board ? "sr-only" : "break-words text-lg leading-snug"}>
-            {work.title}
-          </DialogTitle>
-        )}
-        {canEditTitle && board ? renderField("title") : !inDialog && (
-          <h2 className="break-words text-lg font-semibold leading-snug tracking-tight">{work.title}</h2>
-        )}
+    ),
+    context: !inbox && (
+      <>
+        {mergedFeatureSnapshot ? (
+          <div className="space-y-1.5">
+            <div className="flex items-start gap-1">
+              {taskTitle}
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="size-6 shrink-0 rounded-lg text-muted-foreground"
+                aria-label="在项目模式中打开"
+                title="在项目模式中打开"
+                onClick={() => openBoardFeature(mergedFeatureSnapshot.projectId, mergedFeatureSnapshot.slug)}
+              >
+                <ArrowUpRight className="size-4" aria-hidden="true" />
+              </Button>
+            </div>
+            <FeatureStatusLine snapshot={mergedFeatureSnapshot} boardStatus={status} />
+            {(editFeatureGoal || (work.goal && work.goal !== DEFAULT_FEATURE_GOAL)) && (
+              <div className="max-h-36 overflow-y-auto text-xs text-muted-foreground">
+                <span className="font-medium">跟进要求</span>
+                {editFeatureGoal ? renderField("goal") : <TaskGoal goal={work.goal} />}
+              </div>
+            )}
+          </div>
+        ) : taskTitle}
 
         {!isFeatureCard && (
           <div className="max-h-[30vh] space-y-2 overflow-y-auto text-xs text-muted-foreground">
@@ -828,6 +876,10 @@ export function TaskDetailContent({
             <Button type="button" size="sm" variant="ghost" onClick={() => setBlockReason(null)}>取消</Button>
           </form>
         )}
+      </>
+    ),
+    confirmations: (
+      <>
         {confirmFinish && targets.includes("done") && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
             <span className="mr-auto">完成任务将停用后续定时计划。</span>
@@ -859,93 +911,126 @@ export function TaskDetailContent({
             </div>
           </div>
         )}
-
+      </>
+    ),
+    decisions: (
+      <>
         {/* Priority 1: request_user_input / blocked */}
-        {showQuestionCard && (() => {
-          const hasEmbeddedCard = Boolean(question || blocked?.kind === "browser")
-          return (
-            <section
-              aria-label="需要你处理"
-              className={cn(
-                "[--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]",
-                hasEmbeddedCard
-                  ? "space-y-2"
-                  : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5"
-              )}
-            >
-              {!hasEmbeddedCard && (
-                <div className="space-y-1">
-                  <p className="text-xs font-semibold text-status-warning">
-                    需要你处理 · {waitingForQuestion ? "待回答问题" : "任务已阻塞"}
-                  </p>
-                  {blocked && <p className="whitespace-pre-wrap break-words text-sm text-foreground">{blocked.reason}</p>}
-                  {!blocked && featureQuestionAttention?.detail && (
-                    <p className="whitespace-pre-wrap break-words text-sm text-foreground">{featureQuestionAttention.detail}</p>
-                  )}
-                  {blocked?.actionHint && blocked.kind !== "user_input" && (
-                    <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
-                  )}
-                </div>
-              )}
-              {(waitingForQuestion || question) && (
-                <div className="space-y-2" aria-busy={answering}>
-                  {(questionReadError || sendError) && (
-                    <p role="alert" className="text-xs text-destructive">{questionReadError || sendError}</p>
-                  )}
-                  {questionReadError && (
-                    <Button size="sm" variant="outline" onClick={refreshQuestion}>重新读取问题</Button>
-                  )}
-                  {answering && <p role="status" className="text-xs text-muted-foreground">正在提交回答…</p>}
-                  {question && (
-                    <div inert={answering}>
-                      <UserInputRequestDialog
-                        key={question.request.requestId}
-                        request={question.request}
-                        presentation="bot"
-                        useComposerForSingleAnswer
-                        onSubmit={response => {
-                          void answerQuestion(response).catch(cause => setQuestionSendError({
-                            requestId: response.requestId,
-                            message: botErrorMessage(cause, "无法提交回答。")
-                          })).finally(onChanged)
-                        }}
-                      />
-                    </div>
-                  )}
-                  {!questionReadError && pendingQuestion == null && (
-                    <p className="text-xs text-muted-foreground">
-                      {pendingQuestion === undefined ? "正在读取待回答的问题…" : "当前没有待回答的问题。"}
+        {showQuestionCard &&
+          (() => {
+            const hasEmbeddedCard = Boolean(question || blocked?.kind === "browser")
+            return (
+              <section
+                aria-label="需要你处理"
+                className={cn(
+                  "[--bot-agent-bubble:var(--muted)] [--bot-hover:var(--accent)] [--bot-line:var(--border)] [--bot-muted:var(--muted-foreground)] [--bot-panel:var(--background)] [--bot-text:var(--foreground)]",
+                  hasEmbeddedCard || inbox
+                    ? "space-y-2"
+                    : "space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/5 p-3.5"
+                )}
+              >
+                {!hasEmbeddedCard && (
+                  <div className="space-y-1">
+                    <p className={decisionTitleClass}>
+                      需要你处理 · {waitingForQuestion ? "待回答问题" : "任务已阻塞"}
                     </p>
-                  )}
-                </div>
-              )}
-              {blocked?.kind === "browser" && (
-                <BotBrowserHelpCard
-                  client={client}
-                  scopeId={botWorkBrowserScope(work.id, work.botId)}
-                  instruction={blocked.reason}
-                />
-              )}
-              {blocked?.kind === "legacy_needs_user" && (
-                <Button size="sm" variant="outline" className="rounded-lg" onClick={() => onOpenWorkThread(work, "parent")}>
-                  前往原主会话处理
-                </Button>
-              )}
-            </section>
-          )
-        })()}
+                    {blocked && (
+                      <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                        {blocked.reason}
+                      </p>
+                    )}
+                    {!blocked && featureQuestionAttention?.detail && (
+                      <p className="whitespace-pre-wrap break-words text-sm text-foreground">
+                        {featureQuestionAttention.detail}
+                      </p>
+                    )}
+                    {blocked?.actionHint && blocked.kind !== "user_input" && (
+                      <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                        {blocked.actionHint}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {(waitingForQuestion || question) && (
+                  <div className="space-y-2" aria-busy={answering}>
+                    {(questionReadError || sendError) && (
+                      <p role="alert" className="text-xs text-destructive">
+                        {questionReadError || sendError}
+                      </p>
+                    )}
+                    {questionReadError && (
+                      <Button size="sm" variant="outline" onClick={refreshQuestion}>
+                        重新读取问题
+                      </Button>
+                    )}
+                    {answering && (
+                      <p role="status" className="text-xs text-muted-foreground">
+                        正在提交回答…
+                      </p>
+                    )}
+                    {question && (
+                      <div inert={answering}>
+                        <UserInputRequestDialog
+                          key={question.request.requestId}
+                          request={question.request}
+                          presentation="bot"
+                          useComposerForSingleAnswer
+                          onSubmit={(response) => {
+                            void answerQuestion(response)
+                              .catch((cause) =>
+                                setQuestionSendError({
+                                  requestId: response.requestId,
+                                  message: botErrorMessage(cause, "无法提交回答。")
+                                })
+                              )
+                              .finally(onChanged)
+                          }}
+                        />
+                      </div>
+                    )}
+                    {!questionReadError && pendingQuestion == null && (
+                      <p className="text-xs text-muted-foreground">
+                        {pendingQuestion === undefined
+                          ? "正在读取待回答的问题…"
+                          : "当前没有待回答的问题。"}
+                      </p>
+                    )}
+                  </div>
+                )}
+                {blocked?.kind === "browser" && (
+                  <BotBrowserHelpCard
+                    client={client}
+                    scopeId={botWorkBrowserScope(work.id, work.botId)}
+                    instruction={blocked.reason}
+                  />
+                )}
+                {blocked?.kind === "legacy_needs_user" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="rounded-lg"
+                    onClick={() => onOpenWorkThread(work, "parent")}
+                  >
+                    前往原主会话处理
+                  </Button>
+                )}
+              </section>
+            )
+          })()}
 
         {/* Priority 2: approval / git_commit (both regular and native feature session) */}
         {showApprovalCard && (
-          <section
-            aria-label="待批准操作"
-            className="space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
-          >
+          <section aria-label="待批准操作" className={decisionClass}>
             {pendingApproval?.kind === "tool" ? (
               <>
-                <div className="flex items-center gap-2 text-xs font-semibold text-status-warning">
-                  <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />
-                  <span className="min-w-0 truncate">待你批准本机操作 · {pendingApproval.toolName}</span>
+                <div className={cn("flex items-center gap-2", decisionTitleClass)}>
+                  <AlertTriangle
+                    className="size-4 shrink-0 text-status-warning"
+                    aria-hidden="true"
+                  />
+                  <span className={inbox ? "min-w-0 break-words" : "min-w-0 truncate"}>
+                    待你批准本机操作 · {pendingApproval.toolName}
+                  </span>
                 </div>
                 <code className="block break-all rounded-lg border border-border/70 bg-background/85 px-2.5 py-2 font-mono text-xs text-foreground">
                   {pendingApproval.summary}
@@ -992,13 +1077,25 @@ export function TaskDetailContent({
               </>
             ) : pendingApproval?.kind === "git_commit" ? (
               <>
-                <div className="flex items-center gap-2 text-xs font-semibold text-status-warning">
+                <div className={cn("flex items-center gap-2", decisionTitleClass)}>
                   <GitCommitHorizontal className="size-4 shrink-0" aria-hidden="true" />
                   <span>待你确认 Git 提交</span>
                 </div>
                 <p className="break-words text-sm text-foreground">
                   {pendingApproval.gitCommit?.suggestedMessage || pendingApproval.summary}
                 </p>
+                {inbox && !!pendingApproval.gitCommit?.suggestedFilePaths?.length && (
+                  <details className="text-xs text-muted-foreground">
+                    <summary className="cursor-pointer hover:text-foreground">
+                      建议提交的文件（{pendingApproval.gitCommit.suggestedFilePaths.length}）
+                    </summary>
+                    <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto break-all font-mono">
+                      {pendingApproval.gitCommit.suggestedFilePaths.map((path) => (
+                        <li key={path}>{path}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
                 {pendingApproval.gitCommit?.reviewReason &&
                   pendingApproval.gitCommit.reviewReason !== (pendingApproval.gitCommit.suggestedMessage || pendingApproval.summary) && (
                     <p className="break-words text-xs text-muted-foreground">
@@ -1069,7 +1166,7 @@ export function TaskDetailContent({
                     disabled={!work.projectId || !work.featureSlug}
                     onClick={() => {
                       if (work.projectId && work.featureSlug) {
-                        openBoardFeature(work.projectId, work.featureSlug, featureApprovalAttention?.threadId ?? featureOpenThreadId)
+                        openBoardFeature(work.projectId, work.featureSlug, featureApprovalAttention?.threadId ?? resolveFeatureOpenThreadId(mergedFeatureSnapshot))
                       }
                     }}
                   >
@@ -1093,14 +1190,9 @@ export function TaskDetailContent({
 
         {/* Priority 3: human_gate */}
         {showHumanGateCard && pendingHumanGate && (
-          <section
-            aria-label="特性门禁待确认"
-            className="space-y-2.5 rounded-xl border border-status-warning/40 bg-status-warning/8 p-3.5"
-          >
+          <section aria-label="特性门禁待确认" className={decisionClass}>
             <div className="space-y-1">
-              <p className="text-xs font-semibold text-status-warning">
-                特性门禁待确认 · {pendingHumanGate.label}
-              </p>
+              <p className={decisionTitleClass}>特性门禁待确认 · {pendingHumanGate.label}</p>
               {pendingHumanGate.detail && (
                 <p className="whitespace-pre-wrap break-words text-sm text-foreground">
                   {pendingHumanGate.detail}
@@ -1160,7 +1252,7 @@ export function TaskDetailContent({
               onChanged()
               onResolved?.()
             }}
-            className="mb-0"
+            className={inbox ? "mb-0 border-0 bg-transparent p-0 shadow-none" : "mb-0"}
           />
         )}
 
@@ -1176,33 +1268,12 @@ export function TaskDetailContent({
                 <p className="whitespace-pre-wrap break-words text-sm text-foreground">{failedFeatureAttention.detail}</p>
               )}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {canLaunchFeature && board?.controlFeature && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="rounded-lg"
-                  disabled={busy}
-                  onClick={() => controlFeature({ action: "manage", modelSelection: "default" })}
-                >
-                  <RefreshCw className="size-3.5" aria-hidden="true" />
-                  重新托管
-                </Button>
-              )}
-              {work.projectId && work.featureSlug && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="rounded-lg text-xs text-muted-foreground"
-                  onClick={() => openBoardFeature(work.projectId!, work.featureSlug!, failedFeatureAttention.threadId)}
-                >
-                  查看特性
-                </Button>
-              )}
-            </div>
           </section>
         )}
-
+      </>
+    ),
+    statusActions: !inbox && (
+      <>
         {/* Status action bars */}
         {isFeatureCard && (isManagedRunning || sessionRunning || canLaunchFeature) && (
           <div className="flex flex-wrap items-center gap-2">
@@ -1240,7 +1311,7 @@ export function TaskDetailContent({
                   onClick={() => startFeature({ mode: "manage", modelSelection: "default" })}
                 >
                   <Play className="size-3.5" aria-hidden="true" />
-                  {status === "todo" ? "开始托管" : "继续托管"}
+                  {showFailedFeatureCard || managedRun?.status === "failed" ? "重试托管" : status === "todo" ? "开始托管" : "继续托管"}
                 </Button>
                 <Popover open={featureStartMenuOpen} onOpenChange={setFeatureStartMenuOpen}>
                   <PopoverTrigger asChild>
@@ -1349,12 +1420,14 @@ export function TaskDetailContent({
             任务已取消，保留只读历史记录。可在右上角菜单中彻底删除。
           </div>
         )}
-
-        {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
-      </div>
-
-      {/* Clean underline sub-tabs (2 or 3 tabs depending on feature card Zhaohu config) */}
-      <div role="tablist" aria-label="任务详情分舱" className="flex shrink-0 items-center gap-5 border-b border-border px-5">
+      </>
+    ),
+    tabs: !inbox && !isFeatureCard && (
+      <div
+        role="tablist"
+        aria-label="任务详情分舱"
+        className="flex shrink-0 items-center gap-5 border-b border-border px-5"
+      >
         {detailTabs.map(tab => {
           const active = effectiveTab === tab.id
           return (
@@ -1381,155 +1454,59 @@ export function TaskDetailContent({
           )
         })}
       </div>
+    ),
+    body: !inbox && (
+      <div className={discussing ? "flex min-h-0 flex-1 flex-col" : cn(
+        "min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4", isFeatureCard && "border-t border-border"
+      )}>
+        {mergedFeatureSnapshot && board && (
+          <TaskFeatureSection
+            snapshot={mergedFeatureSnapshot}
+            error={featureDetailError}
+            refresh={refreshFeatureDetail}
+            onChanged={onChanged}
+            selectedTargetThreadId={featureTarget}
+            onSelectTargetThread={canSelectSession && sessionsReady ? selectFeatureTarget : undefined}
+            handledAttentionKinds={handledAttentionKinds}
+            handledNotificationIds={handledNotificationIds}
+          />
+        )}
 
-      {/* Single smooth scrolling body — zero nested scrollbars */}
-      <div className={discussing ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto px-5 py-4 space-y-4"}>
-        {isFeatureCard && effectiveTab === "overview" && (
-          <>
-            <section aria-label="任务要求" className="rounded-xl border border-border bg-muted/25 px-3.5 py-2.5">
-              <button
-                type="button"
-                aria-expanded={goalExpanded}
-                onClick={() => setGoalExpanded(value => !value)}
-                className="flex w-full items-center gap-1.5 text-left text-xs font-medium text-muted-foreground hover:text-foreground"
-              >
-                {goalExpanded ? (
-                  <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
-                )}
-                {work.taskOriginKind === "chat" ? "任务说明" : "任务要求"}
-              </button>
-              {canEditGoal && board ? renderField("goal") : (
-                <p className={cn("mt-1.5 whitespace-pre-wrap break-words text-sm text-foreground/90", !goalExpanded && "line-clamp-2")}>
-                  {work.goal}
-                </p>
-              )}
-            </section>
-
-            {/* Compact linked Feature section (shares featureDetail read with TaskDetailContent) */}
-            {board && (
-              <TaskFeatureSection
-                client={client}
-                work={work}
-                onChanged={onChanged}
-                featureDetail={featureDetail}
-                featureDetailError={featureDetailError}
-                onRefreshFeatureDetail={refreshFeatureDetail}
-                selectedTargetThreadId={effectiveFeatureTarget.targetThreadId}
-                onSelectTargetThread={selectFeatureTarget}
-                handledAttentionKinds={handledAttentionKinds}
-                handledNotificationIds={handledNotificationIds}
+        {discussing && (
+          <TaskCommentTimeline
+            client={client}
+            work={work}
+            bot={bot}
+            messages={timeline?.items}
+            onMore={timeline?.beforeId ? loadMore : undefined}
+            loadingMore={loadingMore}
+            error={historyError}
+            onRetry={refreshHistory}
+          >
+            {showConclusion ? (
+              <TaskMarkdownBlock
+                key={work.resultPublicationId ?? "delivery"}
+                title="交付成果"
+                rawText={conclusion}
+                warning={work.resultConclusion?.unavailableDependency && work.resultConclusion.detail
+                  ? "成果所需的服务当前不可用。" : undefined}
               />
-            )}
-          </>
-        )}
-
-        {effectiveTab === "discussion" && (
-          isFeatureCard ? (
-            <section className="space-y-3" aria-label="项目原生会话动态">
-              <div className="rounded-xl border border-border/80 bg-muted/20 px-3.5 py-2.5 text-xs text-muted-foreground">
-                特性卡直连项目模式原生会话执行，不创建独立 Bot 子会话。可在下方选择目标会话并发送补充说明或纠偏指令。
+            ) : !conclusion && !work.latestComment && work.lastCheck && status === "in_progress" && progress ? (
+              <p aria-label="最新进展" className="break-words text-sm">{progress}</p>
+            ) : status === "blocked" && !showQuestionCard && blocked && !timeline?.items.length ? (
+              <div aria-label="阻塞原因" className="space-y-1 text-sm">
+                <p className="whitespace-pre-wrap break-words text-foreground">{blocked.reason}</p>
+                {blocked.actionHint && (
+                  <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
+                )}
               </div>
-              {featureDetailError && (
-                <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
-                  <span className="flex-1">{featureDetailError}</span>
-                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={refreshFeatureDetail}>
-                    重试
-                  </Button>
-                </div>
-              )}
-              {featureSessions.length > 0 ? (
-                <ul className="space-y-1.5" aria-label="原生会话列表">
-                  {featureSessions.map(session => {
-                    const isSelectedTarget = effectiveFeatureTarget.targetThreadId === session.threadId
-                    const unavailable = session.phase === "unavailable"
-                    const lockSwitch = isManagedRunning && session.threadId !== managedRun?.currentThreadId
-                    return (
-                      <li
-                        key={session.threadId}
-                        className={cn(
-                          "flex items-center gap-2 rounded-xl border border-border/80 px-3 py-2 transition-colors hover:bg-muted/35",
-                          isSelectedTarget && "border-primary/35 bg-primary/5"
-                        )}
-                      >
-                        <button
-                          type="button"
-                          disabled={unavailable}
-                          onClick={() => {
-                            if (work.projectId && work.featureSlug) {
-                              openBoardFeature(work.projectId, work.featureSlug, session.threadId)
-                            }
-                          }}
-                          className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-xs disabled:opacity-50"
-                        >
-                          <span className="min-w-0 truncate font-medium text-foreground">{session.title}</span>
-                          {session.stageName && (
-                            <span className="shrink-0 text-[11px] text-muted-foreground">· {session.stageName}</span>
-                          )}
-                          <span className="shrink-0 text-[11px] text-muted-foreground">
-                            · {FEATURE_SESSION_PHASE_LABELS[session.phase]}
-                          </span>
-                          <ArrowUpRight className="ml-auto size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                        </button>
-                        <Button
-                          type="button"
-                          size="icon"
-                          variant="ghost"
-                          className={cn("size-7 shrink-0 rounded-lg", isSelectedTarget && "bg-primary/12 text-primary")}
-                          disabled={unavailable || lockSwitch}
-                          aria-label={`发消息到此会话：${session.title}`}
-                          title={lockSwitch ? "托管运行中不可切换会话" : "发消息到此会话"}
-                          onClick={() => selectFeatureTarget(session.threadId)}
-                        >
-                          <SendHorizontal className="size-3.5" aria-hidden="true" />
-                        </Button>
-                      </li>
-                    )
-                  })}
-                </ul>
-              ) : (
-                <p className="rounded-xl border border-dashed border-border/80 bg-muted/20 px-4 py-6 text-center text-sm text-muted-foreground">
-                  暂无项目原生会话。点击上方「开始托管」或在下方发送指令即可创建当前阶段会话。
-                </p>
-              )}
-            </section>
-          ) : (
-            <TaskCommentTimeline
-              client={client}
-              work={work}
-              bot={bot}
-              messages={timeline?.items}
-              onMore={timeline?.beforeId ? loadMore : undefined}
-              loadingMore={loadingMore}
-              error={historyError}
-              onRetry={refreshHistory}
-            >
-              {showConclusion ? (
-                <TaskMarkdownBlock
-                  key={work.resultPublicationId ?? "delivery"}
-                  title="交付成果"
-                  rawText={conclusion}
-                  warning={work.resultConclusion?.unavailableDependency && work.resultConclusion.detail
-                    ? "成果所需的服务当前不可用。" : undefined}
-                />
-              ) : !conclusion && !work.latestComment && work.lastCheck && status === "in_progress" && progress ? (
-                <p aria-label="最新进展" className="break-words text-sm">{progress}</p>
-              ) : status === "blocked" && !showQuestionCard && blocked && !timeline?.items.length ? (
-                <div aria-label="阻塞原因" className="space-y-1 text-sm">
-                  <p className="whitespace-pre-wrap break-words text-foreground">{blocked.reason}</p>
-                  {blocked.actionHint && (
-                    <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{blocked.actionHint}</p>
-                  )}
-                </div>
-              ) : null}
-            </TaskCommentTimeline>
-          )
+            ) : null}
+          </TaskCommentTimeline>
         )}
 
-        {effectiveTab === "schedule" && showScheduleTab && (
+        {effectiveTab === "schedule" && (
           <div className="space-y-4">
-            {board && !isFeatureCard && (
+            {board && (
               <TaskWakeupSection
                 client={client}
                 work={work}
@@ -1546,7 +1523,7 @@ export function TaskDetailContent({
                   <span>
                     <span className="font-medium">同步进展到招乎</span>
                     <span className="mt-0.5 block text-xs text-muted-foreground">
-                      开启后，任务阻塞、待验收与完成时同步推送到项目招乎渠道。
+                      按招乎通知设置推送到本项目已接入的渠道。
                     </span>
                   </span>
                   <Switch
@@ -1570,15 +1547,18 @@ export function TaskDetailContent({
           </div>
         )}
       </div>
-
-      {/* Sticky bottom composer */}
+    ),
+    composer: (
       <TaskStickyComposer
+        inbox={!!inbox}
         client={client}
         work={isFeatureCard ? { ...work, featureSnapshot: mergedFeatureSnapshot } : work}
         onChanged={onChanged}
         onSent={() => {
-          if (isFeatureCard) refreshFeatureDetail()
-          else {
+          if (isFeatureCard) {
+            if (featureTarget === NEW_FEATURE_SESSION_TARGET) setSelectedFeatureThreadId(null)
+            refreshFeatureDetail()
+          } else {
             if (!question && effectiveTab !== "browser") setActiveTab("discussion")
             refreshHistory()
           }
@@ -1588,12 +1568,16 @@ export function TaskDetailContent({
         inputRef={commentInput}
         disabled={busy || answering || (waitingForQuestion && (pendingQuestion === undefined || !!questionReadError))}
         revisionMode={revisionMode}
-        reviewActions={!isFeatureCard && status === "in_review" ? {
-          onAccept: () => move("done"),
-          onSetRevisionMode: focusRevisionInput,
-          acceptDisabled: busy || !board || pending,
-          primaryAccept: !hasFocusedDecisionCard
-        } : undefined}
+        reviewActions={
+          !isFeatureCard && status === "in_review" && !(inbox && question)
+            ? {
+                onAccept: () => move("done"),
+                onSetRevisionMode: focusRevisionInput,
+                acceptDisabled: busy || !board || pending,
+                primaryAccept: !hasFocusedDecisionCard
+              }
+            : undefined
+        }
         blockedActions={!isFeatureCard && status === "blocked" && !showQuestionCard ? {
           questionMode: blockedQuestionMode,
           onSetQuestionMode: next => {
@@ -1606,17 +1590,65 @@ export function TaskDetailContent({
           },
           cancelDisabled: busy || !board
         } : undefined}
-        featureTarget={
-          isFeatureCard
-            ? {
-                sessions: featureSessions,
-                targetThreadId: effectiveFeatureTarget.targetThreadId,
-                locked: effectiveFeatureTarget.locked,
-                onSelectTarget: threadId => setSelectedFeatureThreadId(threadId)
-              }
-            : undefined
-        }
+        featureTarget={sessionsReady ? featureTarget : undefined}
       />
+    )
+  }
+  const message = error && (
+    <p role="alert" className="text-xs text-destructive">
+      {error}
+    </p>
+  )
+
+  if (inbox) {
+    const decision = hasFocusedDecisionCard || showFailedFeatureCard
+    const showComposer =
+      question?.request.questions.length === 1 ||
+      (!decision && !isFeatureCard && (status === "in_review" || status === "blocked"))
+    return (
+      <>
+        {filePreview}
+        <InboxTaskPreview
+          client={client}
+          bot={bot}
+          work={work}
+          projectName={resolvedProjectName}
+          feature={mergedFeatureSnapshot}
+          timeline={timeline}
+          historyError={historyError}
+          onRetry={refreshHistory}
+          onMore={timeline?.beforeId ? loadMore : undefined}
+          loadingMore={loadingMore}
+          onOpenDetails={inbox.onOpenDetails}
+          decisions={decision ? sections.decisions : null}
+          footer={
+            error || confirmFinish || confirmCancel || showComposer ? (
+              <>
+                {message}
+                {sections.confirmations}
+                {showComposer && !confirmFinish && !confirmCancel && sections.composer}
+              </>
+            ) : null
+          }
+        />
+      </>
+    )
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      {filePreview}
+      {sections.header}
+      <div className="shrink-0 space-y-3 px-5 pt-4 pb-3">
+        {sections.context}
+        {sections.confirmations}
+        {sections.decisions}
+        {sections.statusActions}
+        {message}
+      </div>
+      {sections.tabs}
+      {sections.body}
+      {sections.composer}
     </div>
   )
 }

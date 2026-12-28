@@ -285,7 +285,7 @@ describe("统一任务更新与旧会话", () => {
     expect(f.errors).not.toHaveBeenCalled()
   })
 
-  it("提问模式只追加答复，即便模型误报交付或尝试开始修改也保留原验收和附件", async () => {
+  it("提问模式可追加同名附件，保留原附件和验收信息，禁止修改任务状态", async () => {
     const f = fixture()
     const work = await f.draft("review-question")
     await f.host.startWork(op(work, "start"))
@@ -295,7 +295,11 @@ describe("统一任务更新与旧会话", () => {
     f.host.updateWorkProgress(first.task.id, { status: "in_review", summary: "17+26=43" })
     await f.settle(first)
     const review = await f.host.board.get(work.id)
-    await f.host.commentBoardWork({ ...op(review, "question"), questionOnly: true, message: "甲批是多少件？" })
+    await f.host.commentBoardWork({
+      ...op(review, "question"),
+      questionOnly: true,
+      message: "甲批是多少件？请附清单。"
+    })
     const answer = await f.ready(work)
     const id = answer.task.id
     expect(f.store.getTask(id).origin).toMatchObject({ boardComment: true, questionOnly: true })
@@ -311,14 +315,64 @@ describe("统一任务更新与旧会话", () => {
       })
     }
     expect(f.store.pendingWorkUpdate(id)).toBeUndefined()
-    f.host.recordBoardDelivery(id, { files: [{ ...file, attachmentPath: "/wrong/清单.csv" }], callId: "late", messageId: "later" })
+    const supplement = { ...file, attachmentPath: "/answer/清单.csv" }
+    f.host.recordBoardDelivery(id, { files: [supplement], callId: "supplement", messageId: "answer" })
     answer.resolve({ state: "completed", result: "17 件" })
     await vi.waitFor(() => expect(f.store.getTask(id).state).toBe("completed"))
     const after = await f.host.board.get(work.id)
     expect(after).toMatchObject({ boardStatus: "in_review", boardEpoch: review.boardEpoch, reviewInfo: review.reviewInfo })
-    expect(after.attachments).toEqual(review.attachments)
-    expect(f.host.boardTimeline(work.id).items.filter(e => e.actor === "bot" && e.kind === "comment")
-      .map(e => e.body)).toEqual(["17+26=43", "17 件"])
+    expect(after.attachments?.map((item) => item.file)).toEqual([supplement, file])
+    const { items } = f.host.boardTimeline(work.id)
+    const replies = items.filter((e) => e.actor === "bot" && e.kind === "comment")
+    expect(replies).toMatchObject([
+      { body: "17+26=43", attachments: review.attachments },
+      { body: "17 件", attachments: [{ file: supplement }] }
+    ])
+  })
+
+  it("审核中提问仅补交 Markdown 文件时，项目任务的详情和讨论都包含附件", async () => {
+    const f = fixture()
+    await f.host.setProjectConfig("alpha", f.bot.id)
+    const work = await f.draft("question-file", { projectId: "alpha" })
+    await f.host.startWork(op(work, "start"))
+    await f.settle(await f.ready(work), delivery)
+    const review = await f.host.board.get(work.id)
+    await f.host.commentBoardWork({
+      ...op(review, "ask"),
+      questionOnly: true,
+      message: "写成 Markdown 文件"
+    })
+    const answer = await f.ready(work)
+    const file = {
+      name: "报告.md",
+      filePath: "/报告.md",
+      attachmentPath: "/copy/报告.md",
+      size: 212
+    }
+    f.host.recordBoardDelivery(answer.task.id, {
+      files: [file],
+      callId: "send",
+      messageId: "reply"
+    })
+    answer.resolve({ state: "completed", result: "", files: [file] })
+    await vi.waitFor(() => expect(f.store.getTask(answer.task.id).state).toBe("completed"))
+    const after = await f.host.board.get(work.id)
+    expect(after).toMatchObject({
+      boardStatus: "in_review",
+      boardEpoch: review.boardEpoch,
+      reviewInfo: review.reviewInfo
+    })
+    const source = {
+      threadId: work.threadId,
+      projectMainThreadId: work.parentThreadId,
+      assistantMessageId: "reply",
+      callId: "send",
+      fileIndex: 0
+    }
+    expect(after.attachments).toEqual([{ file, source }])
+    const events = f.host.boardTimeline(work.id).items
+    expect(events.at(-1)).toMatchObject({ body: "已交付文件", attachments: after.attachments })
+    expect(events.filter((event) => event.toStatus === "in_review")).toHaveLength(1)
   })
 
   it("审核中可直接补交同名文件，刷新验收信息并按轮次显示附件，也能上报阻塞", async () => {
@@ -549,8 +603,19 @@ describe("M1a 任务看板生命周期", () => {
     const qa1 = await f.ready(draft)
     expect(() => f.host.updateWorkProgress(qa1.task.id, { status: "in_progress", summary: "擅自恢复" })).toThrow("单纯答疑请省略 status")
     f.host.updateWorkProgress(qa1.task.id, { summary: "需要只读行情权限" })
+    const file = {
+      name: "权限.md",
+      filePath: "/权限.md",
+      attachmentPath: "/copy/权限.md",
+      size: 12
+    }
+    f.host.recordBoardDelivery(qa1.task.id, { files: [file], callId: "ask", messageId: "answer" })
     await f.settle(qa1)
     expect(f.store.getBoardWork(draft.id)).toMatchObject({ boardStatus: "blocked", blockedInfo: before.blockedInfo })
+    expect(f.host.boardTimeline(draft.id).items.at(-1)).toMatchObject({
+      body: "需要只读行情权限",
+      attachments: [{ file }]
+    })
 
     await f.host.commentBoardWork({ ...op(f.store.getBoardWork(draft.id), "ask-2"), message: "还有替代方案吗？", keepBlocked: true })
     const qa2 = await f.ready(draft)

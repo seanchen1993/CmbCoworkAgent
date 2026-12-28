@@ -11,6 +11,7 @@ import {
   cancelAllHarnessEnterpriseRequestScopes,
   cancelHarnessEnterpriseRequestScope,
   getEnterpriseProjectDetails,
+  getProjectReviews,
   searchDeployUnits
 } from "./enterprise-projects"
 import { HARNESS_ENTERPRISE_DETAIL_MAX_PROJECTS } from "./enterprise-projection-protocol"
@@ -45,8 +46,26 @@ describe("Harness enterprise request cancellation", () => {
     vi.unstubAllGlobals()
   })
 
+  it("仅模拟开发环境的项目流程和评审，按请求的项目编号返回数据", async () => {
+    vi.stubEnv("DEV", true)
+    vi.stubEnv("VITE_PROJECT_INDICATORS_MOCK", "1")
+    const prjCodeList = ["DEMO-1", "DEMO-2"]
+    const result = await getEnterpriseProjectDetails({ prjCodeList })
+    expect(result.projects).toMatchObject(
+      prjCodeList.map((projectCode) => ({ projectCode, phaseStatus: "ST中" }))
+    )
+    const resultReviews = await getProjectReviews({ projectCode: "DEMO-2" })
+    expect(resultReviews.tokenConfigured).toBe(true)
+    expect(resultReviews.reviews).toHaveLength(3)
+    expect(resultReviews.reviews[0].title).toContain("DEMO-2")
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it("times out deploy unit searches after 30 seconds and project details after 10", async () => {
     vi.useFakeTimers()
+    vi.stubEnv("DEV", false)
+    vi.stubEnv("VITE_KNOWLEDGE_MOCK", "0")
+    vi.stubEnv("VITE_PROJECT_INDICATORS_MOCK", "1")
     vi.stubEnv("VITE_DEPLOY_UNIT_QUERY_URL", "https://example.test/deploy-units")
     const units = searchDeployUnits({ keyword: "UNIT" }).catch((error: unknown) => error)
     const projects = getEnterpriseProjectDetails({ prjCodeList: ["PROJECT-1"] }).catch(

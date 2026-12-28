@@ -12,6 +12,7 @@ import { botInteractionRoutes } from "../services/im/bot-interaction-route"
 import {
   addFeatureSession,
   bindManagedFeatureSession,
+  boardFeatureTaskId,
   readFeatureSnapshotFull,
   publishFeatureRun,
   recoverFeatureOperations,
@@ -213,6 +214,7 @@ beforeEach(() => {
   rows.get(work.threadId)!.metadata = JSON.stringify({ botId: bot.id, botWorkId: work.id })
   host = {
     featureStore: store.features,
+    getImNotificationSettings: store.getImNotificationSettings.bind(store),
     featureStages: new Map(),
     activeFeatureWork: store.activeFeatureWork.bind(store),
     featureWork: (projectId: string, slug: string) => {
@@ -375,6 +377,7 @@ it.each(["event", "desktop"] as const)("creates one native project thread per %s
   })
   if (origin === "desktop")
     expect(botInteractionRoutes.get("child-1")?.botEventId).toBeUndefined()
+  store.setImNotification("featureReply", "group", true)
   const file = join(root, "prd.md")
   writeFileSync(file, "approved content")
   const tool = context.additionalTools!.find((t) => t.name === "bot_deliver_files")!
@@ -764,6 +767,27 @@ it("tracks new stage sessions under one owned managed run, distinguishes stoppin
   expect(notice).toHaveBeenCalledTimes(1)
 })
 
+it.each(["cancelled", "failed", "completed"] as const)("托管状态按渠道去重（%s）", (status) => {
+  projectMain()
+  const group = host.imGateway.binding("group-a")!
+  const dm = { ...group, id: "dm-a", binding: { ...group.binding, kind: "dm" as const } }
+  vi.spyOn(host, "spaceImTargets").mockReturnValue([group, dm])
+  const push = vi.fn()
+  host.imChannel.featureSpaceNotice = push
+  if (status !== "completed") store.setImNotification("featureProgress", "group", false)
+  const op = store.features.begin(owner, boardFeatureTaskId("start"), "start", "manage", []).receipt
+  store.features.active(op.id, undefined, "run")
+  publishFeatureRun({
+    projectId: feature.projectId,
+    featureId: feature.slug,
+    runId: "run",
+    botOperationId: op.id,
+    status
+  } as Parameters<typeof publishFeatureRun>[0])
+  expect(push.mock.calls.map((call) => call[1])).toEqual(status === "completed" ? [] : ["dm-a"])
+  expect(io.save).toHaveBeenCalledTimes(1)
+})
+
 it("omits the duplicate cancellation notice only for the conversation handling the stop", () => {
   projectMain()
   const op = store.features.begin(owner, "job", "start", "manage", []).receipt
@@ -847,6 +871,7 @@ it.each([true, false])(
         requestKey: "ask",
         message: "核对导出范围"
       })
+      store.setImNotification("featureReply", "group", true)
       const runtimeId = accepted ? "child-1" : "child-1__worker"
       const wait = requestUserInput({
         threadId: runtimeId,
@@ -1077,6 +1102,43 @@ it("discards an expired project decision after a restart while keeping its nativ
   recoverFeatureOperations(host, host.featureStore.unfinished())
   expect(host.featureStore.receipt(op.id).decisionId).toBeNull()
   expect(notice).not.toHaveBeenCalled()
+})
+
+it.each(["before", "during"])("关闭特性结果通知（%s）不影响问题、门禁和托管重试", async when => {
+  const mute = () => store.setImNotification("featureProgress", "group", false)
+  if (when === "before") mute()
+  const op = host.featureStore.begin(owner, "job", "managed", "manage", {}).receipt
+  host.featureStore.active(op.id, undefined, "run")
+  child("stage", "run")
+  bindManagedFeatureSession({ projectId: "project", featureId: "report", runId: "run", nodeId: "prd" }, "stage", op.id)
+  await startFeatureTurn(op.id, { threadId: "stage", message: "生成报表", userMessageId: "turn" }, {} as AgentRunDelivery)
+  if (when === "during") mute()
+  const question = botInteractionRoutes.forQuestion("stage")
+  expect(question?.conversationKey).toBe("conversation-a")
+  expect(botInteractionRoutes.get("stage")?.featureGate?.slug).toBe(feature.slug)
+  question?.onQuestionUndeliverable?.("question")
+  expect(notice).toHaveBeenCalledWith(incoming, expect.any(String), expect.stringContaining("等你回答"))
+  notice.mockClear()
+  const decision = notificationService.create({
+    kind: "decision", type: "biz_retry", title: "重试", message: "请选择下一步",
+    targets: ["app_view", "im"],
+    payload: { projectId: "project", featureId: "report", sourceThreadId: "stage", runId: "run" }
+  })
+  const { botFeatureDecisionRoutes } = await import("../services/im/bot-interaction-route")
+  expect(botFeatureDecisionRoutes.get(decision.notificationId)?.featureGate?.slug).toBe(feature.slug)
+  notificationService.finish(decision.notificationId, {
+    status: "resolved", channel: "desktop", reasonCode: "confirmed", result: "继续"
+  })
+  await context.onFinalAssistant?.({ messageId: "done", finalText: "已完成报表" })
+  context.onRunTerminated?.({ outcome: "success", code: "normal" })
+  resolveTurn()
+  await vi.waitFor(() => expect(host.featureTurns.activity(owner.id)).toBeUndefined())
+  publishFeatureRun({ projectId: feature.projectId, featureId: feature.slug, runId: "run",
+    botOperationId: op.id, status: "failed" } as Parameters<typeof publishFeatureRun>[0])
+  expect(notice).not.toHaveBeenCalled()
+  expect(io.save).toHaveBeenCalledWith(incoming.threadId, [
+    expect.objectContaining({ content: expect.stringContaining("已完成报表") })
+  ])
 })
 
 it("notifies only the requesting group of local approval and tracks native managed decisions across stage turns", async () => {

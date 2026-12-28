@@ -11,12 +11,10 @@ import { cn } from "@/lib/utils"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { UserInputResponse } from "@/types"
 import type { BotClient } from "../../../../shared/bots/contracts"
-import type { BotFeatureSession } from "../../../../shared/bots/feature"
 import { BOARD_LABELS, formatBoardTime, isBoardWorkRunning } from "./board-format"
 import type { BoardBotProfile, BotBoardAttachment, BotBoardEvent, BotBoardWorkItem, BotBoardWorkOperation, BotWorkQuestion } from "../../../../shared/bots/work"
 import {
   boardOperation,
-  FEATURE_SESSION_PHASE_LABELS,
   isFeatureBoardWork,
   NEW_FEATURE_SESSION_TARGET,
   sendBoardProgress
@@ -52,7 +50,16 @@ export function TaskDeliveryFiles({ client, botId, attachments }: {
   </div>
 }
 
-function ProgressEvent({ event, previous, isLatest, hideBlockedDetail, actionHint, bot, client, botId }: {
+export function ProgressEvent({
+  event,
+  previous,
+  isLatest,
+  hideBlockedDetail,
+  actionHint,
+  bot,
+  client,
+  botId
+}: {
   event: BotBoardEvent
   previous?: BotBoardEvent
   isLatest?: boolean
@@ -253,13 +260,6 @@ function canCommentOnWork(work: BotBoardWorkItem) {
     !(boardStatus === "blocked" && work.blockedInfo?.kind === "browser")
 }
 
-export interface FeatureComposerTarget {
-  sessions: BotFeatureSession[]
-  targetThreadId: string
-  locked: boolean
-  onSelectTarget(threadId: string): void
-}
-
 export function TaskStickyComposer({
   client,
   work,
@@ -269,6 +269,7 @@ export function TaskStickyComposer({
   onAnswer,
   inputRef,
   disabled,
+  inbox = false,
   revisionMode = false,
   reviewActions,
   blockedActions,
@@ -282,6 +283,7 @@ export function TaskStickyComposer({
   onAnswer(response: UserInputResponse): Promise<void>
   inputRef: Ref<HTMLTextAreaElement>
   disabled: boolean
+  inbox?: boolean
   revisionMode?: boolean
   reviewActions?: {
     onAccept(): void
@@ -295,8 +297,9 @@ export function TaskStickyComposer({
     onCancel(): void
     cancelDisabled: boolean
   }
-  featureTarget?: FeatureComposerTarget
+  featureTarget?: string
 }) {
+  const [replyOpen, setReplyOpen] = useState(false)
   const [draft, setDraft] = useState("")
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState("")
@@ -305,10 +308,13 @@ export function TaskStickyComposer({
   const { boardStatus } = work
   if (!client.board || !canCommentOnWork(work)) return null
 
+  const isFeature = isFeatureBoardWork(work)
   const questionCount = question?.request.questions.length ?? 0
+  const needsTarget = isFeature && !featureTarget && questionCount !== 1
+  const compactReview = inbox && reviewActions && !question
   const isRevision = revisionMode && boardStatus === "in_review"
-  const isBlockedContinue = Boolean(!featureTarget && boardStatus === "blocked" && blockedActions && !blockedActions.questionMode)
-  const isBlockedQuestion = Boolean(!featureTarget && boardStatus === "blocked" && blockedActions && blockedActions.questionMode)
+  const isBlockedContinue = Boolean(!isFeature && boardStatus === "blocked" && blockedActions && !blockedActions.questionMode)
+  const isBlockedQuestion = Boolean(!isFeature && boardStatus === "blocked" && blockedActions && blockedActions.questionMode)
   const emphasizeComposer = isRevision || isBlockedContinue
   const submitLabel = sending ? "发送中…" : isRevision ? "退回修改" : isBlockedContinue ? "继续执行" : "发送"
   let placeholder = isRevision
@@ -319,9 +325,12 @@ export function TaskStickyComposer({
         ? "针对当前阻塞原因提问…"
         : boardStatus === "in_review"
           ? "针对当前成果提问…"
-          : featureTarget
-            ? "发送补充说明或纠偏指令到目标项目会话…"
-            : "给 Bot 补充说明或指令…"
+          : "给 Bot 补充说明或指令…"
+  if (isFeature) {
+    placeholder = needsTarget ? "请先选择项目会话…"
+      : featureTarget === NEW_FEATURE_SESSION_TARGET ? "发送消息并新建当前阶段会话…"
+      : "给选中的会话发送消息…"
+  }
   if (questionCount === 1) placeholder = "直接输入回答当前问题，或在上方选择选项…"
   if (questionCount > 1) placeholder = "请先在上方回答当前问题；此处发送将作为补充评论排队"
 
@@ -329,7 +338,7 @@ export function TaskStickyComposer({
     event.preventDefault()
     const board = client.board
     const message = draft.trim()
-    if (!board || !message || sending || disabled) return
+    if (!board || !message || sending || disabled || needsTarget) return
     setSending(true)
     setSendError("")
     setSendStatus("")
@@ -344,14 +353,15 @@ export function TaskStickyComposer({
         return board.comment({
           ...operation,
           message,
-          ...(!featureTarget && boardStatus === "in_review" && !isRevision ? { questionOnly: true } : {}),
+          ...(!isFeature && boardStatus === "in_review" && !isRevision ? { questionOnly: true } : {}),
           ...(isBlockedQuestion ? { keepBlocked: true } : {}),
-          ...(featureTarget ? { targetThreadId: featureTarget.targetThreadId } : {})
+          ...(featureTarget ? { targetThreadId: featureTarget } : {})
         })
       })
       setSendStatus(isRevision ? "已退回修改。" : isBlockedContinue ? "已补充说明，任务恢复进行中。" : result)
       setDraft("")
       setAttempt(undefined)
+      setReplyOpen(false)
       if (isRevision) reviewActions?.onSetRevisionMode(false)
       onSent?.()
     } catch (cause) {
@@ -362,66 +372,48 @@ export function TaskStickyComposer({
     }
   }
 
-  const selectableSessions = featureTarget
-    ? featureTarget.sessions.filter(session => session.phase !== "unavailable")
-    : []
-
   return (
     <form
-      className="shrink-0 space-y-2 bg-background px-4 pb-4 pt-2"
+      className={inbox ? "space-y-3" : "shrink-0 space-y-2 bg-background px-4 pb-4 pt-2"}
       onSubmit={event => void submit(event)}
     >
-      {featureTarget && (
+      {!isFeature && boardStatus === "in_review" && reviewActions && (
         <div
-          aria-label="发送目标会话"
-          className="flex items-center gap-1.5 text-xs text-muted-foreground"
+          className={
+            compactReview
+              ? "flex flex-wrap items-center justify-end gap-2"
+              : "flex items-center justify-between gap-2"
+          }
         >
-          {featureTarget.locked ? (
-            <>
-              <span className="shrink-0">发往：</span>
-              <span className="min-w-0 truncate font-medium text-foreground/90">
-                当前托管会话（托管中 · 仅可纠偏本会话）
-              </span>
-            </>
-          ) : (
-            <>
-              <label htmlFor={`feature-target-${work.id}`} className="shrink-0">
-                发往：
-              </label>
-              <select
-                id={`feature-target-${work.id}`}
-                aria-label="选择发送目标会话"
-                value={featureTarget.targetThreadId}
-                disabled={sending || disabled}
-                onChange={event => featureTarget.onSelectTarget(event.target.value)}
-                className="h-6 min-w-0 flex-1 truncate rounded-md border border-border/80 bg-muted/35 px-2 text-xs font-medium text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-              >
-                {selectableSessions.map(session => (
-                  <option key={session.threadId} value={session.threadId}>
-                    {session.title} · {FEATURE_SESSION_PHASE_LABELS[session.phase]}
-                  </option>
-                ))}
-                <option value={NEW_FEATURE_SESSION_TARGET}>＋ 新建当前阶段会话</option>
-              </select>
-            </>
-          )}
-        </div>
-      )}
-      {!featureTarget && boardStatus === "in_review" && reviewActions && (
-        <div className="flex items-center justify-between gap-2">
-          <div role="group" aria-label="回复方式" className="flex rounded-lg bg-muted p-0.5">
-            {[false, true].map(revise => (
+          <div
+            role="group"
+            aria-label="回复方式"
+            className={compactReview ? "flex gap-2" : "flex rounded-lg bg-muted p-0.5"}
+          >
+            {[false, true].map((revise) => (
               <button
                 key={String(revise)}
                 type="button"
-                aria-pressed={isRevision === revise}
+                aria-pressed={(!compactReview || replyOpen) && isRevision === revise}
                 disabled={sending || disabled || (revise && reviewActions.acceptDisabled)}
-                onClick={() => reviewActions.onSetRevisionMode(revise)}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium disabled:opacity-50",
-                  isRevision === revise ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
-                )}
+                onClick={() => {
+                  if (compactReview) setReplyOpen(!replyOpen || isRevision !== revise)
+                  reviewActions.onSetRevisionMode(revise)
+                }}
+                className={
+                  compactReview
+                    ? "inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg border border-border px-3 text-xs font-medium hover:bg-muted aria-pressed:bg-muted disabled:opacity-50"
+                    : cn(
+                        "inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-2 text-xs font-medium disabled:opacity-50",
+                        isRevision === revise
+                          ? "bg-background text-foreground shadow-sm"
+                          : "text-muted-foreground hover:text-foreground"
+                      )
+                }
               >
+                {compactReview && !revise && (
+                  <MessagesSquare className="size-3.5" aria-hidden="true" />
+                )}
                 {revise && <RotateCcw className="size-3.5" aria-hidden="true" />}
                 {revise ? "退回修改" : "提问"}
               </button>
@@ -432,7 +424,12 @@ export function TaskStickyComposer({
             size="sm"
             className="rounded-lg"
             data-board-primary-action={reviewActions.primaryAccept ? "accept-review" : undefined}
-            disabled={reviewActions.acceptDisabled}
+            title={
+              compactReview && reviewActions.primaryAccept
+                ? "确认完成（⌘ Enter / Ctrl + Enter）"
+                : undefined
+            }
+            disabled={reviewActions.acceptDisabled || sending}
             onClick={reviewActions.onAccept}
           >
             <CheckCircle2 className="size-3.5" aria-hidden="true" />
@@ -440,7 +437,7 @@ export function TaskStickyComposer({
           </Button>
         </div>
       )}
-      {!featureTarget && boardStatus === "blocked" && blockedActions && (
+      {!isFeature && boardStatus === "blocked" && blockedActions && (
         <div className="flex items-center justify-between gap-2">
           <div role="group" aria-label="回复方式" className="flex rounded-lg bg-muted p-0.5">
             {[false, true].map(ask => (
@@ -473,48 +470,64 @@ export function TaskStickyComposer({
           </Button>
         </div>
       )}
-      <div
-        className={cn(
-          "flex items-end gap-2 rounded-2xl border border-border bg-[var(--bot-elevated,var(--background))] py-2 pl-4 pr-2 shadow-sm transition-colors focus-within:border-foreground/35 dark:border-white/15 dark:focus-within:border-white/40",
-          emphasizeComposer && "border-primary/50 ring-1 ring-primary/20 focus-within:border-primary/50 dark:border-primary/50 dark:focus-within:border-primary/50"
-        )}
-      >
-        <textarea
-          ref={inputRef}
-          rows={1}
-          aria-label="评论或补充指令"
-          className="max-h-32 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-5 outline-none [field-sizing:content] placeholder:text-muted-foreground disabled:opacity-50"
-          placeholder={placeholder}
-          value={draft}
-          maxLength={30000}
-          disabled={sending || disabled}
-          onChange={event => {
-            setDraft(event.target.value)
-            setSendStatus("")
-            setSendError("")
-          }}
-          onKeyDown={event => {
-            if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing ||
-                event.nativeEvent.keyCode === 229) return
-            event.preventDefault()
-            event.currentTarget.form?.requestSubmit()
-          }}
-        />
-        <Button
-          type="submit"
-          size="sm"
-          aria-label={submitLabel}
-          title={submitLabel + "（Enter），Shift + Enter 换行"}
-          className={cn("h-8 shrink-0 rounded-full", !emphasizeComposer && "size-8 p-0 disabled:opacity-35")}
-          disabled={sending || disabled || !draft.trim()}
+      {(!compactReview || replyOpen) && (
+        <div
+          className={cn(
+            "flex items-end gap-2 rounded-2xl border border-border bg-[var(--bot-elevated,var(--background))] py-2 pl-4 pr-2 shadow-sm transition-colors focus-within:border-foreground/35 dark:border-white/15 dark:focus-within:border-white/40",
+            emphasizeComposer &&
+              "border-primary/50 ring-1 ring-primary/20 focus-within:border-primary/50 dark:border-primary/50 dark:focus-within:border-primary/50"
+          )}
         >
-          {sending ? <LoaderCircle className="size-4 animate-spin" aria-hidden="true" /> :
-            emphasizeComposer ? submitLabel : <ArrowUp className="size-4" aria-hidden="true" />}
-        </Button>
-      </div>
+          <textarea
+            ref={inputRef}
+            rows={1}
+            aria-label="评论或补充指令"
+            className="max-h-32 min-h-8 min-w-0 flex-1 resize-none bg-transparent py-1.5 text-sm leading-5 outline-none [field-sizing:content] placeholder:text-muted-foreground disabled:opacity-50"
+            placeholder={placeholder}
+            value={draft}
+            maxLength={30000}
+            disabled={sending || disabled}
+            onChange={(event) => {
+              setDraft(event.target.value)
+              setSendStatus("")
+              setSendError("")
+            }}
+            onKeyDown={(event) => {
+              if (
+                event.key !== "Enter" ||
+                event.shiftKey ||
+                event.nativeEvent.isComposing ||
+                event.nativeEvent.keyCode === 229
+              )
+                return
+              event.preventDefault()
+              event.currentTarget.form?.requestSubmit()
+            }}
+          />
+          <Button
+            type="submit"
+            size="sm"
+            aria-label={submitLabel}
+            title={submitLabel + "（Enter），Shift + Enter 换行"}
+            className={cn(
+              "h-8 shrink-0 rounded-full",
+              !emphasizeComposer && "size-8 p-0 disabled:opacity-35"
+            )}
+            disabled={sending || disabled || needsTarget || !draft.trim()}
+          >
+            {sending ? (
+              <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+            ) : emphasizeComposer ? (
+              submitLabel
+            ) : (
+              <ArrowUp className="size-4" aria-hidden="true" />
+            )}
+          </Button>
+        </div>
+      )}
       {sendError && <p role="alert" className="text-xs text-destructive">{sendError}</p>}
       {sendStatus && <p role="status" className={cn("text-xs text-muted-foreground",
-        !featureTarget && sendStatus === "评论已发送。" && "sr-only")}>{sendStatus}</p>}
+        sendStatus === "评论已发送。" && "sr-only")}>{sendStatus}</p>}
     </form>
   )
 }

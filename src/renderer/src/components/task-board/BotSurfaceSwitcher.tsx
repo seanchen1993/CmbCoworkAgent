@@ -1,4 +1,9 @@
-import { Check, Settings2 } from "lucide-react"
+import { useEffect, useState } from "react"
+import { Info, Settings2 } from "lucide-react"
+import { toast } from "sonner"
+import { botErrorMessage } from "@/lib/bot-error-message"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import type { BotImClient, BotImNotificationSettings } from "../../../../shared/bots/im-channel"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Switch } from "@/components/ui/switch"
@@ -11,12 +16,111 @@ const SURFACES = [
 ] as const
 
 const PREFERENCE_OPTIONS: ReadonlyArray<{ value: BotSurfacePreference; label: string }> = [
-  { value: "remember", label: "记住上次使用的视图" },
-  { value: "board", label: "始终默认打开任务视图" },
-  { value: "bots", label: "始终默认打开 Bots" }
+  { value: "remember", label: "沿用上次" },
+  { value: "board", label: "任务视图" },
+  { value: "bots", label: "Bots" }
 ]
 
+const NOTIFICATIONS = [
+  {
+    kind: "appChat",
+    label: "Bot 对话",
+    hint: "同步你在 App 主对话或项目对话中发出的消息和 Bot 的回复。开启群聊后，群成员也能看到这些内容。"
+  },
+  {
+    section: "普通任务",
+    kind: "taskProgress",
+    label: "任务进展",
+    hint: "任务受阻、待验收或完成时通知。群聊还会收到交期变更。已通知过进展的任务取消时也会提醒。"
+  },
+  {
+    section: "项目模式",
+    kind: "attention",
+    label: "待处理事项",
+    hint: "需要你回答问题、确认能否进入下一阶段或决定是否重试托管时，始终通知。"
+  },
+  { kind: "featureProgress", label: "特性进展", hint: "特性完成、托管失败或停止时通知。" },
+  { kind: "featureReply", label: "Agent 每轮回复", hint: "接收特性会话中 Agent 每轮执行结束后的最终回复。" }
+] as const
+const CHANNELS = { group: "群聊", dm: "本人私聊" } as const
+
+function NotificationSettings({ im }: { im: BotImClient }) {
+  const [settings, setSettings] = useState<BotImNotificationSettings>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
+  useEffect(() => {
+    let active = true
+    void im
+      .getNotificationSettings()
+      .then((value) => {
+        if (active) setSettings(value)
+      })
+      .catch((cause) => {
+        if (active) setError(botErrorMessage(cause, "无法读取招乎通知设置。"))
+      })
+    return () => {
+      active = false
+    }
+  }, [im])
+  const save = async (...args: Parameters<BotImClient["setNotification"]>) => {
+    setSaving(true)
+    try {
+      setSettings(await im.setNotification(...args))
+    } catch (cause) {
+      toast.error(botErrorMessage(cause, "无法保存招乎通知设置。"))
+    } finally {
+      setSaving(false)
+    }
+  }
+  if (error) return <p role="alert" className="text-xs text-destructive">{error}</p>
+  if (!settings) return <p role="status" className="text-xs text-muted-foreground">正在读取…</p>
+  return (
+    <TooltipProvider delayDuration={200}>
+      <div className="grid grid-cols-[minmax(0,1fr)_4rem_4rem] items-center text-[13px]">
+        <h3 className="text-sm font-semibold">通过招乎接收</h3>
+        {Object.values(CHANNELS).map((label) => (
+          <span key={label} className="text-center text-xs text-muted-foreground">
+            {label}
+          </span>
+        ))}
+        {NOTIFICATIONS.map((row) => (
+          <div key={row.kind} className="contents">
+            {"section" in row && (
+              <h4 className="col-span-full mt-3 mb-1 flex items-center gap-3 font-semibold text-foreground">
+                {row.section}
+                <span aria-hidden="true" className="h-px flex-1 bg-foreground/10 dark:bg-white/15" />
+              </h4>
+            )}
+            <Tooltip>
+              <TooltipTrigger className="ml-3 flex min-h-9 items-center gap-1.5 justify-self-start rounded text-left focus-visible:ring-2 focus-visible:ring-ring">
+                {row.label}
+                <Info className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent className="bot-control-tooltip max-w-64">{row.hint}</TooltipContent>
+            </Tooltip>
+            {row.kind === "attention" ? (
+              <span className="col-span-2 text-center text-xs text-muted-foreground">始终通知</span>
+            ) : (
+              (["group", "dm"] as const).map((channel) => (
+                <Switch
+                  key={channel}
+                  className="justify-self-center"
+                  aria-label={row.label + " · " + CHANNELS[channel]}
+                  checked={settings[row.kind][channel]}
+                  disabled={saving}
+                  onCheckedChange={(enabled) => void save(row.kind, channel, enabled)}
+                />
+              ))
+            )}
+          </div>
+        ))}
+      </div>
+    </TooltipProvider>
+  )
+}
+
 export function BotSurfaceSwitcher({
+  im,
   surface,
   preference,
   hasAttention = false,
@@ -27,6 +131,7 @@ export function BotSurfaceSwitcher({
   onToggleClosedColumns,
   className
 }: {
+  im?: BotImClient
   surface: "board" | "bots"
   preference: BotSurfacePreference
   hasAttention?: boolean
@@ -77,46 +182,48 @@ export function BotSurfaceSwitcher({
             variant="ghost"
             size="icon"
             className="size-8 rounded-lg text-muted-foreground hover:text-foreground data-[state=open]:bg-foreground/10"
-            aria-label="视图设置"
-            title="视图设置"
+            aria-label="设置"
+            title="设置"
           >
             <Settings2 className="size-4" aria-hidden="true" />
           </Button>
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-60 rounded-xl p-1.5" aria-label="视图设置">
-          <p className="px-2 py-1 text-xs font-medium text-muted-foreground">默认进入视图</p>
-          <div role="radiogroup" aria-label="默认进入视图" className="space-y-0.5">
-            {PREFERENCE_OPTIONS.map(option => {
-              const selected = preference === option.value
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => onChangePreference(option.value)}
-                  className={cn(
-                    "flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-muted",
-                    selected ? "font-medium text-foreground" : "text-muted-foreground"
-                  )}
-                >
-                  <Check
-                    className={cn("size-3.5 shrink-0", selected ? "opacity-100 text-primary" : "opacity-0")}
-                    aria-hidden="true"
+        <PopoverContent
+          data-bot-settings
+          data-bot-popup
+          align="start"
+          className="bot-workspace-menu max-h-[var(--radix-popover-content-available-height)] w-[min(22.5rem,calc(100vw-1rem))] overflow-y-auto rounded-xl"
+          aria-label="设置"
+        >
+          <fieldset className="min-w-0">
+            <legend className="mb-2 text-sm font-semibold">默认进入视图</legend>
+            <div className="grid grid-cols-3 rounded-[10px] bg-foreground/[0.06] p-[3px] dark:bg-white/10">
+              {PREFERENCE_OPTIONS.map((option) => (
+                <label key={option.value} className="cursor-pointer">
+                  <input
+                    type="radio"
+                    name="bot-surface-preference"
+                    className="peer sr-only"
+                    checked={preference === option.value}
+                    onChange={() => onChangePreference(option.value)}
                   />
-                  <span>{option.label}</span>
-                </button>
-              )
-            })}
-          </div>
-          {surface === "board" && onToggleClosedColumns && (
-            <div className="mt-1.5 border-t border-border pt-1.5">
-              <p className="px-2 py-1 text-xs font-medium text-muted-foreground">任务列表</p>
-              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs text-foreground transition-colors hover:bg-muted">
-                <span>显示已完成/已取消任务</span>
-                <Switch checked={showClosedColumns} onCheckedChange={onToggleClosedColumns} />
-              </label>
+                  <span className="flex h-7 items-center justify-center rounded-[7px] text-xs font-medium text-muted-foreground transition-colors peer-checked:bg-white peer-checked:text-foreground peer-checked:shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-ring hover:text-foreground dark:peer-checked:bg-white/15">
+                    {option.label}
+                  </span>
+                </label>
+              ))}
             </div>
+          </fieldset>
+          {surface === "board" && onToggleClosedColumns && (
+            <label className="mt-3 flex cursor-pointer items-center justify-between gap-2 text-[13px]">
+              显示已完成和已取消的任务
+              <Switch checked={showClosedColumns} onCheckedChange={onToggleClosedColumns} />
+            </label>
+          )}
+          {im && (
+            <section className="mt-4 border-t border-border pt-4">
+              <NotificationSettings im={im} />
+            </section>
           )}
         </PopoverContent>
       </Popover>

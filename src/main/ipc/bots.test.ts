@@ -31,6 +31,8 @@ vi.mock("../harness-board/catalog-client", async importOriginal => ({
 const fixture = vi.hoisted(() => ({
   getHost: vi.fn(),
   listProjectConfigs: () => [],
+  getImNotificationSettings: vi.fn(),
+  setImNotification: vi.fn(),
   featureStore: { unfinished: () => [], activeFeatureProjects: () => [] },
   conversationLinks: { forBot: () => [], forThread: () => null },
   introduce: vi.fn(),
@@ -182,6 +184,20 @@ beforeEach(() => {
   vi.clearAllMocks()
   fixture.getHost.mockImplementation(() => fixture)
 })
+it("仅本机桌面可配置招乎通知，人工介入节点不接受配置", () => {
+  const frame = {}
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame })
+  const channel = "bots:im:set-notification"
+  expect(() => register()(channel, "local", "taskProgress", "dm", false)).toThrow("本机桌面")
+  expect(() => call(channel, "local", "attention", "group", false)).toThrow("招乎通知选项无效")
+  expect(() => call(channel, "local", "featureReply", "all", true)).toThrow("招乎通知选项无效")
+  expect(() => call(channel, "local", "taskProgress", "dm", "true")).toThrow("招乎通知选项无效")
+  call(channel, "local", "featureReply", "dm", true)
+  expect(fixture.setImNotification).toHaveBeenCalledExactlyOnceWith("featureReply", "dm", true)
+  call("bots:im:notifications", "local")
+  expect(fixture.getImNotificationSettings).toHaveBeenCalledTimes(1)
+})
+
 it("allows directory search without a Bot socket, only from the current main document", async () => {
   const frame = {}
   const sender = { mainFrame: frame, isDestroyed: () => false }

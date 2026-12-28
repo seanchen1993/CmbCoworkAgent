@@ -246,7 +246,7 @@ export function buildBotWorkTurnContext(
     details,
     "Current board status: " + board.boardStatus,
     access === "comment"
-      ? "本轮只答疑，直接在最终回复中回答，应用会保存为评论。无需调用 bot_work_update。不得修改任务状态、替换交付或调用 bot_work_set_followup。"
+      ? "本轮只答疑，直接在最终回复中回答，应用会保存为评论。用户要求补充附件时，用 bot_deliver_files 随答复交付。无需调用 bot_work_update。不得修改任务状态、替换原验收成果或调用 bot_work_set_followup。"
       : access === "report" ? "Reporting is available for this execution."
       : "Reporting is unavailable for this execution. Skip task updates, including comments. Give existing findings in the final reply.",
     access === "comment" ? "" : workSource(task, access === "report" ? board : undefined),
