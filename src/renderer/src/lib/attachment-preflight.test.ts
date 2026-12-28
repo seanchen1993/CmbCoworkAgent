@@ -280,6 +280,20 @@ describe("renderer attachment delivery decisions", () => {
   })
 })
 
+it("warns once when Enter beats the slide preview, without blocking normal image delivery", async () => {
+  const warn = vi.fn()
+  const recipient = (filename: string) => ({
+    botId: "b", scope: { ...text, mode: "images" as const, capability: "vision" as const, omittedImages: 0 },
+    fileSummaries: [{ position: 1, filename, kind: "document" as const, mode: "images" as const, imageCount: 1 }]
+  })
+  const slides = [recipient("slides.PPTX"), { ...recipient("second.ppsm"), botId: "c" }]
+  await presentDraftDelivery(undefined, slides, warn)
+  await presentDraftDelivery(slides, slides, warn)
+  await presentDraftDelivery(undefined, [recipient("letter.docx")], warn)
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("裁剪"))
+  expect(useAttachmentConfirmation.getState().pending).toBeNull()
+})
+
 it("warns about uncropped PowerPoint images only for visual recipients, including @file", () => {
   const file = { position: 1, filename: "Slides.PPTX", kind: "document" as const, imageCount: 1 }
   const describe = (mode: "images" | "text") => describeRecipientDelivery({

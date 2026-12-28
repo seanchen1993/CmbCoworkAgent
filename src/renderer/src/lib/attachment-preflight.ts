@@ -70,10 +70,14 @@ export function attachmentModelName(ref: string, models?: readonly { id: string;
   return label
 }
 
+function sendsSlideImages(recipient: BotAttachmentRecipient) {
+  return recipient.fileSummaries?.some(file => file.mode === "images" && /\.pp[ts][xm]$/i.test(file.filename))
+}
+
 export function describeRecipientDelivery(recipient: BotAttachmentRecipient, name?: (id: string) => string) {
   const summary = describeDelivery(recipient.scope, recipient.fileSummaries)
   const lines = [`${name?.(recipient.botId) ?? attachmentModelName(recipient.scope.modelId)}：${summary}`]
-  if (recipient.fileSummaries?.some(file => file.mode === "images" && /\.pp[ts][xm]$/i.test(file.filename)))
+  if (sendsSlideImages(recipient))
     lines[0] += " · " + presentationImageNotice
   for (const file of recipient.fileSummaries ?? []) {
     const label = `附件 ${file.position} · ${readableAttachmentName(file.filename)}`
@@ -156,8 +160,7 @@ export function assertStableAttachmentRoute(prior: readonly BotAttachmentRecipie
 export async function reviewAttachmentChange(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], name?: (id: string) => string, compareFiles = true) {
   assertStableAttachmentRoute(prior, actual)
-  if (prior ? sameRecipientDelivery(prior, actual, compareFiles) :
-    actual.every(item => item.scope.mode === "images" && !hasTextGap(item.scope, item.fileSummaries))) return
+  if (prior && sameRecipientDelivery(prior, actual, compareFiles)) return
   const accepted = await askAboutAttachments({
     title: "请确认发送内容",
     description: "附件的发送范围有变化，请核对后再发送。",
@@ -174,6 +177,11 @@ export type DeliveryCheck = (allowTextOnly: boolean) => Promise<BotAttachmentRec
 export async function presentDraftDelivery(prior: readonly BotAttachmentRecipient[] | undefined,
   actual: BotAttachmentRecipient[], warn: (message: string) => void, name?: (id: string) => string) {
   if (actual.some(item => item.scope.mode === "images" || item.scope.omittedImages)) {
+    // Enter can beat the draft notice. Preserve the original-image warning without another dialog.
+    if (!prior && actual.every(item => item.scope.mode === "images" && !hasTextGap(item.scope, item.fileSummaries))) {
+      if (actual.some(sendsSlideImages)) warn(presentationImageNotice)
+      return
+    }
     return reviewAttachmentChange(prior, actual, name)
   }
   assertStableAttachmentRoute(prior, actual)

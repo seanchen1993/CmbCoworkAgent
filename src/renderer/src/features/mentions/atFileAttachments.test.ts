@@ -128,6 +128,24 @@ describe("bounded @file attachment reads", () => {
     await expect(resolveAtFileAttachments({ ...params, readWorkspaceImage })).rejects.toThrow("image failed")
   })
 
+  it.each(["docx", "xlsx", "pdf", "pptx", "html"])("keeps @file %s preview diagnostics off the send path", async ext => {
+    const filename = "report." + ext
+    const path = "/" + filename
+    const visualNotice = "部分文档视觉内容未读取"
+    const readWorkspaceImage = vi.fn(async () => ({
+      filename, filePath: path, content: "text", size: 10, mimeType: "application/octet-stream",
+      truncated: false, visualNotice
+    }))
+    const result = await resolveAtFileAttachments({
+      rawMessage: "review @" + filename, attachments: [], mentionedFiles: [], workspacePath: "/workspace",
+      workspaceFiles: [{ path, name: filename, is_dir: false } as FileInfo],
+      maxAttachments: 3, maxTotalChars: 100, readWorkspaceFile: vi.fn(), readWorkspaceImage
+    })
+    expect(readWorkspaceImage).toHaveBeenCalledWith(path, 100)
+    expect(result.attachments[0].visualNotice).toBe(visualNotice)
+    expect(result.warningMessage).toBeUndefined()
+  })
+
   it("counts only new @files against an already full attachment list", async () => {
     const workspaceFiles = ["a.txt", "b.txt", "c.txt", "d.txt"].map(path => ({ path, name: path, is_dir: false } as FileInfo))
     const attachments = workspaceFiles.slice(0, 3).map(file => ({
@@ -275,7 +293,6 @@ describe("bounded @file attachment reads", () => {
     const staged = vi.fn(async (path: string, chars: number): Promise<FileAttachment> => ({
       filename: path.slice(1), filePath: path, botInputId: "input-" + paths.indexOf(path), truncated: false, size: 80,
       mimeType: path.endsWith(".png") ? "image/png" : "text/plain", content: "q".repeat(chars),
-      visualNotice: path.endsWith(".docx") ? "部分文档视觉内容未读取" : undefined,
       textSource: { firstAuthorOffset: chars ? 0 : null }, embeddedImageCount: path.endsWith(".docx") ? 1 : 0
     }))
     const previews = await inspectDraftWorkspaceMentions([existing], paths, true, inspect)
@@ -287,7 +304,6 @@ describe("bounded @file attachment reads", () => {
     const calls = paths.map((path, i) => [path, expected[i]])
     expect(inspect.mock.calls).toEqual(calls.map((call, i) => [...call, existing.size + i * 80]))
     expect(staged.mock.calls).toEqual(calls)
-    expect(result.warningMessage).toBeUndefined()
     expect(result.attachments.map(file => file.filename)).toEqual(["previous.txt", ...names])
     expect(result.attachments.reduce((sum, file) => sum + file.content.length, 0)).toBe(96_000)
     const { planAttachmentDelivery, summarizeAttachmentFiles, mentionForDisplay } = await import("../../../../shared/attachment-delivery")
