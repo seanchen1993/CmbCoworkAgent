@@ -158,6 +158,7 @@ import {
   type SkillHookContextProvider
 } from "./local-sandbox"
 import { ensureBundledMacRipgrepOnPath } from "./ripgrep"
+import { formatExecuteResponse } from "./command-receipt"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
 import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
 import { createFileObserver } from "../services/turn-file-client"
@@ -3121,19 +3122,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     const sandbox = filesystemBackend as LocalSandbox
     const originalExecute = mw.tools?.find((tool) => tool.name === "execute")
     if (originalExecute) {
-      const formatExecuteResponse = (result: import("deepagents").ExecuteResponse): string => {
-        const parts = [result.output]
-        if (result.exitCode !== null) {
-          const status = result.exitCode === 0 ? "succeeded" : "failed"
-          parts.push(`\n[Command ${status} with exit code ${result.exitCode}]`)
-        }
-        if (result.truncated) parts.push("\n[Output was truncated due to size limits]")
-        return parts.join("")
-      }
       const runExecute = async (
         input: { command: string; cwd?: string; run_in_background?: boolean; notify_on_complete?: boolean },
-        config?: RunnableConfig
-      ): Promise<string> => {
+        config?: RunnableConfig,
+        agentCallId?: string
+      ): Promise<string | ToolMessage> => {
         const readOnlyShell =
           filesystemAccess?.shellAccess === "read_only" ||
           filesystemAccess?.workload === "read_only"
@@ -3162,11 +3155,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               silentBackgroundServices || retainedBackgroundCommands ? input.notify_on_complete : undefined
             )
           }
-          return formatExecuteResponse(await sandbox.execute(input.command, input.cwd))
+          return formatExecuteResponse(await sandbox.execute(input.command, input.cwd), agentCallId)
         }
         if (!shellTaskBackend) {
           if (input.cwd?.trim() && typeof sandbox.execute === "function") {
-            return formatExecuteResponse(await sandbox.execute(input.command, input.cwd))
+            return formatExecuteResponse(await sandbox.execute(input.command, input.cwd), agentCallId)
           }
           const result: unknown = await originalExecute.invoke({ command: input.command })
           return typeof result === "string" ? result : (JSON.stringify(result) ?? String(result))
@@ -3192,7 +3185,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         })
         return execution.status === "background"
           ? execution.output
-          : formatExecuteResponse(execution.result)
+          : formatExecuteResponse(execution.result, agentCallId)
       }
       const customExecute = lcTool(
         async (
@@ -3203,18 +3196,19 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             notify_on_complete?: boolean
           },
           config?: RunnableConfig
-        ): Promise<string> => {
+        ): Promise<string | ToolMessage> => {
           const traceContext = soloTaskTraceManager
             ? resolveReadFileTraceContext(config, (agentId) =>
                 soloTaskTraceManager.getTraceContextForOwner(agentId)
               )
             : undefined
-          const invoke = () => traceContext
-            ? executeTraceContext.run(traceContext, () => runExecute(input, config))
-            : runExecute(input, config)
-          const owner = foregroundCommandEvidence.getStore()
           const source = config as { toolCall?: { id?: string }; configurable?: Record<string, unknown> } | undefined
           const callId = source?.toolCall?.id
+          const nested = observeAgentTool ||
+            (observeChildTool && source?.configurable?.[SUBAGENT_OWNER_METADATA_KEY])
+          const run = () => runExecute(input, config, nested && !botCommunication ? callId : undefined)
+          const invoke = () => traceContext ? executeTraceContext.run(traceContext, run) : run()
+          const owner = foregroundCommandEvidence.getStore()
           if (!owner || owner.threadId !== threadId || !callId || input.run_in_background ||
               source?.configurable?.[SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY]) return invoke()
           const record = owner.begin(callId)

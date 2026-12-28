@@ -1,3 +1,4 @@
+import { agentToolStatus } from "../../../shared/command-result"
 import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
 import type { UseStreamTransport } from "@langchain/langgraph-sdk/react"
 import type { ToolCall, ToolCallChunk } from "@langchain/core/messages"
@@ -4419,6 +4420,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
           if (subagentToolCallId) {
             events.push(...this.createSubagentAssistantLosslessEvents(subagentToolCallId))
             const isError = this.isToolMessageError(kwargs)
+            const status = agentToolStatus(kwargs.name, kwargs.status, kwargs.additional_kwargs)
             events.push({
               event: "custom",
               data: {
@@ -4437,7 +4439,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
                   content: fullResultContent,
                   tool_call_id: kwargs.tool_call_id,
                   name: kwargs.name,
-                  ...(kwargs.status && { status: kwargs.status }),
+                  ...(status && { status }),
                   ...(isError && { is_error: true }),
                   created_at: new Date()
                 }
@@ -6347,6 +6349,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       "provider_source_id" | "provider_occurrence" | "worker_provider_identity"
     >
   ): Message {
+    const status = agentToolStatus(kwargs.name, kwargs.status, kwargs.additional_kwargs)
     const isError = readWorkerToolResultError(
       kwargs.status,
       kwargs.is_error,
@@ -6359,7 +6362,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       ...providerTuple,
       tool_call_id: kwargs.tool_call_id,
       ...(kwargs.name && { name: kwargs.name }),
-      ...(kwargs.status && { status: kwargs.status }),
+      ...(status && { status }),
       ...(isError !== undefined && { is_error: isError }),
       created_at: new Date()
     }

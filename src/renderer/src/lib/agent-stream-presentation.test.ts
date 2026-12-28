@@ -212,19 +212,26 @@ describe("agent command receipts", () => {
   }
 
   it.each([
-    [rejected, "REJECTED", "已拒绝"],
-    [failed, "ERROR", "执行失败"],
-    [success, "OK", "已执行"]
+    [rejected, "REJECTED", "已拒绝", undefined],
+    [failed, "ERROR", "执行失败", undefined],
+    [success, "OK", "已执行", undefined],
+    [rejected, "ERROR", "执行失败", "cmb_command_failed"],
+    [
+      rejected.replace("\n", "\n\n[Hook notice]\nQA feedback\n"),
+      "REJECTED",
+      "已拒绝",
+      "cmb_command_rejected"
+    ]
   ])(
     "renders the command badge in both layouts for %s",
-    async (content, standard, compactLabel) => {
+    async (content, standard, compactLabel, status) => {
       const { MessageBubble } = await import("../components/chat/MessageBubble")
       vi.stubGlobal("window", {})
       onTestFinished(() => {
         vi.unstubAllGlobals()
       })
       for (const compact of [false, true]) {
-        const rows = [messages[0], parent, { ...messages[2], content }]
+        const rows = [messages[0], parent, { ...messages[2], content, status }]
         const { compactBubbles, toolResults, toolCallStates } = present(rows, {
           compact,
           isTailWindow: true

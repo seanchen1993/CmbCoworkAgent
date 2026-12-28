@@ -1,5 +1,5 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react"
-import { commandExitStatus } from "../../../../shared/command-result"
+import { commandExitStatus, rejectedCommandReceipt } from "../../../../shared/command-result"
 import { isLegacyTruncatedWorkflowIdentity as isTruncatedWorkflowString } from "../../../../shared/workflow-agent-snapshot"
 import type { AgentToolBatch } from "../../../../shared/tool-phase"
 import { agentToolStates } from "@/lib/live-tool-phases"
@@ -10,9 +10,6 @@ import { buildToolResultAssociations, getWorkerToolUiKey } from "@/lib/worker-to
 import { buildVisibleMessageLayout, messageRendersNothing } from "@/lib/message-display-visibility"
 import { getCompactToolResultStatus } from "@/lib/tool-call-display-state"
 import type { CompactBubblePresentation } from "./MessageBubble"
-
-const rejectedCommandReceipt =
-  /^Command rejected by user\.\r?\n\[Command failed with exit code 1\]$/
 
 // A launcher error has no exit code. Other responses without a code include background handoffs.
 const sandboxLaunchFailure =
@@ -109,7 +106,7 @@ export function useAgentStreamPresentation({
             ? "running"
             : undefined
         if (result && call.name === "execute") {
-          status = commandDisplayStatus(result.content, result.is_error) ?? status
+          status = result.commandOutcome ?? commandDisplayStatus(result.content, result.is_error) ?? status
           if (!status && result.is_error) status = "failed"
           // Details read is_error separately. Change only this fresh association, never the message.
           if (status === "failed" || status === "rejected" || status === "interrupted") {

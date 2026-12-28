@@ -1,3 +1,4 @@
+import { agentToolStatus } from "../../../shared/command-result"
 import type { Message } from "@/types"
 import {
   getMessageProviderOccurrence,
@@ -285,6 +286,7 @@ function messageFromCheckpoint(
   const toolCallId = message.tool_call_id ?? message.kwargs?.tool_call_id
   const toolName = message.name ?? message.kwargs?.name
   const toolStatus = message.status ?? message.kwargs?.status
+  const displayStatus = agentToolStatus(toolName, toolStatus, additionalKwargs)
   const isToolError = readWorkerToolResultError(
     toolStatus,
     message.is_error,
@@ -322,7 +324,7 @@ function messageFromCheckpoint(
     ...(role === "assistant" && Array.isArray(toolCalls) && workerToolCallSnapshot(toolCalls)),
     ...(role === "tool" && toolCallId && { tool_call_id: toolCallId }),
     ...(role === "tool" && toolName && { name: toolName }),
-    ...(role === "tool" && toolStatus && { status: toolStatus }),
+    ...(role === "tool" && displayStatus && { status: displayStatus }),
     ...(role === "tool" && isToolError !== undefined && { is_error: isToolError }),
     created_at: new Date()
   }
