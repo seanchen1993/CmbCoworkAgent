@@ -1,4 +1,6 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react"
+import type { AgentToolBatch } from "../../../../shared/tool-phase"
+import { agentToolStates } from "@/lib/live-tool-phases"
 import type { Message, ToolCallState } from "@/types"
 import { workflowAgentLayoutMessages } from "@/lib/workflow-agent-message-projection"
 import { createCompactToolProjector, type CompactGroup } from "@/lib/compact-tool-projection"
@@ -17,9 +19,11 @@ const CompactWorkedHeader = lazy(() =>
 )
 
 export function useAgentStreamPresentation({
-  compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow, resultIsString,
+  liveBatch, workerTurn, compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow, resultIsString,
   durationMs, useRecordedDuration, nextMessageRole, toolResultMessages, transcriptFilePreview, openAgentFile, hasExtraRow
 }: {
+  liveBatch?: AgentToolBatch
+  workerTurn?: number
   compact: boolean
   messages: Message[]
   scope: string
@@ -54,10 +58,13 @@ export function useAgentStreamPresentation({
     })
     return { visibleIndexes, visibleMessageLayout }
   }, [layoutMessages, hasExtraRow])
+  const toolCallStates = useMemo(() =>
+    isRunning && isTailWindow ? agentToolStates(layoutMessages, liveBatch, toolResults, workerTurn) : undefined,
+  [isRunning, isTailWindow, layoutMessages, liveBatch, toolResults, workerTurn])
   const compactToolStates = useMemo(() => {
     if (!compact) return undefined
     const activeBatch = isRunning && isTailWindow ? layoutMessages[visibleMessageLayout.lastVisibleMessageIndex] : undefined
-    if (!toolResults.size && !activeBatch?.tool_calls?.length) return undefined
+    if (!toolResults.size && !activeBatch?.tool_calls?.length) return toolCallStates
     let states: Map<string, ToolCallState> | undefined
     for (const message of toolResults.size ? layoutMessages : [activeBatch!]) {
       message.tool_calls?.forEach((call, slot) => {
@@ -70,8 +77,9 @@ export function useAgentStreamPresentation({
         }
       })
     }
+    toolCallStates?.forEach((state, key) => (states ??= new Map()).set(key, state))
     return states
-  }, [compact, isRunning, isTailWindow, layoutMessages, toolResults, visibleMessageLayout.lastVisibleMessageIndex])
+  }, [toolCallStates, compact, isRunning, isTailWindow, layoutMessages, toolResults, visibleMessageLayout.lastVisibleMessageIndex])
   const [openHistory, setOpenHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
   const openHistoryKeys = openHistory?.scope === scope ? openHistory.keys : undefined
   const keepLastTurnOpen = isTailWindow ? !isCompleted : nextMessageRole !== "user"
@@ -188,5 +196,5 @@ export function useAgentStreamPresentation({
     return bubbles
   }, [openHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults, submissionText, visibleMessageLayout.lastVisibleMessageIndex])
 
-  return { compactProjection, compactBubbles, toolResults, visibleMessageLayout, visibleIndexes }
+  return { compactProjection, compactBubbles, toolCallStates, toolResults, visibleMessageLayout, visibleIndexes }
 }

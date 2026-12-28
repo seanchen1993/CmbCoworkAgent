@@ -240,7 +240,8 @@ import {
   type RunnableConfig
 } from "@langchain/core/runnables"
 import { createBotResultReportMiddleware } from "./bot-turn-context"
-import type { ObserveTool, ToolPhase } from "../../shared/tool-phase"
+import type { createWorkerToolViews } from "./agent-tool-phases"
+import type { ObserveChildTool, ObserveTool, ToolPhase } from "../../shared/tool-phase"
 import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
 import { Command, getCurrentTaskInput, getWriter, isGraphBubbleUp } from "@langchain/langgraph"
 import { z } from "zod"
@@ -1009,12 +1010,16 @@ function createGradedToolConcurrencyMiddleware(
     botBrowserToolsOwnFileLock = false,
     workflowThreadId = queueId,
     observeTool,
+    observeChildTool,
+    observeAgentTool,
     localExclusiveTool
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
     workflowThreadId?: string
     observeTool?: ObserveTool
+    observeChildTool?: ObserveChildTool
+    observeAgentTool?: ObserveTool
     /**
      * Internal opt-in for a closed graph with one middleware instance of its own.
      * Only for a trusted, graph-local tool with a fixed dispatch chain. Never
@@ -1056,12 +1061,29 @@ function createGradedToolConcurrencyMiddleware(
       }
       const rejected = duplicate()
       if (rejected) return rejected
-      const report = observeTool && toolPhaseReporter(
-        observeTool, request.state?.messages, toolCall, signal, request.runtime?.configurable?.checkpoint_ns
+      const config = request.runtime?.configurable
+      const owner = config?.[SUBAGENT_OWNER_METADATA_KEY]
+      const nested = observeChildTool && typeof owner === "string" && owner && owner.length <= 512
+        ? (call: Parameters<ObserveTool>[0]) => observeChildTool(owner, call)
+        : observeAgentTool
+      const notify = (nested || observeTool) && toolPhaseReporter(
+        nested ?? observeTool, request.state?.messages, toolCall, signal, config?.checkpoint_ns
       )
+      let declined = false
+      const report = nested && notify ? (phase: ToolPhase) => {
+        if (phase === "declined") declined = true
+        notify(phase)
+      } : notify
       const invoke = () => {
         report?.("running")
-        return handler(request)
+        const result = handler(request)
+        // A workflow may not publish its values until all siblings have returned.
+        // Do not infer success, or replace the real ToolMessage, from this observation.
+        if (!nested || !report) return result
+        return Promise.resolve(result).then(value => {
+          if (!declined) report("settled")
+          return value
+        })
       }
       if (
         (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool))) ||
@@ -1096,7 +1118,11 @@ function createGradedToolConcurrencyMiddleware(
         return await runAdmittedTool(
           scope && (tier === "shared" || tier === "local-exclusive") ? scope.gate : lock,
           tier === "shared" ? "read" : "write",
-          async () => duplicate() ?? invoke(),
+          async () => {
+            const error = duplicate()
+            if (error && nested) report?.("not_started")
+            return error ?? invoke()
+          },
           signal,
           interactive,
           report
@@ -1105,6 +1131,7 @@ function createGradedToolConcurrencyMiddleware(
         signal?.throwIfAborted()
         // This gate is outside toolErrorMiddleware. Return a receipt for this call only.
         if (!(error instanceof ToolQueueBusy) || !toolCall?.id) throw error
+        if (nested && !declined) report?.("not_started")
         return new ToolMessage({
           content: error.message,
           tool_call_id: toolCall.id,
@@ -2816,6 +2843,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
     observeTool: observeToolPhase,
+    observeChildTool,
+    observeAgentTool,
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     toolHookMiddleware,
@@ -3404,12 +3433,15 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   const gradedToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId, observeTool: observeToolPhase }
+    {
+      userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId,
+      observeTool: observeToolPhase, observeAgentTool
+    }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { botBrowserToolsOwnFileLock, workflowThreadId: threadId }
+    { botBrowserToolsOwnFileLock, workflowThreadId: threadId, observeChildTool }
   )
 
   const childTodos = todoListMiddleware()
@@ -5751,6 +5783,10 @@ export interface CreateAgentRuntimeOptions {
    */
   toolConcurrencyQueueId?: string
   observeTool?: ObserveTool
+  observeChildTool?: ObserveChildTool
+  observeAgentTool?: ObserveTool
+  desktopAgentPhases?: boolean
+  openWorkerPhases?: ReturnType<typeof createWorkerToolViews>["open"]
   /** Trusted shared-workspace hosts may wait for native choices/handoffs without the file tool lock. */
   userInputWithoutToolLock?: boolean
   /** Trusted Bot tools acquire this same file lock for uploads, after any human-control wait. */
@@ -6929,6 +6965,7 @@ The workspace root is: ${fileRoot}`
           runAdmittedTool(getToolConcurrencyLock(options.toolConcurrencyQueueId ?? threadId), "read", fn, signal),
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
+          desktopAgentPhases: options.desktopAgentPhases,
           traceContext,
           streamChecks: options.repetitionRun?.turn.checks,
           repetitionChannels: options.repetitionRun && (() =>
@@ -6949,6 +6986,7 @@ The workspace root is: ${fileRoot}`
             const worktreeIsolation = subagentOptions.worktreeIsolation
             const subagentFileRoot = worktreeIsolation?.workspaceRoot ?? workspacePath
             const subagentRuntime = await createAgentRuntime({
+              observeAgentTool: subagentOptions.observeAgentTool,
               allowedSkillNames: sessionAllowedSkillNames,
               // Snapshot at leaf creation: approved file edits should not be steered
               // into separately gated shell writes. YOLO leaves keep the preference.
@@ -7388,6 +7426,12 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         })
       : undefined
     const completionRun = openNestedCompletionRun(workerRepetition)
+    const workerPhases = options.openWorkerPhases?.({
+      parentThreadId: workerInput.parentThreadId,
+      workerThreadId: workerInput.workerThreadId,
+      workerTurn: workerInput.workerTurn,
+      abortSignal: workerInput.abortSignal
+    })
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7479,6 +7523,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         let committed: unknown
         let committedReasoning = workerReasoning
         workerRepetition?.beginStream(() => {
+          workerPhases?.reset()
           finalText = messageModeAssistantText = messageModeFinalText = ""
           messageModeAssistantTextTruncated = false
           workerReasoning = committedReasoning
@@ -7609,6 +7654,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         try {
           workerAgent = await createAgentRuntime({
             repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
@@ -7688,9 +7734,11 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             await new Promise((resolve) => setTimeout(resolve, 500))
           }
 
+          workerPhases?.reset()
           const nextCandidate = remainingWorkerCandidates.shift()!
           workerAgent = await createAgentRuntime({
             repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
@@ -7755,8 +7803,10 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
 - scratchpad_dir: ${scratchpadDir}
 
 Access limits: read-only handoff continuation. Do not modify files, run commands, or call tools. Return only the concise final handoff covering files changed or inspected, commands run and results, remaining risks, and any verification still needed.`
+          workerPhases?.reset()
           const handoffAgent = await createAgentRuntime({
             repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             toolStrategy,
             threadId: workerInput.workerThreadId,
@@ -7830,6 +7880,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
           if (!workerAgent) {
             throw new Error("Worker runtime is unavailable for Stop hook revision.")
           }
+          workerPhases?.reset()
           const revisionStream = await workerAgent.stream(
             { messages: [new HumanMessage(revisionPrompt)] },
             streamConfig
@@ -7880,6 +7931,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      workerPhases?.close()
       completionRun.close()
       workerRepetition?.finishRun()
       workerValuesSnapshotAccumulator?.reset()
@@ -8314,6 +8366,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
     observeTool: options.observeTool,
+    observeChildTool: options.observeChildTool,
+    observeAgentTool: options.observeAgentTool,
     userInputWithoutToolLock: options.userInputWithoutToolLock,
     botBrowserToolsOwnFileLock: options.botBrowserToolsOwnFileLock,
     toolHookMiddleware,

@@ -539,6 +539,15 @@ function App(): React.JSX.Element {
 
     const unsubscribe = window.api.agent.onCoordinatorWorkerStream(threadId, (event) => {
       if (workerFocusTransportRef.current !== transport) return
+      if (event.type === "worker_tool_phases") {
+        const state = useAppStore.getState()
+        if (event.focusToken !== focusToken || event.workerThreadId !== workerThreadId ||
+            state.workerFocusView?.threadId !== threadId ||
+            state.workerFocusView.workerThreadId !== workerThreadId ||
+            (state.workerToolPhases?.workerTurn ?? 0) > event.workerTurn) return
+        useAppStore.setState({ workerToolPhases: event.phases ? event : undefined })
+        return
+      }
       if (event.resetWorkerDraft) {
         const state = useAppStore.getState()
         if (event.resetWorkerDraft.workerThreadId !== workerThreadId || state.workerFocusView?.workerThreadId !== workerThreadId) return
@@ -546,6 +555,7 @@ function App(): React.JSX.Element {
         transport = new ElectronIPCTransport()
         workerFocusTransportRef.current = transport
         useAppStore.setState({
+          workerToolPhases: undefined,
           workerFocusMessages: prefix,
           workerFocusMessagesContentVersion: state.workerFocusMessagesContentVersion + 1
         })

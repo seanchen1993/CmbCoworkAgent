@@ -1,4 +1,5 @@
-import type { ObserveTool } from "../../shared/tool-phase"
+import { createWorkerToolViews, type WorkerToolView } from "../agent/agent-tool-phases"
+import type { AgentToolBatch, ObserveChildTool, ObserveTool } from "../../shared/tool-phase"
 import type { RequirementDesignTurnLease } from "./requirements"
 import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
@@ -3141,6 +3142,25 @@ function sendCoordinatorWorkerDelta(
   }
 }
 
+// Focus alone is not authorization. Recheck the chat document on every
+// delivery, including catch-up after a window has navigated away and back.
+function sendWorkerPhases(
+  { parentThreadId, workerThreadId, workerTurn }: WorkerToolView,
+  phases: AgentToolBatch | null,
+  viewer?: BrowserWindow
+): void {
+  const window = currentChatWindow?.()
+  if (!window || (viewer && viewer !== window)) return
+  const focus = focusedCoordinatorWorkerStreamByWindow.get(window.id)?.get(parentThreadId)
+  if (!focus?.focusToken || focus.workerThreadId !== workerThreadId ||
+      (focus.workerTurn !== undefined && focus.workerTurn > workerTurn)) return
+  safeSendToWindow(window, `agent:coordinator-worker-stream:${parentThreadId}`, {
+    type: "worker_tool_phases", workerThreadId, focusToken: focus.focusToken, workerTurn, phases
+  })
+}
+
+const workerToolViews = createWorkerToolViews(sendWorkerPhases)
+
 function sendCoordinatorWorkerStream(
   window: BrowserWindow,
   parentThreadId: string,
@@ -5632,10 +5652,16 @@ export function buildDesktopRunHooks(
   channel: string,
   isActive: () => boolean = () => true,
   managedThreadId: string | undefined,
-  desktopMain: boolean
-): { retryHooks: ModelRetryHooks; observeTool?: ObserveTool } {
-  // Use a single candidate guard for both independent observers. Only the main
-  // agent receives observeTool. Retry hooks can be inherited by child graphs.
+  desktopMode: AgentMode | false
+): {
+  retryHooks: ModelRetryHooks
+  observeTool?: ObserveTool
+  observeChildTool?: ObserveChildTool
+  desktopAgentPhases?: boolean
+  openWorkerPhases?: typeof workerToolViews.open
+} {
+  // Foreground tools and task children share the current candidate guard.
+  // Detached workers and workflows own their own lifetimes.
   const candidate = { attempt: 0 }
   if (isActive()) retryCandidateByChannel.set(channel, candidate)
   const isCurrentCandidate = (): boolean => isActive() && retryCandidateByChannel.get(channel) === candidate
@@ -5664,7 +5690,10 @@ export function buildDesktopRunHooks(
       })
     }
   }
-  if (!desktopMain || managedThreadId || isManagedTransportWindow(window)) return { retryHooks }
+  if (!desktopMode || managedThreadId || isManagedTransportWindow(window)) return { retryHooks }
+  if (desktopMode === "coordinator") {
+    return { retryHooks, desktopAgentPhases: true, openWorkerPhases: workerToolViews.open }
+  }
   const observeTool: ObserveTool = call => {
     const attempt = candidate.attempt
     return phase => {
@@ -5673,7 +5702,25 @@ export function buildDesktopRunHooks(
       }
     }
   }
-  return { retryHooks, observeTool }
+  const observeChildTool: ObserveChildTool = (owner, invocation) => {
+    const attempt = candidate.attempt
+    return toolPhase => {
+      if (attempt === candidate.attempt && invocation.slot < 128 &&
+          invocation.parentId.length <= 512 && invocation.callId.length <= 512) {
+        const { parentId, slot, callId } = invocation
+        safeSend({ type: "custom", data: {
+          type: "child_tool_phase", owner, invocation: { parentId, slot, callId }, toolPhase
+        } })
+      }
+    }
+  }
+  // Workflow mode can also call task directly. Only normal mode observes the main graph.
+  return {
+    retryHooks,
+    observeTool: desktopMode === "normal" ? observeTool : undefined,
+    observeChildTool,
+    desktopAgentPhases: true
+  }
 }
 
 const STREAM_DISCONNECT_MAX_RETRIES = 2
@@ -6845,11 +6892,12 @@ export function registerAgentHandlers(
           return
         }
         const focusToken = payload.focusToken?.trim() || undefined
-        focusedByThread.set(threadId, {
-          workerThreadId,
-          focusToken,
-          serialize: createStreamDataSerializer()
-        })
+        const focus = { workerThreadId, focusToken, serialize: createStreamDataSerializer() }
+        focusedByThread.set(threadId, focus)
+        const current = workerToolViews.current(workerThreadId)
+        if (current?.batch && current.view.parentThreadId === threadId) {
+          sendWorkerPhases(current.view, current.batch, window)
+        }
         debugCoordinatorWorkerStream("focus", {
           windowId: window.id,
           threadId,
@@ -9884,8 +9932,7 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                runExecutionContext.source === "desktop" && metadata.botHostId !== "local" &&
-                  effectiveAgentMode === "normal"
+                runExecutionContext.source === "desktop" && metadata.botHostId !== "local" && effectiveAgentMode
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -12894,7 +12941,7 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                metadata.botHostId !== "local" && resumeAgentMode === "normal"
+                metadata.botHostId !== "local" && resumeAgentMode
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -14126,7 +14173,7 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                metadata.botHostId !== "local" && interruptAgentMode === "normal"
+                metadata.botHostId !== "local" && interruptAgentMode
               ),
               onHookResult,
               onFailureFuseNotice,
