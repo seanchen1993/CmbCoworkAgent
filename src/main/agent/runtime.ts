@@ -1099,7 +1099,7 @@ function createGradedToolConcurrencyMiddleware(
         if (tier === "independent") {
           return await runDetachedToolWork(async () => invoke())
         }
-        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
+        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec", "run_file_program"].includes(
           toolCall?.name ?? ""
         )
         report?.("admitting")

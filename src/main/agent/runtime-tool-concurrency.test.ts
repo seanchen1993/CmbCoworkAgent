@@ -373,6 +373,38 @@ describe("graded tool concurrency cancellation", () => {
     }
   })
 
+  it("lets a sibling view an image while a file program awaits its owner", async () => {
+    const { create, approvals } = createHarness()
+    const gate = create("file")
+    const sent = deferred()
+    const { ask, broker } = approvals([{ webContents: { id: 7, send: () => sent.resolve() } }])
+    const program = gate.wrapToolCall(request("run_file_program"), async () => {
+      const decision = await ask({ id: "prog", operation: "code_exec" }, undefined, 7)
+      return decision.type
+    })
+    await sent.promise
+    const release = deferred()
+    const entered = vi.fn()
+    const image = gate.wrapToolCall(request("view_attachment_image"), async () => {
+      entered()
+      await release.promise
+      return "image"
+    })
+    try {
+      await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce())
+      broker.get("prog")!.resolve({ type: "approve", tool_call_id: "prog" })
+      const resumed = vi.fn()
+      void program.then(resumed)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(resumed).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      broker.get("prog")?.resolve({ type: "reject", tool_call_id: "prog" })
+    }
+    expect(await image).toBe("image")
+    expect(await program).toBe("approve")
+  })
+
   it("only delivers a file approval to its original trusted renderer", async () => {
     const send = vi.fn()
     const { ask, broker, pendingApprovals } = createHarness().approvals([{ webContents: { id: 7, send } }], true)

@@ -1,3 +1,5 @@
+import { runAdmittedTool } from "../agent/tool-admission"
+import { AsyncRWLock } from "../agent/async-lock"
 import { runDirect } from "./direct"
 import { enterFileTask, leaveFileTask } from "./lifecycle"
 import { TurnSnapshots } from "./trust"
@@ -244,6 +246,39 @@ it.each([
     expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )
+it.each(["revoked", "cancelled"])("releases the group tool permit and rechecks after native approval (%s)", async reason => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const { sender } = setup()
+  f.yolo = false
+  const gate = new AsyncRWLock()
+  const inputs = vi.fn(async () => [])
+  let valid = true
+  const controller = new AbortController()
+  f.confirm.mockImplementationOnce(async () => {
+    const release = await gate.take("read", AbortSignal.timeout(2000))
+    valid = false
+    if (reason === "cancelled") controller.abort()
+    release()
+    return { response: 1 }
+  })
+  const status = await runAdmittedTool(gate, "write", () => executeTask(
+    { webContents: sender } as unknown as BrowserWindow,
+    { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
+    () => valid,
+    {
+      direct: {
+        program: { title: "check", positions: [1], source: "pass" },
+        report: vi.fn(), progress: vi.fn(), snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
+      },
+      source: "bot", groupRecipient: "member", confirm: vi.fn(), scope: "test",
+      signal: controller.signal, inputs, check: vi.fn()
+    }
+  ), undefined, true)
+  expect(valid).toBe(false)
+  expect(status).toContain(reason === "cancelled" ? "已取消" : "已变化")
+  expect(inputs).not.toHaveBeenCalled()
+  expect(f.run).not.toHaveBeenCalled()
+})
 it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async (setting) => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { sender } = setup()

@@ -1,3 +1,4 @@
+import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
 import { runtimeCache, TurnSnapshots } from "./trust"
 import { runDirect, type DirectRun } from "./direct"
 import { FileInputLimitError } from "../../shared/file-program-limits"
@@ -212,7 +213,7 @@ export async function executeTask(
     const confirm = async (message: string, detail: string) => {
       // Group rooms have no per-member ChatContainer to render a thread approval.
       if (turn && turn.groupRecipient === undefined) return turn.confirm(message, detail, signal)
-      const choice = await dialog.showMessageBox(win, {
+      const ask = () => dialog.showMessageBox(win, {
         type: "question",
         message: turn ? "群聊 Bot " + JSON.stringify(turn.groupRecipient) + " 申请处理附件" : message,
         detail: turn ? message + "\n" + detail : detail,
@@ -221,7 +222,11 @@ export async function executeTask(
         cancelId: 0,
         signal
       })
-      return choice.response === 1
+      if (!turn) return (await ask()).response === 1
+      const decision = await waitForToolApproval({ operation: "code_exec" }, async () => ({
+        type: (await ask()).response === 1 ? "approve" : "reject"
+      }))
+      return decision.type === "approve"
     }
     const model = getModelConfigByRef(request.model)
     if (
@@ -395,7 +400,7 @@ export async function executeTask(
     return status + "\n" + result.answer
   } catch (error) {
     if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
-    if (error instanceof FileInputLimitError) return error.message
+    if (error instanceof FileInputLimitError || error instanceof ToolQueueBusy) return error.message
     // Only return fixed messages. Never forward local paths, HTTP bodies or script output.
     const code = error instanceof Error ? error.message : ""
     const reason =
