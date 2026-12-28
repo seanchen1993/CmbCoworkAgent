@@ -694,6 +694,26 @@ describe("Bot Runtime integration", () => {
     }
   })
 
+  it.each(["app_only", "queued", "blocked"] as const)("includes the group file disposition %s in the tool receipt", async state => {
+    const current: BotTask = { ...task,
+      threadContext: { threadId: bot.threadId, revision: 1, groupScopeId: "group-ref",
+        nativeConversationId: "native-group", mode: "connect_current" },
+      origin: { kind: "user", appGroupBindingId: "group-ref", appGroupGrantVersion: 1 }
+    }
+    fixture.publishImFiles.mockReturnValueOnce(state)
+    const lease = port().acquire(bot, current)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      const file = { filePath: "/synthetic/workspaces/a/report.md", name: "report.md", size: 40 }
+      expect(fixture.deliveryTools.mock.calls.at(-1)![2]!([file], "call")).toMatchObject({
+        deliveryScope: { kind: "group", threadId: current.threadId, onwardPublication: state },
+        deliveryNote: expect.any(String)
+      })
+    } finally {
+      lease.release()
+    }
+  })
+
   it("projects group business background only onto the active request, keeping the original checkpoint and prefix clean", async () => {
     const current: BotTask = { ...task,
       threadContext: { threadId: bot.threadId, revision: 1, groupScopeId: "group-ref",

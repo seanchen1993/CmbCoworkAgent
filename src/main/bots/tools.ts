@@ -55,7 +55,9 @@ export interface BotSelectedLocalFile {
 }
 /** Host-observed publication scope, separate from the retained file identity. */
 export interface BotFileCaptureReceipt {
-  deliveryScope: { kind: "task"; threadId: string; onwardPublication: "pending_review" | "retained" }
+  deliveryScope:
+    | { kind: "task"; threadId: string; onwardPublication: "pending_review" | "retained" }
+    | { kind: "group"; threadId: string; onwardPublication: "app_only" | "queued" | "blocked" }
   deliveryNote: string
 }
 type BotFileCapture = (

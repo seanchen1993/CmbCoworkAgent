@@ -25,6 +25,7 @@ import { createBotAppearance } from "../../../../shared/bots/appearance"
 import { BotAvatar } from "./BotAvatar"
 import { BotAppearancePicker } from "./BotAppearancePicker"
 import { BotSkillSelect } from "./BotSkillSelect"
+import { BotConnectorSelect } from "./BotConnectorSelect"
 
 export function BotEditor({
   bot,
@@ -56,6 +57,7 @@ export function BotEditor({
       bot ?? {
         name: initialName,
         instructions: "",
+        allowedConnectorIds: [],
         ...createBotAppearance(),
         modelRef: null
       }
@@ -123,7 +125,7 @@ export function BotEditor({
       >
         <DialogContent
           data-bot-settings
-          className={`bot-editor flex max-h-[calc(100dvh-3rem)] flex-col sm:max-w-[440px]${creating ? " bot-create-dialog" : ""}`}
+          className={`bot-editor flex max-h-[calc(100dvh-3rem)] w-[min(440px,calc(100vw-24px))] flex-col rounded-2xl${creating ? " bot-create-dialog" : ""}`}
           onCloseAutoFocus={(event) => {
             if (!(trigger.current instanceof HTMLElement) || !trigger.current.isConnected) return
             event.preventDefault()
@@ -139,10 +141,10 @@ export function BotEditor({
           <form
             onSubmit={submit}
             className={
-              creating ? "bot-create-form" : "min-h-0 space-y-5 overflow-y-auto overscroll-contain"
+              creating ? "bot-create-form" : "flex min-h-0 flex-col gap-5"
             }
           >
-            <div className={creating ? "bot-create-body" : "space-y-5"}>
+            <div className={creating ? "bot-create-body" : "min-h-0 space-y-5 overflow-y-auto overscroll-contain"}>
               {!creating && !nameOnly && (
                 <div className="flex flex-col items-center gap-4 py-2">
                   <BotAvatar color={input.color} shape={input.shape} size={90} />
@@ -249,6 +251,13 @@ export function BotEditor({
                       setInput((value) => ({ ...value, allowedSkillNames }))
                     }
                   />
+                  {client.hostId === "local" && (
+                    <BotConnectorSelect
+                      value={input}
+                      disabled={saving}
+                      onChange={(selection) => setInput((value) => ({ ...value, ...selection }))}
+                    />
+                  )}
                   <button
                     type="button"
                     className="text-xs text-muted-foreground underline underline-offset-4"
@@ -271,7 +280,7 @@ export function BotEditor({
                 </p>
               )}
             </div>
-            <DialogFooter className={creating ? "bot-create-footer" : undefined}>
+            <DialogFooter className={creating ? "bot-create-footer" : "shrink-0 flex-row justify-end gap-2 sm:space-x-0"}>
               {creating && client.templates && (
                 <button type="button" className="bot-template-trigger" disabled={saving} onClick={() => setTemplatesOpen(true)}>
                   从模板创建

@@ -62,7 +62,7 @@ import { groupTurnFacts, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-gr
 import { groupTaskExternalDirectory } from "./paths"
 import { readStageReply } from "./stage-publication"
 import { getThreadCore } from "../db"
-import type { BotGroupStageSource, BotStageShareDetails } from "../../shared/bots/im-channel"
+import type { BotGroupStageSource, BotStageShareDetails, BotImFileScope } from "../../shared/bots/im-channel"
 import { verifiedWorkResultThread } from "./work-result-thread"
 import { botTraceParent } from "./trace-attribution"
 import type { BotTraceAttribution } from "../../shared/bots/telemetry"
@@ -114,6 +114,7 @@ import {
   botIdentifier,
   parseCreateBot,
   parseSchedule,
+  parseBotConnectorIds,
   parseBotSkillNames,
   parseBotRequestChecks,
   parseGroupMessage,
@@ -593,6 +594,54 @@ function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAt
   }
 }
 
+/** Omitted fields preserve existing grants on edit. New Bots start with no grants. */
+function connectorAccess(
+  input: Pick<CreateBotInput, "allowedConnectorIds" | "groupConnectorIds">,
+  current?: BotDefinition
+) {
+  const {
+    allowedConnectorIds: selected = current?.allowedConnectorIds,
+    groupConnectorIds = current?.groupConnectorIds ?? []
+  } = input
+  const allowedConnectorIds = selected === null ? null : parseBotConnectorIds(selected ?? [])
+  const granted = allowedConnectorIds && new Set(allowedConnectorIds)
+  const groupIds = parseBotConnectorIds(groupConnectorIds)
+  return {
+    allowedConnectorIds,
+    groupConnectorIds: granted ? groupIds.filter(id => granted.has(id)) : groupIds
+  }
+}
+
+function onlyRevokesConnectors(bot: BotDefinition, next: ReturnType<typeof connectorAccess>): boolean {
+  const previous = bot.allowedConnectorIds ?? null
+  const groups = bot.groupConnectorIds ?? []
+  const subset = (ids: string[] | null, original: string[] | null) => {
+    if (original === null) return true
+    const granted = new Set(original)
+    return ids !== null && ids.every(id => granted.has(id))
+  }
+  return subset(next.allowedConnectorIds, previous) && subset(next.groupConnectorIds, groups) &&
+    ((next.allowedConnectorIds?.length ?? Infinity) < (previous?.length ?? Infinity) ||
+      next.groupConnectorIds.length < groups.length)
+}
+
+/** Keep the running-task edit guard and the SQL update on the exact same profile fields. */
+function botProfileColumns(input: UpdateBotInput | BotDefinition, bot: BotDefinition) {
+  return [
+    input.name,
+    input.instructions,
+    input.modelRef,
+    input.color,
+    input.shape ?? bot.shape ?? "drop",
+    input.label ?? bot.label ?? "",
+    input.memoryMode ?? bot.memoryMode ?? "enabled",
+    JSON.stringify(input.allowedSkillNames === undefined
+      ? bot.allowedSkillNames ?? null
+      : parseBotSkillNames(input.allowedSkillNames)),
+    input.archived
+  ]
+}
+
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) => AttachmentEndpoint
@@ -906,6 +955,8 @@ export class BotStore {
         )
       )
         db.run("ALTER TABLE bots ADD COLUMN allowed_skill_names_json TEXT")
+      if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "connector_access_json"))
+        db.run("ALTER TABLE bots ADD COLUMN connector_access_json TEXT")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "memory_mode"))
         db.run("ALTER TABLE bots ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'enabled'")
       else
@@ -3152,6 +3203,10 @@ export class BotStore {
         row.allowed_skill_names_json == null
           ? null
           : parseBotSkillNames(JSON.parse(String(row.allowed_skill_names_json))),
+      // Existing Bots keep all enabled connectors privately. IM groups require explicit grants.
+      ...(row.connector_access_json == null
+        ? { allowedConnectorIds: null, groupConnectorIds: [] }
+        : connectorAccess(JSON.parse(String(row.connector_access_json)))),
       color: String(row.color),
       shape: row.shape as BotDefinition["shape"],
       label: String(row.label ?? ""),
@@ -5424,8 +5479,8 @@ export class BotStore {
       }
       const now = this.now()
       this.db.run(
-        `INSERT INTO bots (id, thread_id, name, instructions, model_ref, color, shape, label, memory_mode, allowed_skill_names_json, created_at, updated_at, introduction_pending)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        `INSERT INTO bots (id, thread_id, name, instructions, model_ref, color, shape, label, memory_mode, allowed_skill_names_json, connector_access_json, created_at, updated_at, introduction_pending)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         [
           id,
           randomUUID(),
@@ -5439,6 +5494,7 @@ export class BotStore {
           input.allowedSkillNames == null
             ? null
             : JSON.stringify(parseBotSkillNames(input.allowedSkillNames)),
+          JSON.stringify(connectorAccess(input)),
           now,
           now
         ]
@@ -5461,6 +5517,8 @@ export class BotStore {
       if (owner.archived || owner.deleting) throw new BotError("CONFLICT", "Bot 已归档或正在删除")
       const input = parseCreateBot({
         ...profile,
+        allowedConnectorIds: [],
+        groupConnectorIds: [],
         modelRef: owner.modelRef,
         color: owner.color,
         shape: owner.shape
@@ -5505,13 +5563,17 @@ export class BotStore {
       if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
       if (bot.version !== input.expectedVersion)
         throw new BotError("CONFLICT", "Bot 已被修改，请刷新后重试")
+      const profile = botProfileColumns(input, bot)
+      const connectors = connectorAccess(input, bot)
       if (
         this.rows(
           "SELECT id FROM bot_tasks WHERE bot_id=? AND state IN ('running','waiting_user') LIMIT 1",
           [bot.id]
         ).length
       ) {
-        throw new BotError("CONFLICT", "请先停止当前任务，再修改 Bot")
+        const current = botProfileColumns(bot, bot)
+        if (profile.some((value, index) => value !== current[index]) || !onlyRevokesConnectors(bot, connectors))
+          throw new BotError("CONFLICT", "请先停止当前任务，再修改 Bot")
       }
       if (
         input.archived &&
@@ -5527,25 +5589,9 @@ export class BotStore {
       ))
         throw new BotError("CONFLICT", "请先停止关联协作和后台任务并等待退出，再归档 Bot")
       this.db.run(
-        `UPDATE bots SET name=?, instructions=?, model_ref=?, color=?, shape=?, label=?, memory_mode=?, allowed_skill_names_json=?, archived=?,
+        `UPDATE bots SET name=?, instructions=?, model_ref=?, color=?, shape=?, label=?, memory_mode=?, allowed_skill_names_json=?, archived=?, connector_access_json=?,
         version=version+1, updated_at=? WHERE id=?`,
-        [
-          input.name,
-          input.instructions,
-          input.modelRef,
-          input.color,
-          input.shape ?? bot.shape ?? "drop",
-          input.label ?? bot.label ?? "",
-          input.memoryMode ?? bot.memoryMode ?? "enabled",
-          JSON.stringify(
-            input.allowedSkillNames === undefined
-              ? bot.allowedSkillNames ?? null
-              : parseBotSkillNames(input.allowedSkillNames)
-          ),
-          input.archived,
-          this.now(),
-          bot.id
-        ]
+        [...profile, JSON.stringify(connectors), this.now(), bot.id]
       )
       if (input.archived) {
         this.assertOwnedWorkPeersIdle(bot.id)
@@ -10194,7 +10240,11 @@ export class BotStore {
       {
         kind: "notification",
         notificationKind: "command",
-        ...(source && (source.mockSource?.transport === "im" || commandReviewSource) ? { sourceTaskId: source.id } : {}),
+        // Project work and delegated continuations can carry narrower connector
+        // grants than the owning Bot, even without an IM delivery route.
+        ...(source && (source.mockSource?.transport === "im" || commandReviewSource || source.spaceId ||
+          source.origin.kind === "bot" || ("sourceTaskId" in source.origin && source.origin.sourceTaskId))
+          ? { sourceTaskId: source.id } : {}),
         ...(commandReviewSource ? { commandReviewSource: { ...commandReviewSource,
           ...(typeof row.work_review_scope_id === "string" ? { scopeId: row.work_review_scope_id } : {}) } } : {}),
         key: String(row.id),
@@ -15205,6 +15255,17 @@ export class BotStore {
   retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
     if (this.imAttachmentContext(botId, bindingId).scope !== scope) throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
     return this.transaction(() => inputs.map(({attachment, path}) => this.retainInputFile(botId, attachment, path, undefined, undefined, scope)))
+  }
+  /** Only a dedicated group owns a browsable workspace. Never fall back to a shared main thread. */
+  imFileWorkspace({ botId, bindingId, bindingVersion, threadId }: BotImFileScope) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    const context = this.contexts.forBinding(botId, bindingId)
+    if (bot.archived || bot.deleting || group.threadId !== threadId || threadId === bot.threadId ||
+        group.scope.grantVersion !== bindingVersion || this.contexts.intent(bindingId)?.target.spaceConnect ||
+        (context && (context.mode !== "independent" || context.threadId !== threadId)))
+      throw new BotError("CONFLICT", "本群资料库不可用或接入已变化，请重新打开群聊。")
+    return { workspaceId: `mock-${context?.groupScopeId ?? bindingId}`, conversationId: group.scope.conversationId }
   }
   imAttachmentContext(botId: string, bindingId: string) {
     const group = this.desktopWorkGroup(botId, bindingId)

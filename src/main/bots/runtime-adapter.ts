@@ -1674,6 +1674,7 @@ export function createLocalBotRunPort(
               : getHost().armWorkResultReview(task.id, identity.incarnation, true)
           }
           const captureDeliveredFiles = (files: BotDeliveredFile[], callId: string, _content?: string, selectedPaths?: readonly BotSelectedLocalFile[], selectedPeers?: readonly BotSelectedPeerFile[], disposition?: { interim?: boolean; selectionReason?: string }): BotFileCaptureReceipt | void => {
+            let groupDelivery: ReturnType<LocalBotHost["publishImFiles"]>
             if (scheduledDelivery) armParentDelivery()
             if (reviewOwned) {
               const assistantMessageId = reviewDeliveryCalls.get(callId)
@@ -1689,9 +1690,16 @@ export function createLocalBotRunPort(
               if (messageId) getHost().recordBoardDelivery(task.id, { files, callId, messageId })
               else boardFiles.set(callId, files)
             }
-            else if (!work && !peerResultOwner) getHost().publishImFiles(task.id, callId, files)
+            else if (!work && !peerResultOwner) groupDelivery = getHost().publishImFiles(task.id, callId, files)
             if (ownWorkDelivery && files.length) getHost().recordBoardDelivery?.(task.id)
             captureReplyFiles(files, true, selectedPaths, selectedPeers)
+            if (groupDelivery) return {
+              deliveryScope: { kind: "group", threadId: task.threadId, onwardPublication: groupDelivery },
+              deliveryNote: groupDelivery === "queued"
+                ? "Files queued for the original Zhaohu group. Delivery is not confirmed."
+                : groupDelivery === "blocked" ? "Group delivery is blocked. Files are available in the App."
+                : "Files are available in the App only. No files were sent to the Zhaohu group."
+            }
             if (ownWorkDelivery)
               for (const file of files)
                 if (file.attachmentPath) currentDeliverySnapshots.set(file.attachmentPath, file)
@@ -2172,7 +2180,9 @@ export function createLocalBotRunPort(
             (isBotMainUserTurn(task) || (work && (task.origin.kind === "user" || task.origin.kind === "work")))
             ? host.threadContexts.groupBackground(task, work?.parentThreadId) : undefined
           const { withBotTemplate } = await import("./template-scope")
-          const handle = await withBotTemplate(bot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
+          const connectorIds = () => simulated || sharedMain ? [] : host.connectorIdsForTask(task.id)
+          const templateBot = bot.templateSource ? { ...bot, allowedConnectorIds: connectorIds() } : bot
+          const handle = await withBotTemplate(templateBot, () => AsyncLocalStorageProviderSingleton.getInstance().run(undefined, () =>
             foregroundCommandEvidence.run(capture, () =>
             startAgentRun(
               {
@@ -2425,9 +2435,11 @@ export function createLocalBotRunPort(
                 trustedExplicitSkill: workInputs?.explicitSkill ?? (!continueBotTaskCheckpointId &&
                   (task.origin.kind === "schedule" || (!mock && task.origin.kind === "user")) ? task.origin.explicitSkill : undefined),
                 botSkillDispatch: routingSkill,
-                ...(simulated
+                ...(simulated || sharedMain
                   ? {}
-                  : { capabilityService: createBotMcpScope(getGlobalMcpCapabilityService(), communication ? "communication" : "execution") }),
+                  : { capabilityService: createBotMcpScope(
+                      getGlobalMcpCapabilityService(), communication ? "communication" : "execution", connectorIds
+                    ) }),
                 signal,
                 localRunLease: { owner: "bot", runId: task.id, managedExternally: true },
                 // Reuse notification claiming/acknowledgement; scheduler dispatches Bot summaries back into the host queue.

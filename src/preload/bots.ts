@@ -117,6 +117,12 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:member-roles", LOCAL_BOT_HOST_ID, bindingId, version, ref, roles),
     groupSpeakers: (bindingId, version, ids) =>
       ipcRenderer.invoke("bots:im:group-speakers", LOCAL_BOT_HOST_ID, bindingId, version, ids),
+    listGroupFiles: (scope, cursor) => ipcRenderer.invoke("bots:im:files:list", LOCAL_BOT_HOST_ID, scope, cursor),
+    importGroupFiles: (scope) => ipcRenderer.invoke("bots:im:files:import", LOCAL_BOT_HOST_ID, scope),
+    previewGroupFile: (scope, fileId) => ipcRenderer.invoke("bots:im:files:preview", LOCAL_BOT_HOST_ID, scope, fileId),
+    exportGroupFile: (scope, fileId) => ipcRenderer.invoke("bots:im:files:export", LOCAL_BOT_HOST_ID, scope, fileId),
+    sendGroupFile: (scope, source) => ipcRenderer.invoke("bots:im:files:send", LOCAL_BOT_HOST_ID, scope, source),
+    groupFileStatuses: (scope, files, callId) => ipcRenderer.invoke("bots:im:files:statuses", LOCAL_BOT_HOST_ID, scope, files, callId),
     fileStatuses: (botId, threadId, callId) => ipcRenderer.invoke("bots:im:file-statuses", LOCAL_BOT_HOST_ID, botId, threadId, callId),
     retryFile: (botId, id, bindingId) => ipcRenderer.invoke("bots:im:file-retry", LOCAL_BOT_HOST_ID, botId, id, bindingId),
     retryGroupText: (botId, bindingId, id) => ipcRenderer.invoke("bots:im:group-text-retry", LOCAL_BOT_HOST_ID, botId, bindingId, id),

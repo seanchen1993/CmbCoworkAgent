@@ -26,16 +26,16 @@ export function templateAssetGuide(
   connectors?: () => { id: string; name: string; enabled: boolean }[]
 ): string {
   const bot = scope.getStore()
-  const selected = Object.entries(bot?.templateSource?.connections ?? {})
+  const selected = Object.entries(bot?.templateSource?.connections ?? {}).filter(
+    ([, id]) => bot?.allowedConnectorIds == null || bot.allowedConnectorIds.includes(id)
+  )
   const local = selected.length ? connectors?.() : undefined
-  const guide = selected.length
-    ? "\nUser-selected local connectors: " +
-      JSON.stringify(
-        selected.map(([use, id]) => ({
-          use,
-          connector: local?.find((c) => c.id === id && c.enabled)?.name ?? null
-        }))
-      )
+  const available = selected.flatMap(([use, id]) => {
+    const connector = local?.find((c) => c.id === id && c.enabled)
+    return connector ? [{ use, connector: connector.name }] : []
+  })
+  const guide = available.length
+    ? "\nUser-selected local connectors: " + JSON.stringify(available)
     : ""
   return (
     guide +

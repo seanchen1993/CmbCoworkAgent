@@ -50,7 +50,8 @@ import { BotTaskBrowser } from "./BotTaskBrowser"
 import { BotWorkAttention } from "./BotWorkAttention"
 import { BotGroupQuestionBody } from "./BotGroupQuestion"
 import { BotWorkQuestions } from "./BotWorkQuestions"
-import { botImBrowserScope } from "../../../../shared/bots/im-channel"
+import { botImBrowserScope, imFileScope } from "../../../../shared/bots/im-channel"
+import { BotFilesPanel } from "./BotFilesPanel"
 import { BotSchedulePanel } from "./BotSchedulePanel"
 import { BotDetailCard, BotDetailRow, BotDetailTabs } from "./BotDetailsPane"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
@@ -614,7 +615,10 @@ export function BotImConversationDetails({
   schedules?: BotSchedule[]
   onBack(): void
 }) {
-  const [view, setView] = useState<"details" | "memory" | "computer">("details")
+  const [view, setView] = useState<"details" | "memory" | "files" | "computer">("details")
+  const filesAvailable = !!client.im?.listGroupFiles && !!imFileScope(conversation) &&
+    conversation.botId === bot.id && conversation.threadId !== bot.threadId && !bot.archived && !bot.deleting
+  const tab = view === "memory" || (view === "files" && !filesAvailable) ? "details" : view
   const memoryTriggerRef = useRef<HTMLButtonElement>(null)
   const returnToDetails = () => {
     setView("details")
@@ -639,10 +643,10 @@ export function BotImConversationDetails({
         <h2 title={conversation.title}>{conversation.title}</h2>
         <span className="bot-im-type-label">招乎群聊 · {conversation.state === "revoked" ? "已解除接入" : conversation.contextMode === "connect_current" ? "已接到 Bot 主对话" : conversation.contextMode === "reuse_bot_thread" ? "与 App 主对话共享" : "群专属对话"}</span>
       </div>
-      <Tabs value={view === "memory" ? "details" : view} onValueChange={tab => {
-        if (tab === "computer" || tab === "details") setView(tab)
+      <Tabs value={tab} onValueChange={tab => {
+        if (tab === "computer" || tab === "details" || tab === "files") setView(tab)
       }}>
-        <BotDetailTabs label="招乎群详情导航" tabs={["details", "computer"]}
+        <BotDetailTabs label="招乎群详情导航" tabs={filesAvailable ? ["details", "files", "computer"] : ["details", "computer"]}
           onDetails={view === "memory" ? returnToDetails : undefined} />
         <TabsContent value="details" className="mt-0">
           {view === "memory" ? (
@@ -694,6 +698,10 @@ export function BotImConversationDetails({
             </div>
           )}
         </TabsContent>
+        {filesAvailable && <TabsContent value="files" className="mt-0">
+          <BotFilesPanel bot={bot} client={client} imGroup={conversation}
+            refreshKey={String(conversation.activity.version)} />
+        </TabsContent>}
         <TabsContent value="computer" className="mt-0">
           <BotTaskBrowser client={client} botId={bot.id}
             mainScope={botImBrowserScope(conversation.id, bot.id)}

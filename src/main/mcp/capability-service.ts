@@ -15,6 +15,7 @@ import { DeferredPlaywrightClient } from "./deferred-playwright-client"
 import type {
   McpCapabilityAliasMaps,
   McpFallbackPolicy,
+  McpInvocationOptions,
   McpCapabilityService,
   McpCapabilityTool,
   McpInvocationResult
@@ -257,7 +258,8 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   async invoke(
     idOrAlias: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: McpInvocationOptions
   ): Promise<McpInvocationResult> {
     signal?.throwIfAborted()
     await waitForAbort(this.ensureInitialized(), signal)
@@ -270,15 +272,16 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     }
 
     const browser = cache.browserClients.get(tool.providerKey)
-    if (browser) return browser.use(() => this.dispatch(cache, tool, args, signal))
-    return this.dispatch(cache, tool, args, signal)
+    const dispatch = () => this.dispatch(cache, tool, args, signal, options)
+    return browser ? browser.use(dispatch) : dispatch()
   }
 
   private async dispatch(
     cache: CapabilityCache,
     tool: McpCapabilityTool,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: McpInvocationOptions
   ): Promise<McpInvocationResult> {
     const client = cache.browserClients.get(tool.providerKey) ?? cache.client
     if (!client) {
@@ -292,6 +295,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     const raw = await invokeToolWithRetry(
       async (request) => {
         if (this.cache !== cache) throw new Error("MCP configuration changed before invocation")
+        options?.beforeCall?.(tool)
         if (!signal) return serverClient.callTool(request)
         // The SDK retains its abort listener after a request settles. Give
         // each attempt its own signal and disconnect it from the side at settlement.

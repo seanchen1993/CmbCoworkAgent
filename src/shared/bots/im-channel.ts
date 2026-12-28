@@ -251,7 +251,32 @@ export interface BotQuestionGroupShare {
 export type BotImNotificationKind = "appChat" | "taskProgress" | "featureProgress" | "featureReply"
 export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
 
+/** The local route, not the wire binding ID. Pins an explicit share to one group and grant. */
+export interface BotImFileScope {
+  botId: string
+  bindingId: string
+  bindingVersion: number
+  threadId: string
+}
+
+export type BotImFileSource =
+  | { kind: "library"; fileId: string; modifiedAt: string; size: number }
+  | { kind: "delivery"; assistantMessageId: string; callId: string; fileIndex: number }
+
+export function imFileScope(group: BotImConversation): BotImFileScope | undefined {
+  if (group.state !== "active" || group.spaceProjectId || !group.threadId ||
+      group.bindingVersion === undefined || (group.contextMode && group.contextMode !== "independent")) return
+  return { botId: group.botId, bindingId: group.id, bindingVersion: group.bindingVersion, threadId: group.threadId }
+}
+
 export interface BotImClient {
+  listGroupFiles?(scope: BotImFileScope, cursor?: string): Promise<import("./contracts").BotFilePage>
+  importGroupFiles?(scope: BotImFileScope): Promise<string[]>
+  previewGroupFile?(scope: BotImFileScope, fileId: string): Promise<{ filePath: string; grant: string }>
+  exportGroupFile?(scope: BotImFileScope, fileId: string): Promise<boolean>
+  sendGroupFile?(scope: BotImFileScope, source: BotImFileSource): Promise<import("./mock-channel").BotFileDeliveryStatus>
+  groupFileStatuses?(scope: BotImFileScope, files: Array<{ filePath: string; attachmentPath: string }>, callId: string):
+    Promise<import("./mock-channel").BotFileDeliveryStatus[]>
   getNotificationSettings(): Promise<BotImNotificationSettings>
   setNotification(
     kind: BotImNotificationKind | "attention",

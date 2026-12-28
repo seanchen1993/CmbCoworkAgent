@@ -1495,17 +1495,8 @@ export async function manualCompactionOptions(
   }
 }
 
-interface ScopedMcpCapabilityService extends McpCapabilityService {
-  invoke(
-    idOrAlias: string,
-    args: Record<string, unknown>,
-    signal?: AbortSignal,
-    options?: { requireBrowserTarget: true }
-  ): Promise<McpInvocationResult>
-}
-
 export function createEagerMcpTools(
-  capabilityService: ScopedMcpCapabilityService,
+  capabilityService: McpCapabilityService,
   tools: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; inAppBrowserSignal?: AbortSignal }
 ): DynamicStructuredTool[] {
@@ -1601,7 +1592,7 @@ export function createScopedMcpCapabilityService(
     workspaceHookCwd?: string
     forceSyncWorkspaceHooks?: boolean
   }
-): ScopedMcpCapabilityService {
+): McpCapabilityService {
   const getEffectivePriority = (tool: McpCapabilityTool): number => {
     return tool.priority ?? (tool.sourceKind === "connector" ? 100 : 50)
   }
@@ -1611,7 +1602,7 @@ export function createScopedMcpCapabilityService(
     tools: McpCapabilityTool[]
     maps: ReturnType<typeof buildAliasMaps>
   } | null = null
-  let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[] } | null = null
+  let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[]; scopeKey?: string } | null = null
 
   const getActivePluginKey = (): string => {
     return [...hookScope.activePluginIds].sort().join("\u001f")
@@ -1622,7 +1613,8 @@ export function createScopedMcpCapabilityService(
     tools: McpCapabilityTool[]
   }> => {
     signal?.throwIfAborted()
-    if (baseSnapshotCache) {
+    const scopeKey = service.scopeKey?.()
+    if (baseSnapshotCache && baseSnapshotCache.scopeKey === scopeKey) {
       return { fingerprint: baseSnapshotCache.fingerprint, tools: [...baseSnapshotCache.tools] }
     }
 
@@ -1639,7 +1631,7 @@ export function createScopedMcpCapabilityService(
         tools
       }
     }
-    baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
+    baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools], scopeKey }
     return { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
   }
 

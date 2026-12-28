@@ -1,4 +1,5 @@
 import { GROUP_MEMBER_FRESHNESS_MS } from "./im-gateway-store"
+import { botConnectorIds } from "./connector-policy"
 import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
 import type { BotWorkReference } from "../../shared/bots/work-reference"
@@ -141,7 +142,7 @@ import type { UserInputRequest, UserInputResponse } from "../types"
 import { parseCreateBotWork } from "../../shared/bots/validation"
 import { parseBotReactionTarget, type BotReactionTarget } from "../../shared/bots/message-reactions"
 import { PENDING_PRIVATE_HISTORY_BOUNDARY } from "./thread-context"
-import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding } from "../../shared/bots/im-channel"
+import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImFileScope } from "../../shared/bots/im-channel"
 import type { BotWorkRuntimeState } from "../../shared/bots/work-status"
 import { projectBotWorkStatus } from "./work-status"
 import { botInteractionRoutes, type WorkInputImReference } from "../services/im/bot-interaction-route"
@@ -351,6 +352,7 @@ export class LocalBotHost {
     {
       botId: string
       task: BotTask
+      connectorAccess?: { revision: number; ids: string[] | null }
       lease: BotRunLease
       controller: AbortController
       done: Promise<void>
@@ -694,6 +696,18 @@ export class LocalBotHost {
     this.changed()
     this.wake()
   }
+  imFileWorkspace(scope: BotImFileScope) {
+    this.requireRunning()
+    return this.store.imFileWorkspace(scope)
+  }
+  sendImGroupFile(scope: BotImFileScope, file: BotDeliveredFile) {
+    this.requireRunning()
+    return this.updateImState(() => this.store.im.publishSharedFile(scope, file))
+  }
+  imGroupFileStatuses(scope: BotImFileScope, files: { filePath: string; attachmentPath: string }[], callId: string) {
+    this.requireRunning()
+    return this.store.im.groupFileStatuses(scope, files, callId)
+  }
   imAttachmentContext(botId: string, bindingId: string) {
     this.requireRunning()
     return this.store.imAttachmentContext(botId, bindingId)
@@ -782,6 +796,18 @@ export class LocalBotHost {
     const bot = this.store.getBot(id)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
     return bot
+  }
+
+  connectorIdsForTask(taskId: string) {
+    this.requireRunning()
+    const run = this.active.get(taskId)
+    if (!run || run.controller.signal.aborted) return []
+    // Discovery, lookup and dispatch share this read until a host change (including revocation).
+    const revision = this.store.revision()
+    if (run.connectorAccess?.revision !== revision) {
+      run.connectorAccess = { revision, ids: botConnectorIds(this.store, run.task) }
+    }
+    return run.connectorAccess.ids
   }
 
   /** Tool authority is the still-live host lease, never a model-supplied task or request key. */
@@ -2467,13 +2493,16 @@ export class LocalBotHost {
     if (revision !== this.store.revision()) this.changed(detail)
     return result
   }
-  publishImFiles(taskId: string, callId: string, files: import("../../shared/bots/file-delivery").BotDeliveredFile[]): void {
+  publishImFiles(taskId: string, callId: string, files: BotDeliveredFile[]) {
     this.requireRunning()
     const task = this.store.getTask(taskId)
     if (task.state !== "running") throw new BotError("CONFLICT", "执行已结束，不能继续交付附件")
     // Independent tasks retain candidates. Only the result settlement may enqueue their attachments.
     if (task.workId) return
-    this.updateImState(() => this.store.im.publishFiles(task, callId, files))
+    const state = this.updateImState(() => this.store.im.publishFiles(task, callId, files))
+    const route = task.mockSource ?? task.origin.groupReplySource
+    if (!task.origin.appGroupBindingId && (route?.transport !== "im" || route.personal)) return
+    return state === "pending" ? "queued" as const : state ?? "app_only" as const
   }
   browserHelpNotice(taskId: string, help: import("./browser").BotBrowserHelp, active: boolean): void {
     const run = this.active.get(taskId)
