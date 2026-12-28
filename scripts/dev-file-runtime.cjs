@@ -14,6 +14,10 @@ function devDirectory(project) {
     hash.update(fs.readFileSync(path.join(project, "resources/file-runtime", name)))
   for (const script of ["file-runtime.cjs", "file-runtime-python.cjs", "file-runtime-wheels.py"])
     hash.update(fs.readFileSync(path.join(__dirname, script)))
+  if (process.platform === "win32") {
+    hash.update(fs.readFileSync(path.join(__dirname, "file-sandbox.cjs")))
+    hash.update(fs.readFileSync(path.join(__dirname, "../src/main/file-runtime/windows.cs")))
+  }
   return path.join(project, ".dev-runtime", target + "-" + hash.digest("hex").slice(0, 16))
 }
 

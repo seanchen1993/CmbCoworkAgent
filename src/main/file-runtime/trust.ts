@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { chmod, lstat, mkdir, mkdtemp, open, realpath, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
+import { runtimeFailure } from "./failure"
 
 type Catalog = Record<string, string>
 type Runtime = { generation: string; root: string; python: string; extra?: string }
@@ -47,7 +48,20 @@ async function chunks(
 }
 
 // Enumerate actual files too: an unlisted module or DLL must never enter the search path.
-async function inventory(root: string, files: Catalog, base: boolean) {
+async function inventory(
+  root: string,
+  files: Catalog,
+  base: boolean,
+  pack: "B" | "C" = base ? "B" : "C"
+) {
+  try {
+    return await listFiles(root, files, base)
+  } catch (error) {
+    throw runtimeFailure("inventory", error, pack)
+  }
+}
+
+async function listFiles(root: string, files: Catalog, base: boolean) {
   check((await lstat(root)).isDirectory())
   const names: string[] = []
   const pending = [""]
@@ -68,7 +82,7 @@ async function inventory(root: string, files: Catalog, base: boolean) {
   }
   while (pending.length) {
     const batch = await Promise.allSettled(pending.splice(-12).map(walk))
-    check(batch.every((item) => item.status === "fulfilled"))
+    for (const item of batch) if (item.status === "rejected") throw item.reason
   }
   check(names.length === Object.keys(files).length)
   return names
@@ -89,7 +103,7 @@ async function parallelFiles(
     }
   })
   const results = await Promise.allSettled(workers)
-  check(results.every((item) => item.status === "fulfilled"))
+  for (const item of results) if (item.status === "rejected") throw item.reason
 }
 
 async function fingerprint(path: string) {
@@ -105,9 +119,10 @@ export async function verify(
   files: Catalog,
   base = false,
   mode: "full" | "snapshot" = "full",
-  stamps?: Map<string, string>
+  stamps?: Map<string, string>,
+  pack: "B" | "C" = base ? "B" : "C"
 ) {
-  const names = await inventory(root, files, base)
+  const names = await inventory(root, files, base, pack)
   if (mode === "snapshot") return
   await parallelFiles(names, async (name, buffer) => {
     const path = join(root, name)
@@ -121,6 +136,8 @@ export async function verify(
       hash.update(chunk)
     })
     check(hash.digest("hex") === files[name])
+  }).catch((error) => {
+    throw runtimeFailure("integrity", error, pack)
   })
 }
 
@@ -183,7 +200,10 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
     if (process.platform !== "win32") await chmod(dir, 0o700)
     const root = join(dir, "B")
     const extra = runtime.extra ? join(dir, "C") : undefined
-    await copy(runtime.root, root, catalog.files)
+    // The host runs the pinned launcher in place. Keep it out of the interpreter tree.
+    const files = { ...catalog.files }
+    if (windows) delete files["file-sandbox/sandbox.exe"]
+    await copy(runtime.root, root, files)
     if (runtime.extra && extra) {
       check(catalog.extra)
       await copy(runtime.extra, extra, catalog.extra)
@@ -198,7 +218,7 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       generation: runtime.generation
     })
     const authenticate = async () => {
-      await verify(root, catalog.files, false, "full", stamps)
+      await verify(root, files, false, "full", stamps, "B")
       if (extra && catalog.extra) await verify(extra, catalog.extra, false, "full", stamps)
     }
     await authenticate()
@@ -256,7 +276,10 @@ export class TurnSnapshots {
         this.cached.source !== runtime.root
       ) {
         await this.drop()
-        this.cached = await prepareSnapshot(runtime, signal)
+        this.cached = await prepareSnapshot(runtime, signal).catch((error) => {
+          if (signal.aborted) throw error
+          throw runtimeFailure("copy", error)
+        })
       } else {
         await this.cached.authenticate()
       }

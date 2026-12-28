@@ -1,3 +1,4 @@
+import "./windows-fixture"
 import { renameSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { it, expect } from "vitest"

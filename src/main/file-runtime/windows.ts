@@ -1,6 +1,8 @@
-import { randomBytes } from "node:crypto"
-import { execFile, spawn } from "node:child_process"
-import { compiler, powershell, system, windowsSandboxAvailable } from "./platform"
+import { createHash, randomBytes } from "node:crypto"
+import { spawn } from "node:child_process"
+import { lstatSync, readdirSync, readFileSync } from "node:fs"
+import { runtimeFailure, RuntimeFailure, supervisorFailure } from "./failure"
+import { system, windowsSandboxAvailable } from "./platform"
 import {
   lstat,
   mkdir,
@@ -15,9 +17,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join, isAbsolute, relative } from "node:path"
-import { promisify } from "node:util"
 import launcher from "./isolated.py?raw"
-import supervisor from "./windows.cs?raw"
 import {
   ProgramFailure,
   requireValid,
@@ -28,71 +28,49 @@ import {
 } from "./runner"
 
 export { windowsSandboxAvailable }
-const exec = promisify(execFile)
+declare const __CMB_FILE_SANDBOX_SHA256__: string
+declare const __CMB_DEV_RUNTIME_ROOT__: string
+
+// The launcher has full user rights. Also pin the signed binary in the
+// application and reject sidecars (including .config) before every spawn.
+export function verifiedLauncher(dir: string, expected: string) {
+  try {
+    const file = join(dir, "sandbox.exe")
+    const stat = lstatSync(file)
+    if (
+      !isAbsolute(dir) ||
+      !lstatSync(dir).isDirectory() ||
+      !stat.isFile() ||
+      stat.nlink !== 1 ||
+      stat.size > 1024 * 1024 ||
+      readdirSync(dir).length !== 1 ||
+      createHash("sha256").update(readFileSync(file)).digest("hex") !== expected
+    )
+      throw new RuntimeFailure("launcher")
+    return file
+  } catch (error) {
+    throw runtimeFailure("launcher", error)
+  }
+}
+
+function launcherPath() {
+  if (typeof __CMB_FILE_SANDBOX_SHA256__ !== "string") throw new RuntimeFailure("launcher")
+  return verifiedLauncher(
+    join(__CMB_DEV_RUNTIME_ROOT__ || join(process.resourcesPath, "file-runtime"), "file-sandbox"),
+    __CMB_FILE_SANDBOX_SHA256__
+  )
+}
 
 // Drop inherited permissions before placing any private data or executables here.
-// The path never becomes part of the fixed PowerShell command.
 export async function protectWindowsDirectory(dir: string) {
   await privateAcl(dir, true)
 }
 
 async function privateAcl(dir: string, initialize: boolean, readSid = "", extra = false) {
-  requireValid(windowsSandboxAvailable() && /^[A-Za-z]:\\/.test(dir), "runtime_unavailable")
-  await exec(
-    powershell,
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      `
-    $ErrorActionPreference = 'Stop'
-    $path = $env:CMB_PRIVATE_DIRECTORY
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $sid = $identity.User
-    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-    $owner = [IO.Directory]::GetAccessControl($path).GetOwner([Security.Principal.SecurityIdentifier])
-    # Elevated runners may create directories owned by their token's Administrators group.
-    if ($owner -ne $sid -and !($env:CMB_INITIALIZE -eq "1" -and $owner -eq $identity.Owner -and
-        $owner.IsWellKnown([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid))) { exit 1 }
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true,$false)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-    if ($env:CMB_INITIALIZE -eq "1") {
-      if ([IO.Directory]::GetFileSystemEntries($path).Length) { exit 1 }
-      if ($owner -ne $sid) { $acl.SetOwner($sid) }
-      [IO.Directory]::SetAccessControl($path,$acl)
-      if ([IO.Directory]::GetFileSystemEntries($path).Length) { exit 1 }
-    }
-    $actual = [IO.Directory]::GetAccessControl($path)
-    $rules = $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-    if ($actual.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
-        !$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid -or
-        $rules[0].AccessControlType -ne "Allow" -or $rules[0].FileSystemRights -ne "FullControl" -or
-        $rules[0].InheritanceFlags -ne "ContainerInherit,ObjectInherit" -or $rules[0].PropagationFlags -ne "None") { exit 1 }
-    if ($env:CMB_RUNTIME_SID) {
-      $reader = [Security.Principal.SecurityIdentifier]::new($env:CMB_RUNTIME_SID)
-      foreach ($pack in $env:CMB_PACKS.ToCharArray()) {
-        $child = [IO.Directory]::CreateDirectory([IO.Path]::Combine($path,[string]$pack))
-        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { exit 1 }
-        $access = $child.GetAccessControl()
-        $access.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($reader,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
-        $child.SetAccessControl($access)
-      }
-    }
-  `
-    ],
-    {
-      cwd: system,
-      windowsHide: true,
-      timeout: 10000,
-      env: {
-        SystemRoot: system,
-        CMB_PRIVATE_DIRECTORY: dir,
-        CMB_RUNTIME_SID: readSid,
-        CMB_PACKS: extra ? "BC" : "B",
-        CMB_INITIALIZE: initialize ? "1" : "0"
-      }
-    }
+  if (!windowsSandboxAvailable() || !/^[A-Za-z]:\\/.test(dir)) throw new RuntimeFailure("acl")
+  await supervise(
+    ["--acl", dir, initialize ? "init" : "check", readSid ? (extra ? "BC" : "B") : ""],
+    readSid
   )
 }
 
@@ -108,33 +86,52 @@ const launch: Launcher = async (runtime, dir, inputs, outputs, check, signal) =>
     ...outputs
   ]
   if (!check) args.push("report")
+  await supervise(args, runtime.readSid, signal, check)
+}
+
+async function supervise(args: string[], readSid = "", signal?: AbortSignal, check = false) {
+  const exe = launcherPath()
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(join(dir, "sandbox.exe"), args, {
-      cwd: dir,
+    const child = spawn(exe, args, {
+      cwd: system,
       windowsHide: true,
-      env: { SystemRoot: system, CMB_RUNTIME_SID: runtime.readSid ?? "" },
-      stdio: ["pipe", "ignore", "ignore"]
+      env: { SystemRoot: system, CMB_RUNTIME_SID: readSid },
+      stdio: ["pipe", "ignore", "pipe"]
+    })
+    let diagnostic = ""
+    child.stderr.on("data", (data: Buffer) => {
+      diagnostic = (diagnostic + data.subarray(0, 64).toString("ascii")).slice(0, 64)
     })
     // EOF also covers an Electron crash. Give the supervisor time to terminate
     // the job and remove the profile before resorting to kill-on-close.
     const stop = () => child.stdin.destroy()
-    const timer = setTimeout(() => child.kill(), 35000)
-    signal.addEventListener("abort", stop, { once: true })
-    let failed = false
-    child.once("error", () => {
-      failed = true
-    })
-    child.stdin.on("error", () => {
-      failed = true
-    })
+    let timeout = false
+    const timer = setTimeout(
+      () => {
+        timeout = true
+        child.kill()
+      },
+      signal ? 35000 : 10000
+    )
+    signal?.addEventListener("abort", stop, { once: true })
+    let failed: RuntimeFailure | undefined
+    const fail = (error: Error) => {
+      failed = runtimeFailure("start", error)
+    }
+    child.once("error", fail)
+    child.stdin.on("error", fail)
+    child.stderr.on("error", fail)
     child.once("close", (code) => {
       clearTimeout(timer)
-      signal.removeEventListener("abort", stop)
-      if (signal.aborted) reject(new ProgramFailure("cancelled"))
+      signal?.removeEventListener("abort", stop)
+      if (signal?.aborted) reject(new ProgramFailure("cancelled"))
+      else if (timeout) reject(new RuntimeFailure("timeout"))
+      else if (failed) reject(failed)
+      else if (!signal && code !== 0) reject(supervisorFailure(diagnostic, code))
       else if (code !== null && code >>> 0 === 0xc0000044)
         reject(new ProgramFailure("limit_exceeded"))
-      else if (failed || code === 70 || code === null || code >>> 0 >= 0xc0000000)
-        reject(new ProgramFailure("runtime_unavailable"))
+      else if (code === 70 || code === null || code >>> 0 >= 0xc0000000)
+        reject(supervisorFailure(diagnostic, code))
       else if (code === 0) resolve()
       else if (check) reject(new ProgramFailure("verification_failed"))
       else if (code === 71) reject(new ProgramFailure("missing_module"))
@@ -143,26 +140,6 @@ const launch: Launcher = async (runtime, dir, inputs, outputs, check, signal) =>
       else reject(new ProgramFailure("program_error"))
     })
   })
-}
-
-// Cache only our fixed supervisor in main-process memory. Never reuse a job file,
-// a sandbox identity, or a running interpreter. Failed builds remain retryable.
-let supervisorImage: Buffer | undefined
-async function stageSupervisor(dir: string) {
-  const exe = join(dir, "sandbox.exe")
-  if (supervisorImage) return writeFile(exe, supervisorImage, { flag: "wx" })
-  await writeFile(join(dir, "sandbox.cs"), supervisor, { flag: "wx" })
-  await exec(
-    compiler,
-    ["/noconfig", "/nologo", "/platform:x64", "/r:System.dll", "/out:sandbox.exe", "sandbox.cs"],
-    {
-      cwd: dir,
-      windowsHide: true,
-      timeout: 15000,
-      env: { SystemRoot: system, TEMP: dir, TMP: dir }
-    }
-  )
-  supervisorImage = await readFile(exe)
 }
 
 // runtime must be the private verified snapshot, never the installed trees.
@@ -184,7 +161,6 @@ export async function runWindowsProgram(runtime: Runtime, request: Program, sign
     await mkdir(join(dir, "run"))
     await mkdir(join(dir, "check"))
     await writeFile(join(dir, "launcher.py"), launcher, { flag: "wx" })
-    await stageSupervisor(dir)
     requireValid(!signal.aborted, "cancelled")
     return await runPreparedProgram(runtime, request, signal, dir, launch, (name) =>
       join(dir, name)

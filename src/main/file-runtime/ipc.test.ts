@@ -1,3 +1,4 @@
+import { RuntimeFailure } from "./failure"
 import { FileModelError } from "../models/model-fetch-error"
 import { runAdmittedTool } from "../agent/tool-admission"
 import { AsyncRWLock } from "../agent/async-lock"
@@ -134,6 +135,23 @@ it("never falls back to generation after declining consent, failed selection or 
   expect(f.send).not.toHaveBeenCalled()
   expect(h.sender.eventNames()).toEqual([])
 })
+it("preserves the safe launch stage for standalone and direct jobs", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.confirm.mockResolvedValue({ response: 1 })
+  const failure = new RuntimeFailure("start", "EACCES")
+  f.discover.mockRejectedValueOnce(failure)
+  expect(await h.invoke("generate")).toContain(failure.message)
+  f.run.mockRejectedValueOnce(failure)
+  const report = vi.fn()
+  const result = await runDirect("root", {
+    program: { title: "test", source: "pass", positions: [] },
+    snapshots: new TurnSnapshots(), report, progress: vi.fn(), budget: { count: 0, bytes: 0 }
+  }, [], new AbortController().signal, vi.fn(), vi.fn())
+  expect(result).toContain(failure.message)
+  expect(report).not.toHaveBeenCalled()
+})
+
 it("only exposes trusted file transport diagnostics to the calling UI", async () => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const h = setup()

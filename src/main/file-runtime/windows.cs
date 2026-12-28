@@ -1,4 +1,4 @@
-// Compiled by the system x64 .NET Framework compiler into a private job directory.
+// Built once for Windows x64. ACL setup and launches use the same pinned executable.
 // Each pass gets a disposable LPAC profile and no network capabilities.
 using System;
 using System.IO;
@@ -77,10 +77,53 @@ class WindowsLauncher {
         else File.SetAccessControl(path, (FileSecurity)acl);
     }
 
+    static string stage = "acl";
+    static void RequirePrivate(bool valid) {
+        if (!valid) throw new UnauthorizedAccessException();
+    }
+
+    static void PrivateDirectory(string path, bool initialize, string packs) {
+        var identity = WindowsIdentity.GetCurrent();
+        var sid = identity.User;
+        RequirePrivate((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0);
+        var owner = Directory.GetAccessControl(path).GetOwner(typeof(SecurityIdentifier));
+        // Elevated processes may create directories initially owned by Administrators.
+        RequirePrivate(owner.Equals(sid) || (initialize && owner.Equals(identity.Owner) &&
+            identity.Owner.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)));
+        const InheritanceFlags inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        if (initialize) {
+            RequirePrivate(Directory.GetFileSystemEntries(path).Length == 0);
+            var acl = new DirectorySecurity();
+            acl.SetAccessRuleProtection(true, false);
+            if (!owner.Equals(sid)) acl.SetOwner(sid);
+            acl.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, inherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            Directory.SetAccessControl(path, acl);
+            RequirePrivate(Directory.GetFileSystemEntries(path).Length == 0);
+        }
+        var actual = Directory.GetAccessControl(path);
+        var rules = actual.GetAccessRules(true, true, typeof(SecurityIdentifier));
+        RequirePrivate(actual.GetOwner(typeof(SecurityIdentifier)).Equals(sid) &&
+            actual.AreAccessRulesProtected && rules.Count == 1);
+        var rule = (FileSystemAccessRule)rules[0];
+        RequirePrivate(rule.IdentityReference.Equals(sid) && rule.AccessControlType == AccessControlType.Allow &&
+            rule.FileSystemRights == FileSystemRights.FullControl && rule.InheritanceFlags == inherit &&
+            rule.PropagationFlags == PropagationFlags.None);
+        if (packs.Length == 0) return;
+        RequirePrivate(initialize && (packs == "B" || packs == "BC"));
+        var reader = new SecurityIdentifier(Environment.GetEnvironmentVariable("CMB_RUNTIME_SID"));
+        foreach (char pack in packs) {
+            var childDir = Directory.CreateDirectory(Path.Combine(path, pack.ToString()));
+            RequirePrivate((childDir.Attributes & FileAttributes.ReparsePoint) == 0);
+            Grant(childDir.FullName, reader, true, false);
+        }
+    }
+
     static int Run(string[] args, IntPtr package, string profile) {
         Require(IntPtr.Size == 8);
         string dir = args[0], python = args[1], root = args[2], extra = args[3], mode = args[4];
 
+        stage = "grant";
         var sid = new SecurityIdentifier(package);
         string reader = Environment.GetEnvironmentVariable("CMB_RUNTIME_SID");
         bool sealedTree = !String.IsNullOrEmpty(reader);
@@ -97,6 +140,7 @@ class WindowsLauncher {
         var temp = Directory.CreateDirectory(Path.Combine(scratch, "Packages", profile, "AC", "Temp"));
         Grant(temp.FullName, sid, true, true);
 
+        stage = "job";
         job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
         Require(job != IntPtr.Zero);
         // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (x64): user CPU, one process,
@@ -153,10 +197,12 @@ class WindowsLauncher {
             Environment.GetEnvironmentVariable("SystemRoot") + "\0TEMP=" + scratch + "\0TMP=" + scratch + "\0\0";
         if (cancelled) return 70;
         // EXTENDED_STARTUPINFO_PRESENT | UNICODE_ENVIRONMENT | DETACHED_PROCESS | SUSPENDED
+        stage = "python";
         Require(CreateProcess(python, cmd, IntPtr.Zero, IntPtr.Zero, false, 0x0008040c, env, root, startup, out child));
         bool attached;
         Require(IsProcessInJob(child.process, job, out attached) && attached);
         Require(ResumeThread(child.thread) == 1);
+        stage = "monitor";
         var timer = System.Diagnostics.Stopwatch.StartNew();
         var stats = BufferOf(96);
         while (true) {
@@ -177,6 +223,11 @@ class WindowsLauncher {
 
     static int Main(string[] args) {
         try {
+            if (args.Length == 4 && args[0] == "--acl") {
+                PrivateDirectory(args[1], args[2] == "init", args[3]);
+                return 0;
+            }
+            stage = "profile";
             // The parent holds the only writer. Its death closes the pipe.
             var monitor = new System.Threading.Thread(() => { try { Console.OpenStandardInput().ReadByte(); } catch (IOException) {} cancelled = true; });
             monitor.IsBackground = true;
@@ -191,8 +242,17 @@ class WindowsLauncher {
                     TerminateJobObject(job,70);
                     WaitForSingleObject(child.process,3000);
                 }
-                Marshal.ThrowExceptionForHR(DeleteAppContainerProfile(profile));
+                int hr = DeleteAppContainerProfile(profile);
+                if (hr < 0) {
+                    stage = "cleanup";
+                    Marshal.ThrowExceptionForHR(hr);
+                }
             }
-        } catch (Exception) { return 70; }
+        } catch (Exception error) {
+            var native = error as Win32Exception;
+            int code = native == null ? Marshal.GetHRForException(error) : native.NativeErrorCode;
+            Console.Error.Write(stage + ":" + code.ToString("X8"));
+            return 70;
+        }
     }
 }

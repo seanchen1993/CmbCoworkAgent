@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { runFileProgram } from "./runner"
 
+import { runtimeFailure, RuntimeFailure } from "./failure"
 import { bindRuntime, verify } from "./trust"
 declare const __CMB_RUNTIME_SHA256__: string
 declare const __CMB_RUNTIME_PUBLIC_KEY__: string
@@ -45,7 +46,9 @@ function validateCatalog(map: Catalog, files = false) {
   }
 }
 
+let validatedExtra: Pack | undefined
 function validatePack(c: Pack, modules: Catalog) {
+  if (validatedExtra === c) return
   check(Object.hasOwn(c.modules, "numpy"))
 
   validateCatalog(c.modules)
@@ -60,9 +63,20 @@ function validatePack(c: Pack, modules: Catalog) {
   for (const key of [...Object.keys(c.files), ...Object.keys(c.modules)]) {
     check(!reserved.has(key.split(/[/.]/)[0].toLowerCase()) && !/\.pth$/i.test(key))
   }
+  Object.freeze(c.modules)
+  Object.freeze(c.files)
+  validatedExtra = c
 }
 
 async function signedManifest(root: string) {
+  try {
+    return await authenticateManifest(root)
+  } catch (error) {
+    throw runtimeFailure("manifest", error)
+  }
+}
+
+async function authenticateManifest(root: string) {
   const raw = await readFile(join(root, "manifest.json"))
   const generation = digest(raw)
   const pin = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
@@ -78,8 +92,20 @@ export async function signedGeneration(root: string, extra: boolean) {
   return extra ? digest(generation + ":extra") : generation
 }
 
+// The digest and signature are checked on every access. Reuse only immutable
+// metadata, never approval for an installed tree or an executable snapshot.
+let parsed: { m: Manifest; generation: string } | undefined
 async function catalog(root: string) {
-  const { raw, generation } = await signedManifest(root)
+  try {
+    const { raw, generation } = await signedManifest(root)
+    return parseCatalog(raw, generation)
+  } catch (error) {
+    throw runtimeFailure("manifest", error)
+  }
+}
+
+function parseCatalog(raw: Buffer, generation: string) {
+  if (parsed?.generation === generation) return parsed
   const m: Manifest = JSON.parse(raw.toString("utf8"))
   check(
     m.schema === 2 &&
@@ -91,7 +117,11 @@ async function catalog(root: string) {
   validateCatalog(m.files, true)
   validateCatalog(m.modules)
   check(typeof m.python === "string" && Object.hasOwn(m.files, m.python))
-  return { m, generation }
+  Object.freeze(m.files)
+  Object.freeze(m.modules)
+  if (m.c) Object.freeze(m.c)
+  parsed = { m: Object.freeze(m), generation }
+  return parsed
 }
 
 // Advertise signed module names without reading attachment bytes, probing
@@ -158,7 +188,8 @@ export async function resolveRuntime(
           deferred
         )
       return bindRuntime({ ...base, available: c.modules }, files)
-    } catch {
+    } catch (error) {
+      if (deferred && enable) throw new RuntimeFailure("manifest", undefined, "C")
       // A damaged optional tree never enters B's execution snapshot.
     }
   }

@@ -1,5 +1,6 @@
 import { checkFileInputBytes, FILE_PROGRAM_INPUT_MIB } from "../../shared/file-program-limits"
 import { z } from "zod"
+import { RuntimeFailure } from "./failure"
 import { outputFormats, programErrorCode, runFileProgram } from "./runner"
 import type { resolveRuntime } from "./environment"
 
@@ -150,7 +151,8 @@ export async function processFiles(host: Host, prompt: string, originals: Materi
           check()
           try {
             await host.enable(runtime.generation)
-          } catch {
+          } catch (error) {
+            if (error instanceof RuntimeFailure) throw error
             check()
             return { status: "unavailable" }
           }
@@ -185,6 +187,7 @@ export async function processFiles(host: Host, prompt: string, originals: Materi
       try {
         result = await host.run(current, { ...program, inputs }, host.signal)
       } catch (error) {
+        if (error instanceof RuntimeFailure) throw error
         return { status: programErrorCode(error) }
       }
       if ((await resolve()).generation !== current.generation)

@@ -81,8 +81,18 @@ test("B pins C separately and rejects wrong platform, altered or extra files", a
     join(app, "out/main/application.js"),
     JSON.stringify([runtime.publicKey(), release.fileRuntimeSha256])
   )
+  const launcher = "file-sandbox/sandbox.exe"
+  const pin = manifest.files[launcher]
+  if (target === "win32-x64") {
+    assert.match(pin, /^[0-9a-f]{64}$/)
+    fs.writeFileSync(join(app, "out/main/launcher.js"), JSON.stringify(pin))
+    fs.appendFileSync(join(dest, launcher), "changed")
+    assert.throws(() => runtime.verifyRuntime(root, dest, target, true, false), /inventory/)
+    fs.copyFileSync(join(stage, launcher), join(dest, launcher))
+  }
   await createPackage(app, archive)
-  afterSign.verifyApplication(archive, release.fileRuntimeSha256)
+  afterSign.verifyApplication(archive, release.fileRuntimeSha256, pin)
+  assert.throws(() => afterSign.verifyApplication(archive, release.fileRuntimeSha256, "f".repeat(64)), /Rebuild/)
   assert.throws(() => afterSign.verifyApplication(archive, "0".repeat(64)), /Rebuild/)
   assert.equal(fs.readFileSync(join(dest, "python"), "utf8"), "fixture")
   assert.throws(() => runtime.verifyRuntime(root, dest, "other", true), /target/)
@@ -91,6 +101,14 @@ test("B pins C separately and rejects wrong platform, altered or extra files", a
   fs.unlinkSync(join(dest, "unlisted"))
   fs.writeFileSync(join(dest, "python"), "changed")
   assert.throws(() => runtime.verifyRuntime(root, dest, target), /inventory/)
+})
+
+test("requires a signed launcher when signing a Windows stage", (t) => {
+  const { root, stage } = fixture(t)
+  const { privateKey } = generateKeyPairSync("ed25519")
+  fs.mkdirSync(stage)
+  fs.writeFileSync(join(stage, "manifest.json"), JSON.stringify({ target: "win32-x64", files: {}, c: { files: {} } }))
+  assert.throws(() => runtime.signRuntime(root, privateKey.export({ type: "pkcs8", format: "pem" })), /Rebuild Windows runtime/)
 })
 
 test("rejects unsafe inputs and cleans failed preparation", (t) => {

@@ -1,5 +1,6 @@
 import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
+import { runtimeFailure, RuntimeFailure } from "./failure"
 import { runWindowsProgram } from "./windows"
 import { runMacosProgram } from "./macos"
 import { spawn } from "node:child_process"
@@ -276,7 +277,8 @@ export async function runFileProgram(
             signal
           )
           for (const [i, pdf] of pdfs.entries()) pdf.bytes = exported.artifacts[i].bytes
-        } catch {
+        } catch (error) {
+          if (error instanceof RuntimeFailure) throw error
           throw new ProgramFailure(signal.aborted ? "cancelled" : "verification_failed")
         }
       }
@@ -284,8 +286,13 @@ export async function runFileProgram(
     } catch (error) {
       // A script error does not invalidate the runtime. The next launch
       // checks the sealed inventory and authenticates changed files.
-      if (error instanceof ScriptFailure) return error
-      throw error
+      if (error instanceof ProgramFailure) {
+        if (error instanceof ScriptFailure ||
+            ["program_error", "missing_module", "permission_denied", "verification_failed"].includes(error.message))
+          return error
+        throw error
+      }
+      throw runtimeFailure("work", error)
     }
   }
   const result = await (
@@ -296,7 +303,7 @@ export async function runFileProgram(
     if (signal.aborted) throw new ProgramFailure("cancelled")
     throw error
   })
-  if (result instanceof ScriptFailure) throw result
+  if (result instanceof ProgramFailure) throw result
   return result
 }
 

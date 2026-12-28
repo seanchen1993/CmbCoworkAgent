@@ -85,6 +85,8 @@ jobs:
           src/main/document-attachment-images.test.ts
           src/main/models/document-tools.test.ts
           src/main/file-runtime/transport.test.ts
+          src/main/file-runtime/windows.test.ts
+          src/main/file-runtime/environment.test.ts
           src/main/agent/model-retry-settings.test.ts
           src/main/models/attachment-text-budget.test.ts
           src/main/bots/attachment-delivery.test.ts
@@ -684,7 +686,7 @@ jobs:
           $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
           node tests/support/file-program-flow.mjs --yolo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node tests/support/file-program-flow.mjs --yolo --xlsx --http
+          node tests/support/file-program-flow.mjs --yolo --xlsx --http --twice
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/support/file-program-flow.mjs --yolo --http --fail-report
 

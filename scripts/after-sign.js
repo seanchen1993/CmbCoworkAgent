@@ -19,7 +19,11 @@ function checkRuntime(context, allowCopy) {
       allowCopy
     )
     if (release) {
-      verifyApplication(path.join(resourcesDir, "app.asar"), release.fileRuntimeSha256)
+      const sandbox = platform === "win32"
+        ? JSON.parse(require("node:fs").readFileSync(path.join(resourcesDir, "file-runtime/manifest.json")))
+            .files["file-sandbox/sandbox.exe"]
+        : undefined
+      verifyApplication(path.join(resourcesDir, "app.asar"), release.fileRuntimeSha256, sandbox)
       console.log(JSON.stringify(release))
     }
   }
@@ -28,18 +32,20 @@ module.exports = async (context) => checkRuntime(context, false)
 module.exports.checkRuntime = checkRuntime
 
 // The stage and public key can change between Vite compilation and electron-builder.
-function verifyApplication(file, digest) {
+function verifyApplication(file, digest, sandbox) {
   const asar = require("@electron/asar")
   const key = require("./file-runtime.cjs").publicKey().split("\n")[1]
   let hasKey = false,
-    hasDigest = false
+    hasDigest = false,
+    hasSandbox = !sandbox
   for (const name of asar.listPackage(file)) {
     const entry = name.replaceAll("\\", "/").replace(/^\//, "")
     if (!entry.startsWith("out/main/") || !entry.endsWith(".js")) continue
     const bytes = asar.extractFile(file, path.normalize(entry))
     hasKey ||= bytes.includes(key)
     hasDigest ||= bytes.includes(digest)
-    if (hasDigest && hasKey) return
+    hasSandbox ||= bytes.includes(sandbox)
+    if (hasDigest && hasKey && hasSandbox) return
   }
   throw new Error("Rebuild app.asar with the signed runtime and matching public key")
 }

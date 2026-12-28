@@ -1,3 +1,4 @@
+import "./windows-fixture"
 import { generateKeyPairSync, sign, createHash } from "node:crypto"
 import { readFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -6,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
 import { RuntimeCache, TurnSnapshots, withRuntimeSnapshot } from "./trust"
+import { compatibleRuntime, installedRuntimeIntact } from "../updater/update-chain"
 import { runDirect } from "./direct"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 const probe = vi.hoisted(() => vi.fn())
@@ -40,7 +42,7 @@ const resolve = () => resolveRuntime(root)
 const discovery = () => createRuntimeDiscovery(root, new AbortController().signal)
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "runtime-env-test-"))
-  root = join(dir, "B")
+  root = join(dir, "file-runtime")
   await mkdir(join(root, "extra", "numpy"), { recursive: true })
   await writeFile(join(root, "extra", name), "numpy")
   await writeFile(join(root, "python"), "exe")
@@ -53,6 +55,29 @@ afterEach(async () => {
   vi.clearAllMocks()
   await rm(dir, { recursive: true, force: true })
 })
+it("includes the launcher in update compatibility and installed runtime checks", async () => {
+  vi.stubGlobal("process", Object.assign(Object.create(process), { resourcesPath: dir }))
+  const previous = hash(await readFile(join(root, "manifest.json")))
+  const m = fixture()
+  const launcher = "file-sandbox/sandbox.exe"
+  await mkdir(join(root, "file-sandbox"))
+  await writeFile(join(root, launcher), "sandbox")
+  await save({ ...m, files: { ...m.files, [launcher]: hash("sandbox") } })
+  const current = hash(await readFile(join(root, "manifest.json")))
+  vi.stubGlobal("__CMB_RUNTIME_SHA256__", current)
+  expect(compatibleRuntime(previous, current)).toBe(false)
+  expect(await installedRuntimeIntact()).toBe(true)
+  if (process.platform === "win32") {
+    await withRuntimeSnapshot(await resolve(), new AbortController().signal, async (s) => {
+      expect(await readdir(s.root)).not.toContain("file-sandbox")
+    })
+  }
+  await writeFile(join(root, launcher), "changed")
+  expect(await installedRuntimeIntact()).toBe(false)
+  await rm(join(root, launcher))
+  expect(await installedRuntimeIntact()).toBe(false)
+}, 30000)
+
 it("pins B and rejects undeclared or modified code", async () => {
   vi.stubGlobal("__CMB_RUNTIME_SHA256__", "wrong")
   await expect(resolve()).rejects.toThrow()
@@ -133,6 +158,17 @@ it("requires an independent signature even when the digest matches and rejects w
   await save({ ...fixture(), abi: "cp311" })
   await expect(resolve()).rejects.toThrow()
 })
+it("reuses validated metadata only while the signed generation matches", async () => {
+  const launch = () => resolveRuntime(root, false, undefined, "launch")
+  const a = await launch()
+  expect((await launch()).modules).toBe(a.modules)
+  expect(Object.isFrozen(a.modules)).toBe(true)
+  await writeFile(join(root, "manifest.sig"), "PRIVATE")
+  await expect(launch()).rejects.toThrow(/清单或签名/)
+  await save({ ...fixture(), id: "replacement", modules: { csv: "1" } })
+  expect((await launch()).modules).toEqual({ csv: "1" })
+})
+
 it("isolates execution from changes after verification and removes private copies", async () => {
   const runtime = await resolveRuntime(root, true)
   const signal = new AbortController().signal
@@ -391,7 +427,7 @@ it("rejects a changed source before launching and retries with a clean copy", as
   const action = vi.fn()
   try {
     await writeFile(join(root, "python"), "bad")
-    await expect(turn.run(await launch(), signal, action)).rejects.toThrow()
+    await expect(turn.run(await launch(), signal, action)).rejects.toThrow(/内置 B.*完整性/)
     expect(action).not.toHaveBeenCalled()
     await writeFile(join(root, "python"), "exe")
     await turn.run(await launch(), signal, action)
@@ -401,10 +437,11 @@ it("rejects a changed source before launching and retries with a clean copy", as
   }
 }, 30000)
 
-it.each(["missing", "modified"])(
+it.each(["missing", "modified", "invalid metadata"])(
   "keeps B available without auto-running the enhanced program when C is %s on first use",
   async (damage) => {
     if (damage === "missing") await rm(join(root, "extra"), { recursive: true })
+    else if (damage === "invalid metadata") await save({ ...fixture(), c: { modules: {}, files: {} } })
     else await writeFile(join(root, "extra", name), "bad")
     const snapshots = new TurnSnapshots()
     const signal = new AbortController().signal
@@ -427,9 +464,10 @@ it.each(["missing", "modified"])(
         vi.fn(),
         vi.fn()
       )
+      expect(result).toContain("内置 C")
       expect(result).toContain("改用基础库")
       expect(result).toContain("enhanced=false")
-      expect(probe).toHaveBeenCalledOnce()
+      expect(probe).toHaveBeenCalledTimes(damage === "invalid metadata" ? 0 : 1)
       expect(launch).not.toHaveBeenCalled()
       const base = await resolveRuntime(root, false, undefined, "launch")
       expect(base.extra).toBeUndefined()

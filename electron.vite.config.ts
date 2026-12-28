@@ -112,11 +112,17 @@ function fileRuntimeDefines(command: string) {
   const key = devDir
     ? readFileSync(resolve(devDir, "runtime-public.pem"), "utf8")
     : available ? requireDependency("./scripts/file-runtime.cjs").publicKey() : ""
+  const raw = available ? readFileSync(manifest) : undefined
+  const meta = raw && JSON.parse(raw.toString("utf8"))
+  const pin = meta?.files?.["file-sandbox/sandbox.exe"]
+  if (meta?.target === "win32-x64" && !/^[0-9a-f]{64}$/.test(pin))
+    throw new Error("Rebuild Windows runtime with the file sandbox")
   return {
+    __CMB_FILE_SANDBOX_SHA256__: JSON.stringify(pin ?? ""),
     __CMB_DEV_RUNTIME_ROOT__: JSON.stringify(devDir ? stage : ""),
     __CMB_RUNTIME_PUBLIC_KEY__: JSON.stringify(key),
     __CMB_RUNTIME_SHA256__: JSON.stringify(
-      available ? createHash("sha256").update(readFileSync(manifest)).digest("hex") : ""
+      raw ? createHash("sha256").update(raw).digest("hex") : ""
     )
   }
 }

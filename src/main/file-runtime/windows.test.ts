@@ -1,14 +1,44 @@
+import "./windows-fixture"
+import { createHash } from "node:crypto"
+import { supervisorFailure, runtimeFailure } from "./failure"
 import { describe, it, expect } from "vitest"
 import { join } from "node:path"
 import { mkdtemp, mkdir, readdir, rm, writeFile, cp } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import {
+  verifiedLauncher,
   reclaimWindowsJobs,
   protectWindowsDirectory,
   runWindowsProgram,
   windowsSandboxAvailable
 } from "./windows"
 import { programErrorCode } from "./runner"
+
+it("checks launcher bytes, directory contents and paths on each use", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "沙箱 查验-"))
+  const file = join(dir, "sandbox.exe")
+  const pin = createHash("sha256").update("test").digest("hex")
+  try {
+    expect(() => verifiedLauncher(dir, pin)).toThrow(/沙箱程序.*ENOENT/)
+    await writeFile(file, "test")
+    expect(verifiedLauncher(dir, pin)).toBe(file)
+    await writeFile(file, "fake")
+    expect(() => verifiedLauncher(dir, pin)).toThrow("沙箱程序")
+    await writeFile(file, "test")
+    await writeFile(file + ".config", "redirect")
+    expect(() => verifiedLauncher(dir, pin)).toThrow("沙箱程序")
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it("only exposes fixed supervisor stages and safe system codes", () => {
+  expect(supervisorFailure("profile:80070005", 70).message).toMatch(/隔离配置.*0x80070005/)
+  expect(supervisorFailure("python:00000005", 70).message).toMatch(/Python.*0x00000005/)
+  expect(supervisorFailure("acl:PRIVATE", 70).message).not.toContain("PRIVATE")
+  expect(runtimeFailure("copy", { code: "ENOSPC", path: "PRIVATE" }).message).toMatch(/目录.*ENOSPC/)
+  expect(runtimeFailure("copy", { code: "PRIVATE" }).message).not.toContain("PRIVATE")
+})
 
 it("never advertises the LPAC launcher outside Windows x64", () => {
   if (process.platform !== "win32" || process.arch !== "x64")

@@ -1,3 +1,4 @@
+import "./windows-fixture"
 import fsp from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { describe, it, expect, vi } from "vitest"
@@ -162,7 +163,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
         await protectWindowsDirectory(dir)
         const file = resolve(dir, "existing")
         await fsp.writeFile(file, "keep")
-        await expect(protectWindowsDirectory(dir)).rejects.toThrow()
+        await expect(protectWindowsDirectory(dir)).rejects.toThrow(/目录权限.*0x80070005/)
         expect(await fsp.readFile(file, "utf8")).toBe("keep")
       } finally {
         await fsp.rm(dir, { recursive: true, force: true })
@@ -217,6 +218,8 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
         const python = await first.run(runtime, signal, async (copy) => copy.python)
         const stamp = async () => (await fsp.stat(python, { bigint: true })).ctimeNs
         const before = await stamp()
+        // A bad output belongs to the job, not to the sealed interpreter.
+        await expect(runFileProgram(runtime, request, signal, first)).rejects.toThrow("verification_failed")
         const jobs = new Set<string>()
         for (const turn of [first, next]) {
           expect(await turn.run(runtime, signal, async (copy) => copy.python)).toBe(python)

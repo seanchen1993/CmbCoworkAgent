@@ -2,19 +2,16 @@
 // Keep this module independent of Electron and bundled launcher resources.
 import { accessSync, constants, existsSync } from "node:fs"
 import { release } from "node:os"
-import { isAbsolute, join } from "node:path"
+import { isAbsolute } from "node:path"
 
 export const system = process.env.SystemRoot ?? ""
-export const powershell = join(system, "System32/WindowsPowerShell/v1.0/powershell.exe")
-export const compiler = join(system, "Microsoft.NET/Framework64/v4.0.30319/csc.exe")
 
 export function windowsSandboxAvailable(): boolean {
   return (
     process.platform === "win32" &&
     process.arch === "x64" &&
     isAbsolute(system) &&
-    Number(release().split(".")[2]) >= 17763 &&
-    [powershell, compiler].every(existsSync)
+    Number(release().split(".")[2]) >= 17763
   )
 }
 

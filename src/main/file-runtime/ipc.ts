@@ -1,4 +1,5 @@
 import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
+import { RuntimeFailure } from "./failure"
 import { runtimeCache, TurnSnapshots } from "./trust"
 import { runDirect, type DirectRun } from "./direct"
 import { FileInputLimitError } from "../../shared/file-program-limits"
@@ -401,6 +402,8 @@ export async function executeTask(
     return status + "\n" + result.answer
   } catch (error) {
     if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
+    if (error instanceof RuntimeFailure)
+      return "文件处理失败。" + error.message + "。请停止重试。已保存 " + saved + " 份。"
     if (error instanceof FileModelError) return "处理未完成。" + error.message
     if (error instanceof FileInputLimitError || error instanceof ToolQueueBusy) return error.message
     // Only return fixed messages. Never forward local paths, HTTP bodies or script output.

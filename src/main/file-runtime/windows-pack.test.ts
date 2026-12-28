@@ -1,3 +1,4 @@
+import "./windows-fixture"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { expect, it, vi } from "vitest"

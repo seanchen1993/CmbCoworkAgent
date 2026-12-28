@@ -5,6 +5,7 @@ const { createHash, createPublicKey, createPrivateKey, sign, verify } = require(
 const fs = require("node:fs")
 const path = require("node:path")
 
+const sandbox = require("./file-sandbox.cjs")
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex")
 const readJSON = (name) => JSON.parse(fs.readFileSync(name, "utf8"))
 const modules = (packages) => Object.fromEntries(Object.values(packages))
@@ -124,6 +125,7 @@ function prepare(dir, source, python, extra, options = {}) {
       { stdio: "inherit" }
     )
     assert.deepEqual(inventory(stage), files, "Python changed staged files")
+    if (process.platform === "win32") files[sandbox.launcher] = sandbox.compile(stage)
     const manifest = {
       schema: 2,
       abi: "cp" + lock.python.split(".").slice(0, 2).join(""),
@@ -153,6 +155,8 @@ function prepare(dir, source, python, extra, options = {}) {
 }
 
 function mergedFiles(manifest) {
+  if (manifest.target === "win32-x64")
+    assert.match(manifest.files[sandbox.launcher] ?? "", /^[0-9a-f]{64}$/, "Rebuild Windows runtime with the file sandbox")
   return {
     ...manifest.files,
     ...Object.fromEntries(

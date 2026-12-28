@@ -1,3 +1,4 @@
+import { RuntimeFailure } from "./failure"
 import { FILE_PROGRAM_INPUT_MIB } from "../../shared/file-program-limits"
 import { z } from "zod"
 import { outputFormats, runFileProgram, programErrorCode } from "./runner"
@@ -55,12 +56,13 @@ export async function runDirect(
   if (previews.length && !run.preview)
     return "本次不允许预览该格式或当前模型不能接收图片。不要尝试另存来查看。"
   if (budget.count + deliveries.length > 24) return "本轮累计最多输出 24 件，请减少输出或新开一轮。"
-  const runtime = await resolveRuntime(root, !!program.enhanced, undefined, "launch")
-  check()
-  if (program.enhanced && !runtime.extra) return enhancedUnavailable
+  let runtime: Awaited<ReturnType<typeof resolveRuntime>>
   const inputs = originals.map((item, i) => ({ ...item, as: "r" + (i + 1) }))
   let result
   try {
+    runtime = await resolveRuntime(root, !!program.enhanced, undefined, "launch")
+    check()
+    if (program.enhanced && !runtime.extra) return enhancedUnavailable
     result = await runFileProgram(
       runtime,
       { source: program.source, inputs, outputs, printLimit: 49152 },
@@ -73,6 +75,9 @@ export async function runDirect(
     )
   } catch (error) {
     check()
+    if (error instanceof RuntimeFailure)
+      return "文件处理失败。" + error.message + "。请停止重试。" +
+        (error.pack === "C" ? "若任务无需增强依赖，可改用基础库并设置 enhanced=false。" : "")
     const code = programErrorCode(error)
     if (code === "runtime_unavailable" && program.enhanced) return enhancedUnavailable
     const hint =
