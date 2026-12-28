@@ -77,6 +77,7 @@ jobs:
           src/main/file-job-manager.test.ts
           src/main/file-jobs.test.ts
           src/renderer/src/lib/attachment-cards.test.ts
+          src/renderer/src/lib/attachment-preflight.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
           src/main/models/attachment-text-budget.test.ts

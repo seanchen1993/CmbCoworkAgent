@@ -1,7 +1,7 @@
 import { X } from "lucide-react"
 import { draftSelectionLabel } from "@/lib/draft-selection"
 import type { DraftPreviewProps } from "./DraftDocumentPreview"
-import { readableAttachmentName, type FileAttachment } from "../../../../shared/file-attachment"
+import { presentationImageNotice, readableAttachmentName, type FileAttachment } from "../../../../shared/file-attachment"
 import { AttachmentImagePreview, type DraftFigureReader } from "./AttachmentImagePreview"
 
 export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect, reselectDisabled, ...options }: DraftPreviewProps & {
@@ -22,6 +22,8 @@ export function DraftAttachmentCard({ file, read, onRemove, disabled, onReselect
       <X className="size-3.5" />
     </button>
     {label && <span className="max-w-[120px] truncate text-muted-foreground" title={label}>{label}</span>}
+    {file.deferredDocument && !!file.selection?.figures.length && /\.pp[ts][xm]$/i.test(file.filename) &&
+      <span className="max-w-[120px] text-status-warning">{presentationImageNotice}</span>}
     {excerpt && <span className="text-status-warning">仅文本</span>}
     {excerpt && onReselect && <button type="button" className="self-start text-primary hover:underline disabled:opacity-50"
       aria-label={"重新选择原文件 " + readableAttachmentName(file.filename)} disabled={reselectDisabled} onClick={onReselect}>重新选择</button>}

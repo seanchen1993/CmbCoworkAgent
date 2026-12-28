@@ -26,6 +26,16 @@ describe("attachment card presentation", () => {
     }
   )
 
+  it("warns about original images only when selected in a deferred slide deck", () => {
+    const render = (figures: number[]) => renderToStaticMarkup(createElement(DraftAttachmentCard, {
+      file: { filename: "report.pptx", filePath: "", content: "", mimeType: "application/octet-stream",
+        size: 42, truncated: false, deferredDocument: true, selection: { entry: "ordinary", text: "auto", figures } },
+      read: vi.fn(), onRemove: vi.fn()
+    }))
+    expect(render([])).not.toContain("裁剪区域")
+    expect(render([1])).toContain("裁剪区域")
+  })
+
   it("separates only recorded labels, keeping adjacent text, duplicates and user examples", () => {
     const files = ["one", "two"].map(attachmentId => ({ attachmentId, filename: "报告.docx",
       content: "data", filePath: "", size: 4, mimeType: "application/docx", truncated: false }))

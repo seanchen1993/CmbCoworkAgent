@@ -27,6 +27,12 @@ export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
   return { attachmentId, filename, content, mimeType, size, truncated, filePath: "", originalUnavailable: true }
 }
 
+/** Check the final allocation, including legacy threads with no draft preview or reader. */
+export function hasPartialThreadText(file: FileAttachment): boolean {
+  return file.truncated && !file.inlineKey && !file.fileInfoOnly && !file.draftImageOnly &&
+    (!file.selection || file.selection.text === "auto")
+}
+
 /** A frozen text plan describes the first request. Never change it to acknowledge a warning. */
 export function hasTextGap(scope: AttachmentDeliveryScope, files?: BotAttachmentRecipient["fileSummaries"]) {
   if (!scope.textPlan?.partial) return false

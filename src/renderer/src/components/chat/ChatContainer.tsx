@@ -319,7 +319,7 @@ import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import { requireAttachmentRouteFingerprint, type AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
 import { AttachmentSendCancelled } from "@/lib/attachment-confirmation"
-import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, reviewAttachmentChange, presentDraftDelivery, reviewBotDocumentDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, hasPartialThreadText, reviewAttachmentChange, presentDraftDelivery, reviewBotDocumentDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -6719,9 +6719,6 @@ export function ChatContainer({
         !currentThread?.metadata?.botId && !currentThread?.metadata?.botWorkId)
   useDocumentImports(inlineKey, attachments)
   const canUseReader = documentAccess && agentMode !== "coordinator"
-  const readableDraftIds = useMemo(() => new Set(canUseReader
-    ? documentTickets(attachments).map(ticket => ticket.attachmentId)
-    : []), [canUseReader, attachments])
   const documentScope = !documentAccess ? null : importScope?.kind === "thread"
     ? { ...importScope, modelId: currentModel || undefined } : importScope
   const botPreflight = managedTurn?.preflightAttachments
@@ -8338,11 +8335,9 @@ export function ChatContainer({
         if (!chatViewMountedRef.current || uploadDraftRef.current !== uploadDraft ||
             latestModelSelection.current !== currentModel ||
             (imageSource !== undefined && liveComposerSource() !== imageSource)) return
-        if (resolvedAttachments.some(file => file.truncated && !file.inlineKey && (!file.selection || file.selection.text === "auto") &&
-          (readableDraftIds.has(file.attachmentId ?? "") || !textPreview?.result?.some(shown =>
-          shown.attachmentId === file.attachmentId && shown.truncated && shown.content === file.content))))
-          toast.warning("本次只能发送部分附件正文，可调整附件或切换模型。")
       }
+      if (importScope?.kind === "thread" && resolvedAttachments.some(hasPartialThreadText))
+        toast.warning("附件正文超出本次发送范围，部分内容无法送达。")
       selectedBotMentions = projectBotMentions(selectedBotMentions, atFileResolution.textEdits, botText)
       rawMessage = submitsSideReferences ? appendBtwReferences(cleanedMessage, sideReferences) : cleanedMessage
       if ((sideComposer || queueRestoredDraft || managedTurn?.attachWorkspaceFile) &&
