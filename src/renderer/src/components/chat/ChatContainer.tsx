@@ -429,7 +429,7 @@ import {
   isChatScrollDetached,
   mergeChatScrollEffects,
   resolveChatBottomScrollWriter,
-  shouldConfirmChatViewportBottom,
+  resolveChatViewportScrollEvent,
   shouldFollowChatOutput,
   transitionChatScroll,
   type ChatScrollEffect,
@@ -467,7 +467,6 @@ function persistRemoteThreadTipDismissals(threadIds: Set<string>): void {
   }
 }
 const CHAT_AT_BOTTOM_THRESHOLD_PX = 32
-const CHAT_SCROLL_UP_DETACH_DELTA_PX = 1
 const CHAT_USER_SCROLL_INTENT_WINDOW_MS = 350
 const CHAT_BOTTOM_SETTLE_MAX_FRAMES = 60
 const CHAT_FOLLOW_SETTLE_MAX_FRAMES = 12
@@ -5543,29 +5542,21 @@ export function ChatContainer({
       const distanceToBottom = scrollParent.scrollHeight - nextTop - scrollParent.clientHeight
       lastObservedScrollTopRef.current = nextTop
 
-      if (
-        nextTop < previousTop - CHAT_SCROLL_UP_DETACH_DELTA_PX &&
-        performance.now() <= upwardUserScrollIntentUntilRef.current
-      ) {
-        upwardUserScrollIntentUntilRef.current = 0
-        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-        return
-      }
       const state = chatScrollStateRef.current
-      if (
-        state &&
-        shouldConfirmChatViewportBottom({
-          distanceToBottom,
-          movementDelta: nextTop - previousTop,
-          atBottomThreshold: CHAT_AT_BOTTOM_THRESHOLD_PX,
-          detachDelta: CHAT_SCROLL_UP_DETACH_DELTA_PX,
-          detached: isChatScrollDetached(state),
-          downwardIntentActive: performance.now() <= downwardUserScrollIntentUntilRef.current,
-          scrollbarPointerActive: scrollbarUserIntentActiveRef.current
-        })
-      ) {
-        dispatchChatScrollEvent({ type: "BOTTOM_CONFIRMED" })
-      }
+      if (!state) return
+      const now = performance.now()
+      const event = resolveChatViewportScrollEvent({
+        distanceToBottom,
+        movementDelta: nextTop - previousTop,
+        atBottomThreshold: CHAT_AT_BOTTOM_THRESHOLD_PX,
+        detached: isChatScrollDetached(state),
+        upwardIntentActive: now <= upwardUserScrollIntentUntilRef.current,
+        downwardIntentActive: now <= downwardUserScrollIntentUntilRef.current,
+        scrollbarPointerActive: scrollbarUserIntentActiveRef.current
+      })
+      if (!event) return
+      if (event.type === "USER_DETACH") upwardUserScrollIntentUntilRef.current = 0
+      dispatchChatScrollEvent(event)
     }
     const cancelPendingHistoryAnchorFromUserGesture = (): void => {
       clearPendingChatSessionAnchor()
