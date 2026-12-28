@@ -351,89 +351,107 @@ export function rebindDesignUserInputRequest(
   return true
 }
 
-export function submitUserInputResponse(
+type UserInputRejectionCode = "expired" | "unauthorized" | "invalid_binding" | "incomplete_answers" | "invalid_answers"
+
+function validateUserInputResponse(
   response: UserInputResponse,
-  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
-): boolean {
+  options: { desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number }
+): { entry?: PendingUserInput; code?: UserInputRejectionCode } {
   const entry = pendingUserInputs.get(response.requestId)
-  if (entry?.originalGroupSenderOnly && !options.verifiedGroupSender && !response.ignored) return false
-  if (entry?.request.kind === "bot_conversation_action" && !options.desktopMainFrame && !response.ignored) return false
-  const request = entry?.request
-  if (request?.designBinding) {
-    if (request.designBinding.windowId <= 0) return false
-    if (request.designBinding.windowId !== options.windowId) return false
-    if (!response.designBinding || (
+  if (!entry) return { code: "expired" }
+  if (entry.originalGroupSenderOnly && !options.verifiedGroupSender && !response.ignored) return { code: "unauthorized" }
+  if (entry.request.kind === "bot_conversation_action" && !options.desktopMainFrame && !response.ignored) return { code: "unauthorized" }
+  const request = entry.request
+  if (request.designBinding) {
+    if (request.designBinding.windowId <= 0 || request.designBinding.windowId !== options.windowId || !response.designBinding ||
       response.designBinding.sessionId !== request.designBinding.sessionId ||
       response.designBinding.runId !== request.designBinding.runId ||
-      response.designBinding.windowId !== request.designBinding.windowId
-    )) return false
+      response.designBinding.windowId !== request.designBinding.windowId)
+      return { code: "invalid_binding" }
   }
-  if (request && !validMultipleChoiceResponse(request, response)) return false
-  const pending = cleanupPending(response.requestId)
-  if (!pending) return false
+  const answerCode = validMultipleChoiceResponse(request, response)
+  if (answerCode) return { entry, code: answerCode }
+  return { entry }
+}
+
+function submitUserInputResponseInternal(
+  response: UserInputResponse,
+  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
+): { accepted: boolean; code?: UserInputRejectionCode } {
+  const validation = validateUserInputResponse(response, options)
+  if (validation.code) return { accepted: false, code: validation.code }
+  const pending = validation.entry
+  if (!pending) return { accepted: false, code: "expired" }
+  const cleaned = cleanupPending(response.requestId)
+  if (!cleaned) return { accepted: false, code: "expired" }
   if (options.notifyRenderer) {
-    sendToThread(pending.request.threadId, "cancel", {
+    sendToThread(cleaned.request.threadId, "cancel", {
       requestId: response.requestId,
       reason: options.reason ?? "User input was answered outside the desktop renderer."
     })
   }
-  pending.resolve({
+  cleaned.resolve({
     ...response,
     submittedAt: response.submittedAt ?? new Date().toISOString()
   })
-  return true
+  return { accepted: true }
+}
+
+export function submitUserInputResponse(
+  response: UserInputResponse,
+  options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
+): boolean {
+  return submitUserInputResponseInternal(response, options).accepted
 }
 
 export function submitUserInputResponseWithResult(
   response: UserInputResponse,
   options: { notifyRenderer?: boolean; reason?: string; desktopMainFrame?: boolean; verifiedGroupSender?: true; windowId?: number } = {}
 ): { accepted: boolean; code?: string } {
-  const accepted = submitUserInputResponse(response, options)
-  return accepted ? { accepted: true } : { accepted: false, code: "request_rejected_or_expired" }
+  return submitUserInputResponseInternal(response, options)
 }
 
 /** Only the additive Bot protocol is checked here; legacy single-choice callers retain their contract. */
 function validMultipleChoiceResponse(
   request: UserInputRequest,
   response: UserInputResponse
-): boolean {
+): UserInputRejectionCode | undefined {
   const answers = response.answers as Record<string, unknown>
   const record = (value: unknown): value is Record<string, unknown> =>
     value !== null && typeof value === "object" && !Array.isArray(value)
-  if (!record(answers)) return false
-  if (
-    !request.questions.some((q) => q.allowMultiple) &&
-    !Object.values(answers).some((answer) => record(answer) && answer.type === "options")
-  )
-    return true
-  if (response.ignored) return Object.keys(answers).length === 0
-  if (Object.keys(answers).length !== request.questions.length) return false
-  return request.questions.every((question) => {
+  if (!record(answers)) return "invalid_answers"
+  if (response.ignored) return Object.keys(answers).length === 0 ? undefined : "invalid_answers"
+  const requiresCompleteAnswers = request.kind === "design_skill_question" || request.questions.some((q) => q.allowMultiple)
+  // Legacy single-choice Chat callers are intentionally permissive for compatibility.
+  if (!requiresCompleteAnswers && !Object.values(answers).some((answer) => record(answer) && answer.type === "options"))
+    return undefined
+  if (Object.keys(answers).length !== request.questions.length) return "incomplete_answers"
+  const questionIds = new Set(request.questions.map((question) => question.id))
+  if (Object.keys(answers).some((id) => !questionIds.has(id))) return "invalid_answers"
+  for (const question of request.questions) {
     const answer = answers[question.id]
-    if (!record(answer) || answer.questionId !== question.id) return false
-    if (answer.type === "other") return typeof answer.text === "string" && !!answer.text.trim()
+    if (answer === undefined) return "incomplete_answers"
+    if (!record(answer) || answer.questionId !== question.id) return "invalid_answers"
+    if (answer.type === "other") {
+      if (typeof answer.text !== "string" || !answer.text.trim()) return "invalid_answers"
+      continue
+    }
     const matches = (option: unknown): boolean => {
       if (!record(option) || !Number.isInteger(option.optionIndex)) return false
       const expected = question.options[Number(option.optionIndex)]
-      return (
-        !!expected && expected.label === option.label && expected.description === option.description
-      )
+      return !!expected && expected.label === option.label && expected.description === option.description
     }
     if (question.allowMultiple) {
-      if (
-        answer.type !== "options" ||
-        !Array.isArray(answer.options) ||
-        !answer.options.length ||
-        answer.options.length > question.options.length ||
-        !answer.options.every(matches)
-      )
-        return false
-      return (
-        new Set(answer.options.map((option) => option.optionIndex)).size === answer.options.length
-      )
+      if (!Array.isArray(answer.options) || !answer.options.length || answer.options.length > question.options.length || !answer.options.every(matches))
+        return "invalid_answers"
+      if (new Set(answer.options.map((option) => (option as Record<string, unknown>).optionIndex)).size !== answer.options.length)
+        return "invalid_answers"
+      if (answer.type !== "options") return "invalid_answers"
+      continue
     }
-    return answer.type === "option" && matches(answer)
-  })
+    if (answer.type !== "option" || !matches(answer)) return "invalid_answers"
+  }
+  return undefined
 }
 
 export function cancelUserInputsForThread(threadId: string, reason: string): number {

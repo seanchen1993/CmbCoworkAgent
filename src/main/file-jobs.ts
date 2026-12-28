@@ -90,7 +90,8 @@ function captureDesignFileJobAdapter(scope: DesignScope, _event: IpcMainInvokeEv
       if (maxLength <= 0) throw new Error("附件正文额度已用尽，请减少附件或切换模型后重试")
       const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
       const parsed = await getFileAttachmentParserClient().parse({
-        kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
+        // The parser transfers source.bytes to its worker. Keep the original bytes for attachment storage.
+        kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText,
         ...(scope.kind === "design" ? { allowHtmlSource: true as const } : {})
       }, maxLength || 1, "design-file-job:" + randomUUID(), true, signal, onPreview)
       assertCurrent()

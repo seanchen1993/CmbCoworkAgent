@@ -54,11 +54,21 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
     const root = "work-status"
     for (const id of [root, `${root}__child`, `${root}-sibling`]) {
       threads.push(id)
-      void requestUserInput({ threadId: id, questions, allowDeferredRenderer: true }).catch(() => {})
+      void requestUserInput({ threadId: id, questions, allowDeferredRenderer: true }).catch(
+        () => {}
+      )
     }
-    expect(summarizePendingUserInputForRuntimeThread(root)).toEqual({ count: 2, questions: ["选择格式", "选择格式"] })
+    expect(summarizePendingUserInputForRuntimeThread(root)).toEqual({
+      count: 2,
+      questions: ["选择格式", "选择格式"]
+    })
     const request = getPendingUserInputForThread(root)!
-    expect(submitUserInputResponse({ requestId: request.requestId, answers: { format: answer } } as UserInputResponse)).toBe(true)
+    expect(
+      submitUserInputResponse({
+        requestId: request.requestId,
+        answers: { format: answer }
+      } as UserInputResponse)
+    ).toBe(true)
     expect(summarizePendingUserInputForRuntimeThread(root).count).toBe(1)
     cancelUserInputsForThread(`${root}__child`, "stopped")
     expect(summarizePendingUserInputForRuntimeThread(root)).toEqual({ count: 0, questions: [] })
@@ -66,12 +76,16 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
     for (let i = 0; i < 6; i++) {
       const id = `${root}__${i}`
       threads.push(id)
-      void requestUserInput({ threadId: id, questions: [{ ...questions[0], question: "a".repeat(1000) }], allowDeferredRenderer: true }).catch(() => {})
+      void requestUserInput({
+        threadId: id,
+        questions: [{ ...questions[0], question: "a".repeat(1000) }],
+        allowDeferredRenderer: true
+      }).catch(() => {})
     }
     const summary = summarizePendingUserInputForRuntimeThread(root)
     expect(summary.count).toBe(6)
     expect(summary.questions).toHaveLength(3)
-    expect(summary.questions.every(q => q.length === 500)).toBe(true)
+    expect(summary.questions.every((q) => q.length === 500)).toBe(true)
   })
   it("settles a real selection once, preserving both selected options", async () => {
     const { request, result } = pending()
@@ -157,13 +171,89 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
     }).catch(() => {})
     const request = getPendingUserInputForThread(threadId)!
     expect(
-      submitUserInputResponse({
-        requestId: request.requestId,
-        answers: { format: answer },
-        designBinding: { sessionId: "ds_a", runId: "run_a", windowId: 0 }
-      }, { windowId: 0 })
+      submitUserInputResponse(
+        {
+          requestId: request.requestId,
+          answers: { format: answer },
+          designBinding: { sessionId: "ds_a", runId: "run_a", windowId: 0 }
+        },
+        { windowId: 0 }
+      )
     ).toBe(false)
     expect(getPendingUserInputForThread(threadId)?.requestId).toBe(request.requestId)
+  })
+
+  it("requires complete valid answers for design skill questions", () => {
+    const threadId = "design-complete"
+    threads.push(threadId)
+    void requestUserInput({
+      threadId,
+      kind: "design_skill_question",
+      questions: [
+        { id: "first", header: "一", question: "一", options: [{ label: "A", description: "a" }] },
+        { id: "second", header: "二", question: "二", options: [{ label: "B", description: "b" }] }
+      ],
+      allowDeferredRenderer: true
+    }).catch(() => {})
+    const request = getPendingUserInputForThread(threadId)!
+    expect(
+      submitUserInputResponseWithResult({
+        requestId: request.requestId,
+        answers: {
+          first: {
+            type: "option",
+            questionId: "first",
+            optionIndex: 0,
+            label: "A",
+            description: "a"
+          }
+        }
+      })
+    ).toEqual({ accepted: false, code: "incomplete_answers" })
+    expect(
+      submitUserInputResponseWithResult({
+        requestId: request.requestId,
+        answers: {
+          first: {
+            type: "option",
+            questionId: "first",
+            optionIndex: 0,
+            label: "forged",
+            description: "a"
+          },
+          second: {
+            type: "option",
+            questionId: "second",
+            optionIndex: 0,
+            label: "B",
+            description: "b"
+          }
+        }
+      })
+    ).toEqual({ accepted: false, code: "invalid_answers" })
+  })
+
+  it("returns structured binding rejection codes", () => {
+    const threadId = "design-binding-code"
+    threads.push(threadId)
+    void requestUserInput({
+      threadId,
+      kind: "design_skill_question",
+      questions,
+      allowDeferredRenderer: true,
+      designBinding: { sessionId: "ds_code", runId: "run_code", windowId: 9 }
+    }).catch(() => {})
+    const request = getPendingUserInputForThread(threadId)!
+    expect(
+      submitUserInputResponseWithResult(
+        {
+          requestId: request.requestId,
+          answers: { format: answer },
+          designBinding: { sessionId: "other", runId: "run_code", windowId: 9 }
+        },
+        { windowId: 9 }
+      )
+    ).toEqual({ accepted: false, code: "invalid_binding" })
   })
 
   it("returns a stable rejection code for a lost or stale design request", () => {
@@ -171,6 +261,40 @@ describe("Bot multiple choice on the existing pending-input lifecycle", () => {
       requestId: "missing-request",
       answers: {}
     })
-    expect(result).toEqual({ accepted: false, code: "request_rejected_or_expired" })
+    expect(result).toEqual({ accepted: false, code: "expired" })
+  })
+
+  it("returns structured design validation codes and requires every answer", () => {
+    const threadId = "design-validation"
+    threads.push(threadId)
+    void requestUserInput({
+      threadId,
+      kind: "design_skill_question",
+      questions: [
+        { ...questions[0], allowMultiple: undefined },
+        {
+          id: "tone",
+          header: "语气",
+          question: "选择语气",
+          options: [{ label: "简洁", description: "短句" }]
+        }
+      ],
+      allowDeferredRenderer: true
+    }).catch(() => {})
+    const request = getPendingUserInputForThread(threadId)!
+    expect(
+      submitUserInputResponseWithResult({
+        requestId: request.requestId,
+        answers: {
+          format: {
+            type: "option",
+            questionId: "format",
+            optionIndex: 0,
+            label: "CSV",
+            description: "数据"
+          }
+        }
+      })
+    ).toEqual({ accepted: false, code: "incomplete_answers" })
   })
 })

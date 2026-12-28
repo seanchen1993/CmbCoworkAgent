@@ -157,10 +157,20 @@ describe("file job IPC with native selection and workspace adapters", () => {
         source: { kind: "bytes" as const, filename: "brief.txt", size: bytes.byteLength } }
       const [ticket] = await call("reserve", designScope, [item], initial) as FileJobTicket[]
       await call("activate", ticket)
-      const file = await call("run", ticket, bytes.buffer, 100) as { attachmentId?: string }
+      parseDesignFile.mockImplementationOnce(async (source: { bytes: ArrayBuffer }) => {
+        // Match the worker transfer performed by FileAttachmentParserClient.
+        structuredClone(source.bytes, { transfer: [source.bytes] })
+        return {
+          filename: "brief.txt", filePath: "", content: "design attachment", mimeType: "text/plain",
+          size: bytes.byteLength, truncated: false
+        }
+      })
+      const originalBytes = bytes.slice()
+      const file = await call("run", ticket, bytes.buffer, 100) as { attachmentId?: string; size?: number }
       expect(file.attachmentId).toBe(item.attachmentId)
+      expect(file.size).toBe(originalBytes.byteLength)
       await expect(readDesignAttachmentSource({ kind: "design", id: designScope.designSessionId }, item.attachmentId))
-        .resolves.toEqual(Buffer.from(bytes))
+        .resolves.toEqual(Buffer.from(originalBytes))
       await call("accept", ticket)
       await releaseDesignAttachment({ kind: "design", id: designScope.designSessionId }, item.attachmentId)
 

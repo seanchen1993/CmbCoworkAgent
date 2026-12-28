@@ -62,8 +62,8 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
 
   ipcMain.handle("userInput:submit", (event, response: unknown) => {
     const senderWindow = BrowserWindow.getAllWindows().find((win) => win.webContents.id === event.sender.id)
-    if (!senderWindow || !isUserInputResponse(response))
-      return { accepted: false, code: "invalid_request" }
+    if (!senderWindow) return { accepted: false, code: "unauthorized" }
+    if (!isUserInputResponse(response)) return { accepted: false, code: "invalid_answers" }
     return submitUserInputResponseWithResult(response, {
       desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
       windowId: senderWindow.webContents.id

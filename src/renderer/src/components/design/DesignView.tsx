@@ -1178,7 +1178,6 @@ export function DesignView({
   )
   const [submittingDesignInput, setSubmittingDesignInput] = useState(false)
   const [designInputSubmitError, setDesignInputSubmitError] = useState<string | null>(null)
-  const [userInputLayout, setUserInputLayout] = useState<{ height: number; top: number; bottom: number } | null>(null)
   const [replaceableSession, setReplaceableSession] = useState<string | null>(null)
   const [readyCanvasSession, setReadyCanvasSession] = useState<string | null>(null)
   const [canvasMode, setCanvasMode] = useState<"editor" | "preview">("editor")
@@ -1523,6 +1522,7 @@ export function DesignView({
   )
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const messageListRef = useRef<HTMLDivElement>(null)
+  const designConversationRef = useRef<HTMLDivElement>(null)
   const skillOptionRefs = useRef<Array<HTMLDivElement | null>>([])
   const pendingArtifactSaveRef = useRef<PendingArtifactSave | null>(null)
   const pendingDesignBindingRef = useRef<Record<string, NonNullable<TabState["pendingUserInput"]>["designBinding"]>>({})
@@ -1537,23 +1537,30 @@ export function DesignView({
   const [openingRequirement, setOpeningRequirement] = useState(false)
 
   const ts = tabStates[activeTabId] ?? makeTabState()
+  const activeDesignInputRequest = ts.pendingUserInputs?.[0] ?? ts.pendingUserInput ?? null
   useEffect(() => {
-    const request = ts.pendingUserInputs?.[0] ?? ts.pendingUserInput
-    if (!request?.designBinding || !currentSessionId) return
+    let cancelled = false
+    setDesignInputSubmitError(null)
+    pendingDesignBindingRef.current = {}
+    pendingDesignRebindRef.current.clear()
+    const request = activeDesignInputRequest
+    if (!request?.designBinding || !currentSessionId) return () => { cancelled = true }
     const pending = window.api.userInput
       .rebindDesignRequest(request.requestId, request.designBinding.sessionId, request.designBinding.runId)
       .then((rebound) => {
-        if (rebound?.designBinding)
+        const active = tabStatesRef.current[activeTabId]?.pendingUserInputs?.[0] ?? tabStatesRef.current[activeTabId]?.pendingUserInput
+        if (!cancelled && rebound?.designBinding && active?.requestId === request.requestId && currentSessionIdRef.current === currentSessionId)
           pendingDesignBindingRef.current[request.requestId] = rebound.designBinding
         return rebound
       })
       .catch(() => null)
     pendingDesignRebindRef.current.set(request.requestId, pending)
-    void pending.finally(() => {
+    return () => {
+      cancelled = true
       if (pendingDesignRebindRef.current.get(request.requestId) === pending)
         pendingDesignRebindRef.current.delete(request.requestId)
-    })
-  }, [currentSessionId, ts.pendingUserInputs?.[0]?.requestId, ts.pendingUserInput?.requestId])
+    }
+  }, [activeTabId, currentSessionId, activeDesignInputRequest?.requestId])
   const createDesignSystemId =
     target.kind === "group"
       ? (group?.defaultDesignSystemId ?? null)
@@ -6124,18 +6131,46 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     async (response: import("../../../../main/types").UserInputResponse) => {
       const current = tabStatesRef.current[activeTabId]
       const request = current?.pendingUserInputs?.find((item) => item.requestId === response.requestId) ?? current?.pendingUserInput
-      if (!request || request.requestId !== response.requestId) return
+      if (!request || request.requestId !== response.requestId) {
+        setDesignInputSubmitError("当前输入请求已变更，请重新选择后提交")
+        return
+      }
       setSubmittingDesignInput(true)
       setDesignInputSubmitError(null)
       try {
         const rebind = pendingDesignRebindRef.current.get(request.requestId)
         if (rebind) await rebind
-        const binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
+        let binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
+        if ((!binding || binding.windowId <= 0) && request.designBinding) {
+          const rebound = await window.api.userInput.rebindDesignRequest(
+            request.requestId,
+            request.designBinding.sessionId,
+            request.designBinding.runId
+          )
+          if (rebound?.designBinding) {
+            binding = rebound.designBinding
+            pendingDesignBindingRef.current[request.requestId] = rebound.designBinding
+          }
+        }
+        const latest = tabStatesRef.current[activeTabId]?.pendingUserInputs?.find((item) => item.requestId === response.requestId) ?? tabStatesRef.current[activeTabId]?.pendingUserInput
+        if (!latest || latest.requestId !== response.requestId)
+          throw new Error("当前输入请求已变更，请重新选择后提交")
+        if (!binding || binding.windowId <= 0)
+          throw new Error("输入请求绑定无效，请重新打开设计页后重试")
         const result = await window.api.userInput.submitResponse({
           ...response,
-          ...(binding ? { designBinding: binding } : {})
+          designBinding: binding
         })
-        if (!result.accepted) throw new Error("输入请求已失效，请重新等待技能提问")
+        if (!result.accepted) {
+          const messages: Record<string, string> = {
+            expired: "输入请求已过期，请重新等待技能提问",
+            invalid_binding: "输入请求绑定已失效，请重新打开设计页后重试",
+            incomplete_answers: "请完成所有问题后再提交",
+            invalid_answers: "输入内容无效，请重新选择回答"
+          }
+          throw new Error(messages[result.code ?? ""] ?? "输入请求提交失败，请重试")
+        }
+        delete pendingDesignBindingRef.current[request.requestId]
       } catch (error) {
         setDesignInputSubmitError(error instanceof Error ? error.message : String(error))
       } finally {
@@ -6144,6 +6179,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     },
     [activeTabId]
   )
+
+  const ownsDesignConversationEscape = useCallback((event: KeyboardEvent): boolean => {
+    const container = designConversationRef.current
+    const target = event.target
+    if (!container || !(target instanceof Node) || !container.contains(target)) return false
+    return !Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+      .some((dialog) => dialog.dataset.userInputDialog !== "true")
+  }, [])
 
   const changeOutputMode = (mode: DesignOutputMode) => {
     if (draft) {
@@ -8222,7 +8265,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             {composer}
           </DesignDraftWorkspace>
         ) : (
-          <div className="design-conversation" data-welcome={isWelcome}>
+          <div ref={designConversationRef} className="design-conversation" data-welcome={isWelcome}>
             <DesignGoalPanel
               projection={designGoalProjection}
               onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
@@ -8263,7 +8306,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 <div
                   ref={messageListRef}
                   className="design-conversation-messages"
-                  style={{ ...S.messageList, paddingBottom: userInputLayout ? userInputLayout.height + 24 : undefined }}
+                  style={S.messageList}
                 >
                   {ts.messages.map((msg, i) => (
                     <MessageBubble
@@ -8292,11 +8335,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               )}
             </div>
             <UserInputRequestDialog
-              request={ts.pendingUserInputs?.[0] ?? ts.pendingUserInput ?? null}
+              request={activeDesignInputRequest}
               onSubmit={submitDesignUserInput}
               submitting={submittingDesignInput}
               submitError={designInputSubmitError}
-              onLayoutChange={setUserInputLayout}
+              layout="docked"
+              ownsEscape={ownsDesignConversationEscape}
             />
 
             {/* Bottom Input */}

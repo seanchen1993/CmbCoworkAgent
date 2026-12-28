@@ -216,6 +216,10 @@ export function isCanvasPluginId(value: unknown): value is string {
   return PLUGIN_ID_RE.test(normalized) && !normalized.includes("..") && !/[\\/\s]/.test(normalized) && !RESERVED_CANVAS_PLUGIN_IDS.has(normalized.toLowerCase())
 }
 
+export function normalizeCanvasPluginRelativePath(value: string): string {
+  return value.replace(/^(?:\.\/)+/, "")
+}
+
 export function isSafeCanvasPluginRelativePath(value: unknown): value is string {
   if (typeof value !== "string" || !value || value.includes("\\") || value.startsWith("/")) return false
   const normalized = value.split("/").filter(Boolean)
@@ -223,7 +227,17 @@ export function isSafeCanvasPluginRelativePath(value: unknown): value is string 
 }
 
 export function normalizeCanvasPluginDomains(domains: readonly string[]): string[] {
-  return [...new Set(domains.map((domain) => domain.trim().toLowerCase().replace(/\.$/, "")).filter(Boolean))]
+  const normalized = domains.map((value) => {
+    const trimmed = value.trim()
+    if (!trimmed) return ""
+    let domain = trimmed
+    if (/^https?:\/\//i.test(trimmed)) {
+      try { domain = new URL(trimmed).hostname }
+      catch { domain = trimmed }
+    }
+    return domain.toLowerCase().replace(/\.+$/, "")
+  }).filter(Boolean)
+  return [...new Set(normalized)]
 }
 
 export function isCanvasPluginPermission(value: unknown): value is CanvasPluginPermission {
@@ -236,11 +250,14 @@ export function isCanvasPluginManifestPermission(value: unknown): value is Canva
 
 export function deriveCanvasPluginPermissions(manifest: Pick<CanvasPluginManifest, "permissions" | "ui" | "networkAccess">): CanvasPluginPermission[] {
   const granular = new Set<CanvasPluginPermission>(manifest.permissions.filter(isCanvasPluginPermission))
-  const hasPixsoPermission = manifest.permissions.some((permission) => !isCanvasPluginPermission(permission))
-  if (hasPixsoPermission) {
-    for (const permission of ["document:read", "document:write", "selection:read", "selection:write", "viewport:read", "viewport:write"] as const) granular.add(permission)
+  const requiresStandardCanvasPermissions = manifest.permissions.length === 0 ||
+    manifest.permissions.some((permission) => !isCanvasPluginPermission(permission))
+  if (requiresStandardCanvasPermissions) {
+    for (const permission of [
+      "document:read", "document:write", "selection:read", "selection:write",
+      "viewport:read", "viewport:write", "storage", "export", "images", "fonts"
+    ] as const) granular.add(permission)
     if (manifest.ui) granular.add("ui")
-    granular.add("storage")
     if (manifest.networkAccess.mode === "allowlist" && manifest.networkAccess.domains.length) granular.add("network")
   }
   return [...granular]

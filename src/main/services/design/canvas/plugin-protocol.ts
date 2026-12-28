@@ -108,7 +108,7 @@ export class CanvasPluginProtocol {
     this.session.protocol.handle(SCHEME, async (request) => {
       const url = new URL(request.url)
       if (request.method !== "GET" || url.username || url.password) return new Response(null, { status: 403 })
-      const root = this.roots.get(url.host)
+      const root = this.roots.get(url.host.toLowerCase())
       const requested = safeFile(root ?? "", url.pathname)
       if (!root || !requested || !fs.existsSync(requested) || !fs.statSync(requested).isFile()) return new Response(null, { status: 404 })
       const mime = MIME_TYPES[extname(requested).toLowerCase()]
@@ -132,12 +132,13 @@ export class CanvasPluginProtocol {
   }
 
   register(pluginId: string, rootDir: string): string {
-    this.roots.set(pluginId, fs.realpathSync(rootDir))
-    return `${SCHEME}://${pluginId}/index.html`
+    const normalizedId = pluginId.toLowerCase()
+    this.roots.set(normalizedId, fs.realpathSync(rootDir))
+    return `${SCHEME}://${normalizedId}/index.html`
   }
 
   async openView(parent: BrowserWindow, pluginId: string, uiPath: string, bounds: Electron.Rectangle): Promise<void> {
-    const root = this.roots.get(pluginId)
+    const root = this.roots.get(pluginId.toLowerCase())
     const requested = root ? safeFile(root, uiPath) : null
     if (!root || !requested || !fs.existsSync(requested)) throw new Error("PLUGIN_NOT_FOUND")
     const existing = this.views.get(pluginId)
@@ -208,7 +209,7 @@ export class CanvasPluginProtocol {
   }
 
   unregister(pluginId: string): void {
-    this.roots.delete(pluginId)
+    this.roots.delete(pluginId.toLowerCase())
   }
 
   dispose(): void {

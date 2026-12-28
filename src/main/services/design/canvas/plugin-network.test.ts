@@ -21,6 +21,7 @@ describe("CanvasPluginNetworkBroker", () => {
       await expect(broker.fetch(plugin(["network"], [host]), { url: `http://${host.includes(":") ? `[${host}]` : host}` })).rejects.toThrow("NETWORK_BLOCKED")
     }
     await expect(broker.fetch(plugin(["network"], ["example.com"], "none"), { url: "http://example.com" })).rejects.toThrow("NETWORK_BLOCKED")
+    await expect(broker.fetch(plugin(["network"], ["*.example.com"]), { url: "http://api.example.com" })).rejects.toThrow("NETWORK_BLOCKED")
   })
   it("limits redirects and revocation takes effect immediately", async () => {
     const fetchMock = vi.fn(async () => new Response(null, { status: 302, headers: { location: "https://93.184.216.34/next" } }))
