@@ -25,7 +25,7 @@ const bot = {id:"owner",name:"小明"+ "助手".repeat(22),threadId:"private",sh
 const state = window.fixture = {calls:[], opened:[], view:()=>useBotViewStore.getState().hosts.local}
 const config = id=>({projectId:id,spaceId:"space-"+id,mainThreadId:id==="D"&&!state.prepared?null:"main-"+id,defaultBotId:bot.id,
   imChannels:id==="C"?[{channelType:"group",bindingId:"bound",externalBindingId:"remote",state:"active",label:"支付协作群",connected:true},
-    {channelType:"dm",bindingId:"personal",syncEnabled:true,state:"active",connected:true}]:
+    {channelType:"dm",bindingId:"personal",publicationMode:"key_updates",syncEnabled:true,state:"active",connected:true}]:
     state.connectedProject===id?[{channelType:"group",bindingId:"project-new",externalBindingId:"project-wire",state:"active",
       label:state.newGroup.groupName,connected:true}]:[]})
 const make = (id,n)=>({botId:bot.id,id:id+n,projectId:id,spaceId:"space-"+id,
@@ -47,8 +47,8 @@ const client={hostId:"local",im:{
   }
 },subscribe:()=>()=>{},markRead:async()=>{},
   snapshot:async()=>({host:{id:"local"},revision:1,bots:[bot],activities:[],groups:[],tasks:[],schedules,
-    syncAppChatToGroup:true,imSync:{appChat:{group:true,dm:false},taskProgress:{group:true,dm:true},attention:"dm"},
-    imConversations:[{id:"bound",botId:bot.id,spaceProjectId:"C",threadId:"main-C",state:"active"}]}),
+    imAttention:"dm",
+    imConversations:[{id:"bound",botId:bot.id,spaceProjectId:"C",threadId:"main-C",state:"active",publicationMode:"sync_conversation"}]}),
   board:{
     pendingQuestion:async id=>({kind:"question",workId:id,taskId:"task-"+id,workTitle:"项目提问",
       request:{requestId:"question-"+id,questions:[{question:"请选择格式"}]}}),

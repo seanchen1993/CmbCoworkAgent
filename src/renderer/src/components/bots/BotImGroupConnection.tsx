@@ -2,7 +2,7 @@ import { useId, useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
-import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
+import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotChannelMode, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 
 interface Props {
   group: BotImConversation
@@ -15,27 +15,17 @@ interface Props {
   saveMode?(mode: BotGroupPublicationMode): Promise<void>
   onRefresh(): void
   onSettings?: () => void
+  onPersonal?(): void
   onDisconnect(binding: BotImBinding): void
   onReconnect(): void
 }
 
 export function BotImGroupConnection({
   group, bot, status, binding, busy, refreshing, waitingReceipt, onRefresh, onSettings,
-  onDisconnect, onReconnect, saveMode
+  onDisconnect, onReconnect, saveMode, onPersonal
 }: Props) {
   const [confirmVersion, setConfirmVersion] = useState<number | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [saveError, setSaveError] = useState("")
-  const publicationId = useId()
   const mode = configurablePublicationMode(group, !!saveMode)
-  const changeMode = async (value: BotGroupPublicationMode) => {
-    if (!saveMode || saving || mode === value) return
-    setSaving(true)
-    setSaveError("")
-    try { await saveMode(value) }
-    catch { setSaveError("设置未保存，请重试。") }
-    finally { setSaving(false) }
-  }
   const revoked = group.state === "revoked" || binding?.state === "revoked"
   const online = !revoked && group.connected && status?.available && binding?.state === "active"
   const wrongAccount = status?.available && binding === null
@@ -63,7 +53,6 @@ export function BotImGroupConnection({
   const canReconnect = revoked && !mainInUse && botAvailable && status?.available && binding?.state === "revoked" && !waitingReceipt
   const canDisconnect = !revoked && status?.available && binding?.state === "active"
   const confirming = canDisconnect && confirmVersion === binding.version
-  const mainChat = group.contextMode === "connect_current"
 
   return <section className="bot-im-group-connection" aria-label="本群连接状态">
     <div className="bot-im-group-connection-card">
@@ -82,28 +71,20 @@ export function BotImGroupConnection({
       </div>
     </div>
     <p>{message}</p>
-    {!revoked && mode && !(mainChat && mode === "sync_conversation") && <fieldset className="bot-group-publication-options" disabled={saving || busy}>
-      <legend>App 里的哪些消息会发到本群？</legend>
-      {([
-        ["key_updates", "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
-        ["sync_conversation", "除了关键更新，群里还能看到你在本群的 App 对话里发的消息和 Bot 的回复。"],
-        ["manual", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
-      ] as const).map(([value, description]) => {
-        if (mainChat && value === "sync_conversation") return null
-        const title = publicationModeLabels[value]
-        const descriptionId = `${publicationId}-${value}`
-        return <label key={value}>
-          <input type="radio" name={`group-publication-${group.id}`} aria-label={title}
-            aria-describedby={descriptionId} checked={mode === value} onChange={() => void changeMode(value)} />
-          <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
-        </label>
-      })}
-      {saveError && <p role="alert">{saveError}</p>}
-    </fieldset>}
+    {onPersonal && !revoked && <div className="bot-im-group-connection-row bot-im-owner">
+      <div className="min-w-0">
+        <strong>招乎私聊</strong>
+        <p>{group.ownerDm ? "已接入本群会话" : "私聊 Bot 也能继续本群会话"}</p>
+      </div>
+      <button className="bot-im-connect-button shrink-0" type="button" onClick={onPersonal}
+        disabled={!online || !botAvailable || busy} aria-label={group.ownerDm ? "管理招乎私聊" : "接入招乎私聊"}>
+        {group.ownerDm ? "管理" : "接入"}
+      </button>
+    </div>}
+    {!revoked && mode &&
+      <BotGroupSyncOptions group={group} mode={mode} busy={busy} saveMode={saveMode} />}
     {!revoked && !group.spaceProjectId && group.contextMode === "connect_current" && <p>
-      {group.publicationMode === "sync_conversation"
-        ? `已开启「Bot 对话」群聊同步。群里能看到你在 App 里直接发给「${bot.name}」的消息和 Bot 的回复。开启同步前的聊天记录不会补发。`
-        : "你和 Bot 在 App 聊的原话不会自动发群。"}
+      群里可以接着当前对话聊。开启同步前的聊天记录不会补发。
       有人在群里提问时，Bot 可能提到你们在 App 聊过的事。
     </p>}
     {!revoked && legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
@@ -119,4 +100,43 @@ export function BotImGroupConnection({
     </div> : <button type="button" className="bot-im-connect-link bot-im-group-disconnect-link" disabled={busy}
       onClick={() => setConfirmVersion(binding.version)}>解除本群接入</button>)}
   </section>
+}
+
+export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
+  Pick<Props, "group" | "busy" | "saveMode"> & { mode: BotChannelMode }) {
+  const mainChat = group.contextMode === "connect_current"
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState("")
+  const publicationId = useId()
+  const changeMode = async (value: BotGroupPublicationMode) => {
+    if (!saveMode || saving || mode === value) return
+    setSaving(true)
+    setSaveError("")
+    try { await saveMode(value) }
+    catch { setSaveError("设置未保存，请重试。") }
+    finally { setSaving(false) }
+  }
+  return <fieldset className="bot-group-publication-options" disabled={saving || busy}>
+      <legend>哪些内容同步到招乎群？</legend>
+      {mode === "conversation_only" && <p className="bot-im-connect-hint" role="status">
+        当前为「仅同步对话」，沿用旧设置。消息、附件和 Bot 回复会发群，普通任务进展不会自动发群。
+      </p>}
+      {([
+        ["key_updates", group.spaceProjectId
+          ? "同步允许发群的普通任务进展，包括受阻、待验收和完成。日常对话不自动发群。"
+          : "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
+        ["sync_conversation", mainChat ? "除关键更新外，App 主对话里的新消息、附件和 Bot 回复都会发到本群，群成员可见。"
+          : "除关键更新外，App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会发到本群，群成员可见。"],
+        ["manual", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
+      ] as const).map(([value, description]) => {
+        const title = publicationModeLabels[value]
+        const descriptionId = `${publicationId}-${value}`
+        return <label key={value}>
+          <input type="radio" name={`group-publication-${group.id}`} aria-label={title}
+            aria-describedby={descriptionId} checked={mode === value} onChange={() => void changeMode(value)} />
+          <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
+        </label>
+      })}
+      {saveError && <p role="alert">{saveError}</p>}
+    </fieldset>
 }

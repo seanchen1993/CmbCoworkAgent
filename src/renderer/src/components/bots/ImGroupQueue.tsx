@@ -15,8 +15,10 @@ export function useImGroupQueue(group: BotImConversation, active: BotTask[], thr
     ? active.filter(task => {
         const source = task.mockSource
         return task.state === "queued" && !task.injectedInto && task.threadId === threadId &&
-          task.origin.kind === "mock" && source?.transport === "im" && !source.personal &&
-          source.bindingId === group.id && source.grantVersion === group.bindingVersion && !!source.eventId
+          task.origin.kind === "mock" && source?.transport === "im" && !!source.eventId &&
+          (source.personal
+            ? task.origin.appGroupBindingId === group.id && task.origin.appGroupGrantVersion === group.bindingVersion
+            : source.bindingId === group.id && source.grantVersion === group.bindingVersion)
       })
     : []
   // A native message can arrive before its running snapshot. Like BotConversationTools,
@@ -68,7 +70,7 @@ function QueuePreview({ task, speakers, rowRef }: {
   rowRef?: RefObject<HTMLSpanElement | null>
 }) {
   const speaker = useImSpeaker(speakers, task.requestId)
-  const author = speaker?.kind === "member" ? speaker.name : "群成员"
+  const author = task.mockSource?.personal ? "我 · 招乎私聊" : speaker?.name ?? "群成员"
   const roles = speaker?.messageRoles ?? speaker?.businessRoles
   // Keep just the first paragraph of a snapshot. Replies may have appended quote metadata.
   const text = task.message.trim().split(/\n\s*\n/, 1)[0].replace(/\s+/g, " ") || "群消息"

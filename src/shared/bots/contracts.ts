@@ -172,7 +172,7 @@ export function isBotGroupInteraction(task: Pick<BotTask, "spaceId" | "workId" |
 /** Retains the group read boundary on a Space-owned child turn without retaining its gateway grant. */
 export function isSpaceGroupRequest(task: Pick<BotTask, "spaceId" | "origin" | "mockSource">): boolean {
   return Boolean(task.spaceId && (
-    (task.mockSource?.transport === "im" && !task.mockSource.personal) ||
+    (task.mockSource?.transport === "im" && (!task.mockSource.personal || !!task.origin.groupReplySource)) ||
     (task.origin.kind === "work" && task.origin.projectGroupRequest)
   ))
 }
@@ -645,17 +645,17 @@ export interface BotSnapshot {
   backgroundThreads?: string[]
   /** Conversations with outstanding delegated work; does not imply their own turn is busy. */
   collaborationThreads?: string[]
-  /** Verified owner DMs linked to the personal main conversation; no account identifiers. */
+  /** Verified owner DMs linked to exactly one conversation; no account identifiers. */
   personalIm?: Array<{
     botId: string
     connected: boolean
     projectId?: string
+    dmGroup?: import("./im-channel").BotDmGroupTarget
     bindingId?: string
     bindingVersion?: number
-    publicationMode?: import("./im-channel").BotGroupPublicationMode
+    publicationMode?: import("./im-channel").BotChannelMode
   }>
-  syncAppChatToGroup?: boolean
-  imSync?: import("./channel-policy").BotSyncSettings
+  imAttention?: "group" | "dm"
   imConversations?: import("./im-channel").BotImConversation[]
   projectConversations?: BotProjectConversation[]
 }

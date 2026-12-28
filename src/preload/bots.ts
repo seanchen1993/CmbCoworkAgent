@@ -109,6 +109,8 @@ export const localBotsApi: BotClient = {
   },
   im: {
     getNotificationSettings: () => ipcRenderer.invoke("bots:im:notifications", LOCAL_BOT_HOST_ID),
+    movePersonal: (current, group, projectId) =>
+      ipcRenderer.invoke("bots:im:move-personal", LOCAL_BOT_HOST_ID, current, group, projectId),
     personalSync: (botId, externalId, version, mode) =>
       ipcRenderer.invoke("bots:im:personal-sync", LOCAL_BOT_HOST_ID, botId, externalId, version, mode),
     setNotification: (kind, channel, enabled) =>
@@ -163,8 +165,8 @@ export const localBotsApi: BotClient = {
     list: (botId, before) => ipcRenderer.invoke("bots:im:list", LOCAL_BOT_HOST_ID, botId, before),
     replacementTargets: (kind) =>
       ipcRenderer.invoke("bots:im:replacement-targets", LOCAL_BOT_HOST_ID, kind),
-    create: (botId, kind, operationId, replace, selection, conversationId) =>
-      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection, conversationId),
+    create: (botId, kind, operationId, replace, selection, conversationId, dmGroup) =>
+      ipcRenderer.invoke("bots:im:create", LOCAL_BOT_HOST_ID, botId, kind, operationId, replace, selection, conversationId, dmGroup),
     remove: (botId, bindingId) =>
       ipcRenderer.invoke("bots:im:remove", LOCAL_BOT_HOST_ID, botId, bindingId),
     revoke: (botId, bindingId, version, conversationId) =>

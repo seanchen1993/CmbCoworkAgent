@@ -17,7 +17,7 @@ import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-at
 
 const modeHints: Record<BotGroupPublicationMode, string> = {
   key_updates: "在 App 讨论，群里收重要进展",
-  sync_conversation: "消息、附件和 Bot 回复都发到群",
+  sync_conversation: "App 和招乎私聊的消息、附件及 Bot 回复都发到群",
   manual: "自己选哪些进展发到群"
 }
 
@@ -65,7 +65,9 @@ export function ImGroupComposer({
   const destination = retryIntent ?? (directOnce ? "group" : intent)
   const oneOff = destination === "group" && intent !== "group"
   const audienceLabel = oneOff ? "仅本条发群" :
-    channelHint?.label ?? (destination === "sync" ? "同步到群" : "在 App 讨论")
+    channelHint?.label ?? (conversation.ownerDm?.syncConversation
+      ? destination === "sync" ? "私聊及招乎群" : "同步至本人私聊"
+      : destination === "sync" ? "同步到群" : "在 App 讨论")
   const audienceText = channelHint?.compact && !oneOff ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>
     <span className="bot-channel-compact">{channelHint.compact}</span>
@@ -221,11 +223,8 @@ export function ImGroupComposer({
             </div>
             <DropdownMenuSeparator />
           </>}
-          {conversation.contextMode === "connect_current" && mode === "sync_conversation" ?
-            <div className="px-2.5 py-1.5 text-xs text-muted-foreground">在设置的「通过招乎接收」中，可关闭「Bot 对话」的群聊开关。</div> :
-            (Object.keys(modeHints) as BotGroupPublicationMode[]).filter(value =>
-              conversation.contextMode !== "connect_current" || value !== "sync_conversation"
-            ).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
+          {mode === "conversation_only" && <div className="px-2.5 py-1.5 text-xs text-muted-foreground">当前为「仅同步对话」，沿用旧设置</div>}
+          {(Object.keys(modeHints) as BotGroupPublicationMode[]).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
             <span><strong>{publicationModeLabels[value]}</strong><small>{modeHints[value]}</small></span>
             {value === mode && !directOnce && <Check size={15} aria-label="已选"/>}
           </DropdownMenuItem>)}

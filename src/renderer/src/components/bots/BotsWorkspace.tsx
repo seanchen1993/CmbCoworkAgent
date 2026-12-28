@@ -1,3 +1,4 @@
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
 import { BotRecentActivity } from "./BotRecentActivity"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { configurablePublicationMode } from "@/lib/bot-group-publication"
@@ -1176,7 +1177,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       }
       if (referenceGroup) {
         const intent = selectedIm && !client.im?.setPublicationMode ? "group"
-          : referenceGroup.publicationMode === "sync_conversation" ? "sync" : "app"
+          : botChannelPolicy(referenceGroup.publicationMode).conversation ? "sync" : "app"
         const key = imDraftKey(client.hostId, referenceGroup.id, intent)
         const drafts = useBotGroupDrafts.getState()
         drafts.restore(key)
@@ -1231,7 +1232,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     ? botMessageChannels(selected, snapshot) : undefined, [selected, snapshot, client.im, selectedIm, selectedProjectId])
   const openChannels = () => { if (selected) setImEntry({ botId: selected.id, overview: true }) }
   const personalIm = privateMainId
-    ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId && !entry.projectId)
+    ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId && !entry.projectId && !entry.dmGroup)
     : undefined
   const carryGroupDraft = async (
     group: BotGroup,

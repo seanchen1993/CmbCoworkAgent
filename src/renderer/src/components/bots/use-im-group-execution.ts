@@ -16,7 +16,8 @@ export function useImGroupExecution(
   const groupTasks = conversation ? tasks.filter(
     (task) =>
       ((task.mockSource?.transport === "im" && task.mockSource.bindingId === conversation.id) ||
-        (appView && task.origin.kind === "user" && task.origin.appGroupBindingId === conversation.id)) &&
+        (appView && (task.origin.kind === "user" || task.origin.kind === "mock") &&
+          task.origin.appGroupBindingId === conversation.id && task.threadId === conversation.threadId)) &&
       task.botId === conversation.botId &&
       !task.workId &&
       !("rootWorkId" in task.origin && task.origin.rootWorkId)

@@ -14,6 +14,7 @@ import {
   type BotWorkFollowupInput,
   type BotWorkFollowupResult
 } from "./task-wakeup"
+import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
@@ -579,7 +580,16 @@ export class LocalBotHost {
 
   snapshot(): BotSnapshot {
     if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
-    const { appChat, taskProgress, attention } = this.getImNotificationSettings()
+    const { attention } = this.getImNotificationSettings()
+    const personalIm = this.store.imGateway.personalStatuses()
+    const linked = new Map(personalIm.filter(dm => dm.dmGroup).map(dm => [dm.dmGroup!.id, dm]))
+    const imConversations = this.store.imGateway.groupConversations()
+    for (const group of imConversations) {
+      const dm = linked.get(group.id)
+      if (dm && dm.botId === group.botId && group.state === "active" && dm.dmGroup?.version === group.bindingVersion)
+        group.ownerDm = { connected: dm.connected,
+          syncConversation: botChannelPolicy(dm.publicationMode).conversation }
+    }
     return {
       host: {
         id: LOCAL_BOT_HOST_ID,
@@ -599,10 +609,9 @@ export class LocalBotHost {
       groups: this.store.groups(),
       activities: this.store.activities(),
       workActivity: this.store.workActivities(),
-      personalIm: this.store.imGateway.personalStatuses(),
-      syncAppChatToGroup: appChat.group,
-      imSync: { appChat, taskProgress, attention },
-      imConversations: this.store.imGateway.groupConversations(),
+      personalIm,
+      imAttention: attention,
+      imConversations,
       projectConversations: this.projectConversations(),
       backgroundThreads: [...new Set([
         ...this.store.activeCommandThreads(true),
@@ -2354,14 +2363,23 @@ export class LocalBotHost {
     return settings
   }
   spaceImTargets(spaceId: string, botId: string) { return this.store.spaceImTargets(spaceId, botId) }
+  requireDmGroup(...args: Parameters<BotStore["requireDmGroup"]>) {
+    return this.store.requireDmGroup(...args)
+  }
+  async movePersonal(...args: Parameters<BotStore["movePersonal"]>) {
+    this.requireRunning()
+    if (args[2]) await this.ensureProjectMainThread(args[2])
+    const id = this.updateImState(() => this.store.movePersonal(...args))
+    botInteractionRoutes.invalidateBinding(id)
+  }
   async setSpaceImDmSync(projectId: string, enabled: boolean) {
     this.requireRunning()
     const target = enabled ? await this.ensureProjectMainThread(projectId) : this.store.requireProjectConfig(projectId)
     const grant = this.imGateway.personalGrant(target.defaultBotId)
     const previous = grant && this.store.spaceImProject(grant.id, target.defaultBotId)
     const config = this.updateImState(() => this.store.setSpaceImDmSync(projectId, enabled))
-    if (grant && previous && (enabled ? previous.spaceId !== config.spaceId : previous.spaceId === config.spaceId))
-      botInteractionRoutes.invalidateBinding(grant.id, previous.spaceId)
+    if (grant && (enabled ? previous?.spaceId !== config.spaceId : previous?.spaceId === config.spaceId))
+      botInteractionRoutes.invalidateBinding(grant.id)
     return config
   }
   projectName(projectId: string): string { return this.boardProjectNames?.get(projectId) ?? projectId }

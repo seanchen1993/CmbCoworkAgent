@@ -24,18 +24,6 @@ const PREFERENCE_OPTIONS: ReadonlyArray<{ value: BotSurfacePreference; label: st
 
 const NOTIFICATIONS = [
   {
-    kind: "appChat",
-    label: "Bot 对话",
-    hint: "同步你在 App 主对话或项目对话中发出的消息和 Bot 的回复。开启群聊后，群成员也能看到这些内容。"
-  },
-  {
-    section: "普通任务",
-    kind: "taskProgress",
-    label: "任务进展",
-    hint: "任务受阻、待验收或完成时通知。群聊还会收到交期变更。已通知过进展的任务取消时也会提醒。"
-  },
-  {
-    section: "项目模式",
     kind: "attention",
     label: "待处理事项",
     hint: "回答问题、阶段审批和托管重试确认只发往一个渠道。只接入一个渠道时发往该渠道，App 中始终可以处理。"
@@ -78,7 +66,7 @@ function NotificationSettings({ im }: { im: BotImClient }) {
   return (
     <TooltipProvider delayDuration={200}>
       <div className="grid grid-cols-[minmax(0,1fr)_4rem_4rem] items-center text-[13px]">
-        <h3 className="text-sm font-semibold">通过招乎接收</h3>
+        <h3 className="text-sm font-semibold">项目招乎通知</h3>
         {Object.values(CHANNELS).map((label) => (
           <span key={label} className="text-center text-xs text-muted-foreground">
             {label}
@@ -86,12 +74,6 @@ function NotificationSettings({ im }: { im: BotImClient }) {
         ))}
         {NOTIFICATIONS.map((row) => (
           <div key={row.kind} className="contents">
-            {"section" in row && (
-              <h4 className="col-span-full mt-3 mb-1 flex items-center gap-3 font-semibold text-foreground">
-                {row.section}
-                <span aria-hidden="true" className="h-px flex-1 bg-foreground/10 dark:bg-white/15" />
-              </h4>
-            )}
             <Tooltip>
               <TooltipTrigger className="ml-3 flex min-h-9 items-center gap-1.5 justify-self-start rounded text-left focus-visible:ring-2 focus-visible:ring-ring">
                 {row.label}
@@ -240,7 +222,7 @@ export function BotSurfaceSwitcher({
               <Switch checked={showClosedColumns} onCheckedChange={onToggleClosedColumns} />
             </label>
           )}
-          {im && (
+          {surface === "board" && im && (
             <section className="mt-4 border-t border-border pt-4">
               <NotificationSettings im={im} />
             </section>

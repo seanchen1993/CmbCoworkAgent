@@ -271,11 +271,11 @@ describe("M4 project Zhaohu channels", () => {
       const dm = await f.bind(null, "本人", "owner")
       await f.host.setSpaceImDmSync("alpha", true)
       f.advanceClock(1000)
-      if (source === "group-disabled") f.host.setImNotification("taskProgress", "group", false)
+      if (source === "group-disabled") f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "manual")
       if (source === "app") {
         await f.host.sendProjectMessage("alpha", {botId: f.bot.id, requestId: "desktop", message: "核对"})
       } else if (source === "app-group") {
-        f.host.setImNotification("appChat", "group", true)
+        f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
         f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "desktop-to-group", "核对", "group")
       } else await f.send(source === "dm" ? dm : group, "request", "核对")
       await vi.waitFor(() => expect(workId && f.store.getBoardWork(workId).boardStatus).toBe("blocked"))
@@ -348,7 +348,7 @@ describe("M4 project Zhaohu channels", () => {
     const group = await f.bind("alpha", "项目群", "group")
     const dm = await f.bind(null, "本人", "owner")
     await f.host.setSpaceImDmSync("alpha", true)
-    f.host.setImNotification("appChat", "group", true)
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
     f.advanceClock(1000)
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app", "双渠道")
     const targets = (message: string) => {
@@ -362,7 +362,10 @@ describe("M4 project Zhaohu channels", () => {
     await vi.waitFor(() => expect(targets("双渠道")).toEqual(expected(dm, group)))
     await f.send(dm, "dm-request", "私聊")
     await f.send(group, "group-request", "群聊")
-    await vi.waitFor(() => expect(targets("私聊")).toEqual(expected(dm)))
+    await vi.waitFor(() => expect(targets("私聊")).toEqual(expected(dm, group)))
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "key_updates")
+    await f.send(dm, "dm-only", "私聊不发群")
+    await vi.waitFor(() => expect(targets("私聊不发群")).toEqual(expected(dm)))
     await vi.waitFor(() => expect(targets("群聊")).toEqual(expected(group)))
   })
 
@@ -371,8 +374,8 @@ describe("M4 project Zhaohu channels", () => {
     f.pauseWork()
     await f.prepare()
     const project = await f.host.ensureProjectMainThread("alpha")
-    f.host.setImNotification("appChat", "group", true)
-    await f.bind("alpha", "群甲", "sidebar-bind")
+    const group = await f.bind("alpha", "群甲", "sidebar-bind")
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
     const input = { botId: f.bot.id, operationId: "sidebar", projectMainThreadId: project.mainThreadId!,
       title: "本地核对", goal: "核对" }
     const { work, task } = await f.host.createWork(input)
@@ -391,8 +394,8 @@ describe("M4 project Zhaohu channels", () => {
     const f = fixture()
     await f.prepare()
     const project = await f.host.ensureProjectMainThread("alpha")
-    f.host.setImNotification("appChat", "group", true)
-    await f.bind("alpha", "群甲", "bind-while-editing")
+    const group = await f.bind("alpha", "群甲", "bind-while-editing")
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
     await expect(f.host.sendProjectMessage("alpha",
       { botId: f.bot.id, requestId: "private-draft", message: "尚未确认的草稿" },
       project.mainThreadId!)).rejects.toThrow("群消息输入框")
@@ -505,11 +508,9 @@ describe("M4 project Zhaohu channels", () => {
   it("按通知类型和渠道统一过滤多个项目，保留普通任务的单卡限制", async () => {
     const f = fixture()
     await f.prepare()
-    await f.bind(null, "本人", "personal")
+    const dm = await f.bind(null, "本人", "personal")
     expect(f.host.getImNotificationSettings()).toEqual({
       attention: "group",
-      appChat: { group: false, dm: true },
-      taskProgress: { group: true, dm: true },
       featureProgress: { group: true, dm: true },
       featureReply: { group: false, dm: false }
     })
@@ -518,7 +519,7 @@ describe("M4 project Zhaohu channels", () => {
     f.host.setImNotification("attention", "group", true)
     expect(f.host.getImNotificationSettings().attention).toBe("group")
     f.host.setImNotification("featureProgress", "group", false)
-    f.host.setImNotification("taskProgress", "dm", false)
+    f.host.personalSync(f.bot.id, dm.id, dm.version, "manual")
     for (const project of projectIds) {
       await f.bind(project, "项目群" + project, "bind-" + project)
       await f.host.setSpaceImDmSync(project, true)
@@ -537,17 +538,61 @@ describe("M4 project Zhaohu channels", () => {
     }
   })
 
+  it("旧版双开关只迁移一次，群、私聊和项目特性保持各自的投递范围", async () => {
+    const f = fixture()
+    await f.prepare()
+    const dm = await f.bind(null, "本人", "legacy-private")
+    const group = await f.bind("alpha", "原群", "legacy-group")
+    await f.host.setSpaceImDmSync("alpha", true)
+    f.service.stop()
+    const id = f.scopeId(group.id)
+    const reopen = () => new BotStore(f.db)
+    f.database.exec(`DELETE FROM bot_work_commands WHERE command_id IN ('migration:project-group-sync','migration:binding-sync-policy');
+      INSERT OR REPLACE INTO bot_im_notifications VALUES
+        ('appChat','group',1),('taskProgress','group',0),('appChat','dm',0),('taskProgress','dm',1),
+        ('featureReply','dm',1)`)
+    const migrated = reopen()
+    expect(migrated.imGateway.publicationMode(id)).toBe("conversation_only")
+    expect(migrated.personalSync(f.bot.id, dm.id, dm.version).mode).toBe("key_updates")
+    expect(migrated.getImNotificationSettings().featureReply.dm).toBe(true)
+    expect(migrated.imGateway.groupConversations().find(c => c.id === id)?.publicationMode).toBe("conversation_only")
+    expect(() => migrated.requireDesktopProjectThread(f.bot.id, migrated.requireProjectConfig("alpha").mainThreadId!)).toThrow()
+    migrated.setGroupPublicationMode(f.bot.id, id, "key_updates")
+    migrated.personalSync(f.bot.id, dm.id, dm.version, "sync_conversation")
+    const restored = reopen()
+    expect(restored.imGateway.publicationMode(id)).toBe("key_updates")
+    expect(restored.personalSync(f.bot.id, dm.id, dm.version).mode).toBe("sync_conversation")
+    expect(restored.getImNotificationSettings()).not.toHaveProperty("taskProgress")
+  })
+
+  it("手动汇报只撤回当前项目当前渠道的普通任务通知，保留特性和其他群", async () => {
+    const f = fixture()
+    await f.prepare()
+    const alpha = await f.bind("alpha", "群甲", "alpha")
+    await f.bind("beta", "群乙", "beta")
+    const a = await f.draft("alpha", "a")
+    const b = await f.draft("beta", "b")
+    f.transition(a, "blocked")
+    f.transition(b, "blocked")
+    const feature = f.store.ensureFeatureWork("alpha", "review", "复核")
+    f.host.syncFeatureProgress("alpha", "review", "in_progress")
+    f.host.syncFeatureProgress("alpha", "review", "done")
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(alpha.id), "manual")
+    const pending = f.database.prepare("SELECT work_id FROM bot_work_im_pushes WHERE status='pending'").all()
+    expect(pending.map(row => row.work_id).sort()).toEqual([b.id, feature.id].sort())
+  })
+
   it("发送前重新检查通知设置", async () => {
     const f = fixture()
     await f.prepare()
-    await f.bind("alpha", "项目群", "results")
+    const group = await f.bind("alpha", "项目群", "results")
     const work = await f.draft("alpha", "queued")
     f.transition(work, "in_review")
     const [push] = f.host.pendingWorkImPushes("realm", "owner", [])
     expect(f.host.workImRoute(push)).toBeDefined()
-    f.host.setImNotification("taskProgress", "group", false)
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "manual")
     expect(f.host.workImRoute(push)).toBeUndefined()
-    f.host.setImNotification("taskProgress", "group", true)
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "key_updates")
     expect(f.host.pendingWorkImPushes("realm", "owner", [])).toEqual([])
   })
 
@@ -597,7 +642,7 @@ describe("M4 project Zhaohu channels", () => {
       .toEqual(messages.slice(2))
   })
 
-  it("routes a project DM and group to one App conversation and replies only to the sender", async () => {
+  it("routes a project DM and group to one App conversation and mirrors owner messages only when enabled", async () => {
     const f = fixture()
     await f.prepare()
     const config = f.host.getProjectConfig("alpha")!
@@ -606,7 +651,8 @@ describe("M4 project Zhaohu channels", () => {
     f.remote.set(dm.id, { ...dm, state: "active", conversationKey: "本人" })
     const personal = (await f.service.list(f.bot.id)).items.find(item => item.id === dm.id)!
     expect(personal.spaceProjectId).toBe("alpha")
-    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true, projectId: "alpha" }])
+    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true, projectId: "alpha",
+      bindingId: dm.id, bindingVersion: dm.version, publicationMode: "sync_conversation" }])
     const group = await f.bind("alpha", "群甲", "alpha")
     const threadId = f.host.getProjectConfig("alpha")!.mainThreadId!
     f.advanceClock(1000)
@@ -625,15 +671,17 @@ describe("M4 project Zhaohu channels", () => {
     await check("群里发来", [group.id])
     await f.host.sendProjectMessage("alpha", { botId: f.bot.id, requestId: "app1", message: "只同步给本人" })
     await check("只同步给本人", [dm.id, dm.id])
-    f.host.setImNotification("appChat", "group", true)
+    f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
+    await f.send(personal, "private-synced", "本人同步到群")
+    await check("本人同步到群", [group.id, group.id, dm.id])
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app2", "同时同步")
     await check("同时同步", [dm.id, group.id, group.id, dm.id])
-    f.host.setImNotification("appChat", "dm", false)
+    f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app3", "只同步到群")
     await check("只同步到群", [group.id, group.id])
     await f.host.setSpaceImDmSync("alpha", false)
     expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true,
-      bindingId: personal.id, bindingVersion: personal.version }])
+      bindingId: personal.id, bindingVersion: personal.version, publicationMode: "key_updates" }])
     await f.send(personal, "main-in", "回到主对话")
     await vi.waitFor(() => expect(f.received.find(item => item.message === "回到主对话")?.threadId).toBe(f.bot.threadId))
   })
@@ -655,6 +703,29 @@ describe("M4 project Zhaohu channels", () => {
     await f.send(group, "still-active", "群里继续")
     await vi.waitFor(() => expect(f.received.map(task => task.message)).toEqual(["群里继续"]))
     expect(f.received[0].threadId).toBe(project.mainThreadId)
+  })
+
+  it("moves an owner DM between dedicated group, project and main without carrying over either group", async () => {
+    const f = fixture()
+    await f.prepare()
+    const dm = await f.bind(null, "本人", "private-move")
+    const group = await f.bind("alpha", "项目群", "project-group")
+    const independent = await f.service.create(f.bot.id, "group", "independent")
+    f.remote.set(independent.id, { ...independent, state: "active", conversationKey: "日常群" })
+    await f.service.list(f.bot.id)
+    const target = { id: f.scopeId(independent.id), version: independent.version }
+    await expect(f.host.movePersonal(dm, { id: f.scopeId(group.id), version: group.version })).rejects.toThrow()
+    await f.host.movePersonal(dm, target)
+    await f.host.movePersonal({ ...dm, dmGroup: target }, undefined, "alpha")
+    expect(f.store.personalThread(f.scopeId(dm.id), f.bot.id)).toBe(f.host.getProjectConfig("alpha")!.mainThreadId)
+    await f.host.movePersonal({ ...dm, spaceProjectId: "alpha" }, target)
+    expect(f.host.getProjectConfig("alpha")?.imChannels?.map(c => c.channelType)).toEqual(["group"])
+    const linked = (await f.service.list(f.bot.id)).items.find(b => b.id === dm.id)!
+    expect(linked.dmGroup).toEqual(target)
+    await f.host.movePersonal(linked)
+    expect(f.store.personalThread(f.scopeId(dm.id), f.bot.id)).toBe(f.bot.threadId)
+    expect(f.remote.get(group.id)?.state).toBe("active")
+    expect(f.remote.get(independent.id)?.state).toBe("active")
   })
 
   it("C02 moves the personal DM to one project without changing the previous project group", async () => {

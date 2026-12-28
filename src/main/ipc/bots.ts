@@ -398,6 +398,23 @@ export function registerBotHandlers(
     return getBotBrowserService().hasOpenPages(botWorkBrowserScope(work.id, work.botId))
   })
   ipcMain.handle("bots:im:notifications", (event, hostId) => desktopHost(event, hostId).getImNotificationSettings())
+  function dmGroupTarget(value: unknown) {
+    if (value === undefined) return
+    const target = value as { id: string; version: number }
+    if (!target || !Number.isSafeInteger(target.version) || target.version < 1)
+      throw new BotError("INVALID_INPUT", "请重新选择群专属会话。")
+    return { id: botIdentifier(target.id), version: target.version }
+  }
+  ipcMain.handle("bots:im:move-personal", (event, hostId, current, group, projectId) => {
+    const host = desktopHost(event, hostId)
+    if (!current || !Number.isSafeInteger(current.version) || current.version < 1 || (group && projectId))
+      throw new BotError("INVALID_INPUT", "请核对当前私聊绑定。")
+    return host.movePersonal({
+      id: botImExternalId(current.id), botId: botIdentifier(current.botId), version: current.version,
+      dmGroup: dmGroupTarget(current.dmGroup),
+      spaceProjectId: current.spaceProjectId === undefined ? undefined : botIdentifier(current.spaceProjectId)
+    }, dmGroupTarget(group), projectId === undefined ? undefined : botIdentifier(projectId))
+  })
   ipcMain.handle("bots:im:personal-sync", (event, hostId, botId, externalId, version, mode) => {
     const host = desktopHost(event, hostId)
     if (!Number.isSafeInteger(version) || version < 1 ||
@@ -407,7 +424,7 @@ export function registerBotHandlers(
   })
   ipcMain.handle("bots:im:set-notification", (event, hostId, kind, channel, enabled) => {
     const host = desktopHost(event, hostId)
-    if ((kind === "attention" ? enabled !== true : kind !== "appChat" && kind !== "taskProgress" && kind !== "featureProgress" && kind !== "featureReply") ||
+    if ((kind === "attention" ? enabled !== true : kind !== "featureProgress" && kind !== "featureReply") ||
         (channel !== "group" && channel !== "dm") || typeof enabled !== "boolean")
       throw new BotError("INVALID_INPUT", "招乎通知选项无效")
     return host.setImNotification(kind, channel, enabled)
@@ -557,7 +574,7 @@ export function registerBotHandlers(
       throw new BotError("CONFLICT", "招乎账号已变化，请重新确认建群信息。")
     return imChannel().createGroup(input)
   })
-  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId) => {
+  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId, dmGroup) => {
     const host = desktopHost(event, hostId)
     host.getBot(botIdentifier(botId))
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
@@ -584,7 +601,7 @@ export function registerBotHandlers(
     if (kind !== "group" && choice && (choice.mode !== "space_connect" || choice.replaceBindingId))
       throw new BotError("INVALID_INPUT", "私聊接入目标选择无效")
     return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
-      conversationId === undefined ? undefined : botIdentifier(conversationId))
+      conversationId === undefined ? undefined : botIdentifier(conversationId), dmGroupTarget(dmGroup))
   })
   ipcMain.handle("bots:im:remove", (event, hostId, botId, id) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))

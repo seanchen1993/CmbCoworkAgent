@@ -11,6 +11,7 @@ import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts
 import type { BotProjectConfig } from "../../../../shared/bots/work"
 import { BotAvatar } from "./BotAvatar"
 import { BotDetailRow } from "./BotDetailsPane"
+import { BotGroupSyncOptions } from "./BotImGroupConnection"
 import { BotPersonalSyncOptions } from "./BotPersonalSyncOptions"
 import "./bot-im-channel-dialog.css"
 import "./bot-message-channels.css"
@@ -50,7 +51,7 @@ function ChannelRow({ icon, name, online, note, children }: {
 function groupNotice({ group, linkedMain, independent, toGroup, toDm, unavailable, unknownDm, legacy }: BotMessageChannels) {
   if (legacy) return "此对话沿用旧版群接入，解除后可以恢复私聊。"
   if (unavailable) return "招乎群的接入状态正在更新，请确认连接后再发送。"
-  if (toGroup && group) return `App 发起的对话和附件会同步到「${group.name}」${toDm ? "及本人私聊" : ""}。`
+  if (toGroup && group) return `App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会同步到「${group.name}」，群成员可见。`
   if (linkedMain) return "群里 @Bot 时，回复可能参考接群前的私聊记录。"
   if (independent.length) return "各群独立对话，主对话的新消息不会发到这些群。"
   if (toDm) return "App 发起的对话和附件会同步到本人私聊。"
@@ -168,12 +169,14 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
                 {saving ? "正在解绑…" : "确认解绑"}
               </button>
             </div>
-          </> : project ? <>
-            <p className="break-words">{item.name} · {active?.mode}</p>
-            <p className="bot-channel-note">沿用「通过招乎接收」中的 Bot 对话和任务进展设置。</p>
-          </> : api.personalSync && item.bindingId && item.version !== undefined &&
+          </> : item.kind === "group" && active?.conversation && api.setPublicationMode ?
+            <BotGroupSyncOptions group={active.conversation} busy={saving}
+              mode={active.conversation.publicationMode ?? "key_updates"}
+              saveMode={mode => api.setPublicationMode!(bot.id, active.conversation!.id, mode)} />
+          : item.kind === "dm" && api.personalSync && item.bindingId && item.version !== undefined ?
             <BotPersonalSyncOptions binding={{ botId: bot.id, id: item.bindingId, version: item.version }}
               sync={api.personalSync} busy={saving} />
+          : <p className="break-words">{item.name} · {active?.mode}</p>
         ) : <>
           <h3 className="bot-channel-section">当前对话</h3>
           <div className="bot-channel-list">
@@ -215,9 +218,9 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
             <details>
               <summary>同步说明 <ChevronDown size={14} /></summary>
               <p className="bot-channel-note">
-                {project ? "沿用「通过招乎接收」设置。招乎消息在原渠道回复，私聊交办的普通任务只通知本人。" :
+                {project ? "招乎群里的消息在原群回复。本人私聊与 App 共用本项目会话，是否发群取决于招乎群的同步方式。" :
                   linkedMain ? "接群前的私聊记录可能用于群内回复。解除当前群接入后，可重新绑定招乎私聊。" :
-                    "招乎私聊与 App 主对话共用聊天记录和任务。独立群的同步设置只在各自的群对话中生效。"}
+                    "招乎私聊一次只接入一个会话。可在各群的招乎群设置中切换。"}
               </p>
             </details>
             {!project && <button className="bot-channel-link" onClick={() => onSetup(linkedMain ? "group" : "dm")}>

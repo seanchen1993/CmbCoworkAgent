@@ -66,7 +66,7 @@ export function BotImBindingReceipt({
       <dl className="bot-im-receipt-summary">
         {!personal && groupName && <div><dt>招乎群聊</dt><dd>{groupName}</dd></div>}
         <div><dt>{personal ? "服务 Bot" : "群内 Bot"}</dt><dd>{botName}</dd></div>
-        {ready && personal && <div><dt>对话方式</dt><dd>与 App 主对话共用聊天记录和任务。{sharingNote}</dd></div>}
+        {ready && personal && <div><dt>对话方式</dt><dd>{binding.dmGroup ? "群专属会话。" : "与 App 主对话共用聊天记录和任务。"}{sharingNote}</dd></div>}
         {ready && !personal && imported && <div><dt>{state === "active" ? "已带入" : "将带入"}</dt><dd>{imported}</dd></div>}
         {ready && !personal && binding.contextMode === "connect_current" && <div><dt>对话方式</dt><dd>{state === "pending" ? "将接到当前 Bot 对话" : "已接到当前 Bot 对话"}</dd></div>}
         {ready && !personal && binding.contextMode === "reuse_bot_thread" && <div><dt>对话方式</dt><dd>与 App 主对话共享</dd></div>}

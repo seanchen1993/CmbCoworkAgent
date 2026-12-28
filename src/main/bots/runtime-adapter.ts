@@ -7,6 +7,7 @@ import { botWorkInputPrompt, workRoutingMessage } from "./work-input"
 import { registerBotTools } from "../agent/bot-tool-admission"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
 import { usesBotMainThread, botImCardRoute } from "../../shared/bots/im-channel"
+import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { botInteractionRoutes } from "../services/im/bot-interaction-route"
@@ -1361,6 +1362,8 @@ export function createLocalBotRunPort(
           if (!resultStillLinked())
             return { state: "failed", error: "原任务关联已解除，未回传结果。" }
           const scope = task.threadContext
+          const projectGroupSource = task.spaceId && task.mockSource?.transport === "im"
+            ? task.mockSource.personal ? task.origin.groupReplySource : task.mockSource : undefined
           if (work?.workspace?.originalGroupTaskDirectory) await getHost().validateGroupTaskDirectory(work)
           const nativeSource = nativeChannelSource(task, work, mock)
           const workspacePath = prepareBotThread(bot, task, work, mock, false,
@@ -2107,7 +2110,7 @@ export function createLocalBotRunPort(
             ? "\n需要查阅项目背景或资料时，先用 bot_project_knowledge 的 catalog 查看当前资料库。" : ""
           const groupMode = canQueueGroupInput && replySource ? host.imGateway.publicationMode(replySource.bindingId) : undefined
           const groupPublicationHint = groupMode
-            ? groupMode === "manual"
+            ? !botChannelPolicy(groupMode).progress
               ? "\nThis group uses manual progress reports. Handle questions and final results in the original group. Do not promise a separate automatic progress update."
               : writable ? `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.` : ""
             : ""
@@ -2350,11 +2353,11 @@ export function createLocalBotRunPort(
                 persistedUserInputProjections: inputProjection,
                 ...(groupBackground ? { projectGroupHistory: groupBackgroundProjection(userMessageId, groupBackground) } : {}),
                 ...(!work && task.spaceId && task.threadId.startsWith("bot-space-") ? {
-                  projectHistoryOwner: task.mockSource?.bindingId ?? `desktop:${task.spaceId}`,
-                  ...(task.mockSource?.transport === "im" && !task.mockSource.personal ? {
+                  projectHistoryOwner: projectGroupSource?.bindingId ?? task.mockSource?.bindingId ?? `desktop:${task.spaceId}`,
+                  ...(projectGroupSource ? {
                     projectGroupHistory: (messages: import("@langchain/core/messages").BaseMessage[]) =>
                       selectSpaceGroupHistory(messages, ids => {
-                        const allowed = host.spaceGroupHistoryRequests(bot.id, task.mockSource!.bindingId, ids)
+                        const allowed = host.spaceGroupHistoryRequests(bot.id, projectGroupSource.bindingId, ids)
                         allowed.add(task.requestId)
                         if (continueBotTaskCheckpointId) allowed.add(botContinuationMessageId(task.id, continueBotTaskCheckpointId))
                         return allowed
@@ -2573,6 +2576,9 @@ export function createLocalBotRunPort(
                                 waiting,
                                 work ? botWorkBrowserScope(work.id, bot.id)
                                   : task.spaceId ? botProjectBrowserScope(task.threadId, bot.id)
+                                  : mock.source.personal && scope?.groupScopeId
+                                    ? botImBrowserScope(task.origin.appGroupBindingId ?? scope.groupScopeId, bot.id, bot.id,
+                                        task.threadId.startsWith("im-peer-") ? task.threadId : undefined)
                                   : mock.source.personal && !task.threadId.startsWith("im-peer-")
                                     ? bot.id
                                     : botImBrowserScope(

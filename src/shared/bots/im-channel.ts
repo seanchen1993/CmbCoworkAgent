@@ -25,6 +25,8 @@ export function usesBotMainThread(mode: unknown): mode is "connect_current" | "r
 
 /** Local to this Bot binding. The gateway does not interpret publication preferences. */
 export type BotGroupPublicationMode = "key_updates" | "sync_conversation" | "manual"
+/** Only migrated bindings may retain the old combination of chat on and progress off. */
+export type BotChannelMode = BotGroupPublicationMode | "conversation_only"
 export type BotGroupComposerIntent = "group" | "app" | "sync"
 export type BotGroupDeliveryState = "queued" | "accepted" | "unknown" | "blocked" | "failed"
 
@@ -47,11 +49,13 @@ export type BotGroupContextSelection =
   | { mode: "space_connect"; spaceId: string; projectId: string; replaceBindingId?: string }
 
 const appGroupMessageHeading = "来自 App 的消息\n"
+export const DM_GROUP_MESSAGE_PREFIX = "来自招乎私聊的消息\n---\n"
 export const APP_GROUP_MESSAGE_PREFIX = appGroupMessageHeading + "---\n"
 const legacyAppGroupMessagePrefix = appGroupMessageHeading + "\n"
 
 /** The outbox retains the original wire text, including the separator used when queued. */
 export function appGroupMessageBody(text: string): string {
+  if (text.startsWith(DM_GROUP_MESSAGE_PREFIX)) return text.slice(DM_GROUP_MESSAGE_PREFIX.length)
   if (text.startsWith(APP_GROUP_MESSAGE_PREFIX)) return text.slice(APP_GROUP_MESSAGE_PREFIX.length)
   if (text.startsWith(legacyAppGroupMessagePrefix)) return text.slice(legacyAppGroupMessagePrefix.length)
   return text
@@ -71,7 +75,14 @@ export interface BotImEvent {
   event: RemoteImEventV1
   route: BotImRoute
 }
+/** Local DM destination. Never sent to the gateway. */
+export interface BotDmGroupTarget {
+  id: string
+  version: number
+}
+
 export interface BotImBinding {
+  dmGroup?: BotDmGroupTarget
   id: string
   botId: string
   kind: "dm" | "group"
@@ -123,8 +134,9 @@ export interface BotImConversation {
   botId: string
   bindingId: string
   bindingVersion?: number
-  publicationMode?: BotGroupPublicationMode
+  publicationMode?: BotChannelMode
   showPublicationUpgrade?: boolean
+  ownerDm?: { connected: boolean; syncConversation: boolean }
   /** Local stable scope. The visible binding id still identifies this entrance. */
   groupScopeId?: string
   spaceProjectId?: string
@@ -248,11 +260,10 @@ export interface BotQuestionGroupShare {
   state: "ready" | "sent"
 }
 
-export type BotImNotificationKind = "appChat" | "taskProgress" | "featureProgress" | "featureReply"
+export type BotImNotificationKind = "featureProgress" | "featureReply"
 export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
 export interface BotPersonalSync {
-  mode: BotGroupPublicationMode | null
-  defaults: { conversation: boolean; progress: boolean }
+  mode: BotChannelMode
 }
 
 /** The local route, not the wire binding ID. Pins an explicit share to one group and grant. */
@@ -274,6 +285,8 @@ export function imFileScope(group: BotImConversation): BotImFileScope | undefine
 }
 
 export interface BotImClient {
+  movePersonal?(current: Pick<BotImBinding, "id" | "version" | "botId" | "spaceProjectId" | "dmGroup">,
+    group?: BotDmGroupTarget, projectId?: string): Promise<void>
   listGroupFiles?(scope: BotImFileScope, cursor?: string): Promise<import("./contracts").BotFilePage>
   importGroupFiles?(scope: BotImFileScope): Promise<string[]>
   previewGroupFile?(scope: BotImFileScope, fileId: string): Promise<{ filePath: string; grant: string }>
@@ -354,7 +367,8 @@ export interface BotImClient {
     // DM: null explicitly requires no existing route. Undefined keeps older callers compatible.
     replace?: BotImReplacement | null,
     selection?: BotGroupContextSelection,
-    conversationId?: string
+    conversationId?: string,
+    dmGroup?: BotDmGroupTarget
   ): Promise<BotImBinding>
   revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */

@@ -142,6 +142,8 @@ export interface BotSpaceImChannel {
   channelType: "group" | "dm"
   bindingId: string | null
   externalBindingId?: string
+  bindingVersion?: number
+  publicationMode?: import("./im-channel").BotChannelMode
   conversationKey: string | null
   syncEnabled: boolean
   label: string | null

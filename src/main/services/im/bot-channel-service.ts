@@ -452,8 +452,11 @@ export class BotImChannelService {
         else commit()
       } else if (binding.kind === "dm") {
         const project = host.activatePersonalIm(route, install)
-        binding = { ...binding, spaceProjectId: project?.projectId,
-          label: project ? host.projectName(project.projectId) : host.getBot(binding.botId).name }
+        const dmGroup = host.imGateway.dmGroup(route.id)
+        const group = dmGroup && host.imGateway.binding(dmGroup.id)?.binding
+        binding = { ...binding, spaceProjectId: project?.projectId, dmGroup,
+          label: project ? host.projectName(project.projectId) : dmGroup
+            ? group?.peerLabel || "群专属会话" : host.getBot(binding.botId).name }
       } else {
         install()
       }
@@ -485,6 +488,8 @@ export class BotImChannelService {
     if (binding.kind === "dm" && binding.state === "pending") {
       const target = host.imGateway.projectDmIntent(route.id)
       if (target) binding = { ...binding, spaceProjectId: target.projectId }
+      const dmGroup = host.imGateway.dmGroup(route.id)
+      if (dmGroup) binding = { ...binding, dmGroup }
     }
     return intention
       ? { ...binding, ...(intention.target.spaceConnect
@@ -789,7 +794,8 @@ export class BotImChannelService {
     operationId: string,
     replace?: BotImReplacement | null,
     selection?: BotGroupContextSelection,
-    conversationId?: string
+    conversationId?: string,
+    dmGroup?: import("../../../shared/bots/im-channel").BotDmGroupTarget
   ): Promise<BotImBinding> {
     const epoch = this.epoch,
       principal = this.identity(),
@@ -800,6 +806,8 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "本群的接入已变化，请核对招乎账号后重试。")
     if (selection?.mode === "space_connect" && (kind === "group" ? replace : selection.replaceBindingId))
       throw new BotError("INVALID_INPUT", "项目群换绑必须指定当前项目的群接入。")
+    if (dmGroup && (kind !== "dm" || selection || conversationId))
+      throw new BotError("INVALID_INPUT", "私聊只能指定一个群专属会话。")
     const requireUnbound = kind === "dm" && replace === null
     if (requireUnbound) {
       const existing = await this.replacementTargets("dm")
@@ -807,7 +815,13 @@ export class BotImChannelService {
         throw new Error("连接已变化，请刷新绑定")
       // A lost response can be followed by a successful pairing. Return the
       // actual live receipt for this Bot without creating or revoking anything.
-      if (existing.length === 1 && existing[0].botId === botId) return existing[0]
+      if (existing.length === 1 && existing[0].botId === botId) {
+        const active = existing[0]
+        if (active.dmGroup?.id !== dmGroup?.id || active.dmGroup?.version !== dmGroup?.version ||
+            active.spaceProjectId !== (selection?.mode === "space_connect" ? selection.projectId : undefined))
+          throw new BotError("CONFLICT", "本人私聊已接入其他会话，请刷新后确认切换。")
+        return active
+      }
       if (existing.length) throw new Error("私聊已接入其他 Bot，请重新选择接入并确认当前绑定。")
     }
     if (replace) {
@@ -820,6 +834,7 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "当前对话已接到招乎群，请先解除本群接入。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
+    if (dmGroup) host.requireDmGroup(bot.id, dmGroup, this.realm, principal)
     if (kind === "dm" && selection?.mode === "space_connect") {
       const config = await host.ensureProjectMainThread(selection.projectId)
       if (config.spaceId !== selection.spaceId || config.defaultBotId !== bot.id ||
@@ -857,6 +872,8 @@ export class BotImChannelService {
       throw new BotError("CONFLICT", "网关返回了其他 Bot 或入口的绑定。")
     if (kind === "group")
       host.threadContexts.attach(key, botImScopeId(this.realm, principal, value.id))
+    else if (dmGroup)
+      host.imGateway.reserveGroupDm(botImScopeId(this.realm, principal, value.id), dmGroup)
     else if (selection?.mode === "space_connect")
       host.imGateway.reserveProjectDm(botImScopeId(this.realm, principal, value.id), selection.projectId, selection.spaceId)
     if (value.state !== "active" && ((kind === "dm" && !requireUnbound) || replace)) {

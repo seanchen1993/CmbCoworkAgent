@@ -12,7 +12,7 @@ export function ImMessageSpeaker({ scope, id, previousId, feed = false }: {
   const previous = useImSpeaker(scope, previousId)
   if (!scope || !speaker) return feed ? <span>群成员</span> : null
   if (speaker.kind === "app")
-    return previous?.kind === "app" ? null : <span className="bot-im-app-author">我 · App</span>
+    return previous?.kind === "app" && previous.name === speaker.name ? null : <span className="bot-im-app-author">{speaker.name}</span>
 
   const { memberRef, name, nickname, businessRoles = [] } = speaker
   const atMessage = speaker.messageRoles ?? businessRoles

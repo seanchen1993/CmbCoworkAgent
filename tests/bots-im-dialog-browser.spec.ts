@@ -47,6 +47,9 @@ async function main() {
         loader: "tsx",
         contents: `
 import {createRoot} from 'react-dom/client';
+import {BotSurfaceSwitcher} from './src/renderer/src/components/task-board/BotSurfaceSwitcher';
+import {useBotViewStore} from './src/renderer/src/components/bots/view-store';
+useBotViewStore.setState({projectGuideSeen:true});
 import {BotImChannelDialog} from './src/renderer/src/components/bots/BotImChannelDialog';
 import {UserPicker} from './src/renderer/src/components/user-directory/UserPicker';
 import ZhaohuGroupDialog from './src/renderer/src/components/bots/ZhaohuGroupDialog';
@@ -61,7 +64,7 @@ const api={status:async()=>({connected:state.connected,available:state.available
 personalSync:async(botId,id,version,mode)=>{
   if(!state.bindings.some(b=>b.botId===botId&&b.id===id&&b.version===version&&b.kind==='dm'&&b.state==='active'))throw Error('接入已变化')
   if(mode!==undefined)state.personalMode=mode
-  return {mode:state.personalMode??null,defaults:{conversation:true,progress:true}}
+  return {mode:state.personalMode??"sync_conversation"}
 },
 createGroup:async input=>{
   if(!state.groupCreation)return {status:'failed', unavailableReason:state.reason??'GROUP_CREATE_NOT_NEGOTIATED'};
@@ -105,9 +108,25 @@ const client={hostId:'local',im:api,works:{
 const root=createRoot(document.getElementById('root'));
 window.showDetails=()=>root.render(<BotContextBanner bot={bot} client={client}/>);
 window.showShared=()=>{bot.threadContext={...bot.threadContext,mode:'reuse_bot_thread',groupLabel:'支付研发群',connected:true};window.showDetails()};
+window.showSurface=(surface)=>root.render(<BotSurfaceSwitcher key={surface} surface={surface} preference="bots"
+  onToggleClosedColumns={()=>{}} onSelectSurface={()=>{}} onChangePreference={()=>{}}
+  im={{getNotificationSettings:async()=>({attention:"group",featureProgress:{group:true,dm:true},featureReply:{group:false,dm:false}})}}/>);
 window.showDialog=()=>root.render(<BotImChannelDialog client={client} bot={bot} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++} onOpenConversation={async id=>{if(state.openGroupError)throw Error(state.openGroupError);state.openedGroups.push(id)}}/>);
+window.showDedicated=()=>root.render(<BotImChannelDialog key="dedicated" bot={bot}
+  client={{...client,im:{...api,
+    conversationBinding:async()=>({id:"group-wire",version:3,state:"active",kind:"group"}),
+    movePersonal:async(...args)=>{state.moved=args},
+    setPublicationMode:async()=>{}
+  }}}
+  group={{id:"dedicated",botId:"bot",bindingId:"group-wire",bindingVersion:3,state:"active",connected:true,
+    threadId:"group-thread",title:"支付协作群"+"名称很长".repeat(8),contextMode:"independent",publicationMode:"sync_conversation"}}
+  onClose={()=>state.close++} onOpenWork={()=>{}}/>)
 window.showProjectDialog=()=>root.render(<BotImChannelDialog key="project" client={client} bot={bot}
   spaceProject={{projectId:'alpha',spaceId:'space',projectName:'支付项目',initialKind:'group',onBound:()=>state.bound++}}
+  onClose={()=>state.close++} onOpenWork={()=>{}}/>);
+window.showProjectDm=()=>root.render(<BotImChannelDialog key="project-dm" bot={bot}
+  client={{...client,projectConfig:{setSpaceImDmSync:async(...args)=>{state.dmSwitch=args}}}}
+  spaceProject={{projectId:'alpha',spaceId:'space',projectName:'支付项目',initialKind:'dm',onBound:()=>state.bound++}}
   onClose={()=>state.close++} onOpenWork={()=>{}}/>);
 window.showAfterSplit=()=>{bot.threadContext={threadId:bot.threadId,revision:2,privateHistoryAfter:15};state.recentIds=[];window.showDialog()};
 window.showOlderDesktop=()=>{delete client.works.recentForGroupImport;bot.threadContext={threadId:bot.threadId,revision:3};window.showDialog()};
@@ -484,19 +503,33 @@ window.showDialog();`
       f.clipboard = ""
     })
     await directChat.check()
-    await page.getByRole("button", { name: "换绑并复制指令", exact: true }).waitFor()
-    await page
-      .getByText("复制后，用本人账号将指令私发给 @CMBDevClaw Bot。", { exact: true })
-      .waitFor()
-    await page
-      .getByText("换绑会先解除「原服务 Bot」的私聊接入，历史消息和任务会保留。", {
-        exact: true
-      })
-      .waitFor()
+    const switchDm = page.getByRole("region", { name: "切换招乎私聊" })
+    const confirmSwitch = switchDm.getByRole("button", { name: "确认切换并复制指令", exact: true })
+    await confirmSwitch.waitFor()
+    await switchDm.getByText("原服务 Bot", { exact: true }).waitFor()
+    await switchDm.getByText("小 R", { exact: true }).waitFor()
+    await switchDm.getByText(/新指令生成后，原私聊绑定会立即解除/).waitFor()
+    await switchDm.getByText(/原绑定也不会自动恢复/).waitFor()
+    assert.equal(await page.getByRole("button", { name: "复制接入指令", exact: true }).count(), 0)
     assert.equal(await page.getByRole("combobox", { name: "换绑目标" }).count(), 0)
-    await screenshot("bot-im-replace-dm.png")
-    await page.getByRole("button", { name: "换绑并复制指令", exact: true }).click()
+    await page.getByRole("heading", { name: "目标 Bot 的接入 0" }).waitFor()
+    await screenshot("bot-im-replace-dm.png", '[role="dialog"]')
+    await page.setViewportSize({width: 380, height: 630})
+    await page.evaluate(() => (window as CreationWindow).setFixtureTheme("codex-dark"))
+    assert(await switchDm.evaluate(el => el.scrollWidth <= el.clientWidth))
+    await screenshot("bot-im-replace-dm-narrow.png", '[role="dialog"]')
+    await page.evaluate(() => (window as CreationWindow).setFixtureTheme("cmbdevclaw-white"))
+    await page.setViewportSize({width:1100,height:950})
+    const beforeCancel = await page.evaluate(() => (window as CreationWindow).fixture.attempts.length)
+    await switchDm.getByRole("button", {name:"取消"}).click()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.attempts.length), beforeCancel)
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.clipboard), "")
+    await page.evaluate(() => (window as any).showDetails())
+    await switchDm.waitFor({ state: "detached" })
+    await page.evaluate(() => (window as any).showDialog())
+    await confirmSwitch.click()
     await page.getByRole("alert").getByText("回包丢失，请重试").waitFor()
+    await switchDm.getByText(/上次切换结果未确认/).waitFor()
     assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.clipboard), "")
     await page.getByRole("button", { name: "重试复制接入指令", exact: true }).click()
     const dmReceipt = page.getByRole("dialog", { name: "在招乎私聊发送接入指令", exact: true })
@@ -542,13 +575,14 @@ window.showDialog();`
     assert(await directChat.isChecked())
     await page.getByText("本人私聊已接入当前 Bot 主对话。", { exact: true }).waitFor()
     const personalSync = page.getByRole("group", { name: "哪些内容同步到本人私聊？" })
-    const follow = personalSync.getByRole("radio", { name: /^跟随/ })
-    assert(await follow.isChecked())
+    const full = personalSync.getByRole("radio", { name: /^同步工作交流/ })
+    assert.equal(await personalSync.getByRole("radio").count(), 3)
+    assert(await full.isChecked())
     await personalSync.getByRole("radio", { name: /^关键更新/ }).check()
     assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), "key_updates")
     await screenshot("bot-dm-sync.png", '[role="dialog"]')
-    await follow.check()
-    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), null)
+    await full.check()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), "sync_conversation")
     assert.equal(await copyGroup.count(), 0)
     assert.equal(await page.getByRole("button", { name: "换绑并复制指令", exact: true }).count(), 0)
     // Explicit revocation restores the normal entry. Re-entering settings alone never revokes.
@@ -1142,6 +1176,52 @@ window.showDialog();`
     assert(await page.locator(".bot-im-connect-body").evaluate(el => el.scrollWidth <= el.clientWidth))
     await screenshot("bot-im-project-active-narrow.png", '[role="dialog"]')
     console.log("PASS: scoped active, pending and archived project bindings, pagination, keyboard and activation")
+    // Moving the same Bot to a project keeps the original DM proof. No code is issued.
+    const beforeProject = await page.evaluate(() => {
+      const w = window as any, f = w.fixture
+      f.older = undefined
+      f.bindings = f.targets = [{id:"dm-main",botId:"bot",label:"小 R",state:"active",kind:"dm",version:1,
+        conversationKey:"dm",createdAt:new Date().toISOString()}]
+      w.showProjectDm()
+      return f.attempts.length
+    })
+    await switchDm.getByText("项目 · 支付项目 · 小 R", { exact: true }).waitFor()
+    assert.match(await switchDm.innerText(), /无需重新发送绑定指令/)
+    assert.equal(await confirmSwitch.count(), 0)
+    assert(await switchDm.evaluate(el => el.scrollWidth <= el.clientWidth))
+    await switchDm.getByRole("button", { name: "确认切换", exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => (window as any).fixture.dmSwitch), ["alpha", true])
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.attempts.length), beforeProject)
+    await page.evaluate(() => (window as any).showDedicated())
+    const attach = page.getByRole("button", {name:"接入招乎私聊", exact:true})
+    await attach.waitFor()
+    await screenshot("bot-im-group-owner.png", '[role="dialog"]')
+    await attach.press("Enter")
+    await switchDm.getByText(/^招乎群 · 支付协作群/).waitFor()
+    await page.getByText(/App 和招乎私聊中的新消息/).waitFor()
+    assert(await page.locator(".bot-im-connect-body").evaluate(el => el.scrollWidth <= el.clientWidth))
+    await screenshot("bot-im-group-owner-switch.png", '[role="dialog"]')
+    await switchDm.getByRole("button", {name:"取消"}).click()
+    assert.equal(await page.evaluate(() => (window as any).fixture.moved), undefined)
+    await attach.click()
+    await switchDm.getByRole("button", { name: "确认切换", exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => (window as any).fixture.moved[1]), {id:"dedicated",version:3})
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.attempts.length), beforeProject)
+    for (const surface of ["board", "bots"]) {
+      await page.evaluate(value => (window as any).showSurface(value), surface)
+      await page.getByRole("button", { name: "设置", exact: true }).click()
+      const panel = page.locator("[data-bot-popup][aria-label='设置']")
+      await panel.waitFor()
+      if (surface === "board") {
+        await panel.getByText("项目招乎通知", { exact:true }).waitFor()
+        await panel.getByText("Agent 每轮回复", { exact:true }).waitFor()
+        await screenshot("bot-project-notification-settings.png", "[data-bot-popup][aria-label='设置']")
+      }
+      assert.doesNotMatch(await panel.innerText(), /Bot 对话|普通任务|任务进展/)
+      assert.equal(await panel.getByRole("switch").count(), surface === "board" ? 5 : 0)
+      await page.keyboard.press("Escape")
+    }
+    console.log("PASS: cancelling DM replacement issues no code, retry preserves the grant, moving within the same Bot needs no code")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"

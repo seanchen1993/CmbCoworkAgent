@@ -1,7 +1,6 @@
 import { useEffect, useId, useState } from "react"
-import type { BotImBinding, BotImClient, BotPersonalSync } from "../../../../shared/bots/im-channel"
-import { applyBotSyncMode, botSyncPreset } from "../../../../shared/bots/channel-policy"
-import { syncLabels } from "@/lib/bot-group-publication"
+import type { BotGroupPublicationMode, BotImBinding, BotImClient, BotPersonalSync } from "../../../../shared/bots/im-channel"
+import { publicationModeLabels } from "@/lib/bot-group-publication"
 import { botErrorMessage } from "@/lib/bot-error-message"
 
 export function BotPersonalSyncOptions({ binding, sync, busy }: {
@@ -23,7 +22,7 @@ export function BotPersonalSyncOptions({ binding, sync, busy }: {
     })
     return () => { active = false }
   }, [botId, id, version, sync])
-  const change = async (mode: BotPersonalSync["mode"]) => {
+  const change = async (mode: BotGroupPublicationMode) => {
     setSaving(true)
     setError("")
     try {
@@ -35,28 +34,23 @@ export function BotPersonalSyncOptions({ binding, sync, busy }: {
     }
   }
   if (!settings) return <p className="bot-im-connect-hint" role="status">{error || "正在读取同步方式…"}</p>
-  const actual = botSyncPreset(applyBotSyncMode(settings.defaults, "dm", settings.mode))
   return (
     <fieldset className="bot-group-publication-options" disabled={busy || saving}>
       <legend>哪些内容同步到本人私聊？</legend>
+      {settings.mode === "conversation_only" && <p className="bot-im-connect-hint" role="status">
+        当前为「仅同步对话」，沿用旧设置。选择下方任一方式后生效。
+      </p>}
       {([
         ["manual", "不自动同步 App 对话和任务进展。"],
         ["key_updates", "同步任务的重要进展和成果。"],
-        ["sync_conversation", "同步任务进展，以及 App 主对话中的消息、回复和附件。"]
+        ["sync_conversation", "同步任务进展，以及 App 当前会话中的消息、回复和附件。"]
       ] as const).map(([mode, hint]) => (
         <label key={mode}>
           <input type="radio" name={name} checked={settings.mode === mode}
             onChange={() => void change(mode)} />
-          <span>{syncLabels[mode]}<small>{hint}</small></span>
+          <span>{publicationModeLabels[mode]}<small>{hint}</small></span>
         </label>
       ))}
-      <label>
-        <input type="radio" name={name} checked={settings.mode === null} onChange={() => void change(null)} />
-        <span>跟随「通过招乎接收」<small>当前为{syncLabels[botSyncPreset(settings.defaults)]}</small></span>
-      </label>
-      {settings.mode && actual !== settings.mode && (
-        <p className="bot-im-connect-hint" role="status">受「通过招乎接收」设置限制，当前生效的是「{syncLabels[actual]}」。</p>
-      )}
       {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
     </fieldset>
   )

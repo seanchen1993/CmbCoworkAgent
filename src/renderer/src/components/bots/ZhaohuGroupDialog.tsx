@@ -6,7 +6,7 @@ import type { ZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
 import type { CreateZhaohuGroupOptions } from "../../../../shared/bots/im-create-group"
 import { usesBotMainThread } from "../../../../shared/bots/im-channel"
-import { TaskAssigneePicker } from "../task-board/TaskAssigneePicker"
+import { BotAssigneePicker } from "./BotAssigneePicker"
 import { BotGroupChatStart } from "./BotGroupChatStart"
 import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { ZhaohuGroupMembers } from "./ZhaohuGroupMembers"
@@ -183,7 +183,7 @@ export function ZhaohuGroupForm({
           <ZhaohuGroupMembers invitees={invitees} disabled={busy} />
           <div className="flex items-center justify-between gap-3">
             <strong className="text-sm font-semibold">服务 Bot</strong>
-            <TaskAssigneePicker
+            <BotAssigneePicker
               bots={bots}
               selected={bot}
               disabled={busy}

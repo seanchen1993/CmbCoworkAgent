@@ -11,7 +11,7 @@ import { closeDocumentPanel, useDocumentPanelOpen } from "@/lib/document-preview
 import { useThreadContext } from "@/lib/thread-context"
 import type { BotClient, BotDefinition, BotSnapshot } from "../../../../shared/bots/contracts"
 import { botProjectBrowserScope, type BotProjectConfig, type BotWorkSummary } from "../../../../shared/bots/work"
-import { ProjectImBindingDialog } from "../task-board/ProjectImBindingDialogs"
+import { ProjectImBindingDialog } from "./ProjectImBindingDialog"
 import { botMessageChannels } from "@/lib/bot-message-channels"
 import { BotChannelEntry, BotMessageChannelsDialog } from "./BotMessageChannels"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
@@ -49,16 +49,13 @@ export function ProjectBotConversation({
 }) {
   const { threadId, spaceId, projectId } = project
   // The embedded project view keeps its existing toolbar, composer and binding flow.
+  const routes = botMessageChannels(bot, snapshot, config)
   const channels = projectActionsContainer === undefined && !onSettings && client.im && client.projectConfig
-    ? botMessageChannels(bot, snapshot, config) : undefined
+    ? routes : undefined
   const [panel, setPanel] = useState<"overview" | { kind: "dm" | "group"; replaceBindingId?: string }>()
   const openChannels = () => setPanel("overview")
-  const group = snapshot.syncAppChatToGroup ? config.imChannels?.find(
-    channel => channel.channelType === "group" && channel.state === "active"
-  ) : undefined
-  const projectGroup = group?.bindingId ? snapshot.imConversations?.find(item =>
-    item.id === group.bindingId && item.botId === bot.id && item.spaceProjectId === projectId &&
-    item.threadId === threadId && item.state === "active") : undefined
+  const group = routes.toGroup ? routes.group : undefined
+  const projectGroup = group?.conversation
   const audience = `space:${spaceId}`
   const tasks = useMemo(() => snapshot.tasks.filter(task => task.botId === bot.id &&
     (task.spaceId === spaceId || (!task.spaceId && task.threadId === threadId))), [snapshot.tasks, bot.id, spaceId, threadId])
@@ -215,6 +212,7 @@ export function ProjectBotConversation({
             onSetup={kind => setPanel({ kind, replaceBindingId: kind === "group" ? channels.group?.bindingId : undefined })} />
         : <ProjectImBindingDialog client={client} bot={bot} onClose={() => setPanel(undefined)}
             target={{ projectId, projectName: title, spaceId, initialKind: panel.kind,
+              syncedGroupName: channels.toGroup ? channels.group?.name : undefined,
               createGroup: panel.kind === "group" ? { threadId, onConnected: onBound } : undefined,
               replaceBindingId: panel.replaceBindingId, onBound: () => { setPanel(undefined); onBound() } }} />)}
         {preview && <BotWorkPreview key={preview.id} client={client} foreground title={preview.title}

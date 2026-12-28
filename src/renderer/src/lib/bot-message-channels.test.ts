@@ -11,12 +11,9 @@ const room = {
   bindingId: "external", bindingVersion: 2
 } as BotImConversation
 const projectRoom = { ...room, id: "bound", threadId: "project-main", spaceProjectId: "p" }
-const policy = {
-  appChat: { dm: true, group: true }, taskProgress: { dm: true, group: true }, attention: "dm"
-} as const
-const channels: Pick<BotSnapshot, "imSync" | "imConversations" | "personalIm" | "syncAppChatToGroup"> = {
-  imSync: policy, syncAppChatToGroup: true,
-  personalIm: [{ botId: bot.id, connected: true }],
+const channels: Pick<BotSnapshot, "imAttention" | "imConversations" | "personalIm"> = {
+  imAttention: "dm",
+  personalIm: [{ botId: bot.id, connected: true, publicationMode: "sync_conversation" }],
   imConversations: [room, projectRoom, { ...room, id: "revoked", state: "revoked" }, { ...room, id: "foreign", botId: "other" }]
 }
 const project = { mainThreadId: projectRoom.threadId, projectId: "p", defaultBotId: bot.id, imChannels: [
@@ -37,8 +34,19 @@ describe("Bot 消息渠道", () => {
     const model = botMessageChannels(bot, { ...channels, personalIm })
     expect(model.dm?.connected).toBe(false)
     expect(model.label).toBe(mode === "sync_conversation" ? "同步至本人私聊" : "在 App 讨论")
-    expect(botMessageChannels(bot, { ...channels, personalIm,
-      imSync: { ...policy, appChat: { dm: false, group: true } } }).toDm).toBe(false)
+    expect(model.toDm).toBe(mode === "sync_conversation")
+  })
+  it("接入群专属会话的私聊不再显示为主对话渠道", () => {
+    const model = botMessageChannels(bot, { ...channels,
+      personalIm: [{ botId: bot.id, connected: true, dmGroup: { id: room.id, version: 2 } }] })
+    expect(model.dm).toBeUndefined()
+    expect(model.label).toBe("在 App 讨论")
+  })
+  it("项目的群同步与私聊互不覆盖", () => {
+    const model = botMessageChannels(bot, { ...channels,
+      imConversations: [{ ...projectRoom, publicationMode: "manual" }] }, project)
+    expect(model.toGroup).toBe(false)
+    expect(model.group?.mode).toBe("手动汇报")
   })
   it("切换到项目的私聊不会在普通 Bot 主对话中显示", () => {
     const model = botMessageChannels(bot, { ...channels, personalIm: [{ botId: bot.id, connected: true, projectId: "p" }] })
@@ -62,14 +70,16 @@ describe("Bot 消息渠道", () => {
     [false, true, "同步至支付协作群"],
     [false, false, "在 App 讨论"]
   ] as const)("项目对话按当前设置显示发送范围，私聊 %s，群聊 %s", (dm, group, label) => {
-    const model = botMessageChannels(bot, { ...channels, syncAppChatToGroup: group,
-      imSync: { ...policy, appChat: { dm, group } } }, project)
+    const model = botMessageChannels(bot, { ...channels,
+      imConversations: [{ ...projectRoom, publicationMode: group ? "sync_conversation" : "key_updates" }] },
+      { ...project, imChannels: project.imChannels!.map(c => c.channelType === "dm"
+        ? { ...c, publicationMode: dm ? "sync_conversation" : "manual" } : c) })
     expect(model.summary).toBe("App · 招乎私聊 · 招乎群")
     expect(model.label).toBe(label)
     expect(model.attention).toBe("dm")
     expect(model.independent).toEqual([])
   })
   it("旧版缺少策略时不把绑定误报为自动同步", () => {
-    expect(botMessageChannels(bot, { personalIm: channels.personalIm }).label).toBe("查看消息渠道")
+    expect(botMessageChannels(bot, { personalIm: [{ botId: bot.id, connected: true }] }).label).toBe("查看消息渠道")
   })
 })

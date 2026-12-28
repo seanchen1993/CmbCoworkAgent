@@ -227,7 +227,7 @@ const client = {
     activities: f.activities.map((activity) => ({ ...activity })),
     workActivity: f.workActivity.map(activity => ({ ...activity })),
     personalIm: f.personalIm.map(entry => ({ ...entry })),
-    imSync: { appChat: { group: false, dm: true }, taskProgress: { group: true, dm: true }, attention: "group" },
+    imAttention: "group",
     schedules: f.schedules.map(schedule => ({ ...schedule })),
     revision
   }),
@@ -305,7 +305,7 @@ const client = {
         dm.publicationMode = mode ?? undefined
         f.bump()
       }
-      return { mode: dm.publicationMode ?? null, defaults: { conversation: true, progress: true } }
+      return { mode: dm.publicationMode ?? "sync_conversation" }
     },
     exportFile: async (...args: any[]) => {
       f.exported.push(args)

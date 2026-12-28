@@ -1,3 +1,4 @@
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
 import { ImMentionLabels } from "./ImMentionLabels"
 import { useImSpeakers } from "./use-im-speakers"
 import { ImMessageSpeaker } from "./ImMessageSpeaker"
@@ -134,7 +135,7 @@ export function BotImConversation({
   const publicationMode = configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
   const appView = writableGroup && !!publicationMode
   const imComposer: ImComposerTarget | undefined = writableGroup ? {
-    conversation, intent: appView ? conversation.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+    conversation, intent: appView ? botChannelPolicy(conversation.publicationMode).conversation ? "sync" : "app" : "group"
   } : undefined
   const headerMode = !appView && !detailOpen && publicationMode ? publicationModeLabels[publicationMode] : undefined
   const executionThreadId = (showExecutionDetails || appView) ? conversation.threadId : undefined
@@ -663,7 +664,7 @@ export function BotImConversationDetails({
                 <BotDetailRow ref={memoryTriggerRef} icon={<Brain size={16} aria-hidden="true" />}
                   label="管理记忆" description="Bot 共享记忆与本群记忆" onClick={() => setView("memory")} />
                 <BotDetailRow label="招乎群设置" icon={<Settings2 size={16} aria-hidden="true" />}
-                  description={managesMembers ? connectionSummary + " · 群成员" : connectionSummary} aria-haspopup="dialog" onClick={onManage} />
+                  description={[connectionSummary, conversation.ownerDm && "招乎私聊", managesMembers && "群成员"].filter(Boolean).join(" · ")} aria-haspopup="dialog" onClick={onManage} />
               </BotDetailCard>
               {recentActivity}
               <BotWorkPanel

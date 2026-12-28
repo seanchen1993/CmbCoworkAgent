@@ -1,5 +1,5 @@
 import { isMemberRef, MAX_GROUP_MENTIONS, type BotGroupMention } from "../../shared/bots/im-mentions"
-import { APP_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
+import { APP_GROUP_MESSAGE_PREFIX, DM_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
 import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import type { BotWorkResultPublication } from "./work-result-settlement"
@@ -266,7 +266,7 @@ export class BotMockChannelStore {
       this.run(`UPDATE bot_im_outbox AS o SET publication_parent=(SELECT COALESCE(json_extract(t.mock_source_json,'$.desktopMessageId'),
           json_extract(t.origin_json,'$.groupReplySource.desktopMessageId')) FROM bot_tasks t WHERE t.id=o.source_task_id)
         WHERE rowid=last_insert_rowid() AND delivery_kind NOT GLOB 'stage:*'
-          AND delivery_kind NOT IN ('dm_reply','dm_input')`)
+          AND EXISTS (SELECT 1 FROM bot_im_bindings WHERE id=o.binding_id AND kind='group')`)
       this.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
         WHERE rowid=last_insert_rowid() AND publication_parent IS NOT NULL AND EXISTS
         (SELECT 1 FROM bot_im_outbox post WHERE post.id=bot_im_outbox.publication_parent AND post.reason_code='app_sync_disabled')`)
@@ -756,9 +756,7 @@ export class BotMockChannelStore {
       const binding = this.active(source.bindingId)
       if (!this.owner.imGateway.isPersonalBinding(binding.id))
         throw new BotError("CONFLICT", "个人主会话关联不可用")
-      const project = this.owner.spaceImProject(binding.id, binding.botId)
-      if (project && !project.mainThreadId) throw new BotError("CONFLICT", "项目主会话尚未就绪")
-      return project?.mainThreadId ?? this.owner.getBot(binding.botId).threadId
+      return this.owner.personalThread(binding.id, binding.botId)
     }
     return String(row.thread_id)
   }
@@ -845,6 +843,13 @@ export class BotMockChannelStore {
           messageId: input.messageId,
           senderId: input.senderId
         }
+        if (personal && quoted) {
+          const [original] = this.rows(`SELECT COALESCE(w.parent_thread_id,t.thread_id) AS thread_id FROM bot_im_outbox o
+            JOIN bot_tasks t ON t.id=o.source_task_id LEFT JOIN bot_work_items w ON w.id=t.work_id
+            WHERE o.id=? AND o.binding_id=?`, [quoted.id, binding.id])
+          if (original?.thread_id !== this.thread(source))
+            throw new BotError("CONFLICT", "引用内容来自其他会话，请在原会话中继续。")
+        }
         const quotedWork = quoted?.work_id
           ? this.owner.getWork(binding.botId, String(quoted.work_id))
           : null
@@ -863,6 +868,7 @@ export class BotMockChannelStore {
                 text: String(quoted.text).slice(0, 8000)
               })
             : input.text
+        const origin = { kind: "mock" as const, bindingId: binding.id, eventId: input.eventId }
         const task = this.owner.enqueue(
           {
             botId: binding.botId,
@@ -870,9 +876,13 @@ export class BotMockChannelStore {
             message,
             ...(directWork ? { workId: directWork.id } : {})
           },
-          { kind: "mock", bindingId: binding.id, eventId: input.eventId },
+          personal && !directWork ? this.owner.personalInput(binding.botId, source, origin, input.text) : origin,
           source
         )
+        if (personal && task.origin.groupReplySource) {
+          this.run("UPDATE bot_im_handoffs SET target_task_id=? WHERE id=?", [task.id, task.origin.groupReplySource.desktopMessageId])
+          this.publishDesktopMessage(task, input.text, "app_sync")
+        }
         receipt.taskId = task.id
         this.run(
           "UPDATE bot_mock_events SET task_id=?,receipt_json=? WHERE binding_id=? AND event_id=?",
@@ -899,7 +909,7 @@ export class BotMockChannelStore {
         source.conversationId,
         `app-${task.id}`,
         task.id,
-        APP_GROUP_MESSAGE_PREFIX + text,
+        (task.mockSource?.personal ? DM_GROUP_MESSAGE_PREFIX : APP_GROUP_MESSAGE_PREFIX) + text,
         "pending",
         this.now(),
         kind,
@@ -911,21 +921,19 @@ export class BotMockChannelStore {
     this.changed()
   }
 
-  withdrawAppDmPosts(bindingId?: string): void {
+  withdrawAppDmPosts(bindingId: string): void {
     this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='app_sync_disabled'
-      WHERE state='pending' AND attempts=0 ${bindingId ? "AND o.binding_id=?" : ""} AND EXISTS (
+      WHERE state='pending' AND attempts=0 AND o.binding_id=? AND EXISTS (
         SELECT 1 FROM bot_im_outbox input WHERE input.id='im-input-'||o.source_task_id
         AND input.binding_id=o.binding_id AND input.delivery_kind='dm_input'
-      )`, bindingId ? [bindingId] : [])
+      )`, [bindingId])
   }
 
-  withdrawProgress(channel: "group" | "dm", bindingId?: string): void {
-    // Explicit answers, questions and user-confirmed shares are never optional progress.
+  withdrawDmProgress(bindingId: string): void {
     this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='optional_withdrawn'
-      WHERE state='pending' AND attempts=0 ${bindingId ? "AND o.binding_id=?" : ""}
-      AND ${channel === "group" ? "delivery_kind GLOB 'group_update:*'" : `EXISTS (
+      WHERE state='pending' AND attempts=0 AND o.binding_id=? AND EXISTS (
         SELECT 1 FROM bot_im_outbox parent WHERE parent.id='im-personal-'||o.source_task_id
-        AND parent.delivery_kind='dm_progress' AND parent.binding_id=o.binding_id)`}`, bindingId ? [bindingId] : [])
+        AND parent.delivery_kind='dm_progress' AND parent.binding_id=o.binding_id)`, [bindingId])
   }
 
   withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
@@ -1044,6 +1052,23 @@ export class BotMockChannelStore {
     }
     // Personal work reports once through the existing main-conversation result notification.
     if (source.personal && task.workId && !files?.length) return
+    const copy = this.syncedGroup(task)
+    if (copy) this.enqueueResult(task, owner, copy, state, text, files, dispatchAcknowledged, true)
+    this.enqueueResult(task, owner, source, state, text, files, dispatchAcknowledged, false, receiptIds)
+  }
+
+  private syncedGroup(task: BotTask) {
+    const source = task.origin.groupReplySource
+    if (!task.mockSource?.personal || task.origin.kind !== "mock" || task.workId ||
+        !source?.desktopMessageId || this.withdrawn(source) ||
+        !botChannelPolicy(this.owner.imGateway.publicationMode(source.bindingId)).conversation) return
+    return this.validateSource(source, task.botId, false)
+  }
+
+  private enqueueResult(task: BotTask, owner: string, source: BotMockSource, state: BotTaskState,
+    text: string, files: BotDeliveredFile[] | undefined, dispatchAcknowledged: boolean,
+    synced: boolean, receiptIds?: string[]) {
+    const id = synced ? `im-sync-reply-${task.id}` : `mock-reply-${task.id}`
     const binding = this.get(owner, source.bindingId)
     const output =
       source.personal && task.workId
@@ -1059,9 +1084,9 @@ export class BotMockChannelStore {
       return
     }
     this.enqueue(
-      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+      "INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
       [
-        `mock-reply-${task.id}`,
+        id,
         task.botId,
         source.bindingId,
         source.grantVersion,
@@ -1071,16 +1096,17 @@ export class BotMockChannelStore {
         task.workId ?? null,
         alreadyShared ? "" : output.slice(0, 60000),
         binding.revoked || binding.grantVersion !== source.grantVersion ? "blocked" : "pending",
-        this.now()
+        this.now(),
+        synced ? "sync_reply" : "final"
       ]
     )
     if (this.transport === "im" && !source.personal && !alreadyShared) {
       const mention = this.deliveryMention(selected, task.workId || state === "failed" ? source : undefined)
       if (mention) this.run("UPDATE bot_im_outbox SET mention_refs_json=? WHERE id=? AND state='pending' AND attempts=0",
-        [mention, `mock-reply-${task.id}`])
+        [mention, id])
     }
-    this.freezeFiles(`mock-reply-${task.id}`, files)
-    receiptIds?.push(`mock-reply-${task.id}`)
+    this.freezeFiles(id, files)
+    receiptIds?.push(id)
     this.changed()
   }
   /** A saved message can be shared before the run settles. A plain share covers
@@ -1114,15 +1140,28 @@ export class BotMockChannelStore {
     return false
   }
 
-  private personalPolicy(bindingId: string, project: boolean) {
-    return botChannelPolicy(this.owner.getImNotificationSettings(), "dm",
-      project ? undefined : this.owner.imGateway.personalMode(bindingId))
+  private personalPolicy(bindingId: string) {
+    return botChannelPolicy(this.owner.imGateway.personalMode(bindingId))
+  }
+
+  private ownerTarget(task: BotTask) {
+    const group = task.spaceId ? undefined : task.origin.appGroupBindingId ??
+      (task.mockSource?.desktopMessageId ? task.mockSource.bindingId : undefined)
+    if (task.threadContext?.groupScopeId && !group && !task.spaceId) return
+    let acceptedAt = task.createdAt
+    if (group && task.origin.kind === "work_result") {
+      const [execution] = this.rows("SELECT created_at FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?",
+        [task.origin.executionTaskId, task.botId, task.origin.workId])
+      if (!execution) return
+      acceptedAt = Math.min(acceptedAt, Number(execution.created_at))
+    }
+    return this.owner.imGateway.personalBinding(task.botId, acceptedAt, task.spaceId, group)
   }
 
   /** Text and files may mirror only an input admitted to this same grant. Never backfill on enable. */
   private personalAppTarget(task: BotTask, input = false) {
-    const route = this.owner.imGateway.personalBinding(task.botId, task.createdAt, task.spaceId)
-    if (!route || !this.personalPolicy(route.id, !!task.spaceId).conversation) return
+    const route = this.ownerTarget(task)
+    if (!route || !this.personalPolicy(route.id).conversation) return
     if (!input && !this.rows(
       "SELECT 1 FROM bot_im_outbox WHERE id=? AND binding_id=? AND grant_version=? AND delivery_kind='dm_input' AND state!='blocked'",
       [`im-input-${task.id}`, route.id, route.binding.version]
@@ -1156,24 +1195,26 @@ export class BotMockChannelStore {
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     const mainThread = this.owner.getBot(task.botId).threadId
     const appChat = task.origin.kind === "user" && !task.workId
-    const projectChat = appChat && !!task.spaceId
+    const scopedChat = appChat && !!(task.spaceId || task.threadContext?.groupScopeId)
+    const scopedReport = task.origin.kind === "work_result" && task.origin.appGroupBindingId &&
+      !task.origin.groupReplySource && task.threadContext?.mode === "independent"
     if (
       this.transport !== "im" ||
-      (task.mockSource && !(projectChat && task.mockSource.desktopMessageId)) ||
-      task.origin.appGroupBindingId || task.origin.groupReplySource || task.threadContext?.groupScopeId ||
+      (task.mockSource && !(scopedChat && task.mockSource.desktopMessageId)) ||
+      (!scopedChat && !scopedReport && (task.origin.appGroupBindingId || task.origin.groupReplySource || task.threadContext?.groupScopeId)) ||
       (task.workId
         ? !files?.length ||
           !work ||
           Boolean(work.source) ||
           work.parentThreadId !== mainThread ||
           (work.conversation && work.conversation.state !== "bound")
-        : !projectChat && task.threadId !== mainThread) ||
+        : !scopedChat && !scopedReport && task.threadId !== mainThread) ||
       this.rows("SELECT injected_into FROM bot_tasks WHERE id=?", [task.id])[0]?.injected_into ||
       !text.trim()
     )
       return
     const route = appChat ? this.personalAppTarget(task)
-      : this.owner.imGateway.personalBinding(task.botId, task.createdAt, task.spaceId)
+      : this.ownerTarget(task)
     if (!route) return
     const binding = this.get(task.botId, route.id)
     if (binding.revoked || binding.kind !== "dm") return
@@ -1189,7 +1230,7 @@ export class BotMockChannelStore {
       )
       progress = !requestedHere.length
     }
-    if (progress && !this.personalPolicy(binding.id, !!task.spaceId).progress) return
+    if (progress && !this.personalPolicy(binding.id).progress) return
     const convo = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [
       binding.id
     ])[0]
@@ -1208,7 +1249,7 @@ export class BotMockChannelStore {
         task.workId ? "" : text.trim().slice(0, 60000),
         "pending",
         this.now(),
-        progress ? "dm_progress" : task.mockSource?.desktopMessageId ? "dm_reply" : "final"
+        progress ? "dm_progress" : task.mockSource?.desktopMessageId || task.origin.groupReplySource ? "dm_reply" : "final"
       ]
     )
     // A resumed review may refer to the same retained result. Reuse its exact
@@ -1243,12 +1284,19 @@ export class BotMockChannelStore {
     this.changed()
   }
   /** Use the same source/realm and personal-link rules for files and browser notices. */
-  private deliveryTarget(task: BotTask, groupOnly = false) {
+  private ownerDeliveryTarget(task: BotTask) {
+    const route = this.personalAppTarget(task)
+    if (!route) return
+    const [convo] = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [route.id])
+    if (!convo) return
+    return { bindingId: route.id, conversationId: String(convo.id), messageId: `app-${task.id}`,
+      version: route.binding.version, state: "pending" as const }
+  }
+  private deliveryTarget(task: BotTask, groupOnly = false, proof = task.mockSource ?? task.origin.groupReplySource) {
     if (task.origin.kind === "bot" && (task.origin.expectsReply || task.origin.upstreamTaskId)) return
     const work = task.workId ? this.owner.workForThread(task.botId, task.threadId) : null
     let bindingId: string, conversationId: string, messageId: string, version: number
     let state: "pending" | "blocked" = "pending"
-    const proof = task.mockSource ?? task.origin.groupReplySource
     if (this.withdrawn(proof)) return
     if (proof?.transport === "im") {
       const owner = this.continuationOwner(task)
@@ -1260,6 +1308,8 @@ export class BotMockChannelStore {
       conversationId = source.conversationId
       messageId = source.messageId ?? `app-${task.id}`
       version = source.grantVersion
+    } else if (!groupOnly && task.origin.kind === "user" && !task.workId && task.threadContext?.groupScopeId) {
+      return this.ownerDeliveryTarget(task)
     } else {
       if (
         groupOnly || task.mockSource || task.origin.appGroupBindingId || task.threadContext?.groupScopeId ||
@@ -1425,7 +1475,7 @@ export class BotMockChannelStore {
     if (this.transport !== "im" || !task.workId || task.spaceId || proof?.personal || proof?.transport !== "im" ||
         !this.groupReplyAllowed(task)) throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
     const mode = this.owner.imGateway.publicationMode(proof.bindingId)
-    if (!botChannelPolicy(this.owner.getImNotificationSettings(), "group", mode).progress ||
+    if (!botChannelPolicy(mode).progress ||
         (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId))) return
     const key = createHash("sha256").update(JSON.stringify([proof.bindingId,proof.grantVersion,task.workId,
       proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId,change.kind,change.fact.trim()])).digest("hex")
@@ -1649,43 +1699,58 @@ ${help.instruction.slice(0, 500)}
       throw new BotError("INVALID_INPUT", "交付附件记录无效")
     const target = this.deliveryTarget(task)
     if (!target) return
+    if (callId === "desktop-input" && files.some(file => file.size > BOT_IM_FILE_MAX_BYTES))
+      throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发送。")
+    return this.transaction(() => {
+      this.enqueueFiles(task, callId, files, startIndex, target, receiptIds)
+      const group = this.syncedGroup(task)
+      if (group) {
+        const secondary = this.deliveryTarget(task, true, group)
+        if (secondary) this.enqueueFiles(task, callId, files, startIndex, secondary, undefined, true)
+      } else if (!task.workId && task.origin.kind === "user" && this.get(task.botId, target.bindingId).kind === "group") {
+        const dm = this.ownerDeliveryTarget(task)
+        if (dm) this.enqueueFiles(task, callId, files, startIndex, dm, undefined, true)
+      }
+      return target.state
+    })
+  }
+  private enqueueFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex: number,
+    target: NonNullable<ReturnType<BotMockChannelStore["deliveryTarget"]>>, receiptIds?: string[], secondary = false) {
     const { bindingId, conversationId, messageId, version } = target
     const callKey = createHash("sha256").update(callId).digest("hex")
-    this.transaction(() => {
-      files.forEach((file, offset) => {
-        const index = startIndex + offset
-        const id = `im-file-${createHash("sha256").update(`${task.id}:${callId}:${index}`).digest("hex")}`
-        receiptIds?.push(id)
-        const json = JSON.stringify({ kind: "bot-file-delivery", files: [file] })
-        const old = this.rows("SELECT files_json FROM bot_mock_outbox WHERE id=?", [id])[0]
-        if (old && old.files_json !== json)
-          throw new BotError("CONFLICT", "附件交付标识已用于其他内容")
-        this.enqueue(
-          `INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,files_json,file_delivery_id,call_key,thread_id)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            id,
-            task.botId,
-            bindingId,
-            version,
-            conversationId,
-            messageId,
-            task.id,
-            task.workId ?? null,
-            "",
-            target.state,
-            this.now(),
-            `file:${callKey}:${index}`,
-            json,
-            `${id}:file:0`,
-            callKey,
-            task.threadId
-          ]
-        )
-      })
-      this.changed()
+    const suffix = secondary ? ":" + bindingId : ""
+    files.forEach((file, offset) => {
+      const index = startIndex + offset
+      const id = `im-file-${createHash("sha256").update(`${task.id}:${callId}:${index}${suffix}`).digest("hex")}`
+      receiptIds?.push(id)
+      const json = JSON.stringify({ kind: "bot-file-delivery", files: [file] })
+      const old = this.rows("SELECT files_json FROM bot_mock_outbox WHERE id=?", [id])[0]
+      if (old && old.files_json !== json)
+        throw new BotError("CONFLICT", "附件交付标识已用于其他内容")
+      this.enqueue(
+        `INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,files_json,file_delivery_id,call_key,thread_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        [
+          id,
+          task.botId,
+          bindingId,
+          version,
+          conversationId,
+          messageId,
+          task.id,
+          task.workId ?? null,
+          "",
+          target.state,
+          this.now(),
+          `file:${callKey}:${index}${suffix}`,
+          json,
+          `${id}:file:0`,
+          callKey,
+          task.threadId
+        ]
+      )
     })
-    return target.state
+    this.changed()
   }
   // A card and its library entry refer to the same retained version. A changed
   // file or a new binding is a different publication, even with the same name.
@@ -2053,22 +2118,40 @@ ${help.instruction.slice(0, 500)}
   private optionalDeliveryAllowed(row: Record<string, unknown>): boolean {
     const kind = String(row.delivery_kind)
     const bindingId = String(row.binding_id)
-    if (kind === "app_sync") return this.owner.imGateway.publicationMode(bindingId) === "sync_conversation"
+    if (kind === "app_sync" || kind === "sync_reply") return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).conversation
     if (kind.startsWith("group_update:"))
-      return botChannelPolicy(this.owner.getImNotificationSettings(), "group",
-        this.owner.imGateway.publicationMode(bindingId)).progress
+      return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).progress
     if (row.channel_kind !== "dm") return true
     const source = String(row.source_task_id)
-    const related = this.rows(`SELECT o.delivery_kind,o.state,o.bot_id,o.created_at,t.space_id
+    const related = this.rows(`SELECT o.delivery_kind,o.state,o.bot_id,o.created_at,t.space_id,
+      CASE WHEN t.space_id IS NULL THEN COALESCE(json_extract(t.origin_json,'$.appGroupBindingId'),
+        json_extract(t.mock_source_json,'$.bindingId')) END AS group_id
       FROM bot_im_outbox o LEFT JOIN bot_tasks t ON t.id=o.source_task_id
       WHERE o.id IN (?,?) AND o.binding_id=? AND o.grant_version=? AND o.delivery_kind IN ('dm_input','dm_progress')`,
       [`im-input-${source}`, `im-personal-${source}`, bindingId, row.grant_version])[0]
-    if (!related) return true
+    if (!related) {
+      // A same-Bot move retains the remote DM grant. Do not deliver late
+      // personal answers or tool files from the previously selected chat.
+      // A peer or scheduled continuation runs as a different Bot. The
+      // original ingress, not the executor, identifies the DM owner.
+      const [owner] = this.rows(`SELECT COALESCE(c.owner_bot_id,t.bot_id) AS bot_id,
+          COALESCE(root.created_at,t.created_at) AS created_at,COALESCE(root.space_id,t.space_id) AS space_id,
+          json_extract(COALESCE(root.origin_json,t.origin_json),'$.appGroupBindingId') AS group_id
+        FROM bot_tasks t LEFT JOIN bot_im_continuations c ON c.task_id=t.id AND c.thread_id=t.thread_id
+        LEFT JOIN bot_im_ingress e ON e.id=json_extract(t.mock_source_json,'$.eventId') AND e.binding_id=?
+        LEFT JOIN bot_tasks root ON root.id=e.task_id AND root.bot_id=COALESCE(c.owner_bot_id,t.bot_id)
+        WHERE t.id=? AND json_extract(t.mock_source_json,'$.personal')=1
+          AND json_extract(t.mock_source_json,'$.bindingId')=?`, [bindingId, source, bindingId])
+      return !owner || this.owner.imGateway.personalBinding(String(owner.bot_id), Number(owner.created_at),
+        owner.space_id == null ? undefined : String(owner.space_id),
+        owner.group_id == null ? undefined : String(owner.group_id))?.id === bindingId
+    }
     if (related.state === "blocked") return false
     const spaceId = related.space_id == null ? undefined : String(related.space_id)
-    const route = this.owner.imGateway.personalBinding(String(related.bot_id), Number(related.created_at), spaceId)
+    const route = this.owner.imGateway.personalBinding(String(related.bot_id), Number(related.created_at), spaceId,
+      related.group_id == null ? undefined : String(related.group_id))
     if (route?.id !== bindingId) return false
-    const policy = this.personalPolicy(bindingId, !!spaceId)
+    const policy = this.personalPolicy(bindingId)
     return related.delivery_kind === "dm_input" ? policy.conversation : policy.progress
   }
   mayDeliver(id: string, stage: "start" | "continuation" = "start"): boolean {

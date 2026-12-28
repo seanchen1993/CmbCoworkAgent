@@ -1,8 +1,8 @@
 import type { BotDefinition, BotSnapshot } from "../../../shared/bots/contracts"
 import type { BotImConversation } from "../../../shared/bots/im-channel"
 import type { BotProjectConfig } from "../../../shared/bots/work"
-import { botChannelPolicy, botSyncPreset, type BotChannelKind } from "../../../shared/bots/channel-policy"
-import { syncLabels } from "./bot-group-publication"
+import { botChannelPolicy, type BotChannelKind } from "../../../shared/bots/channel-policy"
+import { publicationModeLabels } from "./bot-group-publication"
 
 export interface MessageChannel {
   kind: BotChannelKind
@@ -20,10 +20,9 @@ export type BotChannelHint = { label: string; compact?: string; onOpen(): void }
 /** Display the same accepted bindings and publication policies used by the composer.
  * A Bot can serve many separate chats. Only the current thread can mirror this input. */
 export function botMessageChannels(
-  bot: BotDefinition, snapshot: Pick<BotSnapshot, "imConversations" | "personalIm" | "imSync" | "syncAppChatToGroup">,
+  bot: BotDefinition, snapshot: Pick<BotSnapshot, "imConversations" | "personalIm" | "imAttention">,
   project?: BotProjectConfig
 ) {
-  const sync = snapshot.imSync
   const active = snapshot.imConversations?.filter(c => c.botId === bot.id && c.state === "active" &&
     (project ? c.spaceProjectId === project.projectId : !c.spaceProjectId)) ?? []
   const groupLink = project?.imChannels?.find(link => link.channelType === "group" && link.state === "active")
@@ -33,20 +32,20 @@ export function botMessageChannels(
   const current = project
     ? active.find(c => c.id === groupLink?.bindingId && c.threadId === project.mainThreadId)
     : linkedMain ? active.find(c => c.contextMode === "connect_current" && c.threadId === bot.threadId) : undefined
-  const personal = !project && !linkedMain && !legacy
-    ? snapshot.personalIm?.find(item => item.botId === bot.id && !item.projectId) : undefined
-  const dmPolicy = sync && botChannelPolicy(sync, "dm", personal?.publicationMode)
+  const personal = !linkedMain && !legacy ? snapshot.personalIm?.find(item =>
+    item.botId === bot.id && !item.dmGroup && item.projectId === project?.projectId &&
+    (!project || (dmLink && item.bindingId === dmLink.externalBindingId))) : undefined
+  const dmMode = personal?.publicationMode ?? dmLink?.publicationMode
   const dm: MessageChannel | undefined = dmLink || personal ? {
     kind: "dm", name: "招乎私聊", connected: !!(dmLink ?? personal)?.connected,
-    bindingId: dmLink?.externalBindingId ?? personal?.bindingId, version: personal?.bindingVersion,
-    mode: dmPolicy ? syncLabels[botSyncPreset(dmPolicy)] : "同步方式待确认"
+    bindingId: dmLink?.externalBindingId ?? personal?.bindingId, version: personal?.bindingVersion ?? dmLink?.bindingVersion,
+    mode: dmMode ? publicationModeLabels[dmMode] : "同步方式待确认"
   } : undefined
   const describeGroup = (conversation?: BotImConversation): MessageChannel => {
-    const mode = project ? undefined : conversation?.publicationMode ?? "key_updates"
-    const label = sync ? botSyncPreset(botChannelPolicy(sync, "group", mode)) : mode
+    const mode = conversation?.publicationMode ?? groupLink?.publicationMode
     return {
       kind: "group", name: groupLink?.label || conversation?.title || "招乎群",
-      connected: !!(groupLink ?? conversation)?.connected, mode: label ? syncLabels[label] : "同步方式待确认",
+      connected: !!(groupLink ?? conversation)?.connected, mode: mode ? publicationModeLabels[mode] : "同步方式待确认",
       bindingId: groupLink?.externalBindingId ?? conversation?.bindingId, version: conversation?.bindingVersion,
       conversation
     }
@@ -56,14 +55,14 @@ export function botMessageChannels(
     (!c.contextMode || c.contextMode === "independent")).map(describeGroup)
   const summary = ["App", dm && "招乎私聊", group && "招乎群",
     independent.length && `${independent.length} 个独立招乎群`].filter(Boolean).join(" · ")
-  const toGroup = !!group && (project ? !!snapshot.syncAppChatToGroup : current?.publicationMode === "sync_conversation")
-  const toDm = !!dm && !!dmPolicy?.conversation
+  const toGroup = !!group && botChannelPolicy(current?.publicationMode ?? groupLink?.publicationMode).conversation
+  const toDm = !!dm && botChannelPolicy(dmMode).conversation
   const destinations = [toDm && "本人私聊", toGroup && group?.name].filter(Boolean).join("及")
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
-  const unknownDm = !!dm && !dmPolicy
+  const unknownDm = !!dm && !dmMode
   const label = unavailable || unknownDm ? "查看消息渠道"
     : destinations ? "同步至" + destinations : "在 App 讨论"
   const compact = !unavailable && !unknownDm && toGroup ? toDm ? "私聊及招乎群" : "同步至招乎群" : undefined
   return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable, unknownDm,
-    attention: project && dm && group && sync ? sync.attention : undefined }
+    attention: project && dm && group ? snapshot.imAttention : undefined }
 }

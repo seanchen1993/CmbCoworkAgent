@@ -941,7 +941,14 @@ async function main() {
     })
     const before = await page.evaluate(() => {
       const f = Reflect.get(window, "fixture")
-      f.personalIm = [{ botId: "bot", connected: true, bindingId: "owner-dm", bindingVersion: 3 }]
+      f.personalIm = [{ botId: "bot", connected: true, bindingId: "owner-dm", bindingVersion: 3, publicationMode: "sync_conversation" }]
+      f.groups[0].publicationMode = "conversation_only"
+      f.groups[1].publicationMode = "key_updates"
+      ;(window as any).api.bots.im.setPublicationMode = async (botId: string, id: string, mode: string) => {
+        const group = f.groups.find((g: any) => g.botId === botId && g.id === id)
+        group.publicationMode = mode
+        f.bump()
+      }
       f.bump()
       return f.bindingListReads
     })
@@ -951,6 +958,28 @@ async function main() {
     await channels.getByText("同步工作交流", { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").bindingListReads), before)
     await channels.screenshot({ path: join(artifacts, "bot-message-channels.png"), animations: "disabled" })
+    const selectedGroup = channels.locator(".bot-channel-row").filter({ hasText: "产品协作群" })
+    await selectedGroup.getByText("仅同步对话", {exact:true}).waitFor()
+    const editChannel = async () => {
+      await selectedGroup.getByRole("button", { name: "管理产品协作群" }).click()
+      await page.getByRole("menuitem", { name: "群设置与同步方式" }).click()
+    }
+    const backToChannels = async () => {
+      await page.keyboard.press("Escape")
+      await privateDetails.getByRole("button", { name: "消息渠道", exact: true }).click()
+    }
+    await editChannel()
+    await page.getByText(/当前为「仅同步对话」/).waitFor()
+    assert.equal(await page.getByRole("radio", { checked: true }).count(), 0)
+    await page.getByRole("radio", { name: "关键更新", exact: true }).check()
+    await backToChannels()
+    await selectedGroup.getByText("关键更新", {exact:true}).waitFor()
+    await channels.screenshot({ path: join(artifacts, "bot-channel-after.png"), animations: "disabled" })
+    await editChannel()
+    await page.getByRole("radio", { name: "关键更新", checked:true }).waitFor()
+    await page.getByRole("dialog").screenshot({ path: join(artifacts, "bot-channel-checked.png"), animations: "disabled" })
+    await backToChannels()
+    await page.evaluate(() => { delete (window as any).api.bots.im.setPublicationMode })
     await channels.getByRole("button", { name: "管理招乎私聊" }).click()
     await page.getByRole("menuitem", { name: "同步方式" }).click()
     await page.getByRole("radio", { name: /^手动汇报/ }).check()

@@ -1,36 +1,19 @@
-import type { BotGroupPublicationMode, BotImNotificationSettings } from "./im-channel"
+import type { BotChannelMode } from "./im-channel"
 
 export type BotChannelKind = "group" | "dm"
-export type BotSyncSettings = Pick<BotImNotificationSettings, "appChat" | "taskProgress" | "attention">
 
-/** Only optional publications use these switches. Direct responses keep their verified source. */
-export function botChannelPolicy(
-  defaults: BotSyncSettings,
-  channel: BotChannelKind,
-  mode?: BotGroupPublicationMode
-) {
-  return applyBotSyncMode(
-    { conversation: defaults.appChat[channel], progress: defaults.taskProgress[channel] },
-    channel, mode
-  )
+export function botChannelMode(kind: BotChannelKind, saved: unknown): BotChannelMode {
+  if (saved == null) return kind === "dm" ? "sync_conversation" : "key_updates"
+  if (saved === "sync_conversation" || saved === "key_updates" || saved === "conversation_only") return saved
+  return "manual"
 }
 
-export function applyBotSyncMode(
-  defaults: { conversation: boolean; progress: boolean },
-  channel: BotChannelKind,
-  mode?: BotGroupPublicationMode | null
-) {
-  if (!mode) return defaults
-  // A dedicated group has its own composer. A personal override can only narrow global consent.
+/** Applies only to optional publications. Direct answers retain their original grant. */
+export function botChannelPolicy(mode?: BotChannelMode) {
   return {
-    conversation: mode === "sync_conversation" && (channel === "group" || defaults.conversation),
-    progress: mode !== "manual" && defaults.progress
+    conversation: mode === "sync_conversation" || mode === "conversation_only",
+    progress: mode === "sync_conversation" || mode === "key_updates"
   }
-}
-
-export function botSyncPreset(policy: ReturnType<typeof botChannelPolicy>): BotGroupPublicationMode | "custom" {
-  if (policy.conversation) return policy.progress ? "sync_conversation" : "custom"
-  return policy.progress ? "key_updates" : "manual"
 }
 
 /** A missing original DM never gives permission to fall back to the project group. */

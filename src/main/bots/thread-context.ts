@@ -431,7 +431,7 @@ export class BotThreadContexts {
   /** A restored connection has a new live grant, while the snapshot belongs to its original scope. */
   groupBackground(task: BotTask, parentThreadId = task.threadId): BotGroupBusinessContext | undefined {
     const scopeId = task.threadContext?.groupScopeId
-    const proof = task.mockSource ?? task.origin.groupReplySource
+    const proof = task.mockSource?.personal ? task.origin.groupReplySource : task.mockSource ?? task.origin.groupReplySource
     if (task.spaceId || !scopeId || (proof && (proof.transport !== "im" || proof.personal))) return
     const bindingId = proof?.bindingId ?? task.origin.appGroupBindingId
     const version = proof?.grantVersion ?? task.origin.appGroupGrantVersion

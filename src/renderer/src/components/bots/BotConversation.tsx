@@ -1,3 +1,4 @@
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
 import { botWorkTitle } from "../../../../shared/message-title"
 import { WorkReferenceChip } from "./BotWorkReference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
@@ -117,7 +118,7 @@ export function BotConversation({
   const imComposer: ImComposerTarget | undefined = directGroup && destination && !bot.archived && !bot.deleting
     ? {
         conversation: destination,
-        intent: ordinaryGroup ? destination.publicationMode === "sync_conversation" ? "sync" : "app" : "group"
+        intent: ordinaryGroup ? botChannelPolicy(destination.publicationMode).conversation ? "sync" : "app" : "group"
       }
     : undefined
   const sendMessage = useCallback<BotClient["send"]>(async input => {
@@ -710,7 +711,7 @@ export function BotConversation({
   return (
     <>
       {ordinaryGroup && destination && <BotGroupPublicationNotice key={destination.id} client={client} group={destination} />}
-      {!projectId && !work && <BotContextBanner bot={bot} sync={!channelHint && destination?.publicationMode === "sync_conversation"} />}
+      {!projectId && !work && <BotContextBanner bot={bot} sync={!channelHint && botChannelPolicy(destination?.publicationMode).conversation} />}
       {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
       {skillTarget && (projectConversation
         ? <ProjectBotSkillTargetDialog key={skillDraft?.draft.id} {...skillTarget} client={client} botId={bot.id}
