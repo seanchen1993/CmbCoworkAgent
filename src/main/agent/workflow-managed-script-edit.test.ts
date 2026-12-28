@@ -156,6 +156,27 @@ describe("managed workflow script edits", () => {
     }
   })
 
+  it("preserves a managed script modified in place after the editor read it", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wf-in-place-"))
+    temporaryRoots.push(root)
+    const workspace = join(root, "workspace")
+    const managedDir = join(root, "app-data", "workflows")
+    const file = join(managedDir, "wf_abcdef.workflow.js")
+    await Promise.all([mkdir(workspace), mkdir(managedDir, { recursive: true })])
+    await writeFile(file, "const value = 1")
+    const sandbox = new LocalSandbox({
+      rootDir: workspace, windowsSandbox: "none", workflowScriptsDir: managedDir
+    })
+    const target = sandbox as unknown as LocalSandboxInternals
+    const write = target.writeStableFileHandleEncoded.bind(sandbox)
+    vi.spyOn(target, "writeStableFileHandleEncoded").mockImplementationOnce(async (...args) => {
+      await writeFile(file, "const value = 123")
+      await write(...args)
+    })
+    expect((await sandbox.edit(file, "1", "2")).error).toContain("modified externally")
+    expect(await readFile(file, "utf8")).toBe("const value = 123")
+  })
+
   it("rejects a managed script that is already hard-linked to another file", async () => {
     const root = await mkdtemp(join(tmpdir(), "cmb-workflow-script-hardlink-"))
     temporaryRoots.push(root)

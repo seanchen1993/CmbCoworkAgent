@@ -1,4 +1,8 @@
 import type {
+  KnowledgeBaseListItem,
+  KnowledgeBaseType
+} from "../../../../shared/knowledge-base-types"
+import type {
   HarnessDeployUnitSearchItem,
   HarnessPipelineLabelItem,
   HarnessPipelineQueryItem
@@ -260,4 +264,15 @@ export function generateKnowledgeDialogContent(
   })
 
   return content
+}
+
+export function isSelectableKnowledgeBase(
+  item: KnowledgeBaseListItem,
+  knowledgeType: KnowledgeBaseType
+): boolean {
+  return (
+    item.visibility === "visible" &&
+    item.knowledgeType === knowledgeType &&
+    item.workspaces.some((entry) => entry.role === "read" && entry.localValid)
+  )
 }

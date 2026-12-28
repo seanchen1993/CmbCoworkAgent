@@ -138,7 +138,7 @@ const projectFields: Field[] = [
   ["featureNames", "关联特性名称"]
 ]
 const projectDateFields: Field[] = [
-  ["approved", "项目最早特性审批完成日期"],
+  ["received", "项目最早收到特性时间"],
   ["created", "立项日期"],
   ["st", "首次ST发起日期"],
   ["uat", "首次UAT发起日期"],
@@ -159,7 +159,7 @@ const featureFields: Field[] = [
   ["throughputSmart", "对每人月上线特性数分子贡献（智能化项目）"],
   ["throughputRegular", "对每人月上线特性数分子贡献（常规项目）"],
   ["featureMode", "应用研发智能化特性占比分类（按全部关联项目判断）"],
-  ["approved", "特性审批完成日期"]
+  ["received", "该特性在关联项目中的最早接收时间"]
 ]
 const codeFields: Field[] = [
   ["level", "统计层级"],
@@ -199,17 +199,17 @@ const operands: Record<ProjectMetricValueKey, Operand> = {
     denominatorName: "开发报工小时合计"
   },
   avgApprovalDevelopmentDays: {
-    detailNames: ["特性审批完成到开发完成耗时"],
+    detailNames: ["收到特性到开发完成耗时"],
     column: "approvalDevelopment",
     sample: "approvalDevelopment",
-    numeratorName: "审批至开发完成耗时合计",
+    numeratorName: "收到特性到开发完成耗时合计",
     denominatorName: "有效项目数"
   },
   avgApprovalCreationDays: {
-    detailNames: ["特性审批完成到立项完成耗时"],
+    detailNames: ["收到特性到立项完成耗时"],
     column: "approvalCreation",
     sample: "approvalCreation",
-    numeratorName: "审批至立项完成耗时合计",
+    numeratorName: "收到特性到立项完成耗时合计",
     denominatorName: "有效项目数"
   },
   avgBugCount: {
@@ -256,10 +256,10 @@ const operands: Record<ProjectMetricValueKey, Operand> = {
     denominatorName: "有效项目数"
   },
   avgDeliveryDays: {
-    detailNames: ["特性审批至首次上线耗时"],
+    detailNames: ["收到特性到首次上线耗时"],
     column: "delivery",
     sample: "delivery",
-    numeratorName: "审批至上线耗时合计",
+    numeratorName: "收到特性到首次上线耗时合计",
     denominatorName: "有效项目数"
   },
   avgInputTokens: {
@@ -383,12 +383,17 @@ export function projectMetricIndicatorSheets(
         ]
       : []),
     ["项目阶段", filters.phaseStatuses?.join("、") || "全部"],
+    ...(filters.featureTypes?.length ? [["特性类型", filters.featureTypes.join("、")]] : []),
     ["功能点区间", `${filters.functionPointMin ?? "不限"}～${filters.functionPointMax ?? "不限"}`],
     ["智能化项目插件", filters.adapterName || "全部"],
-    [
-      "智能化项目累计Token区间",
-      `${filters.tokenConsumptionMin ?? "不限"}～${filters.tokenConsumptionMax ?? "不限"}`
-    ],
+    ...(filters.tokenConsumptionMin != null || filters.tokenConsumptionMax != null
+      ? [
+          [
+            "智能化项目累计Token区间",
+            `${filters.tokenConsumptionMin ?? "不限"}～${filters.tokenConsumptionMax ?? "不限"}`
+          ]
+        ]
+      : []),
     ["项目数据保留起点", "2026-06-01 00:00:00"],
     ["导出时间（GMT+8）", data.exportedAt]
   ]
@@ -418,13 +423,17 @@ export function projectMetricIndicatorSheets(
       ["分位数依据", "对同一组织和项目类型的有效项目值取分位数。项目比率使用本表的逐项目比率。"]
     ]
   )
-  const featureTable = makeTable("特性依据", [
-    ...featureFields,
-    ...(scoped ? [["group", "统计组"] as Field] : [])
-  ], [
-    ...metadata,
-    ["说明", "同一统计组织内特性去重计数，报工在项目依据累加。智能化分类依据全部关联项目。"]
-  ])
+  const featureTable = makeTable(
+    "特性依据",
+    [...featureFields, ...(scoped ? [["group", "统计组"] as Field] : [])],
+    [
+      ...metadata,
+      [
+        "说明",
+        "同一统计组织内特性去重计数，报工在项目依据累加。智能化分类依据全部关联项目。同一特性在同一项目涉及多个实施组时，展示最早接收时间。"
+      ]
+    ]
+  )
   const codeTable = makeTable("代码入库依据", [
     ...codeFields,
     ...(scoped ? [["group", "代码统计组"] as Field] : [])
@@ -460,7 +469,7 @@ export function projectMetricIndicatorSheets(
       featureNames:
         p.features.map((f) => `${f.featureCode} ${f.featureName ?? "名称未同步"}`).join("\n") ||
         "—",
-      approved: date(p.approvedDate),
+      received: date(p.receiveFeatureTime),
       created: date(p.createDate),
       st: date(p.firstStStartDate),
       uat: date(p.firstUatStartDate),
@@ -535,9 +544,10 @@ export function projectMetricIndicatorSheets(
   const firstFeatureRows = new Map<string, number>()
   for (const scope of scopes) {
     for (const feature of data.evidence.features) {
-      const associated = feature.projectCodes
-        .map((code) => byProject.get(code))
-        .filter((p): p is ProjectMetricProjectEvidence => Boolean(p))
+      const associated = feature.projects.flatMap(({ prjCode, receiveFeatureTime }) => {
+        const entry = byProject.get(prjCode)
+        return entry ? [{ ...entry, receiveFeatureTime }] : []
+      })
       if (scope.room !== null && !associated.some((p) => belongs(p, scope))) continue
       const candidates = associated.filter(
         (p) => belongs(p, scope) && evaluated.get(p.project.prjCode)?.candidate
@@ -567,7 +577,7 @@ export function projectMetricIndicatorSheets(
           group: scope.group ?? "",
           feature: feature.featureCode,
           name: text(feature.featureName),
-          approved: date(feature.approvedDate),
+          received: date(entry.receiveFeatureTime),
           project: projectReference(p.prjCode),
           projectName: text(p.prjName),
           team: text(p.teamName),
@@ -576,7 +586,7 @@ export function projectMetricIndicatorSheets(
             ? intelligent
               ? "智能化"
               : "常规"
-            : "仅审批参考",
+            : "仅特性关联参考",
           coverageTotal: counted ? 1 : "—",
           coverageSmart: counted ? Number(intelligent) : "—",
           throughputSmart: smartThroughput?.project.prjCode === p.prjCode ? 1 : "—",

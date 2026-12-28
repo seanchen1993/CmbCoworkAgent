@@ -1,4 +1,5 @@
 import React from "react"
+import { reportWindowFault } from "../../lib/window-health"
 import { AlertCircle } from "lucide-react"
 
 /**
@@ -16,18 +17,21 @@ import { AlertCircle } from "lucide-react"
  */
 
 function describeError(error: unknown): string {
-  if (error instanceof Error && error.message) return error.message
-  if (typeof error === "string" && error) return error
-  if (error == null) return "Unknown error"
   try {
-    return JSON.stringify(error) ?? String(error)
+    if (error instanceof Error) {
+      if (typeof error.message === "string" && error.message) return error.message
+    }
+    if (typeof error === "string" && error) return error
+    if (error != null) return JSON.stringify(error) ?? String(error)
   } catch {
-    return String(error)
+    // A thrown proxy or getter must not break the fallback itself.
   }
+  return "Unknown error"
 }
 
 interface Props {
   children: React.ReactNode
+  fallbackHidden?: boolean
 }
 
 interface State {
@@ -43,17 +47,9 @@ export class AppErrorBoundary extends React.Component<Props, State> {
   }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    const stack = info.componentStack ?? null
-    this.setState({ componentStack: stack })
-    // Goes through console so the main process picks it up on console-message
-    // and writes it to renderer.log — the boundary must not need its own IPC
-    // channel to be useful in a packaged build.
-    console.error(
-      "[AppErrorBoundary] The renderer tree failed to render:",
-      error instanceof Error ? (error.stack ?? error.message) : describeError(error),
-      "\nComponent stack:",
-      stack ?? "unavailable"
-    )
+    reportWindowFault("react", error)
+    // Keep details in the local fallback only. Never log a second raw copy.
+    this.setState({ componentStack: info.componentStack ?? null })
   }
 
   private handleReload = (): void => {
@@ -62,6 +58,7 @@ export class AppErrorBoundary extends React.Component<Props, State> {
 
   render(): React.ReactNode {
     if (this.state.errorMessage === null) return this.props.children
+    if (this.props.fallbackHidden) return null
     return (
       <div role="alert" className="flex h-screen w-screen items-center justify-center bg-background p-8">
         <div className="max-w-2xl space-y-4">

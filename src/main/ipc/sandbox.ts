@@ -689,11 +689,22 @@ export function registerSandboxHandlers(ipcMain: IpcMain): void {
     notifyChanged()
   })
 
-  ipcMain.handle("sandbox:getPendingApprovals", async (_event, threadId: string): Promise<ApprovalRequest[]> => {
+  ipcMain.handle("sandbox:getPendingApprovals", async (event, threadId: string): Promise<ApprovalRequest[]> => {
     if (typeof threadId !== "string" || !threadId.trim()) return []
+    const recipient = approvalDecisionBroker.getDesktopRecipient()
+    if (!recipient || event.sender !== recipient || event.senderFrame !== event.sender.mainFrame) return []
     return Array.from(pendingApprovals.values())
-      .filter((pending) => pending.threadId === threadId)
-      .map((pending) => pending.request)
+      .filter((pending) => {
+        if (pending.threadId !== threadId) return false
+        const owner = approvalDecisionBroker.get(pending.request.id)?.desktopOwnerId
+        return owner === undefined || owner === recipient.id
+      })
+      .map((pending) => {
+        // Bind a deferred request to its first trusted recipient. Never replace
+        // an existing push owner just because a different window asks for it.
+        if (!pending.targetWebContentsIds.length) pending.targetWebContentsIds.push(recipient.id)
+        return pending.request
+      })
   })
 
   ipcMain.handle("sandbox:checkElevatedSetup", async (): Promise<{ setupComplete: boolean }> => {

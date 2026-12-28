@@ -1,5 +1,22 @@
 import type { MessageBoxOptions } from "electron"
 
+// The renderer can disappear between checking the window and sending IPC.
+// A timeout must show the native prompt even if dismissal itself fails.
+export function deliverClosePrompt(
+  type: "open" | "dismiss",
+  send: () => void,
+  fallback: () => void
+): void {
+  try {
+    send()
+  } catch {
+    console.warn("[Main] Close prompt delivery failed", type)
+    fallback()
+    return
+  }
+  if (type === "dismiss") fallback()
+}
+
 interface NativeCloseContext {
   isAvailable: () => boolean
   hasActiveRuns: () => boolean

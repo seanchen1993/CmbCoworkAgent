@@ -1,6 +1,21 @@
 import { describe, expect, it, vi } from "vitest"
-import { createNativeClosePrompt } from "./native-close-prompt"
+import { createNativeClosePrompt, deliverClosePrompt } from "./native-close-prompt"
 import type { MessageBoxOptions } from "electron"
+
+it.each(["open", "dismiss"] as const)("falls back exactly once on failed %s", (type) => {
+  const fallback = vi.fn()
+  deliverClosePrompt(
+    type,
+    () => {
+      throw new Error("destroyed")
+    },
+    fallback
+  )
+  expect(fallback).toHaveBeenCalledTimes(1)
+  fallback.mockClear()
+  deliverClosePrompt(type, () => {}, fallback)
+  expect(fallback).toHaveBeenCalledTimes(type === "dismiss" ? 1 : 0)
+})
 
 function fixture() {
   const prompt = createNativeClosePrompt()

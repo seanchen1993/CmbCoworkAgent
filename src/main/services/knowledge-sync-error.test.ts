@@ -18,7 +18,7 @@ describe("friendly knowledge synchronization errors", () => {
   it("reports only the first authentication failure even when the fallback fails for another reason", () => {
     const error = new AggregateError([auth, branch], "知识库 HTTPS 克隆失败，SSH 兜底也失败")
     expect(formatKnowledgeSyncError(error)).toBe(
-      "仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。"
+      "仓库认证失败，请检查账号和密码或访问令牌后重新登录。"
     )
   })
 
@@ -34,10 +34,11 @@ describe("friendly knowledge synchronization errors", () => {
     ["fatal: 'invalid..branch' is not a valid branch name", "知识库分支名称无效"],
     ["致命错误：'invalid..branch' 不是一个有效的分支名", "知识库分支名称无效"],
     ["DevOps账号或密码不正确, 亦或是密码过期", "仓库认证失败"],
-    ["fatal: could not read Username: terminal prompts disabled", "仓库认证失败"],
-    ["fatal: Cannot prompt because user interactivity has been disabled.", "仓库认证失败"],
-    ["Logon failed, use ctrl+c to cancel basic credential prompt.", "仓库认证失败"],
+    ["fatal: could not read Username: terminal prompts disabled", "未获取到 Git 凭据"],
+    ["fatal: Cannot prompt because user interactivity has been disabled.", "未获取到 Git 凭据"],
+    ["Logon failed, use ctrl+c to cancel basic credential prompt.", "未获取到 Git 凭据"],
     ["remote: HTTP 403 Forbidden", "当前账号无权访问"],
+    ["remote: Error Code: git023\nfatal: HTTP 403 Forbidden", "仓库认证失败"],
     ["remote: Access deined", "当前账号无权访问"],
     ["git@example.test: Permission denied (publickey).", "仓库认证失败"],
     ["Host key verification failed", "仓库服务器身份校验失败"],
@@ -86,11 +87,27 @@ describe("friendly knowledge synchronization errors", () => {
     ).toContain("仓库认证失败")
   })
 
+  it("reports local file and index contention without exposing absolute paths", () => {
+    const merge = (path: string, operation = "merge") =>
+      formatKnowledgeSyncError({
+        knowledgeGit: { operation },
+        stderr: `error: unable to unlink old '${path}': Permission denied`
+      })
+    expect(merge("规则/接口.md")).toContain("规则/接口.md")
+    expect(merge("规则/接口.md", "reset")).toContain("规则/接口.md")
+    expect(merge("private.md", "fetch")).not.toContain("private.md")
+    expect(merge("C:/Users/private/file.md")).not.toContain("private")
+    expect(merge("../private.md")).not.toContain("private")
+    expect(
+      formatKnowledgeSyncError("fatal: Unable to create '/kb/.git/index.lock': File exists.")
+    ).toContain("其他 Git 操作")
+  })
+
   it("uses the first error for nested aggregate failures", () => {
     expect(
       formatKnowledgeSyncError(
         new AggregateError([new AggregateError([auth, branch])], "replace failed at /private/path")
       )
-    ).toBe("仓库认证失败，请检查本机 Git 凭据是否有效，并确认账号具有仓库访问权限。")
+    ).toBe("仓库认证失败，请检查账号和密码或访问令牌后重新登录。")
   })
 })

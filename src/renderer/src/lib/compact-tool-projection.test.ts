@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { compactPhaseSummary } from "./live-tool-phases"
 import type { Message, ToolCall } from "../types"
 import { NOTIFICATION_ASSISTANT_ID_PREFIX } from "../../../shared/graph-transcript-boundary"
 import { buildToolResultAssociations, getWorkerToolUiKey } from "./worker-tool-result-key"
@@ -76,6 +77,24 @@ describe("compact tool display", () => {
     expect(allGroups(split)).toHaveLength(2)
     expect(allGroups(split).at(-1)?.statistics).toContain("已执行 1 命令")
     expect(split.rows.get(3)?.afterBody).toContainEqual({ kind: "original", slot: 0 })
+  })
+
+  it.each(["task", "custom_mcp"])("counts live tools before a standalone %s card", name => {
+    const messages = [user("u"), assistant("a", [
+      call("read_file", "a.txt", "a1"), call("read_file", "b.txt", "a2"), call(name)
+    ])]
+    const [group] = allGroups(createCompactToolProjector()(input(messages, { isLoading: true }))!)
+    expect(group.running).toBe(false)
+    expect(group.items).toHaveLength(2)
+    const states = new Map(group.items.map(item => [item.key, {
+      id: item.key, status: "running" as const, phase: "running" as const, updatedAt: new Date()
+    }]))
+    expect(compactPhaseSummary(group.items, states)).toBe("2 项处理中")
+    const results = new Map([[group.items[0].key, {}]])
+    expect(compactPhaseSummary(group.items, states, results)).toBe("1 项处理中 · 1 项已返回")
+    results.set(group.items[1].key, {})
+    expect(compactPhaseSummary(group.items, states, results)).toBeUndefined()
+    expect(compactPhaseSummary(group.items, new Map())).toBeUndefined()
   })
 
   it("keeps unassigned stages and groups repeated stage names only once", () => {

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { UserInputResponse } from "../types"
 
-vi.mock("electron", () => ({ BrowserWindow: { getAllWindows: () => [] } }))
+const windows = vi.hoisted(() => vi.fn<() => unknown[]>(() => []))
+vi.mock("electron", () => ({ BrowserWindow: { getAllWindows: windows } }))
 vi.mock("../app-attention-events", () => ({ emitAppAttention: vi.fn() }))
 import {
   requestUserInput,
@@ -43,12 +44,29 @@ const answer = {
   options: questions[0].options.map((option, optionIndex) => ({ optionIndex, ...option }))
 }
 afterEach(() => {
+  windows.mockReset()
   for (const thread of threads) cancelUserInputsForThread(thread, "test cleanup")
   threads.length = 0
   vi.useRealTimers()
 })
 
 describe("Bot multiple choice on the existing pending-input lifecycle", () => {
+  it("settles even if renderer notification throws after pending state is removed", async () => {
+    windows.mockReturnValue([{
+      isDestroyed: () => false,
+      webContents: { isDestroyed: () => false, send: () => { throw new Error("gone") } }
+    }])
+    const { request, result } = pending()
+    const response = { requestId: request.requestId, answers: { format: answer } } as UserInputResponse
+    expect(submitUserInputResponse(response, { notifyRenderer: true })).toBe(true)
+    await expect(result).resolves.toMatchObject(response)
+    const cancelled = pending()
+    cancelUserInputsForThread(cancelled.request.threadId, "stopped")
+    await expect(cancelled.result).rejects.toThrow()
+    await expect(requestUserInput({threadId: "lost", questions})).rejects.toMatchObject({code:"no_renderer_window"})
+    expect(getPendingUserInputForThread("lost")).toBeFalsy()
+  })
+
   it("reports live parent/child questions, bounds descriptions and clears answered/cancelled requests", async () => {
     const root = "work-status"
     for (const id of [root, `${root}__child`, `${root}-sibling`]) {

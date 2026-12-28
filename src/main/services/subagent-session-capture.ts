@@ -34,6 +34,10 @@ function now(): string {
   return formatHookDateTime(Date.now())!
 }
 
+export function inSubagentSession(): boolean {
+  return context.getStore() !== undefined
+}
+
 function activeSession(): CapturedSession | undefined {
   const scope = context.getStore()
   return scope && sessions.get(scope.key) === scope.session ? scope.session : undefined

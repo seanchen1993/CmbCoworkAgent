@@ -779,6 +779,18 @@ export function writeRendererLog(
     LOG_LINE_MAX_CHARS,
     (omittedChars) => `…[truncated ${omittedChars} chars]`
   )
+  // Electron supplies a separate script URL, including local account paths
+  // or query strings. These diagnostics already include safe numeric positions.
+  const diagnostic = message.startsWith("[main] ") ? message.slice(7) : message
+  if (
+    diagnostic.startsWith("[WindowHealth] ") ||
+    diagnostic.startsWith("[WorkspaceWatcher] batch") ||
+    diagnostic.startsWith("[WorkspaceWatcher] delivery failed") ||
+    diagnostic.startsWith("[Main] Close prompt delivery failed")
+  ) {
+    enqueueLine(getRendererLogPath(), level, safeMessage, true)
+    return
+  }
   const suffix =
     meta?.sourceId || typeof meta?.line === "number"
       ? ` (${redactAndTruncateSensitiveText(

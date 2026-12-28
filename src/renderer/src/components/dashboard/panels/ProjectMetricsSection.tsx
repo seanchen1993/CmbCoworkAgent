@@ -29,6 +29,7 @@ import {
 } from "../efficiency-filter-styles"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
+import { FeatureTypeFilter } from "./FeatureTypeFilter"
 import { MetricHint } from "./MetricHint"
 import { ProjectMetricOverview } from "./ProjectMetricOverview"
 import { ProjectDateMetric } from "./ProjectDateMetric"
@@ -52,13 +53,14 @@ import {
   PROJECT_METRIC_PERCENTILES,
   PROJECT_METRIC_DEVELOPMENT_LABELS,
   projectMetricDevelopmentLabels,
+  type ProjectMetricComparisonData,
+  type ProjectMetricComparisonMode,
   type ProjectMetricDevelopmentFilter,
   type ProjectMetricFilters,
   type ProjectMetricListOptions,
   type ProjectMetricPercentile,
   type ProjectMetricProjectsData,
   type ProjectMetricProjectItem,
-  type ProjectMetricSummaryData,
   type ProjectMetricSummaryGroup,
   type ProjectMetricTrendFilters,
   type ProjectMetricValueKey
@@ -78,6 +80,33 @@ const PHASE_OPTIONS = [
 ]
 
 const ALL_VALUE = "__all__"
+
+const COMPARISON_COLUMN_STYLES = {
+  all: {
+    label: "全部项目",
+    header: "border-green-500/15 bg-green-500/10 text-green-800 dark:text-green-200",
+    dot: "bg-green-500",
+    value: "text-green-700 dark:text-green-300",
+    count: "text-green-700 dark:text-green-300",
+    cell: "border-green-500/10 bg-green-500/[0.025]"
+  },
+  devclaw: {
+    label: "CMBDevClaw",
+    header: "border-sky-500/15 bg-sky-500/10 text-sky-800 dark:text-sky-200",
+    dot: "bg-sky-500",
+    value: "text-sky-700 dark:text-sky-300",
+    count: "text-sky-700/70 dark:text-sky-300/70",
+    cell: "border-sky-500/10 bg-sky-500/[0.025]"
+  },
+  non_devclaw: {
+    label: "非 CMBDevClaw 项目",
+    header: "border-amber-500/15 bg-amber-500/10 text-amber-900 dark:text-amber-200",
+    dot: "bg-amber-500",
+    value: "text-amber-800 dark:text-amber-300",
+    count: "text-amber-800/70 dark:text-amber-300/70",
+    cell: "border-amber-500/10 bg-amber-500/[0.025]"
+  }
+} as const
 
 function nullableNumber(value: string): number | null {
   if (!value.trim()) return null
@@ -100,13 +129,6 @@ function formatCompact(value: number | null): string {
   return String(Math.round(value))
 }
 
-function summaryGroup(
-  data: ProjectMetricSummaryData | null,
-  mode: "devclaw" | "non_devclaw"
-): ProjectMetricSummaryGroup | null {
-  return data?.groups.find((group) => group.developmentMode === mode) ?? null
-}
-
 function SummaryValue({
   value,
   sample,
@@ -116,16 +138,14 @@ function SummaryValue({
   value: number | null
   sample?: React.ReactNode
   formatter?: (value: number | null) => string
-  tone: "devclaw" | "non_devclaw"
+  tone: ProjectMetricComparisonMode
 }): React.JSX.Element {
   return (
     <div>
       <div
         className={cn(
           "text-base font-semibold tabular-nums",
-          tone === "devclaw"
-            ? "text-sky-700 dark:text-sky-300"
-            : "text-amber-800 dark:text-amber-300"
+          COMPARISON_COLUMN_STYLES[tone].value
         )}
       >
         {formatter(value)}
@@ -144,7 +164,7 @@ function SummaryTokenPerLineValue({
   input: number | null
   output: number | null
   sample?: React.ReactNode
-  tone: "devclaw" | "non_devclaw"
+  tone: ProjectMetricComparisonMode
 }): React.JSX.Element {
   if (input === null && output === null) {
     return <SummaryValue value={null} sample={sample} tone={tone} />
@@ -154,9 +174,7 @@ function SummaryTokenPerLineValue({
       <div
         className={cn(
           "space-y-0.5 text-sm font-semibold tabular-nums",
-          tone === "devclaw"
-            ? "text-sky-700 dark:text-sky-300"
-            : "text-amber-800 dark:text-amber-300"
+          COMPARISON_COLUMN_STYLES[tone].value
         )}
       >
         <div>输入 Token/行 {formatCompact(input)}</div>
@@ -179,7 +197,7 @@ interface ProjectMetricSampleSelection {
   key: NonNullable<ProjectMetricListOptions["metricSample"]>
   percentileMetric?: ProjectMetricValueKey
   label: string
-  developmentMode: "devclaw" | "non_devclaw"
+  developmentMode: ProjectMetricComparisonMode
 }
 
 function SummaryMetricValue({
@@ -191,8 +209,8 @@ function SummaryMetricValue({
   sampleDisabled
 }: {
   row: SummaryMetricRow
-  group: ProjectMetricSummaryGroup | null
-  tone: "devclaw" | "non_devclaw"
+  group: ProjectMetricSummaryGroup<ProjectMetricComparisonMode> | null
+  tone: ProjectMetricComparisonMode
   percentile: ProjectMetricPercentile | null
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
   sampleDisabled: boolean
@@ -205,7 +223,7 @@ function SummaryMetricValue({
         type="button"
         className="block text-[10px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:no-underline disabled:opacity-50"
         disabled={sampleDisabled}
-        aria-label={`查看${row.label}的${tone === "devclaw" ? "CMBDevClaw" : "非CMBDevClaw"}有效样本`}
+        aria-label={`查看${row.label}的${COMPARISON_COLUMN_STYLES[tone].label}有效样本`}
         onClick={() =>
           onSelectSample({
             key: row.sample,
@@ -245,17 +263,14 @@ function SummaryMetricCell({
   sampleDisabled
 }: {
   row: SummaryMetricRow
-  group: ProjectMetricSummaryGroup | null
-  tone: "devclaw" | "non_devclaw"
+  group: ProjectMetricSummaryGroup<ProjectMetricComparisonMode> | null
+  tone: ProjectMetricComparisonMode
   percentile: ProjectMetricPercentile | null
-  issueGroups: ProjectMetricSummaryGroup[]
+  issueGroups: ProjectMetricSummaryGroup<ProjectMetricComparisonMode>[]
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
   sampleDisabled: boolean
 }): React.JSX.Element {
-  const cellClassName =
-    tone === "devclaw"
-      ? "border-l border-sky-500/10 bg-sky-500/[0.025]"
-      : "border-l border-amber-500/10 bg-amber-500/[0.025]"
+  const cellClassName = cn("border-l", COMPARISON_COLUMN_STYLES[tone].cell)
   const value = (
     <SummaryMetricValue
       row={row}
@@ -296,25 +311,26 @@ function SummaryComparison({
   loading,
   error,
   adapterName,
-  tokenConsumptionFiltered,
   percentile,
   onPercentileChange,
   onSelectSample
 }: {
-  data: ProjectMetricSummaryData | null
+  data: ProjectMetricComparisonData | null
   loading: boolean
   error: string | null
   adapterName: string
-  tokenConsumptionFiltered: boolean
   percentile: ProjectMetricPercentile | null
   onPercentileChange: (percentile: ProjectMetricPercentile | null) => void
   onSelectSample: (sample: ProjectMetricSampleSelection) => void
 }): React.JSX.Element {
-  const devclaw = summaryGroup(data, "devclaw")
-  const nonDevclaw = summaryGroup(data, "non_devclaw")
-  const issueGroups = [devclaw, nonDevclaw].filter(
-    (group): group is ProjectMetricSummaryGroup => group !== null
-  )
+  const columns = (["all", "devclaw", "non_devclaw"] as const).map((mode) => ({
+    mode,
+    group:
+      mode === "all"
+        ? (data?.allProjects ?? null)
+        : (data?.groups.find((group) => group.developmentMode === mode) ?? null)
+  }))
+  const issueGroups = columns.flatMap(({ group }) => (group ? [group] : []))
   const rows: SummaryMetricRow[] = [
     ...PROJECT_METRIC_INDICATORS.slice(0, 4).map(
       (metric): SummaryMetricRow => ({
@@ -370,8 +386,8 @@ function SummaryComparison({
       formatter: formatDays
     },
     {
-      label: "平均特性上线耗时",
-      hint: "项目首次上线日期 - 特性审批通过日期",
+      label: "收到特性到首次上线的平均耗时",
+      hint: "从最早收到关联特性到项目首次上线的平均工作日",
       key: "avgDeliveryDays",
       sample: "delivery",
       formatter: formatDays
@@ -440,23 +456,23 @@ function SummaryComparison({
 
   return (
     <div>
-      {adapterName || tokenConsumptionFiltered ? (
+      {adapterName ? (
         <div className="mb-3 rounded-md bg-status-warning/10 px-3 py-2 text-xs leading-relaxed text-status-warning-foreground">
-          CMBDevClaw 侧已按
-          {[adapterName ? "插件" : "", tokenConsumptionFiltered ? "Token 消耗" : ""]
-            .filter(Boolean)
-            .join("和")}
-          收窄；非 CMBDevClaw 侧不受筛选影响，两侧样本范围不对称。
+          插件筛选作用于 CMBDevClaw 项目，两侧样本范围可能不同。
         </div>
       ) : null}
       {error ? (
         <div className="mb-3 text-xs text-destructive">刷新失败，当前展示上一次结果：{error}</div>
       ) : null}
-      <div className="overflow-hidden rounded-lg border border-border bg-background shadow-sm">
-        <table className="w-full min-w-[620px] text-sm">
+      <div className="overflow-x-auto rounded-lg border border-border bg-background shadow-sm">
+        <table className="w-full min-w-[880px] table-fixed text-sm">
+          <colgroup>
+            <col className="w-[32%]" />
+            <col span={3} />
+          </colgroup>
           <thead className="text-left text-xs">
             <tr>
-              <th className="w-[38%] bg-muted/40 px-4 py-3 font-medium text-muted-foreground">
+              <th className="bg-muted/40 px-4 py-3 font-medium text-muted-foreground">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span>对比指标</span>
                   <Select
@@ -484,23 +500,20 @@ function SummaryComparison({
                   </span>
                 </div>
               </th>
-              <th className="border-l border-sky-500/15 bg-sky-500/10 px-4 py-3">
-                <div className="flex items-center gap-2 font-semibold text-sky-800 dark:text-sky-200">
-                  <span className="size-2 rounded-full bg-sky-500" />
-                  CMBDevClaw
-                  <span className="ml-auto font-normal tabular-nums text-sky-700/70 dark:text-sky-300/70">
-                    {formatCount(devclaw?.projectCount ?? null)} 项目
-                  </span>
-                </div>
-              </th>
-              <th className="border-l border-amber-500/15 bg-amber-500/10 px-4 py-3">
-                <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-200">
-                  <span className="size-2 rounded-full bg-amber-500" />非 CMBDevClaw 项目
-                  <span className="ml-auto font-normal tabular-nums text-amber-800/70 dark:text-amber-300/70">
-                    {formatCount(nonDevclaw?.projectCount ?? null)} 项目
-                  </span>
-                </div>
-              </th>
+              {columns.map(({ mode, group }) => {
+                const style = COMPARISON_COLUMN_STYLES[mode]
+                return (
+                  <th key={mode} scope="col" className={cn("border-l px-4 py-3", style.header)}>
+                    <div className="flex items-center gap-2 whitespace-nowrap font-semibold">
+                      <span className={cn("size-2 shrink-0 rounded-full", style.dot)} />
+                      {style.label}
+                      <span className={cn("ml-auto font-normal tabular-nums", style.count)}>
+                        {formatCount(group?.projectCount ?? null)} 项目
+                      </span>
+                    </div>
+                  </th>
+                )
+              })}
             </tr>
           </thead>
           <tbody className="divide-y divide-border/70">
@@ -512,24 +525,18 @@ function SummaryComparison({
                     <MetricHint label={row.label}>{row.hint}</MetricHint>
                   </div>
                 </td>
-                <SummaryMetricCell
-                  row={row}
-                  group={devclaw}
-                  tone="devclaw"
-                  percentile={percentile}
-                  issueGroups={issueGroups}
-                  onSelectSample={onSelectSample}
-                  sampleDisabled={loading || Boolean(error)}
-                />
-                <SummaryMetricCell
-                  row={row}
-                  group={nonDevclaw}
-                  tone="non_devclaw"
-                  percentile={percentile}
-                  issueGroups={issueGroups}
-                  onSelectSample={onSelectSample}
-                  sampleDisabled={loading || Boolean(error)}
-                />
+                {columns.map(({ mode, group }) => (
+                  <SummaryMetricCell
+                    key={mode}
+                    row={row}
+                    group={group}
+                    tone={mode}
+                    percentile={percentile}
+                    issueGroups={issueGroups}
+                    onSelectSample={onSelectSample}
+                    sampleDisabled={loading || Boolean(error)}
+                  />
+                ))}
               </tr>
             ))}
           </tbody>
@@ -702,9 +709,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right">
         <ProjectDateMetric
           value={item.approvalDevelopmentDays}
-          label="特性审批完成到开发完成耗时"
+          label="收到特性到开发完成耗时"
           dates={[
-            { label: "最早特性审批", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             {
               label: item.firstStStartDate ? "ST发起" : "UAT发起",
               value: item.firstStStartDate || item.firstUatStartDate
@@ -715,9 +722,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right">
         <ProjectDateMetric
           value={item.approvalCreationDays}
-          label="特性审批完成到立项完成耗时"
+          label="收到特性到立项完成耗时"
           dates={[
-            { label: "最早特性审批", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             { label: "立项", value: item.createDate }
           ]}
         />
@@ -768,9 +775,9 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
       <td className="px-3 py-2 text-right tabular-nums">
         <ProjectDateMetric
           value={item.deliveryDays}
-          label="特性上线耗时"
+          label="收到特性到首次上线耗时"
           dates={[
-            { label: "特性审批通过时间", value: item.approvedDate },
+            { label: "最早收到特性时间", value: item.receiveFeatureTime },
             { label: "项目首次上线日期", value: item.firstOnlineDate }
           ]}
         />
@@ -812,14 +819,11 @@ export function ProjectMetricsSection({
   const [indicatorExporting, setIndicatorExporting] = useState(false)
   const [retry, setRetry] = useState(0)
   const [phaseStatuses, setPhaseStatuses] = useState<string[]>([])
+  const [featureTypes, setFeatureTypes] = useState<string[]>([])
   const [functionPointMin, setFunctionPointMin] = useState("")
   const [functionPointMax, setFunctionPointMax] = useState("")
   const [debouncedFunctionPointMin, setDebouncedFunctionPointMin] = useState("")
   const [debouncedFunctionPointMax, setDebouncedFunctionPointMax] = useState("")
-  const [tokenConsumptionMin, setTokenConsumptionMin] = useState("")
-  const [tokenConsumptionMax, setTokenConsumptionMax] = useState("")
-  const [debouncedTokenConsumptionMin, setDebouncedTokenConsumptionMin] = useState("")
-  const [debouncedTokenConsumptionMax, setDebouncedTokenConsumptionMax] = useState("")
   const [adapterName, setAdapterName] = useState("")
   const [developmentMode, setDevelopmentMode] = useState<ProjectMetricDevelopmentFilter>("all")
   const [activeSample, setActiveSample] = useState<ProjectMetricSampleSelection | null>(null)
@@ -838,7 +842,7 @@ export function ProjectMetricsSection({
   const [pageSize, setPageSize] = useState<20 | 50 | 100>(20)
   const [sortBy, setSortBy] = useState<ProjectMetricSortKey>("deliveryDays")
   const [sortOrder, setSortOrder] = useState<"asc" | "desc">("desc")
-  const [summary, setSummary] = useState<ProjectMetricSummaryData | null>(null)
+  const [summary, setSummary] = useState<ProjectMetricComparisonData | null>(null)
   const [projects, setProjects] = useState<ProjectMetricProjectsData | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
   const [projectsLoading, setProjectsLoading] = useState(false)
@@ -861,11 +865,9 @@ export function ProjectMetricsSection({
     const timer = setTimeout(() => {
       setDebouncedFunctionPointMin(functionPointMin)
       setDebouncedFunctionPointMax(functionPointMax)
-      setDebouncedTokenConsumptionMin(tokenConsumptionMin)
-      setDebouncedTokenConsumptionMax(tokenConsumptionMax)
     }, 300)
     return () => clearTimeout(timer)
-  }, [functionPointMax, functionPointMin, tokenConsumptionMax, tokenConsumptionMin])
+  }, [functionPointMax, functionPointMin])
 
   const trendFilters = useMemo<ProjectMetricTrendFilters>(
     () => ({
@@ -874,18 +876,16 @@ export function ProjectMetricsSection({
       dateBasis,
       factRefreshKey: refreshKey,
       phaseStatuses,
+      featureTypes,
       functionPointMin: nullableNumber(debouncedFunctionPointMin),
       functionPointMax: nullableNumber(debouncedFunctionPointMax),
-      tokenConsumptionMin: nullableNumber(debouncedTokenConsumptionMin),
-      tokenConsumptionMax: nullableNumber(debouncedTokenConsumptionMax),
       adapterName: adapterName || null
     }),
     [
       adapterName,
       debouncedFunctionPointMax,
       debouncedFunctionPointMin,
-      debouncedTokenConsumptionMax,
-      debouncedTokenConsumptionMin,
+      featureTypes,
       phaseStatuses,
       refreshKey,
       dateBasis,
@@ -1120,7 +1120,11 @@ export function ProjectMetricsSection({
             {warning}
           </p>
         ))}
-      <div className="mt-4 flex flex-wrap items-center gap-2">
+      <div
+        role="group"
+        aria-label="项目筛选"
+        className="-mx-1 mt-4 flex items-center gap-2 overflow-x-auto px-1 py-1 *:shrink-0"
+      >
         <PhaseFilter
           value={phaseStatuses}
           onChange={(value) => {
@@ -1154,6 +1158,14 @@ export function ProjectMetricsSection({
             ))}
           </SelectContent>
         </Select>
+        <FeatureTypeFilter
+          options={summary?.featureTypeOptions ?? []}
+          value={featureTypes}
+          onChange={(types) => {
+            setFeatureTypes(types)
+            setPage(1)
+          }}
+        />
         <Input
           type="number"
           min="0"
@@ -1177,31 +1189,6 @@ export function ProjectMetricsSection({
           placeholder="功能点上限"
           className={cn(EFFICIENCY_FILTER_CONTROL, "w-28")}
         />
-        <Input
-          type="number"
-          min="0"
-          value={tokenConsumptionMin}
-          disabled={developmentMode === "non_devclaw"}
-          onChange={(event) => {
-            setTokenConsumptionMin(event.target.value)
-            setPage(1)
-          }}
-          placeholder="Token 消耗下限"
-          className={cn(EFFICIENCY_FILTER_CONTROL, "w-32")}
-        />
-        <span className="text-xs text-muted-foreground">至</span>
-        <Input
-          type="number"
-          min="0"
-          value={tokenConsumptionMax}
-          disabled={developmentMode === "non_devclaw"}
-          onChange={(event) => {
-            setTokenConsumptionMax(event.target.value)
-            setPage(1)
-          }}
-          placeholder="Token 消耗上限"
-          className={cn(EFFICIENCY_FILTER_CONTROL, "w-32")}
-        />
       </div>
 
       <div className="mt-5">
@@ -1210,10 +1197,6 @@ export function ProjectMetricsSection({
           loading={summaryLoading}
           error={summaryError}
           adapterName={adapterName}
-          tokenConsumptionFiltered={
-            nullableNumber(debouncedTokenConsumptionMin) !== null ||
-            nullableNumber(debouncedTokenConsumptionMax) !== null
-          }
           percentile={percentile}
           onPercentileChange={changePercentile}
           onSelectSample={selectSample}
@@ -1251,13 +1234,7 @@ export function ProjectMetricsSection({
               onValueChange={(value: ProjectMetricDevelopmentFilter) => {
                 setActiveSample(null)
                 setDevelopmentMode(value)
-                if (value === "non_devclaw") {
-                  setAdapterName("")
-                  setTokenConsumptionMin("")
-                  setTokenConsumptionMax("")
-                  setDebouncedTokenConsumptionMin("")
-                  setDebouncedTokenConsumptionMax("")
-                }
+                if (value === "non_devclaw") setAdapterName("")
                 setPage(1)
               }}
             >
@@ -1307,7 +1284,9 @@ export function ProjectMetricsSection({
               {activeSample.percentileMetric ? "分位数样本" : "有效样本"}：{activeSample.label} ·{" "}
               {activeSample.developmentMode === "devclaw"
                 ? "项目模式和对话模式"
-                : PROJECT_METRIC_DEVELOPMENT_LABELS.non_devclaw}
+                : activeSample.developmentMode === "all"
+                  ? "全部项目"
+                  : PROJECT_METRIC_DEVELOPMENT_LABELS.non_devclaw}
             </span>
             <Button
               variant="ghost"
@@ -1362,8 +1341,8 @@ export function ProjectMetricsSection({
                 <th className="px-3 py-2 font-medium">部门</th>
                 <th className="px-3 py-2 text-left font-medium">关联特性编号及名称</th>
                 <th className="px-3 py-2 text-right font-medium">开发报工工时</th>
-                <th className="px-3 py-2 text-right font-medium">特性审批完成到开发完成耗时</th>
-                <th className="px-3 py-2 text-right font-medium">特性审批完成到立项完成耗时</th>
+                <th className="px-3 py-2 text-right font-medium">收到特性到开发完成耗时</th>
+                <th className="px-3 py-2 text-right font-medium">收到特性到立项完成耗时</th>
                 <SortableProjectMetricTh
                   label="缺陷数"
                   sortKey="bugNum"
@@ -1389,12 +1368,12 @@ export function ProjectMetricsSection({
                 <th className="px-3 py-2 text-right font-medium">发起 ST 耗时</th>
                 <th className="px-3 py-2 text-right font-medium">发起 UAT 耗时</th>
                 <SortableProjectMetricTh
-                  label="特性上线耗时"
+                  label="收到特性到首次上线耗时"
                   sortKey="deliveryDays"
                   activeKey={sortBy}
                   order={sortOrder}
                   onSort={cycleSort}
-                  title="按特性上线耗时排序"
+                  title="按收到特性到首次上线耗时排序"
                 />
                 <th className="px-3 py-2 text-right font-medium">Token</th>
                 <SortableProjectMetricTh

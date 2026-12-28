@@ -9,6 +9,8 @@ import {
 } from "../../services/stable-file-handle"
 import { runWorkflowScriptInSandbox } from "./sandbox"
 import { withFileOperation } from "../file-operation-lock"
+import { waitForAbort } from "../../utils/wait-for-abort"
+import { AsyncSemaphore, logSlowGrant } from "../async-lock"
 import { validateWorkflowScript, MAX_WORKFLOW_SCRIPT_BYTES } from "./script"
 import { sha256Hex, type WorkflowRunStore } from "./run-store"
 import { resolveExistingWorkspacePath, resolveWorkspaceWritePath } from "./paths"
@@ -107,8 +109,8 @@ export interface WorkflowEngineResult {
 }
 
 interface SharedRuntime {
-  limiter: <T>(fn: () => Promise<T>) => Promise<T>
-  pendingAgentRuns: Set<Promise<unknown>>
+  limiter: <T>(fn: () => Promise<T>, signal: AbortSignal) => Promise<T>
+  pendingOperations: Set<Promise<unknown>>
   /** Total agent() invocations including failed/parked ones (drain/loop backstop). */
   invocations: number
   /** True once the invocation ceiling parked a call — the run did NOT do its work. */
@@ -131,12 +133,9 @@ interface SharedRuntime {
 // multiple concurrent workflow runs cannot sum past the cap and overwhelm a
 // rate-limited backend. A per-run maxConcurrency only NARROWS a run's own limiter;
 // it can never raise this global ceiling. Lazy-init so the env knob is read once.
-let globalConcurrencyLimiter: ReturnType<typeof createLimiter> | null = null
-function getGlobalConcurrencyLimiter(): ReturnType<typeof createLimiter> {
-  if (!globalConcurrencyLimiter) {
-    globalConcurrencyLimiter = createLimiter(getWorkflowMaxConcurrency())
-  }
-  return globalConcurrencyLimiter
+let globalConcurrencyLimiter: AsyncSemaphore | undefined
+function getGlobalConcurrencyLimiter(): AsyncSemaphore {
+  return globalConcurrencyLimiter ??= new AsyncSemaphore(getWorkflowMaxConcurrency())
 }
 
 export async function runWorkflowEngine(
@@ -150,11 +149,20 @@ export async function runWorkflowEngine(
   // concurrent runs can't collectively exceed the global cap. Order matters —
   // take the per-run slot FIRST, then the global slot, so a per-run-saturated run
   // doesn't hold a global slot while it queues.
-  const perRunLimiter = createLimiter(options.maxConcurrency ?? getWorkflowMaxConcurrency())
+  const perRunLimiter = new AsyncSemaphore(options.maxConcurrency ?? getWorkflowMaxConcurrency())
   const shared: SharedRuntime = {
-    limiter: <T>(fn: () => Promise<T>): Promise<T> =>
-      perRunLimiter(() => getGlobalConcurrencyLimiter()(fn)),
-    pendingAgentRuns: new Set(),
+    limiter: <T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> => {
+      const queued = performance.now()
+      return perRunLimiter.run(() => {
+        logSlowGrant("workflow-run", queued)
+        const globalQueued = performance.now()
+        return getGlobalConcurrencyLimiter().run(() => {
+          logSlowGrant("workflow-global", globalQueued)
+          return fn()
+        }, signal)
+      }, signal)
+    },
+    pendingOperations: new Set(),
     invocations: 0,
     invocationCapHit: false,
     scriptReturned: false,
@@ -213,6 +221,8 @@ export async function runWorkflowEngine(
     warning?: string,
     hadUnawaitedThenable = false
   ): Promise<WorkflowEngineResult> => {
+    // Close the script before yielding to persistence. Timers cannot enqueue late writes.
+    lifetime.abort()
     // A completed run whose return value carries an unawaited Promise would
     // serialize to {} silently — flag it so the empty result isn't mistaken for a
     // real one (the script almost certainly forgot an `await`). Detection happens
@@ -342,21 +352,20 @@ export async function runWorkflowEngine(
   }, maxRuntimeMs)
   runtimeDeadlineTimer.unref?.()
 
-  const drainPendingAgents = async (): Promise<void> => {
-    // A script may fire agent() calls without awaiting them; finalize must not
-    // race their events.
+  const drainPendingOperations = async (): Promise<void> => {
+    // A script may launch agents and writes without awaiting them.
     // Loop with a FRESH snapshot each round, and only conclude after one full
     // macrotask of quiescence — a settling agent's .then chain registers its
     // follow-up agent() marker in a microtask that can otherwise slip past a
     // plain size check. Once the run is aborted, new agent() calls park (their
     // markers release), so a fire-and-forget spawn chain converges here too.
     for (;;) {
-      if (shared.pendingAgentRuns.size > 0) {
-        await Promise.allSettled(Array.from(shared.pendingAgentRuns))
+      if (shared.pendingOperations.size > 0) {
+        await Promise.allSettled(Array.from(shared.pendingOperations))
         continue
       }
       await new Promise<void>((resolveTick) => setImmediate(resolveTick))
-      if (shared.pendingAgentRuns.size === 0) return
+      if (shared.pendingOperations.size === 0) return
     }
   }
 
@@ -366,7 +375,7 @@ export async function runWorkflowEngine(
       : `Workflow aborted after ${Math.round(inactivityWindowMs / 60000)} min with no progress (hung script)`
 
   try {
-    // Emit `started` BEFORE building globals: buildWorkflowGlobals syncs the
+    // Emit `started` BEFORE building globals: runWorkflowBody syncs the
     // default phase and fires a `phase` event for it (top-level and child). If
     // `started` (which resets the live currentPhase to null) ran AFTER that, it
     // would clobber the highlight for a top-level run's first declared phase (P3
@@ -381,7 +390,7 @@ export async function runWorkflowEngine(
       resumed,
       worktrees: options.runStore.state.worktrees
     })
-    const globals = buildWorkflowGlobals({
+    const scriptResult = await runWorkflowBody({
       ...options,
       agentProfiles,
       emit: emitWithHeartbeat,
@@ -390,15 +399,10 @@ export async function runWorkflowEngine(
       availableByHash,
       runId
     })
-    const scriptResult = await runWorkflowScriptInSandbox({
-      body: options.parsed.body,
-      globals,
-      signal: lifetime.signal
-    })
     // The script body has returned; any agent() still settling during the drain is
     // fire-and-forget, so a fatal from it should fail the run (see shared.fatalError).
     shared.scriptReturned = true
-    await drainPendingAgents()
+    await drainPendingOperations()
     // A late abort during the drain (caller cancel or inactivity) must not be
     // mislabeled "completed" — the run was cut short even though the script
     // returned a value.
@@ -437,7 +441,7 @@ export async function runWorkflowEngine(
     )
   } catch (error) {
     lifetime.abort()
-    await drainPendingAgents()
+    await drainPendingOperations()
     if (timedOut) {
       return await finalize("aborted", undefined, timeoutMessage())
     }
@@ -450,9 +454,7 @@ export async function runWorkflowEngine(
     clearInterval(inactivityTimer)
     clearTimeout(runtimeDeadlineTimer)
     options.signal.removeEventListener("abort", onCallerAbort)
-    // Run settled — abort the lifetime so buildWorkflowGlobals cancels any timer
-    // the script left pending. Normal completion does NOT abort on its own, so
-    // without this a stray setTimeout would leak and keep the event loop alive.
+    // End the shared lifetime as well, including any unfinished child scripts.
     lifetime.abort()
   }
 }
@@ -477,8 +479,10 @@ interface GlobalsContext extends WorkflowEngineOptions {
  */
 const WORKFLOW_MAX_SCRIPT_TIMER_MS = 5 * 60 * 1000
 
-function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> {
+async function runWorkflowBody(context: GlobalsContext): ReturnType<typeof runWorkflowScriptInSandbox> {
   const { shared, runId, emit, signal, runStore } = context
+  let closed = false
+  const bodyEnded = () => closed || shared.scriptReturned || signal.aborted
   const meta = context.parsed.meta
   const tokenBudget = context.tokenBudget ?? null
   // Load the agent registry ONCE per run — a fan-out of agentType calls must not
@@ -607,7 +611,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     const marker = new Promise<void>((resolve) => {
       release = resolve
     })
-    shared.pendingAgentRuns.add(marker)
+    shared.pendingOperations.add(marker)
     shared.invocations += 1
     try {
       // Yield one macrotask before doing anything. Without this, a script loop
@@ -650,7 +654,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     } finally {
       // Runs before the returned promise is adopted, so even the parked path
       // releases its marker and can never deadlock the drain.
-      shared.pendingAgentRuns.delete(marker)
+      shared.pendingOperations.delete(marker)
       release()
     }
   }
@@ -985,7 +989,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
         // resolves to null and the script decides how to proceed.
         return null
       }
-    })
+    }, signal)
     return execution
   }
 
@@ -1054,7 +1058,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
   }
 
   const workflowFn = async (nameOrRef: unknown, childArgs?: unknown): Promise<unknown> => {
-    if (signal.aborted) return parkForever()
+    if (bodyEnded()) return parkForever()
     // Nesting is a property of THIS call's context, not of the whole parent run.
     // A run may legitimately start several sibling child workflows via parallel();
     // a shared counter would misclassify the second sibling as a child of the first.
@@ -1062,6 +1066,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       throw new WorkflowFatalError("workflow() cannot be called from within a child workflow")
     }
     const { source, name } = await loadChildWorkflowSource(context.workspacePath, nameOrRef)
+    if (bodyEnded()) return parkForever()
     let parsedChild: ParsedWorkflowScript
     try {
       parsedChild = validateWorkflowScript(source)
@@ -1071,7 +1076,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       )
     }
     log(`running child workflow ${parsedChild.meta.name}`)
-    const childGlobals = buildWorkflowGlobals({
+    const child = await runWorkflowBody({
       ...context,
       parsed: parsedChild,
       args: childArgs,
@@ -1082,13 +1087,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     })
     // A child workflow's return value is consumed by the parent script; its
     // value is already vm-serialized plain JSON (no hostile getters survive).
-    return (
-      await runWorkflowScriptInSandbox({
-        body: parsedChild.body,
-        globals: childGlobals,
-        signal
-      })
-    ).value
+    return child.value
   }
 
   // Guest file IO (read/write/glob/exists), workspace-jailed. Lets the script
@@ -1115,7 +1114,8 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
       resolved,
       "read",
       async () => {
-        const stat = await fsp.stat(resolved)
+        const stat = await waitForAbort(fsp.stat(resolved), signal)
+        throwIfAborted()
         // Must be a REGULAR file: reading a FIFO/socket/device parks until a writer
         // appears, tying up a libuv thread-pool slot indefinitely (and a sync read of
         // one would freeze the main process). Reject anything non-regular up front.
@@ -1127,7 +1127,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
             `readFile "${filePath}" is too large (${stat.size} bytes > ${FILE_READ_MAX_BYTES} limit)`
           )
         }
-        return await fsp.readFile(resolved, "utf-8")
+        return await fsp.readFile(resolved, { encoding: "utf-8", signal })
       },
       signal
     )
@@ -1215,11 +1215,13 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
         throw new WorkflowFatalError(`writeFile "${filePath}" changed while waiting for access`)
       }
       await fsp.mkdir(dirname(resolved), { recursive: true })
+      throwIfAborted()
       // If the target already exists it must be a REGULAR file: writing to an
       // existing FIFO/socket/device would block (the write parks for a reader),
       // tying up a libuv thread-pool slot indefinitely. ENOENT (not yet created)
       // is the normal case and is fine — we're about to create it.
-      const existing = await fsp.stat(resolved).catch(() => null)
+      const existing = await waitForAbort(fsp.stat(resolved).catch(() => null), signal)
+      throwIfAborted()
       if (existing && !existing.isFile()) {
         throw new WorkflowFatalError(
           `writeFile "${filePath}" target exists and is not a regular file`
@@ -1248,7 +1250,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
   const pendingTimers = new Map<number, ReturnType<typeof setTimeout>>()
   let timerSeq = 0
   const scriptSetTimeout = (callback: unknown, delay: unknown, ...args: unknown[]): unknown => {
-    if (typeof callback !== "function") return undefined
+    if (bodyEnded() || typeof callback !== "function") return undefined
     // Coerce delay only for primitives (number/string) — never call Number() on an
     // OBJECT, whose valueOf/toString runs host-side with no timeout after the first
     // await (the host-side coercion DoS class, same as log()/agent opts). A hostile
@@ -1260,7 +1262,7 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     const timerId = (timerSeq += 1)
     const handle = setTimeout(() => {
       pendingTimers.delete(timerId)
-      if (signal.aborted) return
+      if (bodyEnded()) return
       try {
         // Forward extra args like the host setTimeout: `setTimeout(cb, ms, a, b)`
         // invokes `cb(a, b)`, so `new Promise(r => setTimeout(r, ms, value))`
@@ -1287,16 +1289,14 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     clearTimeout(handle)
     pendingTimers.delete(timerId as number)
   }
-  signal.addEventListener(
-    "abort",
-    () => {
-      for (const handle of pendingTimers.values()) clearTimeout(handle)
-      pendingTimers.clear()
-    },
-    { once: true }
-  )
+  const closeBody = () => {
+    closed = true
+    for (const handle of pendingTimers.values()) clearTimeout(handle)
+    pendingTimers.clear()
+  }
+  signal.addEventListener("abort", closeBody, { once: true })
 
-  return {
+  const globals = {
     agent,
     parallel: suppressUnhandled(parallel),
     pipeline: suppressUnhandled(pipeline),
@@ -1307,10 +1307,27 @@ function buildWorkflowGlobals(context: GlobalsContext): Record<string, unknown> 
     setTimeout: scriptSetTimeout,
     clearTimeout: scriptClearTimeout,
     readFile: suppressUnhandled(readFile),
-    writeFile: suppressUnhandled(writeFile),
+    writeFile: (path: unknown, content: unknown) => {
+      if (bodyEnded()) return parkForever()
+      // Let queued work and pure stat stop on abort. Once mkdir/writeFile starts,
+      // retain the file lock and drain the actual mutation before publishing status.
+      const pending = writeFile(path, content)
+      shared.pendingOperations.add(pending)
+      const remove = () => shared.pendingOperations.delete(pending)
+      void pending.then(remove, remove)
+      return pending
+    },
     glob: suppressUnhandled(glob),
     exists: suppressUnhandled(exists),
     args: toJsonSafe(context.args)
+  }
+  try {
+    return await runWorkflowScriptInSandbox({ body: context.parsed.body, globals, signal })
+  } finally {
+    // Scope the boundary to this script. Its already-started writes and agents
+    // keep their original run signal and finish under the shared drain.
+    signal.removeEventListener("abort", closeBody)
+    closeBody()
   }
 }
 
@@ -1500,41 +1517,6 @@ async function readBoundedChildWorkflowScript(
 
 function defaultAgentLabel(phase: string | null, index: number): string {
   return phase ? `${phase} · agent ${index}` : `agent ${index}`
-}
-
-function createLimiter(limit: number): <T>(fn: () => Promise<T>) => Promise<T> {
-  let active = 0
-  const queue: Array<() => void> = []
-  // Direct slot hand-off: on release, transfer the slot to the next waiter
-  // WITHOUT dropping `active` to limit-1 first. The naive "active--; wake next"
-  // briefly exposes a free slot that a synchronously-arriving call can grab
-  // while the woken waiter also takes it — overshooting the cap. Handing off
-  // keeps `active` pinned at the limit through the transfer, so concurrency
-  // never exceeds `limit`.
-  const acquire = async (): Promise<void> => {
-    if (active < limit) {
-      active += 1
-      return
-    }
-    await new Promise<void>((resolveSlot) => queue.push(resolveSlot))
-    // Woken by release(), which kept our slot reserved — do not re-increment.
-  }
-  const release = (): void => {
-    const next = queue.shift()
-    if (next) {
-      next()
-    } else {
-      active -= 1
-    }
-  }
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
-    await acquire()
-    try {
-      return await fn()
-    } finally {
-      release()
-    }
-  }
 }
 
 /** Converts vm-realm values into plain JSON-safe host values (drops functions/cycles). */

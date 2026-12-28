@@ -9,12 +9,16 @@ import { z } from "zod"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
+import type { ApprovalRequest } from "../types"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { isShellTaskMonitorToolName } from "./shell-task-monitor"
+import * as admission from "./tool-admission"
 import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 import { LocalBotHost, type BotRunPort } from "../bots/host"
 import { BotStore } from "../bots/store"
 
 type Request = {
+  tool?: object
   toolCall: { name: string; id?: string; args?: unknown }
   runtime?: { signal?: AbortSignal }
 }
@@ -44,7 +48,7 @@ const declarations = new Set([
   "isRecord",
   "executeCommandFromToolArgs",
   "classifyToolConcurrency",
-  "shouldFastRejectActiveWorkflow",
+  "duplicateWorkflowError",
   "AsyncRWLock",
   "AsyncSemaphore",
   "toolConcurrencyLocks",
@@ -90,6 +94,7 @@ function createGate(
   options: {
     queueId?: string
     workflowThreadId?: string
+    pendingWorkflowLaunchError?: (threadId: string) => string | undefined
     activeWorkflowThreadIds?: readonly string[]
     classifyCommandConcurrency?: () => "exclusive" | "parallel_safe"
   } = {}
@@ -99,9 +104,12 @@ function createGate(
     console,
     exports: {},
     AsyncRWLock, AsyncSemaphore,
+    ...admission,
+    isShellTaskMonitorToolName,
     DESIGN_CAPABILITY_TOOL_NAMES,
     createMiddleware: (config: Middleware) => config,
     ToolMessage,
+    pendingWorkflowLaunchError: options.pendingWorkflowLaunchError ?? (() => undefined),
     workflowRunManager: {
       isActive: (threadId: string) => options.activeWorkflowThreadIds?.includes(threadId) ?? false,
       activeRunId: () => "wf_existing_run"
@@ -150,6 +158,130 @@ const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 const request = (name: string, id = name, args?: unknown): Request => ({
   toolCall: { name, id, args }
 })
+
+describe("registered tools in a shared queue", () => {
+  it("shares with readers across gates but excludes writers", async () => {
+    const gate = createGate()
+    const child = gate.forQueue("shared-test-workspace")
+    const tool = admission.registerToolConcurrency({ name: "query" }, "shared")
+    const release = deferred()
+    const held = gate.wrapToolCall({ ...request(tool.name), tool }, () => release.promise)
+    const read = vi.fn(async () => "read")
+    const write = vi.fn(async () => "write")
+    const reader = child.wrapToolCall(request("read_file"), read)
+    const writer = child.wrapToolCall(request("code_exec"), write)
+    try {
+      await turn()
+      expect(read).toHaveBeenCalledOnce()
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await Promise.all([held, reader, writer])
+    }
+    expect(write).toHaveBeenCalledOnce()
+  })
+
+  it("does not borrow task slots or the writer gate, even in the opposite direction", async () => {
+    const gate = createGate()
+    const tool = admission.registerToolConcurrency({ name: "query" }, "independent")
+    const release = deferred()
+    const hold = () => release.promise
+    const tasks = Array.from({ length: 3 }, () => gate.wrapToolCall(request("task"), hold))
+    const writer = vi.fn(hold)
+    const query = vi.fn(hold)
+    const firstQuery = vi.fn(hold)
+    const first = gate.wrapToolCall({ ...request(tool.name), tool }, firstQuery)
+    const write = gate.wrapToolCall(request("code_exec"), writer)
+    const second = gate.wrapToolCall({ ...request(tool.name), tool }, query)
+    try {
+      await turn()
+      expect(firstQuery).toHaveBeenCalledOnce()
+      expect(writer).toHaveBeenCalledOnce()
+      expect(query).toHaveBeenCalledOnce()
+    } finally {
+      release.resolve()
+      await Promise.all([...tasks, first, write, second])
+    }
+  })
+
+  it("isolates a nested independent handler from the interactive parent's permit", async () => {
+    const gate = createGate()
+    const tool = admission.registerToolConcurrency({ name: "query" }, "independent")
+    const independent = { ...request(tool.name), tool }
+    const release = deferred()
+    const started = deferred()
+    const outer = gate.wrapToolCall(request("code_exec"), () =>
+      gate.wrapToolCall(independent, () =>
+        admission.waitForToolApproval({ operation: "execute" } as ApprovalRequest, async () => {
+          started.resolve()
+          await release.promise
+        })
+      )
+    )
+    await started.promise
+    const read = vi.fn(async () => "ready")
+    const pending = gate.wrapToolCall(request("grep"), read)
+    try {
+      await turn()
+      expect(read).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await Promise.all([outer, pending])
+    }
+    expect(read).toHaveBeenCalledOnce()
+  })
+
+  it("preserves capability checks for registered browser tools and their child gates", async () => {
+    const gate = createGate(false, true)
+    const child = gate.forQueue("shared-test-workspace")
+    const tool = admission.registerToolConcurrency({ name: "bot_browser" }, "independent")
+    const release = deferred()
+    const writer = gate.withFileLock(() => release.promise)
+    const action = (action: string) => ({ ...request(tool.name, action, { action }), tool })
+    const valid = vi.fn(async () => "valid")
+    const invalid = vi.fn(async () => "invalid")
+    const allowed = child.wrapToolCall(action("observe"), valid)
+    const blocked = child.wrapToolCall(action("unknown"), invalid)
+    try {
+      await turn()
+      expect(valid).toHaveBeenCalledOnce()
+      expect(invalid).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await Promise.all([writer, allowed, blocked])
+    }
+    expect(invalid).toHaveBeenCalledOnce()
+  })
+
+  it("keeps independent cancellation, handler errors and propagated busy receipts distinct", async () => {
+    const gate = createGate()
+    const tool = admission.registerToolConcurrency({ name: "query" }, "independent")
+    const call = { ...request(tool.name), tool }
+    const handler = vi.fn(async () => "cancelled")
+    await expect(
+      gate.wrapToolCall(
+        {
+          ...call,
+          runtime: { signal: AbortSignal.abort() }
+        },
+        handler
+      )
+    ).rejects.toMatchObject({ name: "AbortError" })
+    expect(handler).not.toHaveBeenCalled()
+    const failure = new Error("handler failed")
+    await expect(
+      gate.wrapToolCall(call, async () => {
+        throw failure
+      })
+    ).rejects.toBe(failure)
+    const busy = await gate.wrapToolCall(call, async () => {
+      throw new admission.ToolQueueBusy("tool")
+    })
+    expect(busy).toMatchObject({ status: "error", tool_call_id: tool.name })
+    await expect(gate.wrapToolCall(request("code_exec"), async () => "ok")).resolves.toBe("ok")
+  })
+})
+
 const humanWaits = [
   { name: "request_user_input", args: undefined },
   { name: "bot_work_delete", args: undefined },
@@ -269,6 +401,21 @@ describe("shared Bot workspaces", () => {
 })
 
 describe("active workflow rejection", () => {
+  it("blocks hooks when another workflow reaches approval while this launch is queued", async () => {
+    const pendingWorkflowLaunchError = vi.fn<() => string | undefined>(() => undefined)
+    const gate = createGate(false, false, { pendingWorkflowLaunchError })
+    const held = Promise.withResolvers<void>()
+    const writer = gate.withFileLock(() => held.promise)
+    const hooks = vi.fn(async () => "should not run")
+    const queued = gate.wrapToolCall(request("workflow", "queued"), hooks)
+    expect(pendingWorkflowLaunchError).toHaveBeenCalledOnce()
+    pendingWorkflowLaunchError.mockReturnValue("already pending")
+    held.resolve()
+    await writer
+    expect(await queued).toMatchObject({ status: "error", tool_call_id: "queued" })
+    expect(hooks).not.toHaveBeenCalled()
+  })
+
   it.each([
     { queueId: "bot-private", workflowThreadId: "private-thread" },
     { queueId: "bot-group-room", workflowThreadId: "group-member-thread" },
@@ -676,6 +823,20 @@ describe("shared-workspace user input", () => {
       }
     }
   )
+  it("allows the browser help alias with only the inherited Bot browser capability", async () => {
+    const gate = createGate(false, true)
+    const done = deferred()
+    const help = gate.wrapToolCall(request("bot_request_browser_help"), () => done.promise)
+    const handler = vi.fn(async () => "ok")
+    const peer = gate.wrapToolCall(request("grep"), handler)
+    try {
+      await turn()
+      expect(handler).toHaveBeenCalledOnce()
+    } finally {
+      done.resolve()
+      await Promise.all([help, peer])
+    }
+  })
   it.each([
     "observe",
     "navigate",
@@ -692,6 +853,7 @@ describe("shared-workspace user input", () => {
     "fill_form",
     "wait",
     "evaluate",
+    "read_wps_document",
     "back"
   ])(
     "allows peer file tools during a trusted Bot browser %s wait while serializing file writers",
@@ -732,7 +894,7 @@ describe("shared-workspace user input", () => {
     }
   )
 
-  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "back"])(
+  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "read_wps_document", "back"])(
     "keeps browser %s behind the file gate without the trusted browser opt-in",
     async (action) => {
       for (const userInputWithoutToolLock of [false, true]) {

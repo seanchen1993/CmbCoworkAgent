@@ -26,7 +26,9 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
   const remove = vi.fn(async () => {})
   const enqueue = vi.fn(async () => [])
   const cards = {
-    publish: vi.fn(async (_input: unknown) => (cardAccepted ? { interactionId: "card" } : null)),
+    publish: vi.fn<(_input: unknown) => Promise<{ interactionId: string } | null>>(
+      async () => (cardAccepted ? { interactionId: "card" } : null)
+    ),
     interactions: { findByRequestRef: () => ({ interactionId: "card", targetLabel: "Feature" }) },
     resolveDetached: vi.fn()
   }
@@ -67,8 +69,10 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
     command: "git status --short",
     cwd: tmpdir()
   } as ApprovalRequest
-  const register = () =>
+  const register = (trackRemoteDelivery?: (delivery: Promise<boolean>) => void, desktopOwnerId?: number) =>
     broker.register({
+      trackRemoteDelivery,
+      desktopOwnerId,
       threadId: "stage__worker",
       runtimeThreadId: "stage__worker",
       request,
@@ -99,10 +103,23 @@ function setup(cardAccepted = true, enabled = true, desktop = false) {
   }
 }
 
+it("does not publish a desktop-bound file approval to IM", async () => {
+  const ctx = setup()
+  const track = vi.fn()
+  ctx.register(track, 7)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(track).not.toHaveBeenCalled()
+  expect(ctx.cards.publish).not.toHaveBeenCalled()
+  expect(ctx.enqueue).not.toHaveBeenCalled()
+  expect(ctx.record).not.toHaveBeenCalled()
+})
+
 it("routes a project child approval to its group and applies one owner-checked card receipt", async () => {
   const ctx = setup()
   expect(ctx.service.canPublish("stage__worker")).toBe(true)
-  ctx.register()
+  const delivered = vi.fn()
+  ctx.register(delivery => void delivery.then(delivered))
+  await vi.waitFor(() => expect(delivered).toHaveBeenCalledWith(true))
   await vi.waitFor(() => expect(ctx.cards.publish).toHaveBeenCalledOnce())
   const published = ctx.cards.publish.mock.calls[0][0] as unknown as {
     build: (tag: string) => unknown
@@ -134,7 +151,9 @@ it("routes a project child approval to its group and applies one owner-checked c
 
 it("keeps an old gateway's rejected group card on desktop without exposing actionable text approval", async () => {
   const ctx = setup(false)
-  ctx.register()
+  const delivered = vi.fn()
+  ctx.register(delivery => void delivery.then(delivered))
+  await vi.waitFor(() => expect(delivered).toHaveBeenCalledWith(true))
   await vi.waitFor(() => expect(ctx.enqueue).toHaveBeenCalledOnce())
   expect(JSON.stringify(ctx.enqueue.mock.calls)).toContain("网关尚未升级")
   expect(JSON.stringify(ctx.enqueue.mock.calls)).not.toContain("/批准")

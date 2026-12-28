@@ -1,3 +1,4 @@
+import type { WebContents } from "electron"
 import type { ApprovalDecision, ApprovalDecisionType, ApprovalRequest } from "../types"
 
 export type ApprovalDecisionSource =
@@ -13,6 +14,8 @@ export interface ApprovalBrokerRegistration {
   desktopOwnerId?: number
   threadId: string
   runtimeThreadId: string
+  /** Register during dispatch, including notices that direct the owner back to the desktop. */
+  trackRemoteDelivery?: (delivery: Promise<boolean>) => void
   resolve: (decision: ApprovalDecision) => void
 }
 
@@ -40,6 +43,9 @@ type PendingListener = (registration: Readonly<ApprovalBrokerRegistration>) => v
 type RemovedListener = (requestId: string) => void
 
 export class ApprovalDecisionBroker {
+  /** Set by the main process. Auxiliary windows cannot display approvals. */
+  getDesktopRecipient: () => Pick<WebContents, "id" | "send"> | null = () => null
+
   private readonly pending = new Map<string, ApprovalBrokerRegistration>()
   private readonly pendingListeners = new Set<PendingListener>()
   private readonly removedListeners = new Set<RemovedListener>()

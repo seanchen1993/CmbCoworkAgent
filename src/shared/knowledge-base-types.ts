@@ -3,7 +3,21 @@ export type KnowledgeBaseType = 0 | 1
 export type KnowledgeWorkspaceRole = "read" | "write"
 export type KnowledgeWorkspaceStatus = "not_downloaded" | "success" | "failed" | "blocked"
 
+export function knowledgeLoginUrl(repoUrl: string): URL | null {
+  const url = URL.parse(repoUrl)
+  return url?.protocol === "https:" && !url.username && !url.password ? url : null
+}
+
+export interface KnowledgeGitLogin {
+  operationId: string
+  mode: "system" | "terminal" | "terminal-basic"
+  repoUrl: string
+}
+
+export type KnowledgeAuthIssue = "required" | "rejected"
+
 export interface KnowledgeWorkspaceState {
+  authIssue?: KnowledgeAuthIssue
   role: KnowledgeWorkspaceRole
   status: KnowledgeWorkspaceStatus
   lastError: string | null
@@ -23,6 +37,13 @@ export interface KnowledgeBaseStateItem {
   visibility: KnowledgeBaseVisibility
   lastSuccessfulSyncAt?: string
   workspaces: KnowledgeWorkspaceState[]
+}
+
+export function knowledgeCredentialTarget(item: KnowledgeBaseStateItem): URL | null {
+  return item.visibility === "visible" &&
+    item.workspaces.some((workspace) => workspace.status === "failed")
+    ? knowledgeLoginUrl(item.repoUrl)
+    : null
 }
 
 export interface KnowledgeBaseState {
@@ -57,6 +78,7 @@ export interface KnowledgeBaseListResult {
 }
 
 export interface KnowledgeWorkspaceSyncResult {
+  authIssue?: KnowledgeAuthIssue
   role: KnowledgeWorkspaceRole
   status: "downloaded" | "up_to_date" | "paused" | "failed"
   message: string
@@ -64,8 +86,9 @@ export interface KnowledgeWorkspaceSyncResult {
 
 export interface KnowledgeBaseSyncResult {
   idKey: string
-  status: "downloaded" | "up_to_date" | "paused" | "partial" | "failed"
+  status: "downloaded" | "up_to_date" | "paused" | "partial" | "failed" | "cancelled"
   message: string
+  credentialsNotSaved?: true
   workspaces: KnowledgeWorkspaceSyncResult[]
 }
 

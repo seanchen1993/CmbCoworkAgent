@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import {
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   featureDeliveryPhaseDates,
   type FeatureDeliveryFilters
 } from "../../shared/feature-delivery"
@@ -43,7 +44,8 @@ function feature(featureCode: string, room: string, groupCode: string, prjCode: 
     featureCode,
     featureName: featureCode,
     featureExecuteTeam: PROJECT_METRIC_TEAM,
-    approvedDate: "2026-11-30 18:00:00",
+    approvedDate: "2026-10-30 15:00:00",
+    receiveFeatureTime: "2026-11-30 18:00:00",
     featureExecuteRoom: room,
     featureDevGroupName: "应用开发组",
     featureDevGroupCode: groupCode,
@@ -55,12 +57,25 @@ function feature(featureCode: string, room: string, groupCode: string, prjCode: 
 function mockDependencies(allowedRoomNames: string[] | null = null) {
   const implementations = [
     feature("F1", "甲室", "A1", "P1"),
-    { ...feature("F1", "乙室", "B1", "P2"), type: "技术类特性" },
+    {
+      ...feature("F1", "乙室", "B1", "P2"),
+      type: "技术类特性",
+      receiveFeatureTime: "2026-11-30 16:00:00"
+    },
     feature("F2", "甲室", "A1", "P3"),
     feature("F3", "甲室", "A1", "missing"),
     { ...feature("F4", "甲室", "A2", null), featureDevGroupName: "基础组" },
     { ...feature("F5", "甲室", "A2", "P4"), featureDevGroupName: "基础组" },
-    { ...feature("out-of-range", "甲室", "A2", null), approvedDate: "2026-12-01 00:00:00" }
+    {
+      ...feature("out-of-range", "甲室", "A2", null),
+      approvedDate: "2026-11-30 18:00:00",
+      receiveFeatureTime: "2026-12-01 00:00:00"
+    },
+    {
+      ...feature("missing-receive-time", "甲室", "A2", null),
+      approvedDate: "2026-11-30 18:00:00",
+      receiveFeatureTime: undefined
+    }
   ]
   const projects = [
     {
@@ -121,6 +136,21 @@ describe("feature delivery", () => {
       range: { from: "2026-12-11", to: "2026-12-11" }
     }
     const report = await fetchFeatureDelivery(today, deps, 1, 20)
+    expect(new Set(report.featureTypes)).toEqual(
+      new Set([
+        "业务类",
+        "报表类",
+        "数据应用类",
+        "指标类",
+        "入湖类",
+        "模型算法类",
+        "技术类",
+        "技术类特性",
+        "非开发类",
+        "专项类",
+        "未分类"
+      ])
+    )
     expect(report.summary.counts).toEqual({
       待立项: 6,
       开发中: 6,
@@ -131,6 +161,7 @@ describe("feature delivery", () => {
     expect(report.rows).toHaveLength(20)
     expect((await fetchFeatureDelivery(today, deps, 2, 20)).rows).toHaveLength(10)
     expect(report.rows[0].featureCode).toBe(report.rows[1].featureCode)
+    expect(report.rows[0].type).toBe(report.rows[1].type)
     expect(report.rows[0].groupCode).not.toBe(report.rows[1].groupCode)
 
     const options = await featureDeliveryOrgOptions(today, deps)
@@ -153,7 +184,7 @@ describe("feature delivery", () => {
     expect(query).not.toHaveBeenCalled()
   })
 
-  it("retains cross-group rows and uses approval dates with project dates outside the period", async () => {
+  it("retains cross-group rows and uses receive times with project dates outside the period", async () => {
     const deps = mockDependencies()
     const report = await fetchFeatureDelivery(filters, deps, 1, 20)
     expect(report.summary.counts).toEqual({
@@ -166,6 +197,7 @@ describe("feature delivery", () => {
     expect(report.rows.filter((row) => row.featureCode === "F1")).toHaveLength(2)
     expect(report.rows[0]).toMatchObject({
       state: "已交付",
+      receiveFeatureTime: "2026-11-30 18:00:00",
       createDate: "2026-11-30",
       onlineDate: "2026-12-03",
       testDate: "2026-12-02 10:00:00",
@@ -175,13 +207,19 @@ describe("feature delivery", () => {
       releaseDays: 1
     })
     expect(report.rows[0].testingDays).toBeCloseTo(4 / 24)
+    expect(report.rows[0].issues).toContain(`测试耗时：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`)
     expect(report.rows.find((row) => row.prjCode === "P2")).toMatchObject({
       state: "测试中",
+      receiveFeatureTime: "2026-11-30 16:00:00",
       testDate: "2026-12-02 10:00:00",
       testEndDate: "",
       releaseDays: null
     })
-    expect(deps.query.mock.calls.find(([index]) => index === "features")?.[1].sort).toEqual([
+    const featureRequest = deps.query.mock.calls.find(([index]) => index === "features")?.[1]
+    expect(featureRequest?._source).toEqual({
+      includes: expect.arrayContaining(["receiveFeatureTime"])
+    })
+    expect(featureRequest?.sort).toEqual([
       { featureCode: "asc" },
       { featureDevGroupCode: "asc" },
       { prjCode: "asc" }
@@ -229,7 +267,7 @@ describe("feature delivery", () => {
     expect(selected[1].header.slice(12, 19)).toEqual([
       "项目编号",
       "项目名称",
-      "特性审批完成日期",
+      "收到特性时间",
       "立项日期",
       "首次发起 ST/UAT 时间",
       "首次 ST/UAT 结束时间",
@@ -270,7 +308,7 @@ describe("feature delivery", () => {
 
   it("applies type to the whole report and progress only to the detail rows and pagination", async () => {
     const deps = mockDependencies()
-    const byType = { ...filters, featureType: "业务类" }
+    const byType = { ...filters, featureTypes: ["业务类"] }
     const selected = { ...byType, detailState: "待立项" as const }
     const full = await fetchFeatureDelivery(byType, deps, 1, 20)
     const result = await fetchFeatureDelivery(selected, deps, 2, 20)
@@ -293,6 +331,69 @@ describe("feature delivery", () => {
     expect(sheets[0].summaryRows).not.toContainEqual(["特性进展", "待立项"])
     expect(sheets[1].summaryRows).toContainEqual(["特性进展", "待立项"])
     expect(sheets[1].rows.map((row) => row[7])).toEqual(["待立项", "待立项"])
+  })
+
+  it("searches all four identity fields before pagination and applies the same search to exported details", async () => {
+    const deps = {
+      ...mockDependencies(),
+      mockFacts: {
+        features: [
+          ...Array.from({ length: 20 }, (_, index) => feature(`F${index}`, "甲室", "A1", null)),
+          { ...feature("FEAT-XYZ", "甲室", "A1", "PRJ-ABC"), featureName: "客户标签检索" }
+        ],
+        projects: [{ prjCode: "PRJ-ABC", prjName: "客户画像项目", createDate: "2026-11-30" }]
+      }
+    }
+    const full = await fetchFeatureDelivery(filters, deps, 1, 20)
+    expect(full.rows.map((row) => row.featureCode)).not.toContain("FEAT-XYZ")
+
+    for (const detailKeyword of ["xyz", "标签", "  abc  ", "画像"]) {
+      const matched = await fetchFeatureDelivery({ ...filters, detailKeyword }, deps, 1, 20)
+      expect(matched.rows.map((row) => row.featureCode)).toEqual(["FEAT-XYZ"])
+      expect(matched.detailTotal).toBe(1)
+      expect(matched.summary).toEqual(full.summary)
+    }
+
+    const selected = { ...filters, detailKeyword: "画像" }
+    const [summary, detail] = await exportFeatureDelivery(selected, deps)
+    expect(summary.rows.at(-1)?.[6]).toBe(21)
+    expect(summary.summaryRows).not.toContainEqual(["搜索关键词", "画像"])
+    expect(detail.summaryRows).toContainEqual(["搜索关键词", "画像"])
+    expect(detail.rows.map((row) => row[0])).toEqual(["FEAT-XYZ"])
+
+    const pending = await fetchFeatureDelivery({ ...selected, detailState: "待立项" }, deps, 1, 20)
+    expect(pending.detailTotal).toBe(0)
+    const cleared = await fetchFeatureDelivery({ ...selected, detailKeyword: " " }, deps, 1, 20)
+    expect(cleared.detailTotal).toBe(full.detailTotal)
+  })
+
+  it("uses the union of selected types in the summary, detail and export", async () => {
+    const deps = {
+      ...mockDependencies(),
+      mockFacts: {
+        features: [
+          { ...feature("F1", "甲室", "A1", null), type: "入湖类" },
+          { ...feature("F2", "甲室", "A1", null), type: "非开发类" },
+          { ...feature("F3", "甲室", "A1", null), type: "" }
+        ],
+        projects: []
+      }
+    }
+    const selected = { ...filters, featureTypes: ["入湖类", "非开发类"] }
+    const result = await fetchFeatureDelivery(selected, deps, 1, 20)
+
+    expect(result.featureTypes).toEqual(expect.arrayContaining(["入湖类", "非开发类", "未分类"]))
+    expect(result.summary.total).toBe(2)
+    expect(result.detailTotal).toBe(2)
+    expect(result.rows.map((row) => row.type).sort()).toEqual(["入湖类", "非开发类"])
+
+    const [summary, detail] = await exportFeatureDelivery(selected, deps)
+    expect(summary.summaryRows).toContainEqual(["特性类型", "入湖类、非开发类"])
+    expect(summary.rows.at(-1)?.[6]).toBe(2)
+    expect(detail.rows.map((row) => row[2]).sort()).toEqual(["入湖类", "非开发类"])
+
+    const cleared = await fetchFeatureDelivery({ ...filters, featureTypes: [] }, deps, 1, 20)
+    expect(cleared.summary.total).toBe(3)
   })
 
   it("filters and exports projects awaiting release using the UAT end when ST has not started", async () => {
@@ -445,10 +546,13 @@ describe("feature delivery", () => {
       })
       expect(summary.durations.testingDays.p90).toBe(testing.testingDays)
       expect(summary.durations.releaseDays.p90).toBe(awaitingRelease.releaseDays)
-      expect(Object.values(summary.durations).map((stats) => stats.sampleCount)).toEqual([6, 4, 3, 2])
-      expect(Object.values(summary.completedDurations).map((stats) => stats.sampleCount)).toEqual([
-        4, 3, 2, 1
+      expect(Object.values(summary.durations).map((stats) => stats.sampleCount)).toEqual([
+        6, 4, 2, 2
       ])
+      expect(Object.values(summary.completedDurations).map((stats) => stats.sampleCount)).toEqual([
+        4, 3, 1, 1
+      ])
+      expect(summary.completedDurations.testingDays.mean).toBe(awaitingRelease.testingDays)
       expect(summary.completedDurations.testingDays.p90).toBe(awaitingRelease.testingDays)
       expect(summary.completedDurations.releaseDays.p90).toBe(rows[0].releaseDays)
 
@@ -458,10 +562,64 @@ describe("feature delivery", () => {
         "统计时间（北京时间）",
         "2026-12-08 16:00:00"
       ])
+      const total = sheets[0].rows.find((row) => row[0] === "合计")
+      expect(total?.[sheets[0].header.indexOf("平均测试耗时")]).toMatchObject({
+        value: expect.closeTo((4 + 6 / 24 + 2 + 7 / 24) / 2)
+      })
+      expect(total?.[sheets[0].header.indexOf("测试耗时 P90")]).toMatchObject({
+        value: 4 + 6 / 24
+      })
+      const detail = sheets[1]
+      const excluded = detail.rows.find((row) => row[detail.header.indexOf("项目编号")] === "P1")
+      expect(excluded?.[detail.header.indexOf("测试耗时")]).toMatchObject({ value: 4 / 24 })
+      expect(excluded?.[detail.header.indexOf("数据说明")]).toContain(
+        FEATURE_DELIVERY_SAME_DAY_TEST_NOTE
+      )
+      expect(sheets.at(-1)?.rows.find((row) => row[0] === "测试耗时")?.[1]).toContain(
+        FEATURE_DELIVERY_SAME_DAY_TEST_NOTE
+      )
       expect(sheets.at(-1)?.rows).toContainEqual([
         "统计时间",
         "进行中的耗时以本工作簿标注的统计时间为准，可能与页面统计时间不同。"
       ])
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  it("uses Beijing dates for completed UAT and keeps ongoing and cross-day samples", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-07T16:00:00+08:00"))
+    try {
+      const projects = [
+        {
+          prjCode: "P1",
+          firstUatStartDate: "2026-12-06T23:00:00Z",
+          firstUatEndDate: "2026-12-07T02:00:00Z"
+        },
+        { prjCode: "P2", firstStStartDate: "2026-12-07 10:00:00" },
+        {
+          prjCode: "P3",
+          firstStStartDate: "2026-12-05 10:00:00",
+          firstStEndDate: "2026-12-06 14:00:00"
+        }
+      ].map((project) => ({ roomName: "甲室", createDate: "2026-12-01", ...project }))
+      const deps = {
+        ...mockDependencies(),
+        mockFacts: {
+          features: projects.map(({ prjCode }) => feature(prjCode, "甲室", "A1", prjCode)),
+          projects
+        }
+      }
+      const { rows, summary } = await fetchFeatureDelivery(filters, deps, 1, 20)
+      expect(rows.find((row) => row.prjCode === "P1")).toMatchObject({
+        testDate: "2026-12-07 07:00:00",
+        testEndDate: "2026-12-07 10:00:00",
+        testingDays: 3 / 24,
+        issues: [`测试耗时：${FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}`]
+      })
+      expect(summary.counts).toMatchObject({ 测试中: 1, 待上线: 2 })
+      expect(summary.durations.testingDays).toEqual({ mean: 0.125, p90: 0.25, sampleCount: 2 })
+      expect(summary.completedDurations.testingDays).toEqual({ mean: 0, p90: 0, sampleCount: 1 })
     } finally {
       clock.mockRestore()
     }
@@ -477,7 +635,7 @@ describe("feature delivery", () => {
       mockFacts: {
         features: Array.from({ length: 21 }, (_, index) => ({
           ...feature(`F${index}`, "甲室", "A1", null),
-          approvedDate: `2026-11-30 ${String(20 - index).padStart(2, "0")}:00:00`
+          receiveFeatureTime: `2026-11-30 ${String(20 - index).padStart(2, "0")}:00:00`
         })),
         projects: []
       }

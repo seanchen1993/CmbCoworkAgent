@@ -62,9 +62,10 @@ import {
   isTrustedRendererUrl,
   resolveTrustedRendererUrl
 } from "./main-log-forwarding"
+import { monitorMainWindow, logWindowMetrics } from "./window-health"
 import { registerPathOpenersHandlers } from "./ipc/path-openers"
 import { scheduleHardDeadline, waitBestEffort } from "./shutdown-deadline"
-import { createNativeClosePrompt } from "./native-close-prompt"
+import { createNativeClosePrompt, deliverClosePrompt } from "./native-close-prompt"
 import { shouldBlockEmbeddedNavigation } from "./html-preview-navigation"
 import {
   clearAppAttention,
@@ -97,8 +98,11 @@ import {
 import {
   configureAgentGraphRecursionLimit,
   configureAgentToolStrategy,
+  configureDecisionFeatures,
   getAgentToolStrategy,
+  getDecisionFeatures,
   isAgentToolStrategy,
+  isDecisionFeatures,
   configureWorkflowWorktreeRemoveTimeoutMinutes,
   configureWorkflowWorktreeTimeoutMinutes,
   getAgentGraphRecursionLimit,
@@ -107,6 +111,8 @@ import {
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
+  configureGarbledGuard,
+  getGarbledGuard,
   configureRepetitionGuard,
   getRepetitionGuard,
   type AgentRuntimeSettings
@@ -123,6 +129,7 @@ const GIT_CHANGE_NOTICE_GET_CHANNEL = "app:get-git-change-notice-enabled"
 const GIT_CHANGE_NOTICE_SET_CHANNEL = "app:set-git-change-notice-enabled"
 const AGENT_RUNTIME_SETTINGS_GET_CHANNEL = "app:get-agent-runtime-settings"
 const AGENT_TOOL_STRATEGY_SET_CHANNEL = "app:set-agent-tool-strategy"
+const DECISION_FEATURES_SET_CHANNEL = "app:set-decision-features"
 const AGENT_RUNTIME_RECURSION_LIMIT_SET_CHANNEL = "app:set-agent-runtime-recursion-limit"
 const WORKFLOW_WORKTREE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-timeout"
 const WORKFLOW_WORKTREE_REMOVE_TIMEOUT_SET_CHANNEL = "app:set-workflow-worktree-remove-timeout"
@@ -385,6 +392,7 @@ import { registerGitHandlers } from "./ipc/git"
 import { registerPluginHandlers } from "./ipc/plugins"
 import { registerPluginFileHandlers } from "./ipc/plugin-files"
 import { registerSandboxHandlers } from "./ipc/sandbox"
+import { approvalDecisionBroker } from "./agent/approval-decision-broker"
 import { registerOptimizerHandlers } from "./ipc/optimizer"
 import { registerHooksHandlers } from "./ipc/hooks"
 import { closeHookCatalogWorker } from "./hook-catalog/client"
@@ -496,9 +504,12 @@ import {
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
+  getStoredGarbledGuard,
+  setStoredGarbledGuard,
   getStoredRepetitionGuard,
   setStoredRepetitionGuard,
   getStoredAgentToolStrategy,
+  getStoredDecisionFeatures,
   getStoredModelRetrySettings,
   getStoredWorkflowWorktreeRemoveTimeoutMinutes,
   getStoredWorkflowWorktreeTimeoutMinutes,
@@ -508,6 +519,7 @@ import {
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
+  setStoredDecisionFeatures,
   setStoredModelRetrySettings,
   setStoredWorkflowWorktreeRemoveTimeoutMinutes,
   setStoredWorkflowWorktreeTimeoutMinutes,
@@ -746,19 +758,15 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
   closeToTrayPromptTimer = setTimeout(() => {
     if (closeToTrayPromptRequestId === requestId) {
       console.warn("[Main] Close-to-tray prompt timed out")
-      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-        const event: CloseToTrayPromptEvent = {
-          type: "dismiss",
-          requestId,
-          reason: "timeout"
-        }
-        mainWindow.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
-      }
-      clearCloseToTrayPromptState()
-      requestNativeWindowCloseChoice(window)
+      logWindowMetrics(window, "close-timeout")
+      const event: CloseToTrayPromptEvent = { type: "dismiss", requestId, reason: "timeout" }
+      deliverClosePrompt(
+        event.type,
+        () => window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event),
+        () => requestNativeWindowCloseChoice(window)
+      )
     }
   }, CLOSE_TO_TRAY_PROMPT_TIMEOUT_MS)
-  window.focus()
   const event: CloseToTrayPromptEvent = {
     type: "open",
     requestId,
@@ -767,7 +775,14 @@ function requestWindowCloseChoice(window: BrowserWindow, reason: CloseToTrayProm
     canMinimizeToTray: trayAvailable,
     rememberChoiceAllowed: closeToTrayPromptRememberChoiceAllowed
   }
-  window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+  deliverClosePrompt(
+    event.type,
+    () => {
+      window.focus()
+      window.webContents.send(CLOSE_TO_TRAY_PROMPT_CHANNEL, event)
+    },
+    () => requestNativeWindowCloseChoice(window)
+  )
 }
 
 function createWindow(): void {
@@ -793,6 +808,7 @@ function createWindow(): void {
     ) // 自动隐藏菜单栏
   })
 
+  monitorMainWindow(mainWindow)
   mainWindow.on("ready-to-show", () => {
     mainWindow?.show()
     applyMacDockIcon()
@@ -811,6 +827,7 @@ function createWindow(): void {
     mainWindowUnresponsive = true
     mainLogForwardingGate.disableForLifecycle()
     console.warn("[Main] BrowserWindow became unresponsive")
+    if (mainWindow) logWindowMetrics(mainWindow, "unresponsive")
   })
 
   /** One recovery per window: see the render-process-gone handler below. */
@@ -1102,7 +1119,9 @@ if (browserNativeMessagingHostLaunch) {
     configureWorkspaceThreadReaders(() => mainWindow, hasActiveWorkspaceWatcher)
     configureAgentGraphRecursionLimit(getStoredAgentGraphRecursionLimit())
     configureAgentToolStrategy(getStoredAgentToolStrategy())
+    configureDecisionFeatures(getStoredDecisionFeatures())
     configureRepetitionGuard(getStoredRepetitionGuard())
+    configureGarbledGuard(getStoredGarbledGuard())
     configureWorkflowWorktreeTimeoutMinutes(getStoredWorkflowWorktreeTimeoutMinutes())
     configureWorkflowWorktreeRemoveTimeoutMinutes(getStoredWorkflowWorktreeRemoveTimeoutMinutes())
 
@@ -1254,12 +1273,22 @@ if (browserNativeMessagingHostLaunch) {
     const configuredRenderer = isDev && process.env["ELECTRON_RENDERER_URL"]
       ? trustedMainRendererUrl
       : import.meta.env.VITE_RENDER_URL
+    const trustedTaskContents = () => {
+      try {
+        if (!mainWindow || mainWindow.isDestroyed()) return null
+        const contents = mainWindow.webContents
+        return !contents.isDestroyed() && !contents.isCrashed() &&
+          isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
+          isTaskCommitRendererUrl(contents.mainFrame?.url, bundledRendererUrl, configuredRenderer)
+          ? contents : null
+      } catch {
+        return null
+      }
+    }
+    approvalDecisionBroker.getDesktopRecipient = trustedTaskContents
     const trustedTaskRenderer = (event: IpcMainInvokeEvent): boolean => {
-      if (!mainWindow || mainWindow.isDestroyed()) return false
-      const contents = mainWindow.webContents
-      return event.sender === contents && event.senderFrame === contents.mainFrame &&
-        isTaskCommitRendererUrl(contents.getURL(), bundledRendererUrl, configuredRenderer) &&
-        isTaskCommitRendererUrl(event.senderFrame?.url, bundledRendererUrl, configuredRenderer)
+      const contents = trustedTaskContents()
+      return event.sender === contents && event.senderFrame === event.sender.mainFrame
     }
     const canReadThreadHistory = (event: IpcMainInvokeEvent, thread: string) =>
       trustedTaskRenderer(event) && ownsSideHistory(event.sender, thread)
@@ -1318,7 +1347,7 @@ if (browserNativeMessagingHostLaunch) {
     ipcMain.handle("uiGuides:acknowledge", (_event, config: UiGuideConfig) =>
       acknowledgeUiGuide(getDb(), config)
     )
-    registerHarnessBoardHandlers(ipcMain)
+    registerHarnessBoardHandlers(ipcMain, trustedTaskRenderer)
     startKnowledgeBaseManager()
     registerUpdaterHandlers()
     registerLspHandlers(ipcMain)
@@ -1426,6 +1455,12 @@ if (browserNativeMessagingHostLaunch) {
       return setStoredModelRetrySettings(value)
     })
 
+    ipcMain.handle("app:set-garbled-guard-enabled", (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
+        throw new Error("Agent runtime settings are only available to the main window")
+      return configureGarbledGuard(setStoredGarbledGuard(value))
+    })
+
     ipcMain.handle("app:set-repetition-guard-enabled", (event, value: unknown) => {
       if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id)
         throw new Error("Agent runtime settings are only available to the main window")
@@ -1442,8 +1477,10 @@ if (browserNativeMessagingHostLaunch) {
       }
       return {
         repetitionGuardEnabled: !!getRepetitionGuard(),
+        garbledGuardEnabled: !!getGarbledGuard(),
         recursionLimit: getAgentGraphRecursionLimit(),
         toolStrategy: getAgentToolStrategy(),
+        decisionFeatures: getDecisionFeatures(),
         workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
         workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
       }
@@ -1466,6 +1503,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: configureAgentGraphRecursionLimit(persisted),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1489,6 +1527,7 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: configureWorkflowWorktreeTimeoutMinutes(persisted),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
         }
@@ -1514,12 +1553,32 @@ if (browserNativeMessagingHostLaunch) {
         return {
           recursionLimit: getAgentGraphRecursionLimit(),
           toolStrategy: getAgentToolStrategy(),
+          decisionFeatures: getDecisionFeatures(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes:
             configureWorkflowWorktreeRemoveTimeoutMinutes(persisted)
         }
       }
     )
+
+    ipcMain.handle(DECISION_FEATURES_SET_CHANNEL, (event, value: unknown): AgentRuntimeSettings => {
+      if (
+        !mainWindow ||
+        mainWindow.isDestroyed() ||
+        event.sender.id !== mainWindow.webContents.id
+      ) {
+        throw new Error("Agent runtime settings are only available to the main window")
+      }
+      if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+      const persisted = setStoredDecisionFeatures(value)
+      return {
+        decisionFeatures: configureDecisionFeatures(persisted),
+        toolStrategy: getAgentToolStrategy(),
+        recursionLimit: getAgentGraphRecursionLimit(),
+        workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
+        workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()
+      }
+    })
 
     ipcMain.handle(
       AGENT_TOOL_STRATEGY_SET_CHANNEL,
@@ -1535,6 +1594,7 @@ if (browserNativeMessagingHostLaunch) {
         const persisted = setStoredAgentToolStrategy(value)
         return {
           toolStrategy: configureAgentToolStrategy(persisted),
+          decisionFeatures: getDecisionFeatures(),
           recursionLimit: getAgentGraphRecursionLimit(),
           workflowWorktreeTimeoutMinutes: getWorkflowWorktreeTimeoutMinutes(),
           workflowWorktreeRemoveTimeoutMinutes: getWorkflowWorktreeRemoveTimeoutMinutes()

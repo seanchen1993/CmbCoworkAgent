@@ -26,6 +26,7 @@ export interface ToolHookMiddlewareOptions {
   workspacePath: string
   threadId: string
   hookScope: HookScopeController
+  getChangedFiles?: () => string[]
   abortSignal?: AbortSignal
   resolveHooksForContext: (event: HookEvent, context: HookContext) => HookConfig[]
   onHookResult?: HookResultCallback
@@ -64,6 +65,7 @@ function buildHookContext(
     toolName,
     toolArgs,
     workspacePath: options.workspacePath,
+    changedFiles: options.getChangedFiles?.(),
     sessionId: options.threadId,
     turnId: options.hookTurnId,
     agentId: getCurrentHookAgentId() ?? options.agentId,
@@ -333,6 +335,7 @@ export function createToolHookMiddleware(options: ToolHookMiddlewareOptions) {
 
         const postContext: HookContext = {
           ...hookContext,
+          changedFiles: options.getChangedFiles?.(),
           toolArgs,
           toolResult: stringifyToolResult(result)
         }

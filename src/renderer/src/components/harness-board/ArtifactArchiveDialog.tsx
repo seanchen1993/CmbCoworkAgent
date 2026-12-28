@@ -4,20 +4,24 @@ import { Button } from "@/components/ui/button"
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogTrigger
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
+import { SystemConstraintsGuideButton } from "./SystemConstraintsGuideButton"
+import { isSelectableKnowledgeBase } from "./knowledge-dialog-utils"
 import { KnowledgeBaseSelector } from "./KnowledgeBaseSelector"
 import type { HarnessArchiveArtifactsOptions } from "../../../../shared/harness-board-types"
-import type { KnowledgeBaseListItem } from "../../../../shared/knowledge-base-types"
+import type { KnowledgeBaseListResult } from "../../../../shared/knowledge-base-types"
 
 interface ArchiveDialogProps {
   projectId: string
   slug: string
-  knowledgeBases: KnowledgeBaseListItem[]
+  knowledgeBases: KnowledgeBaseListResult | null
+  knowledgeBaseLoadFailed: boolean
   formatError: (error: unknown) => string
   onArchived: (knowledgeBaseId: string) => void
 }
@@ -65,6 +69,7 @@ function ArtifactArchiveForm({
   projectId,
   slug,
   knowledgeBases,
+  knowledgeBaseLoadFailed,
   formatError,
   onArchived,
   submitting,
@@ -100,17 +105,16 @@ function ArtifactArchiveForm({
     }
   }, [projectId, slug, formatError])
 
-  const writableKnowledgeBases = knowledgeBases.filter(
-    (item) =>
-      item.knowledgeType === 1 &&
-      item.workspaces.some(
-        (workspace) => workspace.role === "write" && workspace.localValid && !workspace.syncing
-      )
-  )
+  const archiveBases =
+    knowledgeBases?.knowledgeBases.filter(
+      (item) => item.knowledgeType === 1 && item.visibility === "visible"
+    ) ?? []
+  const selectableBases = archiveBases.filter((item) => isSelectableKnowledgeBase(item, 1))
+  const failed = knowledgeBaseLoadFailed || Boolean(knowledgeBases?.queryError)
   const knowledgeBaseId = knowledgeBaseIds[0]
   const canSubmit =
     Boolean(options) &&
-    writableKnowledgeBases.some((item) => item.idKey === knowledgeBaseId) &&
+    selectableBases.some((item) => item.idKey === knowledgeBaseId) &&
     artifactPaths.size > 0 &&
     !submitting
 
@@ -136,25 +140,48 @@ function ArtifactArchiveForm({
   }
 
   return (
-    <DialogContent
-      ref={setPortalContainer}
-      aria-describedby={undefined}
-      className="z-[60] max-w-xl"
-    >
+    <DialogContent ref={setPortalContainer} className="z-[60] max-w-xl">
       <DialogHeader>
         <DialogTitle>产物归档</DialogTitle>
+        <DialogDescription>
+          将项目产物归档至专用知识库，用于后续复用。{" "}
+          <SystemConstraintsGuideButton label="查看使用指引" />
+        </DialogDescription>
       </DialogHeader>
       <div className="max-h-[65vh] space-y-4 overflow-y-auto">
-        <KnowledgeBaseSelector
-          items={writableKnowledgeBases}
-          knowledgeType={1}
-          selectedIds={knowledgeBaseIds}
-          supportsKnowledgeBaseContext
-          disabled={submitting}
-          portalContainer={portalContainer}
-          placeholder="请选择产物归档目标知识库"
-          onChange={setKnowledgeBaseIds}
-        />
+        <div className="space-y-1.5">
+          <KnowledgeBaseSelector
+            items={knowledgeBases?.knowledgeBases ?? []}
+            knowledgeType={1}
+            selectedIds={knowledgeBaseIds}
+            supportsKnowledgeBaseContext
+            disabled={submitting}
+            portalContainer={portalContainer}
+            placeholder="请选择产物归档目标知识库"
+            onChange={setKnowledgeBaseIds}
+          />
+          {selectableBases.length === 0 &&
+            (failed ? (
+              <p role="alert" className="text-xs text-status-critical">
+                知识库加载失败，请稍后重试。
+              </p>
+            ) : (
+              <p role="status" className="text-xs leading-5 text-muted-foreground">
+                {!knowledgeBases ? (
+                  "正在加载知识库…"
+                ) : !knowledgeBases.ready ? (
+                  "知识库配置尚未就绪，请稍后重试。"
+                ) : archiveBases.length > 0 ? (
+                  "暂无可用的归档知识库。"
+                ) : (
+                  <>
+                    暂无可用的归档知识库，请联系所在组织的管理员添加「归档」类型的知识库。{" "}
+                    <SystemConstraintsGuideButton label="查看配置方法" />
+                  </>
+                )}
+              </p>
+            ))}
+        </div>
         {loadError && (
           <p role="alert" className="text-sm text-status-critical">
             {loadError}
