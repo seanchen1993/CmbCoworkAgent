@@ -5,6 +5,50 @@ import { logSlowGrant, type AsyncRWLock } from "./async-lock"
 export const TOOL_QUEUE_WAIT_MS = 90_000
 export const userInputTools = new WeakSet<object>()
 
+export type ToolConcurrencyPolicy = "shared" | "independent"
+
+const registeredPolicies = new WeakMap<object, { name: string; policy: ToolConcurrencyPolicy }>()
+
+/**
+ * Opt a trusted, built-in tool instance out of the default exclusive fallback.
+ * Register in its factory before dispatch. Never derive policy from tool metadata or input.
+ * Existing runtime classifications and conditional exemptions take precedence.
+ *
+ * "shared" competes with writers. Never request a write on the same queue from its handler.
+ * "independent" skips the tool queue. The entire chain (including hooks and rewritten args)
+ * must be safe to overlap and must protect its own resources through actual completion.
+ * Leave dynamic dispatch and tools with unknown side effects unregistered.
+ */
+export function registerToolConcurrency<T extends { name: string }>(
+  tool: T,
+  policy: ToolConcurrencyPolicy
+): T {
+  const name = tool?.name
+  if (typeof name !== "string" || !name.trim()) throw new TypeError("Expected a named tool")
+  if (policy !== "shared" && policy !== "independent") {
+    throw new TypeError("Invalid tool concurrency policy")
+  }
+  const existing = registeredPolicies.get(tool)
+  if (existing) {
+    if (existing.name !== name || existing.policy !== policy) {
+      throw new Error("Tool concurrency registration cannot be changed")
+    }
+  } else {
+    registeredPolicies.set(tool, { name, policy })
+  }
+  return tool
+}
+
+export function getRegisteredToolConcurrency(
+  tool: object | undefined,
+  name: string
+): ToolConcurrencyPolicy | undefined {
+  if (!tool) return undefined
+  const entry = registeredPolicies.get(tool)
+  if (entry?.name === name && "name" in tool && tool.name === name) return entry.policy
+  return undefined
+}
+
 export class ToolQueueBusy extends Error {
   constructor(readonly stage: "tool" | "resume") {
     super(
@@ -47,8 +91,34 @@ type Permit = {
 }
 const current = new AsyncLocalStorage<Permit | undefined>()
 
+type ToolGate = Pick<AsyncRWLock, "take">
+
+/**
+ * Take the local permit first so waiting for a sibling never pins the shared queue.
+ * Both acquisitions belong to one admission (including on approval resume). Never
+ * upgrade or re-enter either lock from the handler.
+ */
+export function createScopedToolGate(local: AsyncRWLock, queue: AsyncRWLock): ToolGate {
+  if (local === queue) throw new Error("Tool scope requires a separate local lock")
+  return {
+    async take(mode, signal) {
+      const releaseLocal = await local.take(mode, signal)
+      try {
+        const releaseQueue = await queue.take("read", signal)
+        return () => {
+          releaseQueue()
+          releaseLocal()
+        }
+      } catch (error) {
+        releaseLocal()
+        throw error
+      }
+    }
+  }
+}
+
 export async function runAdmittedTool<T>(
-  lock: AsyncRWLock,
+  lock: ToolGate,
   mode: "read" | "write",
   operation: () => Promise<T>,
   signal?: AbortSignal,

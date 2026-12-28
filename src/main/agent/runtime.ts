@@ -52,7 +52,10 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
 import {
+  createScopedToolGate,
+  getRegisteredToolConcurrency,
   runAdmittedTool,
+  runDetachedToolWork,
   waitForToolApproval,
   ToolQueueBusy,
   userInputTools,
@@ -736,15 +739,19 @@ coordinatorWorkerManager.setWorkerApprovalProbe(hasPendingApprovalForRuntimeThre
 
 // ─── Tool concurrency: AsyncRWLock (writer-preferring) ──────────────────────
 //
-// Mirrors Codex's `ToolCallRuntime` model (codex-rs/core/src/tools/parallel.rs):
+// The default gate is still queue-wide. A closed graph can opt into local
+// exclusion for one tool. Its middleware lifetime can span multiple batches,
+// unlike Codex's per-sampling-request ToolCallRuntime.
 //   - shared (read lock): reads and file tools with backend resource locking
 //   - exclusive (write lock): side-effecting tools that must run alone
+//   - local-exclusive: middleware write plus queue read, excluding legacy writers
+//   - independent: trusted tools that manage their own resource conflicts
 //   - bypass: task orchestration, bounded separately from resource access
 //
 // Pause only at trusted human decision points. File tools take their resource
 // locks after approval, once they have regained admission.
 
-type ToolConcurrencyTier = "exclusive" | "shared" | "bypass"
+type ToolConcurrencyTier = "exclusive" | "local-exclusive" | "shared" | "independent" | "bypass"
 
 /**
  * Tools that mutate cross-tool shared state (tool registry, scheduler, skill
@@ -859,7 +866,9 @@ function executeCommandFromToolArgs(args: unknown): string | null {
 }
 
 function classifyToolConcurrency(
-  toolCall: { name?: string; args?: unknown } | undefined
+  toolCall: { name?: string; args?: unknown } | undefined,
+  tool?: object,
+  scope?: { tool: { name: string }; name: string }
 ): ToolConcurrencyTier {
   const toolName = toolCall?.name
   if (!toolName) return "exclusive" // safety default: unknown → write lock
@@ -873,11 +882,26 @@ function classifyToolConcurrency(
       : "exclusive"
   }
   if (SHARED_TOOL_NAMES.has(toolName)) return "shared"
-  // Unknown tools (eager MCP tools registered with runtime toolId names,
-  // dynamic plugin tools, custom extras) default to EXCLUSIVE. This matches
-  // Codex's `configured_tool_supports_parallel` default (false). Opting in
-  // to `shared` requires explicit whitelisting — unknown = unsafe.
-  return "exclusive"
+  // Only the default exclusive fallback is eligible. Never reinterpret a hard
+  // exclusion, an unsafe command, or a failed capability check as local.
+  const policy =
+    getRegisteredToolConcurrency(tool, toolName) ??
+    (scope && scope.tool === tool && scope.name === toolName && scope.tool.name === toolName
+      ? "local-exclusive"
+      : undefined)
+  if (!policy) return "exclusive"
+  // A failed capability, identity or action check in the middleware must stay exclusive.
+  if (
+    isShellTaskMonitorToolName(toolName) ||
+    BOT_WORK_COORDINATION_TOOLS.has(toolName) ||
+    toolName === "request_user_input" ||
+    toolName === "bot_send_message" ||
+    toolName === "bot_browser" ||
+    toolName === "bot_request_browser_help"
+  ) {
+    return "exclusive"
+  }
+  return policy
 }
 
 function duplicateWorkflowError(threadId: string): string | undefined {
@@ -949,14 +973,29 @@ function createGradedToolConcurrencyMiddleware(
   {
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
-    workflowThreadId = queueId
+    workflowThreadId = queueId,
+    localExclusiveTool
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
     workflowThreadId?: string
+    /**
+     * Internal opt-in for a closed graph with one middleware instance of its own.
+     * Only for a trusted, graph-local tool with a fixed dispatch chain. Never
+     * derive this from config or enable for dynamic hooks, subagent middleware
+     * reuse, or recovery across graphs. Existing application graphs omit it.
+     */
+    localExclusiveTool?: { name: string }
   } = {}
 ) {
   const lock = getToolConcurrencyLock(queueId)
+  const scope = localExclusiveTool
+    ? {
+        tool: localExclusiveTool,
+        name: localExclusiveTool.name,
+        gate: createScopedToolGate(new AsyncRWLock(), lock)
+      }
+    : undefined
   const taskLimiter = getTaskConcurrencyLimiter(queueId)
   return createMiddleware({
     name: "gradedToolConcurrency",
@@ -1000,15 +1039,18 @@ function createGradedToolConcurrencyMiddleware(
       ) {
         return handler(request)
       }
-      const tier = classifyToolConcurrency(toolCall)
+      const tier = classifyToolConcurrency(toolCall, request.tool, scope)
       // A task can legitimately wait for long-running children. Only cancellation ends its wait.
       if (tier === "bypass") return taskLimiter.run(async () => handler(request), signal)
       try {
+        if (tier === "independent") {
+          return await runDetachedToolWork(async () => handler(request))
+        }
         const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
           toolCall?.name ?? ""
         )
         return await runAdmittedTool(
-          lock,
+          scope && (tier === "shared" || tier === "local-exclusive") ? scope.gate : lock,
           tier === "shared" ? "read" : "write",
           async () => duplicate() ?? handler(request),
           signal,
