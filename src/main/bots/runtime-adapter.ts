@@ -2292,8 +2292,8 @@ export function createLocalBotRunPort(
                       }
                     }
                   }
-                  if (event.type === "started" && work && !work.source && !simulated)
-                    mirrorStandardTurnStreamToRenderer(threadId, event, true)
+                  if (event.type === "started" && threadId === task.threadId)
+                    mirrorStandardTurnStreamToRenderer(threadId, event, work && !work.source && !simulated ? "reply" : "tools")
                   else if (!isBackgroundCommitSkip(event)) {
                     const visible = threadId === task.threadId && (isBotMainUserTurn(task) || resultContext)
                       ? botReplyPreview(event) : event

@@ -17,6 +17,8 @@ import {
   STREAM_TOOL_CALL_ARGS_MODE_KEY
 } from "../../shared/stream-message-wire-mode"
 import { LocalSandbox } from "../agent/local-sandbox"
+import { createManagedTransportAgentRunDelivery } from "../agent/managed-transport-delivery"
+import type { SchedulerRendererEvent } from "../agent/stream-converter"
 import { waitForToolApproval, registerToolConcurrency } from "../agent/tool-admission"
 import { createGradedToolConcurrencyMiddleware, createDeepAgent, getModelInstance, pendingApprovals } from "../agent/runtime"
 import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
@@ -238,7 +240,7 @@ it.each(["T__wf_run_a1", "T__worker__B"])("settles a terminal image despite a se
 
 it("observes independent reads, actual admission order and cancellation without leaking arguments", async () => {
   const events: unknown[] = []
-  const hooks = buildDesktopRunHooks(fakeWindow(events), "phases", () => true, undefined, true)
+  const hooks = buildDesktopRunHooks(fakeWindow(events), "phases", () => true, undefined, "desktop")
   const middleware = createGradedToolConcurrencyMiddleware("phase-test", undefined, hooks)
   const wrap = middleware.wrapToolCall as unknown as (
     req: object, next: () => Promise<string>
@@ -286,6 +288,69 @@ it("observes independent reads, actual admission order and cancellation without 
   expect(JSON.stringify(events)).not.toContain("private argument")
 })
 
+it("mirrors only Bot main tool phases and attributes early sibling results before the next values frame", async () => {
+  const events: SchedulerRendererEvent[] = []
+  const channel = "agent:stream:phase-bot"
+  const { window, send, finish } = createManagedTransportAgentRunDelivery({
+    mirror: (_, event) => events.push(event)
+  })
+  let live = true
+  expect(buildDesktopRunHooks(window, channel, () => true, undefined, "desktop").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "feature", "desktop").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(fakeWindow([]), channel, () => true, undefined, "bot").observeTool).toBeUndefined()
+  const hooks = buildDesktopRunHooks(window, channel, () => live, "phase-bot", "bot")
+  const gate = createGradedToolConcurrencyMiddleware("phase-bot", undefined, hooks)
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<string>
+  const calls = ["read_file", "execute", "task"].map((name, index) => ({
+    id: "call-" + index, name, args: { command: "private-value" }
+  }))
+  const parent = new AIMessage({ id: "assistant", content: "", tool_calls: calls })
+  const invoke = (index: number, next: () => Promise<string>) => wrap({
+    state: { messages: [parent] }, toolCall: calls[index],
+    runtime: { configurable: { checkpoint_ns: "tools:step" + index } }
+  }, next)
+  const release = Promise.withResolvers<string>()
+  const running = invoke(0, () => release.promise)
+  const queued = invoke(1, async () => "written")
+  try {
+    await invoke(2, async () => "child")
+    await new Promise(resolve => setImmediate(resolve))
+    expect(events[0].type).toBe("started")
+    expect(events.filter(e => e.type === "custom").map(e => e.data.toolPhase))
+      .toEqual(["admitting", "admitting", "running"])
+    expect(JSON.stringify(events)).not.toContain("private-value")
+    const receive = (ns: string, id: string, owner?: string, index = 0) => send(channel, {
+      type: "stream", mode: "messages", data: [
+        { id: ["ToolMessage"], kwargs: { id, name: calls[index].name, tool_call_id: calls[index].id, content: "private result" } },
+        { langgraph_checkpoint_ns: ns, cmb_subagent_owner_tool_call_id: owner }
+      ]
+    })
+    receive("tools:step0|tools:child", "nested")
+    receive("tools:step0", "owned", "child")
+    receive("tools:other", "unattributed")
+    receive("tools:step0", "early")
+    receive("tools:step0", "repeat")
+    const returned = () => events.filter(e => e.type === "custom" && e.data.toolPhase === "returned")
+    expect(returned()).toEqual([{ type: "custom", data: {
+      type: "tool_phase", toolPhase: "returned",
+      invocation: { parentId: "assistant", callId: "call-0", slot: 0, checkpointNs: "tools:step0" }
+    } }])
+    expect(JSON.stringify(events)).not.toContain("private result")
+    send(channel, { type: "custom", data: { type: "stream_retry_reset" } })
+    receive("tools:step1", "stale", undefined, 1)
+    expect(returned()).toHaveLength(1)
+    expect(events.some(event => event.type === "tool-message")).toBe(false)
+  } finally {
+    release.resolve("read")
+    await Promise.all([running, queued])
+  }
+  const previous = hooks.observeTool!({ parentId: "assistant", callId: "old", slot: 1 })
+  live = false
+  finish?.("phase-bot")
+  previous("resuming")
+  expect(events.at(-1)?.type).toBe("done")
+})
+
 it("observes approval reacquisition only after a competing permit is released", async () => {
   const phases: string[] = []
   const gate = createGradedToolConcurrencyMiddleware("phase-approval", undefined, {
@@ -322,10 +387,10 @@ it("fences old tool callbacks on reconnect, candidate replacement and stop", () 
   const window = fakeWindow(sent)
   const channel = "tool-phase-retry"
   let active = true
-  const create = () => buildDesktopRunHooks(window, channel, () => active, undefined, true)
+  const create = () => buildDesktopRunHooks(window, channel, () => active, undefined, "desktop")
   const call = { parentId: "a", callId: "id", slot: 0 }
   expect(buildDesktopRunHooks(window, channel, () => true, undefined, false).observeTool).toBeUndefined()
-  expect(buildDesktopRunHooks(window, channel, () => true, "managed", true).observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "managed", "desktop").observeTool).toBeUndefined()
   const first = create()
   const old = first.observeTool!(call)
   setCurrentRunMessageQueueOwner(channel, "owner")

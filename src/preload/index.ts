@@ -2888,8 +2888,7 @@ const api = {
       callback: (event: { type: string; [key: string]: unknown }) => void
     ): (() => void) => {
       const channel = `scheduler:stream:${threadId}`
-      const preview = takeBotWorkStreamPreview(threadId)
-      if (preview) callback(preview)
+      for (const preview of takeBotWorkStreamPreview(threadId)) callback(preview)
       const handler = (_: unknown, data: { type: string; [key: string]: unknown }): void => {
         callback(data)
       }

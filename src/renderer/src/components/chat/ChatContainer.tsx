@@ -4104,13 +4104,16 @@ export function ChatContainer({
     for (const [id, outcome] of compactTurnOutcomes ?? []) outcomes.set(id, outcome)
     return outcomes
   }, [compactEnabled, compactTurnOutcomes, profileCompactStops, restoredCompactStops, threadId])
+  // A Bot may reveal its execution mid-turn. Retain the latest phases but
+  // keep the ordinary folded transcript and activity indicator unchanged.
+  const displayPhases = surface === "bot" && !showExecutionDetails ? undefined : liveToolPhases
   const { toolCallDisplayStates, pendingApprovalToolCallKeys, completedTodoKeys, deliveredFileKeys } =
     threadProjectionRuntime.projectToolCallDisplayState({
       messages: toolDerivationMessages,
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
-      liveToolPhases,
+      liveToolPhases: displayPhases,
       pendingApproval: presentedApproval,
       compactEnabled,
       isLoading,
@@ -4131,7 +4134,7 @@ export function ChatContainer({
         }> = []
 
         // Never apply live phases to an older occurrence of a reused tool ID.
-        const batch = isLoading && liveToolPhases
+        const batch = isLoading && displayPhases
         const parent = batch && toolDerivationMessages.findLast(message =>
           message.role === "assistant" && Boolean(message.tool_calls?.length))
         const slots = batch && parent && matchesToolBatch(batch, parent) ? batch.slots : undefined
@@ -4156,14 +4159,16 @@ export function ChatContainer({
             }
             const observed = message === parent && toolCall.name !== "task"
               ? slots?.get(index) : undefined
+            const observedPhase = observed?.id === toolCall.id ? observed.phase : undefined
+            const settled = observedPhase === "returned" || observedPhase === "failed"
             orderedToolCalls.push({
-              phase: observed?.id === toolCall.id ? observed.phase : undefined,
+              phase: settled ? undefined : observedPhase,
               key,
               call: toolCall,
               beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
               historicalStatus: message.legacy_checkpoint_tool_outcomes?.find((outcome) =>
                 outcome.assistantId === message.id && outcome.slot === index && outcome.callId === toolCall.id
-              )?.status
+              )?.status ?? (settled ? observedPhase : undefined)
             })
           })
         }

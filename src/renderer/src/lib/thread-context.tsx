@@ -1,6 +1,6 @@
 import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
 import { recordToolPhase, type LiveToolPhases } from "./live-tool-phases"
-import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
+import type { ToolInvocation, ToolDisplayPhase } from "../../../shared/tool-phase"
 import { reportSlowUpdate, reportWindowFault } from "./window-health"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
@@ -1745,7 +1745,7 @@ const ThreadContext = createContext<ThreadContextValue | null>(null)
 // Custom event types from the stream
 interface CustomEventData {
   invocation?: ToolInvocation
-  toolPhase?: ToolPhase
+  toolPhase?: ToolDisplayPhase
   startedTask?: { id: string; parent: string }
   runId?: string
   userMessageId?: string
@@ -2382,6 +2382,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
       let nextState = { ...current, ...updates }
+      // A managed Bot may end while its host is still settling, or without a
+      // foreground stream update. Never reuse the previous batch on a new run.
+      if (updates.scheduledTaskLoading === false) nextState.liveToolPhases = undefined
       if (updates.queuedMessages && nextState.queueEdit &&
           !updates.queuedMessages.some(item => item.id === nextState.queueEdit?.id)) {
         nextState.queueEdit = undefined
@@ -3356,7 +3359,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     (threadId: string, data: StreamData, options: StreamUpdateOptions = {}) => {
       if (isThreadRetired(threadId)) return
       const previousStreamData = streamDataRef.current[threadId]
-      if (!data.isLoading && threadStatesRef.current[threadId]?.liveToolPhases) {
+      if (!data.isLoading && threadStatesRef.current[threadId]?.liveToolPhases &&
+          !threadStatesRef.current[threadId].scheduledTaskLoading) {
         updateThreadState(threadId, () => ({ liveToolPhases: undefined }))
       }
       const wasLoading = previousStreamData?.isLoading === true
@@ -7812,6 +7816,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         // Cleanup can send a final done after an error, so never reset on done.
         updateThreadState(threadId, () => ({
           scheduledTaskLoading: true,
+          liveToolPhases: undefined,
           ...(event.internalNotificationTurn ? {} : { error: null, errorDetail: null })
         }))
         return

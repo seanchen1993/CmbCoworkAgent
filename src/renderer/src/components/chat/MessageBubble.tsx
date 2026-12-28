@@ -1576,9 +1576,8 @@ function MessageBubbleImpl({
                             : statusMeta.className
                         }`}
                       >
-                        {presentation === "bot"
-                          ? BOT_TOOL_STATUS_LABELS[inferredStatus]
-                          : toolPhaseLabel(toolState) ?? statusMeta.label}
+                        {toolPhaseLabel(toolState) ??
+                          (presentation === "bot" ? BOT_TOOL_STATUS_LABELS[inferredStatus] : statusMeta.label)}
                       </div>}
                     </div>
                   </div>

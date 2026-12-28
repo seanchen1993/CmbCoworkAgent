@@ -19,7 +19,7 @@ export function broadcastToRenderers(channel: string, payload: unknown): void {
 export function mirrorStandardTurnStreamToRenderer(
   threadId: string,
   event: SchedulerRendererEvent,
-  botWork = false
+  botPreview?: "reply" | "tools"
 ): void {
   broadcastToRenderers(`scheduler:stream:${threadId}`, event)
   if (event.type === "started" || event.type === "done" || event.type === "error") {
@@ -27,7 +27,7 @@ export function mirrorStandardTurnStreamToRenderer(
       threadId,
       type: event.type,
       ...(event.type === "started" && event.internalNotificationTurn ? { internalNotificationTurn: true } : {}),
-      ...(botWork && event.type === "started" ? { botWork: true } : {})
+      ...(botPreview && event.type === "started" ? { botPreview } : {})
     })
   }
 }

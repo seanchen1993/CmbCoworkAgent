@@ -1,4 +1,4 @@
-import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
+import { sameToolBatch, type ToolDisplayPhase, type ToolInvocation } from "../../../shared/tool-phase"
 import {
   getMessageProviderOccurrence,
   getMessageProviderSourceId
@@ -11,19 +11,16 @@ export interface LiveToolPhases {
   parentId: string
   provider_source_id?: string
   provider_occurrence?: number
-  slots: ReadonlyMap<number, { id: string; phase: ToolPhase }>
+  slots: ReadonlyMap<number, { id: string; phase: ToolDisplayPhase }>
 }
 
 export function recordToolPhase(
   previous: LiveToolPhases | undefined,
   call: ToolInvocation,
-  phase: ToolPhase
+  phase: ToolDisplayPhase
 ): LiveToolPhases {
   const { parentId, provider_source_id, provider_occurrence } = call
-  const same = previous?.parentId === parentId &&
-    previous.provider_source_id === provider_source_id &&
-    previous.provider_occurrence === provider_occurrence
-  const slots = new Map(same ? previous.slots : undefined)
+  const slots = new Map(sameToolBatch(previous, call) ? previous?.slots : undefined)
   slots.set(call.slot, { id: call.callId, phase })
   return { parentId, provider_source_id, provider_occurrence, slots }
 }

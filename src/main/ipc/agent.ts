@@ -5658,7 +5658,7 @@ export function buildDesktopRunHooks(
   channel: string,
   isActive: () => boolean = () => true,
   managedThreadId: string | undefined,
-  desktopMain: boolean
+  toolSource: "desktop" | "bot" | false
 ): { retryHooks: ModelRetryHooks; observeTool?: ObserveTool } {
   // Use a single candidate guard for both independent observers. Only the main
   // agent receives observeTool. Retry hooks can be inherited by child graphs.
@@ -5690,7 +5690,12 @@ export function buildDesktopRunHooks(
       })
     }
   }
-  if (!desktopMain || managedThreadId || isManagedTransportWindow(window)) return { retryHooks }
+  // Bot turns also set managedExecution for retries. Only the Bot host may
+  // observe tools on this transport; other managed turns keep retry hooks only.
+  if (!toolSource || (toolSource === "desktop" && managedThreadId) ||
+      isManagedTransportWindow(window) !== (toolSource === "bot")) {
+    return { retryHooks }
+  }
   const observeTool: ObserveTool = call => {
     const attempt = candidate.attempt
     return phase => {
@@ -9964,8 +9969,10 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                runExecutionContext.source === "desktop" && metadata.botHostId !== "local" &&
-                  effectiveAgentMode === "normal"
+                effectiveAgentMode === "normal" && (
+                  runExecutionContext.source === "bot" && metadata.botHostId === "local" ? "bot"
+                    : runExecutionContext.source === "desktop" && metadata.botHostId !== "local" && "desktop"
+                )
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -12976,7 +12983,7 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                metadata.botHostId !== "local" && resumeAgentMode === "normal"
+                metadata.botHostId !== "local" && resumeAgentMode === "normal" && "desktop"
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -14210,7 +14217,7 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                metadata.botHostId !== "local" && interruptAgentMode === "normal"
+                metadata.botHostId !== "local" && interruptAgentMode === "normal" && "desktop"
               ),
               onHookResult,
               onFailureFuseNotice,

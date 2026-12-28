@@ -4353,7 +4353,8 @@ describe("Bot Runtime integration", () => {
     ]
     for (const item of preserved) {
       deps.mirror("t", item)
-      expect(fixture.mirror).toHaveBeenLastCalledWith("t", item)
+      if (item.type === "started") expect(fixture.mirror).toHaveBeenLastCalledWith("t", item, "tools")
+      else expect(fixture.mirror).toHaveBeenLastCalledWith("t", item)
     }
     expect(fixture.mirror).toHaveBeenCalledTimes(preserved.length)
   })
