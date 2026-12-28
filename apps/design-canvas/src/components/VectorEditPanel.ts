@@ -52,10 +52,14 @@ export function setSelectedVertexMirroring(network: VectorNetwork, indices: Iter
   return { ...network, vertices: network.vertices.map((vertex, index) => selected.has(index) ? { ...vertex, handleMirroring: mode } : { ...vertex }) }
 }
 
+export function clearVertexHandles(indices: readonly number[], clear: (index: number) => void): void {
+  for (const index of indices) clear(index)
+}
+
 export const VectorEditPanel = defineComponent({
   props: { adapter: { type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>, required: true } },
   setup(props) {
-    const run = (label: string, action: () => void) => props.adapter.runEdit(label, action)
+    const run = (label: string, action: () => void) => props.adapter.runNodeEdit(label, action)
     const state = () => props.adapter.editor.state.nodeEditState
     const selected = () => [...(state()?.selectedVertexIndices ?? [])]
     const updateMirroring = (mode: HandleMirroring) => {
@@ -80,7 +84,7 @@ export const VectorEditPanel = defineComponent({
         h("div", { class: "drawer-actions" }, [
           h("button", { type: "button", disabled: blocked, onClick: () => vectorAction("水平对齐顶点", () => props.adapter.editor.nodeEditAlignVertices("horizontal", "center") ) }, "水平对齐"),
           h("button", { type: "button", disabled: blocked, onClick: () => vectorAction("垂直对齐顶点", () => props.adapter.editor.nodeEditAlignVertices("vertical", "center") ) }, "垂直对齐"),
-          h("button", { type: "button", disabled: blocked, onClick: () => selected().forEach((index) => vectorAction("清除顶点句柄", () => props.adapter.editor.nodeEditZeroVertexHandles(index))) }, "清除句柄"),
+          h("button", { type: "button", disabled: blocked, onClick: () => { const indices = selected(); if (indices.length) vectorAction("清除顶点句柄", () => clearVertexHandles(indices, (index) => props.adapter.editor.nodeEditZeroVertexHandles(index))) } }, "清除句柄"),
           h("button", { type: "button", disabled: blocked, onClick: () => vectorAction("断开顶点", () => props.adapter.editor.nodeEditBreakAtVertex()) }, "断开"),
           h("button", { type: "button", disabled: blocked || selected().length < 2, onClick: () => { const indices = selected(); if (indices.length >= 2) vectorAction("连接端点", () => props.adapter.editor.nodeEditConnectEndpoints(indices[0], indices[1])) } }, "连接"),
           h("button", { type: "button", disabled: blocked, onClick: () => vectorAction("删除顶点", () => props.adapter.editor.nodeEditDeleteSelected()) }, "删除")
@@ -90,10 +94,15 @@ export const VectorEditPanel = defineComponent({
           h("button", { type: "button", disabled: blocked, onClick: () => run("闭合路径", () => props.adapter.editor.setNodeEditNetwork(edit, setVectorPathClosed(props.adapter.editor.getLiveNetwork(edit), true))) }, "闭合"),
           h("button", { type: "button", disabled: blocked, onClick: () => run("打开路径", () => props.adapter.editor.setNodeEditNetwork(edit, setVectorPathClosed(props.adapter.editor.getLiveNetwork(edit), false))) }, "打开")
         ]),
-        network.regions.length ? h("div", { class: "vector-region-list" }, network.regions.map((_region, index) => h("label", { class: "property-control", key: index }, [`区域 ${index + 1}`, h("input", { type: "color", value: "#000000", onChange: (event: Event) => {
+        network.regions.length ? h("div", { class: "vector-region-list" }, network.regions.map((region, index) => {
+          const persistedRegion = node.vectorNetwork?.regions[index] ?? region
+          const solid = persistedRegion.fills?.find((fill) => fill.type === "SOLID")
+          const color = solid?.color ? `#${[solid.color.r, solid.color.g, solid.color.b].map((value) => Math.round(value * 255).toString(16).padStart(2, "0")).join("")}` : "#000000"
+          return h("label", { class: "property-control", key: index }, [`区域 ${index + 1}`, h("input", { type: "color", disabled: blocked, value: color, onChange: (event: Event) => {
           const color = hexToColor((event.target as HTMLInputElement).value)
           if (color) props.adapter.setVectorRegionFill?.(edit.nodeId, index, [{ type: "SOLID", color, opacity: 1, visible: true }])
-        } })]))) : null
+          } })])
+        })) : null
       ])
     }
   }

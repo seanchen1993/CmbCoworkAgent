@@ -80,7 +80,11 @@ export const CanvasContextMenu = defineComponent({
         close()
       }
     }
-    const onViewportChange = () => close()
+    const onViewportChange = (event?: Event) => {
+      const target = event?.target
+      if (target instanceof Element && target.closest(".canvas-context-menu")) return
+      close()
+    }
     onMounted(() => {
       window.addEventListener("contextmenu", open, true)
       window.addEventListener("pointerdown", onOutsidePointer, true)

@@ -14,16 +14,17 @@ import AdmZip from "adm-zip"
 import { chromium, type Page } from "playwright"
 import { GroupExportService } from "../src/main/services/design/group-export.ts"
 import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "../src/renderer/src/lib/design-preview-navigation.ts"
-import {
-  createDesignState,
-  type DesignSessionSnapshot
-} from "../src/shared/managed-design-session.ts"
+import type { DesignSessionSnapshot } from "../src/shared/managed-design-session.ts"
 import {
   resolveDesignGroupRoute,
   type DesignGroupRoute
 } from "../src/shared/design-group-route.ts"
 
 const groupId = "dg_offline_e2e"
+
+function createDesignStateForTest(): DesignSessionSnapshot["state"] {
+  return { html: "", tweaks: null, generationState: "idle" } as DesignSessionSnapshot["state"]
+}
 
 function pageHtml(body: string, scripts: string[] = []) {
   return `<!doctype html><html><head><meta charset="utf-8"></head><body>${body}${scripts
@@ -68,7 +69,7 @@ function makeSession(
       updatedAt: 1
     },
     state: {
-      ...createDesignState(),
+      ...createDesignStateForTest(),
       html,
       artifactPath,
       artifactRevision: 2,
@@ -255,19 +256,19 @@ async function verifyInAppNavigation(page: Page) {
 }
 
 async function verifySimulatedDesignAsset(page: Page) {
-  const result = await page.evaluate((navigation) => {
-    const messages: unknown[] = []
-    const nativeCalls: unknown[] = []
-    const handlers = new Map<string, (event: Record<string, unknown>) => void>()
+  const result = await page.evaluate(String.raw`((navigation) => {
+    const messages = []
+    const nativeCalls = []
+    const handlers = new Map()
     const locationPrototype = {
-      assign(value: unknown) {
+      assign(value) {
         nativeCalls.push(["assign", value])
       },
-      replace(value: unknown) {
+      replace(value) {
         nativeCalls.push(["replace", value])
       }
     }
-    const location = Object.create(locationPrototype) as Record<string, unknown>
+    const location = Object.create(locationPrototype)
     Object.assign(location, {
       protocol: "design-asset:",
       href: "design-asset://preview/pages/list/list.html",
@@ -277,10 +278,10 @@ async function verifySimulatedDesignAsset(page: Page) {
       hash: ""
     })
     const history = {
-      pushState(...args: unknown[]) {
+      pushState(...args) {
         nativeCalls.push(["pushState", ...args])
       },
-      replaceState(...args: unknown[]) {
+      replaceState(...args) {
         nativeCalls.push(["replaceState", ...args])
       }
     }
@@ -291,8 +292,8 @@ async function verifySimulatedDesignAsset(page: Page) {
     }
     const fakeWindow = {
       location,
-      parent: { postMessage: (message: unknown) => messages.push(message) },
-      addEventListener: (type: string, listener: (event: Record<string, unknown>) => void) =>
+      parent: { postMessage: (message) => messages.push(message) },
+      addEventListener: (type, listener) =>
         handlers.set(type, listener)
     }
     new Function("window", "document", "history", "URL", navigation)(
@@ -301,12 +302,12 @@ async function verifySimulatedDesignAsset(page: Page) {
       history,
       URL
     )
-    const dispatch = (type: string, href: string) => {
+    const dispatch = (type, href) => {
       let prevented = false
       const target = {
         localName: "a",
         parentElement: null,
-        hasAttribute: (name: string) => name === "href",
+        hasAttribute: (name) => name === "href",
         getAttribute: () => href
       }
       handlers.get(type)?.({
@@ -325,9 +326,7 @@ async function verifySimulatedDesignAsset(page: Page) {
     location.replace("../detail/detail.html?from=replace")
     history.pushState({}, "", "../detail/detail.html?from=push")
     history.replaceState({}, "", "../detail/detail.html?from=replace-state")
-    const helper = (fakeWindow as { __designNavigate: (href: string) => boolean }).__designNavigate(
-      "../detail/detail.html?from=helper"
-    )
+    const helper = fakeWindow.__designNavigate("../detail/detail.html?from=helper")
     location.assign("https://external.invalid/page")
     const replaceTraversalStart = messages.length
     location.replace("../../../secret.html")
@@ -336,9 +335,7 @@ async function verifySimulatedDesignAsset(page: Page) {
     const replaceStateTraversalStart = messages.length
     history.replaceState({}, "", "../../../secret-history.html")
     const replaceStateTraversalMessages = messages.slice(replaceStateTraversalStart)
-    const rejectedHelper = (
-      fakeWindow as { __designNavigate: (href: string) => boolean }
-    ).__designNavigate("https://external.invalid/helper")
+    const rejectedHelper = fakeWindow.__designNavigate("https://external.invalid/helper")
     return {
       messages,
       nativeCalls,
@@ -350,7 +347,7 @@ async function verifySimulatedDesignAsset(page: Page) {
       replaceTraversalMessages,
       replaceStateTraversalMessages
     }
-  }, DESIGN_PREVIEW_NAVIGATION_SCRIPT)
+  })(${JSON.stringify(DESIGN_PREVIEW_NAVIGATION_SCRIPT)})`)
   assert.equal(result.clicked, true)
   assert.equal(result.external, true)
   assert.equal(result.traversal, true)
@@ -358,7 +355,7 @@ async function verifySimulatedDesignAsset(page: Page) {
   assert.equal(result.rejectedHelper, false)
   assert.equal(result.nativeCalls.length, 0)
   const rejectedMessages = result.messages.filter((message) => {
-    const rawHref = (message as { rawHref?: unknown }).rawHref
+    const rawHref = message.rawHref
     if (typeof rawHref !== "string") return false
     try {
       resolveDesignGroupRoute("pages/list/list.html", rawHref)

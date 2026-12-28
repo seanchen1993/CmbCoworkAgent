@@ -4,6 +4,7 @@ import { defineComponent, h, nextTick, onScopeDispose, reactive, ref, watch, typ
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
 import { describeLayer, layerIcon } from "./layer-presentation"
 import { CanvasIcon } from "./icons/CanvasIcon"
+import { CanvasInputDialog, type CanvasInputDialogField } from "./CanvasInputDialog"
 
 function stopPropagation(event: Event) { event.stopPropagation() }
 
@@ -29,6 +30,9 @@ export const LayersPanel = defineComponent({
     const panel = ref<HTMLElement | null>(null)
     const collapsed = reactive(new Map<string, Set<string>>())
     const renaming = ref("")
+    const dialog = ref<{ title: string; fields: CanvasInputDialogField[]; submit: (values: Record<string, string>) => string | boolean | void } | null>(null)
+    const openDialog = (title: string, fields: CanvasInputDialogField[], submit: (values: Record<string, string>) => string | boolean | void) => { dialog.value = { title, fields, submit } }
+    const closeDialog = () => { dialog.value = null }
     const search = ref("")
     const drag = reactive<{ id: string; target: string; mode: DropMode }>({ id: "", target: "", mode: "" })
     let revealSequence = 0
@@ -43,8 +47,11 @@ export const LayersPanel = defineComponent({
     const renameCurrentPage = () => {
       const page = editor.graph.getNode(editor.state.currentPageId)
       if (!page || pageEditBlocked()) return
-      const name = window.prompt("页面名称", page.name)?.trim()
-      if (name && name !== page.name) adapter.runEdit("重命名页面", () => editor.renamePage(page.id, name))
+      openDialog("重命名页面", [{ key: "name", label: "页面名称", value: page.name }], ({ name }) => {
+        const trimmed = name.trim()
+        if (!trimmed) return "页面名称不能为空"
+        if (trimmed !== page.name) adapter.runEdit("重命名页面", () => editor.renamePage(page.id, trimmed))
+      })
     }
     const deleteCurrentPage = () => {
       const pages = editor.getPages()
@@ -227,7 +234,8 @@ export const LayersPanel = defineComponent({
         ])]),
         h("div", { class: "layers-heading" }, [h("h2", "图层"), search.value && h("span", { class: "layer-search-count" }, "筛选中")]),
         h("label", { class: "layer-search" }, [h("span", { class: "sr-only" }, "搜索图层"), h(CanvasIcon, { name: "search", size: 14 }), h("input", { type: "search", value: search.value, placeholder: "搜索图层", "aria-label": "搜索图层", onInput: (event: Event) => { search.value = (event.target as HTMLInputElement).value } }), search.value ? h("button", { type: "button", title: "清除搜索", "aria-label": "清除搜索", onClick: () => { search.value = "" } }, h(CanvasIcon, { name: "close", size: 14 })) : null]),
-        page?.childIds.length ? h("ul", page.childIds.map((id) => layer(id, 0, page, page.locked))) : h("p", { class: "editor-empty" }, search.value ? "没有匹配的图层" : "绘制一个图层开始设计")
+        page?.childIds.length ? h("ul", page.childIds.map((id) => layer(id, 0, page, page.locked))) : h("p", { class: "editor-empty" }, search.value ? "没有匹配的图层" : "绘制一个图层开始设计"),
+        h(CanvasInputDialog, { open: Boolean(dialog.value), title: dialog.value?.title ?? "", fields: dialog.value?.fields ?? [], onSubmit: (values: Record<string, string>) => dialog.value ? dialog.value.submit(values) : false, onCancel: closeDialog })
       ])
     }
   }

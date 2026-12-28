@@ -3,13 +3,13 @@ import { existsSync, realpathSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import type { DesignGroupExportManifest, DesignGroupExportRequest, DesignGroupExportResult } from "../../../shared/design-group-export"
-import { normalizeDesignGroupRoutePath, resolveDesignGroupRoute, type DesignGroupRoute } from "../../../shared/design-group-route"
-import type { DesignSessionSnapshot } from "../../../shared/managed-design-session"
-import { materializeTweaks } from "../../../shared/design-tweaks"
-import { collectDesignEntryDependencies } from "./package-dependencies"
-import { listPackageFilesRelative, resolveDesignArtifactLayout } from "./design-package"
-import { writeZipFromDirectoryStreaming } from "./streaming-zip"
+import type { DesignGroupExportManifest, DesignGroupExportRequest, DesignGroupExportResult } from "../../../shared/design-group-export.ts"
+import { normalizeDesignGroupRoutePath, resolveDesignGroupRoute, type DesignGroupRoute } from "../../../shared/design-group-route.ts"
+import type { DesignSessionSnapshot } from "../../../shared/managed-design-session.ts"
+import { materializeTweaks } from "../../../shared/design-tweaks.ts"
+import { collectDesignEntryDependencies } from "./package-dependencies.ts"
+import { listPackageFilesRelative, resolveDesignArtifactLayout } from "./design-package.ts"
+import { writeZipFromDirectoryStreaming } from "./streaming-zip.ts"
 
 type ExportSession = DesignSessionSnapshot
 
@@ -70,20 +70,73 @@ function isInside(root: string, candidate: string): boolean {
 }
 
 export class GroupExportService {
-  constructor(
-    private readonly deps: {
-      listRoutes: (groupId: string) => DesignGroupRoute[]
-      listSessions: (groupId: string) => ExportSession[]
-      fallbackRoot: string
-      listDeliverables?: (groupId: string) => Array<{ relativePath: string; mimeType: string; contentHash?: string; content?: string }>
+  private readonly deps: {
+    listRoutes: (groupId: string) => DesignGroupRoute[]
+    listSessions: (groupId: string) => ExportSession[]
+    fallbackRoot: string
+    listDeliverables?: (groupId: string) => Array<{ relativePath: string; mimeType: string; contentHash?: string; content?: string }>
+  }
+
+  constructor(deps: {
+    listRoutes: (groupId: string) => DesignGroupRoute[]
+    listSessions: (groupId: string) => ExportSession[]
+    fallbackRoot: string
+    listDeliverables?: (groupId: string) => Array<{ relativePath: string; mimeType: string; contentHash?: string; content?: string }>
+  }) {
+    this.deps = deps
+  }
+
+  private materializeRoutes(
+    groupId: string,
+    sessions: ExportSession[],
+    persisted: DesignGroupRoute[]
+  ): DesignGroupRoute[] {
+    const routes = [...persisted]
+    const routeBySession = new Map(routes.map((route) => [route.sessionId, route]))
+    const usedPaths = new Set(routes.map((route) => route.routePath))
+    for (const session of [...sessions].sort((left, right) => left.id.localeCompare(right.id))) {
+      if (routeBySession.has(session.id)) continue
+      const layout = resolveDesignArtifactLayout({
+        sessionId: session.id,
+        workspacePath: session.workspacePath,
+        artifactPath: session.state.artifactPath,
+        artifactPackage: session.state.artifactPackage,
+        fallbackRootDir: this.deps.fallbackRoot
+      })
+      if (!layout.entryRelativePath || (!session.state.html.trim() && !existsSync(layout.entryFilePath)))
+        throw new Error(`设计会话没有可导出的 HTML：${session.id}`)
+      const entryPath = normalizeDesignGroupRoutePath(layout.entryRelativePath)
+      const entryName = path.posix.basename(entryPath)
+      let routePath = entryPath
+      if (usedPaths.has(routePath)) routePath = `pages/${session.id}/${entryName}`
+      let suffix = 2
+      while (usedPaths.has(routePath)) {
+        routePath = `pages/${session.id}/${path.posix.basename(entryName, path.posix.extname(entryName))}-${suffix++}${path.posix.extname(entryName)}`
+      }
+      routePath = normalizeDesignGroupRoutePath(routePath)
+      const route: DesignGroupRoute = {
+        groupId,
+        routePath,
+        sessionId: session.id,
+        pageRole: session.route?.pageRole ?? (session.meta.kind === "canvas" ? "canvas" : "screen"),
+        sourceEntryPath: entryPath,
+        revision: session.state.canvas?.revision ?? session.state.artifactRevision ?? 0,
+        createdAt: session.meta.createdAt,
+        updatedAt: session.meta.updatedAt
+      }
+      routes.push(route)
+      routeBySession.set(session.id, route)
+      usedPaths.add(routePath)
     }
-  ) {}
+    return routes
+  }
 
   snapshotGroup(groupId: string): { routes: DesignGroupRoute[]; sessions: ExportSession[]; fingerprint: string } {
-    const routes = this.deps.listRoutes(groupId)
+    const persistedRoutes = this.deps.listRoutes(groupId)
     const sessions = this.deps.listSessions(groupId)
     const sessionMap = new Map(sessions.map((session) => [session.id, session]))
-    for (const route of routes) if (!sessionMap.has(route.sessionId)) throw new Error(`路由对应的设计会话不存在：${route.routePath}`)
+    for (const route of persistedRoutes) if (!sessionMap.has(route.sessionId)) throw new Error(`路由对应的设计会话不存在：${route.routePath}`)
+    const routes = this.materializeRoutes(groupId, sessions, persistedRoutes)
     const routeFingerprint = routes
       .map((route) => [route.routePath, route.sessionId, route.revision])
       .sort(([left], [right]) => String(left).localeCompare(String(right)))
@@ -158,7 +211,7 @@ export class GroupExportService {
       const html = await fsp.readFile(file, "utf8")
       const links = [...html.matchAll(/\b(?:href|action)\s*=\s*["']([^"']+)["']/gi)].map((match) => match[1])
       for (const link of links) {
-        if (!link || /^[a-z][a-z0-9+.-]*:/i.test(link) || link.startsWith("//") || link.startsWith("#")) continue
+        if (!link || /^[a-z][a-z0-9+.-]*:/i.test(link) || link.startsWith("/") || link.startsWith("//") || link.startsWith("#")) continue
         const target = resolveDesignGroupRoute(route.routePath, link)
         if (/\.html?$/i.test(target) && !routeSet.has(target))
           throw new Error(`组内链接不存在：${route.routePath} -> ${target}`)

@@ -173,6 +173,26 @@ describe("CanvasPluginPackageStore", () => {
     })
   })
 
+  it("preserves manifest ID casing while accepting leading ./ ZIP entries", () => {
+    const root = mkdtempSync(join(tmpdir(), "canvas-plugin-case-path-"))
+    roots.push(root)
+    const store = new CanvasPluginPackageStore(root)
+    const value = new AdmZip()
+    value.addFile("./manifest.json", Buffer.from(JSON.stringify({
+      id: "Com.Example.Mixed",
+      name: "Mixed",
+      api: "1.0.0",
+      main: "./main.js",
+      ui: null,
+      editorType: ["figma"]
+    })))
+    value.addFile("./main.js", Buffer.from("module.exports = {}"))
+    const inspected = store.inspectZip(value.toBuffer())
+    expect(inspected.manifest.id).toBe("Com.Example.Mixed")
+    expect(inspected.manifest.ui).toBeUndefined()
+    expect(store.installZip(value.toBuffer()).manifest.id).toBe("Com.Example.Mixed")
+  })
+
   it("inspects and atomically installs a valid package", () => {
     const root = mkdtempSync(join(tmpdir(), "canvas-plugin-store-"))
     roots.push(root)

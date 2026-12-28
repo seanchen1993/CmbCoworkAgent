@@ -60,6 +60,11 @@ export function DesignCanvasHost({
   const preview = useCanvasPreview(sessionId, previewRevision)
   const editorActive = active && mode === "editor"
 
+  useLayoutEffect(() => {
+    window.api.designCanvasPlugins?.setModalVisibility?.(occluded)
+    return () => window.api.designCanvasPlugins?.setModalVisibility?.(false)
+  }, [occluded])
+
   const enterPreview = async () => {
     try {
       await getDesignSessionClient().flushCanvas(sessionId)

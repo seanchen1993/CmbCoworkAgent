@@ -8,7 +8,8 @@ const DESIGN_PROTOTYPE_MESSAGE_TYPES = {
   event: "__design_prototype_event",
   error: "__design_prototype_error",
   requestRoot: "__design_prototype_request_root",
-  updateArtifact: "__design_prototype_update_artifact"
+  updateArtifact: "__design_prototype_update_artifact",
+  escape: "__design_prototype_escape"
 } as const
 type DesignPrototypeMessage = {
   type: string
@@ -77,13 +78,22 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
   const pendingOverlayIds = new Set<string>()
   let restoringScroll: { screenId: string; x: number; y: number } | undefined
   let renderingScreen = false
-  let lastInvocationKey = ""
-  let consecutiveInvocations = 0
+  let invocationDepth = 0
   const historyLimit = 64
   const send = (message: Record<string, unknown>) => targetWindow.parent?.postMessage({ ...message, previewInstanceId: options.previewInstanceId }, "*")
   const syncHistoryDebug = () => { root.dataset.prototypeHistorySize = String(history.length) }
   const requestRoot = (kind: "screen" | "overlay", id: string) => send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.requestRoot, kind, id })
-  const nearestNode = (event: Event): string | undefined => (event.target instanceof Element ? event.target.closest<HTMLElement>("[data-design-node]")?.dataset.designNode : undefined)
+  const nearestNode = (event: Event, eventName?: string): string | undefined => {
+    if (!(event.target instanceof Element)) return undefined
+    let fallback: string | undefined
+    for (let element: Element | null = event.target; element; element = element.parentElement) {
+      const nodeId = (element as HTMLElement).dataset.designNode
+      if (!nodeId) continue
+      fallback ??= nodeId
+      if (eventName && triggers.some((trigger) => trigger.sourceNodeId === nodeId && trigger.event === eventName)) return nodeId
+    }
+    return fallback
+  }
   const stateValue = (key: string, scope?: "screen" | "flow" | "global"): unknown => {
     if (scope === "screen") return state.screen[state.screenId]?.[key]
     if (scope === "flow") return state.flow[key]
@@ -286,16 +296,18 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
   }
   const triggerFor = (nodeId: string, event: string, key?: string): PrototypeTrigger[] => triggers.filter((trigger) => trigger.sourceNodeId === nodeId && trigger.event === event && (!trigger.key || trigger.key === key))
   const invokeTrigger = (trigger: PrototypeTrigger, nodeId: string) => {
-    const invocationKey = `${state.screenId}:${trigger.id}`
-    consecutiveInvocations = invocationKey === lastInvocationKey ? consecutiveInvocations + 1 : 1
-    lastInvocationKey = invocationKey
-    if (consecutiveInvocations > 8) {
+    if (invocationDepth >= 8) {
       send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.error, code: "prototype-loop-guard", message: "检测到重复原型动作，已停止继续执行" })
       return
     }
     if (trigger.condition && stateValue(trigger.condition.stateKey) !== trigger.condition.equals) return
-    send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.event, screenId: state.screenId, sourceNodeId: nodeId, actionType: trigger.actions[0]?.type ?? "" })
-    trigger.actions.forEach(runAction)
+    invocationDepth += 1
+    try {
+      send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.event, screenId: state.screenId, sourceNodeId: nodeId, actionType: trigger.actions[0]?.type ?? "" })
+      trigger.actions.forEach(runAction)
+    } finally {
+      invocationDepth -= 1
+    }
   }
   const convenienceToggle = (element: HTMLElement) => {
     const behavior = `${element.dataset.behaviour ?? element.dataset.prototypeBehaviour ?? element.dataset.control ?? ""}`.toLowerCase()
@@ -305,7 +317,7 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     setState(stateKey, value)
   }
   root.addEventListener("click", (event) => {
-    const nodeId = nearestNode(event)
+    const nodeId = nearestNode(event, "click")
     if (!nodeId) return
     const element = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-design-node]") : null
     const explicit = triggerFor(nodeId, "click")
@@ -313,14 +325,14 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
     else if (element) convenienceToggle(element)
   })
   root.addEventListener("pointerdown", (event) => {
-    const nodeId = nearestNode(event)
+    const nodeId = nearestNode(event, "pointerdown")
     if (nodeId) triggerFor(nodeId, "pointerdown").forEach((trigger) => invokeTrigger(trigger, nodeId))
   })
-  root.addEventListener("mouseover", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "hover").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
-  root.addEventListener("focusin", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "focus").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
+  root.addEventListener("mouseover", (event) => { const nodeId = nearestNode(event, "hover"); if (nodeId) triggerFor(nodeId, "hover").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
+  root.addEventListener("focusin", (event) => { const nodeId = nearestNode(event, "focus"); if (nodeId) triggerFor(nodeId, "focus").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
   root.addEventListener("input", rememberControlState)
-  root.addEventListener("change", (event) => { rememberControlState(event); const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "change").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
-  root.addEventListener("keydown", (event) => { const nodeId = nearestNode(event); if (nodeId) triggerFor(nodeId, "keydown", (event as KeyboardEvent).key).forEach((trigger) => invokeTrigger(trigger, nodeId)) })
+  root.addEventListener("change", (event) => { rememberControlState(event); const nodeId = nearestNode(event, "change"); if (nodeId) triggerFor(nodeId, "change").forEach((trigger) => invokeTrigger(trigger, nodeId)) })
+  root.addEventListener("keydown", (event) => { const nodeId = nearestNode(event, "keydown"); if (nodeId) triggerFor(nodeId, "keydown", (event as KeyboardEvent).key).forEach((trigger) => invokeTrigger(trigger, nodeId)) })
   root.addEventListener("click", (event) => {
     const target = event.target
     if (!(target instanceof Element)) return
@@ -359,10 +371,25 @@ export function installVectorPreviewRuntime(targetWindow: Window, options: Vecto
       if (panel && target instanceof Node && panel.contains(target)) break
     }
   })
+  const dismissOutsideOverlay = (event: MouseEvent) => {
+    const target = event.target
+    if (!(target instanceof Node) || overlayHost.contains(target)) return
+    for (const overlayId of [...state.overlays].reverse()) {
+      const overlay = overlayById.get(overlayId)
+      if (!overlay?.dismiss.includes("outside")) continue
+      const anchor = overlay.anchorBindings?.some((binding) => document.querySelector<HTMLElement>(`[data-design-node="${CSS.escape(binding.anchorNodeId)}"]`)?.contains(target))
+      if (!anchor) {
+        closeOverlay(overlayId)
+        break
+      }
+    }
+  }
+  document.addEventListener("click", dismissOutsideOverlay, true)
   targetWindow.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       const top = state.overlays.at(-1)
       if (top && overlayById.get(top)?.dismiss.includes("escape")) closeOverlay(top)
+      else send({ type: DESIGN_PROTOTYPE_MESSAGE_TYPES.escape })
       return
     }
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return

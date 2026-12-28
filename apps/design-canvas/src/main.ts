@@ -256,6 +256,7 @@ async function mount() {
             permissions: command.permissions,
             editorEpoch: command.editorEpoch,
             incarnation: command.incarnation,
+            command: command.command,
             html: command.html ?? "",
             storage: {
               get: (key) => managed?.pluginStorageGet?.(command.pluginId, key) ?? null,
@@ -264,11 +265,16 @@ async function mount() {
               keys: () => managed?.pluginStorageKeys?.(command.pluginId) ?? []
             },
             onUiMessage: (message) => managed?.emitPluginUiMessage?.(command.pluginId, message),
-            onShowUI: (_html, options) => {
-              if (options?.visible === false) return
-              void managed?.openPluginView?.(command.pluginId)
+            onShowUI: (html, options) => {
+              if (options?.visible === false) {
+                void managed?.closePluginView?.(command.pluginId)
+                return
+              }
+              const opened = managed?.openPluginView?.(command.pluginId, { html, width: Number(options?.width), height: Number(options?.height) })
+              void opened?.catch(() => undefined)
             },
             onClose: () => { void managed?.stopPlugin?.(command.pluginId) },
+            onLog: (level, values) => managed?.emitPluginLog?.(command.pluginId, level === "log" ? "info" : level, values.map((value) => typeof value === "string" ? value : JSON.stringify(value)).join(" ")),
             onCrash: (error) => managed?.emitPluginCrash?.(command.pluginId, { message: error.message, stack: error.stack })
           })
           quickjsRuntimes.get(command.pluginId)?.dispose()

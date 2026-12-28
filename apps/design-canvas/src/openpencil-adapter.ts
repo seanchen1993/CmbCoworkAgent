@@ -514,7 +514,7 @@ function applyOperation(
       ]
       const required = numeric.includes(operation.field)
         ? "FLOAT"
-        : /^(fill|stroke)s?\.\d+\.color$/.test(operation.field)
+        : /^(fills|strokes)\/\d+\/color$/.test(operation.field)
           ? "COLOR"
           : operation.field === "visible"
             ? "BOOLEAN"
@@ -847,8 +847,29 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
       if (editor.state.penState) editor.penCancel()
       if (editor.state.pencilState) editor.pencilCancel()
     }
-    if (editor.state.nodeEditState?.keepOpen && editor.state.nodeEditState.nodeId !== id)
+    if (editor.state.nodeEditState?.keepOpen && editor.state.nodeEditState.nodeId !== id) {
+      const editNodeId = editor.state.nodeEditState.nodeId
+      const editNode = editor.graph.getNode(editNodeId)
+      const regionFills = editNode?.type === "VECTOR"
+        ? editNode.vectorNetwork?.regions.map((region) => ({ fills: region.fills ? structuredClone(region.fills) : undefined, fillStyleId: region.fillStyleId }))
+        : undefined
       editor.exitNodeEditMode(true, { release: true })
+      const exitedNode = editor.graph.getNode(editNodeId)
+      if (regionFills?.length && exitedNode?.type === "VECTOR" && exitedNode.vectorNetwork) {
+        const shouldRestore = exitedNode.vectorNetwork.regions.some((region, index) => JSON.stringify(region.fills) !== JSON.stringify(regionFills[index]?.fills) || region.fillStyleId !== regionFills[index]?.fillStyleId)
+        if (shouldRestore) {
+          const restored = {
+            ...exitedNode.vectorNetwork,
+            regions: exitedNode.vectorNetwork.regions.map((region, index) => ({
+              ...region,
+              ...(regionFills[index]?.fills ? { fills: regionFills[index].fills } : {}),
+              ...(regionFills[index]?.fillStyleId ? { fillStyleId: regionFills[index].fillStyleId } : {})
+            }))
+          }
+          editor.recordEdit({ label: "保留矢量区域填充", ownStep: true }, () => editor.graph.updateNode(editNodeId, { vectorNetwork: restored }))
+        }
+      }
+    }
     if (!isPageLayer(id)) return
     editor.select([id], additive)
     const ids = editor.state.selectedIds
@@ -1056,6 +1077,40 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     }
   }
 
+  type VectorRegionFillSnapshot = Array<{ fills: NonNullable<SceneNode["vectorNetwork"]>["regions"][number]["fills"]; fillStyleId: string | undefined }>
+  const runNodeEdit = <T>(label: string, edit: () => T, preservedRegionFills?: () => VectorRegionFillSnapshot | undefined): T | undefined => {
+    if (ui.readOnly || !editing() || ui.saving || ui.replacing) return undefined
+    try {
+      const nodeId = editor.state.nodeEditState?.nodeId
+      const before = nodeId ? editor.graph.getNode(nodeId) : undefined
+      const result = edit()
+      if (result === false) return result
+      editor.commitNodeEditChanges()
+      const fills = preservedRegionFills?.() ?? (before?.type === "VECTOR" ? before.vectorNetwork?.regions.map((region) => ({ fills: region.fills ? structuredClone(region.fills) : undefined, fillStyleId: region.fillStyleId })) : undefined)
+      if (nodeId && fills?.length) {
+        const committed = editor.graph.getNode(nodeId)
+        if (committed?.type === "VECTOR" && committed.vectorNetwork) {
+          const preserved = {
+            ...committed.vectorNetwork,
+            regions: committed.vectorNetwork.regions.map((region, index) => ({
+              ...region,
+              ...(fills[index]?.fills ? { fills: fills[index].fills } : {}),
+              ...(fills[index]?.fillStyleId ? { fillStyleId: fills[index].fillStyleId } : {})
+            }))
+          }
+          editor.recordEdit({ label: `${label}（保留区域填充）`, ownStep: true }, () => editor.graph.updateNode(nodeId, { vectorNetwork: preserved }))
+        }
+      }
+      editor.runLayoutForNode(editor.state.currentPageId)
+      pruneSelection()
+      editor.requestRender()
+      return result
+    } catch (error) {
+      ui.message = String(error)
+      return undefined
+    }
+  }
+
   const guideOwner = (ownerId?: string) => {
     const id = ownerId ?? editor.state.currentPageId
     const node = editor.graph.getNode(id)
@@ -1127,18 +1182,26 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     if (!page) return undefined
     return setSliceRegions(pageId, getSliceRegions(pageId).filter((region) => region.id !== id))
   }
-  const setVectorRegionFill = (nodeId: string, regionIndex: number, fills: NonNullable<SceneNode["vectorNetwork"]>["regions"][number]["fills"]) => componentAction("编辑矢量区域填充", () => {
-    const node = editor.graph.getNode(nodeId)
-    if (!node?.vectorNetwork || isLayerLocked(nodeId)) return false
-    const vectorNetwork = updateVectorRegionFill(node.vectorNetwork, regionIndex, fills)
-    editor.graph.updateNode(nodeId, { vectorNetwork })
-    recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, { vectorNetwork }))
-    return true
-  })
+  const setVectorRegionFill = (nodeId: string, regionIndex: number, fills: NonNullable<SceneNode["vectorNetwork"]>["regions"][number]["fills"]) => {
+    let nextRegionFills: VectorRegionFillSnapshot | undefined
+    return runNodeEdit("编辑矢量区域填充", () => {
+      const node = editor.graph.getNode(nodeId)
+      if (!node?.vectorNetwork || isLayerLocked(nodeId)) return false
+      const state = editor.state.nodeEditState
+      if (!state || state.nodeId !== nodeId) return false
+      const vectorNetwork = updateVectorRegionFill(node.vectorNetwork, regionIndex, fills)
+      nextRegionFills = vectorNetwork.regions.map((region) => ({ fills: region.fills ? structuredClone(region.fills) : undefined, fillStyleId: region.fillStyleId }))
+      editor.recordEdit({ label: "编辑矢量区域填充", ownStep: true }, () => {
+        editor.graph.updateNode(nodeId, { vectorNetwork })
+        recordInstanceOverride(editor.graph, nodeId, instanceOverrideFields(node, { vectorNetwork }))
+      })
+      return true
+    }, () => nextRegionFills)
+  }
   const setNodeEditMirroring = (mode: import("@open-pencil/scene-graph").HandleMirroring, indices: readonly number[]) => {
     const state = editor.state.nodeEditState
     if (!state) return false
-    return Boolean(runEdit("编辑顶点句柄", () => {
+    return Boolean(runNodeEdit("编辑顶点句柄", () => {
       editor.setNodeEditNetwork(state, setSelectedVertexMirroring(editor.getLiveNetwork(state), indices, mode))
       return true
     }))
@@ -1146,7 +1209,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   const updateNodeEditPath = (operation: "reverse" | "close" | "open") => {
     const state = editor.state.nodeEditState
     if (!state) return false
-    return Boolean(runEdit(operation === "reverse" ? "反转路径" : operation === "close" ? "闭合路径" : "打开路径", () => {
+    return Boolean(runNodeEdit(operation === "reverse" ? "反转路径" : operation === "close" ? "闭合路径" : "打开路径", () => {
       const network = editor.getLiveNetwork(state)
       editor.setNodeEditNetwork(state, operation === "reverse" ? reverseVectorNetwork(network) : setVectorPathClosed(network, operation === "close"))
       return true
@@ -1190,7 +1253,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   const setPrototypeData = (nodeId: string, data: PrototypeDataV1) => componentAction("编辑原型交互", () => {
     const node = editor.graph.getNode(nodeId)
     if (!node || isLayerLocked(nodeId)) return false
-    editor.graph.updateNode(nodeId, { pluginData: writePrototypeData(node, data) })
+    const legacyTarget = data.interactions.find((item) => item.destinationId)?.destinationId ?? null
+    editor.graph.updateNode(nodeId, { pluginData: writePrototypeData(node, data, legacyTarget) })
     recordInstanceOverride(editor.graph, nodeId, ["pluginData"])
     return true
   })
@@ -1267,8 +1331,13 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   }
   const navigatePlayMode = (nodeId: string) => {
     if (!view.playMode) return
-    const resolved = resolvePlayTargetNodeId(editor.graph, nodeId, editor.state.currentPageId)
+    const targetPageId = editor.graph.pageOf(nodeId) ?? editor.state.currentPageId
+    const resolved = resolvePlayTargetNodeId(editor.graph, nodeId, targetPageId)
     if (!resolved) return
+    if (targetPageId !== editor.state.currentPageId) {
+      editor.state.currentPageId = targetPageId
+      editor.requestRender()
+    }
     view.playNodeId = resolved
     editor.select([resolved])
     focusPlayNode(editor, resolved)
@@ -1322,7 +1391,10 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
   const removeVariable = (id: string) => componentAction("删除变量", () => editor.removeVariable(id))
   const renameVariable = (id: string, name: string) => componentAction("重命名变量", () => editor.renameVariable(id, name))
   const updateVariableValue = (id: string, modeId: string, value: VariableValue) => componentAction("编辑变量值", () => editor.updateVariableValue(id, modeId, value))
-  const bindNodeVariable = (nodeId: string, field: string, variableId: string) => componentAction("绑定变量", () => editor.graph.bindVariable(nodeId, field, variableId))
+  const bindNodeVariable = (nodeId: string, field: string, variableId: string) => componentAction("绑定变量", () => {
+    if (!/^(fills|strokes)\/\d+\/color$/.test(field) && !["opacity", "visible", "text", "width", "height", "x", "y", "fontSize", "cornerRadius", "itemSpacing", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight", "strokeWeight"].includes(field)) throw new Error("变量绑定字段无效")
+    return editor.graph.bindVariable(nodeId, field, variableId)
+  })
   const unbindNodeVariable = (nodeId: string, field: string) => componentAction("解除变量绑定", () => editor.graph.unbindVariable(nodeId, field))
   const setNodeVariableMode = (nodeId: string, collectionId: string, modeId: string | null) => componentAction("切换变量模式", () => {
     const node = editor.graph.getNode(nodeId)
@@ -1460,7 +1532,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     pageId: string,
     nextRevision: number,
     view?: { selectedNodeIds: string[]; viewport?: { panX: number; panY: number; zoom: number } },
-    fitImport?: CanvasImportFocus
+    fitImport?: CanvasImportFocus,
+    preservePluginIncarnation = false
   ): CanvasState {
     const previous = editor.graph
     importViewport.cancel()
@@ -1470,8 +1543,10 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     fontGeneration++
     fontRetries = 0
     ui.replacing = true
-    pluginIncarnation++
-    pluginIncarnationHandler?.(pluginIncarnation)
+    if (!preservePluginIncarnation) {
+      pluginIncarnation++
+      pluginIncarnationHandler?.(pluginIncarnation)
+    }
     clearGradientEdit()
     try {
       editor.replaceGraph(newGraph)
@@ -1602,7 +1677,8 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
           pageRetained ? selection.pageId : loaded.pageId,
           command.durable || revision === 0 ? loaded.revision : Math.max(loaded.revision, revision + 1),
           view,
-          command.fitImport
+          command.fitImport,
+          command.preservePluginIncarnation
         )
       }
       case "set_viewport":
@@ -1767,6 +1843,7 @@ export function createOpenPencilAdapter(notify?: (change: CanvasEditorChange) =>
     selectLayer,
     mutate,
     runEdit,
+    runNodeEdit,
     history,
     execute,
     dispose() {

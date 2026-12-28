@@ -80,8 +80,8 @@ export const CanvasToolbar = defineComponent({
     const openMenu = ref<PixsoToolbarMenuId | null>(null)
     const menuPosition = ref({ left: 8, top: 50 })
     const fileInput = ref<HTMLInputElement | null>(null)
-    const pluginStates = reactive(new Map<string, { id: string; name: string; status: string; buttons: Array<{ name: string; command: string }> }>())
-    const applyPluginState = (event: { plugin?: { id: string; manifest?: { name?: string; relaunchButtons?: Array<{ name: string; command: string }> }; status?: string } }) => {
+    const pluginStates = reactive(new Map<string, { id: string; name: string; status: string; enabled: boolean; buttons: Array<{ name: string; command: string }> }>())
+    const applyPluginState = (event: { plugin?: { id: string; manifest?: { name?: string; relaunchButtons?: Array<{ name: string; command: string }> }; status?: string; enabled?: boolean } }) => {
       const plugin = event.plugin
       if (!plugin) return
       if (plugin.status === "not_installed") {
@@ -92,11 +92,15 @@ export const CanvasToolbar = defineComponent({
         id: plugin.id,
         name: plugin.manifest?.name ?? plugin.id,
         status: plugin.status ?? "",
+        enabled: plugin.enabled !== false,
         buttons: plugin.manifest?.relaunchButtons ?? []
       })
     }
 
     const blocked = () => ui.saving || ui.readOnly || ui.replacing
+    const runPlugin = (task: () => Promise<unknown>) => {
+      void task().catch((error: unknown) => { ui.message = error instanceof Error ? error.message : String(error) })
+    }
     const selectedNodes = () => editor.getSelectedNodes()
     const selectionLocked = () => selectedNodes().some((node) => adapter.isLayerLocked(node.id))
     const runCommand = (id: CanvasCommandId) => runCanvasCommand(adapter, id, runOpenPencilCommand)
@@ -240,6 +244,11 @@ export const CanvasToolbar = defineComponent({
         closeDetailsMenus()
     }
     const onWindowKeydown = (event: KeyboardEvent) => { if (event.key === "Escape") closeAllMenus() }
+    const onWindowScroll = (event: Event) => {
+      const target = event.target
+      if (target instanceof Element && target.closest(".pixso-toolbar-menu, .pixso-toolbar-more, .pixso-split-tool, .canvas-plugin-toolbar-menu")) return
+      closeAllMenus()
+    }
     onMounted(() => {
       const bridge = window.designCanvasBridge
       const stopPluginState = bridge?.onPluginState?.(applyPluginState)
@@ -249,7 +258,7 @@ export const CanvasToolbar = defineComponent({
       window.addEventListener("keydown", onWindowKeydown, true)
       window.addEventListener("blur", closeAllMenus)
       window.addEventListener("resize", closeAllMenus)
-      window.addEventListener("scroll", closeAllMenus, true)
+      window.addEventListener("scroll", onWindowScroll, true)
       onScopeDispose(() => stopPluginState?.())
     })
     onScopeDispose(() => {
@@ -258,7 +267,7 @@ export const CanvasToolbar = defineComponent({
       window.removeEventListener("keydown", onWindowKeydown, true)
       window.removeEventListener("blur", closeAllMenus)
       window.removeEventListener("resize", closeAllMenus)
-      window.removeEventListener("scroll", closeAllMenus, true)
+      window.removeEventListener("scroll", onWindowScroll, true)
     })
 
     const sidebarToggle = (side: Sidebar, name: string, icon: "panelLeft" | "panelRight") => {
@@ -300,13 +309,13 @@ export const CanvasToolbar = defineComponent({
             onClick: () => props.onTogglePanel?.(panel)
           }, label)
         : null
-    const pluginButtons = (className: string) => [...pluginStates.values()].flatMap((plugin) =>
+    const pluginButtons = (className: string) => [...pluginStates.values()].filter((plugin) => plugin.enabled).flatMap((plugin) =>
       plugin.buttons.map((button) => h("button", {
         type: "button",
         class: className,
         title: `${plugin.name} · ${button.name}`,
         "aria-label": `${plugin.name} · ${button.name}`,
-        onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id)
+        onClick: () => runPlugin(() => window.designCanvasBridge?.startPlugin?.(plugin.id, button.command) ?? Promise.resolve())
       }, button.name))
     )
     const toolbarMoreMenu = () => h("details", { class: "pixso-toolbar-more" }, [
@@ -316,15 +325,15 @@ export const CanvasToolbar = defineComponent({
         "aria-label": "更多工具"
       }, "更多"),
       h("div", { class: "pixso-toolbar-menu pixso-toolbar-more-menu", role: "menu" }, [
-        morePanelButton("令牌", "designSystem"),
+        morePanelButton("设计系统", "designSystem"),
         morePanelButton("导出", "export"),
         morePanelButton("切片", "slices"),
-        ...[...pluginStates.values()].flatMap((plugin) => plugin.buttons.map((button) => h("button", {
+        ...[...pluginStates.values()].filter((plugin) => plugin.enabled).flatMap((plugin) => plugin.buttons.map((button) => h("button", {
           type: "button",
           class: "pixso-toolbar-menu-item",
           title: `${plugin.name} · ${button.name}`,
           "aria-label": `${plugin.name} · ${button.name}`,
-          onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id)
+          onClick: () => runPlugin(() => window.designCanvasBridge?.startPlugin?.(plugin.id, button.command) ?? Promise.resolve())
         }, button.name)))
       ])
     ])
@@ -455,14 +464,14 @@ export const CanvasToolbar = defineComponent({
             h("details", { class: "canvas-plugin-toolbar-menu" }, [
               h("summary", { class: ["pixso-tool-button", "pixso-text-button"], title: "画板插件", "aria-label": "画板插件" }, "插件"),
               h("div", { class: "pixso-toolbar-menu canvas-plugin-toolbar-dropdown", role: "menu" }, [
-                ...[...pluginStates.values()].filter((plugin) => ["running", "installed_enabled", "dev_linked", "crashed"].includes(plugin.status)).flatMap((plugin) => [
+                ...[...pluginStates.values()].filter((plugin) => plugin.enabled && ["running", "installed_enabled", "dev_linked", "crashed"].includes(plugin.status)).flatMap((plugin) => [
                   h("div", { class: "canvas-plugin-toolbar-row", key: plugin.id }, [
                     h("span", { class: "canvas-plugin-toolbar-name" }, `${plugin.name} · ${plugin.status}`),
                     plugin.status === "running"
-                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.stopPlugin?.(plugin.id) }, "停止")
-                      : h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.startPlugin?.(plugin.id) }, "运行"),
+                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => runPlugin(() => window.designCanvasBridge?.stopPlugin?.(plugin.id) ?? Promise.resolve()) }, "停止")
+                      : h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => runPlugin(() => window.designCanvasBridge?.startPlugin?.(plugin.id) ?? Promise.resolve()) }, "运行"),
                     plugin.status === "crashed"
-                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => void window.designCanvasBridge?.restartPlugin?.(plugin.id) }, "重启")
+                      ? h("button", { type: "button", class: "pixso-toolbar-menu-item", onClick: () => runPlugin(() => window.designCanvasBridge?.restartPlugin?.(plugin.id) ?? Promise.resolve()) }, "重启")
                       : null
                   ])
                 ]),
@@ -470,7 +479,7 @@ export const CanvasToolbar = defineComponent({
               ])
             ]),
             props.onTogglePanel ? h("button", { type: "button", class: ["pixso-tool-button", "pixso-text-button"], title: "组件", "aria-label": "组件", onClick: () => props.onTogglePanel?.("components") }, "组件") : null,
-            secondaryPanelButton("令牌", "designSystem"),
+            secondaryPanelButton("设计系统", "designSystem"),
             secondaryPanelButton("导出", "export"),
             secondaryPanelButton("切片", "slices"),
             ...pluginButtons("pixso-tool-button pixso-text-button pixso-toolbar-secondary"),

@@ -1,7 +1,7 @@
-import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
-import { readRequirementBaseline } from "./requirement-baseline"
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source.ts"
+import { readRequirementBaseline } from "./requirement-baseline.ts"
 import { parse } from "parse5"
-import { defaultDesignTitle, defaultImportTitle } from "../../../shared/design-title"
+import { defaultDesignTitle, defaultImportTitle } from "../../../shared/design-title.ts"
 import fs from "node:fs"
 import fsp from "node:fs/promises"
 import path from "node:path"
@@ -11,16 +11,16 @@ import {
   packagePageTitles,
   type DesignPackageBatchInfo,
   type DesignArtifactPackageRef
-} from "../../../shared/design-package"
-import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle"
-import { rankTemplateEntryPages } from "./template-packages"
+} from "../../../shared/design-package.ts"
+import { openStableFileHandle, readStableFileHandleBounded } from "../stable-file-handle.ts"
+import { rankTemplateEntryPages } from "./template-packages.ts"
 import {
   DEFAULT_PACKAGE_SIZE_LIMITS,
   MAX_PACKAGE_HTML_BYTES,
   extractZipStreaming,
   normalizePackageRelativePath
-} from "./streaming-zip"
-import { auditPackageDependencies, copySingleHtmlWithDependencies } from "./package-dependencies"
+} from "./streaming-zip.ts"
+import { auditPackageDependencies, copySingleHtmlWithDependencies } from "./package-dependencies.ts"
 export const DESIGN_ARTIFACTS_DIR = ".cmb-design"
 const STAGING_TTL_MS = 10 * 60_000
 const STALE_STAGING_MS = 60 * 60_000
@@ -410,8 +410,11 @@ export class DesignPackageService {
   private readonly staged = new Map<string, StagedPackageImport>()
   private readonly retiredVersionDirs = new Map<string, string>() // filesDir -> versionDir
   private readonly sessionFileOperations = new Map<string, "import" | "migration">()
+  private readonly options: DesignPackageServiceOptions
 
-  constructor(private readonly options: DesignPackageServiceOptions = {}) {}
+  constructor(options: DesignPackageServiceOptions = {}) {
+    this.options = options
+  }
 
   assertSessionAvailable(id: string): void {
     const operation = this.sessionFileOperations.get(id)

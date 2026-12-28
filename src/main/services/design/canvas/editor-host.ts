@@ -43,6 +43,7 @@ interface ActiveEditor {
   theme?: CanvasEditorThemeUpdate
   themeSubscribed: boolean
   documentId?: string
+  pluginIncarnation: number
 }
 
 interface EditorAttachmentOptions {
@@ -82,6 +83,10 @@ export class DesignCanvasEditorHost {
 
   get editorEpoch(): string | undefined {
     return this.active?.epoch
+  }
+
+  get pluginIncarnation(): number | undefined {
+    return this.active?.pluginIncarnation
   }
 
   get attemptedExternalUrls(): readonly string[] {
@@ -147,6 +152,7 @@ export class DesignCanvasEditorHost {
       tail: Promise.resolve(),
       closing: false,
       themeSubscribed: false,
+      pluginIncarnation: 0,
       theme: options?.theme && { ...options.theme, editorEpoch: epoch },
       closed: options?.onClosed,
       rejectReady: ready.reject
@@ -174,6 +180,14 @@ export class DesignCanvasEditorHost {
         }
       )
     }
+    listen<{ editorEpoch: string; incarnation: number }>(
+      DESIGN_CANVAS_CHANNELS.pluginIncarnation,
+      (event, payload) => {
+        if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
+        if (Number.isSafeInteger(payload?.incarnation) && payload.incarnation >= 0)
+          active.pluginIncarnation = payload.incarnation
+      }
+    )
     listen<CanvasEditorReadyPayload>(DESIGN_CANVAS_CHANNELS.ready, (event, payload) => {
       if (!this.accept(active, event, payload?.editorEpoch)) return
       if (

@@ -8,8 +8,8 @@ import type { CanvasPluginPermission } from "../../../../src/shared/design-canva
 import { CanvasPluginRuntimeBridge, type PluginRequest } from "./plugin-runtime-bridge"
 
 export interface QuickJSPluginStorage {
-  get: (key: string) => Promise<string | null> | string | null
-  set: (key: string, value: string) => Promise<void> | void
+  get: (key: string) => Promise<import("../../../../src/shared/design-canvas-plugin").CanvasPluginStorageValue | null> | import("../../../../src/shared/design-canvas-plugin").CanvasPluginStorageValue | null
+  set: (key: string, value: import("../../../../src/shared/design-canvas-plugin").CanvasPluginStorageValue) => Promise<void> | void
   delete: (key: string) => Promise<void> | void
   keys: () => Promise<string[]> | string[]
 }
@@ -22,6 +22,7 @@ export interface QuickJSPluginRuntimeOptions {
   permissions: CanvasPluginPermission[]
   editorEpoch: string
   incarnation: number
+  command?: string
   timeoutMs?: number
   html?: string
   storage?: QuickJSPluginStorage
@@ -37,12 +38,13 @@ const NODE_METHODS = new Set([
   "setPluginData", "setSharedPluginData", "setPluginRelaunchData", "setRelaunchData",
   "getPluginData", "getPluginDataKeys", "getSharedPluginData", "getSharedPluginDataKeys", "getRelaunchData",
   "findAll", "findOne", "loadAsync", "getMainComponentAsync", "createInstance", "detachInstance",
-  "setFillsAsync", "setStrokesAsync", "setVectorNetworkAsync"
+  "setFillsAsync", "setStrokesAsync", "setVectorNetworkAsync", "exportAsync"
 ])
 
 const SCAFFOLD = `
 (() => {
   const __nodeMethods = new Set(${JSON.stringify([...NODE_METHODS])});
+  const __nodeAsyncMethods = new Set(${JSON.stringify([...NODE_METHODS].filter((name) => name.endsWith("Async")))});
   const __unwrap = (value) => {
     if (Array.isArray(value)) return value.map(__unwrap);
     if (value && typeof value === "object" && typeof value.__nodeHandle === "string") return { __nodeHandle: value.__nodeHandle, __nodeIncarnation: value.__nodeIncarnation };
@@ -58,7 +60,13 @@ const SCAFFOLD = `
           if (property === "then") return undefined;
           if (property === "__nodeHandle" || property === "__nodeIncarnation") return target[property];
           if (property === "toJSON") return () => ({ __nodeHandle: target.__nodeHandle, __nodeIncarnation: target.__nodeIncarnation });
-          if (__nodeMethods.has(String(property))) return (...args) => __wrap(__call("node:" + target.__nodeHandle, String(property), args));
+          if (__nodeMethods.has(String(property))) return (...args) => {
+            if ((String(property) === "findAll" || String(property) === "findOne") && typeof args[args.length - 1] === "function") {
+              const callback = args.pop();
+              return __wrap(__callWithCallback("node:" + target.__nodeHandle, String(property), args, callback));
+            }
+            return __wrap((__nodeAsyncMethods.has(String(property)) ? __callAsync : __call)("node:" + target.__nodeHandle, String(property), args));
+          };
           return __wrap(__call("node:" + target.__nodeHandle, "getProperty", [String(property)]));
         },
         set(target, property, next) {
@@ -71,18 +79,18 @@ const SCAFFOLD = `
   };
   const __ui = { on(type, callback) { if (type === "message") __setUiHandler(callback); }, postMessage(value) { __uiPost(value); }, resize(width, height) { __uiResize(width, height); }, hide() { __uiHide(); }, show() { __uiShow(); }, close() { __uiClose(); } };
   Object.defineProperty(__ui, "onmessage", { configurable: true, get() { return __getUiHandler(); }, set(callback) { __setUiHandler(callback); } });
-  const __viewport = new Proxy({}, { get(_target, property) { return (...args) => __wrap(__call("figma.viewport", String(property), args)); }, set(_target, property, value) { __call("figma.viewport", "setProperty", [String(property), __unwrap(value)]); return true; } });
+  const __viewport = new Proxy({}, { get(_target, property) { if (["center", "zoom", "bounds"].includes(String(property))) return __wrap(__call("figma.viewport", "getProperty", [String(property)])); return (...args) => __wrap(__call("figma.viewport", String(property), args)); }, set(_target, property, value) { __call("figma.viewport", "setProperty", [String(property), __unwrap(value)]); return true; } });
   const __storage = { getAsync(key) { return __storageCall("get", key); }, setAsync(key, value) { return __storageCall("set", key, value); }, deleteAsync(key) { return __storageCall("delete", key); }, keysAsync() { return __storageCall("keys"); } };
-  const __api = new Proxy({ ui: __ui, viewport: __viewport, clientStorage: __storage }, {
+  const __api = new Proxy({ ui: __ui, viewport: __viewport, clientStorage: __storage, command: __command__ }, {
     get(target, property) {
       if (property in target) return target[property];
       if (property === "showUI") return (html, options) => __showUI(html, options);
-      if (property === "notify") return (message) => __notify(message);
+      if (property === "notify") return (message, options) => { const id = __notify(message, options); return { cancel() { __notifyCancel(id); } }; };
       if (property === "closePlugin") return (message) => __uiClose(message);
       if (property === "on" || property === "once" || property === "off") return (event, callback) => __event(property, event, callback);
       if (property === "commitUndo") return () => __call("figma", "commitUndo", []);
       if (property === "triggerUndo") return () => __call("figma", "triggerUndo", []);
-      if (property === "getNodeById" || property === "getNodeByIdAsync") return (id) => __wrap(__call("figma", String(property), [id]));
+      if (property === "getNodeById" || property === "getNodeByIdAsync") return (id) => __wrap(property === "getNodeByIdAsync" ? __callAsync("figma", String(property), [id]) : __call("figma", String(property), [id]));
       if (property === "currentPage" || property === "root") return __wrap(__call("figma", "getProperty", [String(property)]));
       if (property === "viewport" || property === "ui" || property === "clientStorage") return target[property];
       return (...args) => __wrap(__call("figma", String(property), args));
@@ -96,6 +104,8 @@ const SCAFFOLD = `
   globalThis.figma = __api;
   globalThis.pixso = __api;
   globalThis.board = __api;
+  globalThis.__wrap = __wrap;
+  globalThis.__command__ = __command__;
   globalThis.__html__ = __html__;
 })();
 `
@@ -106,6 +116,8 @@ export class QuickJSPluginRuntime {
   private context?: QuickJSContext
   private readonly callbacks = new Map<string, Set<QuickJSHandle>>()
   private readonly onceCallbacks = new Map<string, Set<QuickJSHandle>>()
+  private readonly pendingPromiseHandles = new Set<QuickJSHandle>()
+  private readonly pendingPromiseRejectors = new Set<() => void>()
   private uiHandler?: QuickJSHandle
   private disposed = false
   private source = ""
@@ -134,6 +146,9 @@ export class QuickJSPluginRuntime {
     const html = this.context.newString(this.options.html ?? "")
     this.context.setProp(this.context.global, "__html__", html)
     html.dispose()
+    const command = this.context.newString(this.options.command ?? "")
+    this.context.setProp(this.context.global, "__command__", command)
+    command.dispose()
     this.installHostBindings()
     const result = this.context!.evalCode(SCAFFOLD, "cmb-plugin-scaffold.js")
     this.context!.unwrapResult(result).dispose()
@@ -170,6 +185,76 @@ export class QuickJSPluginRuntime {
       const value = this.options.bridge.executeSync(request)
       return this.toHandle(value)
     })
+    native("__callWithCallback", (...args) => {
+      const path = String(context.dump(args[0]) ?? "")
+      const method = String(context.dump(args[1]) ?? "")
+      const values = args.length > 2 ? context.dump(args[2]) : []
+      const callback = args[3]
+      const request: PluginRequest = {
+        pluginId: this.options.pluginId,
+        editorEpoch: this.options.editorEpoch,
+        incarnation: this.options.incarnation,
+        requestId: 0,
+        path,
+        method: "findAll",
+        values: Array.isArray(values) ? values : [],
+        permissions: this.options.permissions
+      }
+      const candidates = this.options.bridge.executeSync(request)
+      const matches: unknown[] = []
+      const wrap = context.getProp(context.global, "__wrap")
+      for (const candidate of Array.isArray(candidates) ? candidates : []) {
+        const argument = this.toHandle(candidate)
+        const wrappedResult = context.callFunction(wrap, context.global, argument)
+        argument.dispose()
+        const wrapped = context.unwrapResult(wrappedResult)
+        const result = context.callFunction(callback, context.undefined, wrapped)
+        wrapped.dispose()
+        const passed = context.unwrapResult(result)
+        const keep = Boolean(context.dump(passed))
+        passed.dispose()
+        if (keep) {
+          matches.push(candidate)
+          if (method === "findOne") break
+        }
+      }
+      wrap.dispose()
+      return this.toHandle(method === "findOne" ? (matches[0] ?? null) : matches)
+    })
+    native("__callAsync", (...args) => {
+      const path = String(context.dump(args[0]) ?? "")
+      const method = String(context.dump(args[1]) ?? "")
+      const values = args.length > 2 ? context.dump(args[2]) : []
+      const request: PluginRequest = {
+        pluginId: this.options.pluginId,
+        editorEpoch: this.options.editorEpoch,
+        incarnation: this.options.incarnation,
+        requestId: 0,
+        path,
+        method,
+        values: Array.isArray(values) ? values : [],
+        permissions: this.options.permissions
+      }
+      const deferred = context.newPromise()
+      const tracked = deferred.handle.dup()
+      this.pendingPromiseHandles.add(tracked)
+      const rejectPending = () => { const reason = context.newError("PLUGIN_CRASHED"); deferred.reject(reason); reason.dispose() }
+      this.pendingPromiseRejectors.add(rejectPending)
+      void Promise.resolve(this.options.bridge.execute(request)).then(
+        (value) => { const result = this.toHandle(value); deferred.resolve(result); result.dispose() },
+        (error) => { const reason = context.newError(error instanceof Error ? error.message : String(error)); deferred.reject(reason); reason.dispose() }
+      ).then(() => {
+        this.pendingPromiseHandles.delete(tracked)
+        this.pendingPromiseRejectors.delete(rejectPending)
+        tracked.dispose()
+        void this.drainJobs()
+      }, () => {
+        this.pendingPromiseHandles.delete(tracked)
+        this.pendingPromiseRejectors.delete(rejectPending)
+        tracked.dispose()
+      })
+      return deferred.handle
+    })
     native("__showUI", (...args) => {
       this.options.onShowUI?.(String(context.dump(args[0]) ?? ""), context.dump(args[1]) as Record<string, unknown> | undefined)
       return context.undefined
@@ -182,7 +267,9 @@ export class QuickJSPluginRuntime {
     native("__uiHide", () => { this.options.onShowUI?.(this.options.html ?? "", { visible: false }); return context.undefined })
     native("__uiShow", () => { this.options.onShowUI?.(this.options.html ?? "", { visible: true }); return context.undefined })
     native("__uiClose", (...args) => { this.options.onClose?.(args.length ? String(context.dump(args[0]) ?? "") : undefined); return context.undefined })
-    native("__notify", (...args) => { this.options.onLog?.("log", [context.dump(args[0])]); return context.undefined })
+    let notifyId = 0
+    native("__notify", (...args) => { const id = ++notifyId; this.options.onLog?.("log", [context.dump(args[0]), context.dump(args[1]), { notifyId: id }]); return context.newNumber(id) })
+    native("__notifyCancel", (...args) => { this.options.onLog?.("log", [{ notifyCancel: context.dump(args[0]) }]); return context.undefined })
     native("__setUiHandler", (handle) => { this.uiHandler?.dispose(); this.uiHandler = handle.dup(); return context.undefined })
     native("__getUiHandler", () => this.uiHandler ? this.uiHandler.dup() : context.undefined)
     native("__event", (...args) => {
@@ -209,11 +296,27 @@ export class QuickJSPluginRuntime {
     native("__storageCall", (...args) => {
       const operation = String(context.dump(args[0]))
       const key = args.length > 1 ? String(context.dump(args[1]) ?? "") : ""
-      const value = args.length > 2 ? String(context.dump(args[2]) ?? "") : ""
+      const value = args.length > 2 ? context.dump(args[2]) : undefined
       const deferred = context.newPromise()
       const storage = this.options.storage
-      const task = operation === "get" ? storage?.get(key) : operation === "set" ? storage?.set(key, value) : operation === "delete" ? storage?.delete(key) : storage?.keys()
-      Promise.resolve(task).then((result) => deferred.resolve(this.toHandle(result)), (error) => deferred.reject(context.newError(error instanceof Error ? error.message : String(error))))
+      const task = operation === "get" ? storage?.get(key) : operation === "set" ? storage?.set(key, value as import("../../../../src/shared/design-canvas-plugin").CanvasPluginStorageValue) : operation === "delete" ? storage?.delete(key) : storage?.keys()
+      const tracked = deferred.handle.dup()
+      this.pendingPromiseHandles.add(tracked)
+      const rejectPending = () => { const reason = context.newError("PLUGIN_CRASHED"); deferred.reject(reason); reason.dispose() }
+      this.pendingPromiseRejectors.add(rejectPending)
+      void Promise.resolve(task).then(
+        (result) => { const valueHandle = this.toHandle(result); deferred.resolve(valueHandle); valueHandle.dispose() },
+        (error) => { const reason = context.newError(error instanceof Error ? error.message : String(error)); deferred.reject(reason); reason.dispose() }
+      ).then(() => {
+        this.pendingPromiseHandles.delete(tracked)
+        this.pendingPromiseRejectors.delete(rejectPending)
+        tracked.dispose()
+        void this.drainJobs()
+      }, () => {
+        this.pendingPromiseHandles.delete(tracked)
+        this.pendingPromiseRejectors.delete(rejectPending)
+        tracked.dispose()
+      })
       return deferred.handle
     })
     const consoleObject = context.newObject()
@@ -256,6 +359,13 @@ export class QuickJSPluginRuntime {
       : fn()
   }
 
+  private executeCallbackTurn<T>(fn: () => T): T {
+    this.activeDeadline()
+    return this.options.permissions.includes("document:write")
+      ? this.options.bridge.runPluginCallbackTurn(this.options.pluginId, fn)
+      : fn()
+  }
+
   async evaluate(source: string, filename = "plugin.js"): Promise<void> {
     if (this.disposed) throw new Error("PLUGIN_CRASHED")
     this.source = source
@@ -282,7 +392,7 @@ export class QuickJSPluginRuntime {
   async dispatchUiMessage(value: unknown): Promise<void> {
     if (!this.uiHandler || this.disposed) return
     try {
-      this.executeInTurn(() => {
+      this.executeCallbackTurn(() => {
         const argument = this.toHandle(value)
         const result = this.context!.callFunction(this.uiHandler!, this.context!.undefined, argument)
         argument.dispose()
@@ -300,7 +410,7 @@ export class QuickJSPluginRuntime {
     const callbacks = [...(this.callbacks.get(type) ?? [])]
     for (const callback of callbacks) {
       try {
-        this.executeInTurn(() => {
+        this.executeCallbackTurn(() => {
           const argument = this.toHandle(value)
           const result = this.context!.callFunction(callback, this.context!.undefined, argument)
           argument.dispose()
@@ -321,7 +431,7 @@ export class QuickJSPluginRuntime {
   }
 
   private async drainJobs(): Promise<void> {
-    for (let index = 0; index < 8; index++) {
+    for (let index = 0; index < 64; index++) {
       if (this.disposed) break
       this.activeDeadline()
       this.runtime?.executePendingJobs()
@@ -337,6 +447,15 @@ export class QuickJSPluginRuntime {
     for (const callbacks of this.callbacks.values()) for (const callback of callbacks) callback.dispose()
     this.onceCallbacks.clear()
     this.callbacks.clear()
+    for (const reject of this.pendingPromiseRejectors) {
+      try { reject() } catch { /* context may already be unwinding */ }
+    }
+    this.pendingPromiseRejectors.clear()
+    for (let index = 0; index < 8; index++) {
+      try { this.runtime?.executePendingJobs() } catch { break }
+    }
+    for (const handle of this.pendingPromiseHandles) handle.dispose()
+    this.pendingPromiseHandles.clear()
     this.context?.dispose()
     this.runtime?.dispose()
     this.context = undefined

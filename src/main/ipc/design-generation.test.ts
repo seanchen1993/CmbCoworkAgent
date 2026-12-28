@@ -28,6 +28,8 @@ import { getModelInstance, type createAgentRuntime } from "../agent/runtime"
 import { LocalSandbox } from "../agent/local-sandbox"
 import { DesignPatchScopeError } from "../services/design/patch-context"
 import { DesignPatchLayoutScopeError, type PatchExecutorOptions } from "../services/design/patch-executor"
+import { designModeTelemetry } from "../services/design/design-mode-telemetry"
+import { stageDesignAttachment } from "../services/design/design-attachment-store"
 import {
   DESIGN_CREATION_SYSTEM_PROMPT,
   DESIGN_ITERATION_SYSTEM_PROMPT
@@ -138,6 +140,7 @@ vi.mock("../services/design/run-manager", () => ({
       return mocks.snapshot
     }
     syncArtifacts = vi.fn()
+    notifyGroupsChanged = vi.fn()
     assertNoPendingEdit = vi.fn()
     commitImportedDesign = mocks.commitImportedDesign
     rename = mocks.rename
@@ -363,6 +366,15 @@ describe("local design import workspace", () => {
     expect(database.exec("SELECT id FROM design_session_tombstones")[0].values).toEqual([[canvas.id]])
   })
 
+  it("emits one deletion telemetry event for a vector canvas session", async () => {
+    const { invoke, remove, group } = await groupedWindow()
+    await invoke(CANVAS_API.create, { groupId: group.id, requestId: "telemetry-delete" })
+    const deleted = vi.spyOn(designModeTelemetry, "sessionDeleted")
+    await remove()
+    expect(deleted).toHaveBeenCalledOnce()
+    deleted.mockRestore()
+  })
+
   it("keeps cascade deletion retryable throughout a direct creation and releases the guard on failure", async () => {
     const { invoke, group, remove } = await groupedWindow()
     const pending = Promise.withResolvers<DesignSessionSnapshot>()
@@ -565,6 +577,43 @@ describe("local design import workspace", () => {
       if (state.attachedImage) expect(mocks.start.mock.lastCall![0].imageData).toBe(referenceImageData)
     }
   )
+
+  it("passes stored attachment image ids and resolved image bytes into first-turn HTML generation", async () => {
+    const event = openWindow()
+    const id = setSnapshot(null)
+    const previousHome = process.env.CMB_COWORK_AGENT_HOME
+    process.env.CMB_COWORK_AGENT_HOME = mocks.root
+    try {
+      const imageBytes = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+        "base64"
+      )
+      const stored = await stageDesignAttachment(
+        { kind: "design", id },
+        "参考.png",
+        imageBytes.buffer.slice(imageBytes.byteOffset, imageBytes.byteOffset + imageBytes.byteLength),
+        { filename: "参考.png", filePath: "", mimeType: "image/png", content: "", size: imageBytes.length, truncated: false }
+      )
+      mocks.snapshot!.state.selectedSkill = {
+        name: "销售报表", path: path.join(mocks.root, "SKILL.md"), description: "", content: "直接生成"
+      }
+      mocks.snapshot!.state.attachedFiles = [stored]
+      mocks.start.mockReturnValue(mocks.snapshot)
+      mocks.handlers.get("design:session-open")!(event, id)
+      await mocks.handlers.get("design:session-start")!(event, {
+        designSessionId: id, requestId: "first-html-attachment", kind: "agent", firstTurn: true,
+        prompt: "制作销售简报", skill: mocks.snapshot!.state.selectedSkill
+      })
+      const request = mocks.start.mock.lastCall![0]
+      expect(request.attachmentImageIds).toEqual([stored.image?.id])
+      expect(request.imageDataList).toHaveLength(1)
+      expect(request.imageDataList[0].mimeType).toBe("image/png")
+      expect(request.imageData).toBe(request.imageDataList[0].base64)
+    } finally {
+      if (previousHome === undefined) delete process.env.CMB_COWORK_AGENT_HOME
+      else process.env.CMB_COWORK_AGENT_HOME = previousHome
+    }
+  })
 
   it("respects a cleared skill and empty selections when asking about a text-only prompt", async () => {
     const event = openWindow()

@@ -74,7 +74,7 @@ export class CanvasDocumentService {
   private readonly starting = new Set<string>()
   private readonly deleting = new Set<string>()
   private readonly tails = new Map<string, Promise<unknown>>()
-  private readonly previewRuns = new Map<string, AbortController>()
+  private readonly previewRuns = new Map<string, Map<string, { revision: number; controller: AbortController; promise: Promise<CanvasInteractivePreviewArtifact> }>>()
 
   constructor(
     private readonly sessions: DesignSessionStore,
@@ -793,27 +793,35 @@ export class CanvasDocumentService {
   }
 
   async interactivePreview(id: string, options: Omit<CanvasInteractivePreviewRequest, "sessionId" | "sceneJson" | "images"> = {}): Promise<CanvasInteractivePreviewArtifact> {
-    const previous = this.previewRuns.get(id)
-    previous?.abort()
-    const controller = new AbortController()
-    this.previewRuns.set(id, controller)
-    try {
-      const loaded = await this.load(id)
-      const requestedRevision = options.revision ?? loaded.head.revision
-      if (requestedRevision !== loaded.head.revision) throw new Error("画布修订已变化，请重新加载预览")
-      const artifact = await runInteractivePreview({
-        ...options,
-        sessionId: id,
-        revision: requestedRevision,
-        sceneJson: loaded.json,
-        images: loaded.images
-      }, controller.signal)
-      const current = this.current(id).head
-      if (current.revision !== requestedRevision) throw new Error("画布在预览编译期间发生变化")
-      return artifact
-    } finally {
-      if (this.previewRuns.get(id) === controller) this.previewRuns.delete(id)
+    const loaded = await this.load(id)
+    const requestedRevision = options.revision ?? loaded.head.revision
+    if (requestedRevision !== loaded.head.revision) throw new Error("画布修订已变化，请重新加载预览")
+    const mode = options.mode ?? "manifest"
+    const requestKey = JSON.stringify({ revision: requestedRevision, flowId: options.flowId ?? "", mode, screenIds: [...(options.screenIds ?? [])].sort(), overlayIds: [...(options.overlayIds ?? [])].sort() })
+    const bucket = this.previewRuns.get(id) ?? new Map<string, { revision: number; controller: AbortController; promise: Promise<CanvasInteractivePreviewArtifact> }>()
+    this.previewRuns.set(id, bucket)
+    const existing = bucket.get(requestKey)
+    if (existing) return existing.promise
+    for (const [key, run] of bucket) if (run.revision !== requestedRevision) {
+      run.controller.abort()
+      bucket.delete(key)
     }
+    const controller = new AbortController()
+    const promise = runInteractivePreview({
+      ...options,
+      sessionId: id,
+      revision: requestedRevision,
+      sceneJson: loaded.json,
+      images: loaded.images
+    }, controller.signal).then((artifact) => {
+      if (this.current(id).head.revision !== requestedRevision) throw new Error("画布在预览编译期间发生变化")
+      return artifact
+    }).finally(() => {
+      if (bucket.get(requestKey)?.promise === promise) bucket.delete(requestKey)
+      if (!bucket.size) this.previewRuns.delete(id)
+    })
+    bucket.set(requestKey, { revision: requestedRevision, controller, promise })
+    return promise
   }
 
   move(id: string, target: string, workspacePolicyVersion?: number, retainOldWorkspace = false) {

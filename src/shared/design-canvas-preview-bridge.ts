@@ -7,7 +7,8 @@ export const DESIGN_PROTOTYPE_MESSAGE_TYPES = {
   event: "__design_prototype_event",
   error: "__design_prototype_error",
   requestRoot: "__design_prototype_request_root",
-  updateArtifact: "__design_prototype_update_artifact"
+  updateArtifact: "__design_prototype_update_artifact",
+  escape: "__design_prototype_escape"
 } as const
 
 export type PrototypeCommandMessage = {
@@ -69,7 +70,12 @@ export type PrototypeUpdateArtifactMessage = {
   shellCss: string
 }
 
-export type DesignPrototypeMessage = PrototypeCommandMessage | PrototypeMountScreenMessage | PrototypeReadyMessage | PrototypeEventMessage | PrototypeErrorMessage | PrototypeRequestRootMessage | PrototypeUpdateArtifactMessage
+export type PrototypeEscapeMessage = {
+  type: typeof DESIGN_PROTOTYPE_MESSAGE_TYPES.escape
+  previewInstanceId: string
+}
+
+export type DesignPrototypeMessage = PrototypeCommandMessage | PrototypeMountScreenMessage | PrototypeReadyMessage | PrototypeEventMessage | PrototypeErrorMessage | PrototypeRequestRootMessage | PrototypeUpdateArtifactMessage | PrototypeEscapeMessage
 
 export function isDesignPrototypeMessage(value: unknown): value is DesignPrototypeMessage {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false

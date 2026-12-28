@@ -294,21 +294,14 @@ async function main() {
     await installBridge(page)
     await page.goto(`${origin}/index.html?managed=1&epoch=e2e`, { waitUntil: "domcontentloaded" })
     await page.waitForFunction(() => Boolean((window as any).__designCanvasE2E?.ready?.canvasKitLoaded), undefined, { timeout: 90_000 })
-    const dialogMessages: string[] = []
-    page.on("dialog", async (dialog) => {
-      const message = dialog.message()
-      dialogMessages.push(message)
-      const answer = message.includes("页面名称") ? "CRUD E2E"
-        : message.includes("指南位置") ? "64"
-          : message.includes("集合名称") ? "E2E Collection"
-            : message.includes("变量名称") ? "e2e.color"
-              : message.includes("变量类型") ? "COLOR"
-                : message.includes("变量值") ? "#3366ff"
-                  : message.includes("模式名称") ? "Dark"
-                    : message.includes("样式名称") ? "E2E Style"
-                      : "E2E"
-      await dialog.accept(answer)
-    })
+    const completeInputDialog = async (...values: string[]) => {
+      const dialog = page.getByRole("dialog")
+      await dialog.waitFor()
+      const inputs = dialog.locator("input")
+      for (const [index, value] of values.entries()) await inputs.nth(index).fill(value)
+      await dialog.getByRole("button", { name: "确定", exact: true }).click()
+      await dialog.waitFor({ state: "detached" })
+    }
 
     await runCommand(page, { type: "load_scene_json", json: fixture.json, diagnostics: [
       { code: "E2E_ERROR", severity: "error", message: "示例错误", nodeId: fixture.imageId, pageId: fixture.pageId },
@@ -376,6 +369,7 @@ async function main() {
     assert.ok(imageIds.includes(fixture.imageId))
     assert.ok(imageIds.some((id) => id !== fixture.imageId), "duplicate page must allocate fresh child IDs")
     await page.getByRole("button", { name: "重命名页面" }).click()
+    await completeInputDialog("CRUD E2E")
     await page.waitForFunction(() => [...document.querySelectorAll(".page-picker option")].some((option) => option.textContent === "CRUD E2E"))
     await page.getByRole("button", { name: "删除页面" }).click()
     await waitForUi(page)
@@ -409,12 +403,13 @@ async function main() {
     assert.equal(await page.evaluate(() => document.querySelector("canvas") === (window as any).__canvasElement), true)
     const viewMenuAgain = page.locator('.canvas-view-popover[role="menu"]')
     await viewMenuAgain.getByRole("button", { name: "+ 水平" }).click()
+    await completeInputDialog("64")
     await viewMenuAgain.getByRole("button", { name: "+ 垂直" }).click()
+    await completeInputDialog("64")
     await viewMenuAgain.getByRole("button", { name: "锁定指南" }).click()
     assert.equal(await viewMenuAgain.getByRole("button", { name: "解锁指南" }).count(), 1)
     await viewMenuAgain.getByRole("button", { name: "解锁指南" }).click()
     await viewMenuAgain.getByRole("button", { name: "清除全部" }).click()
-    assert.ok(dialogMessages.filter((message) => message.includes("指南位置")).length >= 2)
     await page.getByRole("button", { name: "视图" }).click()
     await viewMenu.waitFor({ state: "detached" })
     const diagnosticSummary = page.locator(".import-diagnostics-summary")
@@ -445,12 +440,15 @@ async function main() {
     await page.getByRole("button", { name: "设计系统", exact: true }).click()
     const designSystem = page.getByRole("complementary", { name: "设计系统" })
     await designSystem.locator("section").first().getByRole("button").first().click()
+    await completeInputDialog("E2E Collection")
     await waitForUi(page)
     assert.equal(await designSystem.getByText("E2E Collection", { exact: true }).count(), 1)
     const collectionRow = designSystem.getByText("E2E Collection", { exact: true }).locator("..").locator("..")
     await collectionRow.getByRole("button", { name: "+ 模式", exact: true }).click()
+    await completeInputDialog("Dark")
     await waitForUi(page)
     await collectionRow.getByRole("button", { name: "+ 变量", exact: true }).click()
+    await completeInputDialog("e2e.color", "COLOR", "#3366ff")
     await waitForUi(page)
     await designSystem.locator("textarea").fill('{"color":{"primary":{"value":"#123456"}}}')
     await designSystem.getByRole("button", { name: "导入令牌", exact: true }).click()
@@ -458,6 +456,7 @@ async function main() {
     for (const kind of ["文本", "效果", "网格"]) await designSystem.getByRole("button", { name: kind, exact: true }).click()
     await designSystem.getByRole("button", { name: "填充", exact: true }).click()
     await designSystem.getByRole("button", { name: "+ 新建样式", exact: true }).click()
+    await completeInputDialog("E2E Style")
     assert.equal(await designSystem.getByText("E2E Style", { exact: true }).count(), 1)
     const styleRow = designSystem.getByText("E2E Style", { exact: true }).locator("..")
     await styleRow.getByRole("button", { name: "应用", exact: true }).click()

@@ -1,12 +1,26 @@
 import { describe, expect, it } from "vitest"
 import { SceneGraph } from "../../../../../apps/design-canvas/node_modules/@open-pencil/scene-graph/dist/index.js"
 import { exportSceneJson } from "../../../../../apps/design-canvas/src/scene-json"
-import { compilePrototypePreview } from "../../../../../apps/design-canvas/src/prototype-preview-compiler"
+import { compilePrototypePreview, contentHashPath, extractImageAssets } from "../../../../../apps/design-canvas/src/prototype-preview-compiler"
 
 const pluginId = "design.web.prototype"
 const encode = (value: unknown) => JSON.stringify(value)
 
 describe("prototype preview compiler", () => {
+  it("uses stateless content-hash paths for images and fonts", () => {
+    const hash = "0123456789abcdef0123456789abcdef"
+    expect(contentHashPath("preview-assets/images/image-1.png", hash)).toBe("preview-assets/images/0123456789abcdef.png")
+    expect(contentHashPath("preview-assets/fonts/font-1.truetype", hash)).toBe("preview-assets/fonts/0123456789abcdef.truetype")
+  })
+  it("keeps same-extension inline images on distinct content-hash paths", async () => {
+    const first = `data:image/png;base64,${Buffer.from("first-image").toString("base64")}`
+    const second = `data:image/png;base64,${Buffer.from("second-image").toString("base64")}`
+    const result = await extractImageAssets(`<img src="${first}"><img src="${second}">`, "preview-assets/images")
+    expect(result.files).toHaveLength(2)
+    expect(new Set(result.files.map((file) => file.path)).size).toBe(2)
+    expect(result.html).toContain(result.files[0].path)
+    expect(result.html).toContain(result.files[1].path)
+  })
   it("compiles legacy target links and triggers authored inside overlays", async () => {
     const graph = new SceneGraph()
     const page = graph.getPages()[0]

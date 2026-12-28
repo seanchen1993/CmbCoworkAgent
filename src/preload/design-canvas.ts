@@ -14,13 +14,15 @@ const CANVAS_PLUGIN_IPC_CHANNELS = {
   openManager: "canvas-plugin:open-manager",
   modalVisibility: "canvas-plugin:modal-visibility",
   openView: "canvas-plugin:open-view",
+  closeView: "canvas-plugin:close-view",
   event: "canvas-plugin:event",
   storageGet: "canvas-plugin:client-storage-get",
   storageSet: "canvas-plugin:client-storage-set",
   storageDelete: "canvas-plugin:client-storage-delete",
   storageKeys: "canvas-plugin:client-storage-keys",
   uiOutbound: "canvas-plugin:ui-outbound"
-  ,crashReport: "canvas-plugin:crash-report"
+  ,crashReport: "canvas-plugin:crash-report",
+  log: "canvas-plugin:log"
 } as const
 
 const CANVAS_MAX_ASSETS_BYTES = 256 * 1024 * 1024
@@ -124,19 +126,25 @@ const bridge: DesignCanvasBridge = {
   },
   listPlugins: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.list) as Promise<import("../shared/design-canvas-plugin").CanvasPluginRecord[]>,
   openPluginManager: () => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.openManager),
-  startPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.start, { id: pluginId, editorEpoch: canvasEpoch, incarnation: pluginIncarnation }),
+  startPlugin: (pluginId, command) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.start, { id: pluginId, command, editorEpoch: canvasEpoch, incarnation: pluginIncarnation }),
   stopPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.stop, pluginId),
-  restartPlugin: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.restart, { id: pluginId, editorEpoch: canvasEpoch, incarnation: pluginIncarnation })
+  restartPlugin: (pluginId, command) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.restart, { id: pluginId, command, editorEpoch: canvasEpoch, incarnation: pluginIncarnation })
   ,
   setPluginModalVisibility: (visible) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
   emitPluginEvent: (event) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.event, event),
-  setPluginIncarnation: (incarnation) => { pluginIncarnation = incarnation },
-  openPluginView: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id: pluginId }),
+  setPluginIncarnation: (incarnation) => {
+    if (!Number.isSafeInteger(incarnation) || incarnation < 0) return
+    pluginIncarnation = incarnation
+    ipcRenderer.send(DESIGN_CANVAS_CHANNELS.pluginIncarnation, { editorEpoch: canvasEpoch, incarnation })
+  },
+  openPluginView: (pluginId, options) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id: pluginId, ...options }),
+  closePluginView: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.closeView, pluginId),
   pluginStorageGet: (pluginId, key) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageGet, { id: pluginId, key }),
   pluginStorageSet: (pluginId, key, value) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageSet, { id: pluginId, key, value }),
   pluginStorageDelete: (pluginId, key) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id: pluginId, key }),
   pluginStorageKeys: (pluginId) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, pluginId),
   emitPluginUiMessage: (pluginId, value) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.uiOutbound, { pluginId, value })
+  ,emitPluginLog: (pluginId, level, message) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.log, { pluginId, level, message })
   ,emitPluginCrash: (pluginId, error) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.crashReport, { pluginId, error })
 }
 const { cancel, onCommand, ready, sendResult } = bridge

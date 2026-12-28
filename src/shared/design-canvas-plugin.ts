@@ -216,6 +216,11 @@ export function isCanvasPluginId(value: unknown): value is string {
   return PLUGIN_ID_RE.test(normalized) && !normalized.includes("..") && !/[\\/\s]/.test(normalized) && !RESERVED_CANVAS_PLUGIN_IDS.has(normalized.toLowerCase())
 }
 
+/** The transport and persistence key for a plugin ID is case-insensitive. */
+export function normalizeCanvasPluginId(value: string): string {
+  return value.trim().toLowerCase()
+}
+
 export function normalizeCanvasPluginRelativePath(value: string): string {
   return value.replace(/^(?:\.\/)+/, "")
 }
@@ -239,6 +244,8 @@ export function normalizeCanvasPluginDomains(domains: readonly string[]): string
   }).filter(Boolean)
   return [...new Set(normalized)]
 }
+
+export type CanvasPluginStorageValue = string | number | boolean | null | CanvasPluginStorageValue[] | { [key: string]: CanvasPluginStorageValue }
 
 export function isCanvasPluginPermission(value: unknown): value is CanvasPluginPermission {
   return typeof value === "string" && (CANVAS_PLUGIN_PERMISSIONS as readonly string[]).includes(value)

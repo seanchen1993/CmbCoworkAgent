@@ -33,6 +33,7 @@ const manifest = {
     { id: "flow-state", sourceNodeId: "flow-state", event: "click", actions: [{ type: "set-state", stateKey: "tier-flow", value: "flow", scope: "flow" }] },
     { id: "global-state", sourceNodeId: "global-state", event: "click", actions: [{ type: "set-state", stateKey: "tier-global", value: "global", scope: "global" }] },
     { id: "repeat", sourceNodeId: "repeat", event: "click", actions: [{ type: "set-state", stateKey: "repeat", value: true }] },
+    { id: "nested-parent", sourceNodeId: "nested-parent", event: "click", actions: [{ type: "navigate", targetScreenId: "desktop:detail" }] },
     { id: "press-state", sourceNodeId: "press-control", event: "pointerdown", actions: [{ type: "set-state", stateKey: "pressed", value: "yes" }] },
     { id: "change-state", sourceNodeId: "query", event: "change", actions: [{ type: "set-state", stateKey: "query-value", value: "typed" }] }
   ],
@@ -48,7 +49,7 @@ const manifest = {
 } as const
 
 const screens = {
-  "desktop:home": { screenId: "desktop:home", canvasPageId: "desktop", nodeId: "home", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="home"><button data-design-node="go">详情</button><button data-design-node="mobile">移动页</button><button data-design-node="open">弹窗</button><button data-design-node="dropdown" style="position:fixed;left:10px;bottom:0">菜单</button><button data-design-node="screen-state">屏幕状态</button><button data-design-node="flow-state">流程状态</button><button data-design-node="global-state">全局状态</button><button data-design-node="repeat">重复</button><button data-design-node="press-control">按下</button><span data-design-node="pointer-state"></span><span data-design-node="choice-state"></span><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span><span data-design-node="query-state"></span><a data-design-node="external" href="https://example.com">外链</a><form data-design-node="form"><input data-design-node="query" name="q"/><button type="submit">提交</button></form><div style="height:1200px">长页面</div></div>` },
+  "desktop:home": { screenId: "desktop:home", canvasPageId: "desktop", nodeId: "home", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="home"><button data-design-node="go">详情</button><button data-design-node="mobile">移动页</button><button data-design-node="open">弹窗</button><button data-design-node="dropdown" style="position:fixed;left:10px;bottom:0">菜单</button><button data-design-node="screen-state">屏幕状态</button><button data-design-node="flow-state">流程状态</button><button data-design-node="global-state">全局状态</button><button data-design-node="repeat">重复</button><div data-design-node="nested-parent"><span>嵌套文字</span></div><button data-design-node="press-control">按下</button><span data-design-node="pointer-state"></span><span data-design-node="choice-state"></span><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span><span data-design-node="query-state"></span><a data-design-node="external" href="https://example.com">外链</a><form data-design-node="form"><input data-design-node="query" name="q"/><button type="submit">提交</button></form><div style="height:1200px">长页面</div></div>` },
   "desktop:detail": { screenId: "desktop:detail", canvasPageId: "desktop", nodeId: "detail", width: 640, height: 480, assetIds: [], diagnostics: [], html: `<div data-design-node="detail"><button data-design-node="back-home">首页</button><span data-design-node="screen-tier-state">screen-unset</span><span data-design-node="flow-tier-state">flow-unset</span><span data-design-node="global-tier-state">global-unset</span></div>` },
   "mobile:home": { screenId: "mobile:home", canvasPageId: "mobile", nodeId: "mobile-home", width: 390, height: 844, assetIds: [], diagnostics: [], html: `<div data-design-node="mobile-home">移动页面</div>` }
 }
@@ -118,6 +119,10 @@ describe("vector preview runtime behavior", () => {
     expect(await fixture.page.locator("[data-design-node=mobile-home]").count()).toBe(1)
     await fixture.page.evaluate(() => window.postMessage({ type: "__design_prototype_command", previewInstanceId: "runtime-test", command: "reset" }, "*"))
     await fixture.page.locator("[data-design-node=home]").waitFor({ state: "attached" })
+    await fixture.page.getByText("嵌套文字").click()
+    await fixture.page.locator("[data-design-node=detail]").waitFor({ state: "attached" })
+    await fixture.page.evaluate(() => window.postMessage({ type: "__design_prototype_command", previewInstanceId: "runtime-test", command: "reset" }, "*"))
+    await fixture.page.locator("[data-design-node=home]").waitFor({ state: "attached" })
     expect(await fixture.page.locator("[data-design-node=home]").count()).toBe(1)
     await fixture.page.keyboard.press("ArrowRight")
     await fixture.page.locator("[data-design-node=detail]").waitFor({ state: "attached" })
@@ -150,6 +155,9 @@ describe("vector preview runtime behavior", () => {
     expect(top).toBeLessThan(anchorTop)
     await fixture.page.getByRole("button", { name: "选项" }).click()
     expect(await fixture.page.locator('[data-design-node="choice-state"]').textContent()).toBe("已选择")
+    await fixture.page.getByRole("button", { name: "菜单" }).click()
+    await fixture.page.locator("body").click({ position: { x: 620, y: 340 } })
+    expect(await fixture.page.locator('[data-prototype-overlay="desktop:menu"]').count()).toBe(0)
     await fixture.page.getByRole("button", { name: "弹窗" }).click()
     await fixture.page.locator('[data-prototype-overlay="desktop:dialog"] .prototype-overlay-backdrop').click({ position: { x: 8, y: 8 } })
     expect(await fixture.page.locator('[data-prototype-overlay="desktop:dialog"]').count()).toBe(0)
@@ -178,7 +186,7 @@ describe("vector preview runtime behavior", () => {
     await fixture.page.exposeFunction("recordRuntimeError", (message: string) => errors.push(message))
     await fixture.page.evaluate(() => window.addEventListener("message", (event) => { if (event.data?.type === "__design_prototype_error") (window as unknown as { recordRuntimeError: (message: string) => void }).recordRuntimeError(event.data.message) }))
     for (let index = 0; index < 10; index++) await fixture.page.getByRole("button", { name: "重复" }).click()
-    expect(errors.some((message) => message.includes("重复原型动作"))).toBe(true)
+    expect(errors.some((message) => message.includes("重复原型动作"))).toBe(false)
     await fixture.page.getByRole("link", { name: "外链" }).click()
     expect(await fixture.page.url()).toMatch(/^about:blank/)
     await fixture.page.locator('[data-design-node="form"]').evaluate((element) => element.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })))

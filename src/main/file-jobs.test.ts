@@ -169,6 +169,7 @@ describe("file job IPC with native selection and workspace adapters", () => {
       const file = await call("run", ticket, bytes.buffer, 100) as { attachmentId?: string; size?: number }
       expect(file.attachmentId).toBe(item.attachmentId)
       expect(file.size).toBe(originalBytes.byteLength)
+      expect(parseDesignFile).toHaveBeenCalledWith(expect.objectContaining({ allowHtmlSource: true }), expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything())
       await expect(readDesignAttachmentSource({ kind: "design", id: designScope.designSessionId }, item.attachmentId))
         .resolves.toEqual(Buffer.from(originalBytes))
       await call("accept", ticket)

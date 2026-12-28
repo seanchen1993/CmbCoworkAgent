@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest"
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import type { CanvasInteractivePreviewArtifact } from "../../../../shared/design-canvas-preview-ipc"
 import { buildVectorPreviewCsp, replaceAssetPaths, VECTOR_PREVIEW_IFRAME_SANDBOX } from "../../lib/vector-preview-document"
+import { mergeArtifact } from "./VectorPreviewPlayer"
 
 describe("VectorPreviewPlayer document contracts", () => {
   const source = readFileSync(resolve(process.cwd(), "src/renderer/src/components/design/VectorPreviewPlayer.tsx"), "utf8")
@@ -49,9 +51,21 @@ describe("VectorPreviewPlayer document contracts", () => {
     expect(source).toContain("artifact?.manifest.screens")
     expect(source).toContain("scaledWidth + deviceBezel * 2")
     expect(source).toContain('transformOrigin: "top left"')
+    expect(source).toContain("DESIGN_PROTOTYPE_MESSAGE_TYPES.escape")
+    expect(chrome).toContain(".design-vector-preview-artboard-shell iframe")
+    expect(chrome).toContain("top: 0")
+    expect(chrome).toContain("left: 0")
     expect(chrome).toContain(".design-vector-preview-stage")
     expect(chrome).toContain("flex: 1 1 0")
     expect(chrome).toContain("overflow: auto")
     expect(chrome).toContain("margin: auto")
+  })
+
+  it("replaces stale revisions and de-duplicates diagnostics", () => {
+    const base = { protocol: "design-canvas-preview/1" as const, sessionId: "s", revision: 1, manifest: { version: 1 as const, sourceRevision: 1, canvasPages: [], flows: [], screens: [], overlays: [], triggers: [], stateBindings: [], suggestions: [], diagnostics: [] }, shellCss: "old", screensById: { old: {} as any }, overlaysById: {}, assets: [], diagnostics: [{ code: "same", severity: "warning" as const, message: "duplicate" }] } as CanvasInteractivePreviewArtifact
+    const next = { ...base, revision: 2, manifest: { ...base.manifest, sourceRevision: 2 }, shellCss: "new", screensById: { fresh: {} as any }, diagnostics: [{ code: "same", severity: "warning" as const, message: "duplicate" }] }
+    const merged = mergeArtifact(base, next)
+    expect(Object.keys(merged.screensById)).toEqual(["fresh"])
+    expect(merged.diagnostics).toHaveLength(1)
   })
 })

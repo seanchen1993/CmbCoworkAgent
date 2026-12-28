@@ -1,6 +1,6 @@
-import { defaultDesignTitle, defaultImportTitle, DESIGN_TITLE_LIMIT } from "./design-title"
-import type { DesignCreationOptions } from "./managed-design-session"
-import type { DesignPageRole } from "./design-group-route"
+import { defaultDesignTitle, defaultImportTitle, DESIGN_TITLE_LIMIT } from "./design-title.ts"
+import type { DesignCreationOptions } from "./managed-design-session.ts"
+import type { DesignPageRole } from "./design-group-route.ts"
 
 export const DESIGN_ASSET_SCHEME = "design-asset"
 export const DESIGN_ASSET_RUNTIME_PATH = "__cmb_runtime__/canvas.js"

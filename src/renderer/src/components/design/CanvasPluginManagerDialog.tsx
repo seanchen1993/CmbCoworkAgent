@@ -21,24 +21,31 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
     const request = api?.list?.()
     if (!request) return
     void request.then((items) => {
-    setPlugins(items)
-    setDomainDrafts(Object.fromEntries(items.map((item) => [item.id, item.networkDomains.join(", ")])))
+      setPlugins(items)
+      setDomainDrafts(Object.fromEntries(items.map((item) => [item.id, item.networkDomains.join(", ")])))
     }).catch((reason) => setError(String(reason)))
   }
   useEffect(() => { if (open) refresh() }, [open])
   useEffect(() => {
     if (!api?.onState) return
-    return api.onState((event) => setPlugins((current) => {
-    const next = current.filter((item) => item.id !== event.plugin.id)
-    if (event.plugin.status !== "not_installed") next.push(event.plugin)
-    return next.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name))
-    }))
+    return api.onState((event) => {
+      setPlugins((current) => {
+        const next = current.filter((item) => item.id !== event.plugin.id)
+        if (event.plugin.status !== "not_installed") next.push(event.plugin)
+        return next.sort((a, b) => a.manifest.name.localeCompare(b.manifest.name))
+      })
+      setDomainDrafts((current) => event.plugin.status === "not_installed"
+        ? Object.fromEntries(Object.entries(current).filter(([id]) => id !== event.plugin.id))
+        : { ...current, [event.plugin.id]: event.plugin.networkDomains.join(", ") })
+    })
   }, [api])
   useEffect(() => {
     if (!api?.onCrash) return
-    return api.onCrash((event) => setError(`插件崩溃：${JSON.stringify(event)}`))
+    return api.onCrash((event) => {
+      const value = event && typeof event === "object" ? event as { pluginId?: unknown; crash?: { message?: unknown } } : undefined
+      setError(`插件崩溃${value?.pluginId ? `（${String(value.pluginId)}）` : ""}：${String(value?.crash?.message ?? "运行时异常")}`)
+    })
   }, [api])
-  useEffect(() => { api?.setModalVisibility?.(open) }, [open, api])
   const visible = useMemo(() => plugins.filter((plugin) => {
     if (tab === "dev" && plugin.source !== "dev_link") return false
     if (tab === "installed" && plugin.source === "dev_link") return false
@@ -78,6 +85,10 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
     } catch (reason) { setError(String(reason)) }
   }
   const saveDomains = async (plugin: CanvasPluginRecord) => {
+    if (plugin.manifest.networkAccess.mode === "none") {
+      setDomainDrafts((current) => ({ ...current, [plugin.id]: "" }))
+      return
+    }
     try {
       const next = await api.setNetworkDomains?.(plugin.id, (domainDrafts[plugin.id] ?? "").split(",").map((item) => item.trim()).filter(Boolean))
       if (!next) return
@@ -121,15 +132,15 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
                   <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={plugin.enabled} onChange={(event) => void run(() => api.setEnabled?.(plugin.id, event.target.checked) ?? Promise.resolve())} />启用</label>
                 </div>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  {plugin.status === "running" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.stop?.(plugin.id) ?? Promise.resolve())}>停止</Button> : <Button size="sm" onClick={() => void run(() => api.start?.(plugin.id) ?? Promise.resolve())}>运行</Button>}
-                  <Button size="sm" variant="outline" onClick={() => void run(() => api.restart?.(plugin.id) ?? Promise.resolve())}>重启</Button>
+                  {plugin.status === "running" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.stop?.(plugin.id) ?? Promise.resolve())}>停止</Button> : <Button size="sm" disabled={!plugin.enabled} onClick={() => void run(() => api.start?.(plugin.id) ?? Promise.resolve())}>运行</Button>}
+                  <Button size="sm" variant="outline" disabled={!plugin.enabled} onClick={() => void run(() => api.restart?.(plugin.id) ?? Promise.resolve())}>重启</Button>
                   {plugin.previousVersion && plugin.source === "local_zip" && <Button size="sm" variant="outline" onClick={() => void run(() => api.rollback?.(plugin.id) ?? Promise.resolve())}>回滚到 {plugin.previousVersion}</Button>}
-                  {plugin.source === "dev_link" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.unlinkDev?.(plugin.id) ?? Promise.resolve())}>取消关联</Button> : <Button size="sm" variant="destructive" onClick={() => setPendingUninstall(plugin)}>卸载</Button>}
+                  {plugin.source === "dev_link" ? <Button size="sm" variant="outline" onClick={() => void run(() => api.unlinkDev?.(plugin.id) ?? Promise.resolve())}>取消关联</Button> : plugin.source !== "builtin" ? <Button size="sm" variant="destructive" onClick={() => setPendingUninstall(plugin)}>卸载</Button> : null}
                   {tab === "diagnostics" && <Button size="sm" variant="outline" onClick={() => void loadLogs(plugin)}>刷新日志</Button>}
                 </div>
                 {tab === "diagnostics" && <div className="mt-3 grid gap-2 border-t pt-3 text-xs">
                   <div className="grid gap-1"><span className="font-medium">权限</span>{CANVAS_PLUGIN_PERMISSIONS.filter((permission) => deriveCanvasPluginPermissions(plugin.manifest).includes(permission)).map((permission) => <label key={permission} className="flex items-center gap-2"><input type="checkbox" checked={plugin.grantedPermissions.includes(permission)} onChange={(event) => void togglePermission(plugin, permission, event.target.checked)} />{permission}</label>)}</div>
-                  <label className="grid gap-1"><span className="font-medium">网络域名白名单（逗号分隔）</span><input className="rounded border bg-background px-2 py-1" value={domainDrafts[plugin.id] ?? ""} onChange={(event) => setDomainDrafts((current) => ({ ...current, [plugin.id]: event.target.value }))} onBlur={() => void saveDomains(plugin)} /></label>
+                  <label className="grid gap-1"><span className="font-medium">网络域名白名单（逗号分隔）</span><input className="rounded border bg-background px-2 py-1" disabled={plugin.manifest.networkAccess.mode !== "allowlist"} value={domainDrafts[plugin.id] ?? ""} onChange={(event) => setDomainDrafts((current) => ({ ...current, [plugin.id]: event.target.value }))} onBlur={() => void saveDomains(plugin)} /></label>
                   <pre className="max-h-40 overflow-auto rounded bg-muted p-2 whitespace-pre-wrap">{(logs[plugin.id] ?? []).slice(-50).join("\n") || "暂无日志，点击刷新日志"}</pre>
                 </div>}
               </div>
@@ -138,7 +149,13 @@ export function CanvasPluginManagerDialog({ open, onOpenChange }: { open: boolea
         </DialogContent>
       </Dialog>
       <CanvasPluginPermissionDialog manifest={pendingInstall?.manifest} open={Boolean(pendingInstall)} onOpenChange={(value) => { if (!value) setPendingInstall(undefined) }} onConfirm={(permissions, allowDowngrade) => void install(permissions, allowDowngrade)} />
-      <CanvasPluginUninstallDialog plugin={pendingUninstall} open={Boolean(pendingUninstall)} onOpenChange={(value) => { if (!value) setPendingUninstall(undefined) }} onConfirm={(clearStorage) => { if (pendingUninstall) void api.uninstall?.(pendingUninstall.id, clearStorage)?.finally(() => { setPendingUninstall(undefined); refresh() }) }} />
+      <CanvasPluginUninstallDialog plugin={pendingUninstall} open={Boolean(pendingUninstall)} onOpenChange={(value) => { if (!value) setPendingUninstall(undefined) }} onConfirm={(clearStorage) => {
+        if (!pendingUninstall) return
+        void api.uninstall?.(pendingUninstall.id, clearStorage).then(() => {
+          setPendingUninstall(undefined)
+          refresh()
+        }).catch((reason) => setError(String(reason)))
+      }} />
     </>
   )
 }

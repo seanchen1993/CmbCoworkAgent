@@ -104,4 +104,19 @@ describe("DesignGoalPanel presentation contract", () => {
     expect(checkpointMarkup).toContain("index.html#sha256=0123456789abcdef")
     expect(checkpointMarkup).not.toContain("布局 unknown")
   })
+
+  it("disables Goal controls while a pause or resume request is settling", () => {
+    const projection = {
+      state: {
+        designSessionId: "ds_busy", goalId: "goal_busy", activeWindowId: "window_busy",
+        objective: "完成页面", completionCondition: "完成", status: "active", mode: "vector",
+        turnsUsed: 1, maxTurns: 5, lastVerdict: null, lastReason: null, pausedReason: null,
+        consecutiveParseFailures: 0, ledger: { progress: [], evidence: [], blockers: [] },
+        baseline: { artifactRevision: 0, tweakRevision: 0, canvasRevision: 0 },
+        currentStage: "brief", modelId: "model", createdAt: 1, updatedAt: 1
+      }, events: [], latestCheckpoint: null
+    } as unknown as DesignGoalProjection
+    const markup = renderToStaticMarkup(<DesignGoalPanel projection={projection} busy canvasOnly onControl={() => undefined} />)
+    expect(markup).toContain("disabled")
+  })
 })

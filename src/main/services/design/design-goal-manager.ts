@@ -126,7 +126,7 @@ export class DesignGoalManager {
       objective,
       completionCondition: deriveDesignGoalCompletionCondition(objective),
       status: "active",
-      mode: snapshot.state.canvas ? "vector" : "html",
+      mode: snapshot.state.canvas || snapshot.state.outputMode === "vector" ? "vector" : "html",
       turnsUsed: 0,
       maxTurns: Math.max(1, Math.floor(options.maxTurns ?? DEFAULT_MAX_TURNS)),
       lastVerdict: null,

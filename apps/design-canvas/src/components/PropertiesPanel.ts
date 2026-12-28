@@ -118,8 +118,13 @@ export const PropertiesPanel = defineComponent({
       const effectEditor = h(EffectsEditor, { adapter, node, disabled })
       const parent = node.parentId ? editor.graph.getNode(node.parentId) : undefined
       const parentSizingHint = parent && parent.type !== "CANVAS" && parent.layoutMode !== "NONE" ? h("section", { class: "inspector-section child-sizing-hint" }, [h("h3", "父容器尺寸"), h("div", { class: "property-grid" }, [
-        h("label", ["水平", h("select", { value: node.layoutGrow > 0 ? "FILL" : "FIXED", disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL" ? { layoutGrow: 1 } : { layoutGrow: 0 }, "设置子图层水平尺寸") }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([value, text]) => h("option", { value }, text)))]),
-        h("label", ["垂直", h("select", { value: node.layoutAlignSelf === "STRETCH" ? "FILL" : "FIXED", disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL" ? { layoutAlignSelf: "STRETCH" } : { layoutAlignSelf: "AUTO" }, "设置子图层垂直尺寸") }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([value, text]) => h("option", { value }, text)))]),
+        ...(["horizontal", "vertical"] as const).map((axis) => {
+          const primary = parent.layoutMode === "VERTICAL" ? axis === "vertical" : axis === "horizontal"
+          const value = primary ? (node.layoutGrow > 0 ? "FILL" : "FIXED") : (node.layoutAlignSelf === "STRETCH" ? "FILL" : "FIXED")
+          return h("label", [axis === "horizontal" ? "水平" : "垂直", h("select", { value, disabled, onChange: (event: Event) => updateDirect((event.target as HTMLSelectElement).value === "FILL"
+            ? (primary ? { layoutGrow: 1 } : { layoutAlignSelf: "STRETCH" })
+            : (primary ? { layoutGrow: 0 } : { layoutAlignSelf: "AUTO" }), `设置子图层${axis === "horizontal" ? "水平" : "垂直"}尺寸`) }, [["FIXED", "固定"], ["FILL", "填充容器"]].map(([option, text]) => h("option", { value: option }, text)))])
+        }),
         parent.layoutMode === "GRID" ? h("label", ["网格位置", h("input", { type: "text", value: node.gridPosition ? [node.gridPosition.column, node.gridPosition.row, node.gridPosition.columnSpan, node.gridPosition.rowSpan].join(",") : "", placeholder: "列,行,列跨度,行跨度", disabled, "data-property": "gridPosition", onChange: (event: Event) => { const patch = gridPositionPatch((event.target as HTMLInputElement).value, parent.layoutMode); if (patch) updateDirect(patch, "编辑子图层网格位置") } })]) : null
       ])]) : null
       if (nodes.length > 1) return aside([h("h2", `已选择 ${nodes.length} 个图层`), h("div", { class: "layer-properties-badge" }, [layerIcon(presentation.icon), presentation.description]), alignmentBar, h(SelectionColorsEditor, { adapter, ids, disabled }), h("section", { class: "property-grid" }, [number("X", "x"), number("Y", "y"), number("W", "width"), number("H", "height"), number("不透明度", "opacity")])])

@@ -31,19 +31,27 @@ function escapeScriptJson(value: unknown): string {
   return JSON.stringify(value).replace(/</g, "\\u003c").replace(/>/g, "\\u003e").replace(/&/g, "\\u0026")
 }
 
-function mergeArtifact(
+export function mergeArtifact(
   current: CanvasInteractivePreviewArtifact | null,
   next: CanvasInteractivePreviewArtifact
 ): CanvasInteractivePreviewArtifact {
   if (!current) return next
+  const sameRevision = current.revision === next.revision
+  const diagnostics = [...(sameRevision ? current.diagnostics : []), ...next.diagnostics]
+  const diagnosticKeys = new Set<string>()
   return {
     ...next,
     manifest: next.manifest,
-    shellCss: next.shellCss || current.shellCss,
-    screensById: { ...current.screensById, ...next.screensById },
-    overlaysById: { ...current.overlaysById, ...next.overlaysById },
-    assets: [...current.assets, ...next.assets.filter((asset) => !current.assets.some((item) => item.sha256 === asset.sha256))],
-    diagnostics: [...current.diagnostics, ...next.diagnostics]
+    shellCss: next.shellCss || (sameRevision ? current.shellCss : ""),
+    screensById: sameRevision ? { ...current.screensById, ...next.screensById } : next.screensById,
+    overlaysById: sameRevision ? { ...current.overlaysById, ...next.overlaysById } : next.overlaysById,
+    assets: sameRevision ? [...current.assets, ...next.assets.filter((asset) => !current.assets.some((item) => item.sha256 === asset.sha256))] : next.assets,
+    diagnostics: diagnostics.filter((item) => {
+      const key = [item.code, item.nodeId ?? "", item.severity, item.message].join("|")
+      if (diagnosticKeys.has(key)) return false
+      diagnosticKeys.add(key)
+      return true
+    })
   }
 }
 
@@ -278,6 +286,9 @@ export function VectorPreviewPlayer({
         void loadRoot(message.kind, id).catch((reason) => setError(reason instanceof Error ? reason.message : String(reason)))
       } else if (message.type === DESIGN_PROTOTYPE_MESSAGE_TYPES.error && message.code === "preview-asset-load") {
         setDataAssets(true)
+      } else if (message.type === DESIGN_PROTOTYPE_MESSAGE_TYPES.escape) {
+        if (onClose) onClose()
+        else postCommand("back")
       }
     }
     window.addEventListener("message", onMessage)
@@ -355,7 +366,7 @@ export function VectorPreviewPlayer({
     return () => window.removeEventListener("keydown", onKeyDown)
   }, [artifact, onClose, postCommand, selectedScreenId])
 
-  if (error && fallbackPreview) return <div className="design-vector-preview-fallback"><img src={fallbackPreview} alt="画布预览" /><span role="alert">交互预览失败，已显示静态预览</span></div>
+  if (error && fallbackPreview && !srcDoc) return <div className="design-vector-preview-fallback"><img src={fallbackPreview} alt="画布预览" /><span role="alert">交互预览失败，已显示静态预览</span><div><button type="button" onClick={() => { setError(null); setDataAssets((value) => !value) }}>重试交互预览</button>{onClose && <button type="button" onClick={onClose}>退出预览</button>}</div></div>
   return <div className="design-vector-preview-player" data-testid="vector-preview-player">
     <div className="design-vector-preview-toolbar">
       <select aria-label="预览流程" value={flowId} onChange={(event) => { flowIdRef.current = event.target.value; setFlowId(event.target.value); postCommand("set-flow", { flowId: event.target.value }) }}>
@@ -379,7 +390,7 @@ export function VectorPreviewPlayer({
     </div>
     <div ref={stageRef} className="design-vector-preview-stage">
       {pending && <div className="design-vector-preview-skeleton" role="status">正在编译预览…</div>}
-      {!pending && srcDoc && <div
+      {srcDoc && <div
         className="design-vector-preview-artboard-shell"
         data-device-frame={deviceFrame}
         style={{

@@ -338,6 +338,7 @@ export class DesignSessionClient {
   }
 
   private acceptGroups(event: DesignGroupsChanged) {
+    if (!event || !Number.isFinite(event.revision) || !Array.isArray(event.groups)) return
     if (event.revision <= this.groupRevision) return
     this.groupRevision = event.revision
     this.groups.clear()
@@ -477,13 +478,19 @@ export class DesignSessionClient {
     return (this.api as DesignGroupApi).resolveGroupRoute(groupId, routePath)
   }
 
-  updateSessionRoute(request: {
+  async updateSessionRoute(request: {
     sessionId: string
     routePath: string
     pageRole?: DesignPageRole
     expectedRevision?: number
   }): Promise<DesignGroupRoute> {
-    return (this.api as DesignGroupApi).updateSessionRoute(request)
+    const route = await (this.api as DesignGroupApi).updateSessionRoute(request)
+    const cached = this.snapshots.get(request.sessionId)
+    if (cached) {
+      this.snapshots.set(request.sessionId, { ...cached, route })
+      this.notify()
+    }
+    return route
   }
 
   exportGroupZip(request: { groupId: string; destinationPath?: string }): Promise<DesignGroupExportResult> {

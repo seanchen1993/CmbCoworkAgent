@@ -53,22 +53,40 @@ type CollectedFont = {
   content: Uint8Array
 }
 
-function extractImageAssets(html: string, assetBasePath: string): { html: string; files: Array<{ path: string; content: Uint8Array }> } {
+function assetExtension(path: string, fallback = "bin"): string {
+  const match = path.match(/\.([a-z0-9]+)$/i)
+  return match?.[1]?.toLowerCase() ?? fallback
+}
+
+export function contentHashPath(path: string, hash: string): string {
+  const directory = path.includes("/fonts/") ? "preview-assets/fonts" : path.includes("/images/") ? "preview-assets/images" : ""
+  return directory ? `${directory}/${hash.slice(0, 16)}.${assetExtension(path)}` : path
+}
+
+export async function extractImageAssets(html: string, assetBasePath: string): Promise<{ html: string; files: Array<{ path: string; content: Uint8Array }> }> {
   const files: Array<{ path: string; content: Uint8Array }> = []
   const seen = new Map<string, string>()
-  const output = html.replace(/(?:src|href)=(['"])(data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[^'"]+)\1/gi, (match, quote: string, data: string) => {
+  const output = html.replace(/(?:src|href)=(['"])(data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[^'"]+)\1/gi, (match, _quote: string, data: string) => {
     const prior = seen.get(data)
-    const path = prior ?? `${assetBasePath}/images/image-${seen.size + 1}.${data.slice(11, data.indexOf(";", 11)).replace("jpeg", "jpg")}`
-    if (!prior) {
-      const encoded = data.slice(data.indexOf(",") + 1)
-      const binary = atob(encoded)
-      const bytes = new Uint8Array(binary.length)
-      for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
-      files.push({ path, content: bytes }); seen.set(data, path)
-    }
-    return match.replace(data, path).replace(quote + path + quote, quote + path + quote)
+    if (prior) return match.replace(data, prior)
+    const encoded = data.slice(data.indexOf(",") + 1)
+    const binary = atob(encoded)
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
+    const extension = data.slice(11, data.indexOf(";", 11)).replace("jpeg", "jpg")
+    const placeholder = `${assetBasePath}/image-${seen.size + 1}.${extension}`
+    files.push({ path: placeholder, content: bytes }); seen.set(data, placeholder)
+    return match.replace(data, placeholder)
   })
-  return { html: output, files }
+  for (const file of files) file.path = contentHashPath(file.path, await sha256(file.content))
+  const replacements = new Map<string, string>()
+  for (const file of files) {
+    const placeholder = `${assetBasePath}/image-${files.indexOf(file) + 1}.${assetExtension(file.path)}`
+    replacements.set(placeholder, file.path)
+  }
+  let rewritten = output
+  for (const [from, to] of replacements) rewritten = rewritten.split(from).join(to)
+  return { html: rewritten, files }
 }
 
 function diagnostic(code: string, message: string, nodeId?: string, severity: CanvasDiagnostic["severity"] = "warning"): CanvasDiagnostic {
@@ -140,7 +158,7 @@ function mimeForPath(path: string): string {
   if (/\.webp$/i.test(path)) return "image/webp"
   if (/\.woff2$/i.test(path)) return "font/woff2"
   if (/\.woff$/i.test(path)) return "font/woff"
-  if (/\.(?:ttf|otf)$/i.test(path)) return "font/ttf"
+  if (/\.(?:ttf|otf|truetype)$/i.test(path)) return "font/ttf"
   return "application/octet-stream"
 }
 
@@ -148,7 +166,7 @@ async function registerAsset(accumulator: AssetAccumulator, path: string, bytes:
   const hash = await sha256(bytes)
   const existing = accumulator.byHash.get(hash)
   if (existing) return existing
-  const asset: CanvasInteractivePreviewAsset = { id: hash, path, sha256: hash, mimeType, bytes }
+  const asset: CanvasInteractivePreviewAsset = { id: hash, path: contentHashPath(path, hash), sha256: hash, mimeType, bytes }
   accumulator.byHash.set(hash, asset)
   accumulator.assets.push(asset)
   return asset
@@ -164,7 +182,7 @@ async function replaceCssDataImages(html: string, accumulator: AssetAccumulator)
       const response = await fetch(value)
       const bytes = new Uint8Array(await response.arrayBuffer())
       const extension = /^data:image\/jpeg/i.test(value) ? "jpg" : (value.match(/^data:image\/([^;]+)/i)?.[1] ?? "png")
-      const asset = await registerAsset(accumulator, `preview-assets/images/image-${accumulator.assets.length + 1}.${extension}`, bytes, response.headers.get("content-type") ?? `image/${extension}`)
+      const asset = await registerAsset(accumulator, `preview-assets/images/image.${extension}`, bytes, response.headers.get("content-type") ?? `image/${extension}`)
       replacements.set(value, asset.path)
     } catch {
       /* Keep a malformed data URL inline and report it through the caller's diagnostics. */
@@ -179,7 +197,7 @@ async function compileRoot(graph: SceneGraph, nodeId: string, accumulator: Asset
   const document = sceneNodesToDesignDocument(graph, [nodeId], { vectorElement, includeSourceIds: true })
   for (const child of document.children) annotate(child, graph)
   const raw = sanitizeHtml(serializeHTML(document, { style: "inline" }))
-  const extracted = extractImageAssets(raw, "preview-assets/images")
+    const extracted = await extractImageAssets(raw, "preview-assets/images")
   let html = extracted.html
   const assetIds: string[] = []
   for (const file of extracted.files) {
@@ -364,7 +382,7 @@ export async function compilePrototypePreview(request: CanvasInteractivePreviewR
     overlayDocs.push(result.document)
     overlaysById[overlay.id] = { overlayId: overlay.id, html: result.html, width: asNumber(graph.getNode(overlay.nodeId)?.width, 1), height: asNumber(graph.getNode(overlay.nodeId)?.height, 1), assetIds: result.assets, diagnostics: [] }
   }
-  let shellCss = "*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:system-ui,sans-serif;background:transparent}.prototype-hotspots [data-prototype-interactive=\"true\"]{outline:2px solid currentColor;outline-offset:2px;cursor:pointer}"
+  let shellCss = "*,*::before,*::after{box-sizing:border-box}html,body{margin:0;padding:0}body{font-family:system-ui,sans-serif;background:transparent}.prototype-overlay-backdrop{position:absolute;inset:0;width:100%;height:100%;border:0;padding:0;background:transparent;pointer-events:auto}.prototype-hotspots [data-prototype-interactive=\"true\"]{outline:2px solid currentColor;outline-offset:2px;cursor:pointer}"
   if (screenDocs.length || overlayDocs.length) {
     const token = await tokenStylesheet(graph, { format: "css" })
     shellCss += token.css

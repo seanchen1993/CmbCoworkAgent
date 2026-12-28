@@ -20,6 +20,22 @@ type StoredImage = {
 }
 type ManifestEntry = Omit<StoredImage, "scope" | "path"> & { id: string; path: string }
 const images = new Map<string, StoredImage>()
+const manifestLocks = new Map<string, Promise<void>>()
+
+async function withManifestLock<T>(scope: DesignAttachmentScope, work: () => Promise<T>): Promise<T> {
+  const key = `${scope.kind}:${scope.id}`
+  const previous = manifestLocks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((resolve) => { release = resolve })
+  manifestLocks.set(key, current)
+  await previous
+  try {
+    return await work()
+  } finally {
+    release()
+    if (manifestLocks.get(key) === current) manifestLocks.delete(key)
+  }
+}
 
 function safe(value: string) {
   if (!/^[a-zA-Z0-9_-]{1,160}$/.test(value)) throw new Error("设计附件归属无效")
@@ -86,7 +102,7 @@ function imageKey(scope: DesignAttachmentScope, id: string) {
   return `${scope.kind}:${scope.id}:${id}`
 }
 
-export async function stageDesignAttachment(
+async function stageDesignAttachmentUnlocked(
   scope: DesignAttachmentScope,
   filename: string,
   bytes: ArrayBuffer,
@@ -160,6 +176,19 @@ export async function stageDesignAttachment(
   }
 }
 
+export async function stageDesignAttachment(
+  scope: DesignAttachmentScope,
+  filename: string,
+  bytes: ArrayBuffer,
+  parsed: FileAttachment,
+  documentImages: DocumentImage[] = [],
+  requestedAttachmentId?: string
+): Promise<FileAttachment> {
+  return withManifestLock(scope, () =>
+    stageDesignAttachmentUnlocked(scope, filename, bytes, parsed, documentImages, requestedAttachmentId)
+  )
+}
+
 export async function readDesignAttachmentImage(scope: DesignAttachmentScope, id: string) {
   const stored = loadImage(scope, id)
   if (!stored || stored.scope.kind !== scope.kind || stored.scope.id !== scope.id) throw new Error("设计附件图片无权访问")
@@ -170,7 +199,7 @@ export async function readDesignAttachmentSource(scope: DesignAttachmentScope, i
   return readFile(path.join(root(scope), `${safe(id)}.source`))
 }
 
-export async function transferDraftAttachments(draftId: string, sessionId: string) {
+async function transferDraftAttachmentsUnlocked(draftId: string, sessionId: string) {
   const from = root({ kind: "design-draft", id: draftId })
   const to = root({ kind: "design", id: sessionId })
   try {
@@ -192,7 +221,16 @@ export async function transferDraftAttachments(draftId: string, sessionId: strin
   }
 }
 
-export async function releaseDesignAttachment(scope: DesignAttachmentScope, id: string) {
+export async function transferDraftAttachments(draftId: string, sessionId: string) {
+  const draft = { kind: "design-draft" as const, id: draftId }
+  const session = { kind: "design" as const, id: sessionId }
+  const ordered = [draft, session].sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`))
+  return withManifestLock(ordered[0], () =>
+    withManifestLock(ordered[1], () => transferDraftAttachmentsUnlocked(draftId, sessionId))
+  )
+}
+
+async function releaseDesignAttachmentUnlocked(scope: DesignAttachmentScope, id: string) {
   safe(scope.id)
   safe(id)
   const entries = readManifest(scope)
@@ -210,6 +248,10 @@ export async function releaseDesignAttachment(scope: DesignAttachmentScope, id: 
   for (const [key, value] of [...images])
     if (value.scope.kind === scope.kind && value.scope.id === scope.id && value.parentId === id) images.delete(key)
   await writeManifest(scope, entries.filter(entry => entry.id !== id && entry.parentId !== id))
+}
+
+export async function releaseDesignAttachment(scope: DesignAttachmentScope, id: string) {
+  return withManifestLock(scope, () => releaseDesignAttachmentUnlocked(scope, id))
 }
 
 export function designAttachmentImageBytes(scope: DesignAttachmentScope, ids: readonly string[]) {

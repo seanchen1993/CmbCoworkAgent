@@ -12,6 +12,7 @@ export type CanvasExportRequest = {
   height?: number
   suffix?: string
   contentsOnly?: boolean
+  respectNodeSettings?: boolean
   sliceIds?: string[]
   sliceRegions?: readonly CanvasSliceExportRegion[]
 }
@@ -92,7 +93,8 @@ function requestedIds(graph: SceneGraph, request: CanvasExportRequest): string[]
 
 function exportNodeIds(graph: SceneGraph, node: SceneNode, request: CanvasExportRequest): string[] {
   if (request.target === "page" || node.type === "CANVAS") return [...node.childIds]
-  if (request.target === "selection" || request.target === "batch") return requestedIds(graph, request)
+  if (request.target === "selection") return requestedIds(graph, request)
+  if (request.target === "batch") return [node.id]
   return [node.id]
 }
 
@@ -106,13 +108,18 @@ export function resolveExportDimensions(
   const scale = request.scale ?? setting.scale ?? 1
   const width = request.width ?? (setting.size?.type === "WIDTH" ? setting.size.value : undefined)
   const height = request.height ?? (setting.size?.type === "HEIGHT" ? setting.size.value : undefined)
-  if (!bounds && (!width && !height)) return { scale, width, height }
+  if (!bounds && (!width && !height)) {
+    const fallbackWidth = Math.max(1, ...nodeIds.map((id) => graph.getNode(id)?.width ?? 1))
+    const fallbackHeight = Math.max(1, ...nodeIds.map((id) => graph.getNode(id)?.height ?? 1))
+    return { scale, width: Math.max(1, Math.round(fallbackWidth * scale)), height: Math.max(1, Math.round(fallbackHeight * scale)) }
+  }
   if (width && height) return { scale, width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) }
   const boundsWidth = bounds ? bounds.maxX - bounds.minX : Math.max(1, ...nodeIds.map((id) => graph.getNode(id)?.width ?? 1))
   const boundsHeight = bounds ? bounds.maxY - bounds.minY : Math.max(1, ...nodeIds.map((id) => graph.getNode(id)?.height ?? 1))
   const aspect = boundsWidth > 0 && boundsHeight > 0 ? boundsWidth / boundsHeight : 1
   if (width) return { scale, width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(width / aspect)) }
-  return { scale, width: Math.max(1, Math.round((height ?? 1) * aspect)), height: Math.max(1, Math.round(height ?? 1)) }
+  if (height) return { scale, width: Math.max(1, Math.round(height * aspect)), height: Math.max(1, Math.round(height)) }
+  return { scale, width: Math.max(1, Math.round(boundsWidth * scale)), height: Math.max(1, Math.round(boundsHeight * scale)) }
 }
 
 export function assertExportTargets(targets: readonly CanvasExportTarget[]): void {
@@ -154,10 +161,11 @@ export function resolveExportTargets(graph: SceneGraph, request: CanvasExportReq
       : request.height
         ? { type: "HEIGHT" as const, value: request.height }
         : undefined
+    const savedFormat = persisted?.format?.toUpperCase() as CanvasExportRequest["format"] | undefined
     const setting: ExportSetting = {
       ...(persisted ?? { scale: 1, format: "png" as const }),
-      format: request.format.toLowerCase() as ExportSetting["format"],
-      scale: request.scale ?? persisted?.scale ?? 1,
+      format: (request.respectNodeSettings ? savedFormat ?? request.format : request.format).toLowerCase() as ExportSetting["format"],
+      scale: request.scale ?? (request.respectNodeSettings ? persisted?.scale : undefined) ?? 1,
       ...(request.scale ? { scale: request.scale } : {}),
       ...(size ? { size } : {}),
       ...(request.suffix !== undefined ? { suffix: request.suffix } : {}),
@@ -167,7 +175,7 @@ export function resolveExportTargets(graph: SceneGraph, request: CanvasExportReq
   }
   const names = deduplicateExportFilenames(prepared.map((target) => {
     const suffix = target.setting.suffix ? `-${safeName(target.setting.suffix)}` : ""
-    return `${target.name}${suffix}.${extension(request.format)}`
+    return `${target.name}${suffix}.${extension(target.setting.format.toUpperCase() as CanvasExportRequest["format"])}`
   }))
   const resolved = prepared.map((target, index) => ({ ...target, filename: names[index] }))
   assertExportTargets(resolved)
@@ -189,6 +197,7 @@ export async function executeCanvasExport(
   const files: CanvasExportFile[] = []
   for (const target of targets) {
     const dimensions = resolveExportDimensions(graph, target.nodeIds, target.setting, request)
+    const format = target.setting.format.toUpperCase() as CanvasExportRequest["format"]
     const bounds = exportBounds(graph, target.nodeIds)
     const renderScale = dimensions.width && bounds
       ? dimensions.width / Math.max(1, bounds.maxX - bounds.minX)
@@ -196,7 +205,7 @@ export async function executeCanvasExport(
         ? dimensions.height / Math.max(1, bounds.maxY - bounds.minY)
         : dimensions.scale
     let bytes: Uint8Array | null = null
-    if (request.format === "SVG") {
+    if (format === "SVG") {
       const value = renderer.renderSVG
         ? await renderer.renderSVG(graph, target.pageId, target.nodeIds, { contentsOnly: target.setting.contentsOnly !== false })
         : renderNodesToSVG(graph, target.pageId, target.nodeIds, { useAbsoluteBounds: target.setting.useAbsoluteBounds })
@@ -205,20 +214,20 @@ export async function executeCanvasExport(
       bytes = renderer.renderRaster
         ? await renderer.renderRaster(graph, target.pageId, target.nodeIds, {
           scale: renderScale,
-          format: request.format,
+          format: format as "PNG" | "JPG" | "WEBP",
           width: dimensions.width,
           height: dimensions.height,
           contentsOnly: target.setting.contentsOnly !== false,
-          ...(request.format === "JPG" ? { background: "white" as const } : {})
+          ...(format === "JPG" ? { background: "white" as const } : {})
         })
         : await headlessRenderNodes(graph, target.pageId, target.nodeIds, {
           scale: renderScale,
-          format: request.format,
+          format: format as "PNG" | "JPG" | "WEBP",
           useAbsoluteBounds: target.setting.useAbsoluteBounds
         })
     }
     if (!bytes) throw new Error(`无法导出图层 ${target.name}`)
-    files.push({ filename: target.filename, format: request.format, bytes, nodeId: target.nodeId })
+    files.push({ filename: target.filename, format, bytes, nodeId: target.nodeId })
   }
   return files
 }

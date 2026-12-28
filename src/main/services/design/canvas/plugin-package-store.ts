@@ -46,6 +46,11 @@ function asString(value: unknown, field: string): string {
   return value.trim()
 }
 
+function optionalPath(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined
+  return normalizeCanvasPluginRelativePath(asString(value, field))
+}
+
 function asStringArray(value: unknown, field: string): string[] {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.trim())) {
     throw new Error(`manifest.${field} 无效`)
@@ -82,10 +87,7 @@ function parseManifest(value: unknown): CanvasPluginManifest {
   const figmaRecord = asRecord(record.figma)
   const api = normalizeCanvasPluginApi(record.api ?? pixsoRecord?.api ?? figmaRecord?.api)
   const main = normalizeCanvasPluginRelativePath(asString(record.main, "main"))
-  const ui =
-    record.ui === undefined
-      ? undefined
-      : normalizeCanvasPluginRelativePath(asString(record.ui, "ui"))
+  const ui = optionalPath(record.ui, "ui")
   if (
     !isSafeCanvasPluginRelativePath(main) ||
     (ui !== undefined && !isSafeCanvasPluginRelativePath(ui))
@@ -203,16 +205,19 @@ function entryIsSymlink(entry: AdmZip.IZipEntry): boolean {
   return ((attr >>> 16) & 0xf000) === 0xa000
 }
 
+function canonicalZipEntryName(value: string): string {
+  return normalizeCanvasPluginRelativePath(value.replace(/\\/g, "/")).replace(/\/+$/, "")
+}
+
 function zipRootManifest(entries: AdmZip.IZipEntry[]): { entry: AdmZip.IZipEntry; prefix: string } {
   const manifests = entries.filter(
     (entry) =>
       !isIgnoredZipMetadataEntry(entry.entryName) &&
       !entry.isDirectory &&
-      (entry.entryName.replace(/\\/g, "/").endsWith("/manifest.json") ||
-        entry.entryName.replace(/\\/g, "/") === "manifest.json")
+      (canonicalZipEntryName(entry.entryName) === "manifest.json" || canonicalZipEntryName(entry.entryName).endsWith("/manifest.json"))
   )
   if (manifests.length !== 1) throw new Error("ZIP 必须包含且只能包含一个根 manifest.json")
-  const normalized = manifests[0].entryName.replace(/\\/g, "/")
+  const normalized = canonicalZipEntryName(manifests[0].entryName)
   const prefix = normalized === "manifest.json" ? "" : normalized.slice(0, -"manifest.json".length)
   return { entry: manifests[0], prefix }
 }
@@ -233,8 +238,8 @@ export function inspectCanvasPluginZip(buffer: Buffer | Uint8Array): CanvasPlugi
     totalBytes += data.byteLength
     if (totalBytes > MAX_UNPACKED_BYTES) throw new Error("插件解压后大小超过限制")
     if (isIgnoredZipMetadataEntry(entry.entryName)) continue
-    const name = entry.entryName.replace(/\\/g, "/")
-    if (!isSafeCanvasPluginRelativePath(name.replace(/\/$/, "")) || name.includes("..")) {
+    const name = canonicalZipEntryName(entry.entryName)
+    if (!name || !isSafeCanvasPluginRelativePath(name) || name.includes("..")) {
       throw new Error("插件 ZIP 包含不安全路径")
     }
     if (seen.has(name)) throw new Error("插件 ZIP 包含重复条目")
@@ -248,7 +253,7 @@ export function inspectCanvasPluginZip(buffer: Buffer | Uint8Array): CanvasPlugi
     ...(manifest.ui ? [`${prefix}${manifest.ui}`] : [])
   ])
   for (const item of required) {
-    const match = usableEntries.find((entry) => entry.entryName.replace(/\\/g, "/") === item)
+    const match = usableEntries.find((entry) => canonicalZipEntryName(entry.entryName) === item)
     if (!match || match.isDirectory) throw new Error(`插件入口文件不存在: ${item}`)
   }
   return {
@@ -336,7 +341,7 @@ export class CanvasPluginPackageStore {
       let extractedBytes = 0
       for (const entry of zip.getEntries()) {
         if (isIgnoredZipMetadataEntry(entry.entryName)) continue
-        const relative = entry.entryName.replace(/\\/g, "/")
+        const relative = canonicalZipEntryName(entry.entryName)
         if (entry.isDirectory) continue
         const target = safeManagedPath(staging, path.join(staging, relative))
         const data = entry.getData()
@@ -454,9 +459,16 @@ export class CanvasPluginPackageStore {
       this.stagingDir,
       `rollback-${Date.now()}-${Math.random().toString(16).slice(2)}`
     )
+    const target = safeManagedPath(this.rollbackDir, path.join(this.rollbackDir, `${record.id}-${record.version}`))
+    fs.rmSync(target, { recursive: true, force: true })
     fs.renameSync(current, temporary)
-    fs.renameSync(previous, current)
-    fs.renameSync(temporary, path.join(this.rollbackDir, `${record.id}-${record.version}`))
+    try {
+      fs.renameSync(previous, current)
+      fs.renameSync(temporary, target)
+    } catch (error) {
+      if (!fs.existsSync(current) && fs.existsSync(temporary)) fs.renameSync(temporary, current)
+      throw error
+    }
     return {
       manifest,
       sha256: "rollback",
@@ -465,7 +477,7 @@ export class CanvasPluginPackageStore {
       entryCount: 0,
       rootPrefix: "",
       rootDir: current,
-      previousRootDir: path.join(this.rollbackDir, `${record.id}-${record.version}`),
+      previousRootDir: target,
       previousVersion: record.version
     }
   }

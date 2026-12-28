@@ -393,9 +393,13 @@ export class DesignRunManager {
     return { revision: this.groupRevision, groups: [...groups.values()] }
   }
 
-  private groupsChanged() {
+  notifyGroupsChanged() {
     this.groupRevision++
     this.deps.publishGroups?.(this.listGroups())
+  }
+
+  private groupsChanged() {
+    this.notifyGroupsChanged()
   }
 
   private applyPlacements(changes: DesignPlacementChange[]) {
@@ -492,6 +496,22 @@ export class DesignRunManager {
     const summary = this.summaries.get(id)
     if (!summary) throw new Error("设计会话不存在")
     return clone(summary)
+  }
+
+  getGroup(id: string) {
+    return this.store.getGroup(id)
+  }
+
+  updateSessionRoute(input: {
+    sessionId: string
+    routePath: string
+    pageRole?: DesignPageRole
+    expectedRevision?: number
+  }) {
+    const route = this.store.updateSessionRoute(input)
+    const cached = this.sessions.get(input.sessionId)
+    if (cached) this.sessions.set(input.sessionId, { ...cached, route: clone(route) })
+    return route
   }
 
   get(id: string): DesignSessionSnapshot {
@@ -1521,9 +1541,10 @@ export class DesignRunManager {
         canvasTarget: request.canvasTarget,
         canvasImages: request.canvasImages,
         canvasReferences: documents
-          ? request.canvasReferences?.image
-            ? { image: request.canvasReferences.image }
-            : undefined
+          ? {
+              ...request.canvasReferences,
+              documents: request.canvasReferences?.documents
+            }
           : request.canvasReferences,
         canvasDocuments: documents,
         canvasPreferences:
@@ -1532,7 +1553,8 @@ export class DesignRunManager {
             : prior.filter((preference) => preference !== currentExcerpt),
         resumeOnly: request.resumeOnly,
         submittedUserMessage: request.submittedUserMessage,
-        clearComposerOnStart: request.clearComposerOnStart
+        clearComposerOnStart: request.clearComposerOnStart,
+        goalTurn: request.goalTurn
       }
     } else if (!transition && !answer && !(request.kind === "questions" && next.state.brief)) {
       const normalized = this.normalizeHtmlRun(request, next)
@@ -2116,7 +2138,7 @@ export class DesignRunManager {
             ]
           state.pendingUserInputs = []
           state.pendingUserInput = null
-          if (assistant.content && run.request.kind === "answer") {
+          if (assistant.content && (run.request.kind === "answer" || event.answerOnly === true)) {
             state.readOnlyTurns = [
               ...(state.readOnlyTurns ?? []),
               {
@@ -2273,6 +2295,10 @@ export class DesignRunManager {
         terminal = true
       }
       if (event.type === "error" || event.type === "cancelled" || event.type === "interrupted") {
+        const gatePending =
+          event.type === "error" &&
+          event.preserveGate === true &&
+          event.errorCode === "design-gate-pending"
         if (event.type === "error")
           assistant.errorCode = event.errorCode ?? classifyDesignContextError(event.error)
         state.patchStatus = null
@@ -2289,14 +2315,16 @@ export class DesignRunManager {
           Object.assign(state, composer)
         }
         state.draftPreview = draft ? { ...draft, status: "incomplete", phase: "sections" } : null
-        state.generationState =
-          event.type === "interrupted"
+        state.generationState = gatePending
+          ? "questions_ready"
+          : event.type === "interrupted"
             ? "interrupted"
             : event.type === "cancelled"
               ? "cancelled"
               : "error"
-        assistant.content =
-          event.type === "interrupted"
+        assistant.content = gatePending
+          ? event.error ?? "候选页面已暂存，请完成 Stage 2 页面选择后再提交。"
+          : event.type === "interrupted"
             ? "应用已退出，本次生成已中断。已保留生成记录，可以重试。"
             : event.type === "cancelled"
               ? "已停止生成，已保留现有记录。"
@@ -2343,19 +2371,36 @@ export class DesignRunManager {
       changeHistory
     )
     if (terminal) {
-      const status = state.generationState === "done" ? "completed" : state.generationState === "error" ? "failed" : state.generationState === "cancelled" ? "cancelled" : "interrupted"
-      this.emitTelemetry(() => this.deps.telemetry?.runFinished({
-        designSessionId: next.id,
-        runId: run.id,
-        status,
-        durationMs: typeof state.generationMetrics?.startedAt === "number" ? Date.now() - state.generationMetrics.startedAt : undefined,
-        sessionKind: next.meta.kind,
-        sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind
-      }))
+      const status = state.generationState === "done" || state.generationState === "questions_ready"
+        ? "completed"
+        : state.generationState === "error"
+          ? "failed"
+          : state.generationState === "cancelled"
+            ? "cancelled"
+            : "interrupted"
+      const gatePending = events.some(
+        (event) =>
+          event.type === "error" &&
+          event.preserveGate === true &&
+          event.errorCode === "design-gate-pending"
+      )
+      if (!gatePending) {
+        this.emitTelemetry(() => this.deps.telemetry?.runFinished({
+          designSessionId: next.id,
+          runId: run.id,
+          status,
+          durationMs: typeof state.generationMetrics?.startedAt === "number" ? Date.now() - state.generationMetrics.startedAt : undefined,
+          sessionKind: next.meta.kind,
+          sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind
+        }))
+      }
+      const canvasCommittedBatches = next.state.canvasRun?.committedBatches ?? 0
       if (
+        !gatePending &&
         status === "completed" &&
         run.request.kind !== "questions" &&
         run.request.kind !== "answer" &&
+        (run.request.kind !== "canvas" || canvasCommittedBatches > 0) &&
         !events.some(
           (event) =>
             event.type === "done" &&
@@ -2365,7 +2410,9 @@ export class DesignRunManager {
         )
       ) this.emitTelemetry(() => this.deps.telemetry?.artifactCommitted({
         designSessionId: next.id,
-        artifactRevision: next.state.artifactRevision ?? 0,
+        artifactRevision: run.request.kind === "canvas"
+          ? next.state.canvas?.revision ?? 0
+          : next.state.artifactRevision ?? 0,
         artifactKind: run.request.kind === "canvas" ? "canvas" : "generated",
         sessionKind: next.meta.kind,
         sourceKind: next.state.sourceInfo?.kind ?? next.state.requirementOrigin?.kind

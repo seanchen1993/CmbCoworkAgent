@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { DesignSessionClient } from "../components/design/session-client"
 import {
   createDesignState,
+  type DesignGroupApi,
   type DesignSessionApi,
   type DesignSessionChange,
   type DesignSessionSnapshot
@@ -639,6 +640,26 @@ describe("design group directory", () => {
     h.api.setSessionPinned = vi.fn(async () => { throw new Error("忙") })
     await expect(h.client.setSessionPinned({ id: "ds_a", pinned: true })).rejects.toThrow("忙")
     expect(h.client.isPending("ds_a")).toBe(false)
+  })
+
+  it("ignores malformed group refreshes without clearing rows or poisoning the revision", async () => {
+    const h = grouped()
+    await h.client.initialize([])
+    h.groups({ revision: 2, groups: [group] })
+    h.groups({ revision: 3, groups: undefined } as unknown as Directory)
+    expect(h.client.listGroups()).toEqual([group])
+    h.groups({ revision: 3, groups: [{ ...group, title: "新名称" }] })
+    expect(h.client.listGroups()[0].title).toBe("新名称")
+  })
+
+  it("merges an updated route into the cached session snapshot", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    const original = await h.client.open("ds_a")
+    const route = { groupId: "g", routePath: "pages/new.html", sessionId: "ds_a", pageRole: "screen" as const, sourceEntryPath: "index.html", revision: 2, createdAt: 1, updatedAt: 2 }
+    ;(h.api as DesignSessionApi & DesignGroupApi).updateSessionRoute = vi.fn(async () => route)
+    await h.client.updateSessionRoute({ sessionId: original.id, routePath: route.routePath, expectedRevision: 1 })
+    expect(h.client.get(original.id)?.route).toEqual(route)
   })
 
   it("forwards cascade progress and preserves failed children and the group for retry", async () => {

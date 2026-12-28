@@ -124,6 +124,7 @@ export function useDesignWorkspaceShell(): DesignWorkspaceShellState {
 
 export function getDesignWorkspaceContentKey(state: DesignWorkspaceShellState): string {
   const target = state.target
-  return target.kind === "draft" ? target.draft.draftId : target.kind + ":" + target.id
+  if (target.kind === "draft") return `draft:${target.draft.draftId}`
+  return `${target.kind}:${target.id}`
 }
 

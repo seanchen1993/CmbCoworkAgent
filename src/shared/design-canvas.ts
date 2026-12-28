@@ -373,6 +373,7 @@ export type CanvasCommand =
       restoreSelection?: CanvasLayerSelection
       fitImport?: CanvasImportFocus
       diagnostics?: CanvasDiagnostic[]
+      preservePluginIncarnation?: boolean
     }
   | { type: "set_read_only"; value: boolean }
   | { type: "set_target"; pageId: string; selectedNodeIds: string[] }
@@ -394,6 +395,7 @@ export type CanvasCommand =
       pluginId: string
       source: string
       html?: string
+      command?: string
       permissions: import("./design-canvas-plugin").CanvasPluginPermission[]
       editorEpoch: string
       incarnation: number
@@ -445,18 +447,20 @@ export interface DesignCanvasBridge {
   onPluginState?(listener: (event: import("./design-canvas-plugin").CanvasPluginStateEvent) => void): () => void
   openPluginManager?(): void
   listPlugins?(): Promise<import("./design-canvas-plugin").CanvasPluginRecord[]>
-  startPlugin?(pluginId: string): Promise<unknown>
+  startPlugin?(pluginId: string, command?: string): Promise<unknown>
   stopPlugin?(pluginId: string): Promise<unknown>
-  restartPlugin?(pluginId: string): Promise<unknown>
+  restartPlugin?(pluginId: string, command?: string): Promise<unknown>
   setPluginModalVisibility?(visible: boolean): void
   emitPluginEvent?(event: unknown): void
   setPluginIncarnation?(incarnation: number): void
-  openPluginView?(pluginId: string): Promise<unknown>
-  pluginStorageGet?(pluginId: string, key: string): Promise<string | null>
-  pluginStorageSet?(pluginId: string, key: string, value: string): Promise<void>
+  openPluginView?(pluginId: string, options?: { html?: string; width?: number; height?: number }): Promise<unknown>
+  closePluginView?(pluginId: string): Promise<unknown>
+  pluginStorageGet?(pluginId: string, key: string): Promise<import("./design-canvas-plugin").CanvasPluginStorageValue | null>
+  pluginStorageSet?(pluginId: string, key: string, value: import("./design-canvas-plugin").CanvasPluginStorageValue): Promise<void>
   pluginStorageDelete?(pluginId: string, key: string): Promise<void>
   pluginStorageKeys?(pluginId: string): Promise<string[]>
   emitPluginUiMessage?(pluginId: string, value: unknown): void
+  emitPluginLog?(pluginId: string, level: "info" | "warn" | "error", message: string): void
   emitPluginCrash?(pluginId: string, error: { message: string; stack?: string }): void
 }
 

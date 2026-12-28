@@ -1341,6 +1341,13 @@ export class DesignSessionStore {
       ]) {
         this.db.run(`DELETE FROM ${table} WHERE session_id = ?`, [id])
       }
+      // Goal storage is initialized by DesignGoalStore, but SessionStore is also
+      // used independently in migration and unit-test contexts where those
+      // tables may not exist yet.
+      for (const table of ["design_session_goals", "design_session_goal_events"]) {
+        if (this.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", [table]).length)
+          this.db.run(`DELETE FROM ${table} WHERE design_session_id = ?`, [id])
+      }
       this.db.run("DELETE FROM design_gate_checkpoints WHERE session_id = ?", [id])
       this.groupRoutes.removeBySession(id)
       this.db.run("DELETE FROM design_canvas_outbox WHERE session_id=? AND kind='project'", [id])
@@ -1376,6 +1383,12 @@ export class DesignSessionStore {
 
   getSessionRoute(sessionId: string): DesignGroupRoute | null {
     return this.groupRoutes.getBySession(sessionId)
+  }
+
+  removeSessionRoute(sessionId: string): void {
+    this.transaction(() => {
+      this.groupRoutes.removeBySession(sessionId)
+    })
   }
 
   updateSessionRoute(input: {

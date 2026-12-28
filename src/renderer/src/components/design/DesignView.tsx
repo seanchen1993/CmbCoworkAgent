@@ -1230,6 +1230,7 @@ export function DesignView({
   } | null>(null)
   const [sessionOpening, setSessionOpening] = useState(Boolean(currentSessionId))
   const [designGoalProjection, setDesignGoalProjection] = useState<DesignGoalProjection | null>(null)
+  const [goalControlPending, setGoalControlPending] = useState(false)
   const [goalDraftSessionId, setGoalDraftSessionId] = useState<string | null>(null)
   const [openAttempt, setOpenAttempt] = useState(0)
   const [sessionLoadError, setSessionLoadError] = useState<string | null>(null)
@@ -1544,7 +1545,8 @@ export function DesignView({
     pendingDesignBindingRef.current = {}
     pendingDesignRebindRef.current.clear()
     const request = activeDesignInputRequest
-    if (!request?.designBinding || !currentSessionId) return () => { cancelled = true }
+    if (!request?.designBinding || !currentSessionId || sessionOpening)
+      return () => { cancelled = true }
     const pending = window.api.userInput
       .rebindDesignRequest(request.requestId, request.designBinding.sessionId, request.designBinding.runId)
       .then((rebound) => {
@@ -1560,7 +1562,7 @@ export function DesignView({
       if (pendingDesignRebindRef.current.get(request.requestId) === pending)
         pendingDesignRebindRef.current.delete(request.requestId)
     }
-  }, [activeTabId, currentSessionId, activeDesignInputRequest?.requestId])
+  }, [activeTabId, currentSessionId, activeDesignInputRequest?.requestId, sessionOpening])
   const createDesignSystemId =
     target.kind === "group"
       ? (group?.defaultDesignSystemId ?? null)
@@ -1650,6 +1652,9 @@ export function DesignView({
 
   const packageVersion = ts.artifactPackage?.version ?? null
   const currentSession = currentSessionId ? getDesignSessionClient().get(currentSessionId) : undefined
+  const hasPendingGateMessage = currentSession?.state.messages.some(
+    (message) => message.errorCode === "design-gate-pending"
+  ) ?? false
   useEffect(() => {
     const client = getDesignSessionClient()
     const projectionSessionId = currentSessionId ?? goalDraftSessionId
@@ -1704,7 +1709,7 @@ export function DesignView({
     if (
       !currentSessionId ||
       gateCheckpoint ||
-      currentSession?.state.generationState !== "error"
+      (!hasPendingGateMessage && currentSession?.state.generationState !== "error")
     )
       return
     let cancelled = false
@@ -1729,7 +1734,7 @@ export function DesignView({
     }
     void loadPendingGate()
     return () => { cancelled = true }
-  }, [currentSessionId, currentSession?.seq, currentSession?.state.generationState, gateCheckpoint])
+  }, [currentSessionId, currentSession?.seq, currentSession?.state.generationState, hasPendingGateMessage, gateCheckpoint])
   const ticketBacked = Boolean(ts.artifactPackage || ts.assetBackedPreview || currentSession?.route)
   const hasDraftPreview = Boolean(visibleDraft)
   const hasArtifactHtml = Boolean(ts.html.trim())
@@ -4403,6 +4408,8 @@ export function DesignView({
       attachmentLoadingRef.current = true
       setAttachmentLoading(true)
       const release = tabStatesRef.current[activeTabId]?.canvas ? blockDesignCanvas() : undefined
+      let addedJobIds: string[] = []
+      let requirementCommitted = false
       try {
         if (!designFileJobScope) throw new Error("设计草稿尚未就绪")
         let inputs = directInputs
@@ -4415,14 +4422,17 @@ export function DesignView({
         }
         if (!inputs?.length) throw new Error("未检测到附件")
         if (requirement && inputs.length !== 1) throw new Error("参考需求一次只能上传一个文件")
-        const addedJobIds = await designFileJobs.controller.add(inputs)
+        addedJobIds = await designFileJobs.controller.add(inputs)
         if (!isCurrent()) return []
         if (requirement && isCurrent()) {
           const currentFiles = tabStatesRef.current[activeTabId]?.attachedFiles ?? []
           const attachment = addedJobIds
             .map(id => currentFiles.find(file => fileJobId(file) === id))
-            .find(file => file && !file.image && !file.embeddedImages?.length)
-          if (!attachment) throw new Error("需求文件读取失败，请重试")
+            .find(file => file && !file.image)
+          if (!attachment) {
+            for (const id of addedJobIds) designFileJobs.controller.discard(id)
+            throw new Error("需求文件读取失败，请重试")
+          }
           updateDraft({ selection: null })
           const selection = tabStatesRef.current[activeTabId]?.creationSelection ?? emptySelection()
           await updateTs(activeTabId, {
@@ -4436,9 +4446,16 @@ export function DesignView({
               }
             }
           }, undefined, true, true)
+          requirementCommitted = true
         }
         return addedJobIds
       } catch (error) {
+        if (requirement && !requirementCommitted && addedJobIds.length) {
+          updateTs(activeTabId, (previous) => ({
+            attachedFiles: (previous.attachedFiles ?? []).filter((file) => !addedJobIds.includes(fileJobId(file) ?? ""))
+          }))
+          for (const id of addedJobIds) designFileJobs.controller.discard(id)
+        }
         if (isCurrent()) showToast(error instanceof Error ? error.message : "选择文件失败")
         return []
       } finally {
@@ -5299,7 +5316,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const handleDesignGoalCommand = useCallback(async (message: string) => {
     const client = getDesignSessionClient()
     let sessionId = currentSessionId
-    const materializingDraft = !sessionId && Boolean(draft)
     try {
       const command = parseDesignGoalSlashCommand(message)
       if (!sessionId && draft && command.type !== "set") {
@@ -5316,6 +5332,28 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           if (!transferred.success) throw new Error(transferred.error || "迁移设计附件失败")
           goalDraftSessionRef.current = sessionId
         }
+        const migratedFiles = (draft.state.attachedFiles ?? []).map((file) =>
+          file.attachmentScope === "design-draft"
+            ? { ...file, attachmentScope: "design" as const }
+            : file
+        )
+        ComposerFileJobs.rekey(`design-draft:${draft.draftId}`, `design:${sessionId}`, {
+          kind: "design",
+          designSessionId: sessionId,
+          workspacePath: materialized.workspacePath
+        })
+        if (migratedFiles.length || draft.state.attachedFiles) {
+          await client.patch(sessionId, { attachedFiles: migratedFiles.length ? migratedFiles : null })
+          updateTs(activeTabId, { attachedFiles: migratedFiles.length ? migratedFiles : null })
+        }
+        await syncContextFilesToWorkspace(
+          { codeContext: draft.state.codeContext ?? null, attachedFiles: migratedFiles },
+          sessionId,
+          () => true
+        )
+        finishDesignDraft(draft)
+        // Materialization must become visible before goalControl can fail or start asynchronously.
+        showDesignSession(sessionId, "ai")
       }
       if (!sessionId) {
         showToast("当前没有可用的设计会话，请先打开或创建设计")
@@ -5332,17 +5370,24 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       setDesignGoalProjection(result.projection)
       if (result.notice) showToast(result.notice)
       if (result.startedRun) {
-        await updateTs(activeTabId, { inputValue: "" }, undefined, true, true)
-        if (sessionId !== currentSessionIdRef.current)
-          await client.patch(sessionId, { inputValue: "" })
-      }
-      if (materializingDraft) {
-        showDesignSession(sessionId, "ai")
+        await client.patch(sessionId, { inputValue: "" })
+        if (sessionId === currentSessionIdRef.current)
+          await updateTs(activeTabId, { inputValue: "" }, undefined, true, true)
       }
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error))
     }
-  }, [activeTabId, creationOptions.preferredModelId, currentSessionId, draft, ensureDraftSession, selectedDesignSystem, showDesignSession, showToast, ts.selectedModelId, updateTs])
+  }, [activeTabId, creationOptions.preferredModelId, currentSessionId, draft, ensureDraftSession, selectedDesignSystem, showDesignSession, showToast, syncContextFilesToWorkspace, ts.selectedModelId, updateTs])
+
+  const handleGoalPanelControl = useCallback(async (command: "pause" | "resume" | "clear") => {
+    if (goalControlPending) return
+    setGoalControlPending(true)
+    try {
+      await handleDesignGoalCommand(`/goal ${command}`)
+    } finally {
+      setGoalControlPending(false)
+    }
+  }, [goalControlPending, handleDesignGoalCommand])
 
   // ── Send message ──────────────────────────────────────────
 
@@ -5409,7 +5454,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         return
       }
       if (
-        draft.attachedImage &&
+        (draft.attachedImage || hasVisualDesignAttachments(draft.attachedFiles)) &&
         !findDesignCatalogModel(availableModels, modelId)?.inputModalities?.includes("image")
       ) {
         showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
@@ -5537,6 +5582,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
     let effectiveAttachedFiles = attachedFiles
     let effectiveVisualAttachments = visualAttachments
+    let omitVisualAttachments = false
     if ((attachedImage || hasVisualDesignAttachments(attachedFiles)) && !selectedModel.inputModalities?.includes("image")) {
       if (visualAttachments.some((file) => !file.content.trim())) {
         showToast(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
@@ -5546,6 +5592,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       effectiveAttachedImage = null
       effectiveAttachedFiles = stripDesignVisualAttachments(attachedFiles ?? [])
       effectiveVisualAttachments = []
+      omitVisualAttachments = true
     }
 
     const workspaceRequirementReason = getWorkspaceRequirementReason({
@@ -5816,7 +5863,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             skill: selectedSkill,
             imageData: effectiveAttachedImage?.base64,
             mimeType: effectiveAttachedImage?.mimeType,
-            attachmentImageIds: designAttachmentImageIds(effectiveVisualAttachments)
+            attachmentImageIds: designAttachmentImageIds(effectiveVisualAttachments),
+            omitVisualAttachments
           },
           runOrigin
         )
@@ -6023,6 +6071,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const filteredSkillGroups = groupByLabel(filteredSkills, (skill) =>
     skill.source === "template" ? getTemplateModeLabel(skill.mode) : "技能"
   )
+  const orderedFilteredSkills = filteredSkillGroups.flatMap((group) => group.items)
 
   useEffect(() => {
     if (isSlashMode) setActiveSkillIndex(0)
@@ -6034,17 +6083,17 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   }, [isSlashMode, loadAvailableSkills])
 
   useEffect(() => {
-    if (!isSlashMode || filteredSkills.length === 0) {
+    if (!isSlashMode || orderedFilteredSkills.length === 0) {
       setActiveSkillIndex(0)
       return
     }
-    setActiveSkillIndex((index) => Math.min(index, filteredSkills.length - 1))
-  }, [isSlashMode, filteredSkills.length])
+    setActiveSkillIndex((index) => Math.min(index, orderedFilteredSkills.length - 1))
+  }, [isSlashMode, orderedFilteredSkills.length])
 
   useEffect(() => {
     if (!isSlashMode) return
     skillOptionRefs.current[activeSkillIndex]?.scrollIntoView({ block: "nearest" })
-  }, [activeSkillIndex, filteredSkills.length, isSlashMode])
+  }, [activeSkillIndex, orderedFilteredSkills.length, isSlashMode])
 
   const handleSkillSelect = useCallback(
     async (skill: SkillInfo) => {
@@ -6061,6 +6110,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 ? { ...prev.selectedSkill, content: result.content }
                 : prev.selectedSkill
           }))
+        } else if (!result.success) {
+          showToast(result.error ?? "技能内容读取失败")
         }
       } catch (error) {
         showToast(error instanceof Error ? `技能内容读取失败：${error.message}` : "技能内容读取失败")
@@ -6084,19 +6135,19 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         setInputValue("")
         return
       }
-      if (e.key === "ArrowDown" && filteredSkills.length > 0) {
+      if (e.key === "ArrowDown" && orderedFilteredSkills.length > 0) {
         e.preventDefault()
-        setActiveSkillIndex((index) => (index + 1) % filteredSkills.length)
+        setActiveSkillIndex((index) => (index + 1) % orderedFilteredSkills.length)
         return
       }
-      if (e.key === "ArrowUp" && filteredSkills.length > 0) {
+      if (e.key === "ArrowUp" && orderedFilteredSkills.length > 0) {
         e.preventDefault()
-        setActiveSkillIndex((index) => (index - 1 + filteredSkills.length) % filteredSkills.length)
+        setActiveSkillIndex((index) => (index - 1 + orderedFilteredSkills.length) % orderedFilteredSkills.length)
         return
       }
-      if (e.key === "Enter" && filteredSkills.length > 0) {
+      if (e.key === "Enter" && orderedFilteredSkills.length > 0) {
         e.preventDefault()
-        handleSkillSelect(filteredSkills[activeSkillIndex] ?? filteredSkills[0])
+        handleSkillSelect(orderedFilteredSkills[activeSkillIndex] ?? orderedFilteredSkills[0])
         return
       }
       return // let other keys type the filter query
@@ -6141,7 +6192,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         const rebind = pendingDesignRebindRef.current.get(request.requestId)
         if (rebind) await rebind
         let binding = pendingDesignBindingRef.current[request.requestId] ?? request.designBinding
-        if ((!binding || binding.windowId <= 0) && request.designBinding) {
+        if (request.designBinding) {
           const rebound = await window.api.userInput.rebindDesignRequest(
             request.requestId,
             request.designBinding.sessionId,
@@ -6157,10 +6208,25 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           throw new Error("当前输入请求已变更，请重新选择后提交")
         if (!binding || binding.windowId <= 0)
           throw new Error("输入请求绑定无效，请重新打开设计页后重试")
-        const result = await window.api.userInput.submitResponse({
+        let result = await window.api.userInput.submitResponse({
           ...response,
           designBinding: binding
         })
+        if (!result.accepted && result.code === "invalid_binding" && request.designBinding) {
+          const rebound = await window.api.userInput.rebindDesignRequest(
+            request.requestId,
+            request.designBinding.sessionId,
+            request.designBinding.runId
+          )
+          if (rebound?.designBinding) {
+            binding = rebound.designBinding
+            pendingDesignBindingRef.current[request.requestId] = rebound.designBinding
+            result = await window.api.userInput.submitResponse({
+              ...response,
+              designBinding: binding
+            })
+          }
+        }
         if (!result.accepted) {
           const messages: Record<string, string> = {
             expired: "输入请求已过期，请重新等待技能提问",
@@ -7120,7 +7186,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     }
   }
   if (target.kind === "group") {
-    if (!group) return <div>分组已删除</div>
+    if (!group) return <div role="status" aria-live="polite">正在刷新分组…</div>
     return (
       <>
         {systemLibraryDialog}
@@ -7219,7 +7285,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 {group.label}
               </div>
               {group.items.map((skill) => {
-                const i = filteredSkills.indexOf(skill)
+                const i = orderedFilteredSkills.indexOf(skill)
                 const isActive = i === activeSkillIndex
                 return (
                   <div
@@ -7234,7 +7300,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                       cursor: "pointer",
                       background: isActive ? "var(--background-interactive)" : "transparent",
                       borderBottom:
-                        i < filteredSkills.length - 1 ? "1px solid var(--border)" : "none",
+                        i < orderedFilteredSkills.length - 1 ? "1px solid var(--border)" : "none",
                       transition: "background 0.1s"
                     }}
                   >
@@ -7745,8 +7811,24 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           <button
             type="button"
             className="design-chrome-control"
-            disabled={!inputValue.trim() || isBlocked || isGenerating || isAsking}
-            onClick={() => void handleDesignGoalCommand(`/goal ${inputValue.trim()}`)}
+            disabled={
+              !inputValue.trim() ||
+              isBlocked ||
+              isGenerating ||
+              isAsking ||
+              hasInFlightDesignAttachmentRows(designFileJobs.rows) ||
+              hasUnresolvedDesignAttachmentRows(designFileJobs.rows)
+            }
+            onClick={() => {
+              if (attachmentLoadingRef.current || designFileJobs.controller.hasUnresolved()) {
+                showToast("附件尚未处理完成，请稍候或移除失败附件")
+                return
+              }
+              const value = inputValue.trim()
+              void handleDesignGoalCommand(
+                parseDesignGoalSlashCommand(value).type === "none" ? `/goal ${value}` : value
+              )
+            }}
             title="把当前描述设为 Design Goal"
           >
             设为 Goal
@@ -8088,8 +8170,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {designGoalProjection?.state && isVectorCanvas && !conversationOpen && (
           <DesignGoalPanel
             projection={designGoalProjection}
-            canvasOnly={designGoalProjection.state.status === "active" && !designGoalProjection.state.pausedReason}
-            onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+            canvasOnly
+            busy={goalControlPending}
+            onControl={(command) => void handleGoalPanelControl(command)}
             onRevealChat={() => onConversationOpenChange(true)}
           />
         )}
@@ -8259,7 +8342,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             {designGoalProjection?.state && (
               <DesignGoalPanel
                 projection={designGoalProjection}
-                onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+                busy={goalControlPending}
+                onControl={(command) => void handleGoalPanelControl(command)}
               />
             )}
             {composer}
@@ -8268,7 +8352,8 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           <div ref={designConversationRef} className="design-conversation" data-welcome={isWelcome}>
             <DesignGoalPanel
               projection={designGoalProjection}
-              onControl={(command) => void handleDesignGoalCommand(`/goal ${command}`)}
+              busy={goalControlPending}
+              onControl={(command) => void handleGoalPanelControl(command)}
             />
             {!isVectorCanvas && firstTurn && (
               <div className="px-4 py-2">

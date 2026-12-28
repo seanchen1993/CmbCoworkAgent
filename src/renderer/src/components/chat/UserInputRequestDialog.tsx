@@ -208,7 +208,7 @@ export function UserInputRequestDialog({
 
   const canSubmit = useMemo(() => {
     if (!request) return false
-    return userInputAnswers(request.questions, draftAnswers, presentation === "bot") !== null
+    return userInputAnswers(request.questions, draftAnswers, true) !== null
   }, [draftAnswers, request, presentation])
 
   if (!request) return null
@@ -301,7 +301,7 @@ export function UserInputRequestDialog({
 
   function submitDraftAnswers(drafts: Readonly<Record<string, DraftAnswer>>): void {
     if (!request || submitting || submittingRef.current) return
-    const answers = userInputAnswers(request.questions, drafts, presentation === "bot")
+    const answers = userInputAnswers(request.questions, drafts, true)
     if (!answers) return
     submittingRef.current = true
     onSubmit({
@@ -542,8 +542,8 @@ export function UserInputRequestDialog({
               </section>
             </div>
 
-            <div className="flex items-center justify-between gap-2 border-t border-border px-4 py-3">
-              <nav className="flex items-center gap-1" aria-label="问题导航">
+            <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-3">
+              <nav className="flex min-w-0 max-w-full flex-wrap items-center gap-1" aria-label="问题导航">
                 {request.questions.map((question, questionIndex) => (
                   <Button
                     key={question.id}
@@ -570,7 +570,7 @@ export function UserInputRequestDialog({
                   </Button>
                 ))}
               </nav>
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="min-w-0 flex-1">
                 {!canSubmit && firstUnansweredIndex >= 0 && (
                   <button
                     type="button"
@@ -581,7 +581,7 @@ export function UserInputRequestDialog({
                   </button>
                 )}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-end gap-2">
                 <Button
                   type="button"
                   variant="outline"

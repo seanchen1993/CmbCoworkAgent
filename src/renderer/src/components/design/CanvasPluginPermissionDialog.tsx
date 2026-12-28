@@ -16,7 +16,10 @@ export function CanvasPluginPermissionDialog({
 }) {
   const [permissions, setPermissions] = useState<CanvasPluginPermission[]>([])
   const [allowDowngrade, setAllowDowngrade] = useState(false)
-  useEffect(() => setPermissions(manifest ? deriveCanvasPluginPermissions(manifest) : []), [manifest])
+  useEffect(() => {
+    setPermissions(manifest ? deriveCanvasPluginPermissions(manifest) : [])
+    setAllowDowngrade(false)
+  }, [manifest, open])
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent data-cmb-modal-dialog="true">

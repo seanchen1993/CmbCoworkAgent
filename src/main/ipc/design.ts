@@ -739,6 +739,28 @@ function validateCanvasReferences(
   }
 }
 
+async function resolveCanvasReferences(
+  sessionId: string,
+  patch: Partial<Pick<TabState, "attachedFiles" | "attachedImage">>
+) {
+    const references = validateCanvasReferences({
+      ...patch,
+      attachedFiles: patch.attachedFiles ?? undefined
+    })
+  const files = patch.attachedFiles ?? []
+  const ids = files
+    .filter((file) => file.attachmentScope === "design")
+    .flatMap((file) => attachmentImages(file).map((image) => image.id))
+  if (ids.length) {
+    const images = await resolveDesignAttachmentImages(sessionId, files, ids, true)
+    references.images = images.map((image) => ({
+      base64: image.base64,
+      mimeType: "image/webp" as const
+    }))
+  }
+  return references
+}
+
 async function normalizeBriefImage(image?: DesignBrief["image"]) {
   if (!image || image.mimeType === "image/webp") return image
   const extension =
@@ -2941,6 +2963,8 @@ export function registerDesignHandlers(
   const pushGrants = new DesignPushGrantRepository(getDb())
   const runtimeDesignRuns = new Map<string, { id: string; runId: string }>()
   const executionSnapshots = new Map<string, DesignSessionSnapshot>()
+  const attachmentSessionId = (runtimeId: string, suppliedId?: string) =>
+    executionSnapshots.get(runtimeId)?.id ?? suppliedId
   const ruleSummaries = new Map<string, Array<{ label: string; text: string }>>()
   const previewId = (id: string) => conversationSubjectKey({ kind: "design", id })
   function designRules(snapshot: DesignSessionSnapshot) {
@@ -3065,7 +3089,10 @@ export function registerDesignHandlers(
     validateRequest: (request) => {
       if (request.kind === "canvas") {
         const model = getCanvasDesignModelConfig(request.modelId)
-        if (request.canvasReferences?.image && !model.inputModalities?.includes("image"))
+        if (
+          (request.canvasReferences?.image || request.canvasReferences?.images?.length) &&
+          !model.inputModalities?.includes("image")
+        )
           throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
       } else validateDesignRunModel(request)
     },
@@ -3395,7 +3422,11 @@ export function registerDesignHandlers(
               return
             }
             emit({ type: "model_activity", activity: { scope: `${runId}:answer:answer`, label: "生成回答", completed: true } })
-            emit({ type: "done", answer: answer.trim() || "当前没有可确认的只读信息。" })
+            emit({
+              type: "done",
+              answer: answer.trim() || "当前没有可确认的只读信息。",
+              answerOnly: true
+            })
           } catch (error) {
             if (controller.signal.aborted) {
               emit({ type: "cancelled" })
@@ -3894,7 +3925,7 @@ export function registerDesignHandlers(
             })
             if (patchResult.kind === "answer") {
               if (controller.signal.aborted) return
-              emit({ type: "done", answer: patchResult.message })
+              emit({ type: "done", answer: patchResult.message, answerOnly: true })
               return
             }
             const candidate = patchResult.candidate
@@ -4091,7 +4122,7 @@ export function registerDesignHandlers(
       if (isNewHtmlDesign) return startFirstTurn(request, owner)
       return canvasController.prepareRun(owner, snapshot.id, async (canvasTarget) => {
         const current = manager.get(snapshot.id).state
-        const canvasReferences = validateCanvasReferences(current)
+        const canvasReferences = await resolveCanvasReferences(snapshot.id, current)
         const canvasImages = await canvasDocuments.imageReferences(
           snapshot.id,
           current.attachedCanvasImages ?? []
@@ -4164,14 +4195,6 @@ export function registerDesignHandlers(
     requestedBy?: "skill" | "explicit" | "auto"
   }
   const pendingGroupPackages = new Map<string, PendingGroupPackage>()
-
-  const notifyGroupRefresh = (groupId: string) => {
-    const change = { groupId, revision: Date.now() }
-    for (const window of BrowserWindow.getAllWindows()) {
-      if (window.isDestroyed() || window.webContents.isDestroyed()) continue
-      try { window.webContents.send("design:groups-changed", change) } catch { /* best effort */ }
-    }
-  }
 
   const copyStagedPackageFiles = (
     stage: PrivateGroupStage,
@@ -4463,7 +4486,7 @@ export function registerDesignHandlers(
         }
       })
       pendingGroupPackages.delete(sessionId)
-      notifyGroupRefresh(groupId)
+      manager.notifyGroupsChanged()
       return true
     } catch (error) {
       pendingGroupPackages.delete(sessionId)
@@ -4808,7 +4831,7 @@ export function registerDesignHandlers(
         const result = before.meta.groupId
           ? await withGroupCreation(before.meta.groupId, async () => execute())
           : execute()
-        notifyGroupRefresh(result.group.id)
+        manager.notifyGroupsChanged()
         return result
       })
   )
@@ -4862,7 +4885,7 @@ export function registerDesignHandlers(
         requireDesignOwner(event)
         const groupId = manager.getSummary(request.sessionId).meta.groupId
         assertGroupAvailable(groupId)
-        return sessionStore.updateSessionRoute({
+        return manager.updateSessionRoute({
           ...request,
           routePath: normalizeDesignGroupRoutePath(request.routePath)
         })
@@ -5206,7 +5229,9 @@ export function registerDesignHandlers(
     async (event, input: { sessionId: string; message: string; modelId?: string }) => {
       requireCanvasSubscriber(event, input.sessionId)
       if (!designGoalRunner) throw new Error("Design Goal runtime is not ready")
-      return designGoalRunner.control(input.sessionId, input.message, { modelId: input.modelId })
+      return withDesignSessionMutationLock(input.sessionId, () =>
+        designGoalRunner!.control(input.sessionId, input.message, { modelId: input.modelId })
+      )
     }
   )
   ipcMain.handle(
@@ -5440,6 +5465,13 @@ export function registerDesignHandlers(
         if ("attachedFiles" in patch)
           updates.attachedFiles =
             patch.attachedFiles?.map((file) => ({
+              ...((typeof (file as { draftJobId?: unknown }).draftJobId === "string" &&
+                Number.isInteger((file as { draftJobAttempt?: unknown }).draftJobAttempt))
+                ? {
+                    draftJobId: (file as unknown as { draftJobId: string }).draftJobId,
+                    draftJobAttempt: (file as unknown as { draftJobAttempt: number }).draftJobAttempt
+                  }
+                : {}),
               ...(file.attachmentId ? { attachmentId: file.attachmentId } : {}),
               ...(file.attachmentScope ? { attachmentScope: file.attachmentScope } : {}),
               filename: file.filename,
@@ -5855,8 +5887,10 @@ export function registerDesignHandlers(
           skill,
           multiPageMode,
           groupPackage,
-          imageData: image?.base64,
-          mimeType: image?.mimeType,
+          attachmentImageIds,
+          imageDataList: ordinaryImages,
+          imageData: ordinaryImages[0]?.base64 ?? image?.base64,
+          mimeType: ordinaryImages[0]?.mimeType ?? image?.mimeType,
           prompt:
             skill?.source === "template"
               ? generationPrompt +
@@ -5911,7 +5945,7 @@ export function registerDesignHandlers(
       canvasImages: images
     }
     const model = getCanvasDesignModelConfig(canvasRequest.modelId)
-    if (image && !model.inputModalities?.includes("image"))
+    if ((image || references.images?.length) && !model.inputModalities?.includes("image"))
       throw new Error(DESIGN_IMAGE_MODEL_UNSUPPORTED_ERROR)
     function verifyCurrent() {
       assertAuthorized?.()
@@ -6059,7 +6093,10 @@ export function registerDesignHandlers(
     const requirement = state.creationSelection?.requirement
     const uploaded = requirement?.mode === "upload" ? requirement.attachment : null
     const pending = state.brief?.status === "pending" ? state.brief : undefined
-    const files = state.attachedFiles ?? pending?.files ?? []
+    const sourceFiles = state.attachedFiles ?? pending?.files ?? []
+    const files = request.omitVisualAttachments
+      ? sourceFiles.map(({ image: _image, embeddedImages: _embeddedImages, embeddedImageCount: _count, ...file }) => file)
+      : sourceFiles
     const includesUpload = uploaded && files.some((file) => file.filePath === uploaded.filePath)
     const brief: DesignBrief = {
       id: request.requestId,
@@ -6081,7 +6118,7 @@ export function registerDesignHandlers(
       requirementSummary: designRequirementSummary(state.creationSelection),
       templateSkill: skill?.source === "template" ? skill : undefined,
       skillReference: skill ?? undefined,
-      image: state.attachedImage ?? undefined,
+      image: request.omitVisualAttachments ? undefined : state.attachedImage ?? undefined,
       canvasImages: state.attachedCanvasImages?.length
         ? state.attachedCanvasImages
         : pending?.canvasImages,
@@ -6307,7 +6344,7 @@ export function registerDesignHandlers(
         if (request.kind !== "canvas") throw new Error("请选择画布设计模式")
         return canvasController.prepareRun(owner, id, async (canvasTarget) => {
           const current = manager.get(id).state
-          const canvasReferences = validateCanvasReferences(current)
+          const canvasReferences = await resolveCanvasReferences(id, current)
           const canvasImages = await canvasDocuments.imageReferences(
             id,
             current.attachedCanvasImages ?? []
@@ -6742,6 +6779,7 @@ export function registerDesignHandlers(
           replayHtmlCleanup(id)
           await canvasDocuments.replay(id)
           capabilities.revokeSession(id, "canvas-deleted", true)
+          designGoalManager.clear(id)
           invalidateSession()
         },
         true
@@ -6773,10 +6811,6 @@ export function registerDesignHandlers(
                 await canvasController.closeSession(owner, id)
                 await canvasDocuments.remove(id)
                 capabilities.revokeSession(id, "canvas-deleted", true)
-                designModeTelemetry.sessionDeleted({
-                  designSessionId: id,
-                  sessionKind: summary.meta.kind
-                })
               } finally {
                 finishDelete()
               }
@@ -6784,6 +6818,7 @@ export function registerDesignHandlers(
               manager.remove(id, undefined, summary.workspacePath ?? undefined)
               replayHtmlCleanup()
             }
+            designGoalManager.clear(id)
             invalidateSession()
           },
           true
@@ -8102,7 +8137,11 @@ export function registerDesignHandlers(
       }
 
       const resolvedAttachmentImages = attachmentImageIds?.length && designSessionId
-        ? await resolveDesignAttachmentImages(designSessionId, undefined, attachmentImageIds)
+        ? await resolveDesignAttachmentImages(
+            attachmentSessionId(sessionId, designSessionId) ?? designSessionId,
+            undefined,
+            attachmentImageIds
+          )
         : []
       const referenceImages = [
         ...(imageData && mimeType ? [{ base64: imageData, mimeType }] : []),
@@ -8762,7 +8801,11 @@ export function registerDesignHandlers(
       }
 
       const resolvedAttachmentImages = attachmentImageIds?.length && designSessionId
-        ? await resolveDesignAttachmentImages(designSessionId, undefined, attachmentImageIds)
+        ? await resolveDesignAttachmentImages(
+            attachmentSessionId(sessionId, designSessionId) ?? designSessionId,
+            undefined,
+            attachmentImageIds
+          )
         : []
       // imageDataList is populated by the main process after attachment IDs are authorized.
       // Renderer-provided bytes are never used as ordinary attachment input.

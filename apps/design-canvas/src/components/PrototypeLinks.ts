@@ -1,9 +1,18 @@
 import { computed, defineComponent, h, onScopeDispose, ref, watch, type PropType } from "vue"
+import type { SceneGraph, SceneNode } from "@open-pencil/scene-graph"
 import { getAxisAlignedWorldBounds } from "@open-pencil/scene-graph/coordinate"
 import { prototypePlugin } from "../../../../src/shared/design-canvas-split"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
 import { parsePrototypeData } from "./PrototypeInteractionEditor"
 import { readPrototypeMetadata, readPrototypeView } from "../../../../src/shared/design-canvas-prototype"
+
+export function resolvePrototypeTarget(graph: Pick<SceneGraph, "getNode">, target: string): { target: string; node: SceneNode | undefined } {
+  const directTarget = graph.getNode(target)
+  if (directTarget) return { target: directTarget.id, node: directTarget }
+  const legacyTarget = target.includes(":") ? target.split(":").pop() : undefined
+  const node = legacyTarget ? graph.getNode(legacyTarget) : undefined
+  return { target: node?.id ?? target, node }
+}
 
 /** Local board navigation. No source URL, executable handler or page script survives import. */
 export const PrototypeLinks = defineComponent({
@@ -43,8 +52,9 @@ export const PrototypeLinks = defineComponent({
         const targets = [legacy, ...parsePrototypeData(node).interactions.map((interaction) => interaction.destinationId), ...modernTargets]
           .filter((target, index, all): target is string => Boolean(target) && all.indexOf(target) === index)
         for (const target of targets) {
-          const resolvedTarget = target.includes(":") ? target.split(":").pop()! : target
-          const targetNode = graph.getNode(resolvedTarget)
+          const resolved = resolvePrototypeTarget(graph, target)
+          const targetNode = resolved.node
+          const resolvedTarget = resolved.target
           if (targetNode?.type === "FRAME" && graph.pageOf(node.id) === page)
             entries.push({ id: node.id, target: resolvedTarget, kind: readPrototypeView(targetNode)?.kind })
           else if (!targetNode) entries.push({ id: node.id, target: resolvedTarget, broken: true })

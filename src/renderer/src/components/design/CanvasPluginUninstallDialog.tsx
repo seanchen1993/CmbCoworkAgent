@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import type { CanvasPluginRecord } from "../../../../shared/design-canvas-plugin"
@@ -10,6 +10,7 @@ export function CanvasPluginUninstallDialog({ plugin, open, onOpenChange, onConf
   onConfirm: (clearStorage: boolean) => void
 }) {
   const [clearStorage, setClearStorage] = useState(false)
+  useEffect(() => setClearStorage(false), [plugin?.id, open])
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent data-cmb-modal-dialog="true">

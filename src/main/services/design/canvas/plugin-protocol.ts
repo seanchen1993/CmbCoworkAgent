@@ -1,7 +1,7 @@
 import { app, session, WebContentsView, type BrowserWindow, type Session } from "electron"
 import { extname, resolve, relative, join, isAbsolute } from "node:path"
 import fs from "node:fs"
-import { isSafeCanvasPluginRelativePath } from "../../../../shared/design-canvas-plugin"
+import { isSafeCanvasPluginRelativePath, normalizeCanvasPluginId } from "../../../../shared/design-canvas-plugin"
 
 const SCHEME = "design-canvas-plugin"
 const MIME_TYPES: Record<string, string> = {
@@ -54,13 +54,10 @@ const MAIN_WORLD_BOOTSTRAP = `
   window.fetch = (input, init) => {
     const request = input instanceof Request ? input : null;
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const options = init || request || {};
-    const headers = {};
-    new Headers(options.headers || {}).forEach((value, key) => { headers[key] = value; });
-    const body = typeof options.body === "string" ? options.body : undefined;
-    return bridge.fetch({ url, method: options.method || "GET", headers, body }).then((result) =>
-      new Response(new Uint8Array(result.body), { status: result.status, headers: result.headers })
-    );
+    return bridge.fetch(input, init).then((result) => {
+      const noBody = result.status === 204 || result.status === 205 || result.status === 304;
+      return new Response(noBody ? null : new Uint8Array(result.body), { status: result.status, headers: result.headers });
+    });
   };
   bridge.onMessage((value) => {
     window.dispatchEvent(new MessageEvent("message", { data: { pluginMessage: value }, source: null }));
@@ -98,7 +95,8 @@ export class CanvasPluginProtocol {
   readonly session: Session
   private readonly preloadPath: string
   private readonly roots = new Map<string, string>()
-  private readonly views = new Map<string, { parent: BrowserWindow; view: WebContentsView; uiPath: string }>()
+  private readonly views = new Map<string, { parent: BrowserWindow; view: WebContentsView; uiPath: string; onParentClosed?: () => void; onParentResize?: () => void }>()
+  private readonly inlineHtml = new Map<string, string>()
   private readonly modalWindows = new WeakMap<BrowserWindow, boolean>()
 
   constructor(partitionOrOptions: string | { partition?: string; preloadPath?: string } = "design-canvas-plugin-ui") {
@@ -108,8 +106,11 @@ export class CanvasPluginProtocol {
     this.session.protocol.handle(SCHEME, async (request) => {
       const url = new URL(request.url)
       if (request.method !== "GET" || url.username || url.password) return new Response(null, { status: 403 })
-      const root = this.roots.get(url.host.toLowerCase())
-      const requested = safeFile(root ?? "", url.pathname)
+      const key = normalizeCanvasPluginId(url.host)
+      const root = this.roots.get(key)
+      const inline = url.pathname === "/__inline.html" ? this.inlineHtml.get(key) : undefined
+      const requested = inline === undefined ? safeFile(root ?? "", url.pathname) : null
+      if (inline !== undefined) return new Response(injectMainWorldBootstrap(inline), { headers: { "Content-Type": MIME_TYPES[".html"], "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" } })
       if (!root || !requested || !fs.existsSync(requested) || !fs.statSync(requested).isFile()) return new Response(null, { status: 404 })
       const mime = MIME_TYPES[extname(requested).toLowerCase()]
       if (!mime) return new Response(null, { status: 404 })
@@ -137,17 +138,20 @@ export class CanvasPluginProtocol {
     return `${SCHEME}://${normalizedId}/index.html`
   }
 
-  async openView(parent: BrowserWindow, pluginId: string, uiPath: string, bounds: Electron.Rectangle): Promise<void> {
-    const root = this.roots.get(pluginId.toLowerCase())
-    const requested = root ? safeFile(root, uiPath) : null
-    if (!root || !requested || !fs.existsSync(requested)) throw new Error("PLUGIN_NOT_FOUND")
-    const existing = this.views.get(pluginId)
+  async openView(parent: BrowserWindow, pluginId: string, uiPath: string, bounds: Electron.Rectangle, options: { inlineHtml?: string } = {}): Promise<void> {
+    const key = normalizeCanvasPluginId(pluginId)
+    const root = this.roots.get(key)
+    const isInline = options.inlineHtml !== undefined
+    const requested = isInline ? null : root ? safeFile(root, uiPath) : null
+    if (!root || (!isInline && (!requested || !fs.existsSync(requested)))) throw new Error("PLUGIN_NOT_FOUND")
+    if (options.inlineHtml !== undefined) this.inlineHtml.set(key, options.inlineHtml)
+    const existing = this.views.get(key)
     if (existing && existing.parent === parent && existing.uiPath === uiPath && !existing.view.webContents.isDestroyed()) {
       existing.view.setBounds(bounds)
       existing.view.setVisible(!this.modalWindows.get(parent))
       return
     }
-    this.closeView(pluginId)
+    this.closeView(key)
     const view = new WebContentsView({
       webPreferences: {
         session: this.session,
@@ -165,14 +169,27 @@ export class CanvasPluginProtocol {
     view.webContents.on("will-frame-navigate", (event) => event.preventDefault())
     view.webContents.on("will-redirect", (event) => event.preventDefault())
     view.webContents.once("destroyed", () => {
-      if (this.views.get(pluginId)?.view === view) this.views.delete(pluginId)
+      if (this.views.get(key)?.view === view) this.views.delete(key)
     })
     parent.contentView.addChildView(view)
-    this.views.set(pluginId, { parent, view, uiPath })
+    this.views.set(key, { parent, view, uiPath })
+    const onParentClosed = () => this.closeView(key)
+    const onParentResize = () => {
+      if (view.webContents.isDestroyed() || parent.isDestroyed()) return
+      const parentBounds = parent.getContentBounds()
+      const width = Math.min(360, Math.max(1, parentBounds.width))
+      view.setBounds({ x: Math.max(0, parentBounds.width - width), y: 0, width, height: Math.max(1, parentBounds.height) })
+    }
+    parent.once("closed", onParentClosed)
+    parent.on("resize", onParentResize)
+    const entry = this.views.get(key)
+    if (entry) { entry.onParentClosed = onParentClosed; entry.onParentResize = onParentResize }
     try {
-      await view.webContents.loadURL(`${SCHEME}://${pluginId}/${uiPath.replace(/^\/+/, "")}`)
+      await view.webContents.loadURL(`${SCHEME}://${key}/${options.inlineHtml !== undefined ? "__inline.html" : uiPath.replace(/^\/+/, "")}`)
     } catch (error) {
-      if (this.views.get(pluginId)?.view === view) this.views.delete(pluginId)
+      parent.removeListener("closed", onParentClosed)
+      parent.removeListener("resize", onParentResize)
+      if (this.views.get(key)?.view === view) this.views.delete(key)
       if (!parent.isDestroyed()) parent.contentView.removeChildView(view)
       if (!view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false })
       throw error
@@ -180,11 +197,11 @@ export class CanvasPluginProtocol {
   }
 
   setViewBounds(pluginId: string, bounds: Electron.Rectangle): void {
-    this.views.get(pluginId)?.view.setBounds(bounds)
+    this.views.get(normalizeCanvasPluginId(pluginId))?.view.setBounds(bounds)
   }
 
   getView(pluginId: string): WebContentsView | undefined {
-    return this.views.get(pluginId)?.view
+    return this.views.get(normalizeCanvasPluginId(pluginId))?.view
   }
 
   setVisibleForWindow(parent: BrowserWindow, visible: boolean): void {
@@ -197,9 +214,12 @@ export class CanvasPluginProtocol {
   }
 
   closeView(pluginId: string): void {
-    const entry = this.views.get(pluginId)
+    const entry = this.views.get(normalizeCanvasPluginId(pluginId))
     if (!entry) return
-    this.views.delete(pluginId)
+    this.views.delete(normalizeCanvasPluginId(pluginId))
+    this.inlineHtml.delete(normalizeCanvasPluginId(pluginId))
+    entry.parent.removeListener("closed", entry.onParentClosed ?? (() => undefined))
+    if (entry.onParentResize) entry.parent.removeListener("resize", entry.onParentResize)
     if (!entry.parent.isDestroyed()) entry.parent.contentView.removeChildView(entry.view)
     if (!entry.view.webContents.isDestroyed()) entry.view.webContents.close({ waitForBeforeUnload: false })
   }
@@ -209,7 +229,8 @@ export class CanvasPluginProtocol {
   }
 
   unregister(pluginId: string): void {
-    this.roots.delete(pluginId.toLowerCase())
+    this.roots.delete(normalizeCanvasPluginId(pluginId))
+    this.inlineHtml.delete(normalizeCanvasPluginId(pluginId))
   }
 
   dispose(): void {

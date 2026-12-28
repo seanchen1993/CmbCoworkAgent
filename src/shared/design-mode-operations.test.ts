@@ -39,4 +39,13 @@ describe("aggregateDesignOperations", () => {
     expect(result.totals).toMatchObject({ sessions: 2, imports: 2, newSessionImports: 1, insertExistingImports: 1, runs: 3, failedRuns: 1, cancelledRuns: 1, interruptedRuns: 1, requirementSpace: 1, independent: 1 })
     expect(result.sessionDetails.map((row) => row.id)).not.toContain("ds_before")
   })
+
+  it("keeps unknown session events in aggregate totals without throwing", () => {
+    const result = aggregateDesignOperations([
+      fact(DESIGN_EVENTS.runStarted, { runId: "unknown-run" }),
+      fact(DESIGN_EVENTS.artifactCommitted, { artifactRevision: 1 })
+    ], range)
+    expect(result.totals).toMatchObject({ runs: 1, artifacts: 1 })
+    expect(result.sessionDetails).toEqual([])
+  })
 })

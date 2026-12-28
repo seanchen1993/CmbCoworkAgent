@@ -3,10 +3,12 @@ import path from "node:path"
 import { EventEmitter } from "node:events"
 import {
   deriveCanvasPluginPermissions,
+  normalizeCanvasPluginId,
   normalizeCanvasPluginDomains,
   normalizeCanvasPluginVersion,
   type CanvasPluginInstallOptions,
   type CanvasPluginPermission,
+  type CanvasPluginStorageValue,
   type CanvasPluginRecord,
   type CanvasPluginSource,
   type CanvasPluginStateEvent,
@@ -17,7 +19,7 @@ import { CanvasPluginPackageStore, type CanvasPluginInstallResult } from "./plug
 interface PersistedCanvasPluginState {
   version: 1
   plugins: Record<string, CanvasPluginRecord>
-  clientStorage: Record<string, Record<string, string>>
+  clientStorage: Record<string, Record<string, CanvasPluginStorageValue>>
 }
 
 function atomicWriteJson(filePath: string, value: unknown): void {
@@ -48,11 +50,23 @@ export class CanvasPluginRegistry extends EventEmitter {
   }
 
   private readState(): PersistedCanvasPluginState {
+    let parsed: PersistedCanvasPluginState
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.indexPath, "utf8")) as PersistedCanvasPluginState
-      if (parsed?.version === 1 && parsed.plugins && parsed.clientStorage) return parsed
+      parsed = JSON.parse(fs.readFileSync(this.indexPath, "utf8")) as PersistedCanvasPluginState
     } catch {
-      // First launch or an interrupted write.
+      return { version: 1, plugins: {}, clientStorage: {} }
+    }
+    if (parsed?.version === 1 && parsed.plugins && parsed.clientStorage) {
+        const plugins: Record<string, CanvasPluginRecord> = {}
+        for (const plugin of Object.values(parsed.plugins)) {
+          const key = normalizeCanvasPluginId(plugin.id)
+          if (plugins[key] && plugins[key].id !== plugin.id) throw new Error(`插件 ID 大小写冲突: ${plugins[key].id}, ${plugin.id}`)
+          if (plugin.status === "running") plugin.status = plugin.enabled ? (plugin.source === "dev_link" ? "dev_linked" : "installed_enabled") : "disabled"
+          plugins[key] = plugin
+        }
+        const clientStorage: PersistedCanvasPluginState["clientStorage"] = {}
+        for (const [id, values] of Object.entries(parsed.clientStorage)) clientStorage[normalizeCanvasPluginId(id)] = values
+        return { version: 1, plugins, clientStorage }
     }
     return { version: 1, plugins: {}, clientStorage: {} }
   }
@@ -73,7 +87,7 @@ export class CanvasPluginRegistry extends EventEmitter {
   }
 
   get(id: string): CanvasPluginRecord | undefined {
-    const plugin = this.state.plugins[id]
+    const plugin = this.state.plugins[normalizeCanvasPluginId(id)]
     return plugin ? structuredClone(plugin) : undefined
   }
 
@@ -109,7 +123,7 @@ export class CanvasPluginRegistry extends EventEmitter {
 
   installZip(buffer: Buffer | Uint8Array, options?: CanvasPluginInstallOptions): CanvasPluginRecord {
     const inspection = this.packageStore.inspectZip(buffer)
-    const existing = this.state.plugins[inspection.manifest.id]
+    const existing = this.state.plugins[normalizeCanvasPluginId(inspection.manifest.id)]
     const result: CanvasPluginInstallResult = this.packageStore.installZip(buffer, existing, options)
     const record = this.createRecord({
       manifest: result.manifest,
@@ -123,13 +137,13 @@ export class CanvasPluginRegistry extends EventEmitter {
     const requested = new Set(options?.grantedPermissions ?? [])
     const effective = deriveCanvasPluginPermissions(record.manifest)
     record.grantedPermissions = effective.filter((permission) => requested.has(permission))
-    this.state.plugins[record.id] = record
+    this.state.plugins[normalizeCanvasPluginId(record.id)] = record
     return this.emitState(record)
   }
 
   linkDev(rootDir: string): CanvasPluginRecord {
     const linked = this.packageStore.linkDev(rootDir)
-    const previous = this.state.plugins[linked.manifest.id]
+    const previous = this.state.plugins[normalizeCanvasPluginId(linked.manifest.id)]
     const record = this.createRecord({
       manifest: linked.manifest,
       source: "dev_link",
@@ -138,14 +152,14 @@ export class CanvasPluginRegistry extends EventEmitter {
       previousRootDir: previous?.rootDir,
       previousVersion: previous?.version
     })
-    this.state.plugins[record.id] = record
+    this.state.plugins[normalizeCanvasPluginId(record.id)] = record
     return this.emitState(record)
   }
 
   unlinkDev(id: string): CanvasPluginRecord | undefined {
-    const current = this.state.plugins[id]
+    const current = this.state.plugins[normalizeCanvasPluginId(id)]
     if (!current || current.source !== "dev_link") return undefined
-    delete this.state.plugins[id]
+    delete this.state.plugins[normalizeCanvasPluginId(id)]
     this.persist()
     this.emit("state", { plugin: { ...current, status: "not_installed" } } satisfies CanvasPluginStateEvent)
     return current
@@ -154,12 +168,12 @@ export class CanvasPluginRegistry extends EventEmitter {
   scanBuiltins(rootDir: string): CanvasPluginRecord[] {
     const records: CanvasPluginRecord[] = []
     for (const item of this.packageStore.scanBuiltin().filter((entry) => entry.rootDir.startsWith(path.resolve(rootDir)))) {
-      const existing = this.state.plugins[item.manifest.id]
+      const existing = this.state.plugins[normalizeCanvasPluginId(item.manifest.id)]
       if (existing && existing.source !== "builtin") continue
       const record = this.createRecord({ manifest: item.manifest, source: "builtin", rootDir: item.rootDir, signature: item.signature })
       record.enabled = existing?.enabled ?? false
       record.status = record.enabled ? "installed_enabled" : "disabled"
-      this.state.plugins[record.id] = record
+      this.state.plugins[normalizeCanvasPluginId(record.id)] = record
       records.push(record)
     }
     if (records.length) this.persist()
@@ -200,7 +214,7 @@ export class CanvasPluginRegistry extends EventEmitter {
   setNetworkDomains(id: string, domains: string[]): CanvasPluginRecord {
     const plugin = this.require(id)
     if (!plugin.manifest.networkAccess || plugin.manifest.networkAccess.mode !== "allowlist") throw new Error("NETWORK_BLOCKED")
-    if (domains.some((domain) => domain.trim() === "*")) throw new Error("NETWORK_BLOCKED")
+    if (domains.some((domain) => domain.includes("*"))) throw new Error("NETWORK_BLOCKED")
     plugin.networkDomains = normalizeCanvasPluginDomains(domains)
     return this.emitState(plugin)
   }
@@ -217,35 +231,48 @@ export class CanvasPluginRegistry extends EventEmitter {
       previousRootDir: result.previousRootDir,
       previousVersion: result.previousVersion
     })
-    this.state.plugins[id] = record
+    this.state.plugins[normalizeCanvasPluginId(id)] = record
     return this.emitState(record)
   }
 
-  getStorage(id: string, key: string): string | null {
-    return this.state.clientStorage[id]?.[key] ?? null
+  private assertStoragePermission(id: string): void {
+    if (!this.require(id).grantedPermissions.includes("storage")) throw new Error("PERMISSION_DENIED")
+  }
+
+  getStorage(id: string, key: string): CanvasPluginStorageValue | null {
+    const plugin = this.get(id)
+    if (plugin && !plugin.grantedPermissions.includes("storage")) throw new Error("PERMISSION_DENIED")
+    return this.state.clientStorage[normalizeCanvasPluginId(id)]?.[key] ?? null
   }
 
   getStorageKeys(id: string): string[] {
-    return Object.keys(this.state.clientStorage[id] ?? {})
+    this.assertStoragePermission(id)
+    return Object.keys(this.state.clientStorage[normalizeCanvasPluginId(id)] ?? {})
   }
 
-  setStorage(id: string, key: string, value: string): void {
-    if (key.length > 256 || value.length > 1024 * 1024) throw new Error("QUOTA_EXCEEDED")
-    const bucket = this.state.clientStorage[id] ?? (this.state.clientStorage[id] = {})
+  setStorage(id: string, key: string, value: CanvasPluginStorageValue): void {
+    this.assertStoragePermission(id)
+    const serialized = JSON.stringify(value)
+    if (serialized === undefined || key.length > 256 || serialized.length > 1024 * 1024) throw new Error("QUOTA_EXCEEDED")
+    const storageId = normalizeCanvasPluginId(id)
+    const bucket = this.state.clientStorage[storageId] ?? (this.state.clientStorage[storageId] = {})
     if (!(key in bucket) && Object.keys(bucket).length >= 512) throw new Error("QUOTA_EXCEEDED")
-    const total = Object.entries(bucket).reduce((sum, [name, item]) => sum + name.length + item.length, 0) - (bucket[key]?.length ?? 0) + key.length + value.length
+    const total = Object.entries(bucket).reduce((sum, [name, item]) => sum + name.length + JSON.stringify(item).length, 0) - (bucket[key] === undefined ? 0 : JSON.stringify(bucket[key]).length) + key.length + serialized.length
     if (total > 5 * 1024 * 1024) throw new Error("QUOTA_EXCEEDED")
-    bucket[key] = value
+    bucket[key] = structuredClone(value)
     this.persist()
   }
 
   deleteStorage(id: string, key: string): void {
-    if (this.state.clientStorage[id]) delete this.state.clientStorage[id][key]
+    this.assertStoragePermission(id)
+    const storageId = normalizeCanvasPluginId(id)
+    if (this.state.clientStorage[storageId]) delete this.state.clientStorage[storageId][key]
     this.persist()
   }
 
   clearStorage(id: string): void {
-    delete this.state.clientStorage[id]
+    this.assertStoragePermission(id)
+    delete this.state.clientStorage[normalizeCanvasPluginId(id)]
     this.persist()
   }
 
@@ -255,8 +282,8 @@ export class CanvasPluginRegistry extends EventEmitter {
     plugin.status = "uninstalling"
     this.emitState(plugin)
     this.packageStore.removeInstalled(plugin)
-    delete this.state.plugins[id]
-    if (options?.clearStorage) delete this.state.clientStorage[id]
+    delete this.state.plugins[normalizeCanvasPluginId(id)]
+    if (options?.clearStorage) delete this.state.clientStorage[normalizeCanvasPluginId(id)]
     this.persist()
     this.emit("state", { plugin: { ...plugin, status: "not_installed" } } satisfies CanvasPluginStateEvent)
     return plugin
@@ -277,7 +304,7 @@ export class CanvasPluginRegistry extends EventEmitter {
   }
 
   private require(id: string): CanvasPluginRecord {
-    const plugin = this.state.plugins[id]
+    const plugin = this.state.plugins[normalizeCanvasPluginId(id)]
     if (!plugin) throw new Error("PLUGIN_NOT_FOUND")
     return plugin
   }

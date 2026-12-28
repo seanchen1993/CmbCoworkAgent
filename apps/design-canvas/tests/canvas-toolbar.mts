@@ -44,6 +44,11 @@ assert.match(toolbarStyles, /\.editor-toolbar-tools[\s\S]*?display: flex/)
 assert.doesNotMatch(toolbarStyles, /grid-template-columns: minmax\(0, 1fr\) auto minmax\(0, 1fr\)/)
 assert.match(toolbarStyles, /pixso-text-button[\s\S]*?width: auto/)
 assert.match(toolbarStyles, /pixso-toolbar-more[\s\S]*?display: inline-flex/)
+assert.match(toolbarStyles, /pixso-toolbar-more-menu[\s\S]*?position: absolute/)
+const toolbarSource = readFileSync(new URL("../src/components/CanvasToolbar.ts", import.meta.url), "utf8")
+assert.match(toolbarSource, /morePanelButton\("设计系统", "designSystem"\)/)
+assert.match(toolbarSource, /secondaryPanelButton\("设计系统", "designSystem"\)/)
+assert.doesNotMatch(toolbarSource, /(?:more|secondary)PanelButton\("令牌", "designSystem"\)/)
 assert.match(toolbarStyles, /prototype-controls\[data-rulers-visible="true"\][\s\S]*?top: 28px/)
 assert.deepEqual(
   clampToolbarMenuPosition({ left: 980, top: 700, right: 1000, bottom: 720 }, { width: 1000, height: 760 }, { width: 240, height: 120 }),

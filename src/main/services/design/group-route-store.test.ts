@@ -42,6 +42,19 @@ describe("DesignGroupRouteStore", () => {
     } finally { db.close() }
   })
 
+  it("replaces routes atomically when two sessions exchange paths", () => {
+    const { routes } = store()
+    routes.register(route("ds_a", "a.html"))
+    routes.register(route("ds_b", "b.html"))
+    const replaced = routes.replaceBatch("dg_test", [route("ds_a", "b.html"), route("ds_b", "a.html")])
+    expect(replaced.map((item) => [item.sessionId, item.routePath])).toEqual([
+      ["ds_a", "b.html"],
+      ["ds_b", "a.html"]
+    ])
+    expect(routes.getByRoute("dg_test", "a.html")?.sessionId).toBe("ds_b")
+    expect(routes.getByRoute("dg_test", "b.html")?.sessionId).toBe("ds_a")
+  })
+
   it("atomically rejects duplicate paths in a replacement batch", () => {
     const { db, routes } = store()
     try {

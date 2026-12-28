@@ -154,6 +154,7 @@ export interface DesignGoalRunnerDependencies {
 
 export class DesignGoalRunner {
   private readonly goals: DesignGoalManager
+  private readonly controlLocks = new Map<string, Promise<void>>()
 
   constructor(private readonly deps: DesignGoalRunnerDependencies) {
     this.goals = deps.goals ?? new DesignGoalManager()
@@ -172,6 +173,20 @@ export class DesignGoalRunner {
   }
 
   async control(sessionId: string, message: string, options?: { modelId?: string }): Promise<DesignGoalControlResult> {
+    const previous = this.controlLocks.get(sessionId) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => { release = resolve })
+    this.controlLocks.set(sessionId, current)
+    await previous
+    try {
+      return await this.controlUnlocked(sessionId, message, options)
+    } finally {
+      release()
+      if (this.controlLocks.get(sessionId) === current) this.controlLocks.delete(sessionId)
+    }
+  }
+
+  private async controlUnlocked(sessionId: string, message: string, options?: { modelId?: string }): Promise<DesignGoalControlResult> {
     const command = parseDesignGoalSlashCommand(message)
     let snapshot = this.deps.getSession(sessionId)
     if (command.type === "none")
@@ -187,6 +202,7 @@ export class DesignGoalRunner {
     if (command.type === "clear") {
       if (snapshot.activeRunId) {
         this.deps.manager.stop(sessionId)
+        await this.deps.manager.waitForCanvas?.(sessionId)
         snapshot = this.deps.getSession(sessionId)
       }
       this.goals.clear(sessionId)
@@ -195,6 +211,7 @@ export class DesignGoalRunner {
     if (command.type === "pause") {
       if (snapshot.activeRunId) {
         this.deps.manager.stop(sessionId)
+        await this.deps.manager.waitForCanvas?.(sessionId)
         snapshot = this.deps.getSession(sessionId)
       }
       const paused = this.goals.pause(sessionId, "user-paused", snapshot)
@@ -280,10 +297,11 @@ export class DesignGoalRunner {
       this.goals.pause(sessionId, reason, before)
       return before
     }
-    const isNewDesign = !before.state.canvas &&
+    const isVectorDesign = before.state.canvas || before.state.outputMode === "vector"
+    const isNewDesign = !isVectorDesign &&
       !before.state.html.trim() &&
       !before.state.draftPreview?.html?.trim()
-    const prompt = before.state.canvas
+    const prompt = isVectorDesign
       ? buildCanvasGoalPrompt(instruction, latest, continuation)
       : buildDesignGoalPrompt(instruction, latest, { continuation, isNewDesign })
     const requestId = randomUUID()
@@ -291,11 +309,11 @@ export class DesignGoalRunner {
     const request: DesignRunRequest = {
       requestId,
       designSessionId: sessionId,
-      kind: before.state.canvas ? "canvas" : "agent",
+      kind: isVectorDesign ? "canvas" : "agent",
       intent: isNewDesign ? undefined : "modify",
       prompt,
       modelId: before.state.selectedModelId ?? latest.modelId ?? undefined,
-      isIteration: Boolean(before.state.html.trim() || before.state.draftPreview?.html?.trim() || before.state.canvas),
+      isIteration: Boolean(before.state.html.trim() || before.state.draftPreview?.html?.trim() || isVectorDesign),
       firstTurn: isNewDesign,
       ...(continuation
         ? { clearComposerOnStart: false }
@@ -332,6 +350,7 @@ export class DesignGoalRunner {
     let completed: DesignSessionSnapshot
     try {
       completed = await this.deps.manager.waitForRunCompletion(sessionId, runId, signal)
+      await this.deps.manager.waitForCanvas?.(sessionId)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const reason = signal?.aborted ? "cancelled" : `Design Goal run failed: ${message}`
@@ -348,7 +367,8 @@ export class DesignGoalRunner {
       completed.state.pendingUserInput ||
       completed.state.pendingUserInputs?.length ||
       completed.state.brief?.status === "pending" ||
-      ["asking", "questions_ready"].includes(completed.state.generationState)
+      (["asking", "questions_ready"].includes(completed.state.generationState) &&
+        (completed.state.questions?.length ?? 0) > 0)
     ) {
       this.goals.pause(sessionId, "needs_user_input: design clarification is required", completed)
       return completed

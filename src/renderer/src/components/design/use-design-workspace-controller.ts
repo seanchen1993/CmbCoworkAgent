@@ -48,6 +48,42 @@ const navigationHistory: DesignTarget[] = []
 let navigationHistoryIndex = -1
 let replayingHistory = false
 
+export function sanitizeDesignNavigationTarget(
+  target: DesignTarget,
+  sessions: ReadonlyArray<SessionMeta>,
+  groups: ReadonlyArray<{ id: string }>
+): DesignTarget | null {
+  if (target.kind === "draft") return target
+  if (target.kind === "group")
+    return groups.some((group) => group.id === target.id) ? target : null
+  const meta = sessions.find((item) => item.id === target.id)
+  if (!meta) return null
+  const groupId = meta.groupId ?? null
+  return target.groupId === groupId ? target : { ...target, groupId }
+}
+
+function sanitizeNavigationTarget(target: DesignTarget): DesignTarget | null {
+  const client = getDesignSessionClient()
+  return sanitizeDesignNavigationTarget(target, client.list(), client.listGroups())
+}
+
+function pruneNavigationHistory() {
+  const previousIndex = navigationHistoryIndex
+  const retained: DesignTarget[] = []
+  let retainedIndex = -1
+  navigationHistory.forEach((target, index) => {
+    const live = sanitizeNavigationTarget(target)
+    if (!live) return
+    if (index === previousIndex) retainedIndex = retained.length
+    retained.push(live)
+  })
+  navigationHistory.splice(0, navigationHistory.length, ...retained)
+  navigationHistoryIndex = retainedIndex >= 0
+    ? retainedIndex
+    : Math.min(previousIndex, navigationHistory.length - 1)
+  syncHistoryState()
+}
+
 function syncHistoryState() {
   controller.setState({
     canGoBack: navigationHistoryIndex > 0,
@@ -109,26 +145,38 @@ export const useDesignWorkspaceController = create<Workspace>((set, get) => ({
     set({ conversationOpen: open })
   },
   async goBack() {
+    pruneNavigationHistory()
     if (navigationHistoryIndex <= 0) return false
     const nextIndex = navigationHistoryIndex - 1
     const target = navigationHistory[nextIndex]
     return guardDesignNavigation(() => {
+      const live = sanitizeNavigationTarget(target)
+      if (!live) {
+        pruneNavigationHistory()
+        return
+      }
       replayingHistory = true
       navigationHistoryIndex = nextIndex
-      show(target)
+      show(live)
       replayingHistory = false
       syncHistoryState()
     })
   },
   async goForward() {
+    pruneNavigationHistory()
     if (navigationHistoryIndex < 0 || navigationHistoryIndex >= navigationHistory.length - 1)
       return false
     const nextIndex = navigationHistoryIndex + 1
     const target = navigationHistory[nextIndex]
     return guardDesignNavigation(() => {
+      const live = sanitizeNavigationTarget(target)
+      if (!live) {
+        pruneNavigationHistory()
+        return
+      }
       replayingHistory = true
       navigationHistoryIndex = nextIndex
-      show(target)
+      show(live)
       replayingHistory = false
       syncHistoryState()
     })
@@ -300,6 +348,7 @@ export function reassignDraft(draft: DesignDraftState, id: string | null) {
 }
 
 export function reconcileDesignTarget(index: SessionMeta[], explicit: boolean) {
+  pruneNavigationHistory()
   const { target } = controller.getState()
   const groups = getDesignSessionClient().listGroups()
   const exists = (id: string | null) => groups.some((item) => item.id === id)

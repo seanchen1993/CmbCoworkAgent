@@ -53,7 +53,7 @@ function designFontRequests(document: DesignDocument): WebFontFaceRequest[] {
 }
 
 function fontFaceStylesheet(assets: readonly WebFontFaceAsset[]): string {
-  return assets.map((asset) => `@font-face{font-family:${JSON.stringify(asset.family)};src:url(${JSON.stringify(asset.path)}) format(${JSON.stringify(asset.format)});font-weight:${asset.weight};font-style:${asset.style};font-display:swap}`).join("")
+  return assets.map((asset) => `@font-face{font-family:${JSON.stringify(asset.family)};src:url(${JSON.stringify(asset.path)}) format(${JSON.stringify(asset.format)});font-weight:${asset.weight};font-style:${asset.style === "Regular" ? "normal" : asset.style === "Italic" ? "italic" : asset.style};font-display:swap}`).join("")
 }
 
 export async function resolveOfflineWebFonts(document: DesignDocument): Promise<{
@@ -73,7 +73,8 @@ export async function resolveOfflineWebFonts(document: DesignDocument): Promise<
     }
     let bytes = result?.bytes ? Uint8Array.from(result.bytes) : undefined
     let family = result?.family ?? request.family
-    const style = result?.style ?? request.style ?? "normal"
+    const rawStyle = result?.style ?? request.style ?? "normal"
+    const style = rawStyle === "Regular" || rawStyle === "normal" ? "normal" : rawStyle === "Italic" || rawStyle === "italic" ? "italic" : rawStyle
     if (!bytes) {
       try {
         const loaded = await loadOfflineFace(request.family, fontStyle(request))

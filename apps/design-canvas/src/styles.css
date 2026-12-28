@@ -766,7 +766,17 @@ body,
 .pixso-toolbar-more { display: none; position: relative; flex: 0 0 auto; }
 .pixso-toolbar-more > summary { list-style: none; cursor: pointer; }
 .pixso-toolbar-more > summary::-webkit-details-marker { display: none; }
-.pixso-toolbar-more-menu { top: calc(100% + 6px); right: 0; left: auto; }
+.pixso-toolbar-more-menu { position: absolute; top: calc(100% + 6px); right: 0; left: auto; max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; }
+
+.canvas-input-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(0 0 0 / 28%); }
+.canvas-input-dialog { display: grid; gap: 12px; width: min(360px, 100%); padding: 16px; border: 1px solid var(--design-ui-border, var(--border)); border-radius: 10px; background: var(--design-ui-elevated, var(--background-elevated)); box-shadow: 0 18px 48px rgb(0 0 0 / 24%); }
+.canvas-input-dialog h3 { margin: 0; }
+.canvas-input-dialog label { display: grid; gap: 5px; font-size: 12px; }
+.canvas-input-dialog input { min-height: 30px; padding: 5px 8px; border: 1px solid var(--design-ui-input-border, var(--border)); border-radius: 6px; background: var(--background); color: var(--foreground); }
+.canvas-input-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.canvas-input-dialog-actions button { min-width: 64px; min-height: 30px; }
+.canvas-input-dialog-actions .primary { background: var(--primary); color: var(--primary-foreground); }
+.canvas-input-dialog-error { margin: 0; color: var(--status-error); }
 [data-canvas-theme="dark"] .pixso-toolbar-menu {
   border-color: rgb(255 255 255 / 10%);
   background: var(--design-ui-elevated, #252a33);

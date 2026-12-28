@@ -92,7 +92,9 @@ function captureDesignFileJobAdapter(scope: DesignScope, _event: IpcMainInvokeEv
       const parsed = await getFileAttachmentParserClient().parse({
         // The parser transfers source.bytes to its worker. Keep the original bytes for attachment storage.
         kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText,
-        ...(scope.kind === "design" ? { allowHtmlSource: true as const } : {})
+        ...(scope.kind === "design" || scope.kind === "design-draft"
+          ? { allowHtmlSource: true as const }
+          : {})
       }, maxLength || 1, "design-file-job:" + randomUUID(), true, signal, onPreview)
       assertCurrent()
       const fitted = textLimitWithImages && parsed.embeddedImageCount

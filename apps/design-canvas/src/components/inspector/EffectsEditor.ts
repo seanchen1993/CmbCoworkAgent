@@ -40,6 +40,10 @@ export function updateEffectAt(effects: readonly Effect[], index: number, patch:
   return effects.map((effect, current) => current === index ? { ...effect, ...patch, offset: patch.offset ? { ...patch.offset } : effect.offset, color: patch.color ? { ...patch.color } : effect.color } : { ...effect })
 }
 
+export function replaceEffectAt(effects: readonly Effect[], index: number, next: Effect): Effect[] {
+  return effects.map((effect, current) => current === index ? next : { ...effect })
+}
+
 export const EffectsEditor = defineComponent({
   props: {
     adapter: { type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>, required: true },
@@ -68,7 +72,7 @@ export const EffectsEditor = defineComponent({
           const shadow = type === "DROP_SHADOW" || type === "INNER_SHADOW"
           return h("div", { class: "effect-row", key: `${props.node.id}-${index}` }, [
             h("button", { type: "button", class: "paint-layer-icon", title: effect.visible ? "隐藏效果" : "显示效果", "aria-label": effect.visible ? "隐藏效果" : "显示效果", disabled: blocked, onClick: () => editAt(index, { visible: !effect.visible }, "切换效果可见性") }, h(CanvasIcon, { name: effect.visible ? "eye" : "eyeOff", size: 14 })),
-            h("select", { value: type, disabled: blocked, "aria-label": "效果类型", onChange: (event: Event) => commit(updateEffectAt(effects, index, switchEffectType(effect, (event.target as HTMLSelectElement).value as InspectorEffectType)), "切换效果类型") }, effectTypeOptions.map((value) => h("option", { value }, labels[value]))),
+            h("select", { value: type, disabled: blocked, "aria-label": "效果类型", onChange: (event: Event) => commit(replaceEffectAt(effects, index, switchEffectType(effect, (event.target as HTMLSelectElement).value as InspectorEffectType)), "切换效果类型") }, effectTypeOptions.map((value) => h("option", { value }, labels[value]))),
             h("button", { type: "button", class: "paint-layer-icon", title: expanded.value === index ? "收起设置" : "展开设置", "aria-label": expanded.value === index ? "收起设置" : "展开设置", onClick: () => { expanded.value = expanded.value === index ? null : index } }, h(CanvasIcon, { name: expanded.value === index ? "chevronDown" : "chevronRight", size: 13 })),
             h("button", { type: "button", class: "paint-layer-icon", title: "移除效果", "aria-label": "移除效果", disabled: blocked, onClick: () => commit(effects.filter((_, current) => current !== index), "移除效果") }, h(CanvasIcon, { name: "minus", size: 14 })),
             expanded.value === index ? h("div", { class: "effect-settings" }, [

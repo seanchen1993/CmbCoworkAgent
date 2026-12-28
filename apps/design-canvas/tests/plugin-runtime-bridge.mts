@@ -85,9 +85,23 @@ try {
     rect.setPluginRelaunchData("open");
     pixso.currentPage.selection = [rect];
     if (pixso.currentPage.selection.length !== 1) throw new Error("selection bridge failed");
+    if (pixso.currentPage.findAll((node) => node.type === "RECTANGLE").length < 1) throw new Error("findAll callback failed");
+    if (!pixso.currentPage.findOne((node) => node.type === "RECTANGLE")) throw new Error("findOne callback failed");
     pixso.ui.onmessage = async (message) => {
+      if (message?.type === "write-turn") {
+        const callbackRect = pixso.createRectangle();
+        callbackRect.setPluginData("callback", "created");
+        callbackRect.setRelaunchData("callback-open");
+        pixso.ui.postMessage({ type: "callback-created", id: callbackRect.id });
+        return;
+      }
+      if (message?.type === "read-only") {
+        pixso.currentPage.findAll((node) => node.type === "RECTANGLE");
+        return;
+      }
       await pixso.clientStorage.setAsync("k", "v");
-      pixso.ui.postMessage({ echo: message });
+      await pixso.clientStorage.setAsync("object", { nested: true });
+      pixso.ui.postMessage({ echo: message, object: await pixso.clientStorage.getAsync("object") });
     };
   `)
   const runtimeNodeId = [...editor.state.selectedIds][0]
@@ -95,8 +109,21 @@ try {
   assert.equal(editor.graph.getNode(runtimeNodeId)?.pluginData?.some((item) => item.key === "runtime" && item.value === "yes"), true)
   assert.equal(editor.graph.getNode(runtimeNodeId)?.pluginData?.some((item) => item.key === "__cmb_plugin_relaunch__" && item.value === "open"), true)
   await quick.dispatchUiMessage({ type: "roundtrip" })
-  assert.deepEqual(uiReply, { echo: { type: "roundtrip" } })
+  assert.deepEqual(uiReply, { echo: { type: "roundtrip" }, object: { nested: true } })
   assert.equal(storage.get("k"), "v")
+  await quick.dispatchUiMessage({ type: "write-turn" })
+  const callbackNodeId = (uiReply as { id?: string }).id
+  assert.ok(callbackNodeId)
+  assert.equal(editor.graph.getNode(callbackNodeId!)?.pluginData?.some((item) => item.key === "callback"), true)
+  assert.equal(editor.graph.getNode(callbackNodeId!)?.pluginData?.some((item) => item.key === "__cmb_plugin_relaunch__"), true)
+  editor.undoAction()
+  assert.equal(editor.graph.getNode(callbackNodeId!), undefined)
+  adapter.ui.readOnly = true
+  await quick.dispatchUiMessage({ type: "read-only" })
+  adapter.ui.saving = true
+  await quick.dispatchUiMessage({ type: "read-only" })
+  adapter.ui.saving = false
+  adapter.ui.readOnly = false
   await quick.evaluate(`try { pixso.currentPage.selection[0].setSharedPluginData("open-pencil", "blocked", "x") } catch (error) { pixso.ui.postMessage({ reserved: String(error) }) }`)
   assert.match(String((uiReply as { reserved?: unknown })?.reserved), /RESERVED_PLUGIN_ID/)
   editor.undoAction()

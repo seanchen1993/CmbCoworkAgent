@@ -130,19 +130,14 @@ export class DesignGroupRouteStore {
         routePath: normalizeDesignGroupRoutePath(route.routePath)
       }))
       const seen = new Set<string>()
+      const seenSessions = new Set<string>()
       for (const route of normalized) {
         if (seen.has(route.routePath)) throw new Error(`批次内路由重复：${route.routePath}`)
+        if (seenSessions.has(route.sessionId)) throw new Error(`批次内会话重复：${route.sessionId}`)
         seen.add(route.routePath)
+        seenSessions.add(route.sessionId)
       }
-      if (normalized.length) {
-        const placeholders = normalized.map(() => "?").join(",")
-        this.db.run(
-          `DELETE FROM design_group_routes WHERE group_id=? AND session_id NOT IN (${placeholders})`,
-          [groupId, ...normalized.map((route) => route.sessionId)]
-        )
-      } else {
-        this.db.run("DELETE FROM design_group_routes WHERE group_id=?", [groupId])
-      }
+      this.db.run("DELETE FROM design_group_routes WHERE group_id=?", [groupId])
       const result = normalized.map((route) => this.registerInTransaction({ groupId, ...route }))
       return result
   

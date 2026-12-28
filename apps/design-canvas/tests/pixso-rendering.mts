@@ -12,7 +12,7 @@ import {
   pixsoSortAndChevron
 } from "../../../tests/support/pixso-fixture"
 import { restorePixsoScene } from "../src/pixso-scene-engine"
-import { exportSceneJson, loadSceneJson } from "../src/scene-json"
+import { exportSceneBundle, loadSceneJson } from "../src/scene-json"
 
 const require = createRequire(import.meta.url)
 const font = await readFile(require.resolve("@fontsource/inter/files/inter-latin-400-normal.woff2"))
@@ -234,7 +234,8 @@ const adjusted = restore(imageInputs, {
   opaque: Uint8Array.from(await makeImage(1)),
   translucent: Uint8Array.from(await makeImage(0.5))
 })
-const reopened = loadSceneJson(exportSceneJson(adjusted.graph, adjusted.page.id, 0))
+const bundle = exportSceneBundle(adjusted.graph, adjusted.page.id, 0)
+const reopened = loadSceneJson(bundle.json, new Map(Object.entries(bundle.images)))
 const adjustedScene = {
   ...adjusted,
   graph: reopened.graph,

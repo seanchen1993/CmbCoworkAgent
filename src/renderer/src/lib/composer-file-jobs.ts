@@ -305,6 +305,19 @@ export class ComposerFileJobs {
     this.inputs.delete(id)
     this.update(this.rows.filter(row => row.id !== id))
   }
+  discard = (id: string) => {
+    if (this.transfers.has(id)) return
+    const row = this.rows.find((item) => item.id === id)
+    if (!row) return
+    this.options().retract(id, row.attempt)
+    if (row.receiptToken)
+      void window.api.file.cancelJob({ token: row.receiptToken, attachmentId: id, attempt: row.attempt }).catch(() => undefined)
+    this.release(id)
+    const input = this.inputs.get(id)
+    if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    this.inputs.delete(id)
+    this.update(this.rows.filter((item) => item.id !== id))
+  }
   retry = async (id: string) => {
     if (this.rows.some(row => row.id === id && row.receiptToken)) return this.recoverHandoffs()
     const input = this.inputs.get(id)
@@ -541,7 +554,7 @@ export function useComposerFileJobs(options: JobOptions) {
   useLayoutEffect(() => { if (!options.deferRecovery) void controller.recoverHandoffs() }, [controller, options.deferRecovery])
   const rows = useSyncExternalStore(controller.subscribe, controller.snapshot, controller.snapshot)
   return { controller, rows, blocked: controller.hasUnresolved(), hasUnresolved: controller.hasUnresolved,
-    add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, reselect: controller.reselect }
+    add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, discard: controller.discard, reselect: controller.reselect }
 }
 
 export function readComposerPaste(data: DataTransfer, trusted: boolean) {

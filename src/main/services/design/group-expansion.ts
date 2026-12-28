@@ -25,12 +25,18 @@ type Manager = {
   remove(id: string, canvasWorkspace?: string, htmlWorkspace?: string): void
   deleteEmptyGroup(id: string): void
   setSessionGroup?(id: string, groupId: string | null, expectedGroupId?: string | null): unknown
-  getSummary?(id: string): { meta: DesignGroupMeta }
+  getGroup?(id: string): DesignGroupMeta | null
 }
 
 type Store = {
   getSessionRoute(sessionId: string): DesignGroupRoute | null
   listGroupRoutes(groupId: string): DesignGroupRoute[]
+  updateSessionRoute(input: {
+    sessionId: string
+    routePath: string
+    pageRole?: DesignPageRole
+  }): DesignGroupRoute
+  removeSessionRoute?(sessionId: string): void
 }
 
 type Workspaces = {
@@ -72,7 +78,11 @@ function artifactMetadata(id: string, title: string, artifactPackage: unknown) {
 }
 
 export class DesignGroupExpansionService {
-  constructor(private readonly deps: DesignGroupExpansionDependencies) {}
+  private readonly deps: DesignGroupExpansionDependencies
+
+  constructor(deps: DesignGroupExpansionDependencies) {
+    this.deps = deps
+  }
 
   expand(request: DesignSessionExpandToGroupRequest): DesignSessionExpandToGroupResult {
     if (!Array.isArray(request.pages) || request.pages.length < 1 || request.pages.length > 12)
@@ -106,9 +116,11 @@ export class DesignGroupExpansionService {
       routePaths.add(page.routePath)
     }
     let group: { id: string } | DesignGroupMeta | undefined = groupId
-      ? this.deps.manager.getSummary?.(request.sessionId)?.meta ?? { id: groupId }
+      ? this.deps.manager.getGroup?.(groupId) ?? undefined
       : undefined
+    if (groupId && !group) throw new Error("设计分组不存在")
     let promoted = false
+    let primaryRouteCreated = false
     const created: Array<{ id: string; workspace: string }> = []
     try {
       if (!group) {
@@ -123,6 +135,14 @@ export class DesignGroupExpansionService {
           }
         })
         promoted = true
+      }
+      if (!promoted && !existingRoute) {
+        this.deps.store.updateSessionRoute({
+          sessionId: request.sessionId,
+          routePath: primaryRoutePath,
+          pageRole: "screen"
+        })
+        primaryRouteCreated = true
       }
       const primaryRegistered = this.deps.store.getSessionRoute(request.sessionId)
       if (!primaryRegistered)
@@ -173,6 +193,9 @@ export class DesignGroupExpansionService {
           this.deps.manager.setSessionGroup?.(request.sessionId, null, group.id)
         } catch { /* route/session rollback is handled by the store transaction */ }
         try { this.deps.manager.deleteEmptyGroup(group.id) } catch { /* best effort */ }
+      }
+      if (primaryRouteCreated) {
+        try { this.deps.store.removeSessionRoute?.(request.sessionId) } catch { /* best effort */ }
       }
       throw error
     }

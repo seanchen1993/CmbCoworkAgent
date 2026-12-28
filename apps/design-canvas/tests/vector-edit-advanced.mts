@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { reverseVectorNetwork, setSelectedVertexMirroring, setVectorPathClosed, updateVectorRegionFill } from "../src/components/VectorEditPanel"
+import { clearVertexHandles, reverseVectorNetwork, setSelectedVertexMirroring, setVectorPathClosed, updateVectorRegionFill } from "../src/components/VectorEditPanel"
 import { canConvertTextToOutline, outlineConversionPatch } from "../src/components/TextOutlineCommand"
 import { hexToColor } from "../src/components/inspector/inspector-format"
 
@@ -18,6 +18,9 @@ const closed = setVectorPathClosed(network, true)
 assert.equal(closed.segments.length, 3)
 assert.equal(setVectorPathClosed(closed, false).segments.length, 2)
 assert.equal(setSelectedVertexMirroring(network, [0, 2], "ANGLE_AND_LENGTH").vertices[2].handleMirroring, "ANGLE_AND_LENGTH")
+const cleared: number[] = []
+clearVertexHandles([0, 2, 4], (index) => cleared.push(index))
+assert.deepEqual(cleared, [0, 2, 4])
 const filled = updateVectorRegionFill(network, 0, [{ type: "SOLID", color: { r: 1, g: 0, b: 0, a: 1 }, opacity: 1, visible: true }])
 assert.equal(filled.regions[0].fills?.[0].color.r, 1)
 assert.equal(hexToColor("#3366ff")?.b, 1)

@@ -54,6 +54,19 @@ export class CanvasPluginRuntimeBridge {
 
   runPluginTurn<T>(pluginId: string, permissions: readonly CanvasPluginPermission[], turn: () => T): T {
     this.assertTurnAccess(permissions)
+    return this.runRecordedPluginTurn(pluginId, turn)
+  }
+
+  /**
+   * Callback turns may only read the document, or they may write several times.  Do not reject
+   * the turn up front when the canvas is read-only or busy.  Individual writes still go through
+   * assertAccess, while recordEdit keeps every successful write in this callback atomic.
+   */
+  runPluginCallbackTurn<T>(pluginId: string, turn: () => T): T {
+    return this.runRecordedPluginTurn(pluginId, turn)
+  }
+
+  private runRecordedPluginTurn<T>(pluginId: string, turn: () => T): T {
     this.transactionDepth++
     try {
       return this.adapter.editor.recordEdit({ label: `插件 ${pluginId}`, ownStep: true, restoresSelection: true }, turn)
@@ -68,7 +81,7 @@ export class CanvasPluginRuntimeBridge {
   }
 
   async execute(request: PluginRequest): Promise<unknown> {
-    return this.executeSync(request)
+    return await this.executeSync(request)
   }
 
   executeSync(request: PluginRequest): unknown {
@@ -83,6 +96,8 @@ export class CanvasPluginRuntimeBridge {
       viewport: this.viewportHost(),
       renderer: () => this.adapter.editor.renderer ?? null
     })
+    const currentPage = figma.getNodeById(this.adapter.editor.state.currentPageId)
+    if (currentPage) figma.currentPage = currentPage
     const values = request.values ?? []
     const target = this.resolveTarget(figma, request.path)
     if (!target) throw new Error("STALE_HANDLE")
@@ -121,6 +136,7 @@ export class CanvasPluginRuntimeBridge {
       ? this.adapter.editor.recordEdit({ label: `插件 ${request.pluginId}`, ownStep: true, restoresSelection: true }, invoke)
       : invoke()
     if (writeMethods.has(method)) this.revision++
+    if (result instanceof Promise) return result.then((value) => this.encodeResult(value))
     return result === undefined ? null : result
   }
 

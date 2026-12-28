@@ -25,13 +25,20 @@ const READ_ONLY_PATTERNS = [
   /\b(?:do not|don't|dont|never)\s+(?:modify|change|edit|update)\b/i
 ] as const
 
-function hasEditImperativeAfterProhibition(text: string): boolean {
-  return NO_EDIT_PROHIBITION_PATTERNS.some((pattern) => {
-    const match = pattern.exec(text)
-    if (!match || match.index === undefined) return false
-    const tail = text.slice(match.index + match[0].length)
-    return POSITIVE_EDIT_PATTERNS.some((editPattern) => editPattern.test(tail))
-  })
+function stripEditProhibitions(text: string): string {
+  let result = text
+  for (const pattern of NO_EDIT_PROHIBITION_PATTERNS) {
+    const match = pattern.exec(result)
+    if (match && match.index !== undefined) {
+      result = result.slice(0, match.index) + " ".repeat(match[0].length) + result.slice(match.index + match[0].length)
+    }
+  }
+  return result
+}
+
+function hasEditImperativeOutsideProhibition(text: string): boolean {
+  const sanitized = stripEditProhibitions(text)
+  return POSITIVE_EDIT_PATTERNS.some((editPattern) => editPattern.test(sanitized))
 }
 
 export function isDesignContinuationEdit(prompt: string): boolean {
@@ -51,7 +58,9 @@ export function classifyDesignConversationIntent(prompt: string): DesignConversa
   if (!text) return "ambiguous"
   if (isDesignContinuationEdit(text)) return "modify"
   const hasNoEditProhibition = NO_EDIT_PROHIBITION_PATTERNS.some((pattern) => pattern.test(text))
-  if (hasNoEditProhibition) return hasEditImperativeAfterProhibition(text) ? "modify" : "read_only"
+  if (hasNoEditProhibition)
+    return hasEditImperativeOutsideProhibition(text) ? "modify" : "read_only"
+  if (hasEditImperativeOutsideProhibition(text)) return "modify"
   if (READ_ONLY_PATTERNS.some((pattern) => pattern.test(text))) return "read_only"
   if (POSITIVE_EDIT_PATTERNS.some((pattern) => pattern.test(text))) return "modify"
   if (

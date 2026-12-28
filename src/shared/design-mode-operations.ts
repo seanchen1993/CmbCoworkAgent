@@ -170,8 +170,10 @@ export function aggregateDesignOperations(events: DesignEventFact[], range: { fr
         break
       }
       case DESIGN_EVENTS.runStarted:
-        if (count(event, "runs", event.properties.dedupeKey || `run:${id}:${event.properties.runId || "unknown"}:${event.eventName}`))
-          sessions.get(id)!.runs++
+        if (count(event, "runs", event.properties.dedupeKey || `run:${id}:${event.properties.runId || "unknown"}:${event.eventName}`)) {
+          const row = sessions.get(id)
+          if (row) row.runs++
+        }
         break
       case DESIGN_EVENTS.runCompleted: count(event, "completedRuns", event.properties.dedupeKey || `run:${id}:${event.properties.runId || "unknown"}:${event.eventName}`); break
       case DESIGN_EVENTS.runFailed: count(event, "failedRuns", event.properties.dedupeKey || `run:${id}:${event.properties.runId || "unknown"}:${event.eventName}`); break
@@ -190,8 +192,10 @@ export function aggregateDesignOperations(events: DesignEventFact[], range: { fr
         break
       }
       case DESIGN_EVENTS.artifactCommitted:
-        if (count(event, "artifacts", event.properties.dedupeKey || `artifact:${id}:${event.properties.artifactRevision ?? "unknown"}`))
-          sessions.get(id)!.artifacts++
+        if (count(event, "artifacts", event.properties.dedupeKey || `artifact:${id}:${event.properties.artifactRevision ?? "unknown"}`)) {
+          const row = sessions.get(id)
+          if (row) row.artifacts++
+        }
         break
     }
   }

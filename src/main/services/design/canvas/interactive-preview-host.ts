@@ -11,6 +11,8 @@ import { CanvasFontCatalog } from "./font-catalog"
 import { installCanvasEditorProtocol } from "./editor-protocol"
 import { abortableCapture } from "../page-capture"
 
+const sharedCanvasFontCatalog = new CanvasFontCatalog()
+
 export function isInteractivePreviewNavigationAllowed(targetUrl: string, internalUrl: string): boolean {
   return targetUrl === internalUrl
 }
@@ -24,7 +26,7 @@ export async function runInteractivePreview(
   const epoch = randomUUID()
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)])
   const protocol = installCanvasEditorProtocol(options.resourcesDir, "canvas-preview-" + epoch, true)
-  const fonts = new CanvasFontCatalog()
+  const fonts = sharedCanvasFontCatalog
   const window = new BrowserWindow({
     show: false,
     webPreferences: {
@@ -99,6 +101,7 @@ export async function runInteractivePreview(
   ipcMain.on(CANVAS_PREVIEW.result, result)
   ipcMain.handle(fontChannel, fontHandler)
   try {
+    await fonts.ready()
     void contents.loadURL(url).catch((error) => rejectPending(error instanceof Error ? error : new Error(String(error))))
     const artifact = await abortableCapture(pending.promise, deadline)
     if (protocol.attemptedExternalUrls.length) throw new Error("交互预览编译器尝试访问外部资源")

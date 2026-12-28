@@ -138,6 +138,21 @@ describe("background design conversations", () => {
     await vi.advanceTimersByTimeAsync(100)
   })
 
+  it("records answer-only patch fallbacks in the read-only transcript", async () => {
+    const h = harness()
+    h.create()
+    h.manager.patch("ds_a", { html: "<p>current</p>", artifactRevision: 1, artifactPath: "/workspace/index.html" })
+    h.manager.start({
+      designSessionId: "ds_a", requestId: "patch-answer", kind: "patch", prompt: "页面说明",
+      patch: { artifactRevision: 1, targets: [], variationId: null }
+    })
+    await Promise.resolve()
+    const patchRun = h.emitters.get("patch-answer")!
+    patchRun({ type: "done", answer: "当前页面说明", answerOnly: true })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.readOnlyTurns?.at(-1)?.answer).toBe("当前页面说明")
+  })
+
   it("persists and clears a design-bound external user input request", async () => {
     const h = harness()
     h.create()
@@ -1333,6 +1348,36 @@ describe("background design conversations", () => {
     h.finishes.get("questions")!()
   })
 
+  it("treats a Stage 2 gate pause as quiescent and omits terminal failure telemetry", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.create()
+    const emit = await h.start("ds_a", "gate-pause")
+    emit({ type: "error", errorCode: "design-gate-pending", preserveGate: true, error: "请选择页面" })
+    const snapshot = h.manager.get("ds_a")
+    expect(snapshot.activeRunId).toBeNull()
+    expect(snapshot.state.generationState).toBe("questions_ready")
+    expect(snapshot.state.messages.at(-1)).toMatchObject({ errorCode: "design-gate-pending", content: "请选择页面" })
+    expect(telemetry.runFinished).not.toHaveBeenCalled()
+    expect(telemetry.artifactCommitted).not.toHaveBeenCalled()
+  })
+
+  it("reports a normal questionnaire completion as completed", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.create()
+    const emit = await h.start("ds_a", "normal-questions", "questions")
+    emit({ type: "done", questions: [{ id: "scope", type: "text", label: "范围" }] })
+    expect(telemetry.runFinished).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }))
+    expect(telemetry.runFinished).not.toHaveBeenCalledWith(expect.objectContaining({ status: "interrupted" }))
+  })
+
   it("supplements confirmed requirements before a page exists and ignores cancelled question events", async () => {
     const h = harness()
     h.create()
@@ -1939,6 +1984,20 @@ describe("managed canvas runs", () => {
     await h.manager.waitForCanvas(h.id)
   })
 
+  it("keeps the atomic Goal turn marker on vector canvas runs", async () => {
+    const h = canvasHarness()
+    const goalTurn = {
+      goalId: "goal", activeWindowId: "window", turn: 1,
+      baselineArtifactRevision: 0, baselineTweakRevision: 0, baselineCanvasRevision: 0,
+      hiddenContinuation: false
+    } as const
+    const first = await h.start("goal-canvas", { goalTurn })
+    expect(h.store.latestRequest(h.id)?.goalTurn).toEqual(goalTurn)
+    first.emit({ type: "error", error: "fixture" })
+    h.finishes.get("goal-canvas")?.()
+    await h.manager.waitForCanvas(h.id)
+  })
+
   it("persists native view and layout plans across a partial retry", async () => {
     const h = canvasHarness()
     const first = await h.start("view-plan")
@@ -1988,7 +2047,10 @@ describe("managed canvas runs", () => {
   it("upgrades a legacy document-only request on retry and keeps its normalized copy on subsequent runs", async () => {
     const h = canvasHarness()
     const { emit } = await h.start("legacy-source", {
-      canvasReferences: { documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }] }
+      canvasReferences: {
+        documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }],
+        images: [{ base64: "image-bytes", mimeType: "image/webp" }]
+      }
     })
     emit({ type: "error", error: "fixture" })
     h.finishes.get("legacy-source")?.()
@@ -2003,7 +2065,10 @@ describe("managed canvas runs", () => {
     expect(h.store.latestRequest(h.id)).toMatchObject({ canvasDocuments: [
       { documentId: "legacy-doc", filename: "需求.docx", text: "同一正文", truncated: true }
     ] })
-    expect(h.store.latestRequest(h.id)?.canvasReferences).toBeUndefined()
+    expect(h.store.latestRequest(h.id)?.canvasReferences).toMatchObject({
+      documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }],
+      images: [{ base64: "image-bytes", mimeType: "image/webp" }]
+    })
     h.emitters.get("legacy-upgrade")?.({ type: "error", error: "fixture" })
     h.finishes.get("legacy-upgrade")?.()
     await h.manager.waitForCanvas(h.id)
@@ -2030,6 +2095,24 @@ describe("managed canvas runs", () => {
     expect(h.store.pendingProjections()).toEqual([])
     expect(h.deps.finalize).not.toHaveBeenCalled()
     expect(h.deps.recoverDraft).not.toHaveBeenCalled()
+  })
+
+  it("uses canvas revisions for artifact telemetry and skips inspection-only runs", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = canvasHarness({ telemetry })
+    const first = await h.start("canvas-inspection")
+    first.emit({ type: "done", canvasSummary: "仅检查" })
+    h.finishes.get("canvas-inspection")?.()
+    await h.manager.waitForCanvas(h.id)
+    expect(telemetry.artifactCommitted).not.toHaveBeenCalled()
+    const second = await h.start("canvas-commit")
+    h.commit(second.runId)
+    second.emit({ type: "done", canvasSummary: "已修改" })
+    expect(telemetry.artifactCommitted).toHaveBeenCalledOnce()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactRevision: 1, artifactKind: "canvas" }))
   })
 
   it("keeps live canvas prose out of the timeline and tracks argument-free parallel calls", async () => {

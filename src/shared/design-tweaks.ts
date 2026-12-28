@@ -1,6 +1,6 @@
-import { insertDesignBodyScript } from "./design-html-mutations"
+import { insertDesignBodyScript } from "./design-html-mutations.ts"
 import { parse, serialize, type DefaultTreeAdapterTypes as Tree } from "parse5"
-import type { DesignTweakSchemaEntry, DesignTweakValue } from "./design-protocol"
+import type { DesignTweakSchemaEntry, DesignTweakValue } from "./design-protocol.ts"
 
 export type TweakValues = Record<string, DesignTweakValue>
 export type DesignTweakBinding =

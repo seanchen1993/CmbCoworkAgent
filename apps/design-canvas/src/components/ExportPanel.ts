@@ -33,7 +33,7 @@ export const ExportPanel = defineComponent({
     const exportNow = async (target: CanvasExportRequest["target"]) => {
       try {
         const nodes = selected()
-        const files = await props.adapter.executeExport({ target, nodeIds: nodes.map((node) => node.id), format: "PNG", scale: 1 })
+        const files = await props.adapter.executeExport({ target, nodeIds: nodes.map((node) => node.id), format: "PNG", respectNodeSettings: true })
         await downloadFiles(files)
       } catch (error) {
         props.adapter.ui.message = error instanceof Error ? error.message : String(error)
@@ -42,8 +42,11 @@ export const ExportPanel = defineComponent({
     return () => {
       void props.adapter.ui.version
       const nodes = selected()
-      if (!nodes.length) return null
       const blocked = props.adapter.ui.readOnly || props.adapter.ui.saving || props.adapter.ui.replacing
+      if (!nodes.length) return h("aside", { class: "editor-drawer export-panel", "aria-label": "导出" }, [
+        h("div", { class: "drawer-heading" }, [h("h2", "导出"), props.onClose ? h("button", { type: "button", onClick: props.onClose }, "×") : null]),
+        h("p", { class: "editor-empty", role: "status" }, "请选择一个图层后再导出")
+      ])
       return h("aside", { class: "editor-drawer export-panel", "aria-label": "导出" }, [
         h("div", { class: "drawer-heading" }, [h("h2", "导出"), props.onClose ? h("button", { type: "button", onClick: props.onClose }, "×") : null]),
         ...nodes.slice(0, 8).map((node) => {

@@ -186,6 +186,8 @@ export interface DesignRunRequest {
   /** Main-process Design attachment references. Renderer never sends image bytes for ordinary attachments. */
   attachmentImageIds?: string[]
   attachments?: FileAttachment[]
+  /** The current turn intentionally sends document text without visual attachment bytes. */
+  omitVisualAttachments?: boolean
   imageDataList?: Array<{ base64: string; mimeType: string }>
   cleanUserMsg?: string
   isIteration?: boolean
@@ -299,6 +301,8 @@ export interface DesignRunEvent {
     fullEdit?: boolean
   }
   answer?: string
+  /** The patch executor returned a response without changing the artifact. */
+  answerOnly?: boolean
   userInput?: UserInputRequest
 }
 export interface DesignSessionSettings {

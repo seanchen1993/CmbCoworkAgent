@@ -129,7 +129,7 @@ const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
 let shutdownDesignCanvas = () => Promise.resolve()
-let disposeCanvasPluginHandlers: () => void = () => undefined
+let disposeCanvasPluginHandlers: () => Promise<void> | void = () => undefined
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -538,6 +538,7 @@ protocol.registerSchemesAsPrivileged(
       privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
     })),
     { scheme: DESIGN_CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+    { scheme: "design-canvas-plugin", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
     { scheme: DESIGN_CANVAS_CAPTURE_SCHEME, privileges: { standard: true, secure: true } }
   ]
 )
@@ -1999,8 +2000,11 @@ if (browserNativeMessagingHostLaunch) {
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
-      shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
-      Promise.resolve().then(() => disposeCanvasPluginHandlers()),
+      (async () => {
+        await disposeCanvasPluginHandlers()
+        await shutdownDesignCanvas()
+        await disposeDesignCanvasEditorHost()
+      })(),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

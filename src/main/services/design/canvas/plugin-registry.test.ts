@@ -99,11 +99,41 @@ describe("CanvasPluginRegistry", () => {
     roots.push(root)
     const store = new CanvasPluginPackageStore(root)
     const registry = new CanvasPluginRegistry(root, store)
-    const plugin = registry.installZip(packageBuffer())
+    const plugin = registry.installZip(packageBuffer(), { grantedPermissions: ["storage", "network"] })
     registry.setStorage(plugin.id, "k", "v")
     registry.revokePermission(plugin.id, "network")
     expect(registry.get(plugin.id)?.grantedPermissions).not.toContain("network")
     registry.uninstall(plugin.id)
     expect(registry.getStorage(plugin.id, "k")).toBe("v")
+  })
+
+  it("routes mixed-case IDs through the case-insensitive key without changing the manifest ID", () => {
+    const root = mkdtempSync(join(tmpdir(), "canvas-plugin-registry-case-"))
+    roots.push(root)
+    const zip = new AdmZip()
+    zip.addFile("manifest.json", Buffer.from(JSON.stringify({
+      id: "Com.Example.Mixed",
+      name: "Mixed",
+      version: "1.0.0",
+      api: "1.0.0",
+      main: "main.js",
+      editorType: ["figma"],
+      permissions: ["storage"]
+    })))
+    zip.addFile("main.js", Buffer.from("module.exports = {}"))
+    const registry = new CanvasPluginRegistry(root, new CanvasPluginPackageStore(root))
+    const plugin = registry.installZip(zip.toBuffer(), { grantedPermissions: ["storage"] })
+    expect(plugin.id).toBe("Com.Example.Mixed")
+    expect(registry.get("com.example.mixed")?.id).toBe("Com.Example.Mixed")
+    registry.setStorage("COM.EXAMPLE.MIXED", "value", { nested: true })
+    expect(registry.getStorage("com.example.mixed", "value")).toEqual({ nested: true })
+  })
+
+  it("rejects partial network wildcards", () => {
+    const root = mkdtempSync(join(tmpdir(), "canvas-plugin-registry-wildcard-"))
+    roots.push(root)
+    const registry = new CanvasPluginRegistry(root, new CanvasPluginPackageStore(root))
+    const plugin = registry.installZip(packageBuffer(), { grantedPermissions: ["network"] })
+    expect(() => registry.setNetworkDomains(plugin.id, ["*.example.com"])).toThrow("NETWORK_BLOCKED")
   })
 })

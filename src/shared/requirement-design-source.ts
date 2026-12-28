@@ -1,5 +1,5 @@
-import type { DesignAssetPreviewTicket, DesignPreviewVariationId } from "./design-package"
-import type { DesignPageRole } from "./design-group-route"
+import type { DesignAssetPreviewTicket, DesignPreviewVariationId } from "./design-package.ts"
+import type { DesignPageRole } from "./design-group-route.ts"
 
 export type DesignGenerationScope = "full" | "delta"
 

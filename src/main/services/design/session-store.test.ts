@@ -65,6 +65,25 @@ describe("durable design storage", () => {
     }
   })
 
+  it("removes durable Design Goal state with its session", () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new DesignSessionStore(db)
+      db.run("CREATE TABLE design_session_goals (design_session_id TEXT PRIMARY KEY)")
+      db.run("CREATE TABLE design_session_goal_events (design_session_id TEXT NOT NULL)")
+      const snapshot = seed()
+      snapshot.activeRunId = null
+      store.save(snapshot, [])
+      db.run("INSERT INTO design_session_goals VALUES (?)", [snapshot.id])
+      db.run("INSERT INTO design_session_goal_events VALUES (?)", [snapshot.id])
+      store.remove(snapshot.id)
+      expect(db.exec("SELECT count(*) FROM design_session_goals")[0].values[0][0]).toBe(0)
+      expect(db.exec("SELECT count(*) FROM design_session_goal_events")[0].values[0][0]).toBe(0)
+    } finally {
+      db.close()
+    }
+  })
+
   it("keeps a logical route across title/group changes and cleans it on dissolve/delete", () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     try {

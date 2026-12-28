@@ -84,4 +84,24 @@ describe("design attachment store", () => {
       count: 1, bytes: bytes.byteLength
     })
   })
+
+  it("serializes concurrent manifest writers within one attachment scope", async () => {
+    const scope = { kind: "design" as const, id: "concurrent-test" }
+    const bytes = Uint8Array.from([1, 2, 3]).buffer
+    const parsed = (filename: string) => ({
+      filename, filePath: "", mimeType: "application/pdf", content: "正文", size: bytes.byteLength, truncated: false
+    })
+    const files = await Promise.all([
+      stageDesignAttachment(scope, "a.docx", bytes, parsed("a.docx"), [
+        { index: 0, sourceIndex: 0, extension: ".png", bytes }
+      ]),
+      stageDesignAttachment(scope, "b.docx", bytes, parsed("b.docx"), [
+        { index: 0, sourceIndex: 0, extension: ".png", bytes }
+      ])
+    ])
+    const ids = files.flatMap((file) => file.embeddedImages?.map((image) => image.id) ?? [])
+    expect(ids).toHaveLength(2)
+    for (const id of ids)
+      await expect(readDesignAttachmentImage(scope, id)).resolves.toMatchObject({ mimeType: "image/png" })
+  })
 })

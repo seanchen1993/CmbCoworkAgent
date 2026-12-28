@@ -294,8 +294,8 @@
 
 .design-vector-preview-artboard-shell iframe {
   position: absolute;
-  top: var(--design-preview-bezel, 1px);
-  left: var(--design-preview-bezel, 1px);
+  top: 0;
+  left: 0;
   display: block;
   flex: none;
   border: 0;

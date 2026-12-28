@@ -208,7 +208,7 @@ export function DesignGroupOverview({
       const result = format === "zip"
         ? await getDesignSessionClient().exportGroupZip({ groupId: group.id })
         : await getDesignSessionClient().exportGroupFolder({ groupId: group.id })
-      if (!result.success) {
+      if (!result.success && !result.canceled) {
         setExportError(result.error || "导出失败")
         setFailedExport(format)
       }

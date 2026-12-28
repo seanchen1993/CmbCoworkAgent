@@ -29,6 +29,19 @@ describe("classifyDesignConversationIntent", () => {
     expect(classifyDesignConversationIntent("继续看看")).toBe("ambiguous")
   })
 
+  it("keeps constrained edit requests in modify mode", () => {
+    for (const prompt of [
+      "把主按钮改成蓝色，不要改其他地方",
+      "修改导航栏配色，别改动布局",
+      "Change the button to blue, don't change the layout",
+      "帮我加上一个操作说明弹窗",
+      "请新增一个总结卡片",
+      "帮我把卡片宽度改成320px，字体大小是16px"
+    ]) {
+      expect(classifyDesignConversationIntent(prompt)).toBe("modify")
+    }
+  })
+
   it("recognizes references to the preceding read-only answer as edits", () => {
     expect(isDesignContinuationEdit("按你刚才说的改")).toBe(true)
     expect(classifyDesignConversationIntent("就按方案 2 改")).toBe("modify")

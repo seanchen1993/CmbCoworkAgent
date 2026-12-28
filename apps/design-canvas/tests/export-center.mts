@@ -15,6 +15,10 @@ try {
   const targets = resolveExportTargets(graph, { target: "batch", nodeIds: [first.id, second.id], format: "PNG", scale: 2 })
   assert.equal(targets.length, 2)
   assert.notEqual(targets[0].filename, targets[1].filename)
+  const savedTargets = resolveExportTargets(graph, { target: "batch", nodeIds: [first.id, second.id], format: "PNG", respectNodeSettings: true })
+  assert.equal(savedTargets[0].setting.format, "png")
+  assert.equal(savedTargets[0].setting.scale, 2)
+  assert.deepEqual(resolveExportDimensions(graph, [first.id], { scale: 2 }, {}), { scale: 2, width: 200, height: 100 })
   assert.deepEqual(resolveExportDimensions(graph, [first.id], { scale: 1 }, { width: 200 }), { scale: 1, width: 200, height: 100 })
   const files = await executeCanvasExport(graph, { target: "selection", nodeIds: [first.id, second.id], format: "SVG" }, {
     renderSVG: () => "<svg />"

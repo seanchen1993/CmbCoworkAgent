@@ -16,7 +16,10 @@ import type {
   MarketSystemSummary,
   MarketTemplateSummary
 } from "../src/shared/design-market"
-import { createDesignMarketHttpServer, DesignMarketHttpClient } from "../src/main/services/design/market-http"
+import {
+  createDesignMarketHttpServer,
+  DesignMarketHttpClient
+} from "../src/main/services/design/market-http"
 import { DesignMarketLocalStore } from "../src/main/services/design/market-local-store"
 import { DesignMarketService } from "../src/main/services/design/market-service"
 import { buildFallbackTemplateCoverSvg } from "../src/main/services/design/market-validation"
@@ -54,7 +57,8 @@ const sysDraft = service.createSystemDraft(
     name: "企业工作台",
     description: "面向企业后台的表单与列表规范",
     category: "中后台系统",
-    markdown: "# 企业工作台\n\n```css\n:root{--accent:#3B6BE0;--primary:#7E9EF0;--surface:#DAE5FA;--fg:#182B59}\n```",
+    markdown:
+      "# 企业工作台\n\n```css\n:root{--accent:#3B6BE0;--primary:#7E9EF0;--surface:#DAE5FA;--fg:#182B59}\n```",
     version: "1.2.0",
     changelog: "基础规范 v1.2.0"
   },
@@ -150,29 +154,38 @@ const marketCredentials = new Map([
   ["test-session-linan", actors.linan],
   ["test-session-chenlu", actors.chenlu]
 ])
-const marketServer = createDesignMarketHttpServer(service, (credential) =>
-  marketCredentials.get(credential) ?? null
+const marketServer = createDesignMarketHttpServer(
+  service,
+  (credential) => marketCredentials.get(credential) ?? null
 )
 await new Promise<void>((resolve) => marketServer.listen(0, "127.0.0.1", resolve))
 const marketUrl = `http://127.0.0.1:${(marketServer.address() as AddressInfo).port}`
-const transport = new DesignMarketHttpClient(marketUrl, (actor) =>
-  [...marketCredentials].find(([, candidate]) => candidate.userId === actor.userId)?.[0] ?? null
+const transport = new DesignMarketHttpClient(
+  marketUrl,
+  (actor) =>
+    [...marketCredentials].find(([, candidate]) => candidate.userId === actor.userId)?.[0] ?? null
 )
 
 // Bundle React UI fixture
-const bundle = (await build({
-  entryPoints: [fileURLToPath(new URL("./support/design-market-fixture.tsx", import.meta.url))],
-  bundle: true,
-  write: false,
-  format: "iife",
-  platform: "browser",
-  target: "es2022",
-  jsx: "automatic",
-  tsconfig: "tsconfig.web.json",
-  loader: { ".png": "dataurl", ".avif": "dataurl" },
-  define: { "process.env.NODE_ENV": '"development"', "import.meta.url": "location.href", "import.meta.env": "{}" },
-  plugins: [createDesignVectorPreviewEsbuildPlugin()]
-})).outputFiles[0].contents
+const bundle = (
+  await build({
+    entryPoints: [fileURLToPath(new URL("./support/design-market-fixture.tsx", import.meta.url))],
+    bundle: true,
+    write: false,
+    format: "iife",
+    platform: "browser",
+    target: "es2022",
+    jsx: "automatic",
+    tsconfig: "tsconfig.web.json",
+    loader: { ".png": "dataurl", ".avif": "dataurl" },
+    define: {
+      "process.env.NODE_ENV": '"development"',
+      "import.meta.url": "location.href",
+      "import.meta.env": "{}"
+    },
+    plugins: [createDesignVectorPreviewEsbuildPlugin()]
+  })
+).outputFiles[0].contents
 
 const css = await designBrowserStyles()
 const uiServer = http.createServer((request, response) => {
@@ -211,7 +224,10 @@ try {
   })
   await page.exposeFunction("dmGetActor", () => currentActor)
   await page.exposeFunction("dmListCatalog", (query: unknown) =>
-    transport.listCatalog((query as Parameters<typeof transport.listCatalog>[0]) || {}, currentActor)
+    transport.listCatalog(
+      (query as Parameters<typeof transport.listCatalog>[0]) || {},
+      currentActor
+    )
   )
   await page.exposeFunction("dmGetSystemDetail", async (id: string) => {
     try {
@@ -237,9 +253,7 @@ try {
       const uploads = await transport.listMyUploads(currentActor).catch(() => null)
       for (const s of uploads?.systems ?? []) sysMap.set(s.systemId, s)
       for (const t of uploads?.templates ?? []) tplMap.set(t.templateId, t)
-      const uniqueSystemIds = new Set(
-        localStore.getLocalState().templates.map((t) => t.systemId)
-      )
+      const uniqueSystemIds = new Set(localStore.getLocalState().templates.map((t) => t.systemId))
       await Promise.all(
         [...uniqueSystemIds].map(async (sid) => {
           const detail = await transport.getSystemDetail(sid, currentActor).catch(() => null)
@@ -293,32 +307,67 @@ try {
       return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
   })
-  await page.exposeFunction("dmPlanDownload", async (kind: "system" | "template", assetId: string, versionId?: string, selectedLocalSystemId?: string | null) => {
-    try {
-      return {
-        success: true,
-        data: await localStore.planDownload(transport, currentActor, kind, assetId, versionId, selectedLocalSystemId)
+  await page.exposeFunction(
+    "dmPlanDownload",
+    async (
+      kind: "system" | "template",
+      assetId: string,
+      versionId?: string,
+      selectedLocalSystemId?: string | null
+    ) => {
+      try {
+        return {
+          success: true,
+          data: await localStore.planDownload(
+            transport,
+            currentActor,
+            kind,
+            assetId,
+            versionId,
+            selectedLocalSystemId
+          )
+        }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
-    } catch (e) {
-      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
-  })
+  )
   await page.exposeFunction("dmDownloadSystem", (systemId: string, versionId?: string) =>
     localStore.downloadSystemVersion({ transport, actor: currentActor, systemId, versionId })
   )
-  await page.exposeFunction("dmDownloadTemplate", (templateId: string, versionId?: string, selectedLocalSystemId?: string | null) =>
-    localStore.downloadTemplateVersion({ transport, actor: currentActor, templateId, versionId, selectedLocalSystemId })
+  await page.exposeFunction(
+    "dmDownloadTemplate",
+    (templateId: string, versionId?: string, selectedLocalSystemId?: string | null) =>
+      localStore.downloadTemplateVersion({
+        transport,
+        actor: currentActor,
+        templateId,
+        versionId,
+        selectedLocalSystemId
+      })
   )
-  await page.exposeFunction("dmSetTemplateVisibility", async (templateId: string, visibility: "visible" | "hidden_by_system_owner", reason?: string) => {
-    try {
-      return {
-        success: true,
-        data: await transport.setTemplateVisibilityBySystemOwner(templateId, visibility, reason, currentActor)
+  await page.exposeFunction(
+    "dmSetTemplateVisibility",
+    async (
+      templateId: string,
+      visibility: "visible" | "hidden_by_system_owner",
+      reason?: string
+    ) => {
+      try {
+        return {
+          success: true,
+          data: await transport.setTemplateVisibilityBySystemOwner(
+            templateId,
+            visibility,
+            reason,
+            currentActor
+          )
+        }
+      } catch (e) {
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
-    } catch (e) {
-      return { success: false, error: e instanceof Error ? e.message : String(e) }
     }
-  })
+  )
   await page.exposeFunction("dmCountAffected", (localSystemId: string) =>
     localStore.countAffectedTemplatesForSystemRemoval(localSystemId)
   )
@@ -347,7 +396,10 @@ try {
 
   await page.addInitScript("window.__name = (target) => target")
   await page.addInitScript(() => {
-    const w = window as unknown as { api: unknown } & Record<`dm${string}`, (...args: unknown[]) => Promise<unknown>>
+    const w = window as unknown as { api: unknown } & Record<
+      `dm${string}`,
+      (...args: unknown[]) => Promise<unknown>
+    >
     w.api = {
       file: {
         select: async () => ({
@@ -362,7 +414,28 @@ try {
             size: 128,
             content: "# 需求规格"
           }
-        })
+        }),
+        reserveJobs: async (
+          _scope: unknown,
+          items: Array<{ attachmentId: string; attempt: number }>
+        ) =>
+          items.map((item) => ({
+            token: `design-market-${item.attachmentId}`,
+            attachmentId: item.attachmentId,
+            attempt: item.attempt
+          })),
+        activateJob: async () => undefined,
+        runJob: async (ticket: { attachmentId: string }) => ({
+          filename: "需求规格.md",
+          filePath: "",
+          mimeType: "text/markdown",
+          size: 128,
+          content: "# 需求规格",
+          truncated: false,
+          attachmentId: ticket.attachmentId
+        }),
+        acceptJob: async () => undefined,
+        cancelJob: async () => undefined
       },
       design: {
         listSystems: () => w.dmListSystems(),
@@ -383,11 +456,17 @@ try {
         listDownloaded: () => w.dmListDownloaded(),
         deleteSystem: (id: string) => w.dmDeleteSystem(id),
         deleteTemplate: (id: string) => w.dmDeleteTemplate(id),
-        planDownload: (k: "system" | "template", a: string, v?: string, s?: string | null) => w.dmPlanDownload(k, a, v, s),
+        planDownload: (k: "system" | "template", a: string, v?: string, s?: string | null) =>
+          w.dmPlanDownload(k, a, v, s),
         downloadSystem: (s: string, v?: string) => w.dmDownloadSystem(s, v),
-        downloadTemplate: (t: string, v?: string, s?: string | null) => w.dmDownloadTemplate(t, v, s),
+        downloadTemplate: (t: string, v?: string, s?: string | null) =>
+          w.dmDownloadTemplate(t, v, s),
         cancelDownload: async () => false,
-        setTemplateVisibilityBySystemOwner: (t: string, v: "visible" | "hidden_by_system_owner", r?: string) => w.dmSetTemplateVisibility(t, v, r),
+        setTemplateVisibilityBySystemOwner: (
+          t: string,
+          v: "visible" | "hidden_by_system_owner",
+          r?: string
+        ) => w.dmSetTemplateVisibility(t, v, r),
         countAffectedTemplatesForSystemRemoval: (id: string) => w.dmCountAffected(id),
         removeSystemFromPicker: (id: string) => w.dmRemoveSystem(id),
         restoreSystemToPicker: (id: string) => w.dmRestoreSystem(id),
@@ -429,7 +508,10 @@ try {
   assert.equal(await page.locator("iframe").count(), 0)
   assert.ok((await page.locator("img").count()) >= 1)
 
-  await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
+  await page
+    .getByTestId(`market-system-card-${sysId}`)
+    .getByRole("button", { name: "详情", exact: true })
+    .click()
   await page.getByRole("heading", { name: "企业工作台" }).waitFor()
   assert.equal(await page.getByRole("button", { name: "编辑设计系统" }).count(), 0)
   // ChenLu sees 编辑 on her own template card, NOT on 林安's 批量导入
@@ -439,23 +521,26 @@ try {
   assert.equal(await batchCard.getByRole("button", { name: "编辑" }).count(), 0)
 
   // Direct HTTP call by ChenLu trying to edit LinAn's system returns 403
-  const directForbidden = await fetch(`${marketUrl}${MARKETPLACE_API_PATH}/design/systems/${sysId}/draft`, {
-    method: "PUT",
-    headers: {
-      "content-type": "application/json",
-      Authorization: "test-session-chenlu"
-    },
-    body: JSON.stringify({
-      expectedRevision: 1,
-      name: "非法修改",
-      description: "x",
-      category: "中后台系统",
-      markdown: "# x",
-      palette: ["#111111", "#222222", "#333333", "#444444"],
-      version: "3.0.0",
-      changelog: ""
-    })
-  })
+  const directForbidden = await fetch(
+    `${marketUrl}${MARKETPLACE_API_PATH}/design/systems/${sysId}/draft`,
+    {
+      method: "PUT",
+      headers: {
+        "content-type": "application/json",
+        Authorization: "test-session-chenlu"
+      },
+      body: JSON.stringify({
+        expectedRevision: 1,
+        name: "非法修改",
+        description: "x",
+        category: "中后台系统",
+        markdown: "# x",
+        palette: ["#111111", "#222222", "#333333", "#444444"],
+        version: "3.0.0",
+        changelog: ""
+      })
+    }
+  )
   assert.equal(directForbidden.status, 403)
 
   // Open template detail (undownloaded): static preview img only, 0 iframes
@@ -468,18 +553,24 @@ try {
   await page.getByRole("button", { name: "上传设计系统", exact: true }).click()
   const categorySelect = page.getByLabel("设计系统分类选择")
   assert.equal(await categorySelect.inputValue(), "中后台系统")
-  assert.deepEqual(
-    await categorySelect.locator("option").allTextContents(),
-    expectedCategories
-  )
+  assert.deepEqual(await categorySelect.locator("option").allTextContents(), expectedCategories)
   await page.getByRole("button", { name: "← 返回", exact: true }).click()
 
-  await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
-  await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "隐藏" }).click()
+  await page
+    .getByTestId(`market-system-card-${sysId}`)
+    .getByRole("button", { name: "详情", exact: true })
+    .click()
+  await page
+    .getByTestId(`market-template-card-${filterPub.template.templateId}`)
+    .getByRole("button", { name: "隐藏" })
+    .click()
   await page.getByPlaceholder("请输入隐藏展示原因（必填）").fill("测试隐藏展示")
   await page.getByRole("button", { name: "确认隐藏", exact: true }).click()
   await page.getByText(/已由系统作者隐藏/).waitFor()
-  await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "恢复展示" }).click()
+  await page
+    .getByTestId(`market-template-card-${filterPub.template.templateId}`)
+    .getByRole("button", { name: "恢复展示" })
+    .click()
 
   // Scenario 3: Draft with uploaded requirement attachment + Market Overlay download + form preservation
   await page.getByRole("button", { name: "进入新建设计", exact: true }).click()
@@ -487,7 +578,9 @@ try {
   const draftFile = draft.getByText("需求规格.md", { exact: true })
   const openMarket = async (): Promise<void> => {
     const header = page.locator("header").first()
-    const systemEntry = header.getByRole("button", { name: /^(选择设计系统：|设计系统库$)/ }).first()
+    const systemEntry = header
+      .getByRole("button", { name: /^(选择设计系统：|设计系统库$)/ })
+      .first()
     assert.equal(await header.getByRole("button", { name: "设计资源", exact: true }).count(), 0)
     await systemEntry.click()
     await page
@@ -501,8 +594,14 @@ try {
   await page.keyboard.press("Escape")
   await openMarket()
   await page.getByRole("dialog", { name: "设计资源浮层" }).waitFor()
-  await page.getByTestId(`market-system-card-${sysId}`).getByRole("button", { name: "详情", exact: true }).click()
-  await page.getByTestId(`market-template-card-${filterPub.template.templateId}`).getByRole("button", { name: "下载模板" }).click()
+  await page
+    .getByTestId(`market-system-card-${sysId}`)
+    .getByRole("button", { name: "详情", exact: true })
+    .click()
+  await page
+    .getByTestId(`market-template-card-${filterPub.template.templateId}`)
+    .getByRole("button", { name: "下载模板" })
+    .click()
   await page.getByText(/已下载模板「筛选表格」/).waitFor()
   await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
 
@@ -538,15 +637,24 @@ try {
   await page.getByRole("button", { name: "用于本次设计", exact: true }).click()
   await draft.getByRole("button", { name: "选择模板", exact: true }).click()
   await templates.getByRole("button", { name: "选择模板", exact: true }).click()
-  await templates.getByText(/最低适配 v1\.2\.0/).first().waitFor()
-  assert.equal(await templates.getByRole("button", { name: /筛选表格.*来自设计资源/ }).isDisabled(), true)
+  await templates
+    .getByText(/最低适配 v1\.2\.0/)
+    .first()
+    .waitFor()
+  assert.equal(
+    await templates.getByRole("button", { name: /筛选表格.*来自设计资源/ }).isDisabled(),
+    true
+  )
   await templates.getByRole("button", { name: "取消", exact: true }).click()
   await page.getByRole("button", { name: "刷新本地资产", exact: true }).click()
   // Switch back to v1.2.0 and pick template inside editor's DesignTemplateDialog
   await page.getByLabel("测试直接切换系统版本").selectOption(v120Local.id)
   await page.getByRole("button", { name: "进入编辑器模板弹窗", exact: true }).click()
   await page.getByRole("button", { name: "打开关联页面模板", exact: true }).click()
-  await page.getByRole("dialog").getByRole("button", { name: "选择筛选表格模板预览", exact: true }).click()
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: "选择筛选表格模板预览", exact: true })
+    .click()
   await page.getByRole("button", { name: "关联此模板", exact: true }).click()
   const editorOut = JSON.parse((await page.getByTestId("editor-template").textContent()) || "{}")
   assert.equal(editorOut.name, "筛选表格")
@@ -585,7 +693,7 @@ try {
   await openMarket()
   const overlay = page.getByRole("dialog", { name: "设计资源浮层" })
   await overlay.getByRole("button", { name: /^已下载/ }).click()
-  page.once("dialog", dialog => {
+  page.once("dialog", (dialog) => {
     assert.match(dialog.message(), /替换草稿/)
     void dialog.accept()
   })
@@ -614,7 +722,10 @@ try {
   await overlayV120Row.waitFor({ state: "detached" })
   await page.getByRole("button", { name: "返回新建设计", exact: true }).first().click()
   await page.getByRole("button", { name: "选择设计系统：未选择" }).waitFor()
-  assert.equal(await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft.draftId), marketDraft.draftId)
+  assert.equal(
+    await page.evaluate(() => Reflect.get(window, "workspaceTarget")().draft.draftId),
+    marketDraft.draftId
+  )
 
   // Scenario 6: App-market 3-state UI (下载 -> 卸载 -> 可更新至 + 更新 + 卸载) on Home, Detail & Downloaded
   const updDraft100 = service.createSystemDraft(

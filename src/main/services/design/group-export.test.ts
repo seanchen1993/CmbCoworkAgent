@@ -44,6 +44,33 @@ describe("GroupExportService", () => {
     expect(new AdmZip(zip).getEntry(route.routePath)).toBeTruthy()
   })
 
+  it("synthesizes deterministic routes for grouped sessions without route rows", async () => {
+    const root = temp()
+    const first = fixture(root).session
+    const second = { ...first, id: "ds_export_second", meta: { ...first.meta, id: "ds_export_second" } }
+    const secondArtifact = path.join(root, ".cmb-design", "ds_export_second_design-main", "index.html")
+    fs.mkdirSync(path.dirname(secondArtifact), { recursive: true })
+    fs.writeFileSync(secondArtifact, "<html><body>second</body></html>")
+    second.state = { ...second.state, artifactPath: secondArtifact, html: "<html><body>second</body></html>" }
+    const service = new GroupExportService({ listRoutes: () => [], listSessions: () => [second, first], fallbackRoot: root })
+    const destination = path.join(root, "synthesized")
+    const result = await service.export({ groupId: "dg_export", format: "folder", destinationPath: destination })
+    expect(result.success).toBe(true)
+    expect(result.manifest?.routes).toHaveLength(2)
+    expect(result.manifest?.routes.map((route) => route.sessionId)).toEqual(["ds_export", "ds_export_second"])
+    expect(fs.existsSync(path.join(destination, "index.html"))).toBe(true)
+    expect(fs.existsSync(path.join(destination, "pages", "ds_export_second", "index.html"))).toBe(true)
+  })
+
+  it("accepts root-relative asset links during route validation", async () => {
+    const root = temp()
+    const { session, route } = fixture(root)
+    session.state = { ...session.state, html: '<html><head><link rel="icon" href="/favicon.ico"></head><body>ok</body></html>' }
+    const service = new GroupExportService({ listRoutes: () => [route], listSessions: () => [session], fallbackRoot: root })
+    const result = await service.export({ groupId: "dg_export", format: "folder", destinationPath: path.join(root, "root-link") })
+    expect(result.success).toBe(true)
+  })
+
   it("fails clearly when a group revision changes during materialization", async () => {
     const root = temp(); const { session, route } = fixture(root); let calls = 0
     const service = new GroupExportService({

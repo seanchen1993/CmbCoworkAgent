@@ -6,11 +6,13 @@ import { DesignGoalCheckpoint } from "./DesignGoalCheckpoint"
 export function DesignGoalPanel({
   projection,
   canvasOnly = false,
+  busy = false,
   onControl,
   onRevealChat
 }: {
   projection: DesignGoalProjection | null
   canvasOnly?: boolean
+  busy?: boolean
   onControl: (command: "pause" | "resume" | "clear") => void
   onRevealChat?: () => void
 }) {
@@ -26,7 +28,7 @@ export function DesignGoalPanel({
       onControl(state.status === "active" ? "pause" : "resume")
     }
     return (
-      <button type="button" className="design-chrome-control" onClick={handleClick} data-testid="design-goal-chip">
+      <button type="button" className="design-chrome-control" onClick={handleClick} disabled={busy} data-testid="design-goal-chip">
         Goal · {state.status === "active" ? "进行中" : state.status === "paused" ? "已暂停" : "已完成"}
       </button>
     )
@@ -42,9 +44,9 @@ export function DesignGoalPanel({
           <p className="mt-1 line-clamp-2 text-muted-foreground">{state.objective}</p>
         </div>
         <div className="flex shrink-0 gap-1">
-          {state.status === "active" && <button className="design-chrome-control" onClick={() => onControl("pause")}>暂停</button>}
-          {state.status === "paused" && <button className="design-chrome-control" onClick={() => onControl("resume")}>恢复</button>}
-          <button className="design-chrome-control" onClick={() => onControl("clear")}>清除</button>
+          {state.status === "active" && <button className="design-chrome-control" disabled={busy} onClick={() => onControl("pause")}>暂停</button>}
+          {state.status === "paused" && <button className="design-chrome-control" disabled={busy} onClick={() => onControl("resume")}>恢复</button>}
+          <button className="design-chrome-control" disabled={busy} onClick={() => onControl("clear")}>清除</button>
         </div>
       </div>
       <div className="mt-2 flex flex-wrap gap-2 text-muted-foreground">

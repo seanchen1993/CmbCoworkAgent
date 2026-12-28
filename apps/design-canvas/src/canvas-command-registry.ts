@@ -80,6 +80,7 @@ export function runCanvasCommand(
     adapter.history("redo")
     return true
   }
+  if (isCanvasCommandBlocked(adapter) && !isCanvasViewCommand(id)) return false
   if (id === "selection.createComponent") { adapter.createComponent(); return true }
   if (id === "selection.createComponentSet") { adapter.createComponentSet(); return true }
   if (id === "selection.createInstance") {
@@ -90,7 +91,6 @@ export function runCanvasCommand(
   }
   if (id === "selection.detachInstance") { adapter.detachInstance(); return true }
   if (id === "selection.goToMainComponent") { void adapter.goToMainComponent(); return true }
-  if (isCanvasCommandBlocked(adapter) && !isCanvasViewCommand(id)) return false
   runOpenPencilCommand(id as EditorCommandId)
   return true
 }

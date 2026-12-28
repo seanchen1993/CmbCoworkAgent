@@ -198,7 +198,7 @@ export class DesignCanvasController {
 
   private async load(
     lease: CanvasLease,
-    options: { message?: string; fitImport?: CanvasImportFocus } = {}
+    options: { message?: string; fitImport?: CanvasImportFocus; preservePluginIncarnation?: boolean } = {}
   ) {
     const preserveView = lease.ready
     const { head, json, images, diagnostics } = await this.documents.load(lease.sessionId)
@@ -216,6 +216,7 @@ export class DesignCanvasController {
       message,
       preserveView,
       fitImport: fitImport === "page" && !initialImport ? undefined : fitImport,
+      preservePluginIncarnation: options.preservePluginIncarnation,
       restoreSelection: !preserveView ? lease.layerSelection : undefined
     })
     if (!lease.ready && loaded && "selection" in loaded && Array.isArray(loaded.selection))
@@ -698,7 +699,7 @@ export class DesignCanvasController {
                 change.baseRevision
               )
         if (lease.ready) {
-          if (change.type === "history") await this.load(lease)
+          if (change.type === "history") await this.load(lease, { preservePluginIncarnation: true })
           else await this.acknowledge(lease)
         }
         this.status(lease, "committed", revision)
@@ -726,7 +727,7 @@ export class DesignCanvasController {
         request.commandId,
         request.baseRevision
       )
-      await this.load(lease)
+      await this.load(lease, { preservePluginIncarnation: true })
       if (!this.execution) this.onUserMutation?.(lease.sessionId, revision)
       this.schedulePreview(lease, revision)
       return revision

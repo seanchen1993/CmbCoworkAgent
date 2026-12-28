@@ -1,6 +1,7 @@
-import { defineComponent, h, type PropType } from "vue"
+import { defineComponent, h, ref, type PropType } from "vue"
 import type { SceneNode } from "@open-pencil/scene-graph"
 import type { createOpenPencilAdapter } from "../openpencil-adapter"
+import { CanvasInputDialog, type CanvasInputDialogField } from "./CanvasInputDialog"
 
 export function componentActionAvailability(node: Pick<SceneNode, "type"> | undefined) {
   return {
@@ -22,12 +23,17 @@ export const ComponentsPanel = defineComponent({
   props: { adapter: { type: Object as PropType<ReturnType<typeof createOpenPencilAdapter>>, required: true }, onClose: Function as PropType<() => void> },
   setup(props) {
     const { adapter } = props
+    const dialog = ref<{ title: string; fields: CanvasInputDialogField[]; submit: (values: Record<string, string>) => string | boolean | void } | null>(null)
+    const openDialog = (title: string, fields: CanvasInputDialogField[], submit: (values: Record<string, string>) => string | boolean | void) => { dialog.value = { title, fields, submit } }
+    const closeDialog = () => { dialog.value = null }
     const selected = () => [...adapter.editor.state.selectedIds].map((id) => adapter.editor.graph.getNode(id)).filter((node): node is SceneNode => Boolean(node))
     const runCreateProperty = (node: SceneNode) => {
-      const name = window.prompt("组件属性名称", "label")?.trim()
-      if (!name) return
-      const type = window.prompt("属性类型 TEXT、BOOLEAN、INSTANCE_SWAP 或 SLOT", "TEXT") as "TEXT" | "BOOLEAN" | "INSTANCE_SWAP" | "SLOT" | null
-      if (type) adapter.createComponentProperty(node.id, name, type, type === "BOOLEAN" ? "false" : "")
+      openDialog("新建组件属性", [{ key: "name", label: "属性名称", value: "label" }, { key: "type", label: "属性类型", value: "TEXT" }], ({ name, type: rawType }) => {
+        const type = rawType.toUpperCase() as "TEXT" | "BOOLEAN" | "INSTANCE_SWAP" | "SLOT"
+        if (!name.trim()) return "属性名称不能为空"
+        if (!["TEXT", "BOOLEAN", "INSTANCE_SWAP", "SLOT"].includes(type)) return "属性类型无效"
+        adapter.createComponentProperty(node.id, name.trim(), type, type === "BOOLEAN" ? "false" : "")
+      })
     }
     return () => {
       void adapter.ui.version
@@ -54,9 +60,10 @@ export const ComponentsPanel = defineComponent({
         ]),
         h("section", { class: "drawer-section" }, [h("h3", `组件（${components.length}）`), ...components.slice(0, 30).map((item) => h("button", { type: "button", class: "drawer-list-row", onClick: () => adapter.focusComponent(item.id) }, item.name))]),
         h("section", { class: "drawer-section" }, [h("h3", `组件集（${sets.length}）`), ...sets.slice(0, 30).map((item) => h("div", { class: "drawer-list-row" }, [h("span", item.name), h("button", { type: "button", disabled: blocked, onClick: () => adapter.addVariant(item.id) }, "+ 变体")]))]),
-        node?.type === "COMPONENT_SET" ? h("section", { class: "drawer-section" }, [h("h3", "组件属性"), h("button", { type: "button", disabled: blocked, onClick: () => runCreateProperty(node) }, "+ 属性"), ...definitions.map((definition) => h("div", { class: "drawer-list-row" }, [h("span", definition.name), h("button", { type: "button", disabled: blocked, onClick: () => { const name = window.prompt("新名称", definition.name); if (name) adapter.renameComponentProperty(node.id, definition.id, name) } }, "改"), h("button", { type: "button", disabled: blocked, onClick: () => adapter.deleteComponentProperty(node.id, definition.id) }, "×")]))]) : null,
+        node?.type === "COMPONENT_SET" ? h("section", { class: "drawer-section" }, [h("h3", "组件属性"), h("button", { type: "button", disabled: blocked, onClick: () => runCreateProperty(node) }, "+ 属性"), ...definitions.map((definition) => h("div", { class: "drawer-list-row" }, [h("span", definition.name), h("button", { type: "button", disabled: blocked, onClick: () => openDialog("重命名组件属性", [{ key: "name", label: "新名称", value: definition.name }], ({ name }) => { if (!name.trim()) return "属性名称不能为空"; adapter.renameComponentProperty(node.id, definition.id, name.trim()) }) }, "改"), h("button", { type: "button", disabled: blocked, onClick: () => adapter.deleteComponentProperty(node.id, definition.id) }, "×")]))]) : null,
         node?.type === "INSTANCE" ? h("section", { class: "drawer-section" }, [h("h3", `实例覆盖（${overrides}）`), h("button", { type: "button", disabled: blocked || overrides === 0, onClick: () => adapter.resetInstanceOverrides(node.id) }, "重置覆盖"), ...definitions.map((definition) => h("label", { class: "property-control" }, [definition.name, h("input", { value: adapter.editor.getInstanceComponentPropertyValue(node.id, definition), disabled: blocked, onChange: (event: Event) => adapter.setInstanceComponentProperty(node.id, definition.id, (event.target as HTMLInputElement).value) })]))]) : null
-        ,node?.type === "INSTANCE" && variantDefinition ? h("section", { class: "drawer-section" }, [h("h3", "变体"), h("select", { value: instanceComponent?.name ?? "", disabled: blocked, onChange: (event: Event) => adapter.switchInstanceVariant(node.id, variantDefinition.name, (event.target as HTMLSelectElement).value) }, variantOptions.map((value) => h("option", { value }, value)))]) : null
+        ,node?.type === "INSTANCE" && variantDefinition ? h("section", { class: "drawer-section" }, [h("h3", "变体"), h("select", { value: instanceComponent?.name?.split("=").pop() ?? "", disabled: blocked, onChange: (event: Event) => adapter.switchInstanceVariant(node.id, variantDefinition.name.split("=")[0], (event.target as HTMLSelectElement).value) }, variantOptions.map((value) => h("option", { value }, value)))]) : null,
+        h(CanvasInputDialog, { open: Boolean(dialog.value), title: dialog.value?.title ?? "", fields: dialog.value?.fields ?? [], onSubmit: (values: Record<string, string>) => dialog.value ? dialog.value.submit(values) : false, onCancel: closeDialog })
       ])
     }
   }
