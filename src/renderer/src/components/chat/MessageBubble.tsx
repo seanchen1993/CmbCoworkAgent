@@ -79,6 +79,7 @@ import {
   parseUserVisibleBuiltinBrowserContent,
   stripBuiltinBrowserPrompt
 } from "@/features/builtin-browser/chat-integration"
+import { toolPhaseLabel } from "@/lib/live-tool-phases"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import { DurationShow } from "./DurationShow"
 import { formatMessageTimeLabel, getAssistantStartTime } from "@/lib/message-bubble-timing"
@@ -1566,7 +1567,7 @@ function MessageBubbleImpl({
                       {/* 状态指示器 */}
                       {compactFallback ? (
                         fallbackStatus !== "completed" && <span className={fallbackStatus === "failed" ? "compact-issue" : "text-muted-foreground"}>
-                          {BOT_TOOL_STATUS_LABELS[fallbackStatus]}
+                          {toolPhaseLabel(toolState) ?? BOT_TOOL_STATUS_LABELS[fallbackStatus]}
                         </span>
                       ) : <div
                         className={`shrink-0 px-2 py-0.5 text-[10px] font-medium rounded ${
@@ -1577,7 +1578,7 @@ function MessageBubbleImpl({
                       >
                         {presentation === "bot"
                           ? BOT_TOOL_STATUS_LABELS[inferredStatus]
-                          : statusMeta.label}
+                          : toolPhaseLabel(toolState) ?? statusMeta.label}
                       </div>}
                     </div>
                   </div>

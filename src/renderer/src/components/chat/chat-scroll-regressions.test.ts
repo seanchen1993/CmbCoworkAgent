@@ -17,7 +17,7 @@ import {
 import {
   createChatScrollState,
   resolveChatBottomScrollWriter,
-  shouldConfirmChatViewportBottom,
+  resolveChatViewportScrollEvent,
   transitionChatScroll,
   type ChatScrollEffect,
   type ChatScrollEvent,
@@ -97,24 +97,109 @@ describe("chat scroll regression scenarios", () => {
     expect(getChatHistoryAnchorTop(row)).toBe(145)
   })
 
+  const nearBottom = {
+    distanceToBottom: 1,
+    movementDelta: -1,
+    atBottomThreshold: 32,
+    detached: false,
+    upwardIntentActive: true,
+    downwardIntentActive: false,
+    scrollbarPointerActive: false
+  }
+
+  it("keeps a fine upward scroll detached across virtual row measurement", () => {
+    const following = dispatch(attachedState(), { type: "CONTENT_GROWN" }).state
+    expect(following.programmaticScrollGuard).toBe(true)
+    const up = resolveChatViewportScrollEvent(nearBottom)
+    expect(up).toEqual({ type: "USER_DETACH", source: "user-input" })
+    const reading = dispatch(following, up!).state
+    expect(reading.mode).toBe("detached")
+
+    // At 530px from the end, measuring a preceding row adds 28px and Virtuoso
+    // compensates by scrolling down 28px. Neither should make the reader follow.
+    const growth = dispatch(reading, { type: "CONTENT_GROWN" })
+    expect(growth.effects).toEqual([])
+    expect(
+      resolveChatViewportScrollEvent({
+        ...nearBottom,
+        detached: true,
+        distanceToBottom: 530,
+        movementDelta: 28,
+        upwardIntentActive: false
+      })
+    ).toBeNull()
+    const append = dispatch(growth.state, { type: "CONTENT_APPENDED", unreadMessages: 1 })
+    expect(append.effects).toEqual([])
+    expect(append.state.unreadCount).toBe(1)
+
+    const down = resolveChatViewportScrollEvent({
+      ...nearBottom,
+      detached: true,
+      movementDelta: 1,
+      upwardIntentActive: false,
+      downwardIntentActive: true
+    })
+    expect(down).toEqual({ type: "BOTTOM_CONFIRMED" })
+    const resumed = dispatch(append.state, down!).state
+    expect(resumed).toMatchObject({ mode: "following", unreadCount: 0 })
+    expect(dispatch(resumed, { type: "CONTENT_GROWN" }).effects).toHaveLength(1)
+  })
+
+  it("requires both upward intent and actual movement away from the bottom", () => {
+    expect(resolveChatViewportScrollEvent({ ...nearBottom, movementDelta: -0.5 })?.type).toBe(
+      "USER_DETACH"
+    )
+    for (const observation of [
+      { movementDelta: 0 },
+      { upwardIntentActive: false },
+      { distanceToBottom: 0 }
+    ]) {
+      expect(resolveChatViewportScrollEvent({ ...nearBottom, ...observation })?.type).toBe(
+        "BOTTOM_CONFIRMED"
+      )
+    }
+  })
+
+  it.each([
+    [1, 0, true, true],
+    [0.5, 0.5, true, true],
+    [1, 2, true, false],
+    [1, 31, true, false],
+    [2, 32, true, true],
+    [2, 33, true, false],
+    [0, 0, true, false],
+    [28, 0, false, false]
+  ])(
+    "checks downward delta %d, gap %d and intent %s before resuming",
+    (movementDelta, distanceToBottom, downwardIntentActive, resume) => {
+      const event = resolveChatViewportScrollEvent({
+        ...nearBottom,
+        detached: true,
+        upwardIntentActive: false,
+        movementDelta,
+        distanceToBottom,
+        downwardIntentActive
+      })
+      expect(event).toEqual(resume ? { type: "BOTTOM_CONFIRMED" } : null)
+    }
+  )
+
   it("keeps a streaming scrollbar drag detached until the pointer is released", () => {
     let state = dispatch(attachedState(), {
       type: "USER_DETACH",
       source: "user-input"
     }).state
 
-    const confirmWhileDragging = shouldConfirmChatViewportBottom({
+    const confirmWhileDragging = resolveChatViewportScrollEvent({
+      ...nearBottom,
       distanceToBottom: 0,
       movementDelta: 300,
-      atBottomThreshold: 32,
-      detachDelta: 1,
       detached: true,
+      upwardIntentActive: false,
       downwardIntentActive: true,
       scrollbarPointerActive: true
     })
-    if (confirmWhileDragging) {
-      state = dispatch(state, { type: "BOTTOM_CONFIRMED" }).state
-    }
+    if (confirmWhileDragging) state = dispatch(state, confirmWhileDragging).state
 
     for (let update = 0; update < 100; update += 1) {
       const growth = dispatch(state, { type: "CONTENT_GROWN" })

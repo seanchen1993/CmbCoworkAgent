@@ -17,7 +17,8 @@ import {
   STREAM_TOOL_CALL_ARGS_MODE_KEY
 } from "../../shared/stream-message-wire-mode"
 import { LocalSandbox } from "../agent/local-sandbox"
-import { createDeepAgent, getModelInstance, pendingApprovals } from "../agent/runtime"
+import { waitForToolApproval, registerToolConcurrency } from "../agent/tool-admission"
+import { createGradedToolConcurrencyMiddleware, createDeepAgent, getModelInstance, pendingApprovals } from "../agent/runtime"
 import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
 import {
   RepetitionRun,
@@ -28,6 +29,7 @@ import {
 import { clearTurnCompletionGateState } from "../agent/turn-completion-integrity"
 import {
   buildModelRetryHooks,
+  buildDesktopRunHooks,
   createDesktopStreamSerializer,
   createRepetitionReplay,
   desktopRepetitionRun,
@@ -231,6 +233,117 @@ it.each(["T__wf_run_a1", "T__worker__B"])("settles a terminal image despite a se
     expect(await check(["model_request"])).toBe(true)
   } finally {
     pendingApprovals.delete("child")
+  }
+})
+
+it("observes independent reads, actual admission order and cancellation without leaking arguments", async () => {
+  const events: unknown[] = []
+  const hooks = buildDesktopRunHooks(fakeWindow(events), "phases", () => true, undefined, true)
+  const middleware = createGradedToolConcurrencyMiddleware("phase-test", undefined, hooks)
+  const wrap = middleware.wrapToolCall as unknown as (
+    req: object, next: () => Promise<string>
+  ) => Promise<string>
+  const calls = ["read_file", "read_file", "execute", "grep", "isolated"].map((name, slot) => ({
+    id: "id-" + slot, name, args: { secret: "private argument" }
+  }))
+  const parent = new AIMessage({ id: "a", content: "", tool_calls: calls })
+  const cancel = new AbortController()
+  const invoke = (slot: number, next: () => Promise<string>) => wrap({
+    toolCall: { ...calls[slot] }, state: { messages: [parent] },
+    runtime: { signal: slot === 3 ? cancel.signal : undefined, configurable: { checkpoint_ns: "tools:" + slot } },
+    tool: slot === 4 ? registerToolConcurrency({ name: "isolated" }, "independent") : undefined
+  }, next)
+  let release!: () => void
+  const held = new Promise<void>(resolve => { release = resolve })
+  const slow = invoke(0, async () => { await held; return "slow" })
+  const fast = invoke(1, async () => "fast")
+  const writer = invoke(2, async () => "write")
+  const blocked = vi.fn(async () => "unexpected")
+  const queued = invoke(3, blocked)
+  const phases = (slot: number) => events.flatMap(event => {
+    const { data } = event as { data: { invocation: { slot: number }; toolPhase: string } }
+    return data.invocation.slot === slot ? [data.toolPhase] : []
+  })
+  try {
+    expect(await fast).toBe("fast")
+    expect(await invoke(4, async () => "independent")).toBe("independent")
+    expect(phases(0)).toEqual(["admitting", "running"])
+    expect(phases(1)).toEqual(["admitting", "running"])
+    expect(phases(2)).toEqual(["admitting"])
+    expect(phases(4)).toEqual(["running"])
+    cancel.abort()
+    await expect(queued).rejects.toThrow()
+    expect(phases(3)).toEqual(["admitting"])
+    expect(blocked).not.toHaveBeenCalled()
+  } finally {
+    release()
+    await Promise.all([slow, writer])
+  }
+  expect(phases(2)).toEqual(["admitting", "running"])
+  expect(events[0]).toEqual({ type: "custom", data: {
+    type: "tool_phase", invocation: { parentId: "a", callId: "id-0", slot: 0, checkpointNs: "tools:0" }, toolPhase: "admitting"
+  } })
+  expect(JSON.stringify(events)).not.toContain("private argument")
+})
+
+it("observes approval reacquisition only after a competing permit is released", async () => {
+  const phases: string[] = []
+  const gate = createGradedToolConcurrencyMiddleware("phase-approval", undefined, {
+    observeTool: call => phase => {
+      if (call.callId === "write") phases.push(phase)
+      else throw new Error("closed window")
+    }
+  })
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<string>
+  const write = { name: "execute", id: "write", args: { command: "npm run build" } }
+  const read = { name: "read_file", id: "read", args: {} }
+  const state = { messages: [new AIMessage({ id: "approval", content: "", tool_calls: [write, read] })] }
+  let decide!: () => void
+  const decision = new Promise<void>(resolve => { decide = resolve })
+  const pending = wrap({ state, toolCall: write }, async () => {
+    await waitForToolApproval({
+      id: "approval", tool_call: { ...write, id: "broker-id" }, operation: "execute", cwd: process.cwd(),
+      safety_level: "needs_approval", allowed_decisions: ["approve", "reject"],
+      allowed_approval_types: ["approve", "reject"]
+    }, () => decision)
+    return "written"
+  })
+  await wrap({ state, toolCall: read }, async () => {
+    decide()
+    await vi.waitFor(() => expect(phases).toEqual(["admitting", "running", "awaiting_approval", "resuming"]))
+    return "read"
+  })
+  expect(await pending).toBe("written")
+  expect(phases).toEqual(["admitting", "running", "awaiting_approval", "resuming", "running"])
+})
+
+it("fences old tool callbacks on reconnect, candidate replacement and stop", () => {
+  const sent: unknown[] = []
+  const window = fakeWindow(sent)
+  const channel = "tool-phase-retry"
+  let active = true
+  const create = () => buildDesktopRunHooks(window, channel, () => active, undefined, true)
+  const call = { parentId: "a", callId: "id", slot: 0 }
+  expect(buildDesktopRunHooks(window, channel, () => true, undefined, false).observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "managed", true).observeTool).toBeUndefined()
+  const first = create()
+  const old = first.observeTool!(call)
+  setCurrentRunMessageQueueOwner(channel, "owner")
+  try {
+    resetFailedStreamAttempt(window, channel, channel, "owner", [], new Set())
+    sent.length = 0
+    old("running")
+    expect(sent).toHaveLength(0)
+    const resumed = first.observeTool!(call)
+    resumed("admitting")
+    const next = create()
+    resumed("running")
+    next.observeTool!(call)("running")
+    active = false
+    next.observeTool!(call)("resuming")
+    expect(sent).toHaveLength(2)
+  } finally {
+    clearCurrentRunMessageQueue(channel, "owner")
   }
 })
 

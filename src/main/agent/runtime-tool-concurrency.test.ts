@@ -6,11 +6,14 @@ import { describe, expect, it, vi } from "vitest"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
 import { ToolMessage } from "@langchain/core/messages"
 import { ApprovalDecisionBroker } from "./approval-decision-broker"
+import { isShellTaskMonitorToolName } from "./shell-task-monitor"
+import { botToolPolicy, botToolSequence } from "./bot-tool-admission"
 import * as admission from "./tool-admission"
 import { classifyCommandConcurrency } from "./exec-policy"
 import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 
 interface ToolRequest {
+  tool?: object
   toolCall: { id: string; name: string }
   runtime?: { signal?: AbortSignal }
 }
@@ -62,7 +65,11 @@ function createHarness() {
     "classifyCommandConcurrency",
     "workflowRunManager",
     "DESIGN_CAPABILITY_TOOL_NAMES",
-    `const {runAdmittedTool, ToolQueueBusy, userInputTools} = admission;
+    "isShellTaskMonitorToolName",
+    "botToolPolicy",
+    "botToolSequence",
+    `const {runAdmittedTool, ToolQueueBusy, userInputTools,
+      createScopedToolGate, getRegisteredToolConcurrency, runDetachedToolWork} = admission;
     const pendingWorkflowLaunchError = () => undefined;
     ${compiled}\nreturn {
       create: createGradedToolConcurrencyMiddleware, classifyToolConcurrency,
@@ -78,16 +85,23 @@ function createHarness() {
     (middleware: ConcurrencyMiddleware) => middleware,
     classifyCommandConcurrency,
     { isActive: (queueId: string) => activeWorkflows.has(queueId) },
-    DESIGN_CAPABILITY_TOOL_NAMES
+    DESIGN_CAPABILITY_TOOL_NAMES,
+    isShellTaskMonitorToolName,
+    botToolPolicy,
+    botToolSequence
   ) as {
     create: (queueId: string, monitors?: WeakSet<object>, options?: {
-      workflowThreadId?: string; botTaskRunId?: string
+      workflowThreadId?: string; botTaskRunId?: string; localExclusiveTool?: { name: string }
     }) => ConcurrencyMiddleware
     clear: (threadId: string) => void
     sizes: () => [number, number]
     withBotFileAccess: typeof import("./runtime").withBotFileAccess
     withToolFileWriteLock: typeof import("./runtime").withToolFileWriteLock
-    classifyToolConcurrency: (call: ToolRequest["toolCall"]) => string
+    classifyToolConcurrency: (
+      call: ToolRequest["toolCall"],
+      tool?: object,
+      scope?: { tool: { name: string }; name: string }
+    ) => string
   }
   function approvals(
     windows: { webContents: { id: number; send: () => void } }[],
@@ -179,6 +193,35 @@ describe("runtime admission lifetimes", () => {
     expect(sizes()).toEqual([0, 0])
   })
 
+  it("reacquires the current workspace lock for a retained local scope after idle cleanup", async () => {
+    const { create, clear, sizes, withToolFileWriteLock, withBotFileAccess } = createHarness()
+    const tool = { name: "graph_note" }
+    const gate = create("shared", undefined, { localExclusiveTool: tool })
+    const call = { ...request(tool.name), tool }
+    await gate.wrapToolCall(call, async () => "initial")
+    expect(sizes()).toEqual([0, 0])
+
+    const release = deferred()
+    const writer = withToolFileWriteLock("shared", () => release.promise)
+    const start = vi.fn(async () => "local")
+    const local = gate.wrapToolCall(call, start)
+    clear("shared")
+    const read = vi.fn(async () => "browser")
+    const browser = withBotFileAccess("shared", read, new AbortController().signal)
+    try {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(start).not.toHaveBeenCalled()
+      expect(read).not.toHaveBeenCalled()
+      expect(sizes()).toEqual([1, 0])
+    } finally {
+      release.resolve()
+      await Promise.all([writer, local, browser])
+    }
+    expect(start).toHaveBeenCalledOnce()
+    expect(read).toHaveBeenCalledOnce()
+    expect(sizes()).toEqual([0, 0])
+  })
+
   it("shares three slots across a Bot parent's graphs and grants a second parent its own three", async () => {
     const { create, sizes } = createHarness()
     const graph = (botTaskRunId: string) => create("workspace", undefined, {
@@ -224,6 +267,228 @@ describe("runtime admission lifetimes", () => {
     }
     expect(start).toHaveBeenCalledOnce()
     expect(sizes()).toEqual([0, 0])
+  })
+})
+
+describe("registered tool concurrency", () => {
+  const { classifyToolConcurrency: classify } = createHarness()
+
+  it("only recognizes the registered instance under its original name", () => {
+    const tool = { name: "query" }
+    const call = request(tool.name).toolCall
+    expect(admission.registerToolConcurrency(tool, "shared")).toBe(tool)
+    expect(admission.registerToolConcurrency(tool, "shared")).toBe(tool)
+    expect(() => admission.registerToolConcurrency(tool, "independent")).toThrow()
+    expect(classify(call, tool)).toBe("shared")
+    expect(classify(call)).toBe("exclusive")
+    expect(classify(call, { ...tool, metadata: { concurrency: "shared" } })).toBe("exclusive")
+    const unregistered = {
+      get name() {
+        throw new Error("untrusted getter")
+      }
+    }
+    expect(classify(call, unregistered)).toBe("exclusive")
+    expect(classify(request("other").toolCall, tool)).toBe("exclusive")
+    tool.name = "other"
+    expect(classify(call, tool)).toBe("exclusive")
+    expect(classify(request("other").toolCall, tool)).toBe("exclusive")
+    expect(() => admission.registerToolConcurrency(tool, "shared")).toThrow()
+    expect(() => admission.registerToolConcurrency({ name: " " }, "shared")).toThrow()
+    expect(() => admission.registerToolConcurrency(tool, "bypass" as never)).toThrow(TypeError)
+  })
+
+  it("cannot override reserved tiers or a failed conditional exemption", () => {
+    const reserved = [
+      "bot_send_message",
+      "bot_browser",
+      "bot_request_browser_help",
+      "bot_work_read",
+      "bot_schedule",
+      "bot_deliver_files",
+      "bot_work_result_read",
+      "bot_set_reply_mentions",
+      "request_user_input",
+      "monitor",
+      "task_output",
+      "workflow",
+      "invoke_deferred_tool",
+      "execute",
+      "code_exec",
+      "save_code_exec_tool",
+      "manage_scheduler",
+      "manage_skill",
+      "task",
+      "write_file",
+      "read_file",
+      ...DESIGN_CAPABILITY_TOOL_NAMES
+    ]
+    for (const name of reserved) {
+      const call = request(name).toolCall
+      const expected = classify(call)
+      const tool = { name }
+      expect(classify(call, tool, { tool, name }), name).toBe(expected)
+      for (const policy of ["shared", "independent"] as const) {
+        const instance = admission.registerToolConcurrency({ name }, policy)
+        expect(classify(call, instance), name).toBe(expected)
+      }
+    }
+  })
+
+  it("restricts local exclusivity to the original default fallback instance", () => {
+    const tool = { name: "local" }
+    const scope = { tool, name: tool.name }
+    const call = request(tool.name).toolCall
+    expect(classify(call, tool, scope)).toBe("local-exclusive")
+    expect(classify(call, tool)).toBe("exclusive")
+    expect(classify(call, undefined, scope)).toBe("exclusive")
+    expect(classify(call, { ...tool }, scope)).toBe("exclusive")
+    expect(
+      classify(
+        call,
+        {
+          get name(): never {
+            throw new Error("foreign tool")
+          }
+        },
+        scope
+      )
+    ).toBe("exclusive")
+    tool.name = "renamed"
+    expect(classify(call, tool, scope)).toBe("exclusive")
+    expect(classify(request(tool.name).toolCall, tool, scope)).toBe("exclusive")
+    for (const policy of ["shared", "independent"] as const) {
+      const registered = admission.registerToolConcurrency({ name: call.name }, policy)
+      expect(classify(call, registered, { tool: registered, name: call.name })).toBe(policy)
+    }
+  })
+
+  it.each(["local", "queue"])("reports the correct call on %s contention", async (where) => {
+    const { create } = createHarness()
+    const tool = { name: "local" }
+    const scoped = create("same", undefined, { localExclusiveTool: tool })
+    const legacy = create("same")
+    const release = deferred()
+    const started = deferred()
+    const hold = async () => {
+      started.resolve()
+      await release.promise
+      return "done"
+    }
+    const held =
+      where === "local"
+        ? scoped.wrapToolCall({ ...request(tool.name), tool }, hold)
+        : legacy.wrapToolCall(request("code_exec"), hold)
+    const handler = vi.fn(async () => "late")
+    await started.promise
+    vi.useFakeTimers()
+    try {
+      const owner = new AbortController()
+      const cancelled = scoped.wrapToolCall(request("read_file", owner.signal), handler)
+      await vi.advanceTimersByTimeAsync(0)
+      owner.abort()
+      await expect(cancelled).rejects.toBe(owner.signal.reason)
+      const pending = scoped.wrapToolCall(
+        { toolCall: { name: "read_file", id: "waiting" } },
+        handler
+      )
+      await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS)
+      expect(await pending).toMatchObject({
+        status: "error",
+        name: "read_file",
+        tool_call_id: "waiting"
+      })
+    } finally {
+      vi.useRealTimers()
+      release.resolve()
+      await held
+    }
+    const ok = async () => "ok"
+    expect(await scoped.wrapToolCall({ ...request(tool.name), tool }, ok)).toBe("ok")
+    expect(await legacy.wrapToolCall(request("code_exec"), ok)).toBe("ok")
+    expect(handler).not.toHaveBeenCalled()
+  })
+
+  it("returns a resume error to the original file call when a local writer blocks it", async () => {
+    const { create } = createHarness()
+    const tool = { name: "local" }
+    const gate = create("resume", undefined, { localExclusiveTool: tool })
+    const waiting = deferred()
+    const decision = deferred()
+    const release = deferred()
+    const entered = deferred()
+    const mutate = vi.fn()
+    const fileCall = { name: "write_file", id: "file-call", args: {} }
+    const pending = gate.wrapToolCall({ toolCall: fileCall }, async () => {
+      await admission.waitForToolApproval(
+        {
+          id: "approval",
+          tool_call: fileCall,
+          operation: "write_file",
+          cwd: process.cwd(),
+          safety_level: "needs_approval",
+          allowed_decisions: ["approve", "reject"],
+          allowed_approval_types: ["approve", "reject"]
+        },
+        () => {
+          waiting.resolve()
+          return decision.promise
+        }
+      )
+      mutate()
+      return "ok"
+    })
+    await waiting.promise
+    const held = gate.wrapToolCall({ ...request(tool.name), tool }, async () => {
+      entered.resolve()
+      await release.promise
+      return "done"
+    })
+    await entered.promise
+    vi.useFakeTimers()
+    try {
+      decision.resolve()
+      await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS)
+      expect(await pending).toMatchObject({
+        tool_call_id: "file-call",
+        status: "error",
+        content: new admission.ToolQueueBusy("resume").message
+      })
+    } finally {
+      vi.useRealTimers()
+      release.resolve()
+      await held
+    }
+    expect(mutate).not.toHaveBeenCalled()
+    expect(await create("resume").wrapToolCall(request("code_exec"), async () => "ok")).toBe("ok")
+  })
+
+  it("keeps shared cancellation and timeout receipts without running late", async () => {
+    const gate = createHarness().create("queued")
+    const tool = admission.registerToolConcurrency({ name: "query" }, "shared")
+    const release = deferred()
+    const started = deferred()
+    const held = gate.wrapToolCall(request("code_exec"), async () => {
+      started.resolve()
+      await release.promise
+      return "done"
+    })
+    await started.promise
+    const handler = vi.fn(async () => "late")
+    vi.useFakeTimers()
+    try {
+      const controller = new AbortController()
+      const pending = gate.wrapToolCall({ ...request(tool.name, controller.signal), tool }, handler)
+      controller.abort()
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+      const queued = gate.wrapToolCall({ ...request(tool.name), tool }, handler)
+      await vi.advanceTimersByTimeAsync(admission.TOOL_QUEUE_WAIT_MS)
+      expect(await queued).toMatchObject({ status: "error", tool_call_id: tool.name })
+    } finally {
+      vi.useRealTimers()
+      release.resolve()
+      await held
+    }
+    expect(handler).not.toHaveBeenCalled()
   })
 })
 

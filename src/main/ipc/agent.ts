@@ -1,3 +1,4 @@
+import type { ObserveTool } from "../../shared/tool-phase"
 import type { RequirementDesignTurnLease } from "./requirements"
 import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
@@ -5564,7 +5565,7 @@ function getCompletedTaskTitle(threadTitle: string | undefined, message: string)
   return prompt.length > 18 ? `${prompt.slice(0, 18)}...` : prompt
 }
 
-const retryCandidateByChannel = new Map<string, symbol>()
+const retryCandidateByChannel = new Map<string, { attempt: number }>()
 
 function publishTurnModelFailover(
   window: BrowserWindow,
@@ -5649,8 +5650,19 @@ export function buildModelRetryHooks(
   isActive: () => boolean = () => true,
   managedThreadId?: string
 ): ModelRetryHooks {
-  // Ignore late retry events from a previous candidate.
-  const candidate = Symbol()
+  return buildDesktopRunHooks(window, channel, isActive, managedThreadId, false).retryHooks
+}
+
+export function buildDesktopRunHooks(
+  window: BrowserWindow,
+  channel: string,
+  isActive: () => boolean = () => true,
+  managedThreadId: string | undefined,
+  desktopMain: boolean
+): { retryHooks: ModelRetryHooks; observeTool?: ObserveTool } {
+  // Use a single candidate guard for both independent observers. Only the main
+  // agent receives observeTool. Retry hooks can be inherited by child graphs.
+  const candidate = { attempt: 0 }
   if (isActive()) retryCandidateByChannel.set(channel, candidate)
   const isCurrentCandidate = (): boolean => isActive() && retryCandidateByChannel.get(channel) === candidate
   const safeSend = (payload: unknown): void => {
@@ -5665,7 +5677,7 @@ export function buildModelRetryHooks(
   const sendRetry = (info: ModelRetryInfo): void => {
     safeSend({ type: "custom", data: { type: "model_retry", ...info } })
   }
-  return {
+  const retryHooks: ModelRetryHooks = {
     isManagedSession: managedThreadId
       ? () => isActiveManagedRunSession(managedThreadId)
       : undefined,
@@ -5678,6 +5690,16 @@ export function buildModelRetryHooks(
       })
     }
   }
+  if (!desktopMain || managedThreadId || isManagedTransportWindow(window)) return { retryHooks }
+  const observeTool: ObserveTool = call => {
+    const attempt = candidate.attempt
+    return phase => {
+      if (attempt === candidate.attempt) {
+        safeSend({ type: "custom", data: { type: "tool_phase", invocation: call, toolPhase: phase } })
+      }
+    }
+  }
+  return { retryHooks, observeTool }
 }
 
 const STREAM_DISCONNECT_MAX_RETRIES = 2
@@ -5869,6 +5891,9 @@ export function resetFailedStreamAttempt(
     inFlightMessageIds.clear()
     return
   }
+  // Reconnect may reuse the very same agent. Fence callbacks from the old attempt.
+  const candidate = retryCandidateByChannel.get(channel)
+  if (candidate) candidate.attempt++
   const attempt = streamTranscriptAttempts.get(pendingStreamTranscriptKey(threadId, runToken))
   let rollback: ReturnType<ThreadMessageStreamAttempt["rollback"]> | undefined
   try {
@@ -9933,13 +9958,15 @@ export function registerAgentHandlers(
               disableSubagents: shouldDisableNormalModeSubagents(effectiveAgentMode, metadata),
               traceContext: runtimeTraceContext,
               soloTaskTraceManager,
-                turnChangedFiles: stopContextCollector.changedFiles,
-                retryHooks: buildModelRetryHooks(
-                  window,
-                  channel,
-                  () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
-                  harnessAgentContext.managedExecution ? threadId : undefined
-                ),
+              turnChangedFiles: stopContextCollector.changedFiles,
+              ...buildDesktopRunHooks(
+                window,
+                channel,
+                () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
+                harnessAgentContext.managedExecution ? threadId : undefined,
+                runExecutionContext.source === "desktop" && metadata.botHostId !== "local" &&
+                  effectiveAgentMode === "normal"
+              ),
               onHookResult,
               onFailureFuseNotice,
               onContextCompaction,
@@ -12944,11 +12971,12 @@ export function registerAgentHandlers(
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(resumeAgentMode, metadata),
               agentMode: resumeAgentMode,
-              retryHooks: buildModelRetryHooks(
+              ...buildDesktopRunHooks(
                 window,
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
-                harnessAgentContext.managedExecution ? threadId : undefined
+                harnessAgentContext.managedExecution ? threadId : undefined,
+                metadata.botHostId !== "local" && resumeAgentMode === "normal"
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -14177,11 +14205,12 @@ export function registerAgentHandlers(
               abortSignal: abortController.signal,
               ...foregroundToolPolicy(interruptAgentMode, metadata),
               agentMode: interruptAgentMode,
-              retryHooks: buildModelRetryHooks(
+              ...buildDesktopRunHooks(
                 window,
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
-                harnessAgentContext.managedExecution ? threadId : undefined
+                harnessAgentContext.managedExecution ? threadId : undefined,
+                metadata.botHostId !== "local" && interruptAgentMode === "normal"
               ),
               onHookResult,
               onFailureFuseNotice,

@@ -50,6 +50,7 @@ describe("tool admission lifecycle", () => {
     const shell = Promise.withResolvers<void>()
     const entered = Promise.withResolvers<void>()
     const waiting = Promise.withResolvers<void>()
+    const phases: string[] = []
     const first = runAdmittedTool(lock, "write", async () => {
       retainToolPermitForHumanGate()
       entered.resolve()
@@ -58,7 +59,7 @@ describe("tool admission lifecycle", () => {
         waiting.resolve()
         return shell.promise
       })
-    }, undefined, true)
+    }, undefined, true, phase => phases.push(phase))
 
     await entered.promise
     const conflict = vi.fn(async () => {})
@@ -76,8 +77,24 @@ describe("tool admission lifecycle", () => {
     await expired
     shell.resolve()
     await first
+    expect(phases).toEqual(["awaiting_approval", "running"])
     await lock.write(async () => {})
     expect(conflict).not.toHaveBeenCalled()
+  })
+
+  it("never reports a rejected command as restarting, even when the observer fails", async () => {
+    const lock = new AsyncRWLock()
+    const phases: string[] = []
+    const decision = { type: "reject", tool_call_id: "another-id" }
+    const result = await runAdmittedTool(lock, "write",
+      () => waitForToolApproval(approval, async () => decision),
+      undefined, true, phase => {
+        phases.push(phase)
+        throw new Error("renderer unavailable")
+      })
+    expect(result).toBe(decision)
+    expect(phases).toEqual(["awaiting_approval", "declined"])
+    await lock.write(async () => {})
   })
 
   it("never mutates after resuming an approved call times out", async () => {
@@ -85,6 +102,7 @@ describe("tool admission lifecycle", () => {
     const lock = new AsyncRWLock()
     const entered = Promise.withResolvers<void>()
     const answer = Promise.withResolvers<string>()
+    const phases: string[] = []
     const mutate = vi.fn()
     const run = runAdmittedTool(
       lock,
@@ -97,7 +115,8 @@ describe("tool admission lifecycle", () => {
         mutate()
       },
       undefined,
-      true
+      true,
+      phase => phases.push(phase)
     )
     await entered.promise
     const release = await lock.take("write")
@@ -108,6 +127,7 @@ describe("tool admission lifecycle", () => {
     await failure
     release()
     await lock.write(async () => {})
+    expect(phases).toEqual(["awaiting_approval", "resuming"])
     expect(mutate).not.toHaveBeenCalled()
   })
 

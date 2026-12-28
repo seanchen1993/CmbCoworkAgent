@@ -68,6 +68,38 @@ function serialized(type: string, id: string, content = "history") {
   return { id: ["langchain_core", "messages", type], kwargs: { id, content } }
 }
 
+it("routes only the exact main tools node past a running sibling task", () => {
+  const convert = createTransport()
+  const calls = [
+    { id: "read", name: "read_file", args: { file_path: "b" } },
+    { id: "child", name: "task", args: { subagent_type: "general-purpose", description: "review" } }
+  ]
+  const parent = serialized("AIMessage", "parent", "")
+  convert({ type: "stream", mode: "values", data: {
+    messages: [{ ...parent, kwargs: { ...parent.kwargs, tool_calls: calls } }]
+  } })
+  const begin = () => convert({ type: "custom", data: {
+    type: "tool_phase", toolPhase: "running",
+    invocation: { parentId: "parent", slot: 0, callId: "read", checkpointNs: "tools:main" }
+  } })
+  const receive = (ns: string, id: string, owner?: string) => convert({
+    type: "stream", mode: "messages", data: [
+      { id: ["ToolMessage"], kwargs: { id, name: "read_file", tool_call_id: "read", content: id } },
+      { langgraph_checkpoint_ns: ns, cmb_subagent_owner_tool_call_id: owner }
+    ]
+  })
+  begin()
+  const nested = receive("tools:child|tools:inner", "nested", "child")
+  expect(nested.some(e => e.event === "messages")).toBe(false)
+  expect(nested.some(e => (e.data as { type?: string }).type === "subagent_transcript_message")).toBe(true)
+  expect(messageId(receive("tools:main", "early"))).toBe("early")
+  // The matching proof is one-shot. A repeated ID alone must not bypass routing.
+  expect(receive("tools:main", "later").some(e => e.event === "messages")).toBe(false)
+  begin()
+  reset(convert, [])
+  expect(receive("tools:main", "after-reset", "child").some(e => e.event === "messages")).toBe(false)
+})
+
 it("keeps usage events from chunks and snapshots without logging token metadata", () => {
   const log = vi.spyOn(console, "log").mockImplementation(() => undefined)
   try {

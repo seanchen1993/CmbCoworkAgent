@@ -54,9 +54,12 @@ import { randomUUID } from "crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
-import { botToolSequence } from "./bot-tool-admission"
+import { botToolPolicy, botToolSequence } from "./bot-tool-admission"
 import {
+  createScopedToolGate,
+  getRegisteredToolConcurrency,
   runAdmittedTool,
+  runDetachedToolWork,
   waitForToolApproval,
   ToolQueueBusy,
   userInputTools,
@@ -234,7 +237,7 @@ import {
   humanInTheLoopMiddleware,
   tool as lcTool
 } from "langchain"
-import { HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import {
   patchConfig,
   raceWithSignal,
@@ -242,6 +245,8 @@ import {
   type RunnableConfig
 } from "@langchain/core/runnables"
 import { createBotResultReportMiddleware } from "./bot-turn-context"
+import type { ObserveTool, ToolPhase } from "../../shared/tool-phase"
+import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
 import { Command, getCurrentTaskInput, getWriter, isGraphBubbleUp } from "@langchain/langgraph"
 import { z } from "zod"
 
@@ -740,15 +745,19 @@ coordinatorWorkerManager.setWorkerApprovalProbe(hasPendingApprovalForRuntimeThre
 
 // ─── Tool concurrency: AsyncRWLock (writer-preferring) ──────────────────────
 //
-// Mirrors Codex's `ToolCallRuntime` model (codex-rs/core/src/tools/parallel.rs):
+// The default gate is still queue-wide. A closed graph can opt into local
+// exclusion for one tool. Its middleware lifetime can span multiple batches,
+// unlike Codex's per-sampling-request ToolCallRuntime.
 //   - shared (read lock): reads and file tools with backend resource locking
 //   - exclusive (write lock): side-effecting tools that must run alone
+//   - local-exclusive: middleware write plus queue read, excluding legacy writers
+//   - independent: trusted tools that manage their own resource conflicts
 //   - bypass: task orchestration, bounded separately from resource access
 //
 // Pause only at trusted human decision points. File tools take their resource
 // locks after approval, once they have regained admission.
 
-type ToolConcurrencyTier = "exclusive" | "shared" | "bypass"
+type ToolConcurrencyTier = "exclusive" | "local-exclusive" | "shared" | "independent" | "bypass"
 
 /**
  * Tools that mutate cross-tool shared state (tool registry, scheduler, skill
@@ -844,7 +853,9 @@ function executeCommandFromToolArgs(args: unknown): string | null {
 }
 
 function classifyToolConcurrency(
-  toolCall: { name?: string; args?: unknown } | undefined
+  toolCall: { name?: string; args?: unknown } | undefined,
+  tool?: object,
+  scope?: { tool: { name: string }; name: string }
 ): ToolConcurrencyTier {
   const toolName = toolCall?.name
   if (!toolName) return "exclusive" // safety default: unknown → write lock
@@ -858,11 +869,23 @@ function classifyToolConcurrency(
       : "exclusive"
   }
   if (SHARED_TOOL_NAMES.has(toolName)) return "shared"
-  // Unknown tools (eager MCP tools registered with runtime toolId names,
-  // dynamic plugin tools, custom extras) default to EXCLUSIVE. This matches
-  // Codex's `configured_tool_supports_parallel` default (false). Opting in
-  // to `shared` requires explicit whitelisting — unknown = unsafe.
-  return "exclusive"
+  // Only the default exclusive fallback is eligible. Never reinterpret a hard
+  // exclusion, an unsafe command, or a failed capability check as local.
+  const policy =
+    getRegisteredToolConcurrency(tool, toolName) ??
+    (scope && scope.tool === tool && scope.name === toolName && scope.tool.name === toolName
+      ? "local-exclusive"
+      : undefined)
+  if (!policy) return "exclusive"
+  // A failed capability, identity or action check in the middleware must stay exclusive.
+  if (
+    isShellTaskMonitorToolName(toolName) ||
+    botToolPolicy(toolName) ||
+    toolName === "request_user_input"
+  ) {
+    return "exclusive"
+  }
+  return policy
 }
 
 function duplicateWorkflowError(threadId: string): string | undefined {
@@ -910,11 +933,14 @@ function runWorkspaceTool<T>(
   mode: "read" | "write",
   operation: () => Promise<T>,
   signal?: AbortSignal,
-  interactive = false
+  interactive = false,
+  report?: (phase: ToolPhase) => void,
+  local?: AsyncRWLock
 ): Promise<T> {
-  return toolConcurrencyLocks.use(queueId, lock =>
-    runAdmittedTool(lock, mode, operation, signal, interactive)
-  )
+  return toolConcurrencyLocks.use(queueId, lock => {
+    const gate = local ? createScopedToolGate(local, lock) : lock
+    return runAdmittedTool(gate, mode, operation, signal, interactive, report)
+  })
 }
 
 /** Reuse the same workspace mutex when a trusted tool locks only its file-I/O phase. */
@@ -945,6 +971,38 @@ export function clearToolConcurrencyLocksForThread(threadId: string): void {
   }
 }
 
+// The SDK copies tool calls. Bind only an unambiguous call in the requesting batch.
+// Observers must never participate in admission, approval or error handling.
+function toolPhaseReporter(
+  observe: ObserveTool | undefined,
+  messages: readonly BaseMessage[] | undefined,
+  call: { id?: string; name?: string } | undefined,
+  signal?: AbortSignal,
+  checkpointNs?: unknown
+): ((phase: ToolPhase) => void) | undefined {
+  if (!observe || !call?.id || call.name === "task") return
+  try {
+    const parent = messages?.at(-1)
+    if (!parent?.id || !AIMessage.isInstance(parent)) return
+    const calls = parent.tool_calls ?? []
+    const slot = calls.findIndex(item => item.id === call.id)
+    if (slot < 0 || calls[slot].name !== call.name ||
+        calls.some((item, i) => i !== slot && item.id === call.id)) return
+    const send = observe({
+      parentId: parent.id, slot, callId: call.id,
+      ...(typeof checkpointNs === "string" && /^tools:[^|:]+$/.test(checkpointNs)
+        ? { checkpointNs } : {}),
+      ...getMessageProviderTupleFromMetadata(parent.additional_kwargs)
+    })
+    return phase => {
+      if (signal?.aborted) return
+      try { send(phase) } catch { /* Display only. */ }
+    }
+  } catch {
+    return undefined
+  }
+}
+
 function createGradedToolConcurrencyMiddleware(
   queueId: string,
   shellMonitors?: WeakSet<object>,
@@ -952,12 +1010,22 @@ function createGradedToolConcurrencyMiddleware(
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     botTaskRunId,
-    workflowThreadId = queueId
+    workflowThreadId = queueId,
+    observeTool,
+    localExclusiveTool
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
     botTaskRunId?: string
     workflowThreadId?: string
+    observeTool?: ObserveTool
+    /**
+     * Internal opt-in for a closed graph with one middleware instance of its own.
+     * Only for a trusted, graph-local tool with a fixed dispatch chain. Never
+     * derive this from config or enable for dynamic hooks, subagent middleware
+     * reuse, or recovery across graphs. Existing application graphs omit it.
+     */
+    localExclusiveTool?: { name: string }
   } = {}
 ) {
   // Only temporary task slots follow the Bot parent run. File operations and
@@ -968,6 +1036,11 @@ function createGradedToolConcurrencyMiddleware(
   // This map belongs to a single run, not to every Bot using the directory.
   // Host transactions still fence conflicting writes from other runs.
   const botEffects = userInputWithoutToolLock ? new ToolAdmissionPool(() => new AsyncRWLock()) : undefined
+  // Keep the scope local to this middleware. Lease the workspace lock per
+  // invocation so idle lock reclamation cannot split a queue across graphs.
+  const scope = localExclusiveTool
+    ? { tool: localExclusiveTool, name: localExclusiveTool.name, lock: new AsyncRWLock() }
+    : undefined
   return createMiddleware({
     name: "gradedToolConcurrency",
     wrapToolCall: async (request, handler) => {
@@ -991,14 +1064,21 @@ function createGradedToolConcurrencyMiddleware(
       }
       const rejected = duplicate()
       if (rejected) return rejected
-      if (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool)))
+      const report = observeTool && toolPhaseReporter(
+        observeTool, request.state?.messages, toolCall, signal, request.runtime?.configurable?.checkpoint_ns
+      )
+      const invoke = () => {
+        report?.("running")
         return handler(request)
+      }
+      if (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool)))
+        return invoke()
 
       const sequence = userInputWithoutToolLock || botBrowserToolsOwnFileLock
         ? botToolSequence(request.tool, toolCall?.name, toolCall?.args, userInputWithoutToolLock, botBrowserToolsOwnFileLock)
         : null
-      if (sequence === "") return handler(request)
-      const tier = classifyToolConcurrency(toolCall)
+      if (sequence === "") return invoke()
+      const tier = classifyToolConcurrency(toolCall, request.tool, scope)
       // A task can legitimately wait for long-running children. Only cancellation ends its wait.
       if (tier === "bypass") {
         return taskConcurrencyLimiters.use(taskKey, taskLimiter =>
@@ -1007,19 +1087,26 @@ function createGradedToolConcurrencyMiddleware(
       }
       try {
         if (sequence && botEffects) {
+          report?.("admitting")
           return await botEffects.use(sequence, effect =>
-            runAdmittedTool(effect, "write", async () => handler(request), signal)
+            runAdmittedTool(effect, "write", async () => invoke(), signal)
           )
+        }
+        if (tier === "independent") {
+          return await runDetachedToolWork(async () => invoke())
         }
         const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
           toolCall?.name ?? ""
         )
+        report?.("admitting")
         return await runWorkspaceTool(
           queueId,
           tier === "shared" ? "read" : "write",
-          async () => duplicate() ?? handler(request),
+          async () => duplicate() ?? invoke(),
           signal,
-          interactive
+          interactive,
+          report,
+          tier === "shared" || tier === "local-exclusive" ? scope?.lock : undefined
         )
       } catch (error) {
         signal?.throwIfAborted()
@@ -2767,6 +2854,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
     botTaskRunId,
+    observeTool: observeToolPhase,
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     toolHookMiddleware,
@@ -3358,7 +3446,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   const gradedToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId }
+    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId, observeTool: observeToolPhase }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
@@ -5715,6 +5803,7 @@ export interface CreateAgentRuntimeOptions {
   toolConcurrencyQueueId?: string
   /** Host-issued parent run for temporary Bot task slots, shared across model failover. */
   botTaskRunId?: string
+  observeTool?: ObserveTool
   /** Trusted shared-workspace hosts may wait for native choices/handoffs without the file tool lock. */
   userInputWithoutToolLock?: boolean
   /** Trusted Bot tools acquire this same file lock for uploads, after any human-control wait. */
@@ -8303,6 +8392,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
     botTaskRunId: options.botTaskRunId,
+    observeTool: options.observeTool,
     userInputWithoutToolLock: options.userInputWithoutToolLock,
     botBrowserToolsOwnFileLock: options.botBrowserToolsOwnFileLock,
     toolHookMiddleware,

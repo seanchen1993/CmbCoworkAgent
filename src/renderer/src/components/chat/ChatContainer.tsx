@@ -155,6 +155,7 @@ import {
   useCompactToolDisplay
 } from "@/lib/compact-tool-preference"
 import { compactGapToolKeys, compactToolTailIndex, findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
+import { matchesToolBatch } from "@/lib/live-tool-phases"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import {
   messageHasVisibleRow,
@@ -432,7 +433,7 @@ import {
   isChatScrollDetached,
   mergeChatScrollEffects,
   resolveChatBottomScrollWriter,
-  shouldConfirmChatViewportBottom,
+  resolveChatViewportScrollEvent,
   shouldFollowChatOutput,
   transitionChatScroll,
   type ChatScrollEffect,
@@ -470,7 +471,6 @@ function persistRemoteThreadTipDismissals(threadIds: Set<string>): void {
   }
 }
 const CHAT_AT_BOTTOM_THRESHOLD_PX = 32
-const CHAT_SCROLL_UP_DETACH_DELTA_PX = 1
 const CHAT_USER_SCROLL_INTENT_WINDOW_MS = 350
 const CHAT_BOTTOM_SETTLE_MAX_FRAMES = 60
 const CHAT_FOLLOW_SETTLE_MAX_FRAMES = 12
@@ -2521,6 +2521,7 @@ export function ChatContainer({
     repetitionPause,
     compactTurnOutcomes,
     toolCallStates,
+    liveToolPhases,
     pendingApprovals,
     goalUi,
     pendingApproval,
@@ -4109,6 +4110,7 @@ export function ChatContainer({
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
+      liveToolPhases,
       pendingApproval: presentedApproval,
       compactEnabled,
       isLoading,
@@ -4123,10 +4125,16 @@ export function ChatContainer({
         const orderedToolCalls: Array<{
           key: string
           call: { id: string; name: string; args: Record<string, unknown>; taskParentId?: string | null }
+          phase?: ToolCallState["phase"]
           historicalStatus?: ToolCallStatus
           beforeGap: boolean
         }> = []
 
+        // Never apply live phases to an older occurrence of a reused tool ID.
+        const batch = isLoading && liveToolPhases
+        const parent = batch && toolDerivationMessages.findLast(message =>
+          message.role === "assistant" && Boolean(message.tool_calls?.length))
+        const slots = batch && parent && matchesToolBatch(batch, parent) ? batch.slots : undefined
         const lastOccurrenceKeyByCallId = new Map<string, string>()
         let deliveredFileKeys: Set<string> | undefined
         for (const [messageIndex, message] of toolDerivationMessages.entries()) {
@@ -4146,7 +4154,10 @@ export function ChatContainer({
                 (deliveredFileKeys ??= new Set()).add(key)
               }
             }
+            const observed = message === parent && toolCall.name !== "task"
+              ? slots?.get(index) : undefined
             orderedToolCalls.push({
+              phase: observed?.id === toolCall.id ? observed.phase : undefined,
               key,
               call: toolCall,
               beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
@@ -4175,7 +4186,7 @@ export function ChatContainer({
         const nextStates = new Map<string, ToolCallState>()
         let completedTodoKeys: Set<string> | undefined
 
-        for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
+        for (const { key, call: toolCall, historicalStatus, beforeGap, phase } of orderedToolCalls) {
           const baseState =
             lastOccurrenceKeyByCallId.get(toolCall.id) === key &&
             (toolCall.taskParentId === undefined || toolCallStates[toolCall.id]?.taskParentId === toolCall.taskParentId)
@@ -4192,6 +4203,11 @@ export function ChatContainer({
             status = compactStatus ?? (result.is_error ? "failed" : "completed")
           } else if (historicalStatus) {
             status = historicalStatus
+          } else if (phase && !beforeGap && !gapCalls?.has(key)) {
+            status = phase === "awaiting_approval" || approvalKeys.has(key)
+              ? "awaiting_approval"
+              : phase === "running" ? "running" : "queued"
+            activeAssigned = true
           } else if (isTerminalToolCallStatus(baseState?.status) && !(compactEnabled && approvalKeys.has(key))) {
             status = baseState!.status
           } else if (approvalKeys.has(key)) {
@@ -4216,6 +4232,8 @@ export function ChatContainer({
           }
           nextStates.set(key, {
             id: toolCall.id,
+            ...(phase && (status === "running" || status === "queued" || status === "awaiting_approval")
+              ? { phase } : {}),
             status,
             name: toolCall.name || baseState?.name,
             args: mergedArgs,
@@ -5544,29 +5562,21 @@ export function ChatContainer({
       const distanceToBottom = scrollParent.scrollHeight - nextTop - scrollParent.clientHeight
       lastObservedScrollTopRef.current = nextTop
 
-      if (
-        nextTop < previousTop - CHAT_SCROLL_UP_DETACH_DELTA_PX &&
-        performance.now() <= upwardUserScrollIntentUntilRef.current
-      ) {
-        upwardUserScrollIntentUntilRef.current = 0
-        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-        return
-      }
       const state = chatScrollStateRef.current
-      if (
-        state &&
-        shouldConfirmChatViewportBottom({
-          distanceToBottom,
-          movementDelta: nextTop - previousTop,
-          atBottomThreshold: CHAT_AT_BOTTOM_THRESHOLD_PX,
-          detachDelta: CHAT_SCROLL_UP_DETACH_DELTA_PX,
-          detached: isChatScrollDetached(state),
-          downwardIntentActive: performance.now() <= downwardUserScrollIntentUntilRef.current,
-          scrollbarPointerActive: scrollbarUserIntentActiveRef.current
-        })
-      ) {
-        dispatchChatScrollEvent({ type: "BOTTOM_CONFIRMED" })
-      }
+      if (!state) return
+      const now = performance.now()
+      const event = resolveChatViewportScrollEvent({
+        distanceToBottom,
+        movementDelta: nextTop - previousTop,
+        atBottomThreshold: CHAT_AT_BOTTOM_THRESHOLD_PX,
+        detached: isChatScrollDetached(state),
+        upwardIntentActive: now <= upwardUserScrollIntentUntilRef.current,
+        downwardIntentActive: now <= downwardUserScrollIntentUntilRef.current,
+        scrollbarPointerActive: scrollbarUserIntentActiveRef.current
+      })
+      if (!event) return
+      if (event.type === "USER_DETACH") upwardUserScrollIntentUntilRef.current = 0
+      dispatchChatScrollEvent(event)
     }
     const cancelPendingHistoryAnchorFromUserGesture = (): void => {
       clearPendingChatSessionAnchor()
