@@ -519,10 +519,16 @@ async function main(): Promise<void> {
     await address.fill("https://internal.test/v1")
     assert.equal(await documentTools.inputValue(), "text")
     assert.ok(await documentTools.isEnabled())
+    await documentTools.selectOption("none")
+    await address.fill("http://internal.test/v1")
+    await saveCustom(9)
+    await address.fill("https://internal.test/v1")
+    assert.ok(await documentTools.isEnabled())
+    assert.equal(await documentTools.inputValue(), "none")
     const tools = await page.evaluate(() =>
       (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().slice(4)
     )
-    assert.deepEqual(tools.map(item => item.documentTools), ["image", "text", "text", "none"])
+    assert.deepEqual(tools.map(item => item.documentTools), ["image", "text", "text", "none", "none"])
     console.log("PASS default file programs, explicit opt-out, HTTPS eligibility and tool image limits")
   } finally {
     await app.close()

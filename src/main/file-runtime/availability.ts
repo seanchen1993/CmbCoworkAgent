@@ -2,7 +2,7 @@ import { app } from "electron"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import { getWindowsSandboxMode } from "../storage"
-import { canRunFileProgram } from "./runner"
+import { canRunFileProgram } from "./platform"
 
 declare const __CMB_DEV_RUNTIME_ROOT__: string
 

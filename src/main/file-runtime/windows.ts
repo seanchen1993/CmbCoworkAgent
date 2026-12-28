@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto"
 import { execFile, spawn } from "node:child_process"
-import { existsSync } from "node:fs"
+import { compiler, powershell, system, windowsSandboxAvailable } from "./platform"
 import {
   lstat,
   mkdir,
@@ -13,7 +13,7 @@ import {
   unlink,
   writeFile
 } from "node:fs/promises"
-import { release, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { basename, join, isAbsolute, relative } from "node:path"
 import { promisify } from "node:util"
 import launcher from "./isolated.py?raw"
@@ -27,20 +27,8 @@ import {
   type Runtime
 } from "./runner"
 
-const system = process.env.SystemRoot ?? ""
-const powershell = join(system, "System32/WindowsPowerShell/v1.0/powershell.exe")
-const compiler = join(system, "Microsoft.NET/Framework64/v4.0.30319/csc.exe")
+export { windowsSandboxAvailable }
 const exec = promisify(execFile)
-
-export function windowsSandboxAvailable(): boolean {
-  return (
-    process.platform === "win32" &&
-    process.arch === "x64" &&
-    isAbsolute(system) &&
-    Number(release().split(".")[2]) >= 17763 &&
-    [powershell, compiler].every(existsSync)
-  )
-}
 
 // Drop inherited permissions before placing any private data or executables here.
 // The path never becomes part of the fixed PowerShell command.

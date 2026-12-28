@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process"
-import { accessSync, constants } from "node:fs"
+import { macosSandboxAvailable, ps, sandbox } from "./platform"
 import { lstat, mkdtemp, mkdir, opendir, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, join, relative, isAbsolute } from "node:path"
@@ -14,19 +14,7 @@ import {
   runPreparedProgram
 } from "./runner"
 
-const sandbox = "/usr/bin/sandbox-exec"
-const ps = "/bin/ps"
-
-export function macosSandboxAvailable(): boolean {
-  if (process.platform !== "darwin" || process.arch !== "arm64" || !process.getuid?.()) return false
-  try {
-    accessSync(sandbox, constants.X_OK)
-    accessSync(ps, constants.X_OK)
-    return true
-  } catch {
-    return false
-  }
-}
+export { macosSandboxAvailable }
 
 // Pass every path through sandbox-exec's parameter table, never as Scheme source.
 // Only the bundled interpreter may exec. No fork, network, system services or

@@ -52,8 +52,8 @@ vi.mock("../storage", () => ({
 vi.mock("../models/registry", () => ({ getModelConfigByRef: () => f.model }))
 vi.mock("../models/attachment-route", () => ({ attachmentRouteFingerprint: () => f.model.baseUrl }))
 vi.mock("../models/document-tools", () => ({ documentToolsFor: () => "text" }))
+vi.mock("./platform", () => ({ canRunFileProgram: () => true }))
 vi.mock("./runner", () => ({
-  canRunFileProgram: () => true,
   runFileProgram: f.run,
   programErrorCode: (error: Error) => error.message,
   outputFormats: ["txt"]

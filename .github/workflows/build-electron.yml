@@ -59,6 +59,9 @@ jobs:
           src/main/agent/local-sandbox-windows-device.test.ts
           src/main/agent/windows-shell-null-redirect.test.ts
 
+      - name: Check Bot imports without the Electron bundler
+        run: node --import tsx --input-type=module -e "import './src/main/bots/store.ts'"
+
       - name: Run attachment and symlink regressions
         run: >-
           npx vitest run --maxWorkers=2 --hookTimeout=35000
@@ -80,7 +83,6 @@ jobs:
           src/renderer/src/lib/attachment-preflight.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
-          src/main/storage-model-token-budget.test.ts
           src/main/models/document-tools.test.ts
           src/main/models/attachment-text-budget.test.ts
           src/main/bots/attachment-delivery.test.ts

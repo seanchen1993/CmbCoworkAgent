@@ -598,7 +598,7 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
-          ...(showDocumentTools && defaultTools !== "none" ? declaredDocumentTools(shownTools) : {}),
+          ...(showDocumentTools ? declaredDocumentTools(defaultTools === "none" ? config.documentTools : shownTools) : {}),
           inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
           // Preserve provider limits even while image input is disabled.
           imageInputLimits: config.imageInputLimits,

@@ -1,9 +1,9 @@
 import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
-import { windowsSandboxAvailable, runWindowsProgram } from "./windows"
-import { macosSandboxAvailable, runMacosProgram } from "./macos"
+import { runWindowsProgram } from "./windows"
+import { runMacosProgram } from "./macos"
 import { spawn } from "node:child_process"
-import { existsSync } from "node:fs"
+import { bwrap, canRunFileProgram, libs } from "./platform"
 import fsp, {
   mkdtemp,
   readFile,
@@ -46,20 +46,8 @@ export type Program = {
   outputs: { key: string; format: string }[]
 }
 
-const bwrap = "/usr/bin/bwrap"
-const libs = "/lib/x86_64-linux-gnu"
+export { canRunFileProgram }
 const mib = 1024 ** 2
-
-export function canRunFileProgram(): boolean {
-  if (process.platform === "win32") return windowsSandboxAvailable()
-  if (process.platform === "darwin") return macosSandboxAvailable()
-  return (
-    process.platform === "linux" &&
-    process.arch === "x64" &&
-    process.getuid?.() !== 0 &&
-    [bwrap, libs + "/libseccomp.so.2", "/lib64", "/dev/shm"].every(existsSync)
-  )
-}
 
 export class ProgramFailure extends Error {}
 // Only host-defined hints may enter a persisted tool receipt. Treat even the
