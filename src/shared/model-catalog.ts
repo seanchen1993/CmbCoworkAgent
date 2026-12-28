@@ -66,11 +66,33 @@ export function isModelSelectable(
 /** Explicit tool-result support, independent of direct image inputs. */
 export type DocumentTools = "none" | "text" | "image"
 
-/** Only the tested OpenAI-compatible route. Never grant tool pixels based on a display name. */
-export function automaticDocumentTools(baseUrl: string, model: string): DocumentTools {
-  return model.trim() === "deepseek-v4-flash" &&
-    /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(baseUrl.trim())
-    ? "image" : "none"
+/** File programs send their reports to the effective chat endpoint. */
+export function fileProgramEndpoint(baseUrl: string): boolean {
+  try {
+    const url = new URL(baseUrl)
+    return url.protocol === "https:" && !url.username && !url.password && !/[?#]/.test(url.href)
+  } catch {
+    return false
+  }
+}
+
+/** Agent routes use tool calling by default. Ordinary image input alone does
+ * not imply support for images in tool results. */
+export function effectiveDocumentTools(config: {
+  baseUrl: string
+  model: string
+  source: "custom" | "builtin"
+  transport?: ModelTransport
+  documentTools?: DocumentTools
+  inputModalities?: readonly string[]
+}): DocumentTools {
+  if (!fileProgramEndpoint(config.baseUrl) || config.documentTools === "none") return "none"
+  if (!config.inputModalities?.includes("image")) return "text"
+  if (config.documentTools !== undefined) return config.documentTools === "image" ? "image" : "text"
+  // Preserve the previously verified automatic image route.
+  return config.source === "custom" && !config.transport && config.model.trim() === "deepseek-v4-flash" &&
+    /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(config.baseUrl.trim())
+    ? "image" : "text"
 }
 
 export function declaredDocumentTools(value: unknown) {

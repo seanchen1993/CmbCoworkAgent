@@ -247,6 +247,8 @@ it("keeps Bot attachment context on the user turn after an internal reminder", a
 it("can answer counts on text models without reading or registering a pixel tool", async () => {
   const f = setup()
   f.config.inputModalities = ["text"]
+  expect(f.bind()).toBeUndefined()
+  f.documents.routeFingerprint = attachmentRouteFingerprint(f.config)
   const requests = mockResponses()
   await graph(f).invoke({ messages: [new HumanMessage("how many")] })
   expect(requests[0].tools ?? []).toEqual([])

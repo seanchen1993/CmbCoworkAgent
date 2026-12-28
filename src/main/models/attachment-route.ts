@@ -1,4 +1,4 @@
-import { automaticDocumentTools } from "../../shared/model-catalog"
+import { effectiveDocumentTools } from "../../shared/model-catalog"
 import { createHmac } from "node:crypto"
 import { attachmentConnectionIdentity } from "./connection"
 import type { ResolvedModelConfig } from "./registry"
@@ -10,13 +10,11 @@ export function attachmentRouteFingerprint(
   headers?: Headers
 ) {
   const identity = attachmentConnectionIdentity(model, headers)
-  const auto = model.source === "custom" && !model.transport
-    ? automaticDocumentTools(model.baseUrl, model.model) : "none"
-  const tools = model.documentTools ?? (auto !== "none" ? auto : undefined)
+  const tools = effectiveDocumentTools(model)
   return createHmac("sha256", model.apiKey ?? "")
     .update(JSON.stringify([
       "attachment-route-v1", model.source, model.id, model.transport, model.baseUrl, model.model,
-      ...(tools ? ["document-tools", tools,
+      ...(tools !== "none" || model.documentTools ? ["document-tools", tools,
         model.inputModalities?.includes("image") === true] : []),
       ...(identity === undefined ? [] : [identity])
     ]))

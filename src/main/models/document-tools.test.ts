@@ -9,11 +9,11 @@ vi.mock("./connection", () => ({ attachmentConnectionIdentity: () => undefined }
 describe("document routes", () => {
   const config = {
     id: "demo", model: "model", ref: "custom:demo", source: "custom" as const,
-    baseUrl: "http://127.0.0.1:3210", apiKey: "fixture"
+    baseUrl: "https://proxy.example.test/v1", apiKey: "fixture"
   }
-  it("does not infer tool use or tool images from direct input", () => {
+  it("retains model availability and explicit opt-outs", () => {
     expect(documentToolsFor(undefined)).toBe("none")
-    for (const model of [null, config, { ...config, inputModalities: ["image"] },
+    for (const model of [null, { ...config, documentTools: "none" }, { ...config, unavailableReason: "closed" },
       { ...config, apiKey: "", documentTools: "image" },
       { ...config, ref: "custom:other", documentTools: "text" }]) {
       lookup.mockReturnValue(model)
@@ -25,26 +25,51 @@ describe("document routes", () => {
     expect(documentToolsFor(config.ref)).toBe("image")
   })
 
-  it("recognizes only the verified route, never overriding an explicit opt-out", () => {
+  it.each([
+    { source: "custom", ref: "custom:demo" },
+    { source: "builtin", ref: "builtin:demo" },
+    { source: "builtin", ref: "builtin:demo", transport: "idle-gateway" }
+  ])("defaults to text results without a declaration on $ref / $transport", route => {
+    for (const inputModalities of [undefined, ["text"], ["text", "image"]]) {
+      const model = { ...config, ...route, inputModalities }
+      lookup.mockReturnValue(model)
+      expect(documentToolsFor(model.ref)).toBe("text")
+      lookup.mockReturnValue({ ...model, documentTools: "none" })
+      expect(documentToolsFor(model.ref)).toBe("none")
+    }
+  })
+
+  it.each(["http://127.0.0.1:3210", "http://internal.test", "bad url", "https://u:p@host",
+    "https://host/path?key=x", "https://host/#fragment", "https://host/v1?"])(
+    "uses direct delivery on an ineligible connection %s", baseUrl => {
+      for (const documentTools of [undefined, "text", "image"]) {
+        lookup.mockReturnValue({ ...config, baseUrl, documentTools, inputModalities: ["image"] })
+        expect(documentToolsFor(config.ref)).toBe("none")
+      }
+    })
+
+  it("preserves verified image capability without giving it to proxies or lookalikes", () => {
     const deep = { ...config, model: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" }
     lookup.mockReturnValue(deep)
     expect(documentToolsFor(config.ref)).toBe("text")
     const vision = { ...deep, inputModalities: ["text", "image"] as ("text" | "image")[] }
     lookup.mockReturnValue(vision)
     expect(documentToolsFor(config.ref)).toBe("image")
-    expect(attachmentRouteFingerprint(vision)).not.toEqual(attachmentRouteFingerprint(deep))
-    for (const override of [{ documentTools: "none" }, { baseUrl: "https://api.deepseek.com.invalid" },
-      { baseUrl: "http://api.deepseek.com" }, { model: "deepseek-v4-flash-other" }, { source: "builtin" }]) {
+    for (const override of [{ documentTools: "text" }, { baseUrl: "https://api.deepseek.com.invalid" },
+      { model: "deepseek-v4-flash-other" }, { source: "builtin" }, { transport: "idle-gateway" }]) {
       lookup.mockReturnValue({ ...vision, ...override })
-      expect(documentToolsFor(config.ref)).toBe("none")
+      expect(documentToolsFor(config.ref)).toBe("text")
     }
+    lookup.mockReturnValue({ ...vision, documentTools: "none" })
+    expect(documentToolsFor(config.ref)).toBe("none")
   })
 
-  it("binds tool changes without modifying fingerprints for legacy models", () => {
+  it("binds effective document tools and image capability to pending deliveries", () => {
     const original = attachmentRouteFingerprint(config)
-    expect(attachmentRouteFingerprint({ ...config, inputModalities: ["image"] })).toEqual(original)
-    const text = attachmentRouteFingerprint({ ...config, documentTools: "text" })
-    expect(text).not.toBe(original)
-    expect(attachmentRouteFingerprint({ ...config, documentTools: "image" })).not.toBe(text)
+    expect(attachmentRouteFingerprint({ ...config, documentTools: "text" })).toBe(original)
+    expect(attachmentRouteFingerprint({ ...config, documentTools: "none" })).not.toBe(original)
+    const visual = { ...config, inputModalities: ["image" as const] }
+    expect(attachmentRouteFingerprint(visual)).not.toBe(original)
+    expect(attachmentRouteFingerprint({ ...visual, documentTools: "image" })).not.toBe(attachmentRouteFingerprint(visual))
   })
 })

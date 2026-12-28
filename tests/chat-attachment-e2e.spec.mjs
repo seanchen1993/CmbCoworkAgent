@@ -1,6 +1,8 @@
 /** Real renderer -> preload -> main -> bundled document and image Workers. Build first. */
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
+import { createServer as httpsServer } from "node:https"
+import { loopbackTls } from "./support/format-session.mjs"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -61,8 +63,12 @@ env.HTTPS_PROXY = env.HTTP_PROXY = "http://127.0.0.1:9"
 env.NO_PROXY = "localhost,127.0.0.1"
 const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
 let app
-let launchFixture
+let launchFixture, tls
 try {
+  if (demand) {
+    tls = await loopbackTls(profile)
+    env.NODE_EXTRA_CA_CERTS = tls.caPath
+  }
   const skillDir = join(env.CMB_COWORK_AGENT_HOME, "skills", "attachment-report")
   await mkdir(skillDir, { recursive: true })
   await writeFile(join(skillDir, "SKILL.md"), "---\nname: attachment-report\ndescription: Inspect fixture reports.\n---\nDescribe the supplied report.")
@@ -311,7 +317,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   const privateReplyGate = new Promise(resolve => { finishPrivate = resolve })
   const skillWorkerGate = new Promise(resolve => { releaseSkillWorker = resolve })
   const dispatchedTransfers = new Set()
-  const server = createServer(async (request, response) => {
+  const serve = tls ? handler => httpsServer({ key: tls.key, cert: tls.cert }, handler) : createServer
+  const server = serve(async (request, response) => {
     try {
       let raw = ""
       for await (const part of request) raw += part
@@ -419,12 +426,13 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }
   })
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve))
+  const modelUrl = (tls ? "https" : "http") + "://127.0.0.1:" + server.address().port + "/v1"
   try {
     await page.evaluate(async ({ baseUrl, demand }) => {
       const api = window.api
       if (demand) for (const id of ["plain", "qa-text"]) {
         await api.models.setCustomConfig({ id, name: id, baseUrl, model: id,
-          ...(id === "qa-text" ? { documentTools: "text" } : {}),
+          ...(id === "plain" ? { documentTools: "none" } : {}),
           apiKey: "fixture", maxTokens: 64000, maxOutputTokens: 2048, inputModalities: ["text"] })
       }
       await api.models.setCustomConfig({ id: "image-history", ...(demand ? { documentTools: "image" } : {}), name: "Image history", baseUrl,
@@ -436,7 +444,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const model = "custom:image-history"
       await api.models.setDefault(model)
       await api.routing.setMode("pinned")
-    }, { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, demand })
+    }, { baseUrl: modelUrl, demand })
     if (xlsxHidden) {
       const { verifyHiddenWorkbook } = await import("./support/xlsx-hidden-e2e.mjs")
       return await verifyHiddenWorkbook({ app, page, workspacePath, requests: modelRequests, deferred })
@@ -448,7 +456,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         ? await import("./support/deferred-attachment-e2e.mjs")
         : await import("./support/desktop-qa-e2e.mjs")
       return await verifyDesktopQa({ app, page, workspacePath, home: env.CMB_COWORK_AGENT_HOME, png: bytes, requests: modelRequests,
-        baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+        baseUrl: modelUrl,
         restart: async (seed) => {
           await app.close()
           seed?.(join(env.CMB_COWORK_AGENT_HOME, "cmbcoworkagent.sqlite"))

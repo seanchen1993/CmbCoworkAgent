@@ -1,3 +1,4 @@
+import { fileProgramEndpoint } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
 import type { ResolvedModelConfig } from "../models/registry"
 
@@ -20,14 +21,7 @@ export function privateCompletion(
     }
   })
   const endpoint = new URL(connection.baseURL.replace(/\/+$/, "") + "/chat/completions")
-  if (
-    endpoint.protocol !== "https:" ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.search ||
-    endpoint.hash
-  )
-    throw Error("route")
+  if (!fileProgramEndpoint(endpoint.href)) throw Error("route")
   return async (request: { messages: unknown[]; tools: unknown[] }) => {
     const body = JSON.stringify({
       ...request,

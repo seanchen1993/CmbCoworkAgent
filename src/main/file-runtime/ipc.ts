@@ -21,6 +21,7 @@ import {
 
 import { getModelConfigByRef } from "../models/registry"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
+import { fileProgramEndpoint } from "../../shared/model-catalog"
 import { documentToolsFor } from "../models/document-tools"
 import { runFileProgram, canRunFileProgram } from "./runner"
 import { createRuntimeDiscovery, moduleGuide } from "./environment"
@@ -286,15 +287,7 @@ export async function executeTask(
     check()
     const select = request.op === "select"
     if (turn) {
-      const endpoint = new URL(model.baseUrl)
-      if (
-        endpoint.protocol !== "https:" ||
-        endpoint.username ||
-        endpoint.password ||
-        endpoint.search ||
-        endpoint.hash
-      )
-        throw Error("route")
+      if (!fileProgramEndpoint(model.baseUrl)) throw Error("route")
       if (!autoApproved) turn.direct.progress("等待执行确认")
     }
     if (

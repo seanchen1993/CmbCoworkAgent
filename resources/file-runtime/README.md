@@ -10,7 +10,11 @@ Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28
 
 按项目要求安装 Node 依赖后直接运行 `npm run dev`。首次启动会下载并校验本机平台的 CPython 和 B、C 依赖，使用临时密钥签名，成功后发布到项目下的 `.dev-runtime/`。开发缓存独立于正式制品，无需本机 Python 或发布密钥。再次启动先验证签名和文件哈希，校验通过后复用。平台、锁文件或制备脚本变化时自动生成新缓存。若校验失败，按报错移走对应缓存目录再启动。
 
-开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。使用支持文档工具的模型进行测试，C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+
+普通会话、项目、功能会话和 Bot 私聊、群聊共用模型能力判断。接入工具调用接口的可用 HTTPS 模型默认允许文件编程，返回文字结果，无需单独设置。模型不支持工具调用时，在自定义模型的“文档工具”中选择“不启用”，或在模型目录中声明 `documentTools: "none"`。HTTP、带账号密码、查询参数或片段的地址仍使用兼容路径，长文档可能需要指定关键词。切换协议不会覆盖显式关闭设置。
+
+只有支持图片输入且声明工具回图能力的模型才返回工具图片，已验证的官方 DeepSeek V4 Flash 接口沿用原有自动识别。附件选区、只读模式和运行授权限制仍生效。
 
 ### Windows 打包验证
 
@@ -18,7 +22,7 @@ Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28
 
 ```powershell
 $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
-node tests/support/file-program-flow.mjs --yolo
+node tests/support/file-program-flow.mjs --yolo --xlsx
 node tests/support/bot-program-flow.mjs
 ```
 

@@ -12,7 +12,7 @@ import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
 const root = resolve(import.meta.dirname, "../..")
 
-export async function withFormatSession({ route, direct = false, respond, onError, tls }, run) {
+export async function withFormatSession({ route, direct = false, defaultTools = false, respond, onError, tls }, run) {
   const room = route === "group"
   const profile = await mkdtemp(join(tmpdir(), "matrix-"))
   const models = room ? ["image-history", "qa-text"] : ["image-history"]
@@ -24,8 +24,8 @@ export async function withFormatSession({ route, direct = false, respond, onErro
     )
   )
   let app, page, chat, editor
-  const serve = tls ? handler => httpsServer({key:tls.key,cert:tls.cert}, handler) : createServer
-  const server = serve(async (request, response) => {
+  let server
+  const handle = async (request, response) => {
     try {
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
@@ -35,8 +35,10 @@ export async function withFormatSession({ route, direct = false, respond, onErro
       response.writeHead(400).end()
       process.exitCode = 1
     }
-  })
+  }
   async function start() {
+    if (!tls && !direct) tls = await loopbackTls(profile)
+    server = tls ? httpsServer({ key: tls.key, cert: tls.cert }, handle) : createServer(handle)
     for (const key of [
       "USERPROFILE",
       "APPDATA",
@@ -127,7 +129,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
     if (!(await page.evaluate(() => window.api.attachmentOnDemand)))
       throw Error("Desktop attachment processing must be enabled by default")
     await page.evaluate(
-      async ({ baseUrl, direct, models }) => {
+      async ({ baseUrl, direct, defaultTools, models }) => {
         const api = window.api
         for (const id of models) {
           const visual = id === "image-history"
@@ -137,7 +139,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
             baseUrl,
             model: id,
             apiKey: "fixture",
-            documentTools: direct ? "none" : visual ? "image" : "text",
+            ...(defaultTools ? {} : { documentTools: direct ? "none" : visual ? "image" : "text" }),
             maxTokens: 64000,
             maxOutputTokens: 2048,
             inputModalities: visual ? ["text", "image"] : ["text"],
@@ -147,7 +149,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
         await api.models.setDefault("custom:image-history")
         await api.routing.setMode("pinned")
       },
-      { baseUrl: (tls ? "https" : "http") + "://127.0.0.1:" + server.address().port + "/v1", direct, models }
+      { baseUrl: (tls ? "https" : "http") + "://127.0.0.1:" + server.address().port + "/v1", direct, defaultTools, models }
     )
     if (room || route === "private") {
       const first = await page.evaluate(async (models) => {
@@ -197,7 +199,7 @@ export async function withFormatSession({ route, direct = false, respond, onErro
     page.setDefaultTimeout(10000)
     await run({ app, page, chat, editor, models, home: env.CMB_COWORK_AGENT_HOME })
   } finally {
-    server.close()
+    server?.close()
     try {
       await app?.close()
     } finally {

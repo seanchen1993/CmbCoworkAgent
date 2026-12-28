@@ -88,7 +88,7 @@ try {
     reply(body, res, room ? "(pass)" : "FLOW_OK")
   }
   await withFormatSession(
-    { route, tls, respond, onError: (e) => errors.push(e) },
+    { route, tls, defaultTools: true, respond, onError: (e) => errors.push(e) },
     async ({ app, page, chat, editor, models, home }) => {
       await page.evaluate(async (enabled) => {
         await window.api.sandbox.setMode("none")

@@ -15,7 +15,7 @@ import { ToggleThumb } from "@/components/ui/toggle-thumb"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
 import {
-  automaticDocumentTools,
+  effectiveDocumentTools,
   declaredDocumentTools,
   type BuiltinModelLockedField,
   type DocumentTools
@@ -437,7 +437,10 @@ export function CustomModelDialog({
     }
   }, [open])
 
-  const autoDocuments = automaticDocumentTools(config.baseUrl, config.model) !== "none"
+  const defaultTools = effectiveDocumentTools({
+    source: "custom", baseUrl: config.baseUrl, model: config.model,
+    inputModalities: config.imageInput ? ["text", "image"] : ["text"]
+  })
   const showDocumentTools = config.source === "custom" && window.api.attachmentOnDemand === true
   const selectedConfigKey = config.id ? `${config.source}:${config.id}` : ""
 
@@ -961,7 +964,8 @@ export function CustomModelDialog({
                     文档工具
                     <select
                       className="rounded border bg-background px-2 py-1"
-                      value={config.documentTools ?? (autoDocuments ? (config.imageInput ? "image" : "text") : "none")}
+                      disabled={defaultTools === "none"}
+                      value={defaultTools === "none" ? "none" : config.documentTools ?? defaultTools}
                       onChange={(event) => setConfig({
                         ...config,
                         documentTools: declaredDocumentTools(event.target.value).documentTools
@@ -973,7 +977,9 @@ export function CustomModelDialog({
                     </select>
                   </label>
                   <p className="text-xs text-muted-foreground">
-                    {autoDocuments && !config.documentTools ? "已自动识别此模型的文档读取能力，可在上方关闭。" : "选用支持工具调用的模型。返回图片还需要模型支持查看工具提供的图片。"}
+                    {defaultTools === "none"
+                      ? "文件编程需要不含账号、密码、查询参数和片段的 HTTPS 接口。当前使用兼容模式。"
+                      : "默认允许模型使用内置环境编程处理文件。模型不支持工具调用时请选择“不启用”。返回图片还需要支持工具回图。"}
                   </p>
                 </div>
               )}
