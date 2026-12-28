@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from "vitest"
 import { documentToolsFor } from "./document-tools"
 import { attachmentRouteFingerprint } from "./attachment-route"
 
-const { lookup } = vi.hoisted(() => ({ lookup: vi.fn() }))
+const { lookup, available } = vi.hoisted(() => ({ lookup: vi.fn(), available: vi.fn(() => true) }))
+vi.mock("../file-runtime/availability", () => ({ runtimeAvailable: available }))
 vi.mock("./registry", () => ({ getModelConfigByRef: lookup }))
 vi.mock("./connection", () => ({ attachmentConnectionIdentity: () => undefined }))
 
@@ -47,6 +48,16 @@ describe("document routes", () => {
         expect(documentToolsFor(config.ref)).toBe("none")
       }
     })
+
+  it("keeps direct text when the runner is unavailable and checks availability again after recovery", () => {
+    lookup.mockReturnValue(config)
+    available.mockReturnValueOnce(false)
+    expect(documentToolsFor(config.ref)).toBe("none")
+    expect(documentToolsFor(config.ref)).toBe("text")
+    lookup.mockReturnValue({ ...config, documentTools: "text" })
+    available.mockReturnValueOnce(false)
+    expect(documentToolsFor(config.ref)).toBe("none")
+  })
 
   it("preserves verified image capability without giving it to proxies or lookalikes", () => {
     const deep = { ...config, model: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" }

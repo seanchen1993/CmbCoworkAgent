@@ -435,7 +435,16 @@ async function verifyDelivery(context, word) {
     assert.doesNotMatch(JSON.stringify(textOnly[0].tools), /read_attachment_text/)
     assert.equal(textOnly[0].model, "qa-text")
     assert.ok(!textOnly[0].tools?.some(t => t.function.name === "view_attachment_image"))
-    assert.doesNotMatch(JSON.stringify(textOnly[0].messages), /Row [1-4]|data:image/)
+    const hasRunner = await resumed.page.evaluate(() => window.electron.fileProgramAvailable())
+    const payload = JSON.stringify(textOnly[0].messages)
+    assert.doesNotMatch(payload, /data:image/)
+    if (hasRunner) {
+      assert.doesNotMatch(payload, /Row [1-4]/)
+      assert.match(payload, /附件目录/)
+    } else {
+      assert.match(payload, /Row 1[\s\S]*Row 4/)
+      assert.ok(!textOnly[0].tools?.some(t => t.function.name === "run_file_program"))
+    }
     const direct = await setupChatFiles(resumed, "R2 no tools", "custom:plain")
     await add(direct.editor, direct.chat, "mixed.docx", word)
     const full = await send(direct.editor, "D6_DIRECT")
@@ -524,8 +533,17 @@ async function verifyDelivery(context, word) {
   }
 
   async function verifyReview(resumed) {
+    const hasRunner = await resumed.page.evaluate(() => window.electron.fileProgramAvailable())
     const long = await setupChatFiles(resumed, "R2 long text", "custom:qa-text")
-    await verifyLongReview(page, long.chat, long.editor, "ORDINARY")
+    if (hasRunner) {
+      await verifyLongReview(page, long.chat, long.editor, "ORDINARY")
+    } else {
+      await dispatchFiles(page, long.editor, [["amount.csv", "item,amount\nCSV_DIRECT,42"]])
+      await long.chat.getByRole("button", { name: "移除附件 amount.csv" }).waitFor()
+      const [csv] = await send(long.editor, "D6_DIRECT")
+      assert.match(JSON.stringify(csv.messages), /CSV_DIRECT/)
+      assert.doesNotMatch(JSON.stringify(csv.messages), /附件目录/)
+    }
     const project = await newProject(page, workspacePath, false, "R2 long project")
     await verifyLongReview(page, project.chat, project.editor, "PROJECT")
     await verifyProjectSelection(resumed)

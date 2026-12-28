@@ -2620,10 +2620,14 @@ export function upsertCustomModelConfig(
     config.enableThinking,
     config.interleavedThinking
   )
-  const priorRoute = items.find(item => item.id === targetId && item.model === normalizedModel &&
-    item.baseUrl === validatedBaseUrl)
+  const index = items.findIndex(item => item.id === targetId)
+  const prior = items[index]
+  // A hidden control can omit the field. Keep an opt-out across edits, never carry
+  // a positive declaration to a different endpoint or model.
+  const retainedTools = prior && (prior.documentTools === "none" ||
+    (prior.model === normalizedModel && prior.baseUrl === validatedBaseUrl)) ? prior.documentTools : undefined
   const nextRecord: StoredCustomModelRecord = {
-    ...declaredDocumentTools(config.documentTools ?? priorRoute?.documentTools),
+    ...declaredDocumentTools(config.documentTools ?? retainedTools),
     id: targetId,
     samplingConfigured: true,
     name: normalizedName,
@@ -2649,7 +2653,6 @@ export function upsertCustomModelConfig(
     ...(config.tier !== undefined && { tier: config.tier })
   }
 
-  const index = items.findIndex((item) => item.id === targetId)
   if (index >= 0) {
     items[index] = nextRecord
   } else {

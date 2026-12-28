@@ -441,6 +441,7 @@ export function CustomModelDialog({
     source: "custom", baseUrl: config.baseUrl, model: config.model,
     inputModalities: config.imageInput ? ["text", "image"] : ["text"]
   })
+  const shownTools = defaultTools === "none" ? "none" : config.documentTools ?? defaultTools
   const showDocumentTools = config.source === "custom" && window.api.attachmentOnDemand === true
   const selectedConfigKey = config.id ? `${config.source}:${config.id}` : ""
 
@@ -597,7 +598,7 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
-          ...(showDocumentTools ? declaredDocumentTools(config.documentTools) : {}),
+          ...(showDocumentTools && defaultTools !== "none" ? declaredDocumentTools(shownTools) : {}),
           inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
           // Preserve provider limits even while image input is disabled.
           imageInputLimits: config.imageInputLimits,
@@ -965,7 +966,7 @@ export function CustomModelDialog({
                     <select
                       className="rounded border bg-background px-2 py-1"
                       disabled={defaultTools === "none"}
-                      value={defaultTools === "none" ? "none" : config.documentTools ?? defaultTools}
+                      value={shownTools}
                       onChange={(event) => setConfig({
                         ...config,
                         documentTools: declaredDocumentTools(event.target.value).documentTools

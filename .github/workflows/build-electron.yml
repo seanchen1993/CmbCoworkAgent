@@ -80,6 +80,7 @@ jobs:
           src/renderer/src/lib/attachment-preflight.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
+          src/main/storage-model-token-budget.test.ts
           src/main/models/document-tools.test.ts
           src/main/models/attachment-text-budget.test.ts
           src/main/bots/attachment-delivery.test.ts
@@ -677,6 +678,8 @@ jobs:
         shell: pwsh
         run: |
           $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
+          node tests/support/file-program-flow.mjs --yolo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           node tests/support/file-program-flow.mjs --yolo --xlsx
 
       - name: Upload installer

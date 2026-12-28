@@ -4,7 +4,7 @@ import { FileInputLimitError } from "../../shared/file-program-limits"
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isDeepStrictEqual } from "node:util"
 import { isSkillCatalogTopologyMutationBusy } from "../skill-plugin-catalog/topology-mutation-gate"
-import { existsSync } from "node:fs"
+import { runtimeRoot, runtimeAvailable } from "./availability"
 import { fileSkills } from "./skills"
 import { acquireFileTask, leaveFileTask } from "./lifecycle"
 import { join } from "node:path"
@@ -23,7 +23,7 @@ import { getModelConfigByRef } from "../models/registry"
 import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { fileProgramEndpoint } from "../../shared/model-catalog"
 import { documentToolsFor } from "../models/document-tools"
-import { runFileProgram, canRunFileProgram } from "./runner"
+import { runFileProgram } from "./runner"
 import { createRuntimeDiscovery, moduleGuide } from "./environment"
 import { readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
@@ -157,30 +157,12 @@ function initDeliveries() {
     }))
 }
 
-declare const __CMB_DEV_RUNTIME_ROOT__: string
-
-function runtimeRoot() {
-  if (app?.isPackaged) return join(process.resourcesPath, "file-runtime")
-  return app?.isPackaged === false && typeof __CMB_DEV_RUNTIME_ROOT__ === "string"
-    ? __CMB_DEV_RUNTIME_ROOT__
-    : ""
-}
+export { runtimeAvailable }
 
 export async function runtimeGuide() {
   return moduleGuide(runtimeRoot()).catch(() => "模块清单暂不可用，执行时将重新校验。")
 }
 
-export function runtimeAvailable() {
-  const root = runtimeRoot()
-  return (
-    !!root &&
-    process.env.CMB_ATTACHMENT_ON_DEMAND === "1" &&
-    process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" &&
-    (process.platform !== "win32" || getWindowsSandboxMode() !== "readonly") &&
-    canRunFileProgram() &&
-    existsSync(join(root, "manifest.json"))
-  )
-}
 export interface BoundTask {
   direct: DirectRun
   source: "desktop" | "bot"
