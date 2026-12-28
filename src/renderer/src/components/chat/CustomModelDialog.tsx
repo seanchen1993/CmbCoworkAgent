@@ -1027,8 +1027,9 @@ export function CustomModelDialog({
                     </select>
                   </label>
                   <p className="text-xs text-muted-foreground">
+                    {/^http:/i.test(config.baseUrl.trim()) && "HTTP 不加密传输，请仅使用可信网络。"}
                     {defaultTools === "none"
-                      ? "文件编程需要不含账号、密码、查询参数和片段的 HTTPS 接口。当前使用兼容模式。"
+                      ? "文件编程需要不含账号、密码、查询参数和片段的 HTTP 或 HTTPS 接口。当前使用兼容模式。"
                       : "默认允许模型使用内置环境编程处理文件。模型不支持工具调用时请选择“不启用”。返回图片还需要支持工具回图。"}
                   </p>
                 </div>

@@ -28,6 +28,7 @@ import { runFileProgram } from "./runner"
 import { createRuntimeDiscovery, moduleGuide } from "./environment"
 import { readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
+import { FileModelError } from "../models/model-fetch-error"
 import { privateCompletion } from "./transport"
 import { processFiles } from "./session"
 
@@ -400,6 +401,7 @@ export async function executeTask(
     return status + "\n" + result.answer
   } catch (error) {
     if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
+    if (error instanceof FileModelError) return "处理未完成。" + error.message
     if (error instanceof FileInputLimitError || error instanceof ToolQueueBusy) return error.message
     // Only return fixed messages. Never forward local paths, HTTP bodies or script output.
     const code = error instanceof Error ? error.message : ""

@@ -70,7 +70,8 @@ export type DocumentTools = "none" | "text" | "image"
 export function fileProgramEndpoint(baseUrl: string): boolean {
   try {
     const url = new URL(baseUrl)
-    return url.protocol === "https:" && !url.username && !url.password && !/[?#]/.test(url.href)
+    return (url.protocol === "https:" || url.protocol === "http:") &&
+      !url.username && !url.password && !/[?#]/.test(url.href)
   } catch {
     return false
   }

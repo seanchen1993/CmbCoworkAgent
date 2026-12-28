@@ -1,4 +1,4 @@
-import { getModelFetchError } from "../models/model-fetch-error"
+import { FileModelError, getModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
@@ -545,7 +545,7 @@ function cleanProviderMessage(error: unknown): string | undefined {
  */
 export function extractErrorDetail(
   error: unknown,
-  fetchDetail: { status?: number; requestId?: string; rawBody?: string } | undefined = getModelFetchError(error)
+  fetchDetail: Partial<FetchErrorInfo> | undefined = getModelFetchError(error)
 ): ApiErrorDetail {
   const deployUnitContextLimitError = findErrorWithCode(
     error,
@@ -608,6 +608,12 @@ export function extractErrorDetail(
       providerMessage: localStorageMessage
     }
   }
+  // The SDK wraps fetch failures as "Connection error." without response headers.
+  // Only a locally constructed error can supply a safe replacement reason.
+  const network = findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)
+  if (network instanceof FileModelError) {
+    return { code: "network_error", statusLabel: "模型连接失败", reason: network.message }
+  }
   if (!fetchDetail?.status && isEmptyModelResponseError(error)) {
     return {
       code: "empty_response",
@@ -632,7 +638,9 @@ export function extractErrorDetail(
   const gateway = status === 485
     ? readLailasFailure(fetchDetail?.rawBody ?? bodyReason ?? providerMessage)
     : undefined
-  const displayInfo = gateway?.rateLimited ? getStatusInfo(429) : info
+  const displayInfo = fetchDetail?.fileRequest && (status === 485 || status === 404)
+    ? { label: "模型请求失败", hint: undefined }
+    : gateway?.rateLimited ? getStatusInfo(429) : info
   const reason =
     gateway?.errorMsg ||
     (gateway?.rateLimited && displayInfo?.label) ||

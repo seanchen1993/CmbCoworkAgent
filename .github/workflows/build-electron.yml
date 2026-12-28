@@ -84,6 +84,8 @@ jobs:
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
           src/main/models/document-tools.test.ts
+          src/main/file-runtime/transport.test.ts
+          src/main/agent/model-retry-settings.test.ts
           src/main/models/attachment-text-budget.test.ts
           src/main/bots/attachment-delivery.test.ts
           src/renderer/src/lib/composer-file-jobs.test.ts
@@ -682,7 +684,9 @@ jobs:
           $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
           node tests/support/file-program-flow.mjs --yolo
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node tests/support/file-program-flow.mjs --yolo --xlsx
+          node tests/support/file-program-flow.mjs --yolo --xlsx --http
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/support/file-program-flow.mjs --yolo --http --fail-report
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

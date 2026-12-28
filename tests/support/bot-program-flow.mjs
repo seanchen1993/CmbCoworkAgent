@@ -19,7 +19,7 @@ import { visualPdf, mixedWordDrawings } from "./document-attachment-fixtures.mjs
 assert.ok(process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE || process.env.CMB_E2E_OUT)
 const dir = await mkdtemp(join(tmpdir(), "attachment-flow-"))
 try {
-  const tls = await loopbackTls(dir)
+  const tls = process.argv.includes("--http") ? false : await loopbackTls(dir)
   const mixed = process.argv.includes("--mixed")
   const route = process.argv.includes("--group") ? "group" : mixed ? "ordinary" : "private"
   const room = route === "group"

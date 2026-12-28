@@ -1,8 +1,17 @@
+import { FileModelError } from "../models/model-fetch-error"
+import { fileRequestError, fileRequestStage, maskedRequestId, readFileErrorBody } from "../models/file-request-error"
 import { fileProgramEndpoint } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
 import type { ResolvedModelConfig } from "../models/registry"
 
 // Keep even malformed responses and reasoning out of SDK event emitters.
+async function rejected(response: Response, body: unknown) {
+  const text = await readFileErrorBody(response)
+  const id = maskedRequestId(response.headers)
+  const message = fileRequestError(response.status, text, fileRequestStage(body))
+  return new FileModelError(id ? message + " · 请求 ID " + id : message)
+}
+
 export function privateCompletion(
   model: ResolvedModelConfig,
   signal: AbortSignal,
@@ -11,11 +20,13 @@ export function privateCompletion(
   const connection = getModelConnection(model, {
     fetch: async (url, init) => {
       check(new Headers(init?.headers))
-      const response = await fetch(url, { ...init, redirect: "error", signal })
+      const response = await fetch(url, { ...init, redirect: "manual", signal }).catch(() => {
+        signal.throwIfAborted()
+        throw new FileModelError(fileRequestStage(init?.body) + " · 模型连接失败，请检查网络和接口地址")
+      })
       // Reject before the idle gateway wrapper clones/parses its error body.
       if (!response.ok) {
-        await response.body?.cancel()
-        throw Error("model")
+        throw await rejected(response, init?.body)
       }
       return response
     }
@@ -41,10 +52,8 @@ export function privateCompletion(
       body,
       signal
     })
-    if (!res.ok || !res.body) {
-      await res.body?.cancel()
-      throw Error("model")
-    }
+    if (!res.ok) throw await rejected(res, request.messages)
+    if (!res.body) throw new FileModelError(fileRequestStage(request.messages) + " · 模型返回空响应")
     const reader = res.body.getReader()
     const chunks: Uint8Array[] = []
     let size = 0

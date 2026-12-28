@@ -40,7 +40,21 @@ describe("document routes", () => {
     }
   })
 
-  it.each(["http://127.0.0.1:3210", "http://internal.test", "bad url", "https://u:p@host",
+  it.each(["http://127.0.0.1:3210", "http://internal.test", "http://[::1]:8080/v1"])(
+    "enables the same program route without expanding image access on %s", baseUrl => {
+      const model = { ...config, baseUrl, inputModalities: ["image" as const] }
+      lookup.mockReturnValue(model)
+      expect(documentToolsFor(model.ref)).toBe("text")
+      lookup.mockReturnValue({ ...model, documentTools: "image" })
+      expect(documentToolsFor(model.ref)).toBe("image")
+      lookup.mockReturnValue({ ...model, documentTools: "none" })
+      expect(documentToolsFor(model.ref)).toBe("none")
+      expect(attachmentRouteFingerprint(model)).not.toBe(attachmentRouteFingerprint({
+        ...model, baseUrl: baseUrl.replace("http:", "https:")
+      }))
+    })
+
+  it.each(["file:///a", "ftp://host", "http://u:p@host", "http://host/v1?key=x", "bad url", "https://u:p@host",
     "https://host/path?key=x", "https://host/#fragment", "https://host/v1?"])(
     "uses direct delivery on an ineligible connection %s", baseUrl => {
       for (const documentTools of [undefined, "text", "image"]) {

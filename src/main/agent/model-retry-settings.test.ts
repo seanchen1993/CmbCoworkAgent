@@ -63,11 +63,71 @@ describe("managed session model retries", () => {
     expect(sessions).toEqual(["ordinary", "ordinary"])
     expect(check).not.toHaveBeenCalled()
     turn.runs++
-    const report = client.invoke("report").catch((error: Error) => error)
+    const report = client.invoke([{ role: "tool", tool_call_id: "run", content: "report" }]).catch((error: Error) => error)
     await vi.advanceTimersByTimeAsync(10000)
-    expect(await report).toMatchObject({ message: expect.stringContaining("附件请求失败") })
+    expect(await report).toMatchObject({ message: expect.stringContaining(purpose === "context-compaction" ? "上下文压缩" : "工具结果回传") })
     expect(sessions).toEqual(["ordinary", "ordinary", "isolated"])
     expect(check).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    [485, { returnCode: "LAILAS1485", errorMsg: '输入参数异常.{"returnCode":"LAILGW0429","errorMsg":"PRIVATE"}' }, "请求速率受限，请稍后重试 · HTTP 485 · LAILGW0429"],
+    [485, { returnCode: "LAILAS1485", errorMsg: '输入参数异常.{"error":{"param":"temperature","code":"unsupported_parameter","message":"PRIVATE"}}' }, "模型不支持请求参数 temperature · HTTP 485 · LAILAS1485"],
+    [485, { returnCode: "XCDZB485", errorMsg: "模型服务内部异常 PRIVATE" }, "模型服务内部异常 · HTTP 485 · XCDZB485"],
+    [485, { error: "unsupported tools PRIVATE" }, "模型不支持当前工具调用格式 · HTTP 485"],
+    [485, { detail: "invalid_api_key PRIVATE" }, "模型接口认证失败 · HTTP 485"],
+    [485, { error: { message: "PRIVATE", code: "PRIVATE", param: "PRIVATE" } }, "未识别出可安全显示的具体原因 · HTTP 485"],
+    [400, { error: { message: "Unsupported tools PRIVATE" } }, "模型不支持当前工具调用格式 · HTTP 400"],
+    [404, { error: { code: "model_not_found", message: "PRIVATE" } }, "目标模型不存在 · HTTP 404"],
+    [400, { error: { code: "idle_model_outside_service_hours", message: "PRIVATE" } }, "当前为非服务时段"],
+    [413, { message: "PRIVATE" }, "请求内容超过接口大小限制 · HTTP 413"],
+    [503, { message: "PRIVATE" }, "模型服务暂时不可用 · HTTP 503"],
+    [307, {}, "已阻止模型接口重定向"],
+    [304, {}, "未返回有效响应"]
+  ] as const)("shows a safe cause and the current attachment phase for HTTP %i", async (status, payload, reason) => {
+    const onFetchError = vi.fn()
+    const log = vi.spyOn(console, "log").mockImplementation(() => {})
+    const send = vi.fn(async () => new Response(status === 304 ? null : JSON.stringify({
+      ...payload, echo: "data:image/jpeg;base64,PRIVATE https://PRIVATE/?key=PRIVATE"
+    }), { status, headers: { "x-request-id": "PRIVATE", location: "https://PRIVATE/" } }))
+    vi.stubGlobal("fetch", send)
+    const request = createRetryingFetch({ onFetchError }, 3, { delivery: {} })
+    const messages = [{ role: "tool", content: "PRIVATE" }, { role: "user", content: "PRIVATE" }]
+    const res = await request(endpoint, { body: JSON.stringify({ messages }) })
+    const detail = extractErrorDetail({ headers: res.headers })
+    expect(detail.reason).toContain("首次请求")
+    expect(detail.reason).toContain(reason)
+    expect(detail.status).toBe(status)
+    expect(JSON.stringify([detail, await res.json(), onFetchError.mock.calls, log.mock.calls])).not.toContain("PRIVATE")
+    expect(send).toHaveBeenCalledOnce()
+    expect(send).toHaveBeenCalledWith(endpoint, expect.objectContaining({ redirect: "manual" }))
+  })
+
+  it.each(["agent", "context-compaction"] as const)("keeps a safe connection failure through the SDK for %s", async purpose => {
+    const send = vi.fn().mockRejectedValue(new Error("https://PRIVATE/?prompt=PRIVATE"))
+    vi.stubGlobal("fetch", send)
+    const client = getModelInstance(
+      { id: "test", model: "sample", apiKey: "fixture", baseUrl: "http://internal.test/v1" },
+      undefined, 3, purpose, "isolated", () => {}, { previouslyConfirmed: true }
+    )
+    const result = client.invoke("PRIVATE").catch((error: Error) => error)
+    await vi.advanceTimersByTimeAsync(10000)
+    const detail = extractErrorDetail(await result)
+    expect(detail.code).toBe("network_error")
+    expect(detail.reason).toBe((purpose === "agent" ? "首次请求" : "上下文压缩") + " · 模型连接失败，请检查网络和接口地址")
+    expect(JSON.stringify(detail)).not.toContain("PRIVATE")
+    expect(send).toHaveBeenCalledOnce()
+    const untrusted = Object.assign(new Error("PRIVATE"), { code: "MODEL_FETCH_RETRIES_EXHAUSTED" })
+    expect(extractErrorDetail(new Error("Connection error.", { cause: untrusted })).reason).toBe("Connection error.")
+  })
+
+  it("does not expose the network error or repeat an attachment request", async () => {
+    const send = vi.fn().mockRejectedValue(Error("https://PRIVATE/"))
+    vi.stubGlobal("fetch", send)
+    const request = createRetryingFetch({}, 3, { delivery: {} })
+    await expect(request(endpoint, { body: JSON.stringify({ messages: [{ role: "tool" }] }) }))
+      .rejects.toThrow(/^工具结果回传 · 模型连接失败，请检查网络和接口地址$/)
+    expect(send).toHaveBeenCalledOnce()
   })
 
   it.each([false, true])("never retries an unconfirmed attachment (managed=%s)", async managed => {
@@ -580,10 +640,10 @@ describe("model HTTP retry settings", () => {
     vi.stubGlobal("fetch", fetchModel)
     const response = await createRetryingFetch({ onFetchError })(endpoint)
     expect(response.status).toBe(434)
-    expect(await response.json()).toEqual({ error: { code: "XCDZB434", message: "码豆余额不足" } })
+    expect(await response.json()).toEqual({ error: { code: "XCDZB434", message: "模型请求 · 码豆余额不足 · HTTP 434 · XCDZB434" } })
     expect(onFetchError).toHaveBeenCalledWith(expect.objectContaining({
       status: 434,
-      rawBody: JSON.stringify({ error: { code: "XCDZB434", message: "码豆余额不足" } })
+      rawBody: JSON.stringify({ error: { code: "XCDZB434", message: "模型请求 · 码豆余额不足 · HTTP 434 · XCDZB434" } })
     }))
   })
 })

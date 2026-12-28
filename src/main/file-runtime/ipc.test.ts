@@ -1,3 +1,4 @@
+import { FileModelError } from "../models/model-fetch-error"
 import { runAdmittedTool } from "../agent/tool-admission"
 import { AsyncRWLock } from "../agent/async-lock"
 import { runDirect } from "./direct"
@@ -133,6 +134,16 @@ it("never falls back to generation after declining consent, failed selection or 
   expect(f.send).not.toHaveBeenCalled()
   expect(h.sender.eventNames()).toEqual([])
 })
+it("only exposes trusted file transport diagnostics to the calling UI", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.confirm.mockResolvedValue({ response: 1 })
+  const reason = "首次请求 · 模型不支持请求参数 tools · HTTP 485"
+  f.send.mockRejectedValueOnce(new FileModelError(reason)).mockRejectedValueOnce(new Error("PRIVATE"))
+  expect(await h.invoke("generate")).toContain(reason)
+  expect(await h.invoke("generate")).not.toContain("PRIVATE")
+})
+
 it("returns only the final answer to the calling UI and discards a cancelled response", async () => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const h = setup()

@@ -19,7 +19,7 @@ import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
-import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import { FileModelError, recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import {
   LAILAS_INPUT_ERROR_RETURN_CODE,
   parseLailasErrorDetail,
@@ -27,6 +27,7 @@ import {
 } from "../models/lailas-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { captureDesktopImageAccess } from "../chat-images"
+import { fileRequestError, fileRequestStage, maskedRequestId, readFileErrorBody } from "../models/file-request-error"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import type { DesignHttpObservation } from "../services/design/context-meter"
 import { projectCanvasHistory } from "../services/design/canvas/history-projection"
@@ -575,7 +576,6 @@ import { createSubagentSkillAttribution } from "./turn-attribution"
 import {
   buildOrderedChain,
   getMaodouQuotaStatus,
-  getStatusInfo,
   MODEL_FETCH_RETRIES_EXHAUSTED,
   isRetryableApiError,
   isResumableStreamFailure,
@@ -4944,13 +4944,14 @@ export function createRetryingFetch(
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
     // the retry budget is exhausted.
+    const readFailure = capture?.delivery || imageRequest ? readFileErrorBody : readModelErrorBody
     const prepareErrorResponse = async (
       res: Response,
       capturedBody?: Promise<string | undefined>,
       upstreamImage = Boolean(imageRequest)
     ): Promise<Response> => {
       parentSignal?.throwIfAborted()
-      const rawBody = await (capturedBody ?? readModelErrorBody(res))
+      const rawBody = await (capturedBody ?? (upstreamImage || capture?.delivery ? readFileErrorBody(res) : readModelErrorBody(res)))
       parentSignal?.throwIfAborted()
       const failure = { status: res.status, responseBody: rawBody }
       const overflow = isCmbContextOverflow(failure)
@@ -4960,17 +4961,16 @@ export function createRetryingFetch(
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
         const quotaStatus = getMaodouQuotaStatus(failure, { status: res.status, rawBody })
-        const message = overflow
-          ? overflowMessage
-          : getStatusInfo(quotaStatus)?.label ?? `${upstreamImage ? "图片" : "附件"}请求失败（HTTP ${res.status}）`
+        const stage = fileRequestStage(body, capture?.purpose)
+        const message = fileRequestError(res.status, rawBody, stage, overflow ? overflowMessage : undefined)
         const code = overflow
           ? "context_length_exceeded"
           : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
         return captureError(new Response(safeBody, {
-          status: res.status,
+          status: res.status === 304 ? 502 : res.status,
           headers: { "content-type": "application/json" }
-        }), { status: res.status, rawBody: safeBody })
+        }), { status: res.status, rawBody: safeBody, requestId: maskedRequestId(res.headers), fileRequest: true })
       }
       const requestId = res.headers.get("x-request-id") ?? undefined
       const detail = { status: res.status, requestId, rawBody }
@@ -5070,7 +5070,7 @@ export function createRetryingFetch(
         // abortable while its gateway error body is inspected.
         const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
           !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
-        if (res.status !== 485 && !bufferedSuccess) cleanup()
+        if (res.status !== 485 && !bufferedSuccess && !(res.status >= 400 && (capture?.delivery || imageRequest))) cleanup()
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
@@ -5093,7 +5093,7 @@ export function createRetryingFetch(
         if (capture?.delivery && res.status >= 300 && res.status < 400) {
           clearRetry()
           void res.body?.cancel().catch(() => {})
-          return new Response(null, { status: res.status })
+          return await prepareErrorResponse(res, Promise.resolve(undefined))
         }
         if (res.status < 400) {
           let response = res
@@ -5123,7 +5123,7 @@ export function createRetryingFetch(
         let capturedBody: Promise<string | undefined> | undefined
         if (retryable || res.status === 485) {
           // Leave context overflow and Maodou quota errors to their existing handlers.
-          capturedBody = readModelErrorBody(res)
+          capturedBody = readFailure(res)
           const rawBody = await capturedBody
           const failure = { status: res.status, responseBody: rawBody }
           retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
@@ -5176,8 +5176,12 @@ export function createRetryingFetch(
         // Distinguish per-attempt timeout from generic network errors for logging;
         // both are retryable.
         const isTimeout = err instanceof Error && err.name === "TimeoutError"
+        const safeFailure = capture?.delivery || imageRequest
+          ? new FileModelError(fileRequestStage(body, capture?.purpose) + " · " +
+            (isTimeout ? "模型请求超时" : "模型连接失败，请检查网络和接口地址"))
+          : undefined
         const rawMsg = err instanceof Error ? err.message : String(err)
-        const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
+        const reason = safeFailure?.message ?? (isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg)
 
         const policy = retryPolicy()
         if (
@@ -5185,7 +5189,7 @@ export function createRetryingFetch(
           !(await waitBeforeRetry(attempt, policy, reason || "network error"))
         ) {
           clearRetry()
-          throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
+          throw Object.assign(safeFailure ?? new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
         }
       } finally {
         cleanup()

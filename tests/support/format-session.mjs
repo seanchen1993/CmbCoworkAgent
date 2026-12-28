@@ -37,7 +37,7 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
     }
   }
   async function start() {
-    if (!tls && !direct) tls = await loopbackTls(profile)
+    if (tls === undefined && !direct) tls = await loopbackTls(profile)
     server = tls ? httpsServer({ key: tls.key, cert: tls.cert }, handle) : createServer(handle)
     for (const key of [
       "USERPROFILE",

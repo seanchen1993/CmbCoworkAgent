@@ -1,9 +1,13 @@
+/** Only constructed locally with safe descriptions, never upstream response text. */
+export class FileModelError extends Error {}
+
 /** Raw error response captured at the fetch layer, before the SDK parses it. */
 export interface FetchErrorInfo {
   /** HTTP status of the failing response (485, 432, …). */
   status: number
   /** Upstream request id (x-request-id), when present. */
   requestId?: string
+  fileRequest?: boolean
   /** Raw response body text — the only schema-independent source of the real
    *  reason. Surfaced even when the SDK drops a non-OpenAI error envelope. */
   rawBody?: string

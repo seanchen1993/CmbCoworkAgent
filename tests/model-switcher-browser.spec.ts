@@ -514,7 +514,9 @@ async function main(): Promise<void> {
     await page.getByRole("button", { name: "Legacy" }).click()
     const address = page.getByPlaceholder("https://api.example.com/v1")
     await address.fill("http://internal.test/v1")
-    assert.equal(await documentTools.inputValue(), "none")
+    assert.equal(await documentTools.inputValue(), "text")
+    assert.ok(await documentTools.isEnabled())
+    await address.fill("http://internal.test/v1?key=value")
     assert.ok(await documentTools.isDisabled())
     await address.fill("https://internal.test/v1")
     assert.equal(await documentTools.inputValue(), "text")
@@ -529,7 +531,7 @@ async function main(): Promise<void> {
       (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().slice(4)
     )
     assert.deepEqual(tools.map(item => item.documentTools), ["image", "text", "text", "none", "none"])
-    console.log("PASS default file programs, explicit opt-out, HTTPS eligibility and tool image limits")
+    console.log("PASS default file programs, explicit opt-out, HTTP/HTTPS eligibility and tool image limits")
   } finally {
     await app.close()
   }

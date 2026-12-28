@@ -2,7 +2,7 @@
 // After npm run dev has prepared B/C, in a separate checkout run:
 // npx electron-vite build --config electron.file-flow.config.mjs --outDir out3
 // Set CMB_E2E_OUT to the absolute out3 directory. Run:
-// node tests/support/file-program-flow.mjs [--yolo] [--xlsx] [--twice] [--whole] [--mixed] [--direct-text]
+// node tests/support/file-program-flow.mjs [--http] [--fail-first|--fail-report|--disconnect] [--yolo] [--xlsx] [--twice] [--whole] [--mixed] [--direct-text]
 // Optional CMB_E2E_DOCX supplies an existing local DOCX for mixed reader/Python verification.
 // CMB_E2E_SCAN supplies a PDF with no text for image/error-recovery checks.
 // TLS is scoped to this fixture. Local model responses only. The optional source is read-only.
@@ -14,7 +14,10 @@ import { withFormatSession, reply, pickFile, loopbackTls } from "./format-sessio
 assert.ok(process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE || process.env.CMB_E2E_OUT)
 const dir = await mkdtemp(join(tmpdir(), "local-file-flow-"))
 try {
-  const tls = await loopbackTls(dir)
+  const tls = process.argv.includes("--http") ? false : await loopbackTls(dir)
+  const disconnect = process.argv.includes("--disconnect")
+  const failFirst = disconnect || process.argv.includes("--fail-first")
+  const failReport = process.argv.includes("--fail-report")
   const word = process.env.CMB_E2E_DOCX
   const scan = process.env.CMB_E2E_SCAN
   const xlsx = !scan && !word && process.argv.includes("--xlsx")
@@ -61,6 +64,19 @@ try {
     const raw = JSON.stringify(body)
     assert.doesNotMatch(raw, /read_attachment_text|op=review/)
 
+    if (failFirst || (failReport && sent)) {
+      if (failReport) assert.match(body.messages.at(-1).content, /本轮程序报告/)
+      sent++
+      finished = true
+      if (disconnect) return res.destroy()
+      res.writeHead(485, { "content-type": "application/json", "x-request-id": "PRIVATE_TRACE" })
+      return res.end(JSON.stringify({
+        returnCode: "LAILAS1485",
+        errorMsg: "输入参数异常." + JSON.stringify({
+          error: { param: "temperature", message: "Unsupported parameter PRIVATE_BODY" }
+        })
+      }))
+    }
     if (directText) {
       const text = typeof question.content === "string"
         ? question.content
@@ -233,6 +249,16 @@ f.report(n)`
         await page.waitForTimeout(300)
       }
       if (errors.length) throw errors[0]
+      if (failFirst || failReport) {
+        const phase = failFirst ? "首次请求" : "工具结果回传"
+        const reason = phase + (disconnect ? " · 模型连接失败，请检查网络和接口地址"
+          : " · 模型不支持请求参数 temperature · HTTP 485 · LAILAS1485")
+        await page.getByText(reason, { exact: false }).first().waitFor({ timeout: 15000 })
+        assert.doesNotMatch(await page.locator("body").innerText(), /PRIVATE_BODY|PRIVATE_TRACE/)
+        assert.equal(sent, failFirst ? 1 : 2)
+        console.log("protected error flow passed", reason)
+        return
+      }
       assert.equal(
         await chat.getByRole("button", { name: "移除附件 " + basename(file), exact: true }).count(),
         0
