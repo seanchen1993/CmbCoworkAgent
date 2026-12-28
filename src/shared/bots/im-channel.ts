@@ -250,6 +250,10 @@ export interface BotQuestionGroupShare {
 
 export type BotImNotificationKind = "appChat" | "taskProgress" | "featureProgress" | "featureReply"
 export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
+export interface BotPersonalSync {
+  mode: BotGroupPublicationMode | null
+  defaults: { conversation: boolean; progress: boolean }
+}
 
 /** The local route, not the wire binding ID. Pins an explicit share to one group and grant. */
 export interface BotImFileScope {
@@ -278,6 +282,8 @@ export interface BotImClient {
   groupFileStatuses?(scope: BotImFileScope, files: Array<{ filePath: string; attachmentPath: string }>, callId: string):
     Promise<import("./mock-channel").BotFileDeliveryStatus[]>
   getNotificationSettings(): Promise<BotImNotificationSettings>
+  /** Omit mode to read, pass null to follow the existing notification settings. */
+  personalSync?(botId: string, externalId: string, version: number, mode?: BotGroupPublicationMode | null): Promise<BotPersonalSync>
   setNotification(
     kind: BotImNotificationKind | "attention",
     channel: "group" | "dm",

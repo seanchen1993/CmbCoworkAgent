@@ -49,7 +49,8 @@ export function ProjectChannelMenu({ client, config, refresh, projectName, class
   const description = channels.map((channel) => channel.status).join("，") || "接入招乎"
 
   return (
-    <ProjectImChannels client={client} config={config} projectName={projectName} refresh={refresh} trigger={
+    <ProjectImChannels key={JSON.stringify([client.hostId, config.projectId, config.spaceId, config.defaultBotId])}
+      client={client} config={config} projectName={projectName} refresh={refresh} trigger={
       <button
         type="button"
         title={description}

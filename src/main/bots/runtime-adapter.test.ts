@@ -120,6 +120,7 @@ const fixture = vi.hoisted(() => ({
   resultAccess: vi.fn(() => ({ serviceIds: new Set<string>(), selection: {} })),
   resultTools: vi.fn(() => [{ name: "bot_work_result_continue" }]),
   publishImFiles: vi.fn(),
+  attention: vi.fn((): "group" | "dm" => "group"),
   inputProjections: vi.fn(() => new Map<string, string | null>()),
   inputFilesForTask: vi.fn<() => BotInputFile[]>(() => []),
   imagesForRunningTask: vi.fn<(taskId: string) => BotInputFile[]>(() => []),
@@ -435,6 +436,7 @@ function port(
           allowsReplyMentions: (id: string, workId?: string) => !workId || imGateway?.publicationMode?.(id) !== "manual" },
         projectKnowledgeIds,
         spaceImTargets,
+        getImNotificationSettings: () => ({ attention: fixture.attention() }),
         browserHelpNotice: fixture.browserHelpNotice,
         getBot: fixture.getBot,
         getGroupReference: fixture.groupReference,
@@ -1911,7 +1913,7 @@ describe("Bot Runtime integration", () => {
     }
   })
 
-  it.each(["group", "dm", "disabled", "unconfigured"] as const)(
+  it.each(["group", "dm", "disabled", "unconfigured", "private", "private-unbound"] as const)(
     "C02/C03 selects only the current project binding for interactive input (%s)", async mode => {
       const personalBinding = vi.fn()
       const disconnect = botInteractionRoutes.setTransport(() => true)
@@ -1919,13 +1921,15 @@ describe("Bot Runtime integration", () => {
         id: "space-work", botId: bot.id, threadId: "bot-work-alpha", parentThreadId: "bot-space-01abcd",
         audienceKey: "space:alpha-space", projectId: "alpha", spaceId: "alpha-space", state: "active", title: "Alpha work",
         syncToGroup: mode !== "disabled",
+        ...(mode.startsWith("private") ? { imOwnerBinding: "dm-binding" } : {}),
         workspace: { kind: "project", projectId: "alpha", projectName: "审批项目甲", path: metadata().workspacePath }
       } as BotWorkItem
       const group = { id: "group-binding", realm: "realm", principal: "owner",
         binding: { id: "group-wire", kind: "group", state: "active", version: 1, conversationKey: "group" } }
       const dm = { id: "dm-binding", realm: "realm", principal: "owner",
         binding: { id: "dm-wire", kind: "dm", state: "active", version: 1, conversationKey: "direct" } }
-      let grants = (mode === "group" || mode === "disabled" ? [group, dm] : mode === "dm" ? [dm] : []) as
+      let grants = (mode === "group" || mode === "disabled" || mode === "private" ? [group, dm]
+        : mode === "private-unbound" ? [group] : mode === "dm" ? [dm] : []) as
         ReturnType<LocalBotHost["spaceImTargets"]>
       const spaceImTargets = vi.fn(() => grants)
       fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botSpaceId: work.spaceId,
@@ -1938,15 +1942,29 @@ describe("Bot Runtime integration", () => {
         await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
         expect(personalBinding).not.toHaveBeenCalled()
         const route = botInteractionRoutes.get(work.threadId)
-        if (mode === "dm" || mode === "group") {
+        if (mode === "dm" || mode === "group" || mode === "private") {
           expect(spaceImTargets).toHaveBeenCalledWith(work.spaceId, bot.id)
-          const grant = grants[0]
-          expect(route).toMatchObject({ kind: mode, workId: work.id, durableBindingId: grant.id,
-            prefix: mode === "dm" ? "【[审批项目甲] Alpha work】" : "【Alpha work】" })
+          const expected = mode === "group" ? group : dm
+          expect(route).toMatchObject({ kind: expected.binding.kind, workId: work.id, durableBindingId: expected.id,
+            prefix: mode === "group" ? "【Alpha work】" : "【[审批项目甲] Alpha work】" })
+          const first = botInteractionRoutes.forQuestion(work.threadId)
+          fixture.attention.mockReturnValueOnce("dm")
+          expect(botInteractionRoutes.forQuestion(work.threadId)?.durableBindingId).toBe(dm.id)
+          expect(first?.durableBindingId).toBe(expected.id)
+          expect(first?.isCurrent()).toBe(true)
+          if (mode === "group") {
+            grants = grants.filter(item => item.id === dm.id)
+            expect(first?.isCurrent()).toBe(false)
+            expect(botInteractionRoutes.forQuestion(work.threadId)?.durableBindingId).toBe(dm.id)
+          }
           grants = []
           expect(botInteractionRoutes.get(work.threadId)).toBeNull()
         } else {
           expect(route).toBeNull()
+          if (mode === "private-unbound") {
+            expect(botInteractionRoutes.has(work.threadId)).toBe(true)
+            expect(botInteractionRoutes.forQuestion(work.threadId)).toBeNull()
+          }
         }
       } finally {
         lease.release()

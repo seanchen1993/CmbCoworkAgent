@@ -4108,8 +4108,64 @@ describe("authenticated IM on the existing Bot host", () => {
     const local = f.host.send({ botId: f.bot.id, requestId: "local-only", message: "local only" })
     await eventually(() => f.store.getTask(local.id).state === "completed")
     expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(2)
-    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true }])
+    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true,
+      bindingId: dm.id, bindingVersion: dm.version }])
     expect(f.errors).toEqual([])
+  })
+
+  it.each(["off", "on", "disable-during-run", "enable-during-run", "manual", "key_updates", "sync_conversation"] as const)(
+    "uses the same admission for desktop DM text and tool attachments (%s)", async mode => {
+      const dir = await mkdtemp(join(tmpdir(), "bot-personal-sync-"))
+      cleanups.push(() => rm(dir, { recursive: true, force: true }))
+      const filePath = join(dir, "report.md")
+      await writeFile(filePath, "test")
+      const { snapshotBotDeliveryFile } = await import("./file-copy")
+      const file = { name: "report.md", filePath,
+        ...await snapshotBotDeliveryFile(dir, filePath, new AbortController().signal) }
+      const f = fixture(async (task, host) => {
+        if (mode === "disable-during-run") host.setImNotification("appChat", "dm", false)
+        if (mode === "enable-during-run") host.setImNotification("appChat", "dm", true)
+        host.publishImFiles(task.id, "result", [file])
+        return { state: "completed", result: "已准备", files: [file] }
+      })
+      const { routes, finished } = simulateFileDelivery(f.client)
+      const dm = await f.binding("dm")
+      await f.binding()
+      f.host.setImNotification("appChat", "dm", mode !== "off" && mode !== "enable-during-run")
+      if (mode === "manual" || mode === "key_updates" || mode === "sync_conversation") {
+        f.host.personalSync(f.bot.id, dm.id, dm.version, mode)
+        expect(f.host.personalSync(f.bot.id, dm.id, dm.version).mode).toBe(mode)
+      }
+      const expected = mode === "on" || mode === "sync_conversation"
+      const task = f.host.send({ botId: f.bot.id, requestId: "local-report", message: "生成文档" })
+      await eventually(() => f.store.getTask(task.id).state === "completed")
+      if (expected) await eventually(() => finished.length === 1 && f.client.submitReply.mock.calls.length === 2)
+      expect(f.host.imFileStatuses(f.bot.id, task.threadId, "result")).toHaveLength(expected ? 1 : 0)
+      expect(routes).toEqual(expected ? [dm.conversationKey] : [])
+      expect(f.client.submitReply.mock.calls.some(([reply]) => reply.message.content === "已准备")).toBe(expected)
+      // The same preference never suppresses a direct request from the owner.
+      await f.service.receive(f.event(dm, "direct-report", "本人交办"))
+      await eventually(() => finished.length === (expected ? 2 : 1))
+      expect(routes.every(route => route === dm.conversationKey)).toBe(true)
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it("does not move a private setting across grants or apply it to a group", async () => {
+    const f = fixture()
+    const dm = await f.binding("dm")
+    const group = await f.binding()
+    const read = () => f.host.personalSync(f.bot.id, dm.id, dm.version)
+    expect(read().mode).toBeNull()
+    expect(() => f.host.personalSync(f.bot.id, group.id, group.version, "manual")).toThrow()
+    expect(() => f.host.personalSync(f.bot.id, dm.id, dm.version + 1, "manual")).toThrow()
+    f.host.personalSync(f.bot.id, dm.id, dm.version, "manual")
+    expect(f.host.snapshot().personalIm?.[0]?.publicationMode).toBe("manual")
+    expect(f.host.getImNotificationSettings().appChat.dm).toBe(true)
+    f.host.personalSync(f.bot.id, dm.id, dm.version, null)
+    expect(read().mode).toBeNull()
+    await f.service.revoke(f.bot.id, dm.id, dm.version)
+    expect(read).toThrow()
   })
 
   it("withdraws unsent App messages and replies when DM sync is turned off", async () => {
@@ -4731,7 +4787,8 @@ describe("authenticated IM on the existing Bot host", () => {
     f.service.disconnected()
     f.host.send({ botId: f.bot.id, requestId: "offline", message: "offline" })
     await eventually(() => f.store.recentTasks()[0]?.state === "completed")
-    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: false }])
+    expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: false,
+      bindingId: dm.id, bindingVersion: dm.version }])
     expect(f.service.history(f.bot.id, dm.id).items[0]).toMatchObject({
       text: "reply:offline",
       state: "pending"
@@ -5324,7 +5381,8 @@ describe("authenticated IM on the existing Bot host", () => {
       f.remote.set(pending.id, { ...pending, state: "active", conversationKey: "personal", instruction: undefined })
       await f.service.list(f.bot.id)
       expect(changed).toHaveBeenCalledTimes(1)
-      expect(changed).toHaveReturnedWith([{ botId: f.bot.id, connected: true }])
+      expect(changed).toHaveReturnedWith([{ botId: f.bot.id, connected: true,
+        bindingId: pending.id, bindingVersion: pending.version }])
       await f.service.list(f.bot.id)
       expect(changed).toHaveBeenCalledTimes(1)
       expect(f.calls).toEqual([])
@@ -7521,6 +7579,29 @@ describe("Zhaohu member mentions", () => {
 })
 
 describe("desktop messages to a Zhaohu group", () => {
+  it("reuses the automatic file receipt when the same version is shared from the group library", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bot-shared-receipt-"))
+    cleanups.push(() => rm(dir, {recursive:true, force:true}))
+    const filePath = join(dir, "report.md")
+    await writeFile(filePath, "group result")
+    const { snapshotBotDeliveryFile } = await import("./file-copy")
+    const file = {name:"report.md", filePath, ...await snapshotBotDeliveryFile(dir, filePath, new AbortController().signal)}
+    const f = fixture(async (task, host) => {
+      host.publishImFiles(task.id, "report", [file])
+      return {state:"completed", result:"已生成", files:[file]}
+    })
+    const { finished } = simulateFileDelivery(f.client)
+    const group = await f.binding()
+    const scope = imFileScope(f.host.snapshot().imConversations![0])!
+    await f.service.receive(f.event(group))
+    await eventually(() => finished.length === 1)
+    const [original] = f.host.imGroupFileStatuses(scope, [file], "report")
+    const manual = f.host.sendImGroupFile(scope, file)
+    expect(manual.id).toBe(original.id)
+    expect(f.host.imGroupFileStatuses(scope, [], manual.id)).toMatchObject([{id:original.id}])
+    expect(f.host.imGroupFileStatuses(scope, [file], "report")).toHaveLength(1)
+    expect(finished).toHaveLength(1)
+  })
   it.each(["app", "sync", "group"] as const)("reports the real file publication route for %s", async intent => {
     const f = fixture(undefined, undefined, () => false)
     const group = await f.binding(), id = botImScopeId("realm", "owner", group.id)
@@ -8335,6 +8416,35 @@ describe("desktop messages to a Zhaohu group", () => {
     expect(
       f.db.exec("SELECT state,reason_code FROM bot_im_outbox WHERE id=?", [saved[0][0]])[0].values
     ).toEqual([["blocked", "action_resolved"]])
+  })
+
+  it.each(["pending", "claimed"] as const)("withdraws optional progress before delivery (%s)", async phase => {
+    const f = fixture(undefined, undefined, () => false)
+    const binding = await f.binding()
+    await f.service.receive(f.event(binding, "assignment", "核对账单"))
+    const parent = f.store.recentTasks().find(task => task.mockSource?.eventId)!
+    f.store.transition(parent.id, "running")
+    const { task } = f.store.createWork(
+      { botId: f.bot.id, operationId: "account", title: "核账", goal: "核账" },
+      { taskId: parent.id, key: "account", callId: "account" }
+    )
+    f.store.settle(parent.id, "completed", null, "已开始")
+    f.store.transition(task.id, "running")
+    const change = { kind: "deadline" as const, fact: "明早九点", summary: "明早九点给结论。" }
+    f.store.im.confirmedGroupUpdate(task, change)
+    const reply = f.store.im.beginDelivery("text")!
+    expect(reply.text).toBe("已开始")
+    f.store.im.delivered(reply.id, "sent")
+    const claimed = phase === "claimed" ? f.store.im.beginDelivery("text") : null
+    f.host.setImNotification("taskProgress", "group", false)
+    if (phase === "claimed") {
+      expect(claimed?.text).toBe(change.summary)
+      expect(f.host.mayDeliverImReply(claimed!.id)).toBe(false)
+    }
+    f.host.setImNotification("taskProgress", "group", true)
+    expect(f.store.im.beginDelivery("text")).toBeNull()
+    expect(f.db.exec("SELECT state,reason_code FROM bot_im_outbox WHERE delivery_kind LIKE 'group_update:%'")[0].values)
+      .toEqual([["blocked", "optional_withdrawn"]])
   })
 
   it("upgrades an existing group once and withdraws only unsubmitted optional posts, including their replies", async () => {

@@ -125,6 +125,8 @@ export interface BotWorkBoardProjection {
   readonly featureSnapshot?: BotWorkFeatureSnapshot | null
   readonly allowGroupInput: boolean
   readonly syncToGroup: boolean
+  /** Project chat delivery only. Absent for shared work, empty for desktop-only requests. */
+  readonly imOwnerBinding?: string
   readonly allowAutonomousFollowup: boolean
   readonly followupEpoch: number
   readonly dueAt: number | null

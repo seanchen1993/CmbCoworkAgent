@@ -10,6 +10,7 @@ import {
 } from "../../../../shared/bots/im-create-group"
 import type { ZhaohuGroupDraft } from "./use-zhaohu-group-draft"
 import type { BotImClient } from "../../../../shared/bots/im-channel"
+import type { BotProjectConfigClient } from "../../../../shared/bots/work"
 
 export function ZhaohuGroupMethod({
   create,
@@ -143,6 +144,7 @@ export type GroupCreationOutcome = {
 
 export function ZhaohuGroupFooter({
   api,
+  projectConfig,
   draft,
   input,
   expectedAccountScope,
@@ -154,6 +156,7 @@ export function ZhaohuGroupFooter({
   onResult
 }: {
   api?: BotImClient
+  projectConfig?: BotProjectConfigClient
   draft: ZhaohuGroupDraft
   input: Omit<CreateZhaohuGroupInput, "groupName" | "operationId" | "openingMessage">
   expectedAccountScope?: string
@@ -165,6 +168,7 @@ export function ZhaohuGroupFooter({
   onResult(outcome: GroupCreationOutcome): void
 }) {
   const lock = useRef(false)
+  useEffect(() => () => { lock.current = false }, [])
   const [issue, setIssue] = useState<string>()
   const blocked =
     disabled || busy || draft.invalid || !input.botId || !api?.createGroup
@@ -188,8 +192,23 @@ export function ZhaohuGroupFooter({
         setIssue("招乎账号或环境已变化，请重新打开建群窗口。")
         return
       }
+      // The board may have no main thread yet. Opening or cancelling the dialog
+      // must not create one. The main process rechecks the pinned target before provisioning.
+      const { selection } = input
+      let expectedProjectThreadId = input.expectedProjectThreadId
+      if (selection.mode === "space_connect" && !expectedProjectThreadId) {
+        const project = await projectConfig?.ensureMainThread(selection.projectId)
+        if (!project?.mainThreadId || project.projectId !== selection.projectId ||
+            project.spaceId !== selection.spaceId || project.defaultBotId !== input.botId) {
+          setIssue("项目或负责 Bot 已变化，请重新打开招乎接入。")
+          return
+        }
+        expectedProjectThreadId = project.mainThreadId
+      }
+      if (!lock.current) return
       result = await api.createGroup({
         ...input,
+        ...(expectedProjectThreadId ? { expectedProjectThreadId } : {}),
         expectedScope: status.scope,
         operationId,
         groupName,
@@ -236,7 +255,7 @@ export function ZhaohuGroupFooter({
               正在创建…
             </>
           ) : (
-            "创建并接入"
+            input.selection.mode === "space_connect" && input.selection.replaceBindingId ? "创建并换绑" : "创建并接入"
           )}
         </button>
       </div>

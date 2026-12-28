@@ -124,7 +124,8 @@ export function ProjectImChannels({
   const { projectId, defaultBotId: value } = config
   const [saving, setSaving] = useState(false)
   const [panel, setPanel] = useState<
-    "channels" | { kind: "group" | "dm"; replaceBindingId?: string }
+    "channels" | { kind: "dm" } |
+    { kind: "group"; threadId: string | null; replaceBindingId?: string; initialCreate: boolean }
   >()
   const dialog = panel === "channels" ? undefined : panel
   const [confirmUnbind, setConfirmUnbind] = useState<"group" | "dm">()
@@ -141,6 +142,9 @@ export function ProjectImChannels({
   )
   const dm = config.imChannels?.find((channel) => channel.channelType === "dm")
   const dmActive = dm?.syncEnabled === true && dm.state === "active"
+  const openGroup = (initialCreate: boolean) => setPanel({
+    kind: "group", threadId: config.mainThreadId, replaceBindingId: group?.externalBindingId, initialCreate
+  })
   const unbind = async () => {
     if (!confirmUnbind) return
     setSaving(true)
@@ -162,8 +166,8 @@ export function ProjectImChannels({
         </p>
       )}
       <h3 className="text-sm font-medium">招乎接入</h3>
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-[1_0_100px]">
           <p className="text-sm">项目专属招乎群</p>
           <p className="text-xs break-words text-muted-foreground">
             {group
@@ -177,11 +181,16 @@ export function ProjectImChannels({
             size="sm"
             variant="outline"
             disabled={disabled || saving || !bot}
-            onClick={() => setPanel({ kind: "group", replaceBindingId: group?.externalBindingId })}
+            onClick={() => openGroup(false)}
           >
             {group ? "换绑" : "绑定招乎群"}
           </Button>
-          {group && (
+          {!group ? (
+            <Button type="button" size="sm" variant="outline" disabled={disabled || saving || !bot}
+              onClick={() => openGroup(true)}>
+              创建新群
+            </Button>
+          ) : (
             <Button
               type="button"
               size="sm"
@@ -265,7 +274,10 @@ export function ProjectImChannels({
             projectName: projectName || projectId,
             spaceId: config.spaceId,
             initialKind: dialog.kind,
-            replaceBindingId: dialog.replaceBindingId,
+            replaceBindingId: dialog.kind === "group" ? dialog.replaceBindingId : undefined,
+            createGroup: dialog.kind === "group" ? {
+              threadId: dialog.threadId, initialCreate: dialog.initialCreate, backLabel: "完成", onConnected: refresh
+            } : undefined,
             onBound: () => {
               setPanel(undefined)
               refresh()

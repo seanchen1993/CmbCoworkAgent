@@ -32,6 +32,15 @@ it("keeps the optional group background separate from the welcome and uses no fi
   ).toMatchObject({ businessContext: context, openingMessage: "自定义" })
 })
 
+it("pins a project group to the open conversation and accepts an explicit old grant only", () => {
+  const project = { ...valid, expectedProjectThreadId: "main",
+    selection: { mode: "space_connect", projectId: "alpha", spaceId: "space", replaceBindingId: "prior" } }
+  expect(parseCreateZhaohuGroup(project)).toEqual(project)
+  expect(() => parseCreateZhaohuGroup({ ...project, businessContext: { title: "other" } })).toThrow()
+  expect(() => parseCreateZhaohuGroup({ ...project, selection: { ...project.selection, includeWorkspaceFiles: true } })).toThrow()
+  expect(() => parseCreateZhaohuGroup({ ...valid, expectedProjectThreadId: "main" })).toThrow()
+})
+
 it.each([
   { members: [{ name: "仅工号", employeeId: "100" }] },
   { members: [{ name: "无效", openId: "  " }] },

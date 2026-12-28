@@ -14,7 +14,7 @@ import {
   type BotWorkFollowupInput,
   type BotWorkFollowupResult
 } from "./task-wakeup"
-import { botTaskAudience } from "../../shared/bots/contracts"
+import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
@@ -579,6 +579,7 @@ export class LocalBotHost {
 
   snapshot(): BotSnapshot {
     if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
+    const { appChat, taskProgress, attention } = this.getImNotificationSettings()
     return {
       host: {
         id: LOCAL_BOT_HOST_ID,
@@ -599,7 +600,8 @@ export class LocalBotHost {
       activities: this.store.activities(),
       workActivity: this.store.workActivities(),
       personalIm: this.store.imGateway.personalStatuses(),
-      syncAppChatToGroup: this.getImNotificationSettings().appChat.group,
+      syncAppChatToGroup: appChat.group,
+      imSync: { appChat, taskProgress, attention },
       imConversations: this.store.imGateway.groupConversations(),
       projectConversations: this.projectConversations(),
       backgroundThreads: [...new Set([
@@ -1850,7 +1852,7 @@ export class LocalBotHost {
   }
   workTargets(taskId: string, cursor?: string, query?: string) {
     const task = this.workToolSource(taskId)
-    const page = this.store.listWorks(task.botId, cursor, query, botTaskAudience(task), "model")
+    const page = this.store.listWorks(task.botId, cursor, query, task, "model")
     return this.withWorkExecution(page)
   }
   private withWorkExecution(page: import("../../shared/bots/work").BotWorkPage) {
@@ -1904,7 +1906,7 @@ export class LocalBotHost {
         }
       }
     }
-    const page = this.store.recentWorksForModel(task.botId, botTaskAudience(task))
+    const page = this.store.recentWorksForModel(task.botId, task)
     const works = new Map<string, BotWorkSummary>()
     if (task.origin.kind === "work_result") {
       const work = this.historyTarget(taskId, task.origin.workId)
@@ -1923,7 +1925,7 @@ export class LocalBotHost {
   }
   workRecall(taskId: string, text: string) {
     const source = this.workToolSource(taskId)
-    return this.store.namedWorksForModel(source.botId, botTaskAudience(source), workTitleCandidates(text))
+    return this.store.namedWorksForModel(source.botId, source, workTitleCandidates(text))
   }
   projectWorkForModel<T extends Pick<BotWorkItem, "id" | "botId" | "title"> & Partial<Pick<BotWorkItem, "goal" | "activity">>>(work: T): T {
     return this.store.projectWorkForModel(work)
@@ -2041,6 +2043,7 @@ export class LocalBotHost {
   }
   private historyTarget(taskId: string, workId: string) {
     const task = this.workToolSource(taskId)
+    if (isSpaceGroupRequest(task)) return this.store.assertWorkAudience(task, workId)
     const work = this.getWork(task.botId, workId)
     const audience = botTaskAudience(task)
     if (
@@ -2340,6 +2343,10 @@ export class LocalBotHost {
   getImNotificationSettings() {
     return this.store.getImNotificationSettings()
   }
+  personalSync(...args: Parameters<BotStore["personalSync"]>) {
+    this.requireRunning()
+    return this.updateImState(() => this.store.personalSync(...args))
+  }
   setImNotification(...args: Parameters<BotStore["setImNotification"]>) {
     this.requireRunning()
     const settings = this.store.setImNotification(...args)
@@ -2551,8 +2558,8 @@ export class LocalBotHost {
   setImOffline(): void {
     this.updateImState(() => this.store.im.setAllOffline())
   }
-  mayDeliverImReply(id: string) {
-    return this.updateImState(() => this.store.im.mayDeliver(id))
+  mayDeliverImReply(id: string, stage?: "start" | "continuation") {
+    return this.updateImState(() => this.store.im.mayDeliver(id, stage))
   }
   settleImDelivery(id: string, state: Parameters<BotStore["im"]["delivered"]>[1], reason?: string, rejectedText?: import("../../shared/bots/mock-channel").BotGroupTextRetry): void {
     this.updateImState(() => this.store.settleImResult(id, () => this.store.im.delivered(id, state, reason, rejectedText)))
@@ -3498,7 +3505,7 @@ export class LocalBotHost {
       .find(run => run.question)
     const question = asking?.question
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
-      const route = botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.get(question.threadId)
+      const route = botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.forQuestion(question.threadId)
       const proof = asking.task.mockSource ?? asking.task.origin.groupReplySource
       const nativeBindingId = !route && !work.spaceId && proof?.transport === "im" && !proof.personal &&
         this.store.im.groupReplyAllowed(asking.task) ? proof.bindingId : undefined

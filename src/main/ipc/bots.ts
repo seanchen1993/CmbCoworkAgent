@@ -398,6 +398,13 @@ export function registerBotHandlers(
     return getBotBrowserService().hasOpenPages(botWorkBrowserScope(work.id, work.botId))
   })
   ipcMain.handle("bots:im:notifications", (event, hostId) => desktopHost(event, hostId).getImNotificationSettings())
+  ipcMain.handle("bots:im:personal-sync", (event, hostId, botId, externalId, version, mode) => {
+    const host = desktopHost(event, hostId)
+    if (!Number.isSafeInteger(version) || version < 1 ||
+        (mode != null && mode !== "key_updates" && mode !== "sync_conversation" && mode !== "manual"))
+      throw new BotError("INVALID_INPUT", "请选择有效的私聊同步设置。")
+    return host.personalSync(botIdentifier(botId), botImExternalId(externalId), version, mode)
+  })
   ipcMain.handle("bots:im:set-notification", (event, hostId, kind, channel, enabled) => {
     const host = desktopHost(event, hostId)
     if ((kind === "attention" ? enabled !== true : kind !== "appChat" && kind !== "taskProgress" && kind !== "featureProgress" && kind !== "featureReply") ||

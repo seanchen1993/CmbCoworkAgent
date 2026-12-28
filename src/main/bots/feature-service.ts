@@ -26,6 +26,7 @@ import { hasPendingHumanGateForThread } from "../harness-board/human-gate-servic
 import { harnessNotifications } from "../harness-board/notifications"
 import { projectHarnessNotification } from "../../shared/harness-notifications"
 import { isNotificationPendingForTarget } from "../../shared/app-notifications"
+import { botAttentionTarget } from "../../shared/bots/channel-policy"
 import { onNotificationChanged, notificationService } from "../services/notification-service"
 import {
   summarizePendingUserInputForRuntimeThread,
@@ -630,7 +631,7 @@ function featureImBinding(
     if (purpose === "question") {
       if (pinnedId) return targets.find(route => route.id === pinnedId)
       const preferred = host.getImNotificationSettings().attention
-      return targets.find(route => route.binding.kind === preferred) ?? targets[0]
+      return botAttentionTarget(targets, preferred)
     }
     const origin = task?.mockSource
     if (!origin) return targets[0]

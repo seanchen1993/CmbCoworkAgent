@@ -193,6 +193,9 @@ async function main() {
                     "./BotImConversation",
                     "./BotImGroupMembers",
                     "./BotConversationHeader",
+                    "./BotProjectGuide",
+                    "./BotConnectorSelect",
+                    "./BotTemplateContents",
                     "./BotConversationDetails",
                     "./BotImConversationRows",
                     "./BotDeliveredFile",
@@ -228,6 +231,8 @@ async function main() {
                     "./BotMemoryPanel",
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
+                    "./BotMessageChannels",
+                    "./BotPersonalSyncOptions",
                     "./BotImGroupConnection",
                     "./BotImBindingReceipt",
                     "./BotGroupChatStart",
@@ -928,15 +933,58 @@ async function main() {
     assert.equal(await page.getByRole("button", { name: "模拟 IM 接入", exact: true }).count(), 0)
     const imMenuEntry = page
       .locator("[data-bot-popup]")
-      .getByRole("button", { name: "招乎接入", exact: true })
+      .getByRole("button", { name: "消息渠道", exact: true })
     await imMenuEntry.waitFor()
     await page.screenshot({
       animations: "disabled",
       path: join(artifacts, "bot-im-menu.png")
     })
+    const before = await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      f.personalIm = [{ botId: "bot", connected: true, bindingId: "owner-dm", bindingVersion: 3 }]
+      f.bump()
+      return f.bindingListReads
+    })
     await imMenuEntry.click()
+    const channels = page.getByRole("dialog", { name: "消息渠道" })
+    await channels.getByText(/独立招乎群 2/).first().waitFor()
+    await channels.getByText("同步工作交流", { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").bindingListReads), before)
+    await channels.screenshot({ path: join(artifacts, "bot-message-channels.png"), animations: "disabled" })
+    await channels.getByRole("button", { name: "管理招乎私聊" }).click()
+    await page.getByRole("menuitem", { name: "同步方式" }).click()
+    await page.getByRole("radio", { name: /^手动汇报/ }).check()
+    await page.getByRole("button", { name: "返回消息渠道" }).click()
+    await channels.getByText("手动汇报", { exact: true }).waitFor()
+    await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      for (let i = 0; i < 15; ++i)
+        f.groups.push({ ...f.groups[0], id: "extra-" + i, threadId: "extra-thread-" + i,
+          bindingId: "extra-binding-" + i, title: "很长的协作群名称".repeat(7) + i })
+      f.bump()
+    })
+    const groupSearch = channels.getByRole("searchbox", { name: "搜索群聊" })
+    await groupSearch.fill("名称14")
+    assert.equal(await channels.getByRole("button", { name: /^管理很长/ }).count(), 1)
+    assert(await channels.evaluate(el => el.scrollWidth <= el.clientWidth))
+    await groupSearch.fill("")
+    await channels.getByRole("button", { name: "加载更多群聊" }).click()
+    assert.equal(await channels.getByRole("button", { name: /^管理很长/ }).count(), 14)
+    await page.evaluate(() => {
+      const f = Reflect.get(window, "fixture")
+      f.groups.splice(2)
+      f.personalIm = []
+      f.bump()
+    })
+    await groupSearch.waitFor({state:"detached"})
+    await channels.getByRole("button", { name: "接入记录" }).click()
     await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     const dialog = page.getByRole("dialog")
+    const archive = dialog.locator("summary").filter({ hasText: "历史接入记录" })
+    await archive.waitFor()
+    assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 0)
+    assert.equal(await dialog.getByRole("region", { name: "当前接入" }).locator(".bot-im-connect-binding").count(), 1)
+    await archive.click()
     await dialog.getByRole("button", { name: "删除已撤销测试群接入记录", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: "解除本群接入", exact: true }).count(), 1)
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 2)
@@ -948,11 +996,13 @@ async function main() {
     await dialog.getByText("已撤销测试群", { exact: true }).waitFor({ state: "detached" })
     await dialog.getByRole("button", { name: "删除已过期测试群接入记录", exact: true }).click()
     await dialog.getByText("已过期测试群", { exact: true }).waitFor({ state: "detached" })
+    await archive.waitFor({ state: "detached" })
     await page.keyboard.press("Escape")
     await privateDetails
       .getByRole("region", { name: "Bot 设置", exact: true })
-      .getByRole("button", { name: "招乎接入", exact: true })
+      .getByRole("button", { name: "消息渠道", exact: true })
       .click()
+    await channels.getByRole("button", { name: "接入群聊" }).click()
     await page.getByRole("heading", { name: "将「招乎T」接入招乎", exact: true }).waitFor()
     await dialog.getByRole("button", { name: "解除本群接入", exact: true }).waitFor()
     assert.equal(await dialog.getByRole("button", { name: /删除.*接入记录/ }).count(), 0)

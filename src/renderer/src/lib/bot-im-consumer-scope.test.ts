@@ -92,13 +92,13 @@ import { LazyFileViewer as FileViewer } from "../components/tabs/lazy-file-viewe
 import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext } from "../components/chat/chat-presentation-context"
 import { toast } from "sonner"
 
-function find(element: unknown, type: unknown): ReactElement<Record<string, any>> | undefined {
+function find(element: unknown, type: unknown, label?: string): ReactElement<Record<string, any>> | undefined {
   if (!isValidElement<Record<string, any>>(element)) return undefined
-  if (element.type === type) return element
+  if (element.type === type && (!label || element.props["aria-label"]?.startsWith(label))) return element
   if (element.type === BotFileDeliveryPreview)
-    return find(BotFileDeliveryPreview(element.props as Parameters<typeof BotFileDeliveryPreview>[0]), type)
+    return find(BotFileDeliveryPreview(element.props as Parameters<typeof BotFileDeliveryPreview>[0]), type, label)
   for (const child of Children.toArray(element.props.children)) {
-    const result = find(child, type)
+    const result = find(child, type, label)
     if (result) return result
   }
   return undefined
@@ -224,10 +224,7 @@ describe("Bot conversation scoped consumers", () => {
     const cards = [find(BotDeliveredFiles(receipt.props as Parameters<typeof BotDeliveredFiles>[0]), BotDeliveredFile)!, file({ filePath: "/linked/report.md", threadId: "thread" })]
     for (const card of cards) {
       const rendered = BotDeliveredFile(card.props as Parameters<typeof BotDeliveredFile>[0])
-      const buttons = Children.toArray(rendered.props.children) as ReactElement<
-        Record<string, any>
-      >[]
-      buttons[1].props.onClick()
+      find(rendered, "button", "保存 ")!.props.onClick()
     }
     const preview = BotMessageFilePreview({ client, botId: "bot", ...scope, threadId: "thread", name: "Result" })
     find(preview, "button")!.props.onClick()

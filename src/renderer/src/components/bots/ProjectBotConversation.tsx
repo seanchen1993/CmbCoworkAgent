@@ -11,7 +11,9 @@ import { closeDocumentPanel, useDocumentPanelOpen } from "@/lib/document-preview
 import { useThreadContext } from "@/lib/thread-context"
 import type { BotClient, BotDefinition, BotSnapshot } from "../../../../shared/bots/contracts"
 import { botProjectBrowserScope, type BotProjectConfig, type BotWorkSummary } from "../../../../shared/bots/work"
-import { ProjectChannelMenu } from "../task-board/ProjectZhaohuBadge"
+import { ProjectImBindingDialog } from "../task-board/ProjectImBindingDialogs"
+import { botMessageChannels } from "@/lib/bot-message-channels"
+import { BotChannelEntry, BotMessageChannelsDialog } from "./BotMessageChannels"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { BotConversation } from "./BotConversation"
 import { BotConversationDetails, type ProjectConversationScope } from "./BotConversationDetails"
@@ -46,6 +48,11 @@ export function ProjectBotConversation({
   onBound(): void
 }) {
   const { threadId, spaceId, projectId } = project
+  // The embedded project view keeps its existing toolbar, composer and binding flow.
+  const channels = projectActionsContainer === undefined && !onSettings && client.im && client.projectConfig
+    ? botMessageChannels(bot, snapshot, config) : undefined
+  const [panel, setPanel] = useState<"overview" | { kind: "dm" | "group"; replaceBindingId?: string }>()
+  const openChannels = () => setPanel("overview")
   const group = snapshot.syncAppChatToGroup ? config.imChannels?.find(
     channel => channel.channelType === "group" && channel.state === "active"
   ) : undefined
@@ -166,6 +173,7 @@ export function ProjectBotConversation({
           <BotConversationHeader bot={bot} hostId={client.hostId} open={open} triggerRef={trigger}
             actionsContainer={projectActionsContainer} projectTitle={title} onToggle={() => setOpen(!open)} />
           <BotConversation bot={bot} projectConversation={project} client={client}
+            channelHint={channels && { label: channels.label, compact: channels.compact, onOpen: openChannels }}
             workRevision={snapshot.revision} bots={snapshot.bots} groups={snapshot.groups}
             imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
             projectGroup={projectGroup} projectGroupBound={!!group} tasks={mainTasks} schedules={schedules}
@@ -185,11 +193,7 @@ export function ProjectBotConversation({
             projectMainThreadId={threadId} audience={audience} tasks={tasks} revision={snapshot.revision}
             directory={works} onReference={reference}
             onOpen={(work, button) => openPreview(work.id, button, work.title, true)} />}
-          imEntry={
-            projectActionsContainer === undefined && !onSettings && (
-              <ProjectChannelMenu client={client} config={config} projectName={title} refresh={onBound} />
-            )
-          }
+          imEntry={channels && <BotChannelEntry channels={channels} onOpen={openChannels} />}
           menu={<Popover>
             <PopoverTrigger asChild>
               <button type="button" className="bot-icon-button" aria-label="更多项目操作"><MoreHorizontal size={20} /></button>
@@ -205,6 +209,14 @@ export function ProjectBotConversation({
               </button>}
             </PopoverContent>
           </Popover>} />
+        {channels && panel && (panel === "overview" ?
+          <BotMessageChannelsDialog client={client} bot={bot} channels={channels}
+            project={{ config, title, refresh: onBound }} onClose={() => setPanel(undefined)}
+            onSetup={kind => setPanel({ kind, replaceBindingId: kind === "group" ? channels.group?.bindingId : undefined })} />
+        : <ProjectImBindingDialog client={client} bot={bot} onClose={() => setPanel(undefined)}
+            target={{ projectId, projectName: title, spaceId, initialKind: panel.kind,
+              createGroup: panel.kind === "group" ? { threadId, onConnected: onBound } : undefined,
+              replaceBindingId: panel.replaceBindingId, onBound: () => { setPanel(undefined); onBound() } }} />)}
         {preview && <BotWorkPreview key={preview.id} client={client} foreground title={preview.title}
           projectMainThreadId={threadId} overlay={narrow}
           work={current?.deletionCommitted ? null : current}

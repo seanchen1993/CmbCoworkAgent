@@ -5,7 +5,8 @@ import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
 import "./bot-im-conversation.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { CircleAlert, Loader2, X } from "lucide-react"
+import { ChevronDown, CircleAlert, Loader2, X } from "lucide-react"
+import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { toast } from "sonner"
 import { ChatContainer, type ManagedChatTurn } from "@/components/chat/ChatContainer"
 import { useAppStore } from "@/lib/store"
@@ -54,6 +55,7 @@ export function BotConversation({
   projectConversation,
   projectGroup,
   projectGroupBound,
+  channelHint,
   workRevision = 0,
   bots,
   groups = [],
@@ -79,6 +81,7 @@ export function BotConversation({
   projectConversation?: { projectId: string; spaceId: string; threadId: string }
   projectGroup?: import("../../../../shared/bots/im-channel").BotImConversation
   projectGroupBound?: boolean
+  channelHint?: BotChannelHint
   workRevision?: number
   bots: BotDefinition[]
   groups?: readonly BotGroup[]
@@ -707,7 +710,7 @@ export function BotConversation({
   return (
     <>
       {ordinaryGroup && destination && <BotGroupPublicationNotice key={destination.id} client={client} group={destination} />}
-      {!projectId && !work && <BotContextBanner bot={bot} sync={destination?.publicationMode === "sync_conversation"} />}
+      {!projectId && !work && <BotContextBanner bot={bot} sync={!channelHint && destination?.publicationMode === "sync_conversation"} />}
       {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
       {skillTarget && (projectConversation
         ? <ProjectBotSkillTargetDialog key={skillDraft?.draft.id} {...skillTarget} client={client} botId={bot.id}
@@ -777,10 +780,15 @@ export function BotConversation({
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
               composerHeader: imComposer
                 ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
-                    client={client} botName={bot.name} execution={groupExecution} {...imComposer} />
-                : <p className="bot-context-note">群聊连接已断开，请在招乎接入中查看连接。</p> } : managedTurn}
+                    client={client} botName={bot.name} execution={groupExecution} channelHint={channelHint} {...imComposer} />
+                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> } : managedTurn}
             composerNotice={<>
-              {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在招乎接入中解除本群接入。</div>}
+              {!directGroup && !work && !readOnlyReason && channelHint && bot.threadContext?.mode !== "reuse_bot_thread" &&
+                <button type="button" className="bot-channel-reach" onClick={channelHint.onOpen} aria-haspopup="dialog"
+                  title={`${channelHint.label} · 查看消息渠道`}>
+                  <span className="truncate">{channelHint.label}</span><ChevronDown size={13} />
+                </button>}
+              {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在消息渠道中解除本群接入。</div>}
               {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>

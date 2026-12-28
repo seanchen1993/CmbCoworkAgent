@@ -10,6 +10,7 @@ import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../.
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { EMPTY_GROUP_DRAFT, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
+import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -21,13 +22,14 @@ const modeHints: Record<BotGroupPublicationMode, string> = {
 }
 
 export function ImGroupComposer({
-  client, conversation, intent = "group", botName = "Bot", execution
+  client, conversation, intent = "group", botName = "Bot", execution, channelHint
 }: {
   client: BotClient
   conversation: BotImConversation
   intent?: BotGroupComposerIntent
   botName?: string
   execution?: GroupExecution
+  channelHint?: BotChannelHint
 }) {
   const key = imDraftKey(client.hostId, conversation.id, intent)
   const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
@@ -61,6 +63,13 @@ export function ImGroupComposer({
   const appGroup = intent === "app" && conversation.contextMode === "connect_current" ? conversation.title : undefined
   const retryIntent = draft.request?.revision === draft.revision ? draft.request?.imIntent : undefined
   const destination = retryIntent ?? (directOnce ? "group" : intent)
+  const oneOff = destination === "group" && intent !== "group"
+  const audienceLabel = oneOff ? "仅本条发群" :
+    channelHint?.label ?? (destination === "sync" ? "同步到群" : "在 App 讨论")
+  const audienceText = channelHint?.compact && !oneOff ? <>
+    <span className="bot-channel-wide truncate">{audienceLabel}</span>
+    <span className="bot-channel-compact">{channelHint.compact}</span>
+  </> : <span className="truncate">{audienceLabel}</span>
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
   const busy = saving || draft.sending
@@ -125,7 +134,7 @@ export function ImGroupComposer({
   }
   return (
     <form ref={form} className="bot-group-composer bot-im-compose" aria-label={label}
-      data-audience={!!mode || undefined}
+      data-audience={!!mode || !!channelHint || undefined}
       onSubmit={event => { event.preventDefault(); void send() }}>
       {reference && <WorkReferenceChip reference={reference} disabled={busy || !!retryIntent} onClear={() => {
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
@@ -191,12 +200,17 @@ export function ImGroupComposer({
             void send()
           }
         }} />
+      {!mode && channelHint && <button className="bot-im-audience bot-channel-reach" type="button"
+        aria-haspopup="dialog" aria-label={audienceLabel} title={`${audienceLabel} · 查看消息渠道`} onClick={channelHint.onOpen}>
+        {audienceText}<ChevronDown size={13}/>
+      </button>}
       {mode && <DropdownMenu>
-        <DropdownMenuTrigger asChild><button className="bot-im-audience" type="button" aria-label="发群方式"
-          title={appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
-          {destination === "group" ? "仅本条发群" : destination === "sync" ? "同步到群" : "在 App 讨论"}<ChevronDown size={13}/>
+        <DropdownMenuTrigger asChild><button className={channelHint ? "bot-im-audience bot-channel-reach" : "bot-im-audience"} type="button" aria-label="发群方式"
+          title={channelHint ? audienceLabel : appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
+          {audienceText}<ChevronDown size={13}/>
         </button></DropdownMenuTrigger>
         <DropdownMenuContent align="end" side="top" className="bot-im-audience-menu">
+          {channelHint && <><DropdownMenuItem onSelect={channelHint.onOpen}>查看消息渠道</DropdownMenuItem><DropdownMenuSeparator /></>}
           {appGroup && <>
             <div className="px-2.5 py-1.5 text-xs text-muted-foreground">
               <div className="flex items-center gap-1.5 font-medium text-foreground">

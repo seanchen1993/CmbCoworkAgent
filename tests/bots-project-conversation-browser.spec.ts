@@ -18,12 +18,16 @@ async function main() {
       contents: `
 import {createRoot} from "react-dom/client"
 import {BoardBotConversation} from "@/components/bots/BoardBotConversation"
+import {ProjectZhaohuBadge} from "@/components/task-board/ProjectZhaohuBadge"
 import {useBotViewStore} from "@/components/bots/view-store"
 const root = createRoot(document.getElementById("root"))
 const bot = {id:"owner",name:"小明"+ "助手".repeat(22),threadId:"private",shape:"drop",color:"#15af93",version:1}
 const state = window.fixture = {calls:[], opened:[], view:()=>useBotViewStore.getState().hosts.local}
-const config = id=>({projectId:id,spaceId:"space-"+id,mainThreadId:"main-"+id,defaultBotId:bot.id,
-  imChannels:id==="C"?[{channelType:"group",bindingId:"bound",state:"active",label:"群 C",connected:true}]:[]})
+const config = id=>({projectId:id,spaceId:"space-"+id,mainThreadId:id==="D"&&!state.prepared?null:"main-"+id,defaultBotId:bot.id,
+  imChannels:id==="C"?[{channelType:"group",bindingId:"bound",externalBindingId:"remote",state:"active",label:"支付协作群",connected:true},
+    {channelType:"dm",bindingId:"personal",syncEnabled:true,state:"active",connected:true}]:
+    state.connectedProject===id?[{channelType:"group",bindingId:"project-new",externalBindingId:"project-wire",state:"active",
+      label:state.newGroup.groupName,connected:true}]:[]})
 const make = (id,n)=>({botId:bot.id,id:id+n,projectId:id,spaceId:"space-"+id,
   threadId:"work-"+id+n,parentThreadId:"main-"+id,goal:"检查项目 "+id+" 的文件",
   title:id+" 项目任务 "+n,state:"active",boardStatus:n===1?"blocked":"in_progress",threadInitialized:n!==2,createdAt:123,updatedAt:234,
@@ -31,15 +35,32 @@ const make = (id,n)=>({botId:bot.id,id:id+n,projectId:id,spaceId:"space-"+id,
 const rows=["A","B","C"].flatMap(id=>Array.from({length:18},(_,n)=>make(id,n)))
 const schedules=["A","B","private"].map(id=>({id,botId:bot.id,name:id+" 每周自检",enabled:true,
   trigger:{kind:"interval",everyMs:60000},audienceKey:id==="private"?"desktop":"space:space-"+id}))
-const client={hostId:"local",im:{},subscribe:()=>()=>{},markRead:async()=>{},
+const client={hostId:"local",im:{
+  status:async()=>({scope:"test",available:true,connected:true,groupCreation:true}),
+  list:async()=>({items:state.connectedProject?[{...state.newGroup.selection,spaceProjectId:state.connectedProject,
+    botId:bot.id,kind:"group",id:"project-wire",state:"active",version:1,createdAt:new Date().toISOString()}]:[],before:null}),
+  createGroup:async input=>{
+    state.newGroup=input
+    if(input.selection.replaceBindingId) return {status:"failed",message:"原群接入已变化。"}
+    state.connectedProject=input.selection.projectId
+    return {status:"connected",bindingId:"project-wire",conversationId:"project-new"}
+  }
+},subscribe:()=>()=>{},markRead:async()=>{},
   snapshot:async()=>({host:{id:"local"},revision:1,bots:[bot],activities:[],groups:[],tasks:[],schedules,
+    syncAppChatToGroup:true,imSync:{appChat:{group:true,dm:false},taskProgress:{group:true,dm:true},attention:"dm"},
     imConversations:[{id:"bound",botId:bot.id,spaceProjectId:"C",threadId:"main-C",state:"active"}]}),
   board:{
     pendingQuestion:async id=>({kind:"question",workId:id,taskId:"task-"+id,workTitle:"项目提问",
       request:{requestId:"question-"+id,questions:[{question:"请选择格式"}]}}),
     answerQuestion:async (...args)=>{state.answered=args}
   },
-  projectConfig:{get:async id=>config(id),ensureMainThread:async id=>config(id)},
+  projectConfig:{get:async id=>config(id),ensureMainThread:async id=>{
+    if(id==="D"){
+      state.prepared=(state.prepared||0)+1
+      if(state.changedOwner) return {...config(id),defaultBotId:"another"}
+    }
+    return config(id)
+  }},
   listFiles:async(...args)=>{const thread=args[4];state.calls.push(["file",thread]);return {files:[{path:thread+".md",is_dir:false}],cursor:null}},
   browserPreview:async scope=>{state.calls.push(["browser",scope]);return {pages:[]}},
   works:{
@@ -56,13 +77,16 @@ const client={hostId:"local",im:{},subscribe:()=>()=>{},markRead:async()=>{},
     },
     create:async request=>{state.created=request;return {work:make(request.projectMainThreadId.slice(5),0)}}
   }}
-window.api={threads:{get:async id=>{
+window.api={userDirectory:{search:async()=>({scope:"im-"+"a".repeat(64),
+  users:[{openId:"P1",userName:"陈晓",employeeId:"81000002",orgName:"产品体验组"}],hasMore:false})},threads:{get:async id=>{
  const w=rows.find(w=>w.threadId===id)
  return {thread_id:id,metadata:{botId:bot.id,botHostId:"local",botWorkId:w.id,botSpaceId:w.spaceId,botAudienceKey:"space:"+w.spaceId}}
 }}}
-state.show=(id,hidden=false)=>root.render(<BoardBotConversation client={client} destination={{kind:"project",projectId:id}}
-  projectName={id+" 协作空间"+"的长名称".repeat(12)} hideProjectHeader={hidden} onRequestBindBot={()=>state.settings=id}
+state.show=(id,hidden=false,projectMode=false)=>root.render(<BoardBotConversation client={client} destination={{kind:"project",projectId:id}}
+  projectActionsContainer={projectMode?null:undefined}
+  projectName={id==="A"?"支付渠道优化":id+" 协作空间"+"的长名称".repeat(12)} hideProjectHeader={hidden} onRequestBindBot={()=>state.settings=id}
   onOpenWork={d=>state.opened.push(d)} />)
+state.showBadge=()=>root.render(<ProjectZhaohuBadge client={client} projectId="D" projectName="移动支付"/>)
 state.show("A")
 `
     },
@@ -72,16 +96,17 @@ state.show("A")
       name: "synthetic-host",
       setup(b) {
         const mocks: Record<string, string> = {
-          "./BotConversation": 'export const BotConversation=({projectConversation:p,projectGroup:g})=><div data-thread={p.threadId} data-group={g?.id}/>;',
+          "./BotConversation": 'export const BotConversation=({projectConversation:p,projectGroup:g,channelHint:hint})=><div data-thread={p.threadId} data-group={g?.id} data-reach={hint?.label}/>;',
           "@/lib/thread-context": `const draft={draftInput:"",draftAttachments:[],draftMentionedWorkspaceFiles:[]};
-            export const useThreadActions=()=>null,useThreadStateSelector=()=>null;export const useThreadContext=()=>({initializeThread(){},getThreadState:()=>draft,
+            export const useThreadActions=()=>null,useThreadStateSelector=()=>null,useCurrentThread=()=>null,useThreadStream=()=>null;export const useThreadContext=()=>({initializeThread(){},getThreadState:()=>draft,
               getThreadActions:id=>({setDraftBotWorkReference:ref=>window.fixture.reference={id,ref}})});`,
           "@/components/chat/StreamingMarkdown": "export const StreamingMarkdown=({children})=>children;",
           "@/components/chat/UserInputRequestDialog": 'export const UserInputRequestDialog=({request,onSubmit})=><button onClick={()=>onSubmit({requestId:request.requestId,answers:{}})}>提交选择</button>;',
           "./BotEditor": "export const BotEditor=()=>null;",
-          "../task-board/ProjectImBindingDialogs": "export const ProjectImBindingDialog=()=>null;",
           "@/lib/store": "export const selectThreadSummary=()=>null,isThreadDeletionPending=()=>false,useAppStore=Object.assign(()=>({}),{getState:()=>({})});"
         }
+        b.onResolve({ filter: /\?worker$/ }, args => ({ path: args.path, namespace: "worker" }))
+        b.onLoad({ filter: /.*/, namespace: "worker" }, () => ({ contents: "export default class StubViewerWorker {}" }))
         b.onResolve({ filter: /.*/ }, args => Object.hasOwn(mocks, args.path) ? { path: args.path, namespace: "mock" } : undefined)
         b.onLoad({ filter: /.*/, namespace: "mock" }, args => ({ contents: mocks[args.path], loader: "tsx", resolveDir: base }))
       }
@@ -89,10 +114,12 @@ state.show("A")
   })
   const stylesheet = await compile(await readFile(resolve(base, "index.css"), "utf8"), { base, onDependency: () => {} })
   const paths = (await readdir(bots)).filter(file => file.endsWith(".tsx"))
-  paths.push("../ui/dialog.tsx", "../ui/popover.tsx", "../ui/tabs.tsx")
+  paths.push("../ui/dialog.tsx", "../ui/popover.tsx", "../ui/tabs.tsx", "../ui/dropdown-menu.tsx", "../user-directory/UserPicker.tsx",
+    "../ui/button.tsx", "../task-board/ProjectBotBindingSection.tsx", "../task-board/ProjectZhaohuBadge.tsx")
   const css = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(paths.map(async file => ({
     content: await readFile(resolve(bots, file), "utf8"), extension: "tsx"
-  }))))) + await readFile(resolve(bots, "bots.css"), "utf8")
+  }))))) + await readFile(resolve(bots, "bots.css"), "utf8") + await readFile(resolve(bots, "bot-message-channels.css"), "utf8")
+     + await readFile(resolve(bots, "bot-im-channel-dialog.css"), "utf8") + await readFile(resolve(bots, "../user-directory/user-picker.css"), "utf8")
   const browser = await chromium.launch({ headless: true, ...(existsSync(chromium.executablePath()) ? {} : { channel: "chrome" }) })
   try {
     const page = await browser.newPage({ viewport: { width: 1100, height: 800 } })
@@ -120,7 +147,6 @@ state.show("A")
     await button("收起执行过程").waitFor()
     await button("职责与设置").waitFor()
     await button("管理记忆").waitFor()
-    await button("接入招乎").waitFor()
     await button("创建例行任务").waitFor()
     await button("预览任务：A 项目任务 0").waitFor()
     await page.getByText("A 每周自检").waitFor()
@@ -152,6 +178,41 @@ state.show("A")
     await search.fill("任务 17")
     await button("预览任务：A 项目任务 17").waitFor()
     await search.press("Escape")
+    await button("消息渠道").click()
+    await button("接入招乎私聊").waitFor()
+    await button("接入招乎群").click()
+    const create = page.getByRole("radio", { name: "创建新群" })
+    assert(await page.getByRole("radio", { name: "接入已有群" }).isChecked())
+    await create.check()
+    const dialog = page.locator(".bot-im-connect")
+    assert.doesNotMatch(await dialog.innerText(), /从空白开始|从私聊带入内容|将群接到当前 Bot 对话/)
+    assert.equal(await page.getByLabel("群聊名称").inputValue(), "支付渠道优化协作群")
+    await page.getByLabel("群聊名称").fill("研发协作群")
+    const memberSearch = page.getByRole("combobox", { name: "搜索群成员" })
+    await memberSearch.fill("陈晓")
+    await page.getByRole("option").filter({ hasText: "陈晓" }).click()
+    assert.equal(await memberSearch.inputValue(), "")
+    await button("设置 陈晓 81000002 的角色").click()
+    await button("测试").click()
+    await button("保存").click()
+    await button("预览和编辑").click()
+    const opening = page.getByRole("textbox", { name: "群开场白" })
+    assert.match(await opening.inputValue(), /「支付渠道优化」项目/)
+    await opening.fill("欢迎加入研发协作群")
+    await dialog.screenshot({ path: "/tmp/bots-project-create-group.png", animations: "disabled" })
+    await button("创建并接入").click()
+    await button("返回项目会话").waitFor()
+    assert.equal(await button("打开群聊").count(), 0)
+    const request = await page.evaluate(() => Reflect.get(window, "fixture").newGroup)
+    assert.deepEqual(request.selection, { mode: "space_connect", spaceId: "space-A", projectId: "A" })
+    assert.equal(request.expectedProjectThreadId, "main-A")
+    assert.equal(request.groupName, "研发协作群")
+    assert.equal(request.openingMessage, "欢迎加入研发协作群")
+    assert.deepEqual(request.members, [{ openId: "P1", name: "陈晓", businessRoles: ["测试"] }])
+    await button("返回项目会话").click()
+    await dialog.waitFor({ state: "detached" })
+    await button("消息渠道").getByText("App · 招乎群", { exact: true }).waitFor()
+    assert.equal(await page.locator('[data-thread="main-A"]').count(), 1)
     await button("添加任务").click()
     await page.getByLabel("交办目标").fill("A 的草稿")
     await show("B", true)
@@ -176,6 +237,26 @@ state.show("A")
     await show("C")
     await button("预览任务：C 项目任务 0").waitFor()
     assert.equal(await page.locator("[data-group=bound]").count(), 1)
+    assert.equal(await page.locator("[data-group=bound]").getAttribute("data-reach"), "同步至支付协作群")
+    assert.match(await button("消息渠道").innerText(), /App · 招乎私聊 · 招乎群/)
+    await page.locator(".bot-details").screenshot({ path: "/tmp/bots-channel-detail.png", animations: "disabled" })
+    await button("消息渠道").click()
+    const menu = page.getByRole("dialog", {name:"消息渠道"})
+    await menu.getByText("招乎群 · 同步工作交流", {exact:true}).waitFor()
+    await menu.getByText("关键更新", {exact:true}).waitFor()
+    assert.match(await menu.innerText(), /待处理事项\s*优先招乎私聊/)
+    assert.doesNotMatch(await menu.innerText(), /项目群|独立招乎群/)
+    assert.equal(await menu.getByRole("switch").count(), 0)
+    await menu.screenshot({ path: "/tmp/bots-project-channel-sync.png", animations: "disabled" })
+    await button("管理支付协作群").click()
+    await page.getByRole("menuitem", { name: "换绑招乎群" }).waitFor()
+    await page.getByRole("menuitem", { name: "解除接入" }).click()
+    await button("取消").click()
+    await button("管理招乎私聊").click()
+    await page.getByRole("menuitem", { name: "查看同步方式" }).click()
+    await button("返回消息渠道").click()
+    await page.keyboard.press("Escape")
+    await menu.waitFor({state:"detached"})
     assert.equal(await page.locator(".bot-reference-action").count(), 0)
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").calls.every(([, id]: string[]) => Boolean(id))), true)
     await button("添加任务").click()
@@ -193,6 +274,33 @@ state.show("A")
     await button("打开详情").waitFor()
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "打开详情")
     await page.keyboard.press("Enter")
+    await button("消息渠道").click()
+    await menu.waitFor()
+    await page.evaluate(() => document.documentElement.classList.add("dark"))
+    await menu.screenshot({ path: "/tmp/bots-channel-dark-narrow.png", animations: "disabled" })
+    assert(await menu.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight))
+    await page.keyboard.press("Escape")
+    await menu.waitFor({ state: "detached" })
+    await page.evaluate(() => document.documentElement.classList.remove("dark"))
+    await button("消息渠道").click()
+    await button("管理支付协作群").click()
+    await page.getByRole("menuitem", { name: "换绑招乎群" }).click()
+    await create.check()
+    await dialog.getByText(/原群将解除接入/).waitFor()
+    assert(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight))
+    assert(await dialog.getByRole("heading").evaluate(el => el.getBoundingClientRect().height < 50))
+    await dialog.screenshot({ path: "/tmp/bots-project-create-narrow.png", animations: "disabled" })
+    await page.getByRole("checkbox", { name: "发送群开场白" }).uncheck()
+    await button("创建并换绑").click()
+    await dialog.getByText("原群接入已变化。").waitFor()
+    const replacement = await page.evaluate(() => Reflect.get(window, "fixture").newGroup)
+    assert.deepEqual(replacement.selection, { mode: "space_connect", spaceId: "space-C", projectId: "C", replaceBindingId: "remote" })
+    assert.equal(replacement.expectedProjectThreadId, "main-C")
+    assert.equal(replacement.openingMessage, undefined)
+    await button("返回修改").click()
+    assert.equal(await page.getByLabel("群聊名称").inputValue(), replacement.groupName)
+    await button("取消").click()
+    await dialog.waitFor({ state: "detached" })
     await button("创建例行任务").scrollIntoViewIfNeeded()
     await page.waitForFunction(() => document.querySelector(".bot-details-content")?.getAnimations().length === 0)
     await page.screenshot({ path: "/tmp/bots-project-narrow.png" })
@@ -201,6 +309,49 @@ state.show("A")
     await button("管理记忆").press("Escape")
     await button("打开详情").waitFor()
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "打开详情")
+    await button("打开详情").click()
+    await button("消息渠道").waitFor()
+    await page.evaluate(() => Reflect.get(window, "fixture").show("C", false, true))
+    await button("消息渠道").waitFor({ state: "detached" })
+    assert.equal(await page.locator("[data-group=bound]").getAttribute("data-reach"), null)
+    // The board toolbar can be used before the project chat was ever opened.
+    await page.evaluate(() => Reflect.get(window, "fixture").showBadge())
+    await button("接入招乎").click()
+    const popup = page.locator('[data-slot="popover-content"]')
+    await button("创建新群").waitFor()
+    await popup.screenshot({ path: "/tmp/bots-board-group-menu.png", animations: "disabled" })
+    assert(await popup.evaluate(el => el.scrollWidth <= el.clientWidth))
+    await button("绑定招乎群").click()
+    assert(await page.getByRole("radio", {name:"接入已有群"}).isChecked())
+    await button("复制接入指令").waitFor()
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({state:"detached"})
+    await button("接入招乎").click()
+    await button("创建新群").click()
+    assert(await create.isChecked())
+    assert.equal(await page.getByLabel("群聊名称").inputValue(), "移动支付协作群")
+    assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").prepared), undefined)
+    await page.evaluate(() => { Reflect.get(window, "fixture").changedOwner = true })
+    await button("创建并接入").click()
+    await dialog.getByText(/项目或负责 Bot 已变化/).waitFor()
+    assert.notEqual(await page.evaluate(() => Reflect.get(window, "fixture").connectedProject), "D")
+    await page.evaluate(() => { Reflect.get(window, "fixture").changedOwner = false })
+    await button("创建并接入").click()
+    await button("完成").click()
+    await dialog.waitFor({state:"detached"})
+    const fromBoard = await page.evaluate(() => Reflect.get(window, "fixture").newGroup)
+    assert.deepEqual(fromBoard.selection, {mode:"space_connect",projectId:"D",spaceId:"space-D"})
+    assert.equal(fromBoard.expectedProjectThreadId, "main-D")
+    await button("群聊「移动支付协作群」在线").click()
+    assert.equal(await button("创建新群").count(), 0)
+    await button("换绑").click()
+    await create.check()
+    await button("创建并换绑").waitFor()
+    await button("取消").click()
+    await button("群聊「移动支付协作群」在线").click()
+    await button("绑定私聊").click()
+    await dialog.getByText(/私聊消息会进入当前项目对话/).waitFor()
+    assert.equal(await create.count(), 0)
     assert.deepEqual(errors, [])
     console.log("PASS project conversation, scoped preview, reference, search, creation, files, browser, group and narrow layout")
   } finally {

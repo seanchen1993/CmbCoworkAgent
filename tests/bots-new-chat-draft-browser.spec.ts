@@ -265,6 +265,9 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
                 "BotDetailCard",
                 "BotDetailTabs",
                 "BotDetailRow",
+                "BotChannelEntry",
+                "BotMessageChannelsDialog",
+                "BotConnectorSelect",
                 "BotSectionEditor",
                 "BotRowMenu",
                 "BotConversationList",
@@ -683,7 +686,7 @@ createRoot(document.getElementById('root')).render(<Fixture/>);
     const persisted = await page.evaluate(
       () => JSON.parse(localStorage.getItem("cmb-bots-view-v1") || "{}").state
     )
-    assert.deepEqual(Object.keys(persisted), ["hosts"])
+    assert.deepEqual(Object.keys(persisted).sort(), ["hosts", "projectGuideSeen"])
     // BotEditor client.create is a separate async entrance from the group prepare path above.
     const resetFixture = async () => {
       await page.goto("https://synthetic-fixture.invalid")

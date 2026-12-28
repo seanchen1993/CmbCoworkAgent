@@ -108,7 +108,7 @@ export function BotConversationHeader({
   return (
     <header className="bot-chat-header bot-personal-header" data-task={Boolean(heading) || undefined}>
       {heading ?? (projectTitle ? (
-        <div className="col-start-2 flex min-w-0 items-center gap-1 justify-self-center [&>.bot-title-pill]:min-w-0">
+        <div className="col-start-2 flex min-w-0 max-w-full items-center gap-1 justify-self-center [&>.bot-title-pill]:min-w-0">
           {title}
           <ProjectConversationHint />
         </div>

@@ -226,9 +226,11 @@ export class BotImGatewayStore {
     // A transient conflicting route must never fan private messages out to multiple destinations.
     return rows.length === 1 ? this.binding(String(rows[0].id)) : null
   }
-  personalStatuses(): Array<{ botId: string; connected: boolean; projectId?: string }> {
+  personalStatuses() {
     return this.rows(
-      `SELECT r.bot_id,MIN(b.online) AS online,e.entity_id AS project_id FROM bot_im_personal_links l
+      `SELECT r.bot_id,MIN(b.online) AS online,e.entity_id AS project_id,
+        json_extract(r.binding_json,'$.id') AS binding_id,b.grant_version,b.publication_mode
+      FROM bot_im_personal_links l
       JOIN bot_im_routes r ON r.id=l.binding_id JOIN bot_im_bindings b ON b.id=r.id
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
       LEFT JOIN space_im_channels c ON c.binding_id=r.id AND c.bot_id=r.bot_id AND c.channel_type='dm' AND c.sync_enabled=1
@@ -240,12 +242,15 @@ export class BotImGatewayStore {
     ).map((row) => ({
       botId: String(row.bot_id),
       connected: Boolean(row.online),
-      ...(row.project_id ? { projectId: String(row.project_id) } : {})
+      ...(row.project_id ? { projectId: String(row.project_id) } : {
+        bindingId: String(row.binding_id), bindingVersion: Number(row.grant_version),
+        ...(row.publication_mode == null ? {} : { publicationMode: this.mode(row.publication_mode) })
+      })
     }))
   }
   quitNoticeBindings(realm: string, principal: string): { id: string; version: number; running: number }[] {
     return this.rows(`WITH running AS (
-        SELECT DISTINCT w.id,w.bot_id,w.space_id,w.sync_to_group,w.audience_key,w.source_json
+        SELECT DISTINCT w.id,w.bot_id,w.space_id,w.sync_to_group,w.im_owner_binding,w.audience_key,w.source_json
         FROM bot_tasks t JOIN bot_work_items w ON w.id=t.work_id
         WHERE t.state='running' AND t.injected_into IS NULL AND w.detached=0 AND w.deleting=0)
       SELECT json_extract(r.binding_json,'$.id') AS binding,b.grant_version,COUNT(DISTINCT w.id) AS running
@@ -255,7 +260,7 @@ export class BotImGatewayStore {
       LEFT JOIN space_im_channels s ON s.binding_id=r.id AND s.bot_id=r.bot_id AND s.channel_type='group' AND s.sync_enabled=1
       LEFT JOIN running w ON b.kind='group' AND w.bot_id=r.bot_id AND (
         w.audience_key='im:'||COALESCE(ctx.scope_id,r.id) OR (json_extract(w.source_json,'$.bindingId')=r.id AND json_extract(w.source_json,'$.grantVersion')=b.grant_version)
-        OR (w.space_id=s.space_id AND w.sync_to_group=1))
+        OR (w.space_id=s.space_id AND w.sync_to_group=1 AND w.im_owner_binding IS NULL))
       WHERE r.realm=? AND r.principal=? AND b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
         AND (b.kind='group' OR (EXISTS(SELECT 1 FROM bot_im_personal_owners o
           JOIN bot_im_personal_links l ON l.bot_id=o.bot_id AND l.binding_id=r.id
@@ -323,6 +328,15 @@ export class BotImGatewayStore {
       WHERE b.id=?`, [id])
     return this.mode(row?.publication_mode, row?.mode === "connect_current" ? this.syncMainChat() : undefined)
   }
+  personalMode(id: string): BotGroupPublicationMode | undefined {
+    const row = this.rows("SELECT publication_mode FROM bot_im_bindings WHERE id=? AND kind='dm' AND revoked=0", [id])[0]
+    return row?.publication_mode == null ? undefined : this.mode(row.publication_mode)
+  }
+  setPersonalMode(id: string, mode: BotGroupPublicationMode | null): void {
+    this.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE id=? AND kind='dm' AND revoked=0 AND publication_mode IS NOT ?",
+      [mode, id, mode])
+    if (this.db.getRowsModified()) this.changed()
+  }
   setPublicationMode(botId: string, id: string, mode?: BotGroupPublicationMode): void {
     if (mode !== undefined && mode !== this.mode(mode))
       throw new BotError("INVALID_INPUT", "请选择有效的群消息设置。")
@@ -345,14 +359,24 @@ export class BotImGatewayStore {
         }
       : null
   }
-  /** Only an installed, online, non-project group can expose a local directory. */
+  /** A group created for a project owns its invitee roles only while that exact grant
+   * is installed on the original project thread. Manual project links stay unchanged. */
   hasMemberDirectory(id: string, version: number): boolean {
     return !!this.rows(`SELECT 1 FROM bot_im_bindings b JOIN bots bot ON b.bot_id=bot.id
-      LEFT JOIN bot_group_context_intents i ON i.binding_id=b.id AND i.ready=1
+      JOIN bot_im_routes r ON r.id=b.id AND r.bot_id=b.bot_id
+      LEFT JOIN bot_group_context_intents i ON i.binding_id=b.id
       LEFT JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
       LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id
       WHERE b.id=? AND b.grant_version=? AND b.kind='group' AND b.revoked=0 AND b.online=1
-        AND bot.archived=0 AND bot.deleting=0 AND json_extract(i.target,'$.spaceConnect') IS NULL
+        AND bot.archived=0 AND bot.deleting=0
+        AND (json_extract(r.binding_json,'$.spaceProjectId') IS NULL
+          OR json_extract(r.binding_json,'$.spaceProjectId')=json_extract(i.target,'$.spaceConnect.projectId'))
+        AND (json_extract(i.target,'$.spaceConnect') IS NULL OR (
+          i.ready=1 AND json_extract(i.target,'$.spaceConnect.createdGroup')=1 AND EXISTS (
+            SELECT 1 FROM space_im_channels link JOIN bot_spaces s ON s.id=link.space_id
+            WHERE link.space_id=json_extract(i.target,'$.spaceConnect.spaceId') AND link.channel_type='group'
+              AND link.binding_id=b.id AND link.bot_id=b.bot_id AND s.default_bot_id=b.bot_id
+              AND s.main_thread_id=json_extract(i.target,'$.threadId'))))
         AND ctx.mode IS NOT 'reuse_bot_thread' AND json_extract(i.target,'$.mode') IS NOT 'reuse_bot_thread'`,
       [id, version]).length
   }

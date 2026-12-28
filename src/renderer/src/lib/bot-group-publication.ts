@@ -6,6 +6,8 @@ export const publicationModeLabels = {
   manual: "手动汇报"
 } satisfies Record<BotGroupPublicationMode, string>
 
+export const syncLabels = { ...publicationModeLabels, custom: "仅同步对话" }
+
 export function configurablePublicationMode(group: BotImConversation, canSave: boolean) {
   if (!canSave || group.state !== "active" || group.spaceProjectId || group.contextMode === "reuse_bot_thread")
     return undefined

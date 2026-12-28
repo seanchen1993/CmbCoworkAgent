@@ -17,6 +17,8 @@ type FixtureWindow = Window & {
     legacy: boolean
     finishStop(): void
     render(id: string, intent: string, version?: number): void
+    project(): void
+    openedChannels?: boolean
     settings(): void
   }
 }
@@ -30,7 +32,8 @@ async function main() {
   const styles = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(files.map(async name => ({
     content: await readFile(join(renderer, "components", name + ".tsx"), "utf8"), extension: "tsx"
   }))))) + await readFile(join(renderer, "components/bots/bots.css"), "utf8") +
-    await readFile(join(renderer, "components/bots/bot-im-conversation.css"), "utf8")
+    await readFile(join(renderer, "components/bots/bot-im-conversation.css"), "utf8") +
+    await readFile(join(renderer, "components/bots/bot-message-channels.css"), "utf8")
   const bundle = await build({
     stdin: { resolveDir: renderer, loader: "tsx", contents: `
       import { createRoot } from "react-dom/client"
@@ -84,6 +87,9 @@ async function main() {
       state.render = (id="room", intent="sync", version=1) => root.render(
         <Group key={JSON.stringify([id, intent, version])} id={id} intent={intent} version={version} />
       )
+      state.project = () => root.render(<ImGroupComposer client={client} intent="group"
+        conversation={{id:"project",botId:"bot",title:"支付协作群",state:"active",connected:true,spaceProjectId:"alpha",bindingVersion:1}}
+        channelHint={{label:"同步至本人私聊及支付协作群",compact:"私聊及招乎群",onOpen:()=>state.openedChannels=true}} />)
       state.settings = () => {
         state.unavailable = false
         state.searches = []
@@ -206,6 +212,13 @@ async function main() {
       await page.getByText(/群连接已变化/).waitFor()
       await text.fill("换群后重新选择")
       assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
+      await page.evaluate(() => (window as FixtureWindow).fixture.project())
+      const channels = form.getByRole("button", { name: "同步至本人私聊及支付协作群", exact: true })
+      await channels.click()
+      assert.equal(await channels.innerText(), width === 360 ? "私聊及招乎群" : "同步至本人私聊及支付协作群")
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.openedChannels), true)
+      assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
+      if (shots) await form.screenshot({ path: join(shots, "channel-hint-"+width+".png"), animations:"disabled" })
       if (width === 850) await page.setViewportSize({ width, height: 800 })
       await page.evaluate(() => (window as FixtureWindow).fixture.settings())
       const dialog = page.getByRole("dialog", {name:"招乎群设置 客户经营报表优化"})

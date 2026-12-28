@@ -485,12 +485,40 @@
 }
 .bot-im-connect-bindings {
   margin-top: 24px;
-  padding-top: 20px;
   border-top: 1px solid var(--im-line);
 }
-.bot-im-connect-bindings h3 > span {
+.bot-im-connect-section {
+  padding: 16px 0 10px;
+}
+.bot-im-connect-section + .bot-im-connect-section,
+.bot-im-connect-archive {
+  border-top: 1px solid var(--im-line);
+}
+.bot-im-connect-section h3 {
+  margin-bottom: 6px;
+  color: var(--foreground);
+}
+.bot-im-connect-bindings h3 > span,
+.bot-im-connect-archive > summary > span {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--im-soft);
+  color: var(--im-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+.bot-im-connect-archive > summary {
+  gap: 8px;
+  color: var(--im-muted);
+}
+.bot-im-connect-archive > summary:hover {
+  color: var(--foreground);
+}
+.bot-im-connect-archive > summary > svg {
+  margin-inline-start: auto;
+}
+.bot-im-connect-bindings > .bot-im-connect-link {
+  margin: 4px 0 12px;
 }
 .bot-im-connect-binding + .bot-im-connect-binding {
   border-top: 1px solid var(--im-line);
@@ -546,6 +574,9 @@
 }
 .dark .bot-im-connect-binding-state[data-state="active"] {
   color: #7ec8a8;
+}
+.bot-im-connect-binding-state[data-state="error"] {
+  color: var(--destructive);
 }
 .bot-im-connect-chevron {
   flex-shrink: 0;
@@ -666,7 +697,7 @@
   border-top: 1px solid var(--im-line);
   color: var(--im-muted);
 }
-.bot-im-connect-history + .bot-im-connect-help {
+.bot-im-connect-bindings + .bot-im-connect-help {
   margin-top: 0;
 }
 .bot-im-connect-help summary {

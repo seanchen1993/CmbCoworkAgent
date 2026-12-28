@@ -118,7 +118,7 @@ const f = ((window as any).fixture = {
   memoryWrites: [] as any[],
   bots: [bot],
   workActivity: [] as Array<{ botId: string; version: number; unread: boolean; updatedAt: number; preview: string }>,
-  personalIm: [] as Array<{ botId: string; connected: boolean }>,
+  personalIm: [] as Array<{ botId: string; connected: boolean; bindingId?: string; bindingVersion?: number; publicationMode?: string }>,
   activities: [
     {
       kind: "bot",
@@ -227,6 +227,7 @@ const client = {
     activities: f.activities.map((activity) => ({ ...activity })),
     workActivity: f.workActivity.map(activity => ({ ...activity })),
     personalIm: f.personalIm.map(entry => ({ ...entry })),
+    imSync: { appChat: { group: false, dm: true }, taskProgress: { group: true, dm: true }, attention: "group" },
     schedules: f.schedules.map(schedule => ({ ...schedule })),
     revision
   }),
@@ -297,6 +298,15 @@ const client = {
     }
   },
   im: {
+    personalSync: async (botId: string, bindingId: string, version: number, mode?: string | null) => {
+      const dm = f.personalIm.find(item => item.botId === botId && item.bindingId === bindingId && item.bindingVersion === version)
+      if (!dm) throw Error("接入已变化")
+      if (mode !== undefined) {
+        dm.publicationMode = mode ?? undefined
+        f.bump()
+      }
+      return { mode: dm.publicationMode ?? null, defaults: { conversation: true, progress: true } }
+    },
     exportFile: async (...args: any[]) => {
       f.exported.push(args)
       return true

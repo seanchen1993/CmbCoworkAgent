@@ -59,18 +59,22 @@ export function BotImFileShare({
   // Library shares have no message turn. Observe the same durable outbox receipt as a card.
   const watching =
     receipt && ["pending", "sending", "accepted"].includes(receipt.state) ? receipt.id : undefined
+  const { botId, bindingId, bindingVersion, threadId } = scope ?? {}
   useEffect(() => {
     const im = client.im
-    if (!watching || !im?.fileStatuses || !group.threadId) return
+    if (!watching || !botId || !bindingId || bindingVersion === undefined || !threadId ||
+        (!im?.groupFileStatuses && !im?.fileStatuses)) return
+    const target = { botId, bindingId, bindingVersion, threadId }
     let disposed = false
     let timer: ReturnType<typeof setTimeout> | undefined
-    const thread = group.threadId
     const refresh = () => {
       if (timer) return
       timer = setTimeout(async () => {
         timer = undefined
         try {
-          const rows = await im.fileStatuses!(group.botId, thread, watching)
+          const rows = im.groupFileStatuses
+            ? await im.groupFileStatuses(target, [], watching)
+            : await im.fileStatuses!(target.botId, target.threadId, watching)
           const latest = rows.find((item) => item.id === watching)
           if (!disposed && latest) setReceipt(latest)
         } catch {
@@ -85,7 +89,7 @@ export function BotImFileShare({
       clearTimeout(timer)
       unsubscribe()
     }
-  }, [client, watching, group.botId, group.threadId])
+  }, [client, watching, botId, bindingId, bindingVersion, threadId])
 
   const retry = receipt?.state === "failed" && client.im?.retryFile
   return (

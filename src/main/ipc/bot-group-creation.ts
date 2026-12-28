@@ -113,6 +113,7 @@ const body = (max: number) =>
 const groupRequest = z
   .object({
     expectedScope: z.string().min(1).max(128),
+    expectedProjectThreadId: z.string().optional(),
     directoryScope: z.string().regex(/^im-[a-f0-9]{64}$/).optional(),
     operationId: z.string(),
     botId: z.string(),
@@ -169,13 +170,14 @@ export function parseCreateZhaohuGroup(raw: unknown): CreateZhaohuGroupInput {
   if (new Set(data.members.map((member) => member.openId)).size !== data.members.length)
     throw new BotError("INVALID_INPUT", "群成员不能重复。")
   const selection = parseImGroupSelection(data.selection)
-  if (
-    !selection ||
-    !["connect_current", "independent", "copy_private_history", "copy_tasks"].includes(
-      selection.mode
-    )
-  )
+  if (!selection || selection.mode === "reconnect" || selection.mode === "reuse_bot_thread")
     throw new BotError("INVALID_INPUT", "请选择新群的上下文。")
+  if (selection.mode === "space_connect") {
+    if (data.businessContext) throw new BotError("INVALID_INPUT", "项目群使用当前项目会话，不能另外带入业务背景。")
+    data.expectedProjectThreadId = botIdentifier(data.expectedProjectThreadId)
+  } else if (data.expectedProjectThreadId !== undefined) {
+    throw new BotError("INVALID_INPUT", "建群方式与项目会话不匹配。")
+  }
   return {
     ...data,
     botId: botIdentifier(data.botId),

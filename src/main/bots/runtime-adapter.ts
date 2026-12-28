@@ -10,6 +10,8 @@ import { usesBotMainThread, botImCardRoute } from "../../shared/bots/im-channel"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { botInteractionRoutes } from "../services/im/bot-interaction-route"
+import { botAttentionTarget, botWorkTargetAllowed } from "../../shared/bots/channel-policy"
+import type { StoredBotImBinding } from "./im-gateway-store"
 import { botMemoryContext } from "../../shared/bots/memory-scope"
 import { createLocalBotWorkHistory } from "./work-history"
 import { readBotWorkRuntimeStatus } from "./work-runtime-status"
@@ -1224,36 +1226,40 @@ export function createLocalBotRunPort(
             throw new BotError("CONFLICT", BOT_TEAM_UNSUPPORTED)
           const host = getHost()
           const spaceWork = work?.spaceId ? work : undefined
-          const spaceBinding = spaceWork?.syncToGroup
-            ? host.spaceImTargets(spaceWork.spaceId!, bot.id)[0] : undefined
+          const spaceTargets = spaceWork?.syncToGroup && botInteractionRoutes.enabled()
+            ? host.spaceImTargets(spaceWork.spaceId!, bot.id) : []
+          const attentionTarget = (targets: StoredBotImBinding[]) => targets.length
+            ? botAttentionTarget(targets, host.getImNotificationSettings().attention, spaceWork?.imOwnerBinding)
+            : undefined
           const replySource = task.mockSource ?? (task.workId || task.origin.kind === "work_result" ? task.origin.groupReplySource : undefined)
           const imBinding = !botInteractionRoutes.enabled()
             ? null
             : spaceWork
-              ? spaceBinding
+              ? attentionTarget(spaceTargets)
               : replySource?.transport === "im"
               ? host.groupReplyAllowed(task) ? host.imGateway.binding(replySource.bindingId) : null
               : !task.spaceId && !task.origin.appGroupBindingId && !task.threadContext?.groupScopeId && !task.mockSource && !botTaskGroupId(task) && !work?.spaceId &&
                   currentThreadMetadata.botSpaceId == null
                 ? host.imGateway.personalBinding(bot.id, task.createdAt)
                 : null
-          const imEvent =
-            imBinding && replySource?.transport === "im" && replySource.eventId
-              ? host.imGateway.event(replySource.eventId)
-              : null
           // Older Bot gateways can deliver an authenticated text question without supporting cards.
           const canQueueGroupInput = imBinding?.binding.kind === "group" && isBotGroupInteraction(task)
           const allowImInput = Boolean(imBinding?.binding.conversationKey && (canQueueGroupInput ||
             botInteractionRoutes.available({ realm: imBinding.realm, principalId: imBinding.principal })))
-          if (allowImInput && imBinding?.binding.conversationKey) {
+          const interactionFor = (imBinding: StoredBotImBinding) => {
+            if (!imBinding.binding.conversationKey) return
+            const imEvent = replySource?.transport === "im" && replySource.eventId &&
+                replySource.bindingId === imBinding.id && replySource.grantVersion === imBinding.binding.version
+              ? host.imGateway.event(replySource.eventId) : null
             const isSpaceRouteCurrent = () => {
               if (!spaceWork) return true
               const current = host.getWork(bot.id, spaceWork.id)
               return current.state === "active" && !current.deletionPending && current.syncToGroup === true &&
+                botWorkTargetAllowed(current.imOwnerBinding, imBinding) &&
                 host.spaceImTargets(spaceWork.spaceId!, bot.id).some(grant => grant.id === imBinding.id)
             }
             const projectName = spaceWork?.workspace?.kind === "project" ? spaceWork.workspace.projectName : spaceWork?.projectId
-            const route = {
+            return {
               realm: imBinding.realm,
               principalId: imBinding.principal,
               conversationKey: imBinding.binding.conversationKey,
@@ -1283,7 +1289,7 @@ export function createLocalBotRunPort(
               ...botImCardRoute(imBinding.binding, imEvent?.payload.event.eventId),
               senderId:
                 imBinding.binding.kind === "group"
-                  ? imEvent?.payload.route.senderId ?? replySource?.senderId ??
+                  ? imEvent?.payload.route.senderId ?? (replySource?.bindingId === imBinding.id ? replySource.senderId : undefined) ??
                     (replySource?.desktopMessageId ? imBinding.principal : undefined)
                   : undefined,
               isCurrent: () => {
@@ -1298,8 +1304,26 @@ export function createLocalBotRunPort(
                 return true
               }
             }
+          }
+          if (allowImInput && imBinding) {
             releaseImInteraction?.()
-            releaseImInteraction = botInteractionRoutes.register(route)
+            // Each new question observes the preference, while an outstanding card keeps its grant.
+            releaseImInteraction = botInteractionRoutes.registerThread(task.threadId, {
+              route: interactionFor(imBinding),
+              ...(spaceWork ? { forQuestion: () => {
+                // Do not move a running turn to a new binding added after admission.
+                const current = host.spaceImTargets(spaceWork.spaceId!, bot.id)
+                const target = attentionTarget(spaceTargets.filter(original => current.some(
+                  grant => grant.id === original.id && grant.binding.version === original.binding.version
+                )))
+                return target && interactionFor(target)
+              } } : {})
+            })
+          } else if (spaceWork?.imOwnerBinding !== undefined && botInteractionRoutes.enabled()) {
+            // Without the original private grant keep the work local. A native
+            // thread grant cannot substitute for the missing Bot binding.
+            releaseImInteraction?.()
+            releaseImInteraction = botInteractionRoutes.registerThread(task.threadId, {})
           }
           if (task.origin.kind === "work_result" && task.origin.review?.phase === "confirm") {
             const packet = host.pendingResultConfirmation(task.id)

@@ -35,7 +35,7 @@ type Rows = (sql: string, args?: readonly unknown[]) => Row[]
 type Mode = NonNullable<BotThreadContext["mode"]>
 export interface GroupIntent {
   mode: Mode
-  spaceConnect?: { projectId: string; spaceId: string; replaceBindingId?: string }
+  spaceConnect?: { projectId: string; spaceId: string; replaceBindingId?: string; createdGroup?: true }
   threadId: string
   revision: number
   watermark?: string
@@ -324,7 +324,7 @@ export class BotThreadContexts {
     previousId?: string,
     command?: GroupIntent["command"],
     capture?: () => BotGroupCopy,
-    spaceTarget?: { threadId: string; replaceBindingId?: string }
+    spaceTarget?: { threadId: string; replaceBindingId?: string; createdGroup?: true }
   ): GroupIntent {
     return this.atomic(() => {
       const existing = this.saved(key, bot.id, selection)
@@ -363,6 +363,7 @@ export class BotThreadContexts {
         threadId,
         ...(selection.mode === "space_connect" ? { spaceConnect: {
           spaceId: selection.spaceId, projectId: selection.projectId,
+          ...(spaceTarget?.createdGroup ? { createdGroup: true as const } : {}),
           ...(spaceTarget?.replaceBindingId ? { replaceBindingId: spaceTarget.replaceBindingId } : {})
         } } : {}),
         mode: prior

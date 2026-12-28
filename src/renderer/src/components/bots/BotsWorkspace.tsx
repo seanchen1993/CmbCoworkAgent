@@ -22,7 +22,7 @@ import {
   CircleAlert,
   ChevronRight,
   Loader2,
-  MessageCircle,
+  MessagesSquare,
   MoreHorizontal,
   PanelLeftOpen,
   Pin,
@@ -118,6 +118,8 @@ import { BotNameInput } from "./BotNameInput"
 import { BotGroupMembers } from "./BotGroupMembers"
 import { BotGroupConversation } from "./BotGroupConversation"
 import { BotDetailCard, BotDetailRow, BotDetailsPane, BotDetailTabs } from "./BotDetailsPane"
+import { BotChannelEntry, BotMessageChannelsDialog } from "./BotMessageChannels"
+import { botMessageChannels } from "@/lib/bot-message-channels"
 import { BotNewChat } from "./BotNewChat"
 import { BotSectionEditor } from "./BotSectionEditor"
 import {
@@ -685,7 +687,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
   const [editor, setEditor] = useState<BotDefinition | "new" | null>(null)
   const [shareTarget, setShareTarget] = useState<{ bot: BotDefinition; trigger: HTMLElement | null } | null>(null)
   const [newBotName, setNewBotName] = useState("")
-  const [imEntry, setImEntry] = useState<{ botId: string; groupId?: string } | null>(null)
+  const [imEntry, setImEntry] = useState<{
+    botId: string; overview?: boolean; groupId?: string; initialKind?: "dm" | "group"
+  } | null>(null)
   const imBot = imEntry && snapshot?.bots.find(bot => bot.id === imEntry.botId)
   const imGroup = imEntry?.groupId
     ? snapshot?.imConversations?.find(group => group.id === imEntry.groupId && group.botId === imEntry.botId)
@@ -1223,6 +1227,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
   useBotReadState(client, conversationActivity, canAcknowledge)
 
   const privateMainId = !selectedIm && !activeWorkId ? selected?.id : undefined
+  const channels = useMemo(() => selected && snapshot && client.im && !selectedIm && !selectedProjectId
+    ? botMessageChannels(selected, snapshot) : undefined, [selected, snapshot, client.im, selectedIm, selectedProjectId])
+  const openChannels = () => { if (selected) setImEntry({ botId: selected.id, overview: true }) }
   const personalIm = privateMainId
     ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId && !entry.projectId)
     : undefined
@@ -2837,6 +2844,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   bot={selected}
                   work={selectedWork}
                   workDirectory={works}
+                  channelHint={!activeWorkId && channels ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
                   workRevision={snapshot?.revision ?? 0}
                   onConfigureModel={() => openBotEditor(selected)}
                   onOpenWork={openWork}
@@ -3022,8 +3030,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             onEdit={trigger => openBotEditor(selected, trigger)} recentActivity={recentActivity}
             selectWork={selectWork} referenceWork={referenceWork} captureWorkNavigation={captureWorkNavigation}
             onPreview={canPreviewWork ? (work, trigger) => openWorkPreview(work.id, trigger, work.title) : undefined}
-            imEntry={client.im && <BotDetailRow label="招乎接入" icon={<MessageCircle size={16} aria-hidden="true" />}
-                          onClick={() => setImEntry({ botId: selected.id })} />}
+            imEntry={channels && <BotChannelEntry channels={channels} onOpen={openChannels} />}
             menu={
               <Popover>
                 <PopoverTrigger asChild>
@@ -3064,10 +3071,10 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   {client.im && (
                     <button
                       className="flex w-full items-center rounded-md p-2 text-sm hover:bg-accent"
-                      onClick={() => setImEntry({ botId: selected.id })}
+                      onClick={openChannels}
                     >
-                      <MessageCircle className="mr-2 size-4" aria-hidden="true" />
-                      招乎接入
+                      <MessagesSquare className="mr-2 size-4" aria-hidden="true" />
+                      消息渠道
                     </button>
                   )}
                   {client.templates && (
@@ -3232,12 +3239,18 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             onSaved={() => setRenaming(null)}
           />
         </Suspense>}
-        {imBot && client.im && (!imEntry?.groupId || imGroup) && <Suspense fallback={openingDialog}>
+        {imEntry?.overview && imBot && imBot.id === selected?.id && channels &&
+          <BotMessageChannelsDialog client={client} bot={imBot} channels={channels}
+            onClose={() => setImEntry(null)}
+            onSetup={(initialKind, groupId) => setImEntry({ botId: imBot.id, initialKind, groupId })}
+            onVisit={id => { setImEntry(null); openImConversation(id) }} />}
+        {imBot && client.im && !imEntry?.overview && (!imEntry?.groupId || imGroup) && <Suspense fallback={openingDialog}>
           <BotImChannelDialog
             key={`${client.hostId}:${imBot.id}:${imGroup?.id ?? "setup"}`}
             client={client}
             bot={imBot}
             group={imGroup}
+            initialKind={imEntry?.initialKind}
             onOpenSettings={() => useAppStore.getState().setShowCustomizeView(true, "robot")}
             onOpenConversation={async (bindingId) => {
               const matches = (item: NonNullable<BotSnapshot["imConversations"]>[number]) =>

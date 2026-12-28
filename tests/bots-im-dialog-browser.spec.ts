@@ -19,6 +19,7 @@ type CreationWindow = typeof window & {
     replacements: Array<BotImReplacement | null | undefined>
     clipboard?: string
     clipboardDenied?: boolean
+    personalMode?: string | null
     mainOpened: number
     close: number
     createError?: string
@@ -57,6 +58,11 @@ window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-whi
 const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],bindings:[],opened:[],historyReads:0,openedGroups:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{if(state.clipboardDenied)throw Error('denied');state.clipboard=text}}});
 const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope,accountScope:state.accountScope,groupCreation:state.groupCreation,groupCreationUnavailableReason:state.reason}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
+personalSync:async(botId,id,version,mode)=>{
+  if(!state.bindings.some(b=>b.botId===botId&&b.id===id&&b.version===version&&b.kind==='dm'&&b.state==='active'))throw Error('接入已变化')
+  if(mode!==undefined)state.personalMode=mode
+  return {mode:state.personalMode??null,defaults:{conversation:true,progress:true}}
+},
 createGroup:async input=>{
   if(!state.groupCreation)return {status:'failed', unavailableReason:state.reason??'GROUP_CREATE_NOT_NEGOTIATED'};
   state.newGroups.push(input);
@@ -64,7 +70,7 @@ createGroup:async input=>{
   if(state.pending)return {status:'pending',message:'请在已创建的群中完成接入。'};
   return {status:'connected',bindingId:'created-binding',conversationId:'created-conversation',botId:input.botId};
 },
-list:async()=>{await state.listReady;return {items:state.bindings,before:null}},
+list:async(_botId,before)=>{await state.listReady;return before?{items:state.older,before:null}:{items:state.bindings,before:state.older?'earlier':null}},
 create:async(botId,kind,operationId,replace,selection)=>{
   state.selections.push(selection);state.attempts.push(operationId);state.replacements.push(replace);
   if(state.lost){state.lost=false;throw new Error('回包丢失，请重试')}
@@ -100,6 +106,9 @@ const root=createRoot(document.getElementById('root'));
 window.showDetails=()=>root.render(<BotContextBanner bot={bot} client={client}/>);
 window.showShared=()=>{bot.threadContext={...bot.threadContext,mode:'reuse_bot_thread',groupLabel:'支付研发群',connected:true};window.showDetails()};
 window.showDialog=()=>root.render(<BotImChannelDialog client={client} bot={bot} onOpenSettings={()=>state.settingsOpened++} onClose={()=>state.close++} onOpenWork={id=>state.opened.push(id)} onOpenMain={()=>state.mainOpened++} onOpenConversation={async id=>{if(state.openGroupError)throw Error(state.openGroupError);state.openedGroups.push(id)}}/>);
+window.showProjectDialog=()=>root.render(<BotImChannelDialog key="project" client={client} bot={bot}
+  spaceProject={{projectId:'alpha',spaceId:'space',projectName:'支付项目',initialKind:'group',onBound:()=>state.bound++}}
+  onClose={()=>state.close++} onOpenWork={()=>{}}/>);
 window.showAfterSplit=()=>{bot.threadContext={threadId:bot.threadId,revision:2,privateHistoryAfter:15};state.recentIds=[];window.showDialog()};
 window.showOlderDesktop=()=>{delete client.works.recentForGroupImport;bot.threadContext={threadId:bot.threadId,revision:3};window.showDialog()};
 window.showLargeSelection=()=>root.render(<BotGroupImportWorkPicker works={client.works} bot={bot}
@@ -410,8 +419,16 @@ window.showDialog();`
     await page.getByRole("button", { name: "打开独立任务" }).click()
     assert.deepEqual(await page.evaluate(() => (window as any).fixture.opened), ["work-one"])
     await page.getByRole("button", { name: "解除本群接入", exact: true }).click()
+    const archive = page.locator("summary").filter({ hasText: "历史接入记录" })
+    const activeBindings = page.getByRole("region", { name: "当前接入" })
+    const pendingBindings = page.getByRole("region", { name: "待绑定指令" })
+    await archive.waitFor()
+    assert.equal(await activeBindings.getByRole("button").count(), 0)
+    assert.equal(await page.getByText("已撤销", { exact: true }).isVisible(), false)
+    await archive.press("Enter")
     await page.getByText("已撤销", { exact: true }).waitFor()
     assert.equal(await page.getByRole("button", { name: "解除本群接入", exact: true }).count(), 0)
+    await archive.click()
     await page.evaluate(() => {
       ;(window as any).fixture.bindings = [
         {
@@ -428,7 +445,7 @@ window.showDialog();`
     })
     await page.getByRole("button", { name: "刷新", exact: true }).click()
     await page.getByRole("button", { name: /^本人私聊/ }).click()
-    await page.getByText("已接入 App 主对话，私聊回复会同步到招乎。", { exact: true }).waitFor()
+    await page.getByText("已接入 App 主对话。", { exact: true }).waitFor()
     if (process.env.BOT_TEST_APP_OUT)
       await page.screenshot({
         path: join(process.env.BOT_TEST_APP_OUT, "artifacts/bot-personal-im-dialog.png"),
@@ -523,7 +540,15 @@ window.showDialog();`
     }), { ...beforeDmOpen, mainOpened: beforeDmOpen.mainOpened + 1, close: beforeDmOpen.close + 1 })
     await page.getByRole("button", { name: "返回接入设置" }).click()
     assert(await directChat.isChecked())
-    await page.getByText("本人私聊已接入当前 Bot。", { exact: true }).waitFor()
+    await page.getByText("本人私聊已接入当前 Bot 主对话。", { exact: true }).waitFor()
+    const personalSync = page.getByRole("group", { name: "哪些内容同步到本人私聊？" })
+    const follow = personalSync.getByRole("radio", { name: /^跟随/ })
+    assert(await follow.isChecked())
+    await personalSync.getByRole("radio", { name: /^关键更新/ }).check()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), "key_updates")
+    await screenshot("bot-dm-sync.png", '[role="dialog"]')
+    await follow.check()
+    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), null)
     assert.equal(await copyGroup.count(), 0)
     assert.equal(await page.getByRole("button", { name: "换绑并复制指令", exact: true }).count(), 0)
     // Explicit revocation restores the normal entry. Re-entering settings alone never revokes.
@@ -587,13 +612,16 @@ window.showDialog();`
       f.targets = []
     })
     await page.getByRole("button", { name: "刷新状态", exact: true }).click()
-    await page.getByRole("region", { name: "已有接入" }).waitFor({ state: "detached" })
+    await page.getByRole("button", { name: "刷新", exact: true }).waitFor()
+    assert.equal(await page.locator(".bot-im-connect-bindings").count(), 0)
     assert.equal(await page.getByRole("button", { name: "换绑并复制指令", exact: true }).count(), 0)
     await page.getByRole("button", { name: "复制接入指令", exact: true }).click()
     assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.replacements.at(-1)), undefined)
     await page.getByText("/绑定Bot abcdefghijklmnopqrstuvwx", { exact: true }).waitFor()
     await page.getByRole("button", { name: "返回接入设置" }).click()
     assert(await blank.isChecked())
+    await pendingBindings.getByText("等待绑定", { exact: true }).waitFor()
+    assert.equal(await activeBindings.getByRole("button").count(), 0)
     await page.getByText("/绑定Bot abcdefghijklmnopqrstuvwx", { exact: true }).waitFor({ state: "hidden" })
     assert.equal(await groupProject.count(), 0)
     await page.evaluate(() => { (window as any).fixture.clipboardDenied = true })
@@ -710,6 +738,8 @@ window.showDialog();`
     assert.equal(await page.getByText("已带入", { exact: true }).count(), 0)
     await screenshot("bot-im-receipt-error.png", '[role="dialog"]')
     await page.getByRole("button", { name: "返回接入设置" }).click()
+    await page.getByRole("region", { name: "需要处理" }).getByText("接入未完成", { exact: true }).waitFor()
+    assert.equal(await activeBindings.getByText("产品协作群", { exact: true }).count(), 0)
     await directChat.check()
     await page.evaluate(() => {
       const f = (window as any).fixture
@@ -1053,6 +1083,65 @@ window.showDialog();`
     assert.deepEqual(draft.members, [{openId:"preset",name:"预选成员"}])
     assert.equal(draft.expectedScope, "online")
     console.log("PASS: offline group draft preserves candidates and blocks another account")
+    await page.evaluate(() => {
+      const w = window as any, f = w.fixture
+      const group = {
+        botId: "bot", kind: "group", version: 1, createdAt: new Date().toISOString(),
+        spaceProjectId: "alpha", conversationKey: "group", state: "active"
+      }
+      f.bound = 0
+      f.bindings = [
+        { ...group, id: "old", state: "revoked", peerLabel: "支付协作群 · 模拟" },
+        { ...group, id: "dm", kind: "dm", peerLabel: "项目私聊" },
+        { ...group, id: "other", spaceProjectId: "beta", peerLabel: "其他项目群" },
+        { ...group, id: "bot-group", spaceProjectId: undefined, peerLabel: "非项目群" }
+      ]
+      w.showProjectDialog()
+    })
+    await archive.waitFor()
+    await activeBindings.getByRole("heading", { name: "当前接入 0" }).waitFor()
+    // Project settings use this same dialog without the Bots conversation's opt-in.
+    assert.equal(await page.getByRole("radio", { name: "创建新群" }).count(), 0)
+    await page.getByRole("button", { name: "复制接入指令", exact: true }).waitFor()
+    assert.equal(await page.getByText(/其他项目群|项目私聊|非项目群/).count(), 0)
+    assert.equal(await page.getByText("支付协作群 · 模拟").isVisible(), false)
+    await screenshot("bot-im-project-archive.png", '[role="dialog"]')
+    await archive.click()
+    await page.getByRole("button", { name: /^支付协作群/ }).click()
+    await page.getByText("已停止接收新消息，已有记录仍可查看。", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("button", { name: /重新接入此群|接回本群/ }).count(), 0)
+    await archive.click()
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.older = [{ ...f.bindings[0], id: "expired", state: "expired", conversationKey: null, peerLabel: undefined }]
+      f.bindings.unshift({ ...f.bindings[0], id: "new", state: "pending", peerLabel: undefined,
+        conversationKey: null, expiresAt: new Date(Date.now()+600000).toISOString(), instruction: "/绑定Bot test" })
+    })
+    const refresh = page.getByRole("button", { name: "刷新", exact: true })
+    await refresh.click()
+    await pendingBindings.getByText("等待绑定", { exact: true }).waitFor()
+    await activeBindings.getByText("已加载 0", { exact: true }).waitFor()
+    await page.getByRole("button", { name: "加载更多接入记录" }).click()
+    await archive.getByText("2", { exact: true }).waitFor()
+    await pendingBindings.getByRole("button", { name: /^招乎群/ }).click()
+    await pendingBindings.getByText("/绑定Bot test", { exact: true }).waitFor()
+    await screenshot("bot-im-project-pending.png", '[role="dialog"]')
+    assert.equal(await page.evaluate(() => (window as any).fixture.bound), 0)
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      Object.assign(f.bindings[0], { state: "active", version: 2, conversationKey: "new", instruction: undefined,
+        peerLabel: "支付平台跨团队联合测试协作群".repeat(4) })
+    })
+    await refresh.click()
+    await activeBindings.getByText("已绑定", { exact: true }).waitFor()
+    await pendingBindings.waitFor({ state: "detached" })
+    await page.waitForFunction(() => (window as any).fixture.bound === 1)
+    await page.setViewportSize({ width: 390, height: 620 })
+    await archive.press("Space")
+    await page.getByText("指令已过期", { exact: true }).waitFor()
+    assert(await page.locator(".bot-im-connect-body").evaluate(el => el.scrollWidth <= el.clientWidth))
+    await screenshot("bot-im-project-active-narrow.png", '[role="dialog"]')
+    console.log("PASS: scoped active, pending and archived project bindings, pagination, keyboard and activation")
     assert.deepEqual(errors, [])
     console.log(
       "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
