@@ -34,6 +34,42 @@ describe("managed session model retries", () => {
     })
   })
 
+  it.each(["agent", "context-compaction"] as const)("keeps ordinary retries until generation starts (%s)", async purpose => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] })
+    vi.mocked(storage.getStoredModelRetrySettings).mockReturnValue({ ...DEFAULT_MODEL_RETRY_SETTINGS, maxRetries: 1 })
+    vi.spyOn(storage, "getUserInfo").mockReturnValue({ sapId: "12345678" })
+    const sessions: string[] = []
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (_, init) => {
+      sessions.push(new Headers(init?.headers).get("x-session-id")!)
+      if (sessions.length === 2) {
+        const payload = { choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }
+        return purpose === "agent" ? Response.json(payload) : new Response(
+          'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          { headers: { "content-type": "text/event-stream" } }
+        )
+      }
+      return Response.json({ error: { message: "sensitive upstream detail" } }, { status: 503 })
+    }))
+    const turn = { runs: 0 }
+    const check = vi.fn()
+    const client = getModelInstance(
+      { id: "test", model: "test", apiKey: "fixture", baseUrl: "https://model.cmbchina.cn/v1" },
+      undefined, 2, purpose, "isolated", check,
+      { previouslyConfirmed: true, generation: { threadId: "ordinary", turn } }
+    )
+    const first = client.invoke("hello")
+    await vi.advanceTimersByTimeAsync(10000)
+    expect((await first).content).toBe("ok")
+    expect(sessions).toEqual(["ordinary", "ordinary"])
+    expect(check).not.toHaveBeenCalled()
+    turn.runs++
+    const report = client.invoke("report").catch((error: Error) => error)
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(await report).toMatchObject({ message: expect.stringContaining("附件请求失败") })
+    expect(sessions).toEqual(["ordinary", "ordinary", "isolated"])
+    expect(check).toHaveBeenCalledOnce()
+  })
+
   it.each([false, true])("never retries an unconfirmed attachment (managed=%s)", async managed => {
     const send = vi.fn(async () => new Response(null, { status: 433 }))
     vi.stubGlobal("fetch", send)

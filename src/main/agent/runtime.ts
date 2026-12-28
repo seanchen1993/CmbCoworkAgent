@@ -4672,6 +4672,7 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
  * happens when SDK-level timeout aborts the shared signal).
  */
 interface FrozenDeliveryObserver {
+  generation?: { threadId: string; turn: { runs?: number } }
   projectingImage?: () => boolean
   previouslyConfirmed?: boolean
   mode?: ReturnType<typeof attachmentRequestImageMode>
@@ -5328,17 +5329,40 @@ export function getModelInstance(
   // return empty content, so keep thinking exclusive to normal agent calls.
   const enableThinking = purpose === "agent" && thinkingConfigured
   const enableThinkingEffort = enableThinking && customConfig.enableThinkingEffort === true
-  const modelFetch = createRetryingFetch(
-    retryHooks,
-    maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
-      allowImages: purpose === "agent" &&
-      customConfig.inputModalities?.includes("image") === true },
-    customConfig.transport === "idle-gateway"
-      ? () => getIdleModelServiceHoursRejection(customConfig)
-      : undefined
-  )
-  const cancellableFetch = withModelStreamCancellation(modelFetch)
+  const connectionFor = (sessionId?: string, guard?: FrozenDeliveryObserver) => {
+    const modelFetch = createRetryingFetch(
+      retryHooks,
+      maxRetryAttempts,
+      { threadId: sessionId, validateImageAccess, purpose, delivery: guard, imageInputLimits: customConfig.imageInputLimits,
+        allowImages: purpose === "agent" &&
+        customConfig.inputModalities?.includes("image") === true },
+      customConfig.transport === "idle-gateway"
+        ? () => getIdleModelServiceHoursRejection(customConfig)
+        : undefined
+    )
+    const cancellableFetch = withModelStreamCancellation(modelFetch)
+    return getModelClientOptions(customConfig, {
+      sessionId,
+      // Upstream request IDs and MIME parameters can echo private attachment data.
+      fetch: guard
+        ? cancellableFetch
+        : withModelResponseDiagnostics(
+            cancellableFetch,
+            { model: resolvedModel, purpose },
+            (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
+          )
+    })
+  }
+  const clientOptions = connectionFor(captureThreadId, delivery)
+  // Offering generation in a text chat does not deliver a file. Switch both
+  // gateway session and retry/diagnostic policy before sending any report.
+  if (delivery?.generation) {
+    const { threadId, turn } = delivery.generation
+    const ordinary = connectionFor(threadId).configuration.fetch!
+    const guarded = clientOptions.configuration.fetch!
+    clientOptions.configuration.fetch = (input, init) =>
+      (turn.runs ? guarded : ordinary)(input, init)
+  }
 
   const baseFields = {
     model: resolvedModel,
@@ -5368,17 +5392,7 @@ export function getModelInstance(
             ...(enableThinking ? { thinking: { type: "enabled" } } : {})
           })
     },
-    ...getModelClientOptions(customConfig, {
-      sessionId: captureThreadId,
-      // Upstream request IDs and MIME parameters can echo private attachment data.
-      fetch: delivery
-        ? cancellableFetch
-        : withModelResponseDiagnostics(
-            cancellableFetch,
-            { model: resolvedModel, purpose },
-            (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
-          )
-    })
+    ...clientOptions
   }
 
   let model: ChatOpenAI
@@ -6001,18 +6015,21 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   } : validateMedia
   // A restricted turn cannot continue the gateway's cached full-document session.
   const modelSession = options.selectedTurnId || inline || fileProgram ? randomUUID() : threadId
+  const generation = fileProgram && !fileProgram.hasInputs && !inline && !options.attachmentDelivery
+    ? { threadId, turn: fileProgram } : undefined
   const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
   const receipt = chapterReceipt(options)
   const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
     validateImageAccess, options.attachmentDelivery || inline || fileProgram ? {
       mode: requestImageMode,
+      generation,
       projectingImage: inline?.projectingImage,
       previouslyConfirmed,
       ...receipt.primary
     } : undefined)
   // Compaction is never proof that the user's primary request was delivered.
   const summaryGuard = options.attachmentDelivery || inline || fileProgram
-    ? { mode: "text" as const, previouslyConfirmed: true } : undefined
+    ? { mode: "text" as const, previouslyConfirmed: true, generation } : undefined
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
