@@ -15,7 +15,7 @@ import { resolveManagedRunModelSelection } from "../../shared/managed-run-model"
 
 interface SchedulerRuntime {
   start(schedule: ManagedRunSchedule): Promise<ManagedRunSummary>
-  changed(event: ManagedRunScheduleChange): void
+  changed(event: ManagedRunScheduleChange, startedRun?: ManagedRunSummary): void
 }
 
 export class ManagedRunScheduler {
@@ -23,17 +23,17 @@ export class ManagedRunScheduler {
 
   constructor(private readonly store: ManagedRunScheduleStore) {}
 
-  private publish(projectId: string, featureId: string, schedule: ManagedRunSchedule | null): void {
+  private publish(projectId: string, featureId: string, schedule: ManagedRunSchedule | null, startedRun?: ManagedRunSummary): void {
     try {
-      this.runtime?.changed({ projectId, featureId, schedule })
+      this.runtime?.changed({ projectId, featureId, schedule }, startedRun)
     } catch (error) {
       console.warn("[ManagedRunScheduler] Failed to publish schedule change:", error)
     }
   }
 
-  private save(row: ManagedRunSchedule): void {
+  private save(row: ManagedRunSchedule, startedRun?: ManagedRunSummary): void {
     this.store.update(row)
-    this.publish(row.projectId, row.featureId, row)
+    this.publish(row.projectId, row.featureId, row, startedRun)
   }
 
   private remove(row: ManagedRunSchedule): void {
@@ -54,6 +54,10 @@ export class ManagedRunScheduler {
     } else if (schedule?.status === "pending" || schedule?.status === "starting") {
       throw new Error("当前特性已预约托管，请先退出预约托管模式")
     }
+  }
+
+  botOperationIds(): string[] {
+    return this.store.botOperationIds()
   }
 
   listActive(): ManagedRunSchedule[] {
@@ -157,8 +161,9 @@ export class ManagedRunScheduler {
   }
 
   private async launch(row: ManagedRunSchedule): Promise<void> {
+    let run: ManagedRunSummary | undefined
     try {
-      const run = await this.runtime!.start(row)
+      run = await this.runtime!.start(row)
       if (run.status !== "running" && run.status !== "completed") {
         throw new Error(run.failureReason || "托管启动失败，请查看托管运行记录")
       }
@@ -169,7 +174,7 @@ export class ManagedRunScheduler {
         status: "failed",
         updatedAt: formatGmt8Timestamp(),
         failureReason: error instanceof Error ? error.message : String(error)
-      })
+      }, run)
     }
   }
 }

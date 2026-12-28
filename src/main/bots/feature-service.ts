@@ -3,6 +3,7 @@ import { botTraceForTask } from "./trace-attribution"
 import { botImCardRoute } from "../../shared/bots/im-channel"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
+import type { ManagedRunSchedule } from "../../shared/managed-run-schedule"
 import type { ManagedRunSummary, ManagedRunIdentity } from "../../shared/harness-board-types"
 import { MANAGED_RUN_STATUS_LABELS } from "../../shared/harness-board-types"
 import type { BotFeatureSession } from "../../shared/bots/feature"
@@ -495,9 +496,9 @@ function notice(
   kind: "attention" | "featureProgress" | "featureReply" | "app",
   key: string,
   text: string,
-  workspace?: string,
-  stopSource?: BotStopSource
+  options: { workspace?: string; stopSource?: BotStopSource; attentionBindingId?: string } = {}
 ) {
+  const { workspace, stopSource, attentionBindingId } = options
   const { owner, task, work, replyThreadId } = source
   if (featureWorkDispatchStopped(host, owner.workId)) return
   const id = createHash("sha256")
@@ -515,6 +516,7 @@ function notice(
   const origin = task?.mockSource ?? task?.origin.groupReplySource
   if (
     task &&
+    (!attentionBindingId || task.mockSource?.bindingId === attentionBindingId) &&
     channels?.[origin && !origin.personal ? "group" : "dm"] &&
     (!task.mockSource ||
       (task.mockSource.bindingId !== stopSource?.bindingId && featureImBinding(host, source)))
@@ -522,12 +524,13 @@ function notice(
     host.imChannel.featureNotice(task, id, publicText)
   }
   if (
-    (!task || (task.spaceId && !task.mockSource)) &&
+    (!task || (task.spaceId && !task.mockSource) || (attentionBindingId && task.mockSource?.bindingId !== attentionBindingId)) &&
     work.spaceId &&
     channels &&
     typeof host.spaceImTargets === "function"
   ) {
     for (const route of host.spaceImTargets(work.spaceId, owner.botId)) {
+      if (attentionBindingId && route.id !== attentionBindingId) continue
       if (!channels[route.binding.kind] || route.id === stopSource?.bindingId) continue
       const payload =
         route.binding.kind === "dm"
@@ -560,6 +563,18 @@ export function notifyDiscardedFeatureInput(host: LocalBotHost, operationId: str
   const source = executionOwner(host, op)
   if (source.task?.mockSource && !featureImBinding(host, source)) return
   notice(host, source, "attention", operationId + "/discarded", "补充要求未送达原执行轮次，请核对当前会话。")
+}
+
+export function publishFeatureScheduleFailure(schedule: ManagedRunSchedule) {
+  if (!schedule.botOperationId || (schedule.status !== "failed" && schedule.status !== "missed")) return
+  const host = getLocalBotHost()
+  const op = host.featureStore.findReceipt(schedule.botOperationId)
+  if (!op || op.action !== "schedule" || op.state !== "finished") return
+  const source = executionOwner(host, op)
+  if (source.owner.projectId !== schedule.projectId || source.owner.slug !== schedule.featureId) return
+  const label = schedule.status === "missed" ? "已错过托管预约" : "预约托管启动失败"
+  notice(host, source, "featureProgress", [schedule.scheduleId, schedule.scheduledAt, schedule.status].join("/"),
+    label + (schedule.failureReason ? "。" + schedule.failureReason : ""), { workspace: schedule.workspacePath })
 }
 
 export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSource) {
@@ -595,8 +610,7 @@ export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSo
     kind,
     [run.runId, run.status].join("/"),
     message,
-    run.workspacePath,
-    run.status === "cancelled" ? stopSource : undefined
+    { workspace: run.workspacePath, stopSource: run.status === "cancelled" ? stopSource : undefined }
   )
   host.featureStore.finish(
     op.id,
@@ -604,17 +618,33 @@ export function publishFeatureRun(run: ManagedRunSummary, stopSource?: BotStopSo
     run.status === "cancelled" ? "stopped" : undefined
   )
 }
-function featureImBinding(host: LocalBotHost, source: ExecutionOwnerContext, purpose: "reply" | "question" = "reply") {
+function featureImBinding(
+  host: LocalBotHost,
+  source: ExecutionOwnerContext,
+  purpose: "reply" | "question" = "reply",
+  pinnedId?: string
+) {
   const { owner, task, work } = source
   if (work.spaceId) {
     const targets = host.spaceImTargets(work.spaceId, owner.botId)
+    if (purpose === "question") {
+      if (pinnedId) return targets.find(route => route.id === pinnedId)
+      const preferred = host.getImNotificationSettings().attention
+      return targets.find(route => route.binding.kind === preferred) ?? targets[0]
+    }
     const origin = task?.mockSource
     if (!origin) return targets[0]
-    const original = targets.find(route => route.id === origin.bindingId && route.binding.version === origin.grantVersion)
-    return original ?? (purpose === "question" ? targets[0] : undefined)
+    return targets.find(route => route.id === origin.bindingId && route.binding.version === origin.grantVersion)
   }
   if (task?.mockSource) return host.imGateway.binding(task.mockSource.bindingId)
   return task && !task.spaceId ? host.imGateway.personalBinding(task.botId, task.createdAt) : undefined
+}
+
+function featureCardEvent(host: LocalBotHost, source: BotTask["mockSource"], target: NonNullable<ReturnType<typeof featureImBinding>>) {
+  // The inbound event only grants access to the exact binding that received it.
+  if (source?.eventId && source.bindingId === target.id && source.grantVersion === target.binding.version)
+    return host.imGateway.event(source.eventId)
+  return undefined
 }
 
 function featureDecisionRoute(
@@ -626,10 +656,9 @@ function featureDecisionRoute(
   const source = executionOwner(host, op)
   const { owner, task } = source
   const thread = checkFeatureThread(host, owner, threadId, projectOperation(owner, op))
-  const registered = featureImBinding(host, source)
-  const event = task?.mockSource?.eventId ? host.imGateway.event(task.mockSource.eventId) : undefined
-  if (!registered?.binding.conversationKey)
-    return
+  const registered = featureImBinding(host, source, "question")
+  if (!registered?.binding.conversationKey) return
+  const event = featureCardEvent(host, task?.mockSource, registered)
   const isCurrent = () => {
     const currentOp = host.featureStore.findReceipt(op.id)
     if (
@@ -639,7 +668,7 @@ function featureDecisionRoute(
       !isNotificationPendingForTarget(notificationService.get(decisionId), "im")
     )
       return false
-    const binding = featureImBinding(host, executionOwner(host, currentOp))
+    const binding = featureImBinding(host, executionOwner(host, currentOp), "question", registered.id)
     if (
       binding?.id !== registered.id || binding.binding.state !== "active" ||
       binding.binding.version !== registered.binding.version
@@ -676,7 +705,8 @@ function featureDecisionRoute(
             source,
             "attention",
             decisionId,
-            "托管正在等待你选择下一步。招乎提示发送失败，请在 App 的项目模式中处理。"
+            "托管正在等待你选择下一步。招乎提示发送失败，请在 App 的项目模式中处理。",
+            { attentionBindingId: registered.id }
           )
       }
     }
@@ -723,7 +753,7 @@ export function observeDecisions() {
     }
     const remoteGate =
       note.type === "human_gate"
-        ? botInteractionRoutes.get(note.sourceThreadId)?.featureGate
+        ? botInteractionRoutes.forQuestion(note.sourceThreadId)?.featureGate
         : botFeatureDecisionRoutes.get(note.notificationId)?.featureGate
     if (pending && !remoteGate && (!task?.mockSource || isNotificationPendingForTarget(note, "im")))
       notice(
@@ -732,7 +762,7 @@ export function observeDecisions() {
         "attention",
         note.notificationId,
         `${note.type === "human_gate" ? "项目阶段等待确认" : "托管遇到问题，等待选择下一步"}。${note.message}\n请在 App 的项目模式中处理。`,
-        thread.workspace
+        { workspace: thread.workspace, attentionBindingId: featureImBinding(host, source, "question")?.id }
       )
     else host.featureChanged(owner)
   })
@@ -814,10 +844,10 @@ export async function startFeatureTurn(
     target: ReturnType<typeof featureImBinding>, purpose: "reply" | "question"
   ): BotInteractionRoute | undefined => {
     if (!target?.binding.conversationKey) return
-    const event = source?.eventId && source.bindingId === target.id ? host.imGateway.event(source.eventId) : undefined
+    const event = featureCardEvent(host, source, target)
     const isCurrent = () => {
       if (signal.aborted || featureWorkDispatchStopped(host, owner.workId)) return false
-      const current = featureImBinding(host, verify(), purpose)
+      const current = featureImBinding(host, verify(), purpose, target.id)
       return current?.id === target.id && current.binding.state === "active" &&
         current.binding.version === target.binding.version
     }
@@ -834,8 +864,15 @@ export async function startFeatureTurn(
       senderId: event?.payload.route.senderId,
       isCurrent,
       onQuestionUndeliverable: (requestId) => {
-        if (target.binding.kind !== "group" || !isCurrent()) return
-        notice(host, verify(), "attention", "question/" + requestId, "项目会话正在等你回答。请在 App 中打开这项任务继续。")
+        if (!isCurrent()) return
+        notice(
+          host,
+          verify(),
+          "attention",
+          "question/" + requestId,
+          "项目会话正在等你回答。请在 App 中打开这项任务继续。",
+          { attentionBindingId: target.id }
+        )
       },
       featureGate: source || work.spaceId ? {
         projectId: owner.projectId,
@@ -845,7 +882,7 @@ export async function startFeatureTurn(
         threadTitle: thread.row.title || "项目会话",
         publicText: (value) => botImReplyText(value, [], [thread.workspace]),
         onUndeliverable: (gateId) => {
-          if (isCurrent()) notice(host, verify(), "attention", gateId, "项目阶段等待确认。请在 App 的项目模式中处理。")
+          if (isCurrent()) notice(host, verify(), "attention", gateId, "项目阶段等待确认。请在 App 的项目模式中处理。", { attentionBindingId: target.id })
         }
       } : undefined
     }
@@ -1028,7 +1065,7 @@ export async function startFeatureTurn(
         "featureReply",
         `${op.id}/${request.userMessageId}/result`,
         reply,
-        thread.workspace
+        { workspace: thread.workspace }
       )
       if (!op.runId) store.finish(op.id, error, cancelled ? "stopped" : undefined)
     } catch (error) {

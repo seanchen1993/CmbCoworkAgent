@@ -273,11 +273,16 @@ describe("M4 project Zhaohu channels", () => {
     await f.prepare()
     await f.bind(null, "本人", "personal")
     expect(f.host.getImNotificationSettings()).toEqual({
+      attention: "group",
       appChat: { group: false, dm: true },
       taskProgress: { group: true, dm: true },
       featureProgress: { group: true, dm: true },
       featureReply: { group: false, dm: false }
     })
+    f.host.setImNotification("attention", "dm", true)
+    expect(f.host.getImNotificationSettings().attention).toBe("dm")
+    f.host.setImNotification("attention", "group", true)
+    expect(f.host.getImNotificationSettings().attention).toBe("group")
     f.host.setImNotification("featureProgress", "group", false)
     f.host.setImNotification("taskProgress", "dm", false)
     for (const project of projectIds) {

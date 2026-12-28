@@ -38,9 +38,9 @@ const NOTIFICATIONS = [
     section: "项目模式",
     kind: "attention",
     label: "待处理事项",
-    hint: "需要你回答问题、确认能否进入下一阶段或决定是否重试托管时，始终通知。"
+    hint: "回答问题、阶段审批和托管重试确认只发往一个渠道。只接入一个渠道时发往该渠道，App 中始终可以处理。"
   },
-  { kind: "featureProgress", label: "特性进展", hint: "特性完成、托管失败或停止时通知。" },
+  { kind: "featureProgress", label: "特性进展", hint: "特性完成、托管失败或停止、预约失败或错过预约时通知。" },
   { kind: "featureReply", label: "Agent 每轮回复", hint: "接收特性会话中 Agent 每轮执行结束后的最终回复。" }
 ] as const
 const CHANNELS = { group: "群聊", dm: "本人私聊" } as const
@@ -100,7 +100,20 @@ function NotificationSettings({ im }: { im: BotImClient }) {
               <TooltipContent className="bot-control-tooltip max-w-64">{row.hint}</TooltipContent>
             </Tooltip>
             {row.kind === "attention" ? (
-              <span className="col-span-2 text-center text-xs text-muted-foreground">始终通知</span>
+              <div className="col-span-2 grid grid-cols-2 rounded-lg bg-foreground/[0.06] p-0.5 dark:bg-white/10" role="group" aria-label="待处理事项优先渠道">
+                {(["group", "dm"] as const).map((channel) => (
+                  <button
+                    type="button"
+                    key={channel}
+                    disabled={saving}
+                    aria-pressed={settings.attention === channel}
+                    className="rounded-md py-1 text-xs text-muted-foreground aria-pressed:bg-background aria-pressed:font-medium aria-pressed:text-foreground aria-pressed:shadow-sm"
+                    onClick={() => void save("attention", channel, true)}
+                  >
+                    {channel === "group" ? "优先群聊" : "优先私聊"}
+                  </button>
+                ))}
+              </div>
             ) : (
               (["group", "dm"] as const).map((channel) => (
                 <Switch

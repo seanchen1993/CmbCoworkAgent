@@ -237,6 +237,7 @@ export interface BotRunPort {
   conversationTools?: BotConversationToolsPort
   pendingUserInput?(task: BotTask): UserInputRequest | null
   pendingThreadUserInput?(threadId: string): UserInputRequest | null
+  scheduledFeatureOperationIds?(): string[]
   featureThreadIds?(projectId: string, slug: string): string[]
   answerUserInput?(response: UserInputResponse): boolean
   bindWorkUserInputResponse?(requestId: string, accept: (response: UserInputResponse) => boolean): void
@@ -5297,7 +5298,7 @@ export class LocalBotHost {
     ) {
       this.lastHistoryMaintenance = Date.now()
       try {
-        this.store.pruneTaskHistory()
+        this.store.pruneTaskHistory(this.runtime.scheduledFeatureOperationIds?.())
       } catch (error) {
         // Optional housekeeping failure must not turn a valid task into a failed run.
         this.reportError(error)

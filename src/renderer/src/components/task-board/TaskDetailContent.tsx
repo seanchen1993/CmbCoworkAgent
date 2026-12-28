@@ -1,3 +1,4 @@
+import { featureStartBlockedReason } from "../../../../shared/bots/feature"
 import "../bots/bots.css"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
@@ -331,8 +332,8 @@ export function TaskDetailContent({
   const reservation = useManagedRunSchedule(
     isFeatureCard && !inbox ? work.projectId ?? undefined : undefined, work.featureSlug ?? undefined
   )
-  const canLaunchFeature = isFeatureCard && canSelectSession && !isManagedRunning && !sessionRunning &&
-    !reservation.schedule && !reservation.error
+  const canLaunchFeature = isFeatureCard && canSelectSession && !!mergedFeatureSnapshot &&
+    !featureStartBlockedReason(mergedFeatureSnapshot, reservation.schedule) && !reservation.error
   const sessionsReady = !!mergedFeatureSnapshot?.sessions && !featureDetailError
   const launchDisabled = busy || reservation.loading || !sessionsReady || (status === "todo" ? !board : !board?.controlFeature)
   const featureTarget = resolveFeatureTarget(mergedFeatureSnapshot, selectedFeatureThreadId)

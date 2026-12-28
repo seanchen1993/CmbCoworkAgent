@@ -755,8 +755,8 @@ for (const source of ["human_gate", "biz_retry"] as const) {
   })
 }
 
-describe("Bot Feature managed retry choices in the originating Zhaohu group", () => {
-  async function request(card: boolean) {
+describe("Bot Feature managed retry choices in the selected Zhaohu group", () => {
+  async function request(card: boolean, origin: "group" | "dm" = "group") {
     dependencies.cardAccepted = card
     dependencies.enqueue.mockResolvedValue([])
     const { botFeatureDecisionRoutes, botInteractionRoutes } =
@@ -772,7 +772,9 @@ describe("Bot Feature managed retry choices in the originating Zhaohu group", ()
       threadId: "thread",
       realm: "realm",
       kind: "group" as const,
-      botEventId: "source-event",
+      ...(origin === "group"
+        ? { botEventId: "source-event" }
+        : { botBindingRef: "binding:bot-group:1" }),
       prefix: "【任务】",
       isCurrent: () => current,
       featureGate: {
@@ -853,6 +855,27 @@ describe("Bot Feature managed retry choices in the originating Zhaohu group", ()
       expect(dependencies.cardResolveDetached).toHaveBeenCalledOnce()
     }
   )
+
+  it("accepts a proactive retry card only in the selected group", async () => {
+    const { adapter, destination, handler } = await request(true, "dm")
+    expect(dependencies.cardPublish).toHaveBeenCalledOnce()
+    expect(dependencies.cardPublish.mock.calls[0][0]).toMatchObject({
+      ...destination,
+      botBindingRef: "binding:bot-group:1",
+      botEventId: undefined
+    })
+    const submit = (conversationKey: string) =>
+      adapter.resolveCardDecision({
+        ...destination,
+        conversationKey,
+        notificationId: "retry",
+        choice: "continue"
+      })
+    expect(await submit("dm-owner")).toContain("失效")
+    expect(handler).not.toHaveBeenCalled()
+    expect(await submit(destination.conversationKey)).toBeNull()
+    expect(handler).toHaveBeenCalledOnce()
+  })
 
   it("falls back to scoped @ text commands on an old gateway, keeping the continue message", async () => {
     const { adapter, destination, handler } = await request(false)
@@ -941,7 +964,7 @@ describe("Bot Feature managed retry choices in the originating Zhaohu group", ()
   })
 })
 
-describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
+describe("Bot Feature stage decisions in the selected Zhaohu conversation", () => {
   beforeEach(() => {
     const snapshot = {
       runId: "managed",
@@ -968,7 +991,7 @@ describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
     vi.doUnmock("./im/remote-approval-service")
     vi.doUnmock("./im/remote-user-input-service")
   })
-  async function request(card: boolean) {
+  async function request(card: boolean, channel: "group" | "dm" = "group") {
     dependencies.cardAccepted = card
     const { botInteractionRoutes } = await import("./im/bot-interaction-route")
     const { initializeImHumanGateChannel, imHumanGateAdapter: adapter } =
@@ -979,9 +1002,9 @@ describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
     initializeHumanGateSource({ recordDecision, failConflict: async () => true })
     initializeImHumanGateChannel()
     botInteractionRoutes.setTransport(() => true)
-    const destination = { principalId: "owner", conversationKey: "group-a" }
-    const release = botInteractionRoutes.register({
-      ...destination,
+    const original: import("./im/bot-interaction-route").BotInteractionRoute = {
+      principalId: "owner",
+      conversationKey: "group-a",
       threadId: "thread",
       realm: "gateway",
       kind: "group",
@@ -997,6 +1020,17 @@ describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
         publicText: (text) => text.replace("/private/plan.md", "plan.md"),
         onUndeliverable: vi.fn()
       }
+    }
+    const destination = {
+      principalId: original.principalId,
+      conversationKey: channel === "dm" ? "dm-owner" : original.conversationKey
+    }
+    const release = botInteractionRoutes.registerThread("thread", {
+      route: original,
+      forQuestion: () =>
+        channel === "dm"
+          ? { ...original, ...destination, kind: "dm", botEventId: undefined }
+          : original
     })
     const outcome = requestHumanGate({
       projectId: "project",
@@ -1020,13 +1054,29 @@ describe("Bot Feature stage decisions in the originating Zhaohu group", () => {
       expect.objectContaining({
         ...destination,
         kind: "human_gate",
-        botEventId: "original-event",
+        botEventId: channel === "dm" ? undefined : "original-event",
         requestRef: id
       })
     )
     expect(dependencies.grant).not.toHaveBeenCalled()
     return { adapter, destination, id, outcome, release, recordDecision }
   }
+
+  it("only accepts the private stage approval when the run started in a group", async () => {
+    const { adapter, destination, id, outcome, recordDecision } = await request(true, "dm")
+    const approve = (conversationKey: string) =>
+      adapter.resolveCardDecision({
+        ...destination,
+        conversationKey,
+        notificationId: id,
+        decision: "approve"
+      })
+    expect(await approve("group-a")).toContain("失效")
+    expect(service.get(id)?.status).toBe("pending")
+    expect(await approve(destination.conversationKey)).toBeNull()
+    expect(await outcome).toBe("approved")
+    expect(recordDecision).toHaveBeenCalledOnce()
+  })
 
   it("advances the original run once despite a racing desktop rejection", async () => {
     const { adapter, destination, id, outcome, recordDecision } = await request(true)

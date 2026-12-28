@@ -304,11 +304,15 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   if (kind === "dm") {
     await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
     host.send({ botId: bot.id, requestId: "app-input", message: "App 主对话" })
-    await wait(() => replies.length === 2)
-    await wait(() => fileDeliveries === 2)
+    await wait(() => replies.length >= 3 && fileDeliveries === 2)
     expect(runs).toBe(2)
-    expect(replies[1].conversationKey).toBe(binding.conversationKey)
-    expect(replies[1].deliveryId).not.toBe(replies[0].deliveryId)
+    expect(replies.map(reply => reply.message.content)).toEqual([
+      "已收到群内交办",
+      "来自 App 的消息\n---\nApp 主对话",
+      "已收到群内交办"
+    ])
+    expect(replies.every(reply => reply.conversationKey === binding.conversationKey)).toBe(true)
+    expect(new Set(replies.map(reply => reply.deliveryId)).size).toBe(3)
     expect(legacy).toBe(0)
     expect(errors).toEqual([])
   }

@@ -1,5 +1,6 @@
+import { botImReplyText } from "../services/im/bot-reply-text"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
-import type { BotFeatureSession } from "../../shared/bots/feature"
+import { featureStartBlockedReason, type BotFeatureSession } from "../../shared/bots/feature"
 import type { BotWorkFeatureAttention } from "../../shared/bots/work"
 import {
   cancelActiveAgentRun,
@@ -30,7 +31,7 @@ export function featureSchedule(projectId: string, slug: string, activeOnly = fa
   if (!schedule || (activeOnly && schedule.status !== "pending" && schedule.status !== "starting"))
     return undefined
   const { scheduleId, status, scheduledAt } = schedule
-  return { scheduleId, status, scheduledAt }
+  return { scheduleId, status, scheduledAt, failureReason: schedule.failureReason ? botImReplyText(schedule.failureReason, [], [schedule.workspacePath]) : undefined }
 }
 
 export function hasDecision(attentions: BotWorkFeatureAttention[]) {
@@ -84,6 +85,7 @@ export async function readFeatureControl(
     return {
       threadId,
       title,
+      workspaceName: session.workspacePath?.split(/[\\/]/).filter(Boolean).pop(),
       nodeId,
       updatedAt: updatedAt == null ? undefined : formatGmt8Timestamp(new Date(updatedAt)),
       status,
@@ -93,15 +95,11 @@ export async function readFeatureControl(
       availableActions
     }
   })
-  let startBlockedReason: string | undefined
-  if (snapshot.featureStatus === "archived") startBlockedReason = "该特性已归档"
-  else if (terminal) startBlockedReason = "该特性已完成"
-  else if (schedule?.status === "pending" || schedule?.status === "starting") startBlockedReason = `已预约托管，启动时间为 ${schedule.scheduledAt}（北京时间）`
-  else if (waiting) startBlockedReason = "请先处理该特性的人工待办"
-  else if (sessions.some((s) => s.status === "unknown")) startBlockedReason = "部分会话状态无法核实"
-  else if (run) startBlockedReason = "该特性已在托管中"
-  else if (snapshot.sessionRunning || sessions.some((s) => s.status === "running" || s.status === "waiting"))
-    startBlockedReason = "已有运行中的会话或待汇总结果"
+  const startBlockedReason = featureStartBlockedReason({
+    ...snapshot,
+    managedRun: run ?? null,
+    sessionRunning: snapshot.sessionRunning || sessions.some(s => s.status === "running" || s.status === "waiting")
+  }, schedule)
 
   const availableActions: Action[] = []
   if (writable && !startBlockedReason) {
@@ -135,11 +133,13 @@ export async function readFeatureControl(
     projectId,
     slug,
     title: snapshot.title,
-    stageName: snapshot.stageName ?? null,
-    stageStatus: snapshot.stageStatus ?? null,
-    managedRunStatus: run ? "running" : previous?.status ?? "none",
-    managedThreadId: snapshot.sessions.some(s => s.threadId === managedThreadId && s.phase !== "unavailable")
-      ? managedThreadId : undefined,
+    status: snapshot.featureStatus ?? null,
+    stage: { name: snapshot.stageName ?? null, status: snapshot.stageStatus ?? null },
+    management: {
+      status: run ? "running" : previous?.status ?? "none",
+      threadId: snapshot.sessions.some(s => s.threadId === managedThreadId && s.phase !== "unavailable")
+        ? managedThreadId : undefined
+    },
     schedule,
     attentions,
     startBlockedReason,

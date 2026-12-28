@@ -1937,21 +1937,33 @@ export class BotStore {
 
   getImNotificationSettings(): BotImNotificationSettings {
     const settings: BotImNotificationSettings = {
+      attention: "group",
       appChat: { group: false, dm: true },
       taskProgress: { group: true, dm: true },
       featureProgress: { group: true, dm: true },
       featureReply: { group: false, dm: false }
     }
-    for (const row of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications"))
+    for (const row of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications")) {
+      if (row.kind === "attention") {
+        settings.attention = row.channel === "dm" ? "dm" : "group"
+        continue
+      }
       settings[row.kind as BotImNotificationKind][row.channel as "group" | "dm"] = Boolean(row.enabled)
+    }
     return settings
   }
 
-  setImNotification(kind: BotImNotificationKind, channel: "group" | "dm", enabled: boolean) {
-    this.db.run(
-      "INSERT OR REPLACE INTO bot_im_notifications(kind,channel,enabled) VALUES(?,?,?)",
-      [kind, channel, Number(enabled)]
-    )
+  setImNotification(kind: BotImNotificationKind | "attention", channel: "group" | "dm", enabled: boolean) {
+    this.transaction(() => {
+      if (kind === "attention") {
+        if (!enabled) throw new BotError("INVALID_INPUT", "请选择待办优先渠道")
+        this.db.run("DELETE FROM bot_im_notifications WHERE kind='attention'")
+      }
+      this.db.run(
+        "INSERT OR REPLACE INTO bot_im_notifications(kind,channel,enabled) VALUES(?,?,?)",
+        [kind, channel, Number(enabled)]
+      )
+    })
     if (kind === "appChat" && !enabled) {
       if (channel === "dm") this.im.withdrawAppDmPosts()
       else {
@@ -8913,7 +8925,7 @@ export class BotStore {
   }
 
   /** Same terminal/outbox transaction discipline as IM retention; no transcript/checkpoint deletion. */
-  pruneTaskHistory(): number {
+  pruneTaskHistory(scheduledOperationIds: string[] = []): number {
     const batchSize = 100
     const after = this.taskHistoryPruneAfter
     const result = this.transaction(() => {
@@ -8954,7 +8966,8 @@ export class BotStore {
             WHERE COALESCE(json_extract(member.origin_json,'$.rootTaskId'),member.id)=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
               AND (member.state IN ('queued','running','waiting_user') OR member.updated_at >= ?)
           )
-          AND NOT EXISTS (SELECT 1 FROM bot_feature_ops op WHERE op.task_id=t.id AND op.state IN ('starting','active'))
+          AND NOT EXISTS (SELECT 1 FROM bot_feature_ops op WHERE op.task_id=t.id
+            AND (op.state IN ('starting','active') OR op.id IN (SELECT value FROM json_each(?))))
           AND NOT EXISTS (SELECT 1 FROM bot_reply_outbox reply WHERE reply.task_id=t.id)
           AND COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id) NOT IN (
             SELECT json_extract(origin_json,'$.rootTaskId') FROM bot_reply_outbox
@@ -8977,7 +8990,7 @@ export class BotStore {
                 json_extract(w.work_review_json,'$.requestTaskId'))=t.id
           )
         ORDER BY t.updated_at,t.id LIMIT ?`,
-        [cutoff, ...(after ?? []), cutoff, batchSize]
+        [cutoff, ...(after ?? []), cutoff, JSON.stringify(scheduledOperationIds), batchSize]
       )
       // Only works with an otherwise removable row need a settlement lookup.
       // Keep their latest observable result for users who start monitoring later.

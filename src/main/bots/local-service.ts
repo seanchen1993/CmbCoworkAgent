@@ -1,6 +1,7 @@
 import { deliveredHistoryInputs } from "./provider-input-projection"
 import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
+import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
 import { getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
@@ -412,6 +413,7 @@ export function getLocalBotHost(): LocalBotHost {
         },
         subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
         bindWorkUserInputResponse,
+        scheduledFeatureOperationIds: () => managedRunScheduler.botOperationIds(),
         featureThreadIds: (projectId, slug) =>
           getFeatureThreadSummaries(projectId, slug).map((row) => row.thread_id),
         pendingThreadUserInput: (threadId) => getPendingUserInputForThread(threadId),

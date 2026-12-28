@@ -6,6 +6,7 @@ import {
   type BotBoardStartWorkInput,
   type BotBoardWorkItem
 } from "../../shared/bots/work"
+import { featureStartBlockedReason } from "../../shared/bots/feature"
 import type { ManagedRunSchedule } from "../../shared/managed-run-schedule"
 import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
 import type { ManagedRunModelSelection } from "../../shared/managed-run-model"
@@ -196,6 +197,13 @@ export async function executeFeatureAction(params: {
   try {
     verifySelected()
     if (params.action === "manage" || params.action === "schedule") {
+      if (!project || params.scheduledStartId) {
+        const snapshot = await readFeatureSnapshotFull(host, projectId, slug, work.id, true)
+        authorize()
+        verifySelected()
+        const blocked = featureStartBlockedReason(snapshot, params.scheduledStartId ? undefined : featureSchedule(projectId, slug))
+        if (blocked) throw new Error(blocked)
+      }
       const start = {
         projectId,
         featureId,
@@ -220,11 +228,9 @@ export async function executeFeatureAction(params: {
           authorize: () => {
             authorize()
             verifySelected()
-            if (project || params.scheduledStartId) {
-              const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
-              if (snapshot.sessionRunning || hasDecision(snapshot.attentions))
-                throw new Error("已有执行或人工待办，请重新查看特性")
-            }
+            const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
+            const blocked = featureStartBlockedReason(snapshot)
+            if (blocked) throw new Error(blocked)
           },
           created: (createdRun) => {
             if (params.threadId) addFeatureSession(host, owner, params.threadId, undefined, !!project)
@@ -237,9 +243,9 @@ export async function executeFeatureAction(params: {
       // The initial inspection can finish without launching a turn. Its change event is asynchronous.
       if (project && (run.status === "completed" || run.status === "cancelled"))
         store.finish(receipt.id, undefined, run.status === "cancelled" ? "stopped" : undefined)
+      if (params.scheduledStartId) return { operation: store.receipt(receipt.id), run }
       if (run.status === "failed" || run.status === "corrupt")
         throw new Error(run.failureReason || "托管启动失败")
-      if (params.scheduledStartId) return { operation: store.receipt(receipt.id), run }
     } else if (params.action === "stop") {
       const runningRunId = runningFeature(projectId, featureId)?.runId
       const latestOwnedRunId = store.latestRun(owner.id)
@@ -572,13 +578,16 @@ export async function runBotFeatureCommand(
     readable()
     const items = features.map(({ slug, title }) => {
       const snapshot = buildFeatureSnapshotSync(host, projectId, slug)
-      return { projectId, slug, title,
-        stageName: snapshot.stageName ?? null, stageStatus: snapshot.stageStatus ?? null,
-        managed: !!runningFeature(projectId, slug), schedule: featureSchedule(projectId, slug, true),
+      const run = runningFeature(projectId, slug)
+      const previous = snapshot.managedRun?.status !== "running" ? snapshot.managedRun : null
+      return { projectId, slug, title, status: snapshot.featureStatus ?? null,
+        stage: { name: snapshot.stageName ?? null, status: snapshot.stageStatus ?? null },
+        management: { status: run ? "running" : previous?.status ?? "none" },
+        schedule: featureSchedule(projectId, slug, true),
         hasRunningSession: !!snapshot.sessionRunning, hasPendingAttention: hasDecision(snapshot.attentions) }
     })
     const filtered = input.activeOnly
-      ? items.filter(item => item.managed || item.schedule || item.hasRunningSession || item.hasPendingAttention)
+      ? items.filter(item => item.management.status === "running" || item.schedule || item.hasRunningSession || item.hasPendingAttention)
       : items
     const offset = input.offset ?? 0
     return { items: filtered.slice(offset, offset + 30), nextOffset: offset + 30 < filtered.length ? offset + 30 : undefined }
@@ -727,7 +736,7 @@ export async function runBotFeatureCommand(
   const expectedRunId = threadId && input.action === "send" ? getLocalThreadRunLease(threadId)?.runId : undefined
   if (input.action === "send" && !expectedRunId) throw new Error("目标轮次已结束，补充未发送")
   const managedRunId = input.action === "send" ? runningFeature(projectId, slug)?.runId : undefined
-  if (input.action === "send" && (detail.managedRunStatus === "running") !== !!managedRunId) throw new Error("托管状态已变化，请重新查看")
+  if (input.action === "send" && (detail.management.status === "running") !== !!managedRunId) throw new Error("托管状态已变化，请重新查看")
   const incarnation = threadId ? projectFeatureThread(host, projectId, slug, threadId).incarnation : undefined
   const linked = work ?? await host.ensureFeatureWorkForDirectControl(projectId, slug, access.feature.title)
   writable()

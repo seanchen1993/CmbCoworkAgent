@@ -64,6 +64,14 @@ export class ManagedRunScheduleStore {
     return this.select("WHERE project_id = ? AND feature_id = ?", [projectId, featureId])[0] ?? null
   }
 
+  botOperationIds(): string[] {
+    // Failed and missed reservations retain the same operation when rescheduled.
+    const rows = this.getDatabase().exec(
+      "SELECT bot_operation_id FROM managed_run_schedules WHERE bot_operation_id IS NOT NULL"
+    )[0]?.values ?? []
+    return rows.map(row => String(row[0]))
+  }
+
   listActive(): ManagedRunSchedule[] {
     return this.select("WHERE status IN ('pending', 'starting')", [])
   }

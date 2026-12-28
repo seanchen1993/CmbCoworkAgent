@@ -117,6 +117,7 @@ async function createContext(
       tag: string
       json: string
       botEventId?: string
+      botBindingRef?: string
       conversationKey?: string
     }>,
     /** When set, a send stays in flight until it resolves. */
@@ -133,6 +134,7 @@ async function createContext(
         tag: string
         content: unknown
         botEventId?: string
+        botBindingRef?: string
         conversationKey?: string
       }) => {
         cardSends.sent += 1
@@ -140,6 +142,7 @@ async function createContext(
           tag: card.tag,
           json: JSON.stringify(card.content),
           botEventId: card.botEventId,
+          botBindingRef: card.botBindingRef,
           conversationKey: card.conversationKey
         })
         if (cardSends.hold) await cardSends.hold
@@ -750,25 +753,38 @@ async function testASwitchDuringTheCardSendStillHandsTheQuestionOver(): Promise<
   }
 }
 
-async function testBotGroupCardRoundtripAndRouteRevocation(): Promise<void> {
+async function testBotGroupCardRoundtripAndRouteRevocation(origin: "group" | "dm"): Promise<void> {
   const context = await createContext()
   let active = true
   const disconnect = botInteractionRoutes.setTransport(() => true)
-  const detach = botInteractionRoutes.register({
+  const group = {
     realm: "gateway-a",
     principalId: ROUTE.principalId,
     conversationKey: "bot-group",
-    kind: "group",
+    kind: "group" as const,
     threadId: "thread-1",
     prefix: "【群任务】",
-    botEventId: "source-event",
-    senderId: "requester",
     isCurrent: () => active
-  })
+  }
+  const source = {
+    ...group,
+    kind: origin,
+    conversationKey: origin === "dm" ? ROUTE.conversationKey : group.conversationKey,
+    botEventId: "source-event",
+    senderId: "requester"
+  }
+  const detach = origin === "group"
+    ? botInteractionRoutes.register(source)
+    : botInteractionRoutes.registerThread(group.threadId, {
+        route: source,
+        forQuestion: () => ({ ...group, botBindingRef: "binding:bot-group:1" })
+      })
   try {
     const request = userInputRequest({ requestId: "bot-question" })
     await context.publish(request)
-    assert.equal(context.cardSends.cards[0].botEventId, "source-event")
+    assert.equal(context.cardSends.sent, 1)
+    assert.equal(context.cardSends.cards[0].botEventId, origin === "group" ? "source-event" : undefined)
+    assert.equal(context.cardSends.cards[0].botBindingRef, origin === "dm" ? "binding:bot-group:1" : undefined)
     assert.equal(context.cardSends.cards[0].conversationKey, "bot-group")
     assert.match(await context.service.resolveAnswer({ ...ROUTE, argument: "A1B2C3 1" }), /不属于/)
     assert.match(
@@ -889,7 +905,8 @@ async function testBotGroupTextAnswerFromAnotherMemberWinsOnce(): Promise<void> 
 }
 
 async function main(): Promise<void> {
-  await testBotGroupCardRoundtripAndRouteRevocation()
+  await testBotGroupCardRoundtripAndRouteRevocation("group")
+  await testBotGroupCardRoundtripAndRouteRevocation("dm")
   await testBotGroupTextAnswerFromAnotherMemberWinsOnce()
   await testAHeldBackQuestionIsResentOnceAsText()
   await testAnAnsweredQuestionIsNotResent()

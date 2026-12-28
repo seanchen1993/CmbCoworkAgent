@@ -400,7 +400,7 @@ export function registerBotHandlers(
   ipcMain.handle("bots:im:notifications", (event, hostId) => desktopHost(event, hostId).getImNotificationSettings())
   ipcMain.handle("bots:im:set-notification", (event, hostId, kind, channel, enabled) => {
     const host = desktopHost(event, hostId)
-    if ((kind !== "appChat" && kind !== "taskProgress" && kind !== "featureProgress" && kind !== "featureReply") ||
+    if ((kind === "attention" ? enabled !== true : kind !== "appChat" && kind !== "taskProgress" && kind !== "featureProgress" && kind !== "featureReply") ||
         (channel !== "group" && channel !== "dm") || typeof enabled !== "boolean")
       throw new BotError("INVALID_INPUT", "招乎通知选项无效")
     return host.setImNotification(kind, channel, enabled)

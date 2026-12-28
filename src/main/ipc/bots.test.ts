@@ -193,6 +193,8 @@ it("仅本机桌面可配置招乎通知，人工介入节点不接受配置", (
   expect(() => call(channel, "local", "taskProgress", "dm", "true")).toThrow("招乎通知选项无效")
   call(channel, "local", "featureReply", "dm", true)
   expect(fixture.setImNotification).toHaveBeenCalledExactlyOnceWith("featureReply", "dm", true)
+  call(channel, "local", "attention", "dm", true)
+  expect(fixture.setImNotification).toHaveBeenLastCalledWith("attention", "dm", true)
   call("bots:im:notifications", "local")
   expect(fixture.getImNotificationSettings).toHaveBeenCalledTimes(1)
 })

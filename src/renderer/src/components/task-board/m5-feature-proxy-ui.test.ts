@@ -199,8 +199,7 @@ describe("M5 特性代理卡前端交互与全量 UI 直通", () => {
     const done = render({ boardStatus: "done" }, {
       projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], sessions: [], featureStatus: "done"
     })
-    expect(done).toContain("继续托管")
-    expect(done).toContain("单开当前阶段会话")
+    expect(done).not.toMatch(/开始托管|继续托管|单开当前阶段会话/)
     expect(done).toContain("发送消息并新建当前阶段会话")
     const archived = render({ boardStatus: "done" }, {
       projectId: "proj-1", slug: "feat-auth", updatedAt: 20, attentions: [], featureStatus: "archived"

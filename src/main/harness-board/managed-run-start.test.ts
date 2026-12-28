@@ -830,38 +830,12 @@ describe("start managed mode with an existing session", () => {
     ).rejects.toThrow("已有运行中的托管 Run")
   })
 
-  it("uses the reserved workspace for an existing session and clears the replaced workspace context", async () => {
-    updateOrigin({
-      metadata: JSON.stringify({
-        ...metadata(),
-        workspacePath: tmpdir(),
-        isWorktree: true,
-        gitRoot: tmpdir(),
-        worktreeBranch: "other",
-        llmModifiedFiles: ["other.txt"],
-        gitContext: { workspacePath: tmpdir() }
-      })
-    })
-    dependencies.startAgent.mockImplementationOnce(
-      async (request, _delivery, context: AgentRunExecutionContext) => {
-        const current = metadata()
-        expect(current.workspacePath).toBe(root)
-        expect(current.isWorktree).toBeUndefined()
-        expect(current.gitRoot).toBeUndefined()
-        expect(current.worktreeBranch).toBeUndefined()
-        expect(current.llmModifiedFiles).toBeUndefined()
-        expect(current.gitContext).toBeUndefined()
-        expect(
-          context.verifyResolvedThread?.({ workspacePath: root, metadata: current })
-        ).toBeNull()
-        return { threadId: request.threadId, completion: Promise.resolve() }
-      }
-    )
-    const run = await start({ scheduledStartId: "reservation", workspacePath: root })
-    expect(run.status).toBe("running")
-    expect(run.workspacePath).toBe(root)
+  it("rejects a moved scheduled session without rebinding its workspace", async () => {
+    updateOrigin({ metadata: JSON.stringify({ ...metadata(), workspacePath: tmpdir(), isWorktree: true }) })
+    await expect(start({ scheduledStartId: "reservation", workspacePath: root })).rejects.toThrow("工作区已变化")
+    expect(metadata()).toMatchObject({ workspacePath: tmpdir(), isWorktree: true })
+    expect(dependencies.startAgent).not.toHaveBeenCalled()
     expect(dependencies.createThread).not.toHaveBeenCalled()
-    expect(dependencies.workflowBusy).toHaveBeenCalledWith("origin", root)
   })
 
   it("does not fall back to the current workspace if the reserved directory no longer exists", async () => {
@@ -875,14 +849,10 @@ describe("start managed mode with an existing session", () => {
     expect(dependencies.startAgent).not.toHaveBeenCalled()
   })
 
-  it("keeps the original workspace when the reserved workspace has background workflow work", async () => {
-    updateOrigin({ metadata: JSON.stringify({ ...metadata(), workspacePath: tmpdir() }) })
-    dependencies.workflowBusy.mockImplementation(
-      async (_threadId: string, workspace: string) => workspace === root
-    )
+  it("starts a scheduled session when its workspace is unchanged", async () => {
     const run = await start({ scheduledStartId: "reservation", workspacePath: root })
-    expect(run.status).toBe("failed")
-    expect(metadata().workspacePath).toBe(tmpdir())
-    expect(dependencies.startAgent).not.toHaveBeenCalled()
+    expect(run.status).toBe("running")
+    expect(run.workspacePath).toBe(root)
+    expect(dependencies.startAgent).toHaveBeenCalledTimes(1)
   })
 })

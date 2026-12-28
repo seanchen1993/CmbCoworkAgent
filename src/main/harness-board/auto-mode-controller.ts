@@ -478,8 +478,7 @@ async function inspectAndLaunch(
   sourceEvent: ManagedRunSourceRef,
   terminal?: Pick<AgentTurnEndEvent, "outcome" | "endReason" | "contextUsage">,
   initialUserMessage?: string,
-  existingThreadId?: string,
-  useReservedWorkspace = false
+  existingThreadId?: string
 ): Promise<void> {
   if (isManagedRunStopRequested(run)) return
   const feature = await inspectHarnessManagedFeatureStatus(run.projectId, run.featureId)
@@ -617,10 +616,9 @@ async function inspectAndLaunch(
       const session = await requireIdleManagedSession({
         projectId: run.projectId,
         featureId: run.featureId,
-        threadId: existingThreadId,
-        launchWorkspacePath: useReservedWorkspace ? workspacePath : undefined
+        threadId: existingThreadId
       })
-      if (!useReservedWorkspace && session.workspacePath !== workspacePath) {
+      if (session.workspacePath !== workspacePath) {
         throw new Error("所选会话的工作区已变化，请重新选择后再开启托管")
       }
       if (isManagedRunStopRequested(decidedRun)) return
@@ -638,19 +636,7 @@ async function inspectAndLaunch(
           nextActionHash: feature.nextActionHash
         }
       })
-      bindExistingManagedSession(
-        session,
-        run.runId,
-        feature.currentNodeId,
-        useReservedWorkspace ? workspacePath : undefined
-      )
-      if (useReservedWorkspace && session.workspacePath !== workspacePath) {
-        for (const window of BrowserWindow.getAllWindows()) {
-          if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-            window.webContents.send("threads:changed")
-          }
-        }
-      }
+      bindExistingManagedSession(session, run.runId, feature.currentNodeId)
       await startPreparedManagedAgentRun(preparedRun, {
         source: "desktop",
         verifyResolvedThread: ({ workspacePath: resolvedWorkspacePath, metadata }) => {
@@ -771,6 +757,9 @@ export async function startManagedRun(
     if (!workspaceDirectoryExists) {
       throw new Error("所选会话工作区不存在或不是文件夹")
     }
+    if (input.scheduledStartId && existingSession && existingSession.workspacePath !== workspacePath) {
+      throw new Error("预约会话的工作区已变化，请重新确认工作区后再预约")
+    }
     managedRunScheduler.assertCanStart(input.projectId, input.featureId, input.scheduledStartId)
     assertManagedRunCanStart(input.projectId, input.featureId, !input.scheduledStartId)
 
@@ -801,8 +790,7 @@ export async function startManagedRun(
         sourceEvent,
         undefined,
         input.initialUserMessage,
-        existingThreadId,
-        Boolean(input.scheduledStartId)
+        existingThreadId
       )
     } catch (error) {
       const failed = recordManagedRunDecision({

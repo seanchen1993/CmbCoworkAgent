@@ -45,7 +45,7 @@ export class ImHumanGateAdapter {
 
   private routeValid(gateId: string) {
     const route = this.botRoutes.get(gateId)
-    return !route || botInteractionRoutes.get(route.threadId) === route
+    return !route || route.isCurrent()
   }
 
   /** See ImWithheldTextNotices: the notices whose cards went out instead. */
@@ -61,7 +61,7 @@ export class ImHumanGateAdapter {
   }
 
   async publish(gate: HarnessHumanGateSnapshot): Promise<void> {
-    const bot = botInteractionRoutes.get(gate.sourceThreadId)
+    const bot = botInteractionRoutes.forQuestion(gate.sourceThreadId)
     const feature = bot?.featureGate
     if (
       botInteractionRoutes.has(gate.sourceThreadId) &&
@@ -220,7 +220,7 @@ export class ImHumanGateAdapter {
   }) {
     const route = this.botRoutes.get(input.notificationId)
     const isCurrent = route
-      ? () => botInteractionRoutes.get(route.threadId) === route &&
+      ? () => route.isCurrent() &&
           route.principalId === input.principalId &&
           route.conversationKey === input.conversationKey &&
           input.isCurrent?.() !== false

@@ -134,13 +134,16 @@ describe("Bot asynchronous assignment guidance", () => {
   })
 
   it("enables project-mode Feature prompt rules only when task.spaceId is set", () => {
+    const privatePrompt = buildBotPrompt(bot, task, "/workspace")
+    expect(privatePrompt).toContain("Feature access is read-only")
+    expect(privatePrompt).not.toContain("bot_feature_update")
     const projectMain: BotTask = { ...task, spaceId: "space-1" }
     const projectMainPrompt = buildBotPrompt(bot, projectMain, "/workspace")
     expect(projectMainPrompt).toContain("Project-mode Feature rules")
     expect(projectMainPrompt).toContain("bot_feature_update")
     expect(projectMainPrompt).not.toContain("owner's private conversation")
     expect(projectMainPrompt).not.toContain("bot_thread_link")
-    expect(projectMainPrompt).toContain("managedThreadId")
+    expect(projectMainPrompt).toContain("management.threadId")
     expect(projectMainPrompt).toContain("use request_user_input")
     expect(projectMainPrompt).toContain("NEVER implement Feature code or PRDs yourself")
     expect(projectMainPrompt).toContain("request_user_input, human_gate, biz_retry, approval, or git_commit")

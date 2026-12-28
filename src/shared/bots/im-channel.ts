@@ -249,12 +249,12 @@ export interface BotQuestionGroupShare {
 }
 
 export type BotImNotificationKind = "appChat" | "taskProgress" | "featureProgress" | "featureReply"
-export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>>
+export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
 
 export interface BotImClient {
   getNotificationSettings(): Promise<BotImNotificationSettings>
   setNotification(
-    kind: BotImNotificationKind,
+    kind: BotImNotificationKind | "attention",
     channel: "group" | "dm",
     enabled: boolean
   ): Promise<BotImNotificationSettings>

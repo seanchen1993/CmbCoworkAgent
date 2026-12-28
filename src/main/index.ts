@@ -1833,7 +1833,14 @@ if (browserNativeMessagingHostLaunch) {
             delivery: createBrowserWindowAgentRunDelivery(window)
           })
         },
-        changed(event) {
+        changed(event, startedRun) {
+          const { schedule } = event
+          // Once a run exists its terminal event owns the notification.
+          if (!startedRun && schedule?.botOperationId && (schedule.status === "missed" || schedule.status === "failed")) {
+            void import("./bots/feature-service")
+              .then(({ publishFeatureScheduleFailure }) => publishFeatureScheduleFailure(schedule))
+              .catch(error => console.warn("[BotFeatures] 托管预约通知失败", error))
+          }
           for (const window of BrowserWindow.getAllWindows()) {
             if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
               window.webContents.send("harnessBoard:managedRunScheduleChanged", event)

@@ -56,6 +56,16 @@ function fixture() {
 }
 
 describe("Bot control history retention", () => {
+  it("retains a reservation source only while its schedule exists", () => {
+    const f = fixture()
+    const source = f.complete("scheduled")
+    f.adapter.run("INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES('op','work:1',?,'schedule','key','finished')", [source.id])
+    f.fillTail()
+    expect(f.store.pruneTaskHistory(["op"])).toBe(0)
+    expect(f.store.getTask(source.id).state).toBe("completed")
+    expect(f.store.pruneTaskHistory([])).toBe(1)
+  })
+
   it.each([false, true])("forgets unconsumed preparation when a fresh dispatch is denied (rewritten=%s)", rewrite => {
     const f = fixture()
     const original = f.store.enqueue({ botId: f.bot.id, requestId: "prepare-again", message: "Build report" })

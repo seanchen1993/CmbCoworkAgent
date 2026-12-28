@@ -436,7 +436,7 @@ describe("M3 Feature 看板", () => {
     expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ projectId: "p", slug, title: features[0].title })]))
     expect(items.find(item => item.slug === slug)).not.toHaveProperty("activeWorkId")
     await expect(runBotFeatureCommand(host, generalTask.id, { action: "read", projectId: "p", slug: features[2].slug }))
-      .resolves.toMatchObject({ projectId: "p", slug: features[2].slug, stageName: "设计" })
+      .resolves.toMatchObject({ projectId: "p", slug: features[2].slug, stage: { name: "设计" } })
     await expect(runBotFeatureCommand(host, main.id, { action: "read", projectId: "other", slug }))
       .rejects.toThrow("无权查看")
     await expect(runBotFeatureCommand(host, generalTask.id, { action: "start", projectId: "p", slug, requestKey: "deny" }))
