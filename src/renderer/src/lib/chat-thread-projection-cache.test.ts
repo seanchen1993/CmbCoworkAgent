@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it } from "vitest"
 import type { Message } from "@/types"
 import { createChatMessageProjector } from "./chat-message-projection"
 import { filterCoordinatorNoiseMessages } from "./message-display-helpers"
+import { matchesToolBatch, recordToolPhase, toolPhaseLabel } from "./live-tool-phases"
+import { areToolRenderInputsForKeyEqual } from "./message-render-stability"
 import { compactToolTailIndex } from "./tool-call-display-state"
 import { publishMessageDiscard } from "./message-discard-events"
 import { getWorkerToolUiKey } from "./worker-tool-result-key"
@@ -370,6 +372,47 @@ describe("chat thread projection cache", () => {
     expect(runtime.projectToolCallDisplayState({ ...input, historyGapIndex: 1, toolTailStart: 1 })).toBe(first)
     expect(runtime.projectToolCallDisplayState({ ...input })).not.toBe(first)
     expect(calls).toBe(2)
+  })
+
+  it("scopes early phases by assistant, occurrence and slot without mutating cached rows", () => {
+    const call = { parentId: "A", callId: "read", slot: 1 }
+    const queued = recordToolPhase(undefined, call, "admitting")
+    const running = recordToolPhase(queued, call, "running")
+    const next = recordToolPhase(running, {
+      parentId: "B", slot: 0, callId: "read", provider_source_id: "A", provider_occurrence: 2
+    }, "resuming")
+    expect(queued.slots.get(1)?.phase).toBe("admitting")
+    expect(running.slots.get(1)?.phase).toBe("running")
+    expect(next.slots.has(1)).toBe(false)
+    expect(matchesToolBatch(queued, message("A", "assistant"))).toBe(true)
+    expect(matchesToolBatch(queued, message("A", "user"))).toBe(false)
+    expect(matchesToolBatch(next, message("A", "assistant"))).toBe(false)
+    const alias = { ...message("alias", "assistant"), provider_source_id: "A", provider_occurrence: 2 }
+    expect(matchesToolBatch(next, alias)).toBe(true)
+    expect(matchesToolBatch(next, { ...alias, worker_provider_identity: true })).toBe(false)
+    const state = { id: "read", status: "queued" as const, updatedAt: new Date() }
+    expect(areToolRenderInputsForKeyEqual("key",
+      { toolCallStates: new Map([["key", { ...state, phase: "admitting" }]]) },
+      { toolCallStates: new Map([["key", { ...state, phase: "resuming" }]]) }
+    )).toBe(false)
+    expect(toolPhaseLabel(state)).toBeUndefined()
+    expect(toolPhaseLabel({ ...state, phase: "declined" })).toBe("已拒绝，正在收尾")
+    expect(toolPhaseLabel({ ...state, phase: "resuming" })).toBe("等待恢复")
+    expect(toolPhaseLabel({ ...state, phase: "running", status: "awaiting_approval" })).toBe("等待确认")
+  })
+
+  it("invalidates tool display on admission and on subsequent phase changes", () => {
+    const runtime = getChatThreadProjectionRuntime("phase-cache")
+    const input = {
+      messages: [message("A", "assistant")], projectionVersion: 1, toolResults: new Map(),
+      toolCallStates: {}, pendingApproval: null, isLoading: true, compute: () => ({})
+    }
+    const old = runtime.projectToolCallDisplayState(input)
+    const observed = { ...input, liveToolPhases: {} }
+    const first = runtime.projectToolCallDisplayState(observed)
+    expect(first).not.toBe(old)
+    expect(runtime.projectToolCallDisplayState(observed)).toBe(first)
+    expect(runtime.projectToolCallDisplayState({ ...observed, liveToolPhases: {} })).not.toBe(first)
   })
 
   it("ignores duplicated and empty IDs in order hints instead of reversing order or erasing boundaries", () => {

@@ -232,7 +232,7 @@ import {
   humanInTheLoopMiddleware,
   tool as lcTool
 } from "langchain"
-import { HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import {
   patchConfig,
   raceWithSignal,
@@ -240,6 +240,8 @@ import {
   type RunnableConfig
 } from "@langchain/core/runnables"
 import { createBotResultReportMiddleware } from "./bot-turn-context"
+import type { ObserveTool, ToolPhase } from "../../shared/tool-phase"
+import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
 import { Command, getCurrentTaskInput, getWriter, isGraphBubbleUp } from "@langchain/langgraph"
 import { z } from "zod"
 
@@ -967,6 +969,38 @@ function getTaskConcurrencyLimiter(queueId: string): AsyncSemaphore {
   return limiter
 }
 
+// The SDK copies tool calls. Bind only an unambiguous call in the requesting batch.
+// Observers must never participate in admission, approval or error handling.
+function toolPhaseReporter(
+  observe: ObserveTool | undefined,
+  messages: readonly BaseMessage[] | undefined,
+  call: { id?: string; name?: string } | undefined,
+  signal?: AbortSignal,
+  checkpointNs?: unknown
+): ((phase: ToolPhase) => void) | undefined {
+  if (!observe || !call?.id || call.name === "task") return
+  try {
+    const parent = messages?.at(-1)
+    if (!parent?.id || !AIMessage.isInstance(parent)) return
+    const calls = parent.tool_calls ?? []
+    const slot = calls.findIndex(item => item.id === call.id)
+    if (slot < 0 || calls[slot].name !== call.name ||
+        calls.some((item, i) => i !== slot && item.id === call.id)) return
+    const send = observe({
+      parentId: parent.id, slot, callId: call.id,
+      ...(typeof checkpointNs === "string" && /^tools:[^|:]+$/.test(checkpointNs)
+        ? { checkpointNs } : {}),
+      ...getMessageProviderTupleFromMetadata(parent.additional_kwargs)
+    })
+    return phase => {
+      if (signal?.aborted) return
+      try { send(phase) } catch { /* Display only. */ }
+    }
+  } catch {
+    return undefined
+  }
+}
+
 function createGradedToolConcurrencyMiddleware(
   queueId: string,
   shellMonitors?: WeakSet<object>,
@@ -974,11 +1008,13 @@ function createGradedToolConcurrencyMiddleware(
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     workflowThreadId = queueId,
+    observeTool,
     localExclusiveTool
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
     workflowThreadId?: string
+    observeTool?: ObserveTool
     /**
      * Internal opt-in for a closed graph with one middleware instance of its own.
      * Only for a trusted, graph-local tool with a fixed dispatch chain. Never
@@ -1020,6 +1056,13 @@ function createGradedToolConcurrencyMiddleware(
       }
       const rejected = duplicate()
       if (rejected) return rejected
+      const report = observeTool && toolPhaseReporter(
+        observeTool, request.state?.messages, toolCall, signal, request.runtime?.configurable?.checkpoint_ns
+      )
+      const invoke = () => {
+        report?.("running")
+        return handler(request)
+      }
       if (
         (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool))) ||
         (userInputWithoutToolLock &&
@@ -1037,24 +1080,26 @@ function createGradedToolConcurrencyMiddleware(
           typeof toolCall.args.action === "string" &&
           BOT_BROWSER_ACTIONS.has(toolCall.args.action))
       ) {
-        return handler(request)
+        return invoke()
       }
       const tier = classifyToolConcurrency(toolCall, request.tool, scope)
       // A task can legitimately wait for long-running children. Only cancellation ends its wait.
       if (tier === "bypass") return taskLimiter.run(async () => handler(request), signal)
       try {
         if (tier === "independent") {
-          return await runDetachedToolWork(async () => handler(request))
+          return await runDetachedToolWork(async () => invoke())
         }
         const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
           toolCall?.name ?? ""
         )
+        report?.("admitting")
         return await runAdmittedTool(
           scope && (tier === "shared" || tier === "local-exclusive") ? scope.gate : lock,
           tier === "shared" ? "read" : "write",
-          async () => duplicate() ?? handler(request),
+          async () => duplicate() ?? invoke(),
           signal,
-          interactive
+          interactive,
+          report
         )
       } catch (error) {
         signal?.throwIfAborted()
@@ -2770,6 +2815,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     // strict cross-platform behavior (the macOS/Linux default).
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
+    observeTool: observeToolPhase,
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     toolHookMiddleware,
@@ -3358,7 +3404,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   const gradedToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
+    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId, observeTool: observeToolPhase }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
@@ -5704,6 +5750,7 @@ export interface CreateAgentRuntimeOptions {
    * own root. Defaults to the runtime's own thread id.
    */
   toolConcurrencyQueueId?: string
+  observeTool?: ObserveTool
   /** Trusted shared-workspace hosts may wait for native choices/handoffs without the file tool lock. */
   userInputWithoutToolLock?: boolean
   /** Trusted Bot tools acquire this same file lock for uploads, after any human-control wait. */
@@ -8266,6 +8313,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     soloTaskTraceManager,
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
+    observeTool: options.observeTool,
     userInputWithoutToolLock: options.userInputWithoutToolLock,
     botBrowserToolsOwnFileLock: options.botBrowserToolsOwnFileLock,
     toolHookMiddleware,

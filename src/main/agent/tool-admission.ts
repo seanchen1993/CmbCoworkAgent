@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import type { ToolPhase } from "../../shared/tool-phase"
 import type { ApprovalRequest } from "../types"
 import { logSlowGrant, type AsyncRWLock } from "./async-lock"
 
@@ -86,6 +87,7 @@ function admission(stage: ToolQueueBusy["stage"], owner?: AbortSignal) {
 type Permit = {
   active: boolean
   pinned?: boolean
+  report?: (phase: ToolPhase) => void
   release?: () => void
   acquire: (stage: "tool" | "resume") => Promise<void>
 }
@@ -122,10 +124,15 @@ export async function runAdmittedTool<T>(
   mode: "read" | "write",
   operation: () => Promise<T>,
   signal?: AbortSignal,
-  interactive = false
+  interactive = false,
+  report?: (phase: ToolPhase) => void
 ): Promise<T> {
   const permit: Permit = {
     active: true,
+    report: report && (phase => {
+      if (!permit.active || signal?.aborted) return
+      try { report(phase) } catch { /* An observer cannot veto or release a permit. */ }
+    }),
     async acquire(stage) {
       const wait = admission(stage, signal)
       try {
@@ -165,24 +172,42 @@ export function retainToolPermitForHumanGate(): void {
   if (permit) permit.pinned = true
 }
 
+function isDeclined(decision: unknown): boolean {
+  return typeof decision === "object" && decision !== null &&
+    "type" in decision && decision.type === "reject"
+}
+
 /** Git dialogs mutate state and saving a draft can outlive its tool invocation. */
 export async function waitForToolApproval<T>(
   req: ApprovalRequest,
   decide: () => Promise<T>
 ): Promise<T> {
   const permit = current.getStore()
-  if (!permit?.active || permit.pinned) return decide()
+  if (!permit?.active) return decide()
   const canYield =
     req.operation === "execute" ||
     req.operation === "write_file" ||
     req.operation === "edit_file" ||
     req.operation === "code_exec" ||
     (req.operation === undefined && req.tool_call?.name === "workflow")
-  if (!canYield) return decide()
+  // Approval brokers may allocate their own call IDs. Attribute the wait to
+  // the actual invoking tool, without changing the broker request or decision.
+  if (permit.pinned || !canYield) {
+    if (!permit.report) return decide()
+    permit.report("awaiting_approval")
+    const value = await decide()
+    permit.report(isDeclined(value) ? "declined" : "running")
+    return value
+  }
   if (!permit.release) throw new Error("Tool approval already pending")
   permit.release()
   permit.release = undefined
+  permit.report?.("awaiting_approval")
   const value = await current.run(undefined, decide)
+  // Even a rejection reacquires the permit for cleanup. It cannot start the command.
+  const declined = permit.report && isDeclined(value)
+  permit.report?.(declined ? "declined" : "resuming")
   await permit.acquire("resume")
+  if (!declined) permit.report?.("running")
   return value
 }

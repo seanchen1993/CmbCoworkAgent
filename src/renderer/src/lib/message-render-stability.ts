@@ -203,6 +203,7 @@ function areToolCallStatesEqual(
   return (
     left.id === right.id &&
     left.status === right.status &&
+    left.phase === right.phase &&
     left.name === right.name &&
     left.command === right.command &&
     left.filePath === right.filePath &&

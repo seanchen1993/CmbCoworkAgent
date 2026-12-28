@@ -153,6 +153,7 @@ import {
   useCompactToolDisplay
 } from "@/lib/compact-tool-preference"
 import { compactGapToolKeys, compactToolTailIndex, findLegacyApprovalUserMessageId, getCompactToolResultStatus } from "@/lib/tool-call-display-state"
+import { matchesToolBatch } from "@/lib/live-tool-phases"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import {
   messageHasVisibleRow,
@@ -2504,6 +2505,7 @@ export function ChatContainer({
     repetitionPause,
     compactTurnOutcomes,
     toolCallStates,
+    liveToolPhases,
     pendingApprovals,
     goalUi,
     pendingApproval,
@@ -4106,6 +4108,7 @@ export function ChatContainer({
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
+      liveToolPhases,
       pendingApproval: presentedApproval,
       compactEnabled,
       isLoading,
@@ -4120,10 +4123,16 @@ export function ChatContainer({
         const orderedToolCalls: Array<{
           key: string
           call: { id: string; name: string; args: Record<string, unknown>; taskParentId?: string | null }
+          phase?: ToolCallState["phase"]
           historicalStatus?: ToolCallStatus
           beforeGap: boolean
         }> = []
 
+        // Never apply live phases to an older occurrence of a reused tool ID.
+        const batch = isLoading && liveToolPhases
+        const parent = batch && toolDerivationMessages.findLast(message =>
+          message.role === "assistant" && Boolean(message.tool_calls?.length))
+        const slots = batch && parent && matchesToolBatch(batch, parent) ? batch.slots : undefined
         const lastOccurrenceKeyByCallId = new Map<string, string>()
         let deliveredFileKeys: Set<string> | undefined
         for (const [messageIndex, message] of toolDerivationMessages.entries()) {
@@ -4143,7 +4152,10 @@ export function ChatContainer({
                 (deliveredFileKeys ??= new Set()).add(key)
               }
             }
+            const observed = message === parent && toolCall.name !== "task"
+              ? slots?.get(index) : undefined
             orderedToolCalls.push({
+              phase: observed?.id === toolCall.id ? observed.phase : undefined,
               key,
               call: toolCall,
               beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
@@ -4172,7 +4184,7 @@ export function ChatContainer({
         const nextStates = new Map<string, ToolCallState>()
         let completedTodoKeys: Set<string> | undefined
 
-        for (const { key, call: toolCall, historicalStatus, beforeGap } of orderedToolCalls) {
+        for (const { key, call: toolCall, historicalStatus, beforeGap, phase } of orderedToolCalls) {
           const baseState =
             lastOccurrenceKeyByCallId.get(toolCall.id) === key &&
             (toolCall.taskParentId === undefined || toolCallStates[toolCall.id]?.taskParentId === toolCall.taskParentId)
@@ -4189,6 +4201,11 @@ export function ChatContainer({
             status = compactStatus ?? (result.is_error ? "failed" : "completed")
           } else if (historicalStatus) {
             status = historicalStatus
+          } else if (phase && !beforeGap && !gapCalls?.has(key)) {
+            status = phase === "awaiting_approval" || approvalKeys.has(key)
+              ? "awaiting_approval"
+              : phase === "running" ? "running" : "queued"
+            activeAssigned = true
           } else if (isTerminalToolCallStatus(baseState?.status) && !(compactEnabled && approvalKeys.has(key))) {
             status = baseState!.status
           } else if (approvalKeys.has(key)) {
@@ -4213,6 +4230,8 @@ export function ChatContainer({
           }
           nextStates.set(key, {
             id: toolCall.id,
+            ...(phase && (status === "running" || status === "queued" || status === "awaiting_approval")
+              ? { phase } : {}),
             status,
             name: toolCall.name || baseState?.name,
             args: mergedArgs,
