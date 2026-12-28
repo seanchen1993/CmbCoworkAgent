@@ -1,6 +1,6 @@
 import { askAboutAttachments, useAttachmentConfirmation } from "./attachment-confirmation"
 import { describe, expect, it, vi } from "vitest"
-import { reviewBotDocumentDelivery, ordinarySubmissionFile, hasPartialThreadText, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
+import { reviewBotDocumentDelivery, ordinarySubmissionFile, hasPartialDirectText, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
@@ -9,13 +9,13 @@ const recipient = [{ botId: "b", scope: text }]
 
 it("reports final text loss with or without a preview, but not a readable original or user selection", () => {
   const file = { filename: "long.txt", filePath: "", size: 500, content: "prefix", mimeType: "text/plain", truncated: true }
-  expect(hasPartialThreadText(file)).toBe(true)
-  expect(hasPartialThreadText({ ...file, fairText: true, draftTextToken: "same-preview" })).toBe(true)
-  expect(hasPartialThreadText({ ...file, truncated: false })).toBe(false)
-  expect(hasPartialThreadText({ ...file, inlineKey: "original" })).toBe(false)
-  expect(hasPartialThreadText({ ...file, draftImageOnly: true })).toBe(false)
-  expect(hasPartialThreadText({ ...file, fileInfoOnly: true })).toBe(false)
-  expect(hasPartialThreadText({ ...file, selection: { entry: "ordinary", text: "none", figures: [] } })).toBe(false)
+  expect(hasPartialDirectText(file)).toBe(true)
+  expect(hasPartialDirectText({ ...file, fairText: true, draftTextToken: "same-preview" })).toBe(true)
+  expect(hasPartialDirectText({ ...file, truncated: false })).toBe(false)
+  expect(hasPartialDirectText({ ...file, inlineKey: "original" })).toBe(false)
+  expect(hasPartialDirectText({ ...file, draftImageOnly: true })).toBe(false)
+  expect(hasPartialDirectText({ ...file, fileInfoOnly: true })).toBe(false)
+  expect(hasPartialDirectText({ ...file, selection: { entry: "ordinary", text: "none", figures: [] } })).toBe(false)
 })
 
 it("freezes the endpoint without altering legacy receipt shapes", async () => {

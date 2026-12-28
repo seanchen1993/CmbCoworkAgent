@@ -319,7 +319,7 @@ import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import { requireAttachmentRouteFingerprint, type AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
 import { AttachmentSendCancelled } from "@/lib/attachment-confirmation"
-import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, hasPartialThreadText, reviewAttachmentChange, presentDraftDelivery, reviewBotDocumentDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, hasPartialDirectText, reviewAttachmentChange, presentDraftDelivery, reviewBotDocumentDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -8336,7 +8336,7 @@ export function ChatContainer({
             latestModelSelection.current !== currentModel ||
             (imageSource !== undefined && liveComposerSource() !== imageSource)) return
       }
-      if (importScope?.kind === "thread" && resolvedAttachments.some(hasPartialThreadText))
+      if (importScope?.kind === "thread" && resolvedAttachments.some(hasPartialDirectText))
         toast.warning("附件正文超出本次发送范围，部分内容无法送达。")
       selectedBotMentions = projectBotMentions(selectedBotMentions, atFileResolution.textEdits, botText)
       rawMessage = submitsSideReferences ? appendBtwReferences(cleanedMessage, sideReferences) : cleanedMessage
@@ -13146,7 +13146,7 @@ export function ChatContainer({
                                 onReselect={id => void handleAttachClick(undefined, id)} />
                               const { file: att, index: idx } = row
                               return <DraftAttachmentCard key={att.attachmentId ?? att.filename + idx}
-                                file={att}
+                                file={att} deferredBatch={hasDeferredDraft}
                                 position={idx + 1}
                                 scope={selectionEntry && fileJobScope ? fileJobScope : undefined}
                                 restoreFocus={() => (botInputRef.current ?? inputRef.current)?.focus()}

@@ -1339,7 +1339,7 @@ function GroupComposer({
             if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={jobs} onReselect={onReselect} />
             const file = row.file
             return <DraftAttachmentCard key={botAttachmentIdentity(file)}
-              file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
+              file={file} deferredBatch={deferred} read={readAttachmentImages} disabled={attaching || draft.sending}
               position={row.index + 1}
               restoreFocus={() => inputRef.current?.focus()}
               scope={jobScope?.entry ? jobScope : undefined}

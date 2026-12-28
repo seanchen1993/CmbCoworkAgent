@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { DraftAttachmentCard } from "../components/chat/AttachmentCard"
-import { skippedDocumentImagesNotice } from "../../../shared/file-attachment"
+import { skippedDocumentImagesNotice, type FileAttachment } from "../../../shared/file-attachment"
 import { AttachmentFigureList } from "../components/chat/AttachmentFigureList"
 import { attachmentDisplayBlock, checkpointDisplayContent, displayControls } from "../../../shared/user-attachment-display"
 import { fileInfoPositions, attachmentLabelRanges, compileAttachmentMessageV2 } from "../../../shared/attachment-message-v2"
@@ -26,14 +26,27 @@ describe("attachment card presentation", () => {
     }
   )
 
-  it("warns about original images only when selected in a deferred slide deck", () => {
-    const render = (figures: number[]) => renderToStaticMarkup(createElement(DraftAttachmentCard, {
+  it("shows actual delivery limits for legacy Bot receipts without treating a shared Bot preview as final", () => {
+    const file = { filename: "old.txt", filePath: "", content: "prefix", mimeType: "text/plain",
+      size: 250000, truncated: true, botInputId: "old" }
+    const render = (change: Partial<FileAttachment>) =>
+      renderToStaticMarkup(createElement(DraftAttachmentCard, { file: { ...file, ...change }, read: vi.fn(), onRemove: vi.fn() }))
+    expect(render({})).toContain("本次只发送正文片段")
+    expect(render({ content: "" })).toContain("本次不含正文")
+    for (const change of [{ fairText: true }, { fileInfoOnly: true }, { truncated: false }, { draftImageOnly: true }] as const)
+      expect(render(change)).not.toContain("本次只发送正文片段")
+  })
+
+  it("keeps original image scope visible for selected and mixed slide decks", () => {
+    const render = (figures: number[], legacy = false) => renderToStaticMarkup(createElement(DraftAttachmentCard, {
+      deferredBatch: true,
       file: { filename: "report.pptx", filePath: "", content: "", mimeType: "application/octet-stream",
-        size: 42, truncated: false, deferredDocument: true, selection: { entry: "ordinary", text: "auto", figures } },
+        size: 42, truncated: false, ...(legacy ? { embeddedImageCount: 2 } : { deferredDocument: true as const }), selection: { entry: "ordinary", text: "auto", figures } },
       read: vi.fn(), onRemove: vi.fn()
     }))
     expect(render([])).not.toContain("裁剪区域")
     expect(render([1])).toContain("裁剪区域")
+    expect(render([], true)).toContain("裁剪区域")
   })
 
   it("separates only recorded labels, keeping adjacent text, duplicates and user examples", () => {

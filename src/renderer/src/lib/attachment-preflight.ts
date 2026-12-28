@@ -28,7 +28,7 @@ export function ordinarySubmissionFile(file: FileAttachment): FileAttachment {
 }
 
 /** Check the final allocation, including legacy threads with no draft preview or reader. */
-export function hasPartialThreadText(file: FileAttachment): boolean {
+export function hasPartialDirectText(file: FileAttachment): boolean {
   return file.truncated && !file.inlineKey && !file.fileInfoOnly && !file.draftImageOnly &&
     (!file.selection || file.selection.text === "auto")
 }
