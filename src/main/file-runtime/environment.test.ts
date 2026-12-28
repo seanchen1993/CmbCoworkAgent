@@ -6,7 +6,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
-import { RuntimeCache, TurnSnapshots, withRuntimeSnapshot } from "./trust"
+import { RuntimeCache, TurnSnapshots, verify, withRuntimeSnapshot } from "./trust"
 import { compatibleRuntime, installedRuntimeIntact } from "../updater/update-chain"
 import { runDirect } from "./direct"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -305,6 +305,31 @@ it("leases separate B and B+C trees across turns, evicts stale generations and d
     await cache.dispose()
   }
 }, 30000)
+
+it("hashes fresh files again before caching a stable fingerprint", async () => {
+  const { stat } = await import("node:fs/promises")
+  const extra = join(root, "extra")
+  const path = join(extra, name)
+  const changed = Number((await stat(path, { bigint: true })).ctimeNs / 1_000_000n)
+  const stamps = new Map<string, string>()
+  const check = () => verify(extra, fixture().c.files, false, "full", stamps)
+  const now = vi.spyOn(Date, "now").mockReturnValue(changed + 5)
+  try {
+    await check()
+    expect(stamps.has(path)).toBe(false)
+    now.mockReturnValue(changed + 2000)
+    await check()
+    expect(stamps.has(path)).toBe(true)
+    now.mockReturnValue(changed)
+    await check()
+    expect(stamps.has(path)).toBe(false)
+    await writeFile(path, "other")
+    await expect(check()).rejects.toThrow("完整性")
+    expect(stamps.has(path)).toBe(false)
+  } finally {
+    now.mockRestore()
+  }
+})
 
 it("rejects modified idle snapshots including equal-size, timestamp-restored content and recovers", async () => {
   const cache = new RuntimeCache()

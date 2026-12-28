@@ -106,13 +106,16 @@ async function parallelFiles(
   for (const item of results) if (item.status === "rejected") throw item.reason
 }
 
-async function fingerprint(path: string) {
+async function fingerprint(path: string, stableBefore: bigint) {
   const stat = await lstat(path, { bigint: true })
   check(stat.isFile() && stat.nlink === 1n)
+  // Two writes within a filesystem clock tick can share ctime even when mtime
+  // is restored. Hash recent or future-dated files again on the next checkout.
+  if (stat.ctimeNs <= 0n || stat.ctimeNs >= stableBefore) return
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.mode, stat.ctimeNs].join("/")
 }
 
-// The direct runner never executes installed files. Validate the source
+// The interpreter only runs from the snapshot. Validate the source
 // inventory, then authenticate the actual private copy before first use.
 export async function verify(
   root: string,
@@ -124,18 +127,18 @@ export async function verify(
 ) {
   const names = await inventory(root, files, base, pack)
   if (mode === "snapshot") return
+  const stableBefore = BigInt(Date.now() - 1000) * 1_000_000n
   await parallelFiles(names, async (name, buffer) => {
     const path = join(root, name)
-    if (stamps) {
-      const stamp = await fingerprint(path)
-      if (stamps.get(path) === stamp) return
-      stamps.set(path, stamp)
-    }
+    const stamp = stamps && await fingerprint(path, stableBefore)
+    if (stamp && stamps?.get(path) === stamp) return
+    stamps?.delete(path)
     const hash = createHash("sha256")
     await chunks(path, buffer, (chunk) => {
       hash.update(chunk)
     })
     check(hash.digest("hex") === files[name])
+    if (stamp) stamps?.set(path, stamp)
   }).catch((error) => {
     throw runtimeFailure("integrity", error, pack)
   })
