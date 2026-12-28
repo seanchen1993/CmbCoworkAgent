@@ -25,6 +25,7 @@ export type DeliveryBudget = {
   textOnly: boolean
   modelId?: string
   routeFingerprint?: string
+  directDocumentsOnly?: boolean
 }
 
 async function publishSelected(
@@ -66,7 +67,7 @@ export async function allocateDeferred(
     throw new Error("无法核对当前模型，请确认模型可用后重新发送。")
   const narrowed = hasNarrowedAttachmentSelection(files)
   if (narrowed) rejectOverlappingSources(files, sources)
-  const tools = !narrowed && documentToolsFor(plan.modelId) !== "none"
+  const tools = !narrowed && !plan.directDocumentsOnly && documentToolsFor(plan.modelId) !== "none"
   if (!tools) keys.clear()
   const staged: FileAttachment[] = []
   const prepared = new Map<string, { file: FileAttachment; count: number }>()

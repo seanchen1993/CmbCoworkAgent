@@ -1199,7 +1199,7 @@ it("allocates live deferred @paths on submit while excluding legacy typed excerp
     if (ts.isVariableDeclaration(node) && node.name.getText(source) === "importScope")
       scope = node.initializer!.getText(source)
     if (ts.isTryStatement(node) && node.tryBlock.getText(source).includes("await window.api.file.allocateDraft("))
-      allocation = node.tryBlock.getText(source)
+      allocation = ts.transpile(node.tryBlock.getText(source), { target: ts.ScriptTarget.ESNext })
     ts.forEachChild(node, visit)
   }
   visit(source)
@@ -1228,8 +1228,9 @@ it("allocates live deferred @paths on submit while excluding legacy typed excerp
     rememberQaImport(lazy, ticket, expected)
     await bind([lazy], [])
     expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [lazy], [ticket])
+    expect(allocateDraft.mock.calls.at(-1)?.[0]).not.toHaveProperty("directDocumentsOnly")
     await bind([lazy], [lazy], () => true)
-    expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining(expected), [lazy], undefined)
+    expect(allocateDraft).toHaveBeenLastCalledWith(expect.objectContaining({ ...expected, directDocumentsOnly: true }), [lazy], undefined)
     await expect(bind([{ ...lazy }], [lazy])).rejects.toThrow("重新添加")
     expect(allocateDraft).toHaveBeenCalledTimes(4)
   } finally {

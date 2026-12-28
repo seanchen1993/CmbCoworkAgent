@@ -567,6 +567,19 @@ describe("file job IPC with native selection and workspace adapters", () => {
       expect(output.filter(file => file.onDemand)).toHaveLength(7)
     })
 
+    it("delivers bounded coordinator text without minting any original-file grants", async () => {
+      plan(96_000)
+      const { file, ticket } = await add("simple.csv", Buffer.from("id,n\na,3"))
+      await expect(call("allocate", local(), [file])).rejects.toThrow("授权")
+      const direct = { ...local(), directDocumentsOnly: true }
+      await expect(call("allocate", direct, [file], [ticket])).rejects.toThrow("授权")
+      const [sent] = await call("allocate", direct, [file]) as FileAttachment[]
+      expect(sent.content).toContain("a,3")
+      expect(sent.onDemand).toBeUndefined()
+      expect(sent.inlineKey).toBeUndefined()
+      expect(sent.deferredRoute).toBe("b".repeat(64))
+    })
+
     it("rejects missing or mismatched grants without parsing a container or leaking partial text", async () => {
       const a = await add("a.ts", Buffer.alloc(16385, 65))
       const b = await add("b.docx", Buffer.from("FAKE-PACKAGE"))

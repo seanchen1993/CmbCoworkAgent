@@ -11,6 +11,8 @@ export type FileJobScope = (
   userTextChars?: number
   /** Used only to locate passages for a tool-less recipient during allocation. */
   documentQuery?: string
+  /** A coordinator can receive bounded text but cannot use original-file tools. */
+  directDocumentsOnly?: true
   fairText?: true
   entry?: "ordinary" | "project" | "feature" | "bot-new" | "bot-private" | "bot-group"
   previewOnly?: true

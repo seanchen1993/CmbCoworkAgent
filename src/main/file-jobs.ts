@@ -458,12 +458,17 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     adapter.assertCurrent()
     const sources = deferred ? questions.validateDeferredDrafts(owner, scope, adapter, files, tickets) : undefined
     if (deferred && !sendDeferred && !direct.length) return files
+    // Only an explicit direct-only submission opts out. Missing or invalid
+    // tickets on an ordinary tool request must still fail closed.
+    if (scope.directDocumentsOnly === true && tickets !== undefined)
+      throw new Error("直接发送正文时不能同时授权读取原件。")
     const keys = questions.allocate(owner, scope, adapter, files, tickets) ?? new Map<string, string>()
     const legacy = (budget: number, preview: boolean) => candidates.allocate(owner,
       candidateDraft(draft, adapter), direct, budget, adapter.seal!, preview, plan.textOnly,
       pendingDocumentPreviews, keys, { threadId: scope.threadId, check: assertImageInputOwner })
     if (sendDeferred && sources) {
-      const result = await allocateDeferred(files, sources, adapter, plan, keys, legacy,
+      const result = await allocateDeferred(files, sources, adapter,
+        { ...plan, directDocumentsOnly: scope.directDocumentsOnly === true }, keys, legacy,
         typeof scope.documentQuery === "string" ? scope.documentQuery.slice(0, 2048) : undefined)
       questions.bind(keys)
       return result

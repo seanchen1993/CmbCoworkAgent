@@ -8312,12 +8312,14 @@ export function ChatContainer({
       if (importScope?.kind === "thread" && resolvedAttachments.some(file => file.draftTextToken || file.fairText)) {
         try {
           assertLiveDeferredImports(resolvedAttachments)
-          const allowReader = canUseReader && (!resolvedAttachments.some(file => file.deferredDocument) ||
-            !await coordinatorBlocksSelection(authoredInput))
+          const coordinator = resolvedAttachments.some(file => file.deferredDocument) &&
+            await coordinatorBlocksSelection(authoredInput)
+          const allowReader = canUseReader && !coordinator
           const tickets = allowReader ? documentTickets(resolvedAttachments, attachments) : []
           resolvedAttachments = await window.api.file.allocateDraft({
             ...importScope, modelId: currentModel, userTextChars: authoredInput.length,
             documentQuery: authoredInput.slice(0, 2048),
+            ...(coordinator ? { directDocumentsOnly: true as const } : {}),
             usedInputTokens: threadContext.getThreadState(threadId).tokenUsage?.inputTokens
           }, resolvedAttachments, tickets.length ? tickets : undefined)
         } catch (cause) {
