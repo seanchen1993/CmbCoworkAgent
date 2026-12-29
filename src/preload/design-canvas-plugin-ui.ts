@@ -1,15 +1,18 @@
 import { contextBridge, ipcRenderer } from "electron"
-import { normalizeCanvasPluginId } from "../shared/design-canvas-plugin"
 
 type PluginMessageListener = (message: unknown) => void
 
 const listeners = new Set<PluginMessageListener>()
-const pluginId = normalizeCanvasPluginId(new URL(location.href).host)
+const pluginId = new URL(location.href).host.trim().toLowerCase()
+const UI_CLOSE_CHANNEL = "canvas-plugin:ui-close"
 const dispatch = (value: unknown) => {
   for (const listener of listeners) listener(value)
 }
 const postPluginMessage = (message: unknown) => {
   ipcRenderer.send("canvas-plugin:ui-message", { pluginId, value: message })
+}
+const receiveUiEvent = (_event: Electron.IpcRendererEvent, value: unknown) => {
+  dispatch(value)
 }
 
 const fetchThroughBroker = async (input: RequestInfo | URL, init?: RequestInit): Promise<{ status: number; headers: Record<string, string>; body: number[] }> => {
@@ -44,11 +47,11 @@ const bridge = {
   },
   close(): void {
     listeners.clear()
+    ipcRenderer.removeListener(`canvas-plugin:ui-event:${pluginId}`, receiveUiEvent)
+    ipcRenderer.send(UI_CLOSE_CHANNEL, { pluginId })
   }
 }
-ipcRenderer.on(`canvas-plugin:ui-event:${pluginId}`, (_event, value: unknown) => {
-  dispatch(value)
-})
+ipcRenderer.on(`canvas-plugin:ui-event:${pluginId}`, receiveUiEvent)
 
 contextBridge.exposeInMainWorld("canvasPluginUi", bridge)
 

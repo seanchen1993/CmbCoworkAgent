@@ -453,8 +453,9 @@ export interface DesignCanvasBridge {
   setPluginModalVisibility?(visible: boolean): void
   emitPluginEvent?(event: unknown): void
   setPluginIncarnation?(incarnation: number): void
-  openPluginView?(pluginId: string, options?: { html?: string; width?: number; height?: number }): Promise<unknown>
+  openPluginView?(pluginId: string, options?: { html?: string; width?: number; height?: number; visible?: boolean }): Promise<unknown>
   closePluginView?(pluginId: string): Promise<unknown>
+  setPluginViewVisibility?(pluginId: string, visible: boolean): Promise<unknown>
   pluginStorageGet?(pluginId: string, key: string): Promise<import("./design-canvas-plugin").CanvasPluginStorageValue | null>
   pluginStorageSet?(pluginId: string, key: string, value: import("./design-canvas-plugin").CanvasPluginStorageValue): Promise<void>
   pluginStorageDelete?(pluginId: string, key: string): Promise<void>

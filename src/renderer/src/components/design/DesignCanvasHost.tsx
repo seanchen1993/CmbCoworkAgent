@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import type {
   CanvasAttachment,
   CanvasAvailabilityStatus,
@@ -14,6 +14,8 @@ import { createCanvasThemeSnapshot } from "@/lib/design-canvas-theme"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { getThemeDefinition } from "@/lib/theme-registry"
 import { VectorPreviewPlayer } from "./VectorPreviewPlayer"
+import { CanvasPluginSurfaceChrome } from "./CanvasPluginSurfaceChrome"
+import type { CanvasPluginViewState } from "../../../../shared/design-canvas-plugin"
 
 function designCanvasBounds(
   rect: Pick<DOMRect, "x" | "y" | "width" | "height">,
@@ -49,6 +51,9 @@ export function DesignCanvasHost({
   onModeChange?: (mode: "editor" | "preview") => void
 }) {
   const element = useRef<HTMLDivElement>(null)
+  const contentRow = useRef<HTMLDivElement>(null)
+  const pluginSlot = useRef<HTMLDivElement>(null)
+  const surfaceHostIdRef = useRef<string | undefined>(undefined)
   const leaseRef = useRef<CanvasAttachment | undefined>(undefined)
   const detachPromiseRef = useRef<Promise<void> | null>(null)
   const [availability, setAvailability] = useState<CanvasAvailabilityStatus | null>(null)
@@ -57,12 +62,87 @@ export function DesignCanvasHost({
   const [recovering, setRecovering] = useState(false)
   const [retry, setRetry] = useState(0)
   const [detached, setDetached] = useState(mode === "editor")
+  const [pluginViews, setPluginViews] = useState<CanvasPluginViewState[]>([])
+  const [surfaceContainerWidth, setSurfaceContainerWidth] = useState(0)
   const preview = useCanvasPreview(sessionId, previewRevision)
   const editorActive = active && mode === "editor"
+  const activePluginView = pluginViews.find((view) => view.active && view.requestedVisible && !view.closed)
+
+  useEffect(() => {
+    const plugins = window.api.designCanvasPlugins
+    if (!plugins) return
+    let canceled = false
+    const hostId = `design-canvas-host-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    surfaceHostIdRef.current = hostId
+    const stopState = plugins.onViewState?.((next) => {
+      if (canceled) return
+      setPluginViews((current) => {
+        if (next.closed) return current.filter((view) => view.pluginId !== next.pluginId)
+        const without = current.filter((view) => view.pluginId !== next.pluginId)
+        return [...without, next]
+      })
+    })
+    const registration = plugins.registerSurfaceHost?.(true, hostId)
+    void registration?.then(() => plugins.listViews?.())
+      .then((views) => { if (!canceled && views) setPluginViews(views) })
+      .catch(() => undefined)
+    return () => {
+      canceled = true
+      stopState?.()
+      void Promise.resolve(plugins.setSurfaceVisibility?.(false, hostId))
+        .then(() => plugins.disposeForCanvas?.(hostId))
+        .then(() => plugins.registerSurfaceHost?.(false, hostId))
+        .catch(() => undefined)
+    }
+  }, [])
+
+  useEffect(() => {
+    const plugins = window.api.designCanvasPlugins
+    if (!plugins) return
+    void Promise.resolve(plugins.setSurfaceVisibility?.(editorActive, surfaceHostIdRef.current)).catch(() => undefined)
+  }, [editorActive])
+
+  useLayoutEffect(() => {
+    const row = contentRow.current
+    if (!row) return
+    const updateWidth = () => setSurfaceContainerWidth(row.getBoundingClientRect().width)
+    const observer = new ResizeObserver(updateWidth)
+    observer.observe(row)
+    updateWidth()
+    return () => observer.disconnect()
+  }, [mode])
+
+  useLayoutEffect(() => {
+    const plugins = window.api.designCanvasPlugins
+    const row = contentRow.current
+    const slot = pluginSlot.current
+    if (!plugins || !row || !slot || !activePluginView || !editorActive || surfaceContainerWidth <= 0) return
+    let frame = 0
+    const syncBounds = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        const rect = slot.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return
+        void Promise.resolve(plugins.setSurfaceBounds?.(activePluginView.pluginId, {
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height
+        }, surfaceHostIdRef.current)).catch(() => undefined)
+      })
+    }
+    const observer = new ResizeObserver(syncBounds)
+    observer.observe(row)
+    observer.observe(slot)
+    syncBounds()
+    return () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+    }
+  }, [activePluginView?.pluginId, activePluginView?.requestedWidth, editorActive, surfaceContainerWidth])
 
   useLayoutEffect(() => {
     window.api.designCanvasPlugins?.setModalVisibility?.(occluded)
-    return () => window.api.designCanvasPlugins?.setModalVisibility?.(false)
   }, [occluded])
 
   const enterPreview = async () => {
@@ -124,7 +204,7 @@ export function DesignCanvasHost({
     const read = () => designCanvasBounds(target.getBoundingClientRect(), 1)
     const sync = () => {
       if (canceled) return
-      const next = isDesignCanvasOccluded(target.getBoundingClientRect())
+      const next = isDesignCanvasOccluded(contentRow.current?.getBoundingClientRect() ?? target.getBoundingClientRect())
       if (blocked !== next) { blocked = next; setOccluded(next) }
       const bounds = read()
       const visible =
@@ -266,21 +346,43 @@ export function DesignCanvasHost({
     <div style={{ display: "flex", flex: 1, flexDirection: "column", minWidth: 0, minHeight: 0 }}>
       {onModeChange && <div className="design-vector-editor-toolbar"><button type="button" onClick={() => void enterPreview()}>预览</button></div>}
       {showBanner && <div className="design-chrome-canvas-banner" role="status">{message}</div>}
-      <div ref={element} data-testid="design-canvas-host" data-occluded={occluded}
-        className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden design-chrome-canvas-preview"
-        style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-        {preview && (
-          <img className="absolute inset-0 h-full w-full object-contain" src={preview} alt="画布预览" />
-        )}
-        {status && (!ready || occluded || recovering) && (
-          <div className="design-chrome-canvas-status" role="status">
-            {status}
-            {availability?.status === "unavailable" && (
-              <button type="button" className="design-chrome-control"
-                onClick={() => setRetry((value) => value + 1)}>
-                重试
-              </button>
+      <div ref={contentRow} className="flex min-h-0 min-w-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div ref={element} data-testid="design-canvas-host" data-occluded={occluded}
+            className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden design-chrome-canvas-preview"
+            style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+            {preview && (
+              <img className="absolute inset-0 h-full w-full object-contain" src={preview} alt="画布预览" />
             )}
+            {status && (!ready || occluded || recovering) && (
+              <div className="design-chrome-canvas-status" role="status">
+                {status}
+                {availability?.status === "unavailable" && (
+                  <button type="button" className="design-chrome-control"
+                    onClick={() => setRetry((value) => value + 1)}>
+                    重试
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+        {editorActive && activePluginView && (
+          <div
+            className="flex min-h-0 min-w-0 flex-col border-l bg-background"
+            style={{
+              width: (() => {
+                const containerWidth = surfaceContainerWidth
+                const minWidth = 280
+                if (containerWidth <= 0) return Math.max(minWidth, activePluginView.requestedWidth ?? 360)
+                const maxWidth = Math.min(720, Math.floor(containerWidth * 0.65), Math.max(200, containerWidth - 320))
+                return Math.min(Math.max(minWidth, activePluginView.requestedWidth ?? 360), Math.max(minWidth, maxWidth || minWidth))
+              })(),
+              flex: "0 0 auto"
+            }}
+          >
+            <CanvasPluginSurfaceChrome pluginId={activePluginView.pluginId} name={activePluginView.name} />
+            <div ref={pluginSlot} className="flex min-h-0 flex-1" data-canvas-plugin-surface-slot="true" />
           </div>
         )}
       </div>

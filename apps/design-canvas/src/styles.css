@@ -883,10 +883,3 @@ body,
 .slice-tool button, .vector-edit-panel button, .vector-edit-panel select { border: 1px solid var(--design-ui-border); border-radius: 4px; background: var(--design-ui-elevated); color: var(--design-ui-text); padding: 4px 6px; }
 .vector-edit-panel .drawer-actions { margin-top: 6px; }
 .vector-region-list { margin-top: 7px; border-top: 1px solid var(--design-ui-border); padding-top: 5px; }
-
-.canvas-plugin-panel-slot {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 20;
-}

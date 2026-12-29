@@ -20,6 +20,14 @@ const profile = join(temp, "profile")
 const out = resolve(root, "out")
 let electron: ElectronApplication | undefined
 
+type PluginMessage = { type?: string; count?: number; id?: string }
+type SceneNode = { pluginData?: Array<{ pluginId?: string; key?: string; value?: string }> }
+type SceneJson = { graph: { nodes: { entries: Array<[string, SceneNode]> } } }
+
+function hasPluginData(node: SceneNode): boolean {
+  return Boolean(node.pluginData?.some((item) => item.pluginId === "pixso-demo-1001" && item.key === "e2e"))
+}
+
 const pluginMain = `pixso.showUI(__html__)
 pixso.ui.onmessage = (message) => {
   if (message?.type === "infinite") while (true) {}
@@ -143,30 +151,34 @@ try {
   assert.equal(ui.send, 0)
 
   for (let index = 0; index < 100; index++) {
-    const messages = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.executeJavaScript("window.__pluginMessages"))
-    if (Array.isArray(messages) && messages.some((item: any) => item?.type === "created" && item?.count === 1)) break
+    const messages = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.executeJavaScript("window.__pluginMessages")) as unknown
+    if (Array.isArray(messages) && messages.some((item: unknown) => {
+      if (!item || typeof item !== "object") return false
+      const message = item as PluginMessage
+      return message.type === "created" && message.count === 1
+    })) break
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  const pluginMessages = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.executeJavaScript("window.__pluginMessages")) as Array<{ type?: string; count?: number; id?: string }>
+  const pluginMessages = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.executeJavaScript("window.__pluginMessages")) as PluginMessage[]
   assert.ok(pluginMessages.some((item) => item.type === "created" && item.count === 1 && item.id))
 
-  const scene = async () => await electron!.evaluate(async () => globalThis.canvasPluginFixture.host.command({ type: "export_scene_json" })) as { json: string }
+  const scene = async (): Promise<{ json: string }> => await electron!.evaluate(async () => globalThis.canvasPluginFixture.host.command({ type: "export_scene_json" })) as { json: string }
   for (let index = 0; index < 100; index++) {
-    const current = JSON.parse((await scene()).json) as { graph: { nodes: { entries: Array<[string, { pluginData?: unknown[] }]> } } }
-    if (current.graph.nodes.entries.some(([, node]) => node.pluginData?.some((item: any) => item.pluginId === "pixso-demo-1001" && item.key === "e2e"))) break
+    const current = JSON.parse((await scene()).json) as SceneJson
+    if (current.graph.nodes.entries.some(([, node]) => hasPluginData(node))) break
     await new Promise((resolve) => setTimeout(resolve, 100))
   }
-  const persisted = JSON.parse((await scene()).json) as { graph: { nodes: { entries: Array<[string, { pluginData?: Array<{ pluginId: string; key: string; value: string }> }]> } } }
+  const persisted = JSON.parse((await scene()).json) as SceneJson
   const pluginNode = persisted.graph.nodes.entries.find(([, node]) => node.pluginData?.some((item) => item.pluginId === "pixso-demo-1001" && item.key === "e2e"))
   assert.ok(pluginNode)
   assert.ok(pluginNode![1].pluginData?.some((item) => item.key === "__cmb_plugin_relaunch__"))
 
   await electron.evaluate(async () => globalThis.canvasPluginFixture.host.command({ type: "undo" }))
-  const afterUndo = JSON.parse((await scene()).json) as { graph: { nodes: { entries: Array<[string, { pluginData?: unknown[] }]> } } }
-  assert.equal(afterUndo.graph.nodes.entries.some(([, node]) => node.pluginData?.some((item: any) => item.pluginId === "pixso-demo-1001" && item.key === "e2e")), false)
+  const afterUndo = JSON.parse((await scene()).json) as SceneJson
+  assert.equal(afterUndo.graph.nodes.entries.some(([, node]) => hasPluginData(node)), false)
   await electron.evaluate(async () => globalThis.canvasPluginFixture.host.command({ type: "redo" }))
-  const afterRedo = JSON.parse((await scene()).json) as { graph: { nodes: { entries: Array<[string, { pluginData?: unknown[] }]> } } }
-  assert.equal(afterRedo.graph.nodes.entries.some(([, node]) => node.pluginData?.some((item: any) => item.pluginId === "pixso-demo-1001" && item.key === "e2e")), true)
+  const afterRedo = JSON.parse((await scene()).json) as SceneJson
+  assert.equal(afterRedo.graph.nodes.entries.some(([, node]) => hasPluginData(node)), true)
 
   const figBytes = await electron.evaluate(async () => await globalThis.canvasPluginFixture.host.command({ type: "export_fig" })) as { bytes: Uint8Array }
   assert.ok(figBytes.bytes.byteLength > 0)
@@ -197,6 +209,42 @@ try {
   await electron.evaluate(() => globalThis.canvasPluginFixture.window.webContents.executeJavaScript("window.fixtureModal(false)"))
   const shown = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.getVisible())
   assert.equal(shown, true)
+
+  const bounded = await electron.evaluate(() => {
+    const canvas = globalThis.canvasPluginFixture.host.bounds
+    const view = globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")
+    return { canvas, view: view?.getBounds() }
+  })
+  assert.ok(bounded.canvas && bounded.view)
+  assert.ok(bounded.view!.x >= bounded.canvas!.x)
+  assert.ok(bounded.view!.y >= bounded.canvas!.y)
+  assert.ok(bounded.view!.x + bounded.view!.width <= bounded.canvas!.x + bounded.canvas!.width)
+  assert.ok(bounded.view!.y + bounded.view!.height <= bounded.canvas!.y + bounded.canvas!.height)
+
+  const urlBeforeResize = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.getURL())
+  await electron.evaluate(async () => globalThis.canvasPluginFixture.window.webContents.executeJavaScript("window.fixtureInvoke('canvas-plugin:open-view', { id: 'pixso-demo-1001', width: 480, height: 600 })"))
+  const urlAfterResize = await electron.evaluate(() => globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")?.webContents.getURL())
+  assert.equal(urlAfterResize, urlBeforeResize)
+
+  await electron.evaluate(async () => globalThis.canvasPluginFixture.window.webContents.executeJavaScript("window.fixtureInvoke('canvas-plugin:close-view', 'pixso-demo-1001')"))
+  for (let index = 0; index < 100; index++) {
+    if (!await electron!.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")))) break
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(await electron.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001"))), false)
+  await electron.evaluate(async () => globalThis.canvasPluginFixture.window.webContents.executeJavaScript(`window.fixtureInvoke("canvas-plugin:open-view", { id: "pixso-demo-1001", width: 360, height: 760 })`))
+  for (let index = 0; index < 100; index++) {
+    if (await electron.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")))) break
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(await electron.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001"))), true)
+
+  await electron.evaluate(async () => globalThis.canvasPluginFixture.host.detach())
+  for (let index = 0; index < 100; index++) {
+    if (!await electron!.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001")))) break
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(await electron.evaluate(() => Boolean(globalThis.canvasPluginFixture.protocol.getView("pixso-demo-1001"))), false)
 
   const devDir = join(temp, "dev-plugin")
   await electron.evaluate((_electron, dir) => {
