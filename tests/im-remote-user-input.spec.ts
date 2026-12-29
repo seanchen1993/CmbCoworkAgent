@@ -311,20 +311,25 @@ async function testPromptAndSingleUseOptionAnswer(): Promise<void> {
     assert.equal(context.cardInteractions.list().length, 1)
     assert.equal(context.sendPendingCount(), 0, "nothing was queued to drain")
     const card = context.cardJson()
-    const components: Array<{ type: string; list?: Array<{ content: string }> }> = JSON.parse(card)
+    const components: Array<{
+      type: string
+      inputControlArray?: Array<{ title: string; optionArray?: Array<{ text: string; value: string }> }>
+    }> = JSON.parse(card)
     const formIndex = components.findIndex((component) => component.type === "interactive")
-    assert.ok(formIndex > 0, "the standard robot sends an answer form below the question")
-    const bodyIndex = components.slice(0, formIndex).findIndex(
-      (component) => component.type === "content" && component.list?.[0]?.content === "导出格式用哪种？"
-    )
-    assert.ok(bodyIndex > 0, "the question title precedes the body")
-    assert.deepEqual(components[bodyIndex - 1].list, [{ type: [1], content: "问题一：格式" }])
-    // The client renders the list as adjacent rich-text spans, with no implicit line break.
-    assert.deepEqual(components[bodyIndex].list?.map((span) => span.content).join("").split("\n"), [
+    assert.ok(formIndex > 0)
+    assert.doesNotMatch(JSON.stringify(components.slice(0, formIndex)), /问题一|导出格式用哪种|CSV/)
+    const selector = components[formIndex].inputControlArray?.[0]
+    assert.deepEqual(selector?.title.split("\n"), [
+      "问题一：格式",
       "导出格式用哪种？",
       "1. CSV (Recommended)（兼容性最好。）",
       "2. Excel（保留表格格式。）",
       "3. JSON（便于程序读取。）"
+    ])
+    assert.deepEqual(selector?.optionArray, [
+      { text: "1. CSV (Recommended)", value: "0" },
+      { text: "2. Excel", value: "1" },
+      { text: "3. JSON", value: "2" }
     ])
     assert(!card.includes("A1B2C3"), card)
 

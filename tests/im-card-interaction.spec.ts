@@ -451,15 +451,14 @@ function testTheQuestionFormMirrorsTheTextEscapeHatch(): void {
         key: "q0",
         header: "分支",
         question: "合到哪个分支？",
-        options: [{ label: "main" }, { label: "release" }]
+        options: [{ label: "main" }, { label: "release" }],
+        answered: true
       },
       {
         key: "q1",
         header: "范围",
         question: "只改前端吗？",
-        options: [{ label: "是" }, { label: "否" }],
-        answered: true,
-        answeredLabel: "是"
+        options: [{ label: "是" }, { label: "否" }]
       }
     ],
     tag: "b".repeat(32),
@@ -471,8 +470,9 @@ function testTheQuestionFormMirrorsTheTextEscapeHatch(): void {
   const keys = controls.map((control) => control.feedbackKey)
   // Every text question accepts `其他 <回答>`, so a form without a free-text
   // control would be strictly weaker than the short code it replaces.
-  assert.deepEqual(keys, ["q0", `q0${QUESTION_OTHER_SUFFIX}`])
-  assert.ok(!keys.includes("q1"), "a question already answered by short code is not offered again")
+  assert.deepEqual(keys, ["q1", `q1${QUESTION_OTHER_SUFFIX}`])
+  assert.equal(controls[0].title, "问题二：范围\n只改前端吗？")
+  assert.doesNotMatch(JSON.stringify(content), /问题一|合到哪个分支|release/)
   console.log("PASS testTheQuestionFormMirrorsTheTextEscapeHatch")
 }
 
@@ -576,9 +576,7 @@ function testEveryKvRowIsShapedTheWayTheClientParses(): void {
             question: "问题？",
             options: [{ label: "甲" }, { label: "乙" }]
           },
-          // A header that already ends in a colon must not collect a second —
-          // these come from model output, not from a fixed vocabulary.
-          { key: "q1", header: "已答：", question: "问题？", options: [], answered: true }
+          { key: "q1", header: "已答", question: "问题？", options: [], answered: true }
         ]
       })
     ],
@@ -586,7 +584,8 @@ function testEveryKvRowIsShapedTheWayTheClientParses(): void {
       "answered",
       buildAnsweredCard({
         targetLabel: "会话：你好",
-        answers: [{ header: "标题", answer: "甲" }],
+        // A header that already ends in a colon must not collect a second.
+        answers: [{ header: "标题：", answer: "甲" }],
         outcome: "已回答"
       })
     ],
@@ -701,7 +700,6 @@ function testEveryPendingCardPointsAtTextModeAboveItsBody(): void {
         tag: "tag",
         questions: [
           { key: "q0", header: "标题", question: "问题？", options: [{ label: "甲" }] },
-          // Answered rows are body too; the pointer stays above them.
           { key: "q1", header: "已答", question: "问题？", options: [], answered: true }
         ]
       })

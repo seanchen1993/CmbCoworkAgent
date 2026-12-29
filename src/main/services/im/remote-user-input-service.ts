@@ -825,28 +825,14 @@ export class ImRemoteUserInputService {
   }
 
   private cardQuestions(session: RemoteUserInputSession): QuestionCardQuestion[] {
-    return session.request.questions.map((question, index) => {
-      const recorded = session.answers[question.id]
-      return {
-        key: ImRemoteUserInputService.questionKey(index),
-        header: question.header,
-        question: question.question,
-        allowMultiple: question.allowMultiple,
-        options: question.options.map((option) => ({
-          label: option.label,
-          description: option.description
-        })),
-        answered: index < session.questionIndex,
-        answeredLabel:
-          recorded?.type === "option"
-            ? recorded.label
-            : recorded?.type === "options"
-              ? recorded.options.map((option) => option.label).join("、")
-            : recorded?.type === "other"
-              ? recorded.text
-              : undefined
-      }
-    })
+    return session.request.questions.map((question, index) => ({
+      key: ImRemoteUserInputService.questionKey(index),
+      header: question.header,
+      question: question.question,
+      allowMultiple: question.allowMultiple,
+      options: question.options,
+      answered: index < session.questionIndex
+    }))
   }
 
   /** True only when the platform accepted the card; see the caller. */

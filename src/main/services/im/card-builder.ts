@@ -227,9 +227,8 @@ export interface QuestionCardQuestion {
   question: string
   options: ReadonlyArray<{ label: string; description?: string }>
   allowMultiple?: boolean
-  /** True once answered by short code — rendered read-only, never resubmitted. */
+  /** Answers already recorded by short code are only shown on the completed card. */
   answered?: boolean
-  answeredLabel?: string
 }
 
 export interface QuestionCardInput {
@@ -297,47 +296,21 @@ function questionCard(input: { targetLabel: string; mentionLabel?: string }, sta
 }
 
 export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
-  // Number before filtering: answering question 1 by text must not renumber
-  // question 2 or change the feedback key that identifies its answer.
-  const numbered = input.questions.map((question, index) => ({
-    question,
-    title: questionTitle(question.header, index)
-  }))
-  const unanswered = numbered.filter(({ question }) => !question.answered)
   const components: CardComponent[] = [textModeHintComponent(input.group)]
-
-  const answered = numbered.filter(({ question }) => question.answered)
-  if (answered.length > 0) {
-    components.push(
-      kvComponent(
-        answered.map(({ question, title }) => ({
-          title,
-          value: question.answeredLabel ?? "已回答"
-        }))
-      )
-    )
-  }
-
   const controls: CardComponent[] = []
-  for (const { question, title } of unanswered) {
-    // Native form controls have no body-text slot. Keep questions in supported
-    // content components, with matching numbered labels on the single form.
-    // Do not hide the only copy in promptText, which is replaced on selection.
-    components.push(
-      { type: "content", model: 0, list: [{ type: [1], content: title }] },
-      {
-        type: "content",
-        model: 0,
-        // The client concatenates these rich-text spans. Start each numbered option on a new line.
-        list: [
-          { content: question.question },
-          ...question.options.flatMap((option, index) => [
-            { type: [1], content: `\n${index + 1}. ` },
-            { content: option.description ? `${option.label}（${option.description}）` : option.label }
-          ])
-        ]
-      }
-    )
+  for (const [index, question] of input.questions.entries()) {
+    // Keep the original ordinal and feedback key after a partial text reply.
+    if (question.answered) continue
+    // Zhaohu clips long dropdown entries. Keep descriptions with the question
+    // and use the same numbered labels for the compact selector.
+    const labels = question.options.map((option, i) => `${i + 1}. ${option.label}`)
+    const lines = [questionTitle(question.header, index), question.question]
+    if (question.allowMultiple || question.options.some((option) => option.description)) {
+      question.options.forEach(({ description }, i) => {
+        lines.push(description ? `${labels[i]}（${description}）` : labels[i])
+      })
+    }
+    const title = lines.join("\n")
     // The gateway contract defines string feedback, but not native multi-selector
     // encoding. Use the supported text input with an explicit numbered format.
     controls.push(
@@ -360,10 +333,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
             required: false,
             selectModel: LIST_SELECT_CUSTOM_OPTIONS,
             isMultiple: false,
-            optionArray: question.options.map((option, index) => ({
-              text: `${index + 1}. ${option.label}`,
-              value: String(index)
-            }))
+            optionArray: labels.map((text, i) => ({ text, value: String(i) }))
           }
     )
     // The client caps this box at 1000 characters, where the typed
@@ -371,7 +341,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
     // belongs in a message, and the short code under the card still takes it.
     controls.push({
       subType: "inputBox",
-      title: `${title} · 其他`,
+      title: "其他",
       promptText: "以上选项都不合适时填写",
       feedbackKey: `${question.key}${QUESTION_OTHER_SUFFIX}`,
       required: false,

@@ -35,7 +35,7 @@ async function pending(multiple: boolean, group = false, resultConfirmation = fa
     getSettings: () => ({ enabled: true }) as never,
     getThread: () => null,
     createCode: () => "AABB01",
-    cards: { publish, interactions: { findByRequestRef: () => null }, resolveDetached() {} } as never,
+    cards: { publish, interactions: { findByRequestRef: () => null }, resolveDetached: vi.fn() } as never,
     events: { enqueueProactiveReplies: async (replies) => { notices.push(JSON.stringify(replies)); return [] }, markOutboxFailed: async () => {} } as never,
     submitResponse: (response, options) => {
       const accepted = submitUserInputResponse(response, options)
@@ -145,41 +145,45 @@ it.each([false, true])("preserves single choice, free text and desktop completio
   expect(await desktop.answer("1")).toContain("不存在")
 })
 
-it("shows every full option under its question before the group form, with matching selector numbers", () => {
+it("groups each question and its full choices with the answer field in one group form", () => {
   const headings = [
     "问题一", "问题二", "问题三", "问题四", "问题五",
     "问题六", "问题七", "问题八", "问题九", "问题十"
   ]
   const questions = headings.map((_, index) => ({
-    key: `q${index}`, header: `口径 ${index + 1}`, question: `第 ${index + 1} 题采用哪种口径？`,
+    key: `q${index}`, header: `口径 ${index + 1}`,
+    question: `第 ${index + 1} 题采用哪种口径？\n${"请按实际情况选择。".repeat(12)}`,
     allowMultiple: index === 5,
     options: [{ label: "周期可含未来日期", description: "按日历周期统计，结束日期可以在当前日期之后".repeat(3) }, { label: "仅统计已发生数据" }]
   }))
   const card = buildQuestionCard({ group: true, targetLabel: "群任务", questions, tag: "test" })
+  expect(card.map((component) => component.type)).toEqual(["title", "status", "kv", "content", "interactive"])
   expect(card[3].list).toEqual([{ content: "显示不全？在本群 @机器人 发送 /文字模式 开" }])
   const form = card.at(-1)!
-  expect(form.type).toBe("interactive")
   const controls = form.inputControlArray as Record<string, unknown>[]
+  expect(controls).toHaveLength(questions.length * 2)
   for (const [index, question] of questions.entries()) {
-    const title = `${headings[index]}：${question.header}`
-    expect(card[4 + 2 * index].list).toEqual([{ type: [1], content: title }])
-    expect(card[5 + 2 * index].list).toEqual([
-      { content: question.question },
-      { type: [1], content: "\n1. " },
-      { content: `周期可含未来日期（${question.options[0].description}）` },
-      { type: [1], content: "\n2. " },
-      { content: "仅统计已发生数据" }
-    ])
+    const title = `${headings[index]}：${question.header}\n${question.question}`
+    const first = `1. 周期可含未来日期（${question.options[0].description}）`
+    const second = "2. 仅统计已发生数据"
     const control = controls[index * 2]
-    expect(control).toMatchObject({ title, feedbackKey: question.key })
+    expect(control.feedbackKey).toBe(question.key)
+    expect(control.title).toBe([title, first, second].join("\n"))
     expect(controls[index * 2 + 1]).toMatchObject({
-      title: `${title} · 其他`,
+      title: "其他",
       feedbackKey: `${question.key}__other`
     })
-    if (question.allowMultiple) expect(control).toMatchObject({ subType: "inputBox", promptText: expect.stringContaining("多个编号") })
-    else expect(control).toMatchObject({ subType: "listSelector", isMultiple: false, optionArray: [
-      { text: "1. 周期可含未来日期", value: "0" }, { text: "2. 仅统计已发生数据", value: "1" }
-    ] })
+    if (question.allowMultiple) {
+      expect(control).toMatchObject({
+        subType: "inputBox",
+        promptText: expect.stringContaining("多个编号")
+      })
+    } else {
+      expect(control).toMatchObject({
+        subType: "listSelector", isMultiple: false,
+        optionArray: [{ text: "1. 周期可含未来日期", value: "0" }, { text: second, value: "1" }]
+      })
+    }
   }
 })
 
@@ -199,7 +203,7 @@ it("C01 assigns separate short codes to two Bot works in the same project group"
     getSettings: () => ({ enabled: true }) as never,
     getThread: () => null,
     createCode: () => codes.shift()!,
-    cards: { publish: async () => null, interactions: { findByRequestRef: () => null }, resolveDetached() {} } as never,
+    cards: { publish: async () => null, interactions: { findByRequestRef: () => null }, resolveDetached: vi.fn() } as never,
     events: { enqueueProactiveReplies: async (replies) => {
       notices.push(replies[0].message.content)
       return []
@@ -290,7 +294,7 @@ it("recognizes a question already posted automatically and keeps private or send
 
 it("retries an unconfirmed group text with the same delivery and short code", async () => {
   const threadId = "manual-text"
-  const sendText = vi.fn(async (_id: string, _delivery: string, _text: string) => false)
+  const sendText = vi.fn<(id: string, delivery: string, text: string) => Promise<boolean>>().mockResolvedValue(false)
   const publish = vi.fn()
   const service = new ImRemoteUserInputService({
     getSettings: () => ({ enabled: true }) as never, getThread: () => null, warn: vi.fn(),
