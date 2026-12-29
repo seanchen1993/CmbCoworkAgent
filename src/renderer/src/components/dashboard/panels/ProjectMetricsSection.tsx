@@ -705,6 +705,7 @@ function ProjectRow({ item }: { item: ProjectMetricProjectItem }): React.JSX.Ele
         <div className="mt-0.5 text-[10px] text-muted-foreground">{item.groupName || "—"}</div>
       </td>
       <ProjectFeatureCell features={item.features} />
+      <td className="whitespace-nowrap px-3 py-2">{item.pm || "—"}</td>
       <td className="px-3 py-2 text-right tabular-nums">{formatMetric(item.devWorkHours)} 小时</td>
       <td className="px-3 py-2 text-right">
         <ProjectDateMetric
@@ -975,6 +976,10 @@ export function ProjectMetricsSection({
   }, [emptyRange, filters, listOptions, refreshKey, retry])
 
   const totalPages = Math.max(1, Math.ceil((projects?.total ?? 0) / pageSize))
+  const changeFeatureTypes = (types: string[]): void => {
+    setFeatureTypes(types)
+    setPage(1)
+  }
   const clearSample = (): void => {
     setActiveSample(null)
     setDevelopmentMode("all")
@@ -1161,10 +1166,7 @@ export function ProjectMetricsSection({
         <FeatureTypeFilter
           options={summary?.featureTypeOptions ?? []}
           value={featureTypes}
-          onChange={(types) => {
-            setFeatureTypes(types)
-            setPage(1)
-          }}
+          onChange={changeFeatureTypes}
         />
         <Input
           type="number"
@@ -1229,6 +1231,11 @@ export function ProjectMetricsSection({
               )}
               导出 Excel
             </Button>
+            <FeatureTypeFilter
+              options={summary?.featureTypeOptions ?? []}
+              value={featureTypes}
+              onChange={changeFeatureTypes}
+            />
             <Select
               value={developmentMode}
               onValueChange={(value: ProjectMetricDevelopmentFilter) => {
@@ -1314,12 +1321,13 @@ export function ProjectMetricsSection({
         ) : null}
 
         <div className="mt-3 overflow-x-auto rounded-md border border-border">
-          <table className="w-full min-w-[2410px] table-fixed text-xs">
+          <table className="w-full min-w-[2550px] table-fixed text-xs">
             <colgroup>
               <col className="w-[250px]" />
               <col className="w-[190px]" />
               <col className="w-[190px]" />
               <col className="w-[240px]" />
+              <col className="w-[140px]" />
               <col className="w-[120px]" />
               <col className="w-[180px]" />
               <col className="w-[180px]" />
@@ -1340,6 +1348,9 @@ export function ProjectMetricsSection({
                 <th className="px-3 py-2 font-medium">开发方式</th>
                 <th className="px-3 py-2 font-medium">部门</th>
                 <th className="px-3 py-2 text-left font-medium">关联特性编号及名称</th>
+                <th scope="col" className="whitespace-nowrap px-3 py-2 text-left font-medium">
+                  项目经理
+                </th>
                 <th className="px-3 py-2 text-right font-medium">开发报工工时</th>
                 <th className="px-3 py-2 text-right font-medium">收到特性到开发完成耗时</th>
                 <th className="px-3 py-2 text-right font-medium">收到特性到立项完成耗时</th>
@@ -1397,14 +1408,14 @@ export function ProjectMetricsSection({
             <tbody>
               {projectsLoading && !projects ? (
                 <tr>
-                  <td colSpan={17} className="h-28 text-center text-muted-foreground">
+                  <td colSpan={18} className="h-28 text-center text-muted-foreground">
                     <Loader2 className="mr-2 inline size-4 animate-spin" />
                     正在加载项目明细
                   </td>
                 </tr>
               ) : (projects?.items.length ?? 0) === 0 ? (
                 <tr>
-                  <td colSpan={17} className="h-28 text-center text-muted-foreground">
+                  <td colSpan={18} className="h-28 text-center text-muted-foreground">
                     暂无符合条件的项目
                   </td>
                 </tr>
