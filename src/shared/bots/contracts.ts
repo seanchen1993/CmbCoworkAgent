@@ -182,6 +182,7 @@ export function botTaskAcceptsUserInput(task: Pick<BotTask, "origin" | "workId">
   return (
     task.origin.kind === "user" ||
     task.origin.kind === "introduction" ||
+    (task.origin.kind === "bot" && task.origin.expectsReply && !!task.origin.collaborationExecution && !!task.workId) ||
     (task.origin.kind === "work" && Boolean(task.workId))
   )
 }
@@ -263,6 +264,13 @@ export type BotTaskOrigin = {
   /** Host-only lineage for telemetry. Never a delivery or authorization grant. */
   traceChannel?: import("./telemetry").BotTraceAttribution["botChannel"]
   traceSourceTaskId?: string
+  /** Local collaboration promoted to an executor. The original sender and return route stay on the task. */
+  collaborationExecution?: {
+    parentThreadId: string
+    title: string
+    goal: string
+    corrections?: { kind: "group" | "bot"; message: string }[]
+  }
 } & (
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
@@ -436,6 +444,14 @@ export function botTaskGroupId(task: Pick<BotTask, "origin">): string | undefine
     task.origin.kind === "bot"
     ? task.origin.groupId
     : undefined
+}
+
+/** App rooms have no private Work audience. Each promoted request keeps its own room-scoped thread. */
+export function botGroupTaskThread(task: Pick<BotTask, "id" | "botId" | "origin">): string | undefined {
+  const groupId = botTaskGroupId(task)
+  if (!groupId) return
+  const member = `group-${groupId}-${task.botId}`
+  return task.origin.collaborationExecution ? `${member}-work-${task.id}` : member
 }
 
 /** A member's group browser has separate pages while files stay in the group workspace. */

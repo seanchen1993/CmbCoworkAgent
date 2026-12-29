@@ -9946,6 +9946,7 @@ export function registerAgentHandlers(
                 ? [runExecutionContext.extraSystemPrompt, botPreparedSystemPrompt].filter(Boolean).join("\n\n")
                 : runExecutionContext.extraSystemPrompt,
               botCommunication: runExecutionContext.source === "bot" && runExecutionContext.botCommunication,
+              botCollaboration: botTurnContext?.event === "collaboration",
               botTaskExecution: botTurnContext?.event === "task_execution",
               botResultReport: botTurnContext?.event === "task_result",
               botResultReview: botTurnContext?.event === "task_result_review",

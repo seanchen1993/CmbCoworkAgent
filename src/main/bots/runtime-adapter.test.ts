@@ -321,6 +321,7 @@ vi.mock("../mcp/capability-service", () => ({ getGlobalMcpCapabilityService: () 
 vi.mock("./mcp-scope", () => ({ createBotMcpScope: () => fixture.scope }))
 vi.mock("../services/notify", () => ({ notifyIfBackground: fixture.notify }))
 vi.mock("./tools", async (importOriginal) => ({
+  createCollaborationExecutionTool: (await importOriginal<typeof import("./tools")>()).createCollaborationExecutionTool,
   createBotReactionTools: (await importOriginal<typeof import("./tools")>()).createBotReactionTools,
   createBotProfileTools: fixture.profileTools,
   createBotMemoryTools: fixture.memoryTools,
@@ -626,6 +627,41 @@ beforeEach(() => {
   )
 })
 describe("Bot Runtime integration", () => {
+  it.each([false, true])("moves an App assignment to execution without an opening or public acknowledgement (room=%s)", async room => {
+    const current: BotTask = {
+      ...task, threadId: room ? "group-g-a" : bot.threadId,
+      origin: room ? { kind: "group", groupId: "g", messageId: "request" }
+        : { kind: "bot", rootTaskId: "root", expectsReply: true, depth: 1, fromBotId: "b" }
+    }
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata(room ? "g" : undefined)) })
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      expect(context.botCommunication).toBe(true)
+      expect(context.botTurnContext?.event).toBe("collaboration")
+      expect(context.extraSystemPrompt).not.toContain("bot_request_browser_help")
+      expect(context.remotePolicy?.disableSubagents).toBe(true)
+      expect(context.openingReplyReminder).toBe(false)
+      expect(context.remotePolicy?.blockedToolNames).toContain("bot_browser")
+      expect(fixture.browserTools).not.toHaveBeenCalled()
+      const tool = context.additionalTools!.find(entry => entry.name === "bot_work_create")!
+      const budget = context.foregroundWorkBudget!
+      for (let i = 0; i < 4; i++) expect(budget.beforeTool("execute", {})).toBeUndefined()
+      expect(budget.beforeTool("execute", {})).toContain("bot_work_create")
+      expect(context.checkFinalDelivery!([])).toContain("bot_work_create")
+      await tool.invoke({ id: "dispatch", type: "tool_call", name: tool.name, args: { title: "检查代码", goal: "继续检查" } })
+      expect(context.onBotDispatchFeedback!(undefined)).toBe("end")
+      expect(context.checkFinalDelivery!([])).toBeUndefined()
+      expect(context.shouldRaiseCompletionAttention!()).toBe(false)
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, current)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({
+        state: "completed", collaborationExecution: { parentThreadId: current.threadId, title: "检查代码", goal: "继续检查" }
+      })
+    } finally { lease.release() }
+  })
+
   it("keeps completion attention quiet only while the main turn ends on a dispatch receipt", async () => {
     fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
       const receipt = { requestMessageId: "request", acknowledgement: "我来整理，结果发回这里。", hadOpening: true }
@@ -643,6 +679,53 @@ describe("Bot Runtime integration", () => {
     try {
       await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({
         state: "completed", result: "我来整理，结果发回这里。", dispatchAcknowledged: true
+      })
+    } finally { lease.release() }
+  })
+
+  it("retains the original collaboration and restores browser execution only in the promoted Work", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    try {
+      const store = new BotStore(db)
+      const make = (name: string) => store.create({ name, instructions: "", color: "#188e87", modelRef: "test-model" })
+      const a = make("协调"), b = make("开发")
+      const root = store.enqueue({ botId: a.id, requestId: "owner", message: "检查页面" })
+      store.transition(root.id, "running")
+      const peer = store.delegate(root.id, b.id, "核对页面数据", "peer")
+      store.transition(peer.id, "running")
+      const worker = store.promoteCollaboration(peer.id, { parentThreadId: b.threadId, title: "核对", goal: "继续核对剩余页面" })
+      const work = store.getWork(b.id, worker.workId!)
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), botId: b.id,
+        workspacePath: `/synthetic/workspaces/${b.id}`, botWorkId: work.id, botAudienceKey: "desktop" }) })
+      const lease = port(work).acquire(b, worker, work)!
+      try {
+        await lease.execute(new AbortController().signal, vi.fn())
+        const [request, , context] = fixture.start.mock.calls[0]
+        expect(request.threadId).toBe(work.threadId)
+        expect(request.message).toContain("核对页面数据")
+        expect(request.message).toContain("继续核对剩余页面")
+        expect(context.botCommunication).toBe(false)
+        expect(context.foregroundWorkBudget).toBeUndefined()
+        expect(context.botTurnContext?.event).toBe("task_execution")
+        expect(fixture.browserTools.mock.calls.at(-1)![4]).toBe(botWorkBrowserScope(work.id, b.id))
+      } finally { lease.release() }
+    } finally { db.close() }
+  })
+
+  it("keeps the starting thread when a transfer races a pending command receipt", async () => {
+    const peer: BotTask = { ...task, origin: { kind: "bot", fromBotId: "b", rootTaskId: "root", depth: 1, expectsReply: true } }
+    fixture.commandIds.mockReturnValue(["pending-build"])
+    fixture.checkpointTuple.mockResolvedValue({ checkpoint: { id: "before-transfer" } })
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context) => {
+      const tool = context.additionalTools!.find(entry => entry.name === "bot_work_create")!
+      await tool.invoke({ id: "handoff", type: "tool_call", name: tool.name, args: { title: "报告", goal: "核对结果" } })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, peer)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toEqual({
+        state: "deferred", checkpointId: "before-transfer"
       })
     } finally { lease.release() }
   })
@@ -2953,7 +3036,7 @@ describe("Bot Runtime integration", () => {
         origin: { kind: "bot", fromBotId: "b", rootTaskId: "root", depth: 1, expectsReply: true }
       })!
       .execute(new AbortController().signal, vi.fn())
-    expect(fixture.start.mock.calls[0][2].extraSystemPrompt).toContain(
+    expect(fixture.start.mock.calls[0][2].botTurnContext?.text).toContain(
       'Host-confirmed sender workspace (path base only, not permission to scan or use other files): "/synthetic/workspaces/b"'
     )
   })
@@ -2967,18 +3050,20 @@ describe("Bot Runtime integration", () => {
       }
       await port().acquire(bot, peerTask)!.execute(new AbortController().signal, vi.fn())
       const [request, , context] = fixture.start.mock.calls[0]
-      expect(context.extraSystemPrompt).toContain(
+      const evidence = context.botTurnContext?.text
+      expect(evidence).toContain(
         'Host-confirmed sender workspace (path base only, not permission to scan or use other files): "/synthetic/workspaces/b"'
       )
-      expect(context.extraSystemPrompt).toContain(
+      expect(evidence).toContain(
         "Input paths explicitly described as belonging to the sender's workspace resolve against that base"
       )
-      expect(context.extraSystemPrompt).toContain(
+      expect(evidence).toContain(
         "Inputs explicitly in your workspace still use your working directory"
       )
-      expect(context.extraSystemPrompt).not.toContain(
+      expect(evidence).not.toContain(
         "Relative input paths from this sender refer to that workspace, not yours"
       )
+      expect(evidence).not.toContain("/model-forged-workspace")
       expect(context.extraSystemPrompt).not.toContain("/model-forged-workspace")
       expect(context.extraSystemPrompt).toContain('working directory is "/synthetic/workspaces/a"')
       expect(request.message).toContain(peerTask.message)
@@ -3101,7 +3186,7 @@ describe("Bot Runtime integration", () => {
     expect(request.message).toContain(peerTask.message)
     expect(request.message).not.toContain("/synthetic/workspaces/b/README.md")
     expect(context.extraSystemPrompt).toContain('working directory is "/synthetic/workspaces/a"')
-    expect(context.extraSystemPrompt).toContain(
+    expect(context.botTurnContext?.text).toContain(
       "Inputs explicitly in your workspace still use your working directory"
     )
   })
@@ -3210,17 +3295,18 @@ describe("Bot Runtime integration", () => {
     lease.release()
     expect(fixture.peers).toHaveBeenCalledWith(laterTurn.id)
     const context = fixture.start.mock.calls[0][2]
-    expect(context.extraSystemPrompt).toContain(
+    expect(context.botTurnContext?.text).toContain(
       JSON.stringify([{ id: "b", name: "CURRENT_PEER_NAME" }])
     )
-    expect(context.extraSystemPrompt).not.toContain("OLD_PEER_NAME")
-    expect(context.extraSystemPrompt).toContain("supersede historical member names")
+    expect(context.botTurnContext?.text).not.toContain("OLD_PEER_NAME")
+    expect(context.botTurnContext?.text).toContain("supersede historical member names")
     fixture.start.mockClear()
     fixture.peers.mockClear()
     fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata()) })
     await port().acquire(bot, task)!.execute(new AbortController().signal, vi.fn())
     expect(fixture.peers).not.toHaveBeenCalled()
     expect(fixture.start.mock.calls[0][2].extraSystemPrompt).not.toContain("CURRENT_PEER_NAME")
+    expect(fixture.start.mock.calls[0][2].botTurnContext?.text).not.toContain("CURRENT_PEER_NAME")
   })
 
   it.each([
@@ -4189,6 +4275,16 @@ describe("Bot Runtime integration", () => {
       "group-g-a",
       "group-other-group-a"
     ])
+    expect(fixture.browserTools).not.toHaveBeenCalled()
+    for (const groupId of ["g", "other-group"]) {
+      fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata(groupId)) })
+      await port().acquire(bot, {
+        ...task, threadId: `group-${groupId}-a-work-${task.id}`,
+        origin: { kind: "group", groupId, messageId: "m", collaborationExecution: {
+          parentThreadId: `group-${groupId}-a`, title: "Inspect page", goal: "Inspect the assigned page"
+        } }
+      })!.execute(new AbortController().signal, vi.fn())
+    }
     expect(fixture.browserTools.mock.calls.map((args) => args[4] ?? bot.id)).toEqual([
       "group-g--a",
       "group-other-group--a"
@@ -5652,7 +5748,10 @@ describe("Bot Runtime integration", () => {
       expect((await import("../agent/bot-communication-prompt")).BOT_COMMUNICATION_PROMPT).toContain("human handoff")
       return // execution instructions are tested on executor turns below
     }
-    expect(prompt).toContain("call bot_request_browser_help")
+    if (fixture.start.mock.calls[0][2].botTurnContext?.event === "collaboration") {
+      expect(prompt).toContain("Browser interaction belongs to the independent executor")
+      expect(prompt).not.toContain("call bot_request_browser_help")
+    } else expect(prompt).toContain("call bot_request_browser_help")
     expect(prompt).toContain(origin.kind === "bot" && origin.expectsReply ? "Use bot_return_files" :
       origin.kind === "work" ? "Stage requested files with bot_deliver_files" : "Use bot_deliver_files")
     if (origin.kind === "bot" && origin.expectsReply) {
@@ -6457,9 +6556,10 @@ describe("Bot Runtime integration", () => {
     const callback: BotTask = { ...task, origin: { kind: "bot", fromBotId: "b", rootTaskId: "root",
       depth: 1, expectsReply: false, replyFiles: [file] } }
     fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
-      const upload = fixture.browserTools.mock.calls.at(-1)![7] as (reference: string) => Promise<string | undefined>
-      await expect(upload(file.filePath)).resolves.toBeUndefined()
-      await expect(upload(file.attachmentPath)).resolves.toBeUndefined()
+      expect(fixture.browserTools).not.toHaveBeenCalled()
+      expect(context.remotePolicy?.blockedToolNames).toContain("bot_browser")
+      expect(context.remotePolicy?.allowedToolNames).not.toContain("execute")
+      expect(context.additionalTools?.some(entry => entry.name === "bot_work_create")).toBe(false)
       expect(fixture.verifyFiles).not.toHaveBeenCalled()
       context.onFinalAssistant?.({ messageId: "reply", finalText: "Done" })
       context.onRunTerminated?.({ outcome: "success", code: "done" })
@@ -6647,11 +6747,11 @@ describe("Bot Runtime integration", () => {
       })!
       .execute(new AbortController().signal, vi.fn())
     expect(fixture.start.mock.calls[0][2].additionalTools).toEqual([
+      expect.objectContaining({ name: "bot_work_create" }),
       "scoped-memory",
       expect.objectContaining({ name: "bot_send_message" }),
       "own-profile",
       "delivery",
-      "owned-browser",
       "collaboration"
     ])
     expect(fixture.memoryTools).toHaveBeenCalledWith(
