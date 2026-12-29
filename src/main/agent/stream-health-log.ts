@@ -1,3 +1,4 @@
+import type { StreamHealthCounts } from "../../shared/stream-health-metrics"
 import type { DecisionObservation } from "../decision/policy"
 import type { DetectorKind } from "./stream-health-guard"
 
@@ -50,6 +51,8 @@ export class StreamHealthLog {
     fallbacks: 0,
     discards: 0,
     retries: 0,
+    repetitionRetries: 0,
+    garbledRetries: 0,
     recoveries: 0,
     retryExhausted: false
   }
@@ -60,7 +63,8 @@ export class StreamHealthLog {
   constructor(
     readonly ids: { threadId: string; runId: string },
     private readonly mode: DecisionObservation["mode"],
-    private readonly startedAt = Date.now()
+    private readonly startedAt = Date.now(),
+    private readonly onSummary?: (counts: StreamHealthCounts) => void
   ) {}
 
   record(event: StreamEvent, fields: Fields): void {
@@ -73,8 +77,11 @@ export class StreamHealthLog {
       this.pending++
     } else if (event === "fallback") counts.fallbacks++
     else if (event === "discard") counts.discards++
-    else if (event === "retry") counts.retries++
-    else if (event === "retry_accepted") counts.recoveries++
+    else if (event === "retry") {
+      counts.retries++
+      if (fields.detector === "garbled") counts.garbledRetries++
+      else counts.repetitionRetries++
+    } else if (event === "retry_accepted") counts.recoveries++
     else if (event === "retry_exhausted") counts.retryExhausted = true
     console.info("[Decision]", {
       timestamp: Date.now(),
@@ -103,7 +110,32 @@ export class StreamHealthLog {
     this.closing ??= { outcome, durationMs: Date.now() - this.startedAt }
     if (this.finished || this.pending) return
     this.finished = true
-    const { garbledHits, repetitionHits, discards } = this.counts
+    const {
+      garbledHits,
+      repetitionHits,
+      discards,
+      repetitionRetries,
+      garbledRetries,
+      modelAllows,
+      modelAborts
+    } = this.counts
+    const onSummary = this.onSummary
+    if (onSummary && (garbledHits || repetitionHits || repetitionRetries || garbledRetries)) {
+      setImmediate(() => {
+        try {
+          onSummary({
+            repetitionHits,
+            garbledHits,
+            repetitionRetries,
+            garbledRetries,
+            modelAllows,
+            modelAborts
+          })
+        } catch {
+          // Telemetry must never affect the turn or review settlement.
+        }
+      })
+    }
     if (!garbledHits && !repetitionHits && !discards) return
     console.info("[Decision]", {
       timestamp: Date.now(),

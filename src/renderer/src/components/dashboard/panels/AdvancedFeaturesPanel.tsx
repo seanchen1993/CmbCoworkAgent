@@ -1,3 +1,4 @@
+import { useMemo, useState } from "react"
 import {
   Activity,
   Brain,
@@ -8,13 +9,20 @@ import {
   Webhook,
   Terminal,
   Globe2,
+  Repeat2,
+  TextCursorInput,
+  ShieldCheck,
   type LucideIcon
 } from "lucide-react"
 import type {
   AdvancedFeaturesData,
   AdvancedFeatureCard,
-  AdvancedFeatureTone
+  AdvancedFeatureTone,
+  TimeRange
 } from "../use-dashboard"
+import type { ProjectMetricGroup } from "../../../../../shared/project-metrics"
+import { DrilldownArrow } from "../DrilldownArrow"
+import { StreamHealthDialog, type StreamHealthSelection } from "./StreamHealthDialog"
 import { InfoHint } from "./dashboard-shared"
 
 const CARD_ICON: Record<string, LucideIcon> = {
@@ -26,7 +34,10 @@ const CARD_ICON: Record<string, LucideIcon> = {
   im: Bot,
   hooks: Webhook,
   programmatic: Terminal,
-  inAppBrowser: Globe2
+  inAppBrowser: Globe2,
+  repetition: Repeat2,
+  garbled: TextCursorInput,
+  streamReview: ShieldCheck
 }
 
 const CARD_ICON_COLOR: Record<string, string> = {
@@ -38,7 +49,10 @@ const CARD_ICON_COLOR: Record<string, string> = {
   im: "bg-sky-500",
   hooks: "bg-indigo-500",
   programmatic: "bg-emerald-500",
-  inAppBrowser: "bg-cyan-500"
+  inAppBrowser: "bg-cyan-500",
+  repetition: "bg-orange-500",
+  garbled: "bg-amber-500",
+  streamReview: "bg-teal-500"
 }
 
 const TONE_CLASS: Record<AdvancedFeatureTone, string> = {
@@ -52,9 +66,19 @@ function formatNumber(value: number): string {
   return Math.round(value).toLocaleString("zh-CN")
 }
 
-function FeatureCard({ card }: { card: AdvancedFeatureCard }) {
+function FeatureCard({
+  card,
+  loading,
+  onSelect
+}: {
+  card: AdvancedFeatureCard
+  loading: boolean
+  onSelect: (selection: StreamHealthSelection) => void
+}) {
   const Icon = CARD_ICON[card.key] ?? Activity
   const iconColor = CARD_ICON_COLOR[card.key] ?? "bg-slate-500"
+  const metric = card.metric
+  const countClass = "text-xl font-bold leading-tight text-foreground tabular-nums"
 
   return (
     <div className="flex flex-col rounded-xl border border-border bg-card p-4">
@@ -85,9 +109,26 @@ function FeatureCard({ card }: { card: AdvancedFeatureCard }) {
             )}
           </div>
           <div className="flex items-baseline gap-1.5">
-            <span className="text-xl font-bold leading-tight text-foreground tabular-nums">
-              {formatNumber(card.value)}
-            </span>
+            {metric ? (
+              <button
+                type="button"
+                disabled={loading || card.value === 0}
+                aria-label={`${card.label} ${card.valueLabel} ${formatNumber(card.value)} 次`}
+                className={`inline-flex items-center gap-0.5 rounded-sm enabled:hover:text-primary ${countClass}`}
+                onClick={() =>
+                  onSelect({
+                    metric,
+                    title: `${card.label} · ${card.valueLabel}`,
+                    label: card.valueLabel
+                  })
+                }
+              >
+                {formatNumber(card.value)}
+                <DrilldownArrow />
+              </button>
+            ) : (
+              <span className={countClass}>{formatNumber(card.value)}</span>
+            )}
             <span className="text-[10px] text-muted-foreground">{card.valueLabel}</span>
           </div>
         </div>
@@ -99,15 +140,39 @@ function FeatureCard({ card }: { card: AdvancedFeatureCard }) {
 
       {card.items.length > 0 ? (
         <div className="mt-3 flex flex-wrap gap-1.5">
-          {card.items.map((item) => (
-            <span
-              key={`${card.key}-${item.label}`}
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${TONE_CLASS[item.tone]}`}
-            >
-              <span>{item.label}</span>
-              <span className="tabular-nums">{formatNumber(item.count)}</span>
-            </span>
-          ))}
+          {card.items.map((item) => {
+            const itemMetric = item.metric
+            const className = `inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium ${TONE_CLASS[item.tone]}`
+            const content = (
+              <>
+                <span>{item.label}</span>
+                <span className="tabular-nums">{formatNumber(item.count)}</span>
+              </>
+            )
+            return itemMetric ? (
+              <button
+                key={item.label}
+                type="button"
+                disabled={loading || item.count === 0}
+                aria-label={`${card.label} ${item.label} ${formatNumber(item.count)} 次`}
+                className={`${className} enabled:hover:underline`}
+                onClick={() =>
+                  onSelect({
+                    metric: itemMetric,
+                    title: `${card.label} · ${item.label}`,
+                    label: item.label
+                  })
+                }
+              >
+                {content}
+                <DrilldownArrow className="size-3" />
+              </button>
+            ) : (
+              <span key={item.label} className={className}>
+                {content}
+              </span>
+            )
+          })}
         </div>
       ) : null}
     </div>
@@ -116,11 +181,22 @@ function FeatureCard({ card }: { card: AdvancedFeatureCard }) {
 
 export function AdvancedFeaturesPanel({
   data,
-  loading
+  loading,
+  range,
+  organizations,
+  selectedGroups
 }: {
   data: AdvancedFeaturesData | null
   loading: boolean
+  range: TimeRange
+  organizations: string[]
+  selectedGroups: ProjectMetricGroup[]
 }) {
+  const [selection, setSelection] = useState<StreamHealthSelection | null>(null)
+  const scope = useMemo(
+    () => ({ upperOrgLv1: organizations, selectedGroups }),
+    [organizations, selectedGroups]
+  )
   if (loading && !data) {
     return <div className="text-sm text-muted-foreground py-8 text-center">加载中...</div>
   }
@@ -137,8 +213,16 @@ export function AdvancedFeaturesPanel({
   return (
     <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
       {data.cards.map((card) => (
-        <FeatureCard key={card.key} card={card} />
+        <FeatureCard key={card.key} card={card} loading={loading} onSelect={setSelection} />
       ))}
+      {selection && (
+        <StreamHealthDialog
+          selection={selection}
+          range={range}
+          scope={scope}
+          onClose={() => setSelection(null)}
+        />
+      )}
     </div>
   )
 }

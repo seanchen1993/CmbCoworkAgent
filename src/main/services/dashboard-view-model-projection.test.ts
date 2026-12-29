@@ -309,7 +309,15 @@ describe("dashboard worker view-model projection", () => {
               }
             },
             memory_write: { doc_count: 2 },
-            hooks: { doc_count: 7, blocked: { doc_count: 3 } }
+            hooks: { doc_count: 7, blocked: { doc_count: 3 } },
+            stream_health: {
+              repetitionHits: { value: 8 },
+              garbledHits: { value: 2 },
+              repetitionRetries: { value: 3 },
+              garbledRetries: { value: 1 },
+              modelAllows: { value: 5 },
+              modelAborts: { value: 2 }
+            }
           }
         },
         { kind: "advanced-event" }
@@ -346,6 +354,14 @@ describe("dashboard worker view-model projection", () => {
       memWrite: 2,
       hookTotal: 7,
       hookBlocked: 3,
+      streamHealth: {
+        repetitionHits: 8,
+        garbledHits: 2,
+        repetitionRetries: 3,
+        garbledRetries: 1,
+        modelAllows: 5,
+        modelAborts: 2
+      },
       memSearch: 6,
       codeExec: 9,
       inAppBrowserCalls: 14,
