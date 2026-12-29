@@ -22,6 +22,9 @@ describe("macOS Seatbelt policy", () => {
     expect(policy).toContain("(deny default)")
     expect(policy).toContain('(allow file-read* (literal "/"))')
     expect(policy).not.toContain('(subpath "/")')
+    expect(policy).toContain('(sysctl-name "kern.hostname")')
+    expect(policy).toContain('(sysctl-name "kern.version")')
+    expect(policy).not.toMatch(/sysctl-name-prefix "kern\.|kern\.bootargs|security\.mac/)
     expect(policy).not.toMatch(/allow default|process-fork|network|mach-lookup|file-write\*/)
     expect(policy).not.toContain("/private/")
     expect(args).toContain("P0=" + runtime.root)
@@ -80,7 +83,7 @@ it.runIf(process.platform === "darwin" && process.env.CMB_TEST_FILE_SANDBOX === 
             "-B",
             "-S",
             "-c",
-            "import ctypes, json, pathlib, resource"
+            "import os; os.uname(); import ctypes, json, pathlib, resource"
           ],
           {
             cwd: dir,

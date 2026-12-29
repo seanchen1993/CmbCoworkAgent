@@ -45,6 +45,8 @@ export function macosSandboxArgs(
     "(allow process-exec " + path(runtime.python) + ")",
     "(allow process-info* (target same-sandbox))",
     '(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osrelease") (sysctl-name "kern.osversion") (sysctl-name "kern.ostype") (sysctl-name "kern.osproductversion"))',
+    // CPython ctypes calls uname() on Darwin, including these two fields.
+    '(allow sysctl-read (sysctl-name "kern.hostname") (sysctl-name "kern.version"))',
     // dyld opens the root directory during startup. A literal does not grant its descendants.
     '(allow file-read* (literal "/"))',
     "(allow file-read* file-map-executable " + libraries.join(" ") + ")",
