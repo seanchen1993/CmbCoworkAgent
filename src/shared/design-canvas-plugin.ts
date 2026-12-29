@@ -32,9 +32,16 @@ export const CANVAS_PLUGIN_IPC_CHANNELS = {
   crashReport: "canvas-plugin:crash-report",
   openManager: "canvas-plugin:open-manager",
   modalVisibility: "canvas-plugin:modal-visibility",
+  registerSurfaceHost: "canvas-plugin:register-surface-host",
+  listViews: "canvas-plugin:list-views",
+  setSurfaceBounds: "canvas-plugin:set-surface-bounds",
+  setSurfaceVisibility: "canvas-plugin:set-surface-visibility",
+  setViewVisibility: "canvas-plugin:set-view-visibility",
+  disposeForCanvas: "canvas-plugin:dispose-for-canvas",
+  viewState: "canvas-plugin:view-state",
   openView: "canvas-plugin:open-view",
-  closeView: "canvas-plugin:close-view"
-  ,
+  closeView: "canvas-plugin:close-view",
+  uiClose: "canvas-plugin:ui-close",
   uiMessage: "canvas-plugin:ui-message",
   event: "canvas-plugin:event",
   uiEvent: "canvas-plugin:ui-event",
@@ -178,6 +185,19 @@ export interface CanvasPluginStateEvent {
   plugin: CanvasPluginRecord
   editorEpoch?: string
   incarnation?: number
+}
+
+export type CanvasPluginUiIntent = "none" | "shown" | "hidden" | "ui_closed" | "plugin_closed"
+
+export interface CanvasPluginViewState {
+  pluginId: string
+  name: string
+  active: boolean
+  visible: boolean
+  requestedVisible: boolean
+  closed?: boolean
+  requestedWidth?: number
+  requestedHeight?: number
 }
 
 export const RESERVED_CANVAS_PLUGIN_IDS = new Set([

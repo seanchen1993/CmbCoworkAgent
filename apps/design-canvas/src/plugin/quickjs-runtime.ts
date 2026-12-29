@@ -4,7 +4,7 @@ import {
   type QuickJSRuntime,
   type QuickJSWASMModule
 } from "quickjs-emscripten"
-import type { CanvasPluginPermission } from "../../../../src/shared/design-canvas-plugin"
+import type { CanvasPluginPermission, CanvasPluginUiIntent } from "../../../../src/shared/design-canvas-plugin"
 import { CanvasPluginRuntimeBridge, type PluginRequest } from "./plugin-runtime-bridge"
 
 export interface QuickJSPluginStorage {
@@ -28,7 +28,10 @@ export interface QuickJSPluginRuntimeOptions {
   storage?: QuickJSPluginStorage
   onUiMessage?: (value: unknown) => void
   onShowUI?: (html: string, options?: Record<string, unknown>) => void
-  onClose?: (message?: string) => void
+  onUiResize?: (width: number, height: number) => void
+  onUiVisibility?: (visible: boolean) => void
+  onUiClose?: () => void
+  onPluginClose?: (message?: string) => void
   onLog?: (level: "log" | "warn" | "error", values: unknown[]) => void
   onCrash?: (error: Error) => void
 }
@@ -86,7 +89,7 @@ const SCAFFOLD = `
       if (property in target) return target[property];
       if (property === "showUI") return (html, options) => __showUI(html, options);
       if (property === "notify") return (message, options) => { const id = __notify(message, options); return { cancel() { __notifyCancel(id); } }; };
-      if (property === "closePlugin") return (message) => __uiClose(message);
+      if (property === "closePlugin") return (message) => __pluginClose(message);
       if (property === "on" || property === "once" || property === "off") return (event, callback) => __event(property, event, callback);
       if (property === "commitUndo") return () => __call("figma", "commitUndo", []);
       if (property === "triggerUndo") return () => __call("figma", "triggerUndo", []);
@@ -121,8 +124,13 @@ export class QuickJSPluginRuntime {
   private uiHandler?: QuickJSHandle
   private disposed = false
   private source = ""
+  private uiIntent: CanvasPluginUiIntent = "none"
 
   private constructor(private readonly options: QuickJSPluginRuntimeOptions) {}
+
+  get startupUiIntent(): CanvasPluginUiIntent {
+    return this.uiIntent
+  }
 
   static async create(options: QuickJSPluginRuntimeOptions): Promise<QuickJSPluginRuntime> {
     const instance = new QuickJSPluginRuntime(options)
@@ -256,17 +264,29 @@ export class QuickJSPluginRuntime {
       return deferred.handle
     })
     native("__showUI", (...args) => {
-      this.options.onShowUI?.(String(context.dump(args[0]) ?? ""), context.dump(args[1]) as Record<string, unknown> | undefined)
+      const options = context.dump(args[1]) as Record<string, unknown> | undefined
+      this.uiIntent = options?.visible === false ? "hidden" : "shown"
+      this.options.onShowUI?.(String(context.dump(args[0]) ?? ""), options)
       return context.undefined
     })
     native("__uiPost", (...args) => {
       this.options.onUiMessage?.(context.dump(args[0]))
       return context.undefined
     })
-    native("__uiResize", (...args) => { this.options.onShowUI?.(this.options.html ?? "", { width: Number(context.dump(args[0])), height: Number(context.dump(args[1])) }); return context.undefined })
-    native("__uiHide", () => { this.options.onShowUI?.(this.options.html ?? "", { visible: false }); return context.undefined })
-    native("__uiShow", () => { this.options.onShowUI?.(this.options.html ?? "", { visible: true }); return context.undefined })
-    native("__uiClose", (...args) => { this.options.onClose?.(args.length ? String(context.dump(args[0]) ?? "") : undefined); return context.undefined })
+    native("__uiResize", (...args) => {
+      const width = Number(context.dump(args[0]))
+      const height = Number(context.dump(args[1]))
+      if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) this.options.onUiResize?.(width, height)
+      return context.undefined
+    })
+    native("__uiHide", () => { this.uiIntent = "hidden"; this.options.onUiVisibility?.(false); return context.undefined })
+    native("__uiShow", () => { this.uiIntent = "shown"; this.options.onUiVisibility?.(true); return context.undefined })
+    native("__uiClose", () => { this.uiIntent = "ui_closed"; this.options.onUiClose?.(); return context.undefined })
+    native("__pluginClose", (...args) => {
+      this.uiIntent = "plugin_closed"
+      this.options.onPluginClose?.(args.length ? String(context.dump(args[0]) ?? "") : undefined)
+      return context.undefined
+    })
     let notifyId = 0
     native("__notify", (...args) => { const id = ++notifyId; this.options.onLog?.("log", [context.dump(args[0]), context.dump(args[1]), { notifyId: id }]); return context.newNumber(id) })
     native("__notifyCancel", (...args) => { this.options.onLog?.("log", [{ notifyCancel: context.dump(args[0]) }]); return context.undefined })

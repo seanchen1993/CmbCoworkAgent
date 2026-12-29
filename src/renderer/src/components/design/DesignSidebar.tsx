@@ -10,6 +10,7 @@ import {
   Maximize2,
   Minimize2,
   Pin,
+  PenTool,
   Plus,
   Search
 } from "lucide-react"
@@ -40,6 +41,7 @@ import {
 } from "./use-design-workspace-controller"
 import { useDesignRequirementBindings } from "./use-design-requirement-bindings"
 import type { DesignGroupSummary, SessionMeta } from "./types"
+import { useDesignCanvasCreateAction } from "./DesignCanvasCreateContext"
 
 // Keep the directory position when the top-level mode switches away from Design Mode.
 let directoryScrollTop = 0
@@ -59,6 +61,7 @@ export function DesignSidebar({
   sidebarCollapsed: boolean
 }) {
   const { target, searchFocus, sessionListCollapsed } = useDesignWorkspaceController()
+  const { registration: canvasCreate } = useDesignCanvasCreateAction()
   const { sessions, groups, act, searching } = directory
   const client = getDesignSessionClient()
   const { bindings, bindingLoad } = useDesignRequirementBindings()
@@ -153,18 +156,41 @@ export function DesignSidebar({
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <div role="group" aria-label="设计操作" className="flex h-8 min-w-0 items-center gap-1">
-          {!directory.selection && <Button
-            variant="ghost"
-            size="sm"
-            className="min-w-0 flex-1 justify-start gap-2 px-2 text-sm font-semibold hover:bg-sidebar-hover"
-            onClick={() => void newDesignDraft()}
-          >
-            <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15">
-              <Plus className="size-3" />
-            </span>
-            <span className="truncate">新建设计</span>
-          </Button>}
+        <div role="group" aria-label="设计操作" className="flex h-[68px] min-w-0 shrink-0 flex-col gap-1">
+          {!directory.selection && <>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-8 min-w-0 w-full justify-start gap-2 px-2 text-sm font-semibold hover:bg-sidebar-hover"
+              onClick={() => void newDesignDraft()}
+            >
+              <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15">
+                <Plus className="size-3" />
+              </span>
+              <span className="truncate">新建设计</span>
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              data-testid="design-sidebar-new-canvas"
+              aria-busy={canvasCreate?.busy || undefined}
+              disabled={!canvasCreate || canvasCreate.disabled || canvasCreate.busy}
+              className="h-8 min-w-0 w-full justify-start gap-2 px-2 text-sm font-semibold hover:bg-sidebar-hover"
+              onClick={() => {
+                if (!canvasCreate || canvasCreate.disabled || canvasCreate.busy) return
+                void canvasCreate.create(target.kind === "draft" ? "draft" : "standalone")
+              }}
+            >
+              <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-muted-foreground/15">
+                <PenTool className="size-3" />
+              </span>
+              <span className="truncate">
+                {canvasCreate?.busy ? "正在打开画布…" : "新建空白画布"}
+              </span>
+            </Button>
+          </>}
         </div>
         {retainedDesignDrafts()
           .filter((d) => target.kind !== "draft" || d !== target.draft)

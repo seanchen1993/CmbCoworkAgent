@@ -139,6 +139,7 @@ export function QuestionsPanel({
                     return (
                       <button
                         key={opt}
+                        type="button"
                         onClick={() => toggleChip(q.id, opt, false)}
                         style={{
                           textAlign: "left",
@@ -182,17 +183,17 @@ export function QuestionsPanel({
                     return (
                       <button
                         key={opt}
+                        type="button"
                         onClick={() => toggleChip(q.id, opt, q.multi ?? false)}
                         style={{
                           ...S.chip,
                           background: selected ? "var(--foreground)" : "var(--background-elevated)",
                           color: selected ? "var(--background)" : "var(--foreground)",
                           border: selected ? "1px solid var(--foreground)" : "1px solid var(--border)",
-                          paddingLeft: q.multi && selected ? 10 : undefined,
                         }}
                       >
-                        {q.multi && selected && <span style={{ marginRight: 5, fontSize: 11 }}>✓</span>}
-                        {q.optionLabels?.[opt] ?? opt}
+                        {q.multi && selected && <span aria-hidden="true" style={{ fontSize: 11, lineHeight: 1 }}>✓</span>}
+                        <span>{q.optionLabels?.[opt] ?? opt}</span>
                       </button>
                     )
                   })}

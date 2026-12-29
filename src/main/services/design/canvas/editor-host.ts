@@ -71,6 +71,8 @@ function normalizeCommandResponse(response: CanvasCommandResponse): CanvasComman
 
 export class DesignCanvasEditorHost {
   private readonly fonts = new CanvasFontCatalog()
+  private readonly detachedListeners = new Set<(parent: BrowserWindow) => void>()
+  private readonly closedListeners = new Set<(parent: BrowserWindow) => void>()
   private active: ActiveEditor | undefined
   private protocol: CanvasEditorProtocol | undefined
   private detaching: Promise<void> | undefined
@@ -79,6 +81,24 @@ export class DesignCanvasEditorHost {
 
   get webContents() {
     return this.active?.view.webContents
+  }
+
+  get parentWindow(): BrowserWindow | undefined {
+    return this.active?.parent
+  }
+
+  get bounds(): Electron.Rectangle | undefined {
+    return this.active?.view.getBounds()
+  }
+
+  onDetached(listener: (parent: BrowserWindow) => void): () => void {
+    this.detachedListeners.add(listener)
+    return () => this.detachedListeners.delete(listener)
+  }
+
+  onClosed(listener: (parent: BrowserWindow) => void): () => void {
+    this.closedListeners.add(listener)
+    return () => this.closedListeners.delete(listener)
   }
 
   get editorEpoch(): string | undefined {
@@ -98,7 +118,9 @@ export class DesignCanvasEditorHost {
   }
 
   setBounds(bounds: CanvasBounds) {
-    if (bounds.width > 0 && bounds.height > 0) this.active?.view.setBounds(bounds)
+    if (bounds.width > 0 && bounds.height > 0) {
+      this.active?.view.setBounds(bounds)
+    }
   }
 
   setVisible(visible: boolean) {
@@ -475,6 +497,7 @@ export class DesignCanvasEditorHost {
 
   private close(active: ActiveEditor): void {
     if (this.active !== active) return
+    const parent = active.parent
     this.active = undefined
     const error = new Error("Canvas editor was disposed")
     active.rejectReady(error)
@@ -483,6 +506,12 @@ export class DesignCanvasEditorHost {
     if (!active.parent.isDestroyed()) active.parent.contentView.removeChildView(active.view)
     if (!active.view.webContents.isDestroyed())
       active.view.webContents.close({ waitForBeforeUnload: false })
+    for (const listener of [...this.detachedListeners]) {
+      try { listener(parent) } catch { /* lifecycle listeners are best effort */ }
+    }
+    for (const listener of [...this.closedListeners]) {
+      try { listener(parent) } catch { /* lifecycle listeners are best effort */ }
+    }
     if (!active.closing) active.closed?.()
   }
 
@@ -490,6 +519,8 @@ export class DesignCanvasEditorHost {
     await this.detach()
     this.protocol?.dispose()
     this.protocol = undefined
+    this.detachedListeners.clear()
+    this.closedListeners.clear()
   }
 }
 

@@ -46,6 +46,13 @@ export interface MessageAttachment {
   meta?: string
 }
 
+export interface DesignQuestionRound {
+  id: string
+  questions: QuestionDef[]
+  answers: Record<string, AnswerValue>
+  skipped: boolean
+}
+
 export interface Message {
   id?: string
   role: "user" | "assistant" | "questions-prompt"
@@ -63,6 +70,7 @@ export interface Message {
   executionEvents?: DesignExecutionEvent[]
   errorCode?: string
   modelRetry?: DesignModelRetryState | null
+  questionRound?: DesignQuestionRound
 }
 
 export interface QuestionDef {

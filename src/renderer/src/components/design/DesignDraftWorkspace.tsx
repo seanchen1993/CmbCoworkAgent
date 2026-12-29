@@ -6,34 +6,21 @@ import { NamespaceTreeSelector } from "./RequirementCascadeSelector"
 import { DraftConversationSettings } from "./DesignConversationSettings"
 import { emptySelection, type DesignDraftState } from "./use-design-draft"
 import type { DesignCreationSelection, TabState } from "./types"
-import { DesignOutputSelector, EmptyState } from "./DesignControls"
-import { designVectorConstraint } from "../../../../shared/managed-design-session"
+import { EmptyState } from "./DesignControls"
 import { matchesDesignAttachmentIdentity } from "@/lib/design-composer-attachments"
 
 export function DesignDraftWorkspace({
   state,
-  onMode,
-  disabled,
   children,
   actions
 }: {
   state: TabState
-  onMode: (mode: "html" | "vector") => void
-  disabled: boolean
   children: ReactNode
   actions: ReactNode
 }) {
   return (
     <div className="design-conversation" data-welcome="true" data-testid="design-draft">
       <div className="mx-auto my-auto w-full max-w-[840px]">
-        <div className="mb-4 flex justify-center">
-          <DesignOutputSelector
-            mode={state.outputMode ?? "html"}
-            onChange={onMode}
-            disabled={disabled}
-            vectorConstraint={designVectorConstraint(state)}
-          />
-        </div>
         <EmptyState mode={state.outputMode} />
         {children}
         {actions}

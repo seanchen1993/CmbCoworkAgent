@@ -2559,9 +2559,16 @@ interface CustomAPI {
     storageSet: (id: string, key: string, value: string) => Promise<void>
     storageDelete: (id: string, key: string) => Promise<void>
     storageClear: (id: string) => Promise<void>
-    openView: (id: string, bounds?: Electron.Rectangle) => Promise<{ ok: boolean }>
+    openView: (id: string, options?: { bounds?: Electron.Rectangle; html?: string; width?: number; height?: number; visible?: boolean }) => Promise<{ ok: boolean }>
     closeView: (id: string) => Promise<{ ok: boolean }>
     setModalVisibility: (visible: boolean) => void
+    registerSurfaceHost: (registered?: boolean, hostId?: string) => Promise<{ ok: boolean }>
+    listViews: () => Promise<import("../shared/design-canvas-plugin").CanvasPluginViewState[]>
+    setSurfaceBounds: (pluginId: string, bounds: Electron.Rectangle, hostId?: string) => Promise<{ ok: boolean }>
+    setSurfaceVisibility: (visible: boolean, hostId?: string) => Promise<{ ok: boolean }>
+    setViewVisibility: (pluginId: string, visible: boolean) => Promise<{ ok: boolean }>
+    disposeForCanvas: (hostId?: string) => Promise<{ ok: boolean }>
+    onViewState: (callback: (event: import("../shared/design-canvas-plugin").CanvasPluginViewState) => void) => () => void
     onState: (callback: (event: CanvasPluginStateEvent) => void) => () => void
     onCrash: (callback: (event: unknown) => void) => () => void
     onOpenManager: (callback: () => void) => () => void
