@@ -6643,6 +6643,9 @@ describe("Zhaohu member mentions", () => {
   const refs = ["a".repeat(64), "b".repeat(64)]
   const members = refs.map(memberRef => ({ memberRef, name: "王宁", role: "member" as const }))
   const scoped = (binding: BotImBinding) => botImScopeId("realm", "owner", binding.id)
+  // A DM receipt can arrive while the group reply is still queued behind the App post.
+  const waitForDelivery = (service: BotImChannelService, ...bindings: BotImBinding[]) =>
+    eventually(() => bindings.every(binding => service.headDeliveryOrder(binding.conversationKey!) === null))
   const enable = (client: BotImGatewayClient) => Object.assign(client, {
     supportsGroupMentions: (): boolean => true, searchGroupMembers: vi.fn(async () => ({ members, hasMore: false }))
   })
@@ -6681,6 +6684,7 @@ describe("Zhaohu member mentions", () => {
       if (mode !== "expired") {
         f.host.sendImConversation(f.bot.id, id, "later", "后续私聊", "app")
         await eventually(() => messages(dm.conversationKey).some(m => m.content === "仅自己看"))
+        await waitForDelivery(f.service, group, dm)
       }
       const actual = messages(group.conversationKey)
       if (mode === "clear" || mode === "cancel" || mode === "expired") expect(actual).toEqual([])
@@ -7014,8 +7018,9 @@ describe("Zhaohu member mentions", () => {
           await host.searchGroupMembers(task.id, undefined, "王宁", 0)
           // The Bot independently selected both people with the same name.
           host.setReplyMentions(task.id, refs)
+          return { state: "completed", result: "核对完毕" }
         }
-        return { state: "completed", result: "核对完毕" }
+        return { state: "completed", result: "后续回复" }
       })
       enable(f.client)
       const group = await f.binding(), dm = await f.binding("dm")
@@ -7031,9 +7036,25 @@ describe("Zhaohu member mentions", () => {
       expect(sent(group.conversationKey).map(m => m.mentionMemberRefs)).toEqual([[refs[0]], [refs[1]]])
       expect(sent(dm.conversationKey)).toEqual([{ type: "text", content: "核对完毕" }])
       expect(f.store.imGateway.publicationMode(id)).toBe(mode)
-      f.host.sendImConversation(f.bot.id, id, "next", "下一条", full ? "sync" : "app")
-      await eventually(() => sent(dm.conversationKey).length === 2)
-      expect(sent(group.conversationKey)).toHaveLength(full ? 4 : 2)
+
+      // Exercise the DM-first ordering without relying on the speed of the test runner.
+      const groupPost = Promise.withResolvers<void>()
+      if (full) f.client.submitReply.mockImplementation(async reply => {
+        if (reply.conversationKey === group.conversationKey) await groupPost.promise
+        return { state: "accepted" }
+      })
+      try {
+        f.host.sendImConversation(f.bot.id, id, "next", "下一条", full ? "sync" : "app")
+        await eventually(() => sent(dm.conversationKey).length === 2)
+      } finally {
+        groupPost.resolve()
+      }
+      await waitForDelivery(f.service, group, dm)
+      expect(sent(dm.conversationKey).slice(1)).toEqual([{ type: "text", content: "后续回复" }])
+      expect(sent(group.conversationKey).slice(2)).toEqual(full ? [
+        { type: "text", content: APP_GROUP_MESSAGE_PREFIX + "下一条" },
+        { type: "text", content: "后续回复" }
+      ] : [])
       expect(f.errors).toEqual([])
     }
   )

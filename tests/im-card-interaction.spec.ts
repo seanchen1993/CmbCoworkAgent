@@ -471,7 +471,9 @@ function testTheQuestionFormMirrorsTheTextEscapeHatch(): void {
   // Every text question accepts `其他 <回答>`, so a form without a free-text
   // control would be strictly weaker than the short code it replaces.
   assert.deepEqual(keys, ["q1", `q1${QUESTION_OTHER_SUFFIX}`])
-  assert.equal(controls[0].title, "问题二：范围\n只改前端吗？")
+  assert.equal(controls[0].title, "问题二：范围")
+  assert.equal(controls[1].title, "问题二：范围 · 其他")
+  assert.match(JSON.stringify(content.slice(0, content.indexOf(interactive))), /只改前端吗？/)
   assert.doesNotMatch(JSON.stringify(content), /问题一|合到哪个分支|release/)
   console.log("PASS testTheQuestionFormMirrorsTheTextEscapeHatch")
 }

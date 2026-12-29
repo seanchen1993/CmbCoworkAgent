@@ -313,14 +313,18 @@ async function testPromptAndSingleUseOptionAnswer(): Promise<void> {
     const card = context.cardJson()
     const components: Array<{
       type: string
+      list?: Array<{ content: string }>
       inputControlArray?: Array<{ title: string; optionArray?: Array<{ text: string; value: string }> }>
     }> = JSON.parse(card)
     const formIndex = components.findIndex((component) => component.type === "interactive")
     assert.ok(formIndex > 0)
-    assert.doesNotMatch(JSON.stringify(components.slice(0, formIndex)), /问题一|导出格式用哪种|CSV/)
+    const body = components.slice(0, formIndex).filter((component) => component.type === "content")
+    const heading = body.findIndex((component) => component.list?.[0]?.content === "问题一：格式")
+    assert.ok(heading >= 0)
+    assert.deepEqual(body[heading].list, [{ type: [1], content: "问题一：格式" }])
     const selector = components[formIndex].inputControlArray?.[0]
-    assert.deepEqual(selector?.title.split("\n"), [
-      "问题一：格式",
+    assert.equal(selector?.title, "问题一：格式")
+    assert.deepEqual(body[heading + 1].list?.map((span) => span.content).join("").split("\n"), [
       "导出格式用哪种？",
       "1. CSV (Recommended)（兼容性最好。）",
       "2. Excel（保留表格格式。）",

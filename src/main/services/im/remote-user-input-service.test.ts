@@ -145,7 +145,7 @@ it.each([false, true])("preserves single choice, free text and desktop completio
   expect(await desktop.answer("1")).toContain("不存在")
 })
 
-it("groups each question and its full choices with the answer field in one group form", () => {
+it("keeps long questions and numbered choices in the card body when control titles are clipped", () => {
   const headings = [
     "问题一", "问题二", "问题三", "问题四", "问题五",
     "问题六", "问题七", "问题八", "问题九", "问题十"
@@ -157,20 +157,29 @@ it("groups each question and its full choices with the answer field in one group
     options: [{ label: "周期可含未来日期", description: "按日历周期统计，结束日期可以在当前日期之后".repeat(3) }, { label: "仅统计已发生数据" }]
   }))
   const card = buildQuestionCard({ group: true, targetLabel: "群任务", questions, tag: "test" })
-  expect(card.map((component) => component.type)).toEqual(["title", "status", "kv", "content", "interactive"])
+  expect(card.filter((component) => component.type === "interactive")).toHaveLength(1)
   expect(card[3].list).toEqual([{ content: "显示不全？在本群 @机器人 发送 /文字模式 开" }])
   const form = card.at(-1)!
+  expect(form.type).toBe("interactive")
   const controls = form.inputControlArray as Record<string, unknown>[]
   expect(controls).toHaveLength(questions.length * 2)
   for (const [index, question] of questions.entries()) {
-    const title = `${headings[index]}：${question.header}\n${question.question}`
-    const first = `1. 周期可含未来日期（${question.options[0].description}）`
-    const second = "2. 仅统计已发生数据"
+    const title = `${headings[index]}：${question.header}`
+    expect(card[4 + 2 * index]).toMatchObject({ type: "content", list: [{ type: [1], content: title }] })
+    expect(card[5 + 2 * index]).toMatchObject({
+      type: "content",
+      list: [
+        { content: question.question },
+        { type: [1], content: "\n1. " },
+        { content: `周期可含未来日期（${question.options[0].description}）` },
+        { type: [1], content: "\n2. " },
+        { content: "仅统计已发生数据" }
+      ]
+    })
     const control = controls[index * 2]
-    expect(control.feedbackKey).toBe(question.key)
-    expect(control.title).toBe([title, first, second].join("\n"))
+    expect(control).toMatchObject({ title, feedbackKey: question.key })
     expect(controls[index * 2 + 1]).toMatchObject({
-      title: "其他",
+      title: `${title} · 其他`,
       feedbackKey: `${question.key}__other`
     })
     if (question.allowMultiple) {
@@ -181,7 +190,7 @@ it("groups each question and its full choices with the answer field in one group
     } else {
       expect(control).toMatchObject({
         subType: "listSelector", isMultiple: false,
-        optionArray: [{ text: "1. 周期可含未来日期", value: "0" }, { text: second, value: "1" }]
+        optionArray: [{ text: "1. 周期可含未来日期", value: "0" }, { text: "2. 仅统计已发生数据", value: "1" }]
       })
     }
   }

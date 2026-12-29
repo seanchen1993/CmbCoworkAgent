@@ -301,16 +301,24 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
   for (const [index, question] of input.questions.entries()) {
     // Keep the original ordinal and feedback key after a partial text reply.
     if (question.answered) continue
-    // Zhaohu clips long dropdown entries. Keep descriptions with the question
-    // and use the same numbered labels for the compact selector.
-    const labels = question.options.map((option, i) => `${i + 1}. ${option.label}`)
-    const lines = [questionTitle(question.header, index), question.question]
-    if (question.allowMultiple || question.options.some((option) => option.description)) {
-      question.options.forEach(({ description }, i) => {
-        lines.push(description ? `${labels[i]}（${description}）` : labels[i])
-      })
-    }
-    const title = lines.join("\n")
+    // Zhaohu clips control titles to one line and truncates long dropdown entries.
+    // Keep the full question and numbered choices in the card body above the form.
+    const title = questionTitle(question.header, index)
+    components.push(
+      { type: "content", model: 0, list: [{ type: [1], content: title }] },
+      {
+        type: "content",
+        model: 0,
+        // Rich-text spans are concatenated without implicit line breaks.
+        list: [
+          { content: question.question },
+          ...question.options.flatMap((option, i) => [
+            { type: [1], content: `\n${i + 1}. ` },
+            { content: option.description ? `${option.label}（${option.description}）` : option.label }
+          ])
+        ]
+      }
+    )
     // The gateway contract defines string feedback, but not native multi-selector
     // encoding. Use the supported text input with an explicit numbered format.
     controls.push(
@@ -333,7 +341,10 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
             required: false,
             selectModel: LIST_SELECT_CUSTOM_OPTIONS,
             isMultiple: false,
-            optionArray: labels.map((text, i) => ({ text, value: String(i) }))
+            optionArray: question.options.map((option, i) => ({
+              text: `${i + 1}. ${option.label}`,
+              value: String(i)
+            }))
           }
     )
     // The client caps this box at 1000 characters, where the typed
@@ -341,7 +352,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
     // belongs in a message, and the short code under the card still takes it.
     controls.push({
       subType: "inputBox",
-      title: "其他",
+      title: `${title} · 其他`,
       promptText: "以上选项都不合适时填写",
       feedbackKey: `${question.key}${QUESTION_OTHER_SUFFIX}`,
       required: false,
