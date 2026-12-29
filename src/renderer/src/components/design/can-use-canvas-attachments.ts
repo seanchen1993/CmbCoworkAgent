@@ -1,18 +1,24 @@
 import {
   attachmentExtensions,
-  MAX_DESIGN_FILE_BYTES,
-  MAX_DESIGN_PICKER_FILES,
-  MAX_DESIGN_ATTACHMENT_CHARS,
+  chatImageExtensions,
+  isPagedChatDocument,
   type FileAttachment
 } from "../../../../shared/file-attachment"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../../../shared/attachment-budget-policy"
 
 export function canUseCanvasAttachments(files: readonly FileAttachment[]): boolean {
-  return files.length <= MAX_DESIGN_PICKER_FILES &&
-    files.reduce((total, file) => total + file.content.length, 0) <= MAX_DESIGN_ATTACHMENT_CHARS &&
-    files.every((file) =>
+  return files.length <= DEFAULT_ATTACHMENT_BUDGET_POLICY.maxFiles &&
+    files.reduce((total, file) => total + file.content.length, 0) <= DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTextChars &&
+    files.reduce((total, file) => total + file.size, 0) <= DEFAULT_ATTACHMENT_BUDGET_POLICY.maxTotalBytes &&
+    files.every((file) => {
+      const extension = file.filename.match(/\.[^.]+$/)?.[0]?.toLowerCase() ?? ""
+      const visual = Boolean(file.image || file.embeddedImages?.length || chatImageExtensions.includes(extension) || isPagedChatDocument(file.filename))
+      return (
       file.filename.length <= 512 &&
-      attachmentExtensions.includes(file.filename.match(/\.[^.]+$/)?.[0]?.toLowerCase() ?? "") &&
-      Number.isSafeInteger(file.size) && file.size > 0 && file.size <= MAX_DESIGN_FILE_BYTES &&
-      Boolean(file.content.trim())
-    )
+      (attachmentExtensions.includes(extension) || chatImageExtensions.includes(extension) || isPagedChatDocument(file.filename)) &&
+      Number.isSafeInteger(file.size) && file.size > 0 &&
+      file.size <= (chatImageExtensions.includes(extension) ? DEFAULT_ATTACHMENT_BUDGET_POLICY.maxImageBytes : DEFAULT_ATTACHMENT_BUDGET_POLICY.maxDocumentBytes) &&
+      (visual || Boolean(file.content.trim()))
+      )
+    })
 }

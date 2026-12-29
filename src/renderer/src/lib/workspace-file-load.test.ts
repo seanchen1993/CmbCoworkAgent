@@ -155,23 +155,28 @@ describe("workspace file loading", () => {
       const rightPanel = readFileSync(new URL("../components/panels/RightPanel.tsx", import.meta.url), "utf8")
         .replace(/\r\n/g, "\n")
       const revision = rightPanel.match(/<FileTreeNode\s[\s\S]*?\brevision=\{([^}\n]+)\}/)?.[1]
-      const compareRows = rightPanel.match(/const FileTreeNode = memo\([\s\S]*?\n  \(prevProps, nextProps\) => \{([\s\S]*?)\n  \}\n\)/)?.[1]
+      const compareRows = rightPanel.match(/const FileTreeNode = memo\([\s\S]*?\n {2}\(prevProps, nextProps\) => \{([\s\S]*?)\n {2}\}\n\)/)?.[1]
       expect(revision).toBeDefined()
       expect(compareRows).toBeDefined()
-      const readRevision = new Function("node", "expanded", `return ${revision}`) as (
-        node: WorkspaceFileTreeNode, expanded: ReadonlySet<string>
-      ) => number | boolean
-      const rowProps = (node: WorkspaceFileTreeNode, expanded: ReadonlySet<string>) => ({
-        node, revision: readRevision(node, expanded), expanded, depth: 0, workspacePath
+      const expansion = rightPanel.match(/const isFileTreePathExpanded = [^\n]+=>\n {2}([^\n]+)/)?.[1]
+      expect(expansion).toBeDefined()
+      const isFileTreePathExpanded = new Function("expanded", "path", "defaultExpandAll", `return ${expansion}`)
+      const revisionFn = new Function("node", "expanded", "defaultExpandAll", "isFileTreePathExpanded", `return ${revision}`)
+      const rowProps = (node: WorkspaceFileTreeNode, expanded: ReadonlySet<string>, defaultExpandAll = false) => ({
+        node, revision: revisionFn(node, expanded, defaultExpandAll, isFileTreePathExpanded) as number | boolean,
+        expanded, defaultExpandAll, depth: 0, workspacePath
       })
-      const memoEqual = new Function("prevProps", "nextProps", compareRows!) as (
-        previous: ReturnType<typeof rowProps>, next: ReturnType<typeof rowProps>
-      ) => boolean
+      const compareFn = new Function("prevProps", "nextProps", "isFileTreePathExpanded", compareRows!)
+      const memoEqual = (previous: ReturnType<typeof rowProps>, next: ReturnType<typeof rowProps>) =>
+        compareFn(previous, next, isFileTreePathExpanded) as boolean
       const expanded = new Set(["/dir"])
       const collapsed = new Set<string>()
       const previousFile = rowProps(visibleTree.nodesByPath.get("added.ts")!, expanded)
       const previousOpenDir = rowProps(visibleTree.nodesByPath.get("dir")!, expanded)
       const previousClosedDir = rowProps(previousOpenDir.node, collapsed)
+      const defaultOpenDir = rowProps(previousOpenDir.node, collapsed, true)
+      const defaultClosedDir = rowProps(previousOpenDir.node, expanded, true)
+      expect(memoEqual(defaultOpenDir, defaultClosedDir)).toBe(false)
       const previousUnchangedFile = rowProps(visibleTree.nodesByPath.get("dir/original.ts")!, expanded)
       expect(previousFile.node.file?.size).toBe(20)
 
@@ -196,6 +201,8 @@ describe("workspace file loading", () => {
         expect(dir.children.map(child => child.path)).toContain("/dir/new.ts")
         expect(memoEqual(previousOpenDir, rowProps(dir, expanded))).toBe(false)
         expect(memoEqual(previousClosedDir, rowProps(dir, collapsed))).toBe(true)
+        expect(memoEqual(defaultOpenDir, rowProps(dir, collapsed, true))).toBe(false)
+        expect(memoEqual(defaultClosedDir, rowProps(dir, expanded, true))).toBe(true)
         expect(memoEqual(previousUnchangedFile, rowProps(visibleTree.nodesByPath.get("dir/original.ts")!, expanded))).toBe(true)
         expect(getWorkspaceFilePathIndex(snapshot.files)?.has(added.path)).toBe(false)
         const confirmed = (await loadWorkspaceFilesDeduped("parent", workspacePath)).files

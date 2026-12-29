@@ -1,4 +1,4 @@
-import { SIDEBAR_EXACT_FIELDS, isSidebarChat, type SidebarCursor, type SidebarQuery } from "../../shared/chat-sidebar"
+import { SIDEBAR_EXACT_FIELDS, isSidebarChat, isProductSidebarChat, type SidebarCursor, type SidebarQuery } from "../../shared/chat-sidebar"
 import type { DatabaseSync } from "node:sqlite"
 import { matchesThreadIncarnationSnapshot } from "../../shared/thread-incarnation"
 import { threadSearchIdentitySql, threadSearchRouteFromRow } from "../thread-search/reader"
@@ -539,6 +539,7 @@ function readSidebarPage(
   cancellation: Int32Array,
   startedAt: number
 ) {
+  if (query.mode === "product" && !query.ids?.length) throw new Error("产品会话查询须指定 ID")
   const key = query.sort === "created" ? "created_at" : "updated_at"
   const predicate = query.ids
     ? ` AND thread_id IN (${query.ids.map(() => "?").join(",")})`
@@ -584,7 +585,7 @@ function readSidebarPage(
     sourceBytes += rowSourceBytes(row)
     if (!full || !Number.isSafeInteger(row.created_at) || !Number.isSafeInteger(row.updated_at) ||
         Math.abs(Number(row.created_at)) > 8640000000000000 || Math.abs(Number(row.updated_at)) > 8640000000000000) skipped++
-    else if (isSidebarChat(id, full)) {
+    else if (query.mode === "product" ? isProductSidebarChat(id, full) : isSidebarChat(id, full)) {
       const thread = rowToThread(row, cancellation, false, full)
       const token = full.cmb_thread_incarnation
       if (!thread || (token != null && (typeof token !== "string" || !token || token.length > 4096)) ||
@@ -596,6 +597,7 @@ function readSidebarPage(
         for (const field of SIDEBAR_EXACT_FIELDS) {
           if (Object.hasOwn(full, field)) metadata[field] = full[field]
         }
+        if (query.mode === "product") metadata.requirementId = full.requirementId
         const size = Buffer.byteLength(JSON.stringify(thread)) + 1
         if (size > THREAD_LIST_PAGE_MAX_BYTES - 32768) skipped++
         else {

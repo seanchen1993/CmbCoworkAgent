@@ -1,5 +1,13 @@
-import { type AgentOutputStyle } from "./agent-output-style"
-import type { CanvasContextDocument, CanvasImageInput, CanvasRunProgress, CanvasRunTarget, CanvasScenario } from "./design-canvas"
+import { isAgentOutputStyle, type AgentOutputStyle } from "./agent-output-style"
+import type {
+  CanvasContextDocument,
+  CanvasImageInput,
+  CanvasRunProgress,
+  CanvasLayoutDiagnostic,
+  CanvasRunTarget,
+  CanvasScenario
+} from "./design-canvas"
+import type { CanvasLayoutPlan, CanvasPlanningProfile, CanvasViewPlan } from "./design-canvas-plan"
 import type { DesignPageAssetRole } from "./design-assets"
 import type { DesignUiPatch } from "./design-ui-patch"
 import type {
@@ -29,9 +37,50 @@ import type { DesignTweakValue } from "./design-protocol"
 import type { DesignEditCommand, DesignEditableDocument } from "./design-edit"
 import { SINGLE_DESIGN_VARIANT_PROMPT } from "./design-variation-policy"
 import type { ModelRetryInfo } from "./model-retry-settings"
+import type { DesignGroupRoute, DesignPageRole } from "./design-group-route"
+import type { DesignGroupExportResult } from "./design-group-export"
+import type { DesignGateCheckpoint, DesignGateStage, DesignGateAnswer } from "./design-gates"
+import {
+  validateDesignSkillCapabilities,
+  type DesignSkillCapabilities
+} from "./design-skill-capabilities"
+import {
+  classifyDesignConversationIntent,
+  type DesignConversationIntent
+} from "./design-conversation-intent"
+import type { UserInputRequest } from "../main/types"
+import type { DesignGoalEvent, DesignGoalProjection } from "./design-goal"
+export type { DesignGoalProjection } from "./design-goal"
 
 export type { TabState, Message, SessionMeta }
 export type DesignOutputMode = "html" | "vector"
+export type DesignMultiPageMode = "auto" | "single" | "multi"
+
+const MULTI_PAGE_CONCEPTS = [
+  /(?:列表|清单|list)\s*页?/i,
+  /(?:详情|明细|detail)\s*页?/i,
+  /(?:表单|form)\s*页?/i,
+  /(?:弹窗|对话框|modal|dialog)\s*页?/i,
+  /(?:仪表盘|dashboard)\s*页?/i,
+  /(?:登录|登陆|login)\s*页?/i,
+  /(?:注册|signup|sign\s*up)\s*页?/i,
+  /(?:首页|主页|home)\s*页?/i,
+  /(?:设置|配置|settings?)\s*页?/i,
+  /(?:购物车|cart)\s*页?/i,
+  /(?:结算|checkout)\s*页?/i
+] as const
+
+/** Detects an ordinary request that names at least two distinct page concepts. */
+export function detectMultiPageDesignRequest(prompt: string): boolean {
+  if (typeof prompt !== "string" || !prompt.trim()) return false
+  if (/(?:单页|单页面|single[\s-]*page|one[\s-]*page)/i.test(prompt)) return false
+  const matches = new Set<string>()
+  for (const [index, pattern] of MULTI_PAGE_CONCEPTS.entries()) {
+    if (pattern.test(prompt)) matches.add(String(index))
+  }
+  return matches.size >= 2
+}
+
 export interface DesignBrief {
   id: string
   revision: number
@@ -40,11 +89,21 @@ export interface DesignBrief {
   modelId?: string
   files?: FileAttachment[]
   requirementSummary?: string
+  /** Slash-menu templates use a SKILL.md file, but are applied only after clarification. */
+  templateSkill?: DesignSkillReference
+  /** Host-validated skill reference for non-template skills that still own a Design gate. */
+  skillReference?: DesignSkillReference
   image?: NonNullable<TabState["attachedImage"]>
   canvasImages?: CanvasImageInput[]
   canvasRevision?: number
   canvasScenario?: CanvasScenario
+  canvasPlanningProfile?: CanvasPlanningProfile
   priorAnswers?: Array<{ question: QuestionDef; answer: AnswerValue }>
+  multiPageMode?: DesignMultiPageMode
+  groupPackage?: {
+    enabled: boolean
+    requestedBy: "skill" | "explicit" | "auto"
+  }
   status: "pending" | "confirmed" | "invalidated"
 }
 export interface DesignBriefConfirmation {
@@ -63,23 +122,56 @@ export interface DesignBriefAnswer {
 }
 
 export function designVectorConstraint(
-  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext">
+  state: Pick<TabState, "creationSelection" | "selectedSkill" | "codeContext" | "brief">
 ) {
   const template = state.creationSelection?.template
   if (template?.mode !== "none" && (template?.html || template?.package))
+    return "页面模板仅支持 HTML"
+  if (
+    state.selectedSkill?.source === "template" ||
+    (state.brief?.status === "pending" && state.brief.templateSkill)
+  )
     return "页面模板仅支持 HTML"
   if (state.selectedSkill) return "当前技能仅支持 HTML"
   if (state.codeContext?.length) return "关联代码仅支持 HTML"
   return null
 }
 
-export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas"
+export type DesignRunKind = "questions" | "agent" | "image" | "patch" | "canvas" | "answer"
+
+export interface DesignReadOnlyAnnotations {
+  comments?: Array<{
+    id?: string
+    text: string
+    anchor?: unknown
+    pageX?: number
+    pageY?: number
+  }>
+  drawStrokes?: Array<{ id?: string; points: Array<{ x: number; y: number }>; anchor?: unknown }>
+  drawNotes?: Array<{ id?: string; text: string; anchor?: unknown; pageX?: number; pageY?: number }>
+  drawElementHints?: Array<{ strokeId: string; elements: string[] }>
+}
+
+export interface DesignReadOnlyTurn {
+  runId: string
+  prompt: string
+  answer: string
+  createdAt: number
+  artifactRevision: number
+  canvasRevision?: number
+}
+
 export interface DesignRunRequest {
+  expectedWorkspaceRevision?: number
   requestId: string
   designSessionId: string
   kind: DesignRunKind
+  intent?: DesignConversationIntent
+  skillPersistence?: "session" | "one_shot"
+  readOnlyAnnotations?: DesignReadOnlyAnnotations
   prompt: string
   canvasScenario?: CanvasScenario
+  canvasPlanningProfile?: CanvasPlanningProfile
   canvasTarget?: CanvasRunTarget
   canvasImages?: CanvasImageInput[]
   canvasDocuments?: CanvasContextDocument[]
@@ -88,8 +180,15 @@ export interface DesignRunRequest {
   canvasReferences?: {
     documents?: Array<{ filename: string; text: string; truncated?: boolean }>
     image?: { base64: string; mimeType: "image/webp" }
+    images?: Array<{ base64: string; mimeType: "image/webp" }>
   }
   modelId?: string
+  /** Main-process Design attachment references. Renderer never sends image bytes for ordinary attachments. */
+  attachmentImageIds?: string[]
+  attachments?: FileAttachment[]
+  /** The current turn intentionally sends document text without visual attachment bytes. */
+  omitVisualAttachments?: boolean
+  imageDataList?: Array<{ base64: string; mimeType: string }>
   cleanUserMsg?: string
   isIteration?: boolean
   pageAssetIds?: string[]
@@ -113,6 +212,26 @@ export interface DesignRunRequest {
   submittedUserMessage?: Message
   clearComposerOnStart?: boolean
   firstTurn?: boolean
+  multiPageMode?: DesignMultiPageMode
+  groupPackage?: {
+    enabled: boolean
+    requestedBy: "skill" | "explicit" | "auto"
+    groupId?: string
+    stage?: "stage-minus-one" | "stage-one" | "stage-two" | "commit"
+    runId?: string
+    candidatePages?: string[]
+    selectedPages?: string[]
+  }
+  /** Internal continuation metadata for a Design-scoped Goal turn. */
+  goalTurn?: {
+    goalId: string
+    activeWindowId: string
+    turn: number
+    baselineArtifactRevision?: number
+    baselineTweakRevision?: number
+    baselineCanvasRevision?: number
+    hiddenContinuation: boolean
+  }
 }
 
 export function buildDesignDraftResumePrompt(
@@ -141,8 +260,13 @@ export interface DesignRunEvent {
   canvasSummary?: string
   canvasSections?: string[]
   canvasReferenceNotes?: string
+  canvasViewPlan?: CanvasViewPlan
+  canvasLayoutPlan?: CanvasLayoutPlan
   canvasOutcome?: CanvasRunProgress["outcome"]
+  canvasLayoutDiagnostics?: CanvasLayoutDiagnostic[]
+  canvasLayoutChecked?: boolean
   errorCode?: string
+  preserveGate?: boolean
   preview?: DesignDraftPreview
   tweaks?: DesignTweaksState | null
   metrics?: DesignGenerationMetrics
@@ -176,6 +300,10 @@ export interface DesignRunEvent {
     assetBackedPreview?: boolean
     fullEdit?: boolean
   }
+  answer?: string
+  /** The patch executor returned a response without changing the artifact. */
+  answerOnly?: boolean
+  userInput?: UserInputRequest
 }
 export interface DesignSessionSettings {
   memoryEnabled: boolean
@@ -185,6 +313,217 @@ export interface DesignSessionSettings {
 export const DEFAULT_DESIGN_SESSION_SETTINGS: Readonly<DesignSessionSettings> = {
   memoryEnabled: false,
   outputStyle: "default"
+}
+
+export interface DesignCreationOptions {
+  groupId?: string | null
+  initialSettings?: Partial<DesignSessionSettings>
+  telemetryContext?: {
+    entrySurface?: string
+    requirementId?: string
+    requirementAttribution?: "local_requirement" | "requirement_space" | "independent"
+  }
+  /** Main-process-only import metadata. It is bounded again before emission. */
+  telemetry?: {
+    requestId?: string
+    jobId?: string
+    commandId?: string
+    importSource?: string
+    importMode?: "new_session" | "insert_existing"
+  }
+}
+
+export function validateDesignSettingsPatch(settings: Partial<DesignSessionSettings>): void {
+  if (
+    !settings ||
+    typeof settings !== "object" ||
+    Array.isArray(settings) ||
+    Object.entries(settings).some(([key, value]) =>
+      key === "memoryEnabled"
+        ? typeof value !== "boolean"
+        : key !== "outputStyle" || !isAgentOutputStyle(value)
+    )
+  ) {
+    throw new Error("无效的设计会话设置")
+  }
+}
+
+export function initialDesignSettings(
+  settings?: Partial<DesignSessionSettings>
+): DesignSessionSettings {
+  if (settings !== undefined) validateDesignSettingsPatch(settings)
+  return { ...DEFAULT_DESIGN_SESSION_SETTINGS, ...settings }
+}
+
+/** Stable across object key order, omitted defaults and later changes to a live session. */
+export function designCreationKey(
+  options: DesignCreationOptions & {
+    designSystemId?: string | null
+    preferredModelId?: string | null
+  }
+): string {
+  const { memoryEnabled, outputStyle } = initialDesignSettings(options.initialSettings)
+  return JSON.stringify([
+    options.groupId ?? null,
+    memoryEnabled,
+    outputStyle,
+    options.designSystemId ?? null,
+    options.preferredModelId ?? null
+  ])
+}
+
+export interface DesignGroupDefaults {
+  defaultDesignSystemId: string | null
+  defaultWorkspaceParentPath: string | null
+  defaultRequirementContext: { requirementId: string; title: string; summary?: string } | null
+  defaultModelId: string | null
+  defaultOutputMode: DesignOutputMode
+}
+
+export interface DesignGroupMeta extends DesignGroupDefaults {
+  id: string
+  title: string
+  createdAt: number
+  updatedAt: number
+  sortOrder: number
+  pinned: boolean
+}
+
+export interface DesignGroupSummary extends DesignGroupMeta {
+  childCount: number
+  runningCount: number
+  approvalCount: number
+  unreadCount: number
+  lastActivityAt: number
+}
+
+export interface DesignGroupsChanged {
+  revision: number
+  groups: DesignGroupSummary[]
+}
+export interface DesignGroupCreateRequest {
+  title: string
+  defaults?: Partial<DesignGroupDefaults>
+}
+export interface DesignGroupRenameRequest {
+  id: string
+  title: string
+  expectedTitle?: string
+}
+export interface DesignGroupDefaultsRequest {
+  id: string
+  defaults: Partial<DesignGroupDefaults>
+}
+export interface DesignPinRequest {
+  id: string
+  pinned: boolean
+}
+/** A null reference appends to the current pinned or unpinned section. */
+export interface DesignReorderRequest {
+  id: string
+  beforeId: string | null
+}
+export interface DesignGroupPromoteRequest extends DesignGroupCreateRequest {
+  id: string
+  requestId: string
+  initialRoute?: {
+    routePath: string
+    sourceEntryPath?: string
+    pageRole?: DesignPageRole
+    revision?: number
+  }
+}
+export interface DesignSessionGroupRequest {
+  id: string
+  groupId: string | null
+  expectedGroupId?: string | null
+}
+export interface DesignGroupDeleteRequest {
+  id: string
+  requestId: string
+  mode: "dissolve" | "delete-children"
+  /** Restrict a retry to confirmed IDs that are still members. */
+  retryIds?: string[]
+}
+export interface DesignGroupDeleteResult {
+  deletedIds: string[]
+  failures: Array<{ id: string; reason: string }>
+  remainingIds: string[]
+  groupDeleted: boolean
+  busy?: boolean
+}
+export interface DesignGroupDeleteProgress {
+  requestId: string
+  groupId: string
+  sessionId: string
+  completed: number
+  total: number
+  error?: string
+}
+
+export interface DesignSessionExpandToGroupRequest {
+  sessionId: string
+  requestId: string
+  groupTitle?: string
+  initialRoutePath?: string
+  pages: Array<{
+    title: string
+    routePath: string
+    pageRole?: DesignPageRole
+    prompt?: string
+  }>
+}
+
+export interface DesignSessionExpandToGroupResult {
+  group: DesignGroupMeta
+  primaryRoute: DesignGroupRoute
+  addedRoutes: DesignGroupRoute[]
+}
+
+export interface DesignGroupApi {
+  listGroups(): Promise<DesignGroupsChanged>
+  createGroup(request: DesignGroupCreateRequest): Promise<DesignGroupMeta>
+  renameGroup(request: DesignGroupRenameRequest): Promise<DesignGroupMeta>
+  setGroupDefaults(request: DesignGroupDefaultsRequest): Promise<DesignGroupMeta>
+  setGroupPinned(request: DesignPinRequest): Promise<DesignGroupMeta>
+  reorderGroup(request: DesignReorderRequest): Promise<DesignGroupMeta>
+  promoteSessionToGroup(request: DesignGroupPromoteRequest): Promise<DesignGroupMeta>
+  expandSessionToGroup: (
+    request: DesignSessionExpandToGroupRequest
+  ) => Promise<DesignSessionExpandToGroupResult>
+  setSessionGroup(request: DesignSessionGroupRequest): Promise<SessionMeta>
+  reorderSession(request: DesignReorderRequest): Promise<SessionMeta>
+  setSessionPinned(request: DesignPinRequest): Promise<SessionMeta>
+  removeGroup(request: DesignGroupDeleteRequest): Promise<DesignGroupDeleteResult>
+  onGroupsChanged(listener: (change: DesignGroupsChanged) => void): () => void
+  onGroupDeleteProgress(listener: (progress: DesignGroupDeleteProgress) => void): () => void
+  listGroupRoutes(groupId: string): Promise<DesignGroupRoute[]>
+  resolveGroupRoute(groupId: string, routePath: string): Promise<DesignGroupRoute | null>
+  updateSessionRoute(request: {
+    sessionId: string
+    routePath: string
+    pageRole?: DesignPageRole
+    expectedRevision?: number
+  }): Promise<DesignGroupRoute>
+  exportGroupZip(request: {
+    groupId: string
+    destinationPath?: string
+  }): Promise<DesignGroupExportResult>
+  exportGroupFolder(request: {
+    groupId: string
+    destinationPath?: string
+  }): Promise<DesignGroupExportResult>
+  listGroupDeliverables(groupId: string): Promise<unknown[]>
+  startGate(request: {
+    sessionId: string
+    stage: DesignGateStage
+    runId: string
+    payload: unknown
+  }): Promise<DesignGateCheckpoint>
+  getGateCheckpoint(sessionId: string, stage: DesignGateStage): Promise<DesignGateCheckpoint | null>
+  submitGateAnswer(answer: Omit<DesignGateAnswer, "windowId">): Promise<DesignGateCheckpoint>
+  cancelGate(request: { sessionId: string; stage: DesignGateStage }): Promise<DesignGateCheckpoint>
+  getGroupFlowMap: (groupId: string) => Promise<import("./design-group-flow").DesignGroupFlowMap>
 }
 
 export interface DesignSessionSettingsPatch {
@@ -204,6 +543,9 @@ export interface DesignSessionSnapshot {
   settings?: DesignSessionSettings
   settingsRevision?: number
   workspaceRevision?: number
+  workspacePolicyVersion?: number
+  route?: DesignGroupRoute
+  goal?: DesignGoalProjection | null
 }
 export interface DesignSessionChange {
   id: string
@@ -213,14 +555,48 @@ export interface DesignSessionChange {
   deleted?: boolean
   uiPatch?: DesignUiPatch
   baseSeq?: number
+  /** Merge meta (and lastSeenSeq if present) only onto a snapshot matching baseSeq. */
+  metadataOnly?: boolean
+  lastSeenSeq?: number
   draftHtmlOmitted?: boolean
+  goal?: DesignGoalProjection | null
 }
 export interface DesignSessionSeed {
   id: string
   meta: SessionMeta
   state: TabState
   workspacePath: string | null
+  workspacePolicyVersion?: number
 }
+export type DesignRequirementWorkspace =
+  | { source: "local"; requirementId: string; workspacePath: string }
+  | { source: "space"; requirementId: string; title: string; workspacePath?: string }
+  | { source: "remote"; linkedRequirementIds: string[] }
+  | { source: "last-work-dir" }
+
+export type DesignSessionCreateRequest = DesignCreationOptions &
+  Omit<DesignSessionSeed, "workspacePath" | "workspacePolicyVersion"> &
+  (
+    | { workspaceParentPath?: string; requirementWorkspace?: never }
+    | { requirementWorkspace: DesignRequirementWorkspace; workspaceParentPath?: never }
+  )
+
+export interface DesignRequirementWorkspaceRequest {
+  id: string
+  requirementWorkspace: DesignRequirementWorkspace
+  expectedWorkspaceRevision: number
+  confirmation?: { destination: string; seq: number }
+}
+
+export type DesignRequirementWorkspaceResult =
+  | { status: "ready" | "running" | "unconfigured"; snapshot: DesignSessionSnapshot }
+  | { status: "confirmation-required"; destination: string; seq: number }
+
+export interface DesignWorkspaceGuard {
+  sessionId: string
+  expectedWorkspaceRevision: number
+}
+
 export interface DesignSessionRenameRequest {
   id: string
   title: string
@@ -248,14 +624,23 @@ export interface DesignApprovalCommand {
   receiptId?: string
 }
 
-export interface DesignSessionApi {
+/** Older session-only clients can omit group support. The desktop bridge requires both APIs. */
+export interface DesignSessionApi extends Partial<DesignGroupApi> {
+  goalControl?: (sessionId: string, message: string, options?: { modelId?: string }) => Promise<import("./design-goal").DesignGoalControlResult>
+  getGoalState?: (sessionId: string) => Promise<DesignGoalProjection>
+  getGoalEvents?: (sessionId: string, limit?: number) => Promise<DesignGoalEvent[]>
   openCommitReview?: (request: {
-    id: string; source: "artifact" | "approval"; requestId?: string; expectedArtifactRevision?: number
+    id: string
+    source: "artifact" | "approval"
+    requestId?: string
+    expectedArtifactRevision?: number
   }) => Promise<DesignCommitReview>
   decideApproval?: (request: DesignApprovalCommand) => Promise<{ accepted: boolean }>
 
   patchSettings?: (request: DesignSessionSettingsPatch) => Promise<DesignSessionSnapshot>
-  getSystemPromptPreview?: (id: string) => Promise<{ prompt: string | null; updatedAt: number | null }>
+  getSystemPromptPreview?: (
+    id: string
+  ) => Promise<{ prompt: string | null; updatedAt: number | null }>
   getSystemConstraints?: (id: string) => Promise<{ rules: Array<{ label: string; text: string }> }>
 
   rename?: (request: DesignSessionRenameRequest) => Promise<DesignSessionSnapshot>
@@ -274,8 +659,8 @@ export interface DesignSessionApi {
   previewVisible?: (id: string, runId: string, revision: number) => Promise<void>
   migrate: (seeds: DesignSessionSeed[]) => Promise<SessionMeta[]>
   list: () => Promise<SessionMeta[]>
-  create: (seed: DesignSessionSeed) => Promise<DesignSessionSnapshot>
-  open: (id: string) => Promise<DesignSessionSnapshot>
+  create: (seed: DesignSessionCreateRequest) => Promise<DesignSessionSnapshot>
+  open: (id: string, options?: { preserveWorkspace: true }) => Promise<DesignSessionSnapshot>
   close: (id: string) => Promise<void>
   patch: (
     id: string,
@@ -284,11 +669,23 @@ export interface DesignSessionApi {
   ) => Promise<DesignSessionSnapshot>
   start: (request: DesignRunRequest) => Promise<DesignSessionSnapshot>
   stop: (id: string) => Promise<DesignSessionSnapshot>
-  retry: (id: string, requestId: string) => Promise<DesignSessionSnapshot>
-  setWorkspace: (id: string, path: string) => Promise<DesignSessionSnapshot>
+  retry: (
+    id: string,
+    requestId: string,
+    expectedWorkspaceRevision?: number
+  ) => Promise<DesignSessionSnapshot>
+  setWorkspace: (
+    id: string,
+    workspaceParentPath: string,
+    expectedWorkspaceRevision: number
+  ) => Promise<DesignSessionSnapshot>
+  useRequirementWorkspace?: (
+    request: DesignRequirementWorkspaceRequest
+  ) => Promise<DesignRequirementWorkspaceResult>
   delete: (id: string) => Promise<void>
   markRead: (id: string, seq: number) => Promise<void>
   onChange: (listener: (change: DesignSessionChange) => void) => () => void
+  onCanvasPreviewMode?: (listener: (event: { sessionId: string; mode: "preview" | "editor" }) => void) => () => void
 }
 export const DESIGN_UI_FIELDS = [
   "canvasViewport",
@@ -342,32 +739,92 @@ export function shouldSkipDesignQuestions(prompt: string): boolean {
   return DIRECT_DESIGN_REQUEST_PATTERN.test(prompt)
 }
 
+export function normalizeDesignSkillReference(
+  raw: unknown,
+  draft?: DesignSkillReference | null
+): DesignSkillReference | null {
+  if (!raw || typeof raw !== "object") return null
+  const skill = raw as Partial<DesignSkillReference>
+  const name = typeof skill.name === "string" ? skill.name.trim() : ""
+  const path = typeof skill.path === "string" ? skill.path.trim() : ""
+  if (!name || !path) return null
+  const source =
+    skill.source ??
+    (typeof draft?.path === "string" && draft.path.trim() === path ? draft.source : undefined)
+  // Renderer catalog entries may carry host-validated capabilities for local gating.
+  // Main-process request handling always re-reads SKILL.md and overwrites this value.
+  let normalizedCapabilities: DesignSkillCapabilities | undefined
+  try {
+    normalizedCapabilities = skill.capabilities
+      ? validateDesignSkillCapabilities(skill.capabilities)
+      : undefined
+  } catch {
+    normalizedCapabilities = undefined
+  }
+  return source === "template"
+    ? {
+        name,
+        path,
+        source,
+        ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {})
+      }
+    : { name, path, ...(normalizedCapabilities ? { capabilities: normalizedCapabilities } : {}) }
+}
+
+export function shouldUseReadOnlyAnswer(
+  prompt: string,
+  state: Pick<TabState, "html" | "draftPreview" | "canvas" | "brief"> | undefined
+): boolean {
+  if (!state || state.brief?.status === "pending") return false
+  if (!state.html?.trim() && !state.draftPreview?.html?.trim() && !(state.canvas && state.canvas.revision > 0)) return false
+  return classifyDesignConversationIntent(prompt) === "read_only"
+}
+
 export function firstDesignRunKind(
   mode: DesignOutputMode,
   prompt: string,
-  options: { image?: boolean; skill?: boolean } = {}
+  options: {
+    image?: boolean
+    skill?: DesignSkillReference | null
+    hasExistingDesign?: boolean
+    briefPending?: boolean
+  } = {}
 ): "questions" | "canvas" | "image" | "agent" {
-  if (!options.image && !options.skill && !shouldSkipDesignQuestions(prompt)) return "questions"
+  const { image, skill } = options
+  if (
+    options.briefPending ||
+    (!options.hasExistingDesign && classifyDesignConversationIntent(prompt) === "read_only")
+  )
+    return "questions"
+  if (skill?.capabilities?.artifactMode === "group-package") return "questions"
+  if (skill && skill.source !== "template") return "agent"
+  if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
+    return "questions"
   if (mode === "vector") return "canvas"
-  return options.image && !options.skill ? "image" : "agent"
+  return image && !skill ? "image" : "agent"
 }
 
 const MULTI_VARIATION_INSTRUCTION =
   "Generate 2 distinct variations (A / B) within one HTML file for exploration. " +
   "Variation A should be conventional and safe; Variation B should be more distinctive. " +
   'Use direct body children with id="variation-a" and id="variation-b" plus concise Chinese data-label values. ' +
-  'All data-design-section IDs must be globally unique: prefix Variation A sections with a- and Variation B sections with b-.'
+  "All data-design-section IDs must be globally unique: prefix Variation A sections with a- and Variation B sections with b-."
 
 const CANONICAL_ARTIFACT_INSTRUCTION =
   'Generate exactly ONE canonical design artifact. Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", and do NOT present alternative versions.'
 
 export function buildNewDesignPrompt(
   basePrompt: string,
-  options: { designSystemId?: string | null; singleVariant?: boolean; forceVariations?: boolean } = {}
+  options: {
+    designSystemId?: string | null
+    singleVariant?: boolean
+    forceVariations?: boolean
+  } = {}
 ): string {
-  const instruction = options.singleVariant || options.designSystemId
-    ? CANONICAL_ARTIFACT_INSTRUCTION + " " + SINGLE_DESIGN_VARIANT_PROMPT
-    : MULTI_VARIATION_INSTRUCTION
+  const instruction =
+    options.singleVariant || options.designSystemId
+      ? CANONICAL_ARTIFACT_INSTRUCTION + " " + SINGLE_DESIGN_VARIANT_PROMPT
+      : MULTI_VARIATION_INSTRUCTION
   return `${basePrompt}\n\n---\n${instruction}\n\n始终使用中文回答。`
 }
 
@@ -375,7 +832,8 @@ export function clampDesignProgressText(content: string): string {
   return content
 }
 
-const CANVAS_TOOL_TAG = /<(\/?)(?:[|｜]dsml[|｜][ \t]{0,8})?(tool_calls|tool_call|invoke|parameter|function)(?=[\s>=])/i
+const CANVAS_TOOL_TAG =
+  /<(\/?)(?:[|｜]dsml[|｜][ \t]{0,8})?(tool_calls|tool_call|invoke|parameter|function)(?=[\s>=])/i
 const CANVAS_TOOL_TAG_PREFIXES = ["<", "</", "<|dsml|", "</|dsml|"].flatMap((prefix) =>
   ["tool_calls", "tool_call", "invoke", "parameter", "function"].map((tag) => prefix + tag)
 )
@@ -401,7 +859,10 @@ function createCanvasToolMarkupFilter(): (token: string) => string {
         const lastOpen = input.lastIndexOf("<")
         if (lastOpen >= 0 && input.length - lastOpen <= 32) {
           const tail = input.slice(lastOpen)
-          const prefix = tail.toLowerCase().replace(/｜/g, "|").replace(/(\|dsml\|)[ \t]{0,8}/, "$1")
+          const prefix = tail
+            .toLowerCase()
+            .replace(/｜/g, "|")
+            .replace(/(\|dsml\|)[ \t]{0,8}/, "$1")
           if (CANVAS_TOOL_TAG_PREFIXES.some((candidate) => candidate.startsWith(prefix))) {
             pendingTag = tail
             input = input.slice(0, lastOpen)
@@ -421,11 +882,13 @@ function createCanvasToolMarkupFilter(): (token: string) => string {
   }
 }
 
-export function createDesignProgressNormalizer(options: {
-  includeCode?: boolean
-  filterToolMarkup?: boolean
-  onReasoning?: (text: string) => void
-} = {}): (token: string) => string {
+export function createDesignProgressNormalizer(
+  options: {
+    includeCode?: boolean
+    filterToolMarkup?: boolean
+    onReasoning?: (text: string) => void
+  } = {}
+): (token: string) => string {
   let insideThinkBlock = false
   let insideHtmlArtifact = false
   let htmlProgressEmitted = false
@@ -527,12 +990,15 @@ export function normalizeQuestionDef(raw: unknown): QuestionDef | null {
     default:
       type = "text"
   }
-  const savedLabels = item.optionLabels && typeof item.optionLabels === "object"
-    ? item.optionLabels as Record<string, unknown> : {}
+  const savedLabels =
+    item.optionLabels && typeof item.optionLabels === "object"
+      ? (item.optionLabels as Record<string, unknown>)
+      : {}
   const readOptions = (rawOptions: unknown): Array<{ value: string; label: string }> => {
     const unique = new Map<string, string>()
     for (const option of Array.isArray(rawOptions) ? rawOptions : []) {
-      let value = "", label = ""
+      let value = "",
+        label = ""
       if (typeof option === "string") {
         value = option.trim()
         const savedLabel = savedLabels[value]
@@ -760,6 +1226,7 @@ export function createDesignState(): TabState {
   return {
     messages: [],
     html: "",
+    multiPageMode: "auto",
     draftPreview: null,
     tweaks: null,
     generationMetrics: {},
@@ -810,6 +1277,9 @@ export function createDesignState(): TabState {
     artifactMetadata: null,
     variationPanelPosition: null,
     apiHistory: [],
-    pendingApproval: null
+    pendingApproval: null,
+    pendingUserInput: null,
+    pendingUserInputs: [],
+    readOnlyTurns: []
   }
 }

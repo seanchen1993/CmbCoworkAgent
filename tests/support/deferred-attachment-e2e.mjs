@@ -39,7 +39,8 @@ export async function newProject(page, workspacePath, feature, title = feature ?
     return row.thread_id
   }, { title, workspacePath, feature })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByRole("tab", { name: "项目模式" }).click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "项目模式", exact: true }).click()
   await page.getByRole("button", { name: "知道了，不再提示" }).first().click({ timeout: 1800 }).catch(() => {})
   await page.getByText(title, { exact: true }).first().click()
   const chat = page.locator('[data-chat-thread-id="' + id + '"]')

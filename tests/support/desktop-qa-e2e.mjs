@@ -547,7 +547,8 @@ export async function verifyDesktopQa(context) {
     return result
   }, workspacePath)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByRole("tab", { name: "项目模式" }).click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "项目模式", exact: true }).click()
   await button("知道了，不再提示")
     .click({ timeout: 3000 })
     .catch(() => {})

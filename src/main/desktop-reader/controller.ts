@@ -538,7 +538,7 @@ export class DesktopQuestions {
       !enabled(scope) ||
       (scope.kind === "thread"
         ? !scope.threadId || recipient !== undefined
-        : !scope.botId || (scope.groupId && !recipient))
+        : scope.kind !== "bot" || !scope.botId || (scope.groupId && !recipient))
     )
       throw new Error(denied)
     const window = () => assertChatAttachmentWindow(event, this.getWindow)

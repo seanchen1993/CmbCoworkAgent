@@ -76,6 +76,7 @@ describe("DOM compiler IPC", () => {
     expect(contents.send).toHaveBeenCalledExactlyOnceWith(CANVAS_DOM_COMPILER.request, request)
     const result = {
       scene: { version: 1, revision: 0, pageId: "page", graph: {} },
+      images: {},
       artboardId: "artboard",
       diagnostics: []
     }
@@ -84,6 +85,32 @@ describe("DOM compiler IPC", () => {
     expect(runtime.listeners.size).toBe(0)
     expect(window.destroy).toHaveBeenCalledOnce()
     expect(runtime.dispose).toHaveBeenCalledOnce()
+  })
+
+  it("normalizes merge image requests and rejects invalid compiler image results", async () => {
+    const { contents, window } = createWindow()
+    const imported = { scene: { version: 1, revision: 0, pageId: "page", graph: {} }, images: { image: new Uint8Array([1]) }, artboardId: "artboard", diagnostics: [] }
+    const merge = {
+      type: "merge" as const,
+      target: imported.scene,
+      targetImages: { target: new Uint8Array([2]) },
+      imported,
+      commandId: "merge"
+    } as CanvasDomCompilerRequest
+    const compiling = runDomCompiler(merge, new AbortController().signal)
+    const epoch = new URL(contents.mainFrame.url).searchParams.get("epoch")!
+    const event = { sender: contents, senderFrame: contents.mainFrame }
+    runtime.listeners.get(CANVAS_DOM_COMPILER.ready)!(event, { epoch })
+    expect(contents.send).toHaveBeenCalledWith(CANVAS_DOM_COMPILER.request, expect.objectContaining({
+      targetImages: { target: expect.any(Uint8Array) },
+      imported: expect.objectContaining({ images: { image: expect.any(Uint8Array) } })
+    }))
+    runtime.listeners.get(CANVAS_DOM_COMPILER.result)!(event, {
+      epoch,
+      result: { ...imported, images: { invalid: new Uint16Array([1]) as unknown as Uint8Array } }
+    })
+    await expect(compiling).rejects.toThrow("Invalid canvas binary image")
+    expect(window.destroy).toHaveBeenCalledOnce()
   })
 
   it("returns navigation errors immediately and removes its listeners", async () => {

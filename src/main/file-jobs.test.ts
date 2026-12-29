@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite"
 import { createHash } from "node:crypto"
 import { NativeSqliteAdapter } from "./db/native-sqlite-adapter"
-import { initializeFileJobReceipts } from "./db/file-job-receipts"
+import { beginPendingFileJob, initializeFileJobReceipts, matchFileJobHandoffs, recordFileJobHandoffs } from "./db/file-job-receipts"
 import type { DraftSearchResult, FileJobTicket } from "../shared/file-jobs"
 import { EventEmitter } from "node:events"
 import { mkdtemp, writeFile, rm } from "node:fs/promises"
@@ -28,6 +28,7 @@ import { getDraftExcerpt, isDeferredBotEnabled } from "./draft-excerpts"
 import type { FileAttachment } from "../shared/file-attachment"
 import { registerBotFileJobAdapter, registerFileJobs, type FileJobAdapter } from "./file-jobs"
 import { trackChatDocumentNavigation } from "./ipc/chat-attachment-window"
+import { readDesignAttachmentSource, releaseDesignAttachment } from "./services/design/design-attachment-store"
 
 const { select } = vi.hoisted(() => ({ select: vi.fn() }))
 vi.mock("electron", () => ({ dialog: { showOpenDialog: select } }))
@@ -958,6 +959,76 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(await call("read-document", fourth)).toBeNull()
   })
 
+  it("migrates a legacy six-column handoff table and keeps Design receipts scoped", async () => {
+    const legacy = new NativeSqliteAdapter(new DatabaseSync(path.join(root, "legacy.sqlite")))
+    legacy.run(`CREATE TABLE file_job_pending (
+      token TEXT PRIMARY KEY NOT NULL, scope_json TEXT NOT NULL, owner_json TEXT NOT NULL,
+      assets TEXT NOT NULL DEFAULT '[]', bot_preparation TEXT
+    )`)
+    legacy.run(`CREATE TABLE file_job_handoffs (
+      token TEXT PRIMARY KEY NOT NULL, thread_id TEXT NOT NULL, scope TEXT NOT NULL,
+      attachment_id TEXT NOT NULL, attempt INTEGER NOT NULL, accepted_at INTEGER NOT NULL
+    )`)
+    initializeFileJobReceipts(legacy)
+    const ticket = { token: "00000000-0000-4000-8000-000000000001", attachmentId: "design-image", attempt: 1 }
+    beginPendingFileJob(legacy, {
+      token: ticket.token,
+      scope: { kind: "design", designSessionId: "ds_legacy", workspacePath: null },
+      owner: {
+        kind: "design", threadId: "design:ds_legacy", designSessionId: "ds_legacy",
+        workspacePath: null, incarnation: { token: "legacy", legacyCreatedAt: 0 }
+      }
+    })
+    recordFileJobHandoffs(legacy, "design:ds_legacy", "design-scope", [ticket], true)
+    expect(legacy.exec("PRAGMA table_info(file_job_handoffs)")[0].values.map(row => row[1]))
+      .toContain("owner_kind")
+    expect(matchFileJobHandoffs(legacy, "design-scope", [ticket], false)).toEqual(["design-image"])
+    expect(matchFileJobHandoffs(legacy, "thread-scope", [ticket], false)).toEqual([])
+    legacy.close()
+  })
+
+  it("keeps the Design job id on disk and rejects a document with zero text quota", async () => {
+    const previousHome = process.env.CMB_COWORK_AGENT_HOME
+    process.env.CMB_COWORK_AGENT_HOME = root
+    const designScope = { kind: "design" as const, designSessionId: "ds_file_job", workspacePath: null }
+    const bytes = new TextEncoder().encode("design attachment")
+    const parseDesignFile = vi.spyOn(getFileAttachmentParserClient(), "parse")
+    try {
+      const item = { attachmentId: "design-job-attachment", attempt: 1,
+        source: { kind: "bytes" as const, filename: "brief.txt", size: bytes.byteLength } }
+      const [ticket] = await call("reserve", designScope, [item], initial) as FileJobTicket[]
+      await call("activate", ticket)
+      parseDesignFile.mockImplementationOnce(async (source) => {
+        // Match the worker transfer performed by FileAttachmentParserClient.
+        structuredClone(source.bytes, { transfer: [source.bytes] })
+        return {
+          filename: "brief.txt", filePath: "", content: "design attachment", mimeType: "text/plain",
+          size: bytes.byteLength, truncated: false
+        }
+      })
+      const originalBytes = bytes.slice()
+      const file = await call("run", ticket, bytes.buffer, 100) as { attachmentId?: string; size?: number }
+      expect(file.attachmentId).toBe(item.attachmentId)
+      expect(file.size).toBe(originalBytes.byteLength)
+      expect(parseDesignFile).toHaveBeenCalledWith(expect.objectContaining({ allowHtmlSource: true }), expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything())
+      await expect(readDesignAttachmentSource({ kind: "design", id: designScope.designSessionId }, item.attachmentId))
+        .resolves.toEqual(Buffer.from(originalBytes))
+      await call("accept", ticket)
+      expect(database.exec("SELECT COUNT(*) FROM file_job_origins")[0].values[0][0]).toBe(0)
+      await releaseDesignAttachment({ kind: "design", id: designScope.designSessionId }, item.attachmentId)
+
+      const zero = { attachmentId: "design-zero-quota", attempt: 1,
+        source: { kind: "bytes" as const, filename: "brief.txt", size: bytes.byteLength } }
+      const [zeroTicket] = await call("reserve", designScope, [zero], initial) as FileJobTicket[]
+      await call("activate", zeroTicket)
+      await expect(call("run", zeroTicket, bytes.buffer, 0)).rejects.toThrow("附件正文额度已用尽")
+    } finally {
+      parseDesignFile.mockRestore()
+      if (previousHome === undefined) delete process.env.CMB_COWORK_AGENT_HOME
+      else process.env.CMB_COWORK_AGENT_HOME = previousHome
+    }
+  })
+
   it("limits retained preview memory and lifetime independently of admission", () => {
     const cache = new DraftDocumentSnapshots(8)
     const file = { content: "abcd", truncated: false }
@@ -1261,7 +1332,8 @@ describe("file job IPC with native selection and workspace adapters", () => {
     expect(await call("accepted", scope, [newer, second])).toEqual(expect.arrayContaining(["first", "second"]))
     // Leave two free slots; accepting three must neither evict any old proof nor transfer part of the batch.
     database.run(`WITH RECURSIVE filler(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM filler WHERE n<32763)
-      INSERT INTO file_job_handoffs SELECT 'filler-'||n,'t','s','s',1,0 FROM filler`)
+      INSERT INTO file_job_handoffs(token,thread_id,scope,attachment_id,attempt,accepted_at)
+      SELECT 'filler-'||n,'t','s','s',1,0 FROM filler`)
     const batch = await makeReady(["third", "fourth", "fifth"])
     await expect(call("accept-batch", batch, true)).rejects.toThrow("接管记录已满")
     expect(await call("accepted", scope, batch)).toEqual([])

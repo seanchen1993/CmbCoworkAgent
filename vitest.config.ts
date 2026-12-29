@@ -1,7 +1,9 @@
 import { resolve } from "node:path"
 import { defineConfig } from "vitest/config"
+import { createDesignVectorPreviewVitestStubPlugin } from "./scripts/design-vector-preview-runtime-plugin"
 
 export default defineConfig({
+  plugins: [createDesignVectorPreviewVitestStubPlugin()],
   resolve: {
     alias: {
       "@": resolve(__dirname, "src/renderer/src"),
@@ -20,7 +22,11 @@ export default defineConfig({
       "src/renderer/src/components/design/canvas-editor-flush.test.ts",
       "src/renderer/src/components/requirement/requirement-data.test.ts",
       "src/renderer/src/components/design/can-use-canvas-attachments.test.ts",
+      "src/renderer/src/components/design/design-attachment-payload.test.ts",
       "src/renderer/src/components/design/design-dark-theme-policy.test.ts",
+      "src/renderer/src/components/design/vector-preview-player.test.tsx",
+      "src/renderer/src/components/design/DesignGoalPanel.test.tsx",
+      "src/renderer/src/components/customize/MarketPanel/MarketPanel.test.tsx",
       "src/renderer/src/components/panels/git-panel-file-tree.test.ts",
       "src/renderer/src/lib/**/*.test.ts",
       "src/renderer/src/lib/agent-git-commit-selection.test.ts",

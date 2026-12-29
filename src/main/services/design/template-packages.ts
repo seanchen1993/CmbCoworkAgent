@@ -9,7 +9,7 @@ import type {
   DesignTemplateReference,
   DesignTemplateSummary
 } from "../../../shared/design-template"
-import { normalizeTemplateSystemKey } from "../../../shared/design-template"
+import { normalizeTemplateSystemKey } from "../../../shared/design-template.ts"
 
 const MAX_FILES = 5000
 const MAX_FILE_BYTES = 30 * 1024 * 1024
@@ -112,14 +112,22 @@ export class DesignTemplatePackages {
   private readonly markets = new Map<string, { rootDir: string; manifest: DesignTemplateSummary }>()
   private lookupPrepared = false
   private preparingLookup = false
+  readonly storageDir: string
+  private readonly onBeforeLookup?: (
+    packages: DesignTemplatePackages,
+    missingMarketId?: string
+  ) => boolean | void
 
   constructor(
-    readonly storageDir: string,
-    private readonly onBeforeLookup?: (
+    storageDir: string,
+    onBeforeLookup?: (
       packages: DesignTemplatePackages,
       missingMarketId?: string
     ) => boolean | void
-  ) {}
+  ) {
+    this.storageDir = storageDir
+    this.onBeforeLookup = onBeforeLookup
+  }
 
   private ensureLookupPrepared(missingId?: string): void {
     const retryMissingMarket =

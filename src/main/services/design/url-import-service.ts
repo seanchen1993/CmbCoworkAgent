@@ -224,6 +224,16 @@ export class DesignUrlImportService {
       if (result.owner === owner) void this.finish(owner, requestId, false).catch(() => {})
   }
 
+  /** The first preview is built before the editing copy becomes a session. */
+  preparedPreviewPath(owner: number, id: string): string | undefined {
+    for (const pending of this.pending.values()) {
+      const directory = pending.editingDirectory
+      if (pending.owner === owner && !pending.preparing && directory &&
+          path.basename(directory) === `${id}_design-main`) return path.join(directory, "index.html")
+    }
+    return undefined
+  }
+
   async finish(owner: number, requestId: string, keep: boolean): Promise<boolean> {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner) return false
@@ -259,7 +269,7 @@ export class DesignUrlImportService {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner)
       return { success: false, error: "页面抓取任务已过期，请重新抓取" }
-    if (typeof sessionId !== "string" || !/^ds_[a-f0-9]{8}$/.test(sessionId))
+    if (typeof sessionId !== "string" || !/^ds_(?:[a-f0-9]{8}|[a-f0-9]{32})$/.test(sessionId))
       return { success: false, error: "设计会话标识无效" }
     if (pending.preparing || pending.editingDirectory)
       return { success: false, error: "页面已在准备编辑，请勿重复操作" }

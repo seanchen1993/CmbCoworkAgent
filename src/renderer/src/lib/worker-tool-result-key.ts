@@ -1,3 +1,4 @@
+import type { CommandOutcome } from "../../../shared/command-result"
 import { getCreatedTime } from "./message-bubble-timing"
 import type { Message } from "../types"
 import { parseBotToolReceiptId, type BotToolReceipt } from "../../../shared/bots/turn-feedback"
@@ -13,6 +14,7 @@ export { getWorkerToolResultKey, getWorkerToolUiKey } from "../../../shared/tool
 export interface ToolResultAssociation {
   content: unknown
   is_error?: boolean
+  commandOutcome?: CommandOutcome
   workflowReceiptTime?: number | null
   workflowReceiptOrdinal?: number
   botReceipt?: BotToolReceipt
@@ -36,6 +38,12 @@ export function buildToolResultAssociations(
     return {
       content: message.content,
       is_error: message.is_error ?? message.status === "error",
+      ...(toolName === "execute" && message.status === "cmb_command_rejected" && {
+        commandOutcome: "rejected" as const
+      }),
+      ...(toolName === "execute" && message.status === "cmb_command_failed" && {
+        commandOutcome: "failed" as const
+      }),
       ...(toolName === "workflow" && {
         workflowReceiptTime: getCreatedTime(message),
         workflowReceiptOrdinal: message.ordinal

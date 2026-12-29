@@ -143,9 +143,10 @@ export class CanvasFontCatalog {
     private readonly platform = process.platform
   ) {}
 
-  warm(): void {
+  warm(): Promise<void> {
     const now = Date.now()
-    if (this.scanning || now < this.retryScanAt || now - this.scannedAt < INVENTORY_AGE_MS) return
+    if (this.scanning) return this.scanning
+    if (now < this.retryScanAt || now - this.scannedAt < INVENTORY_AGE_MS) return Promise.resolve()
     const next = this.scannedAt ? inventory() : this.index
     this.scanning = this.scan(next)
       .then(() => {
@@ -158,6 +159,11 @@ export class CanvasFontCatalog {
       .finally(() => {
         this.scanning = undefined
       })
+    return this.scanning
+  }
+
+  async ready(): Promise<void> {
+    await this.warm()
   }
 
   async request(family?: string, style?: string): Promise<CanvasFontResult> {
@@ -167,7 +173,7 @@ export class CanvasFontCatalog {
       (style !== undefined && (typeof style !== "string" || style.length > 256))
     )
       return { status: "invalid" }
-    this.warm()
+    void this.warm()
     if (family === undefined) return this.summarize()
 
     const excluded = new Set<string>()

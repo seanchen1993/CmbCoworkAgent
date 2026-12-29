@@ -2,6 +2,7 @@
 const fs = require("fs")
 const path = require("path")
 const { verifyDesignCanvasResources } = require("./design-canvas-manifest.cjs")
+const { assertCanvasPluginWorkerUnpacked } = require("./design-canvas-package.cjs")
 const { verifyMacBundle, macPtyDirectories } = require("./verify-macos-bundle.cjs")
 
 module.exports = async function (context) {
@@ -14,6 +15,7 @@ module.exports = async function (context) {
         ? path.join(appOutDir, `${productName}.app`, "Contents", "Resources")
         : path.join(appOutDir, "resources")
     verifyDesignCanvasResources(resourcesDir)
+    assertCanvasPluginWorkerUnpacked(resourcesDir)
     require("./after-sign.js").checkRuntime(context, true)
   }
   if (context?.electronPlatformName === "win32") {

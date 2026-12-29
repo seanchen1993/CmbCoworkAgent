@@ -2,6 +2,23 @@ import { useEffect, useRef, useState } from "react"
 import { Check, ChevronDown } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
+import {
+  REQUIREMENT_SPACE_STATUS_GROUPS,
+  REQUIREMENT_SPACE_STATUS_LABELS
+} from "./requirement-space-status-labels"
+
+const GROUP_TONES = {
+  preparation: "text-muted-foreground",
+  review: "text-amber-700 dark:text-amber-300",
+  delivery: "text-emerald-700 dark:text-emerald-300",
+  other: "text-violet-700 dark:text-violet-300"
+} as const
+
+const TABLE_STATUS_TONES = new Map<string, string>(
+  REQUIREMENT_SPACE_STATUS_GROUPS.flatMap(({ value, statuses }) =>
+    statuses.map((code) => [REQUIREMENT_SPACE_STATUS_LABELS[code], GROUP_TONES[value]] as const)
+  )
+)
 
 const MAIN_FLOW = [
   "已创建",
@@ -39,7 +56,13 @@ function statusTone(status: string): string {
   return "border-border bg-muted text-muted-foreground"
 }
 
-export function RequirementSpaceStatusTag({ status }: { status: string }): React.JSX.Element {
+export function RequirementSpaceStatusTag({
+  status,
+  plain = false
+}: {
+  status: string
+  plain?: boolean
+}): React.JSX.Element {
   const [open, setOpen] = useState(false)
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clearCloseTimer = (): void => {
@@ -87,7 +110,9 @@ export function RequirementSpaceStatusTag({ status }: { status: string }): React
           aria-label={`需求空间状态：${status}，悬停查看全部状态`}
           className={cn(
             "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            statusTone(status)
+            plain
+              ? cn("border-0 bg-transparent px-0 text-[13px] whitespace-nowrap", TABLE_STATUS_TONES.get(status) ?? GROUP_TONES.other)
+              : statusTone(status)
           )}
         >
           <span className="size-1.5 rounded-full bg-current" aria-hidden />

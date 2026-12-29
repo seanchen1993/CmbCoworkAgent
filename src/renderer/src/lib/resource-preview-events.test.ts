@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { onOpenResourcePanelOverlay } from "./resource-panel-overlay-events"
 import {
   beginOpenResourcePreviewIntent,
+  SIDE_TAB_PREVIEW_EVENT,
   emitOpenResourcePreview,
   emitReloadResourcePreview,
   invalidateOpenResourcePreviewIntent,
@@ -40,6 +42,109 @@ describe("resource preview events", () => {
     expect(detail.filePath).toBe(sameFile ? authorized : recorded)
     expect(detail.externalPreviewGrant).toBe(sameFile ? "grant" : undefined)
     expect(detail.toolCallId).toBe(sameFile ? "reused-call" : undefined)
+  })
+
+  it("uses one browser request for an ordinary HTML click, but preserves explicit diff, external grants and unsupported hosts", async () => {
+    installWindow("darwin")
+    const get = vi.fn(async () => "/repo")
+    Object.assign(window, { api: { workspace: { get } } })
+    const preview = vi.fn()
+    const browser = vi.fn(() => true)
+    const stop = onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    emitOpenResourcePreview({ threadId: "html-click", filePath: "/pages/demo.html", workspacePathKind: "relative" })
+    await vi.waitFor(() => expect(browser).toHaveBeenCalledExactlyOnceWith({
+      mode: "browser", ownerThreadId: "html-click", browserUrl: "file:///repo/pages/demo.html"
+    }))
+    expect(preview).not.toHaveBeenCalled()
+    expect(get).toHaveBeenCalledWith("html-click")
+    expect(get).toHaveBeenCalledOnce()
+    emitOpenResourcePreview({ threadId: "html-click", filePath: "demo.html", turnFile: { turn: "t", id: 1 } })
+    emitOpenResourcePreview({ threadId: "html-click", filePath: "/external.html", externalPreviewGrant: "grant" })
+    expect(preview).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledOnce()
+    stop()
+    emitOpenResourcePreview({ threadId: "html-click", filePath: "demo.html" })
+    await vi.waitFor(() => expect(preview).toHaveBeenCalledTimes(3))
+  })
+
+  it("opens explicit absolute HTML outside the workspace without any workspace lookup", () => {
+    installWindow("darwin")
+    const get = vi.fn(async () => "/repo")
+    Object.assign(window, { api: { workspace: { get } } })
+    const browser = vi.fn(() => true)
+    const preview = vi.fn()
+    onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    emitOpenResourcePreview({ threadId: "external", filePath: "/tmp/report #.html", workspacePathKind: "absolute" })
+    expect(browser).toHaveBeenCalledOnce()
+    expect(browser).toHaveBeenCalledWith({ mode: "browser", ownerThreadId: "external", browserUrl: "file:///tmp/report%20%23.html" })
+    expect(get).not.toHaveBeenCalled()
+    expect(preview).not.toHaveBeenCalled()
+  })
+
+  it("uses the original preview for BTW, explicit side tabs, and non-HTML files without checking browser eligibility", () => {
+    installWindow("darwin")
+    const get = vi.fn(async () => "/repo")
+    Object.assign(window, { api: { workspace: { get } } })
+    const browser = vi.fn(() => true)
+    const preview = vi.fn()
+    const sidePreview = vi.fn()
+    onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    onOpenResourcePreview(sidePreview, SIDE_TAB_PREVIEW_EVENT)
+    emitOpenResourcePreview({ threadId: "btw-12345678-1234-1234-1234-123456789abc-abcdefab-abcd-abcd-abcd-abcdefabcdef", filePath: "page.html" })
+    emitOpenResourcePreview({ threadId: "thread", filePath: "page.html" }, SIDE_TAB_PREVIEW_EVENT)
+    emitOpenResourcePreview({ threadId: "thread", filePath: "notes.md" })
+    expect(preview).toHaveBeenCalledTimes(2)
+    expect(sidePreview).toHaveBeenCalledOnce()
+    expect(get).not.toHaveBeenCalled()
+    expect(browser).not.toHaveBeenCalled()
+  })
+
+  it("discards an unresolved HTML click when its preview intent is cancelled", async () => {
+    installWindow("darwin")
+    let resolve!: (url: string) => void
+    Object.assign(window, { api: { workspace: { get: () => new Promise<string>(done => { resolve = done }) } } })
+    const browser = vi.fn(() => true)
+    const preview = vi.fn()
+    onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    emitOpenResourcePreview({ threadId: "closed", filePath: "page.html" })
+    invalidateOpenResourcePreviewIntent("closed")
+    resolve("/repo")
+    await Promise.resolve()
+    expect(browser).not.toHaveBeenCalled()
+    expect(preview).not.toHaveBeenCalled()
+  })
+
+  it("uses the previous preview when a relative HTML path has no workspace", async () => {
+    installWindow("darwin")
+    const get = vi.fn(async () => null)
+    Object.assign(window, { api: { workspace: { get } } })
+    const browser = vi.fn(() => true)
+    const preview = vi.fn()
+    onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    emitOpenResourcePreview({ threadId: "denied", filePath: "outside.html" })
+    await vi.waitFor(() => expect(preview).toHaveBeenCalledOnce())
+    expect(browser).not.toHaveBeenCalled()
+  })
+
+  it("drops an older HTML lookup when the user clicks another file first", async () => {
+    installWindow("darwin")
+    let resolveWorkspace!: (path: string) => void
+    Object.assign(window, { api: { workspace: { get: () => new Promise<string>(resolve => { resolveWorkspace = resolve }) } } })
+    const browser = vi.fn(() => true)
+    const preview = vi.fn()
+    onOpenResourcePanelOverlay(browser)
+    onOpenResourcePreview(preview)
+    emitOpenResourcePreview({ threadId: "latest-file", filePath: "first.html" })
+    emitOpenResourcePreview({ threadId: "latest-file", filePath: "second.md" })
+    resolveWorkspace("/repo")
+    await Promise.resolve()
+    expect(browser).not.toHaveBeenCalled()
+    expect(preview).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ filePath: "second.md" }))
   })
 
   it("publishes file reloads independently of open intents", () => {

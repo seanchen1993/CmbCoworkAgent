@@ -1,3 +1,5 @@
+import type { SidebarQuery } from "../shared/chat-sidebar"
+import type { ThreadSummaryPage } from "../main/types"
 import type {
   BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignRequirementPageSummary,
   DesignRequirementSourceErrorCode, RefreshRequirementDesignSourceRequest, RequirementDesignSourceStatusRequest,
@@ -18,10 +20,14 @@ type RequirementManifestResult = RequirementResult & {
 }
 
 export interface RequirementsApi {
-  list: () => Promise<RequirementRuntimeItem[]>
+  onIndexChanged: (listener: () => void) => () => void
+  list: (knownTopicIds?: string[]) => Promise<RequirementRuntimeItem[]>
+  sidebarSession: () => Promise<string>
+  sidebarPage: (query: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
   create: (payload: {
+    creationEntry?: "draft" | "local"
     systemId: string
-    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string }
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
     title: string
     workDir: string
     allowedSkillNames?: string[]
@@ -44,7 +50,7 @@ export interface RequirementsApi {
     RequirementResult & { generationId?: string; draft?: string; pages?: DesignRequirementPageSummary[] }
   >
   getWorkDir: () => Promise<string | null>
-  createDesignWorkspace: (payload: { requirementId: string; title: string }) => Promise<{
+  createDesignWorkspace: (payload: { requirementId: string; title: string; workspacePath?: string }) => Promise<{
     success: boolean
     workspacePath?: string | null
     error?: string
@@ -80,8 +86,8 @@ export interface RequirementsApi {
     success: boolean
     error?: string
   }>
-  rename: (payload: { reqId: string; title: string }) => Promise<RequirementResult>
-  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string } }) => Promise<RequirementResult>
+  rename: (payload: { reqId: string; title: string; threadId?: string }) => Promise<RequirementResult & { threadUpdatedAt?: number }>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string
     needDesign: "" | "0" | "1"

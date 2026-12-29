@@ -17,6 +17,13 @@ const excerpt = { parserVersion: 1 as const, sha256: "0".repeat(64), head: passa
 describe("draft excerpt limits", () => {
   afterEach(() => vi.unstubAllEnvs())
 
+  it("rejects bot selection on Design sessions and drafts", () => {
+    expect(enabledSelectionEntry({ kind: "design", designSessionId: "a", workspacePath: null,
+      fairText: true, entry: "bot-private" })).toBeUndefined()
+    expect(enabledSelectionEntry({ kind: "design-draft", draftId: "b",
+      fairText: true, entry: "bot-new" })).toBeUndefined()
+  })
+
   it("requires a negotiated, enabled entry on the matching route", () => {
     const request = { kind: "bot", botId: "a", fairText: true, entry: "bot-private" } as const
     expect(enabledSelectionEntry(request)).toBe("bot-private")

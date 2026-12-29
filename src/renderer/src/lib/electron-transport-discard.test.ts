@@ -577,3 +577,40 @@ describe("retry discard IDs delivered through the IPC converter", () => {
     })
   }
 })
+
+it("scopes early child phases and retains the sibling row after the first receipt", () => {
+  const convert = createTransport()
+  const parent = serialized("AIMessage", "parent", "")
+  const task = (id: string) => ({ id, name: "task", args: { subagent_type: "general-purpose", description: id } })
+  convert({ type: "stream", mode: "messages", data: [
+    { ...parent, kwargs: { ...parent.kwargs, tool_calls: [task("a"), task("b")] } },
+    { langgraph_node: "agent" }
+  ] })
+  const phase = (owner: string) => convert({ type: "custom", data: {
+    type: "child_tool_phase", owner, invocation: { parentId: "same", callId: "slow", slot: 0 },
+    toolPhase: "running"
+  } })
+  const child = (owner: string) => {
+    const chunk = serialized("AIMessageChunk", "same", "processing")
+    return convert({ type: "stream", mode: "messages", data: [
+      { ...chunk, kwargs: { ...chunk.kwargs, tool_calls: ["slow", "fast"].map(id => ({
+        id, name: "read_file", args: { path: id }
+      })) } }, { cmb_subagent_owner_tool_call_id: owner, cmb_subagent_draft_id: "row-" + owner }
+    ] })
+  }
+  expect(phase("a")).toEqual([])
+  expect(JSON.stringify(child("b"))).not.toContain("child_tool_phase")
+  expect(JSON.stringify(child("a"))).toContain("child_tool_phase")
+  convert({ type: "stream", mode: "messages", data: [
+    { id: ["ToolMessage"], kwargs: { id: "receipt", name: "read_file", tool_call_id: "fast", content: "done" } },
+    { cmb_subagent_owner_tool_call_id: "a" }
+  ] })
+  for (const owner of ["a", "b"]) {
+    expect(phase(owner)).toEqual([{ event: "custom", data: {
+      type: "child_tool_phase", subagentId: owner, toolPhase: "running",
+      invocation: { parentId: "row-" + owner, callId: "slow", slot: 0 }
+    } }])
+  }
+  reset(convert, [])
+  expect(phase("a")).toEqual([])
+})

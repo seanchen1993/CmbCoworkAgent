@@ -58,6 +58,7 @@ export function enabledSelectionEntry(scope: FileJobScope) {
   if (disabled?.includes("all") || disabled?.includes(entry)) return
   if (scope.kind === "thread")
     return entry === "ordinary" || entry === "project" || entry === "feature" ? entry : undefined
+  if (scope.kind !== "bot") return
   if (entry === "bot-new" && !scope.workId) return entry
   return entry === (scope.groupId ? "bot-group" : "bot-private") ? entry : undefined
 }

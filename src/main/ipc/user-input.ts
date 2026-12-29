@@ -2,8 +2,11 @@ import { BrowserWindow, type IpcMain } from "electron"
 import type { UserInputResponse } from "../types"
 import {
   acknowledgeUserInputRequest,
+  getPendingUserInput,
   getPendingUserInputForThread,
-  submitUserInputResponse
+  rebindDesignUserInputRequest,
+  submitUserInputResponse,
+  submitUserInputResponseWithResult
 } from "../services/user-input"
 
 export function isUserInputResponse(value: unknown): value is UserInputResponse {
@@ -26,6 +29,45 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
   ipcMain.handle("userInput:getPending", (_event, threadId: unknown) => {
     if (typeof threadId !== "string" || !threadId.trim()) return null
     return getPendingUserInputForThread(threadId)
+  })
+
+  ipcMain.handle(
+    "userInput:rebindDesignRequest",
+    (event, value: unknown) => {
+      if (!value || typeof value !== "object") return false
+      const input = value as {
+        requestId?: unknown
+        sessionId?: unknown
+        runId?: unknown
+      }
+      if (
+        typeof input.requestId !== "string" ||
+        typeof input.sessionId !== "string" ||
+        typeof input.runId !== "string"
+      )
+        return false
+      const senderWindow = BrowserWindow.getAllWindows().find(
+        (win) => win.webContents.id === event.sender.id
+      )
+      if (!senderWindow) return false
+      const rebound = rebindDesignUserInputRequest(
+        input.requestId,
+        { sessionId: input.sessionId, runId: input.runId },
+        senderWindow.webContents.id,
+        () => true
+      )
+      return rebound ? getPendingUserInput(input.requestId) : null
+    }
+  )
+
+  ipcMain.handle("userInput:submit", (event, response: unknown) => {
+    const senderWindow = BrowserWindow.getAllWindows().find((win) => win.webContents.id === event.sender.id)
+    if (!senderWindow) return { accepted: false, code: "unauthorized" }
+    if (!isUserInputResponse(response)) return { accepted: false, code: "invalid_answers" }
+    return submitUserInputResponseWithResult(response, {
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      windowId: senderWindow.webContents.id
+    })
   })
 
   ipcMain.on("userInput:ack", (event, ack: unknown) => {
@@ -62,7 +104,8 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
     }
 
     if (!submitUserInputResponse(response, {
-      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame)
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      windowId: senderWindow.webContents.id
     })) {
       console.warn("[UserInput] Received response for unknown request:", response.requestId)
     }

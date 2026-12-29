@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promi
 import { join } from "node:path"
 import { z } from "zod"
 import { designSessionSourceSchema } from "../../../../shared/design-capability"
+import { CANVAS_SCENE_BYTES as MAX_REVISION_BYTES } from "../../../../shared/design-canvas-scene"
 import { CodegenError, type CodegenScope, type Source } from "../../../../shared/design-codegen"
 import { canonicalCodegenJson } from "../../../../shared/design-codegen-config"
 import { canvasHash, writeCanvasFile, type PinnedCodegenSnapshot } from "../canvas/document-store"
@@ -11,7 +12,6 @@ import { DESIGN_GRANT_TTL } from "./grant-store"
 
 const MAX_CACHE_BYTES = 1024 * 1024 * 1024
 const MAX_CACHE_ENTRIES = 32
-const MAX_REVISION_BYTES = 32 * 1024 * 1024
 const cacheKey = /^[a-f0-9]{64}$/
 const stagingName = /^\.staging-[a-f0-9-]{36}$/
 const manifestSchema = z.strictObject({

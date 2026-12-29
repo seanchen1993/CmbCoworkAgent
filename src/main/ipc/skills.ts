@@ -71,6 +71,7 @@ import {
   resolveSkillPreviewInWorker
 } from "../skill-plugin-catalog/client"
 import { normalizeSkillPluginCatalogKind } from "../skill-plugin-catalog/protocol"
+import { parseDesignSkillCapabilities } from "../../shared/design-skill-capabilities"
 import {
   beginSkillCatalogTopologyMutation,
   getSkillCatalogTopologyRevision,
@@ -862,6 +863,7 @@ async function loadSkills(
           allowedTools: frontmatter["allowed-tools"]
             ? frontmatter["allowed-tools"].split(/\s+/)
             : undefined,
+          capabilities: parseDesignSkillCapabilities(frontmatter),
           pluginId: options.pluginId,
           pluginName: options.pluginName,
           ...(options.isProjectModePlugin === undefined

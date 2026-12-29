@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../../../db/native-sqlite-adapter"
 import { DesignRunManager } from "../run-manager"
+import { DesignSessionWorkspaces } from "../session-workspace"
 import { DesignSessionStore } from "../session-store"
 import { CanvasDocumentService, EMPTY_CANVAS_SCENE } from "./document-service"
 import { canvasHash } from "./document-store"
@@ -39,6 +40,128 @@ describe("canvas durable revisions", () => {
     workspace = await mkdtemp(join(tmpdir(), "cmb-canvas-service-"))
     connect()
     id = (await service.create({ requestId: "unit", workspace })).id
+  })
+
+  it("returns bounded read-only layer evidence and marks unavailable selection as unknown", async () => {
+    const entries = Array.from({ length: 120 }, (_, index) => [
+      `layer-${index}`,
+      {
+        id: `layer-${index}`,
+        name: `Layer ${index}`,
+        type: index < 12 ? "PAGE" : "TEXT",
+        text: "文本".repeat(200),
+        x: index,
+        y: index,
+        width: 100,
+        height: 40
+      }
+    ])
+    const scene = JSON.stringify({
+      ...EMPTY_CANVAS_SCENE,
+      revision: 1,
+      graph: { nodes: { entries } }
+    })
+    await service.commitCandidate(id, "read-only-summary", 0, scene)
+
+    const summary = await service.readReadOnlySummary(id)
+    expect(summary.selection).toBe("unknown")
+    expect(summary.pages).toHaveLength(12)
+    expect(summary.layers).toHaveLength(100)
+    expect(summary.text.reduce((size, item) => size + item.text.length, 0)).toBeLessThanOrEqual(4_000)
+  })
+
+  it("creates a grouped blank revision once and checks immutable replay options after a move and restart", async () => {
+    const group = manager.createGroup({ title: "Canvas" })
+    const options = { workspace, requestId: "grouped", groupId: group.id, preferredModelId: "custom:one",
+      designSystem: { id: "one", name: "One" }, initialSettings: { memoryEnabled: true } }
+    const session = await service.create(options)
+    expect(session).toMatchObject({ meta: { groupId: group.id, designSystemId: "one" },
+      settings: { memoryEnabled: true, outputStyle: "default" },
+      state: { messages: [], inputValue: "", attachedFiles: null, canvas: { revision: 0 } } })
+    expect(store.canvasHead(session.id)?.revision).toBe(0)
+    manager.setSessionGroup(session.id, null, group.id)
+    db.close()
+    connect()
+    expect(await service.create(options)).toMatchObject({ id: session.id, meta: { groupId: null } })
+    for (const patch of [{ groupId: null }, { preferredModelId: "custom:two" }, { initialSettings: {} },
+      { designSystem: { id: "two", name: "Two" } }]) {
+      await expect(service.create({ ...options, ...patch })).rejects.toThrow("已使用")
+    }
+    expect(manager.list()).toHaveLength(2)
+  })
+
+  it("refuses a missing group and rolls back files and the canvas head when the group disappears before insert", async () => {
+    const group = manager.createGroup({ title: "临时" })
+    const options = { workspace, requestId: "missing-group", groupId: group.id }
+    const sessionId = "ds_canvas_" + canvasHash(options.requestId).slice(0, 32)
+    const publish = service.files.publish.bind(service.files)
+    vi.spyOn(service.files, "publish").mockImplementationOnce(async (...args) => {
+      const result = await publish(...args)
+      manager.dissolveGroup(group.id)
+      return result
+    })
+    await expect(service.create(options)).rejects.toThrow("不存在")
+    await expect(service.create(options)).rejects.toThrow("不存在")
+    expect(service.files.publish).toHaveBeenCalledOnce()
+    expect(store.canvasHead(sessionId)).toBeNull()
+    expect(store.get(sessionId)).toBeNull()
+    await expect(access(join(workspace, ".cmb-design", sessionId))).rejects.toThrow()
+  })
+
+  it("persists independent working directories for each new canvas and replays the same request", async () => {
+    const workspaces = new DesignSessionWorkspaces(join(workspace, "design-workspaces"))
+    const managed = new CanvasDocumentService(store, manager, undefined, undefined, undefined, workspaces)
+    const parent = await realpath(workspace)
+    const request = { requestId: "managed-first", workspace, workspaceParentPath: parent }
+    const first = await managed.create(request)
+    const second = await managed.create({ ...request, requestId: "managed-second" })
+    expect(first.workspacePath).toBe(join(parent, first.id))
+    expect(second.workspacePath).toBe(join(parent, second.id))
+    expect(first.workspacePath).not.toBe(second.workspacePath)
+    expect(store.get(first.id)?.workspacePolicyVersion).toBe(1)
+    expect(await managed.create(request)).toMatchObject({ id: first.id, workspacePath: first.workspacePath })
+  })
+
+  it("promotes in a shared requirement root and scopes rollback, relocation and removal to one canvas", async () => {
+    const shared = join(await realpath(workspace), "requirement")
+    const target = join(await realpath(workspace), "other")
+    await mkdir(shared)
+    await mkdir(target)
+    await writeFile(join(shared, "prd.md"), "# Keep the PRD")
+    const managed = new CanvasDocumentService(store, manager, undefined, undefined, undefined,
+      new DesignSessionWorkspaces(join(workspace, "design-workspaces")))
+    const seed = (id: string) => manager.create({
+      id, workspacePath: shared, workspacePolicyVersion: 1,
+      state: { ...createDesignState(), outputMode: "vector" },
+      meta: { id, kind: "prompt", title: id, createdAt: 1, updatedAt: 1 }
+    })
+    const promote = async (id: string) => {
+      await managed.promote(id, shared, (workspacePath, canvasCommit) => manager.start(
+        { requestId: `${id}-run`, designSessionId: id, kind: "canvas", prompt: "绘制首页" },
+        true, { workspacePath, canvasCommit }))
+      await manager.waitForRun(id)
+    }
+    const sibling = seed("ds_shared_sibling")
+    const active = seed("ds_shared_active")
+    const group = manager.createGroup({ title: "AI" })
+    manager.setSessionGroup(active.id, group.id)
+    manager.setSessionPinned(active.id, true)
+    await promote(sibling.id)
+    await expect(managed.promote(active.id, shared, () => { throw new Error("write failed") })).rejects.toThrow("write failed")
+    await promote(active.id)
+    expect(store.get(active.id)?.meta).toMatchObject({ kind: "canvas", groupId: group.id, groupPosition: 1, pinned: true })
+    expect(manager.get(active.id).meta).toEqual(store.get(active.id)?.meta)
+    const projected = (root: string, id: string) => join(root, ".cmb-design", id, "canvas.json")
+    expect(store.get(active.id)?.workspacePath).toBe(shared)
+    await access(projected(shared, active.id))
+    await managed.move(active.id, target, 1)
+    await access(projected(target, active.id))
+    await expect(access(projected(shared, active.id))).rejects.toThrow()
+    await managed.move(active.id, shared, 1)
+    await managed.remove(active.id)
+    await expect(access(projected(shared, active.id))).rejects.toThrow()
+    await access(projected(shared, sibling.id))
+    expect(await readFile(join(shared, "prd.md"), "utf8")).toBe("# Keep the PRD")
   })
 
   it("pins full canvas-order scopes across move and remove without hydrating images", async () => {
@@ -104,6 +227,72 @@ describe("canvas durable revisions", () => {
     manager.rename({ id: imported.id, expectedTitle: "导入画板", title: "改名画板" })
     expect(store.canvasHead(imported.id)).toEqual(head)
     expect(store.get(imported.id)?.meta).toMatchObject({ title: "改名画板", titleOverride: "改名画板" })
+  })
+
+  it("persists binary images through create, load, commit, history and insert", async () => {
+    const image = new Uint8Array(10 * 1024 * 1024).fill(7)
+    const scene = JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision: 0 })
+    const imported = await service.create({
+      requestId: "binary-images",
+      workspace,
+      scene: { json: scene, images: { large: image } }
+    })
+    const assertLargeImage = (actual: Uint8Array | undefined) => {
+      expect(actual?.byteLength).toBe(image.byteLength)
+      expect(actual?.[0]).toBe(7)
+      expect(actual?.[actual!.length - 1]).toBe(7)
+    }
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.commitCandidate(imported.id, "binary-edit", 0, {
+      json: candidate(1),
+      images: { large: image }
+    })
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.history(imported.id, "undo", "binary-undo", 1)
+    assertLargeImage((await service.load(imported.id)).images.large)
+    await service.history(imported.id, "redo", "binary-redo", 2)
+    assertLargeImage((await service.load(imported.id)).images.large)
+    const merge = vi.fn(async bundle => ({
+      scene: { ...bundle.scene, revision: bundle.scene.revision + 1 },
+      images: { ...bundle.images, inserted: image },
+      diagnostics: []
+    }))
+    await service.insertArtboard(imported.id, "binary-insert", 3, "binary-fingerprint", new AbortController().signal, merge)
+    const loaded = await service.load(imported.id)
+    assertLargeImage(loaded.images.large)
+    assertLargeImage(loaded.images.inserted)
+    expect(merge).toHaveBeenCalledOnce()
+  }, 60_000)
+
+  it("deduplicates identical binary images in a comparison baseline", async () => {
+    const image = new Uint8Array([1, 2, 3, 4])
+    const scene = JSON.stringify({ ...EMPTY_CANVAS_SCENE, revision: 0 })
+    const created = await service.create({
+      requestId: "binary-baseline",
+      workspace,
+      source: "html",
+      scene: { json: scene, images: {} },
+      requirementImport: {
+        comparisonScene: { json: scene, images: { first: image, second: image } }
+      }
+    })
+    const baseline = created.state.requirementOrigin && "baseline" in created.state.requirementOrigin
+      ? created.state.requirementOrigin.baseline
+      : undefined
+    expect(baseline?.kind).toBe("canvas")
+    if (!baseline || baseline.kind !== "canvas") throw new Error("Missing canvas baseline")
+    const baselineRoot = join(
+      workspace,
+      ".cmb-design",
+      created.id,
+      "requirement-baselines",
+      baseline.id,
+      "files"
+    )
+    const manifest = JSON.parse(await readFile(join(baselineRoot, "../baseline.json"), "utf8")) as {
+      files: Array<{ path: string }>
+    }
+    expect(manifest.files.filter(file => file.path.startsWith("assets/") )).toHaveLength(1)
   })
 
   it("atomically promotes a prompt session with its canonical workspace and one first run", async () => {
@@ -261,7 +450,7 @@ describe("canvas durable revisions", () => {
   })
 
   it("keeps a stale artboard candidate retryable and commits a single history step", async () => {
-    const merge = vi.fn(async scene => ({ scene: { ...scene, pageId: "imported", revision: scene.revision + 1 }, diagnostics: [] }))
+    const merge = vi.fn(async bundle => ({ scene: { ...bundle.scene, pageId: "imported", revision: bundle.scene.revision + 1 }, images: bundle.images, diagnostics: [] }))
     const signal = new AbortController().signal
     await service.commitCandidate(id, "edit", 0, candidate(1))
     await expect(service.insertArtboard(id, "import", 0, "import-hash", signal, merge))

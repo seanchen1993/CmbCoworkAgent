@@ -1,4 +1,4 @@
-import { isForbiddenDesignHostPath } from "./page-assets"
+import { isForbiddenDesignHostPath } from "./page-assets.ts"
 import fs from "node:fs"
 import path from "node:path"
 import { parse } from "parse5"
@@ -7,7 +7,7 @@ import {
   DEFAULT_PACKAGE_SIZE_LIMITS,
   normalizePackageRelativePath,
   type PackageSizeLimits
-} from "./streaming-zip"
+} from "./streaming-zip.ts"
 
 export interface ExtractedReference {
   reference: string

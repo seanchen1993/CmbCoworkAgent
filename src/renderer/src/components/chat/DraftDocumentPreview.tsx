@@ -91,7 +91,7 @@ function DocumentContent({ file, position, scope }: Props) {
 }
 
 export function DraftDocumentPreview(props: Props) {
-  const { file } = props
+  const { file, scope } = props
   const { selected, show, target } = useDocumentPortal()
   const displayName = readableAttachmentName(file.filename)
   const open = () => show(props.restoreFocus)
@@ -112,8 +112,9 @@ export function DraftDocumentPreview(props: Props) {
       </button>
       {target && createPortal(<DocumentContent key={JSON.stringify([
         getDraftDocumentTicket(file)?.token, file.attachmentId, file.botInputId,
-        file.sourceSeal, file.draftTextToken, file.filename, file.size, props.scope?.threadId,
-        ...(props.scope?.kind === "bot" ? [props.scope.botId, props.scope.groupId, props.scope.workId] : [])
+        file.sourceSeal, file.draftTextToken, file.filename, file.size, scope?.kind,
+        scope?.kind === "design" ? scope.designSessionId : scope?.kind === "design-draft" ? scope.draftId : scope?.threadId,
+        ...(scope?.kind === "bot" ? [scope.botId, scope.groupId, scope.workId] : [])
       ])} {...props} />, target)}
     </>
   )

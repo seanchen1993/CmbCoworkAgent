@@ -1024,6 +1024,9 @@ export function WorkerStreamPanel(): React.JSX.Element {
     (worker) => worker.worker_id === workerFocusView?.workerId
   )
   const isRunning = currentWorker?.status === "running"
+  const live = useAppStore(state => state.workerToolPhases)
+  const liveBatch = live && live.workerThreadId === workerFocusView?.workerThreadId &&
+    currentWorker?.turns === live.workerTurn ? live.phases ?? undefined : undefined
   const focusedParentThreadId = workerFocusView?.threadId ?? null
   const parentHookLogBuckets = useSyncExternalStore(
     useCallback(
@@ -1176,10 +1179,11 @@ export function WorkerStreamPanel(): React.JSX.Element {
   )
   const hasHookRow = useCallback((message: Message) => message.role === "user" &&
     Boolean(workerHookLogs.bucketByMessageId.get(message.id)?.entries.length), [workerHookLogs.bucketByMessageId])
-  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
+  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolCallStates, toolResults } = useAgentStreamPresentation({
     transcriptFilePreview: "workspace", compact, messages: windowMessages, scope: workerFocusView?.workerThreadId ?? "", threadId: focusedParentThreadId ?? "",
     isCompleted: (currentWorker?.status ?? workerFocusView?.status) === "completed", nextMessageRole: messages[effectiveMessageWindowEnd]?.role,
-    workspacePath: threadState?.workspacePath, isRunning, isTailWindow, toolResultMessages, hasExtraRow: hasHookRow
+    liveBatch, workerTurn: currentWorker?.turns, workspacePath: threadState?.workspacePath,
+    isRunning, isTailWindow, toolResultMessages, hasExtraRow: hasHookRow
   })
   const showAssistantMetaByIndex = useMemo(() => {
     const result = new Array<boolean>(windowMessages.length)
@@ -1501,6 +1505,7 @@ export function WorkerStreamPanel(): React.JSX.Element {
                     previousMessage={previousMessage}
                     isStreaming={isRunning && isLastMessage && (!compact || isTailWindow)}
                     showAssistantMeta={showAssistantMetaByIndex[index] ?? true}
+                    toolCallStates={toolCallStates}
                     toolResults={toolResults}
                     threadId={workerFocusView.threadId}
                     isLoading={isRunning}

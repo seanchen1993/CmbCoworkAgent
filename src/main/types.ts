@@ -1264,10 +1264,11 @@ export interface UserInputRequest {
   requestId: string
   threadId: string
   /** A host-created, desktop-only choice bound to one Bot conversation operation. */
-  kind?: "bot_conversation_action" | "bot_result_confirmation"
+  kind?: "bot_conversation_action" | "bot_result_confirmation" | "design_skill_question"
   questions: UserInputQuestion[]
   autoResolutionMs?: number
   createdAt: string
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 export type UserInputAnswer =
@@ -1295,6 +1296,7 @@ export interface UserInputResponse {
   answers: Record<string, UserInputAnswer>
   submittedAt?: string
   ignored?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 /**
@@ -1333,6 +1335,7 @@ export interface SkillMetadata {
   compatibility?: string | null
   metadata?: Record<string, string>
   allowedTools?: string[]
+  capabilities?: import("../shared/design-skill-capabilities").DesignSkillCapabilities
 }
 
 export type SkillPluginCatalogKind = "skills" | "plugins" | "disabled"

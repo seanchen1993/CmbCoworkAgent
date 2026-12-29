@@ -50,6 +50,12 @@ export type CanvasGradientTransform = {
   m11: number
   m12: number
 }
+export type CanvasImageScaleMode = "FILL" | "FIT" | "CROP" | "TILE"
+export type CanvasImageFilters = Partial<Record<
+  "exposure" | "contrast" | "saturation" | "temperature" | "tint" | "highlights" | "shadows",
+  number
+>>
+export type CanvasGridTransform = CanvasGradientTransform
 type PaintOptions = {
   opacity?: number
   visible?: boolean
@@ -62,6 +68,15 @@ export type CanvasPaintInput = PaintOptions &
         type: CanvasGradientType
         gradientStops: CanvasGradientStop[]
         gradientTransform: CanvasGradientTransform
+      }
+    | {
+        type: "IMAGE"
+        color?: CanvasRgba
+        imageHash: string
+        imageScaleMode?: CanvasImageScaleMode
+        imageTransform?: CanvasGridTransform
+        imageRotation?: number
+        filters?: CanvasImageFilters
       }
   )
 export type CanvasStrokeInput = CanvasPaintInput & {
@@ -144,17 +159,45 @@ const fillKeys = [
   "visible",
   "blendMode",
   "gradientStops",
-  "gradientTransform"
+  "gradientTransform",
+  "imageHash",
+  "imageScaleMode",
+  "imageTransform",
+  "imageRotation",
+  "filters"
 ]
 const strokeKeys = [...fillKeys, "weight", "align", "cap", "join", "dashPattern"]
 type ValidColor = {
-  type: "SOLID" | CanvasGradientType
+  type: "SOLID" | CanvasGradientType | "IMAGE"
   color: CanvasRgba
   opacity: number
   visible: boolean
   blendMode?: PaintOptions["blendMode"]
   gradientStops?: CanvasGradientStop[]
   gradientTransform?: CanvasGradientTransform
+  imageHash?: string
+  imageScaleMode?: CanvasImageScaleMode
+  imageTransform?: CanvasGridTransform
+  imageRotation?: number
+  filters?: CanvasImageFilters
+}
+
+const imageScaleModes: readonly CanvasImageScaleMode[] = ["FILL", "FIT", "CROP", "TILE"]
+const imageFilterKeys = ["exposure", "contrast", "saturation", "temperature", "tint", "highlights", "shadows"] as const
+
+function imageFilters(value: unknown): CanvasImageFilters | undefined {
+  if (value === undefined) return undefined
+  if (!record(value) || !exactKeys(value, imageFilterKeys)) throw new Error("无效的图片滤镜")
+  const filters: CanvasImageFilters = {}
+  for (const key of imageFilterKeys) {
+    const item = value[key]
+    if (item !== undefined) {
+      if (!validNumber(item, 1) && !(typeof item === "number" && item >= -1 && item <= 1))
+        throw new Error("无效的图片滤镜")
+      filters[key] = item as number
+    }
+  }
+  return filters
 }
 
 export function parseCanvasPaint(
@@ -174,7 +217,12 @@ export function parseCanvasPaint(value: unknown, stroke = false) {
     gradientTransform,
     opacity = 1,
     visible = true,
-    blendMode
+    blendMode,
+    imageHash,
+    imageScaleMode,
+    imageTransform,
+    imageRotation,
+    filters
   } = value
   if (
     !unit(opacity) ||
@@ -188,7 +236,32 @@ export function parseCanvasPaint(value: unknown, stroke = false) {
     ...(blendMode !== undefined ? { blendMode: blendMode as PaintOptions["blendMode"] } : {})
   }
   let paint: ValidColor
-  if (type === "SOLID") {
+  if (type === "IMAGE") {
+    const imageScaleModeValue = imageScaleMode === undefined ? "FILL" : imageScaleMode
+    if (
+      typeof imageHash !== "string" ||
+      imageHash.length === 0 ||
+      imageHash.length > 512 ||
+      (color !== undefined && !rgba(color)) ||
+      gradientStops !== undefined ||
+      gradientTransform !== undefined ||
+      !imageScaleModes.some((mode) => mode === imageScaleModeValue) ||
+      (imageTransform !== undefined && !isCanvasGradientTransform(imageTransform)) ||
+      (imageRotation !== undefined &&
+        (typeof imageRotation !== "number" || !Number.isInteger(imageRotation) || imageRotation % 90 !== 0 || imageRotation < -360 || imageRotation > 360))
+    )
+      throw new Error("无效的图片填充")
+    paint = {
+      type,
+      color: color ? { ...color } : { r: 1, g: 1, b: 1, a: 1 },
+      imageHash,
+      imageScaleMode: imageScaleModeValue as CanvasImageScaleMode,
+      ...(imageTransform ? { imageTransform: { ...imageTransform } } : {}),
+      ...(imageRotation !== undefined ? { imageRotation } : {}),
+      ...(filters !== undefined ? { filters: imageFilters(filters) } : {}),
+      ...options
+    }
+  } else if (type === "SOLID") {
     const hex = typeof color === "string" && /^#[0-9a-f]{6}$/i.test(color) ? color : undefined
     const parsed = hex
       ? {
@@ -198,7 +271,7 @@ export function parseCanvasPaint(value: unknown, stroke = false) {
           a: 1
         }
       : color
-    if (!rgba(parsed) || gradientStops !== undefined || gradientTransform !== undefined)
+    if (!rgba(parsed) || gradientStops !== undefined || gradientTransform !== undefined || imageHash !== undefined || imageScaleMode !== undefined || imageTransform !== undefined || imageRotation !== undefined || filters !== undefined)
       throw new Error("无效的纯色")
     paint = { type, color: { ...parsed }, ...options }
   } else {
@@ -207,7 +280,12 @@ export function parseCanvasPaint(value: unknown, stroke = false) {
       !isCanvasGradientType(type) ||
       !stops ||
       !isCanvasGradientTransform(gradientTransform) ||
-      color !== undefined
+      color !== undefined ||
+      imageHash !== undefined ||
+      imageScaleMode !== undefined ||
+      imageTransform !== undefined ||
+      imageRotation !== undefined ||
+      filters !== undefined
     )
       throw new Error("无效的渐变色标或变换矩阵")
     paint = {

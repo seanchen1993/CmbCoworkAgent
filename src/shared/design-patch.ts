@@ -1,4 +1,5 @@
 import type { DesignTweakValue } from "./design-protocol"
+import type { DesignConversationIntent } from "./design-conversation-intent"
 
 export interface DesignPatchTarget {
   artifactRevision?: number
@@ -122,7 +123,12 @@ export function parseDesignPatch(value: unknown): DesignPatchProposal {
 }
 
 /** Behavior changes need the full executor even when their DOM targets are already known. */
-export function shouldUseDesignPatch(prompt: string, hasTargets = false): boolean {
+export function shouldUseDesignPatch(
+  prompt: string,
+  hasTargets = false,
+  intent?: DesignConversationIntent
+): boolean {
+  if (intent === "read_only") return false
   // Replacement copy may describe an interaction without requesting that behavior.
   const instruction = prompt.replace(
     /(?:文案|文字|文本|提示语|标题|标签|title|aria-label)\s*(?:改成|改为|修改为|替换为|调整为|设置为|为)\s*(?:“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』|"[^"\n]*"|'[^'\n]*'|[^，,。；;\n]+)/gi,

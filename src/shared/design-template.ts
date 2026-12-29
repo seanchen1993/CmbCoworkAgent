@@ -1,5 +1,5 @@
-import type { DesignSystemInfo } from "./design-system"
-import { formatMarketVersion, isSystemVersionCompatible } from "./design-market-semver"
+import type { DesignSystemInfo } from "./design-system.ts"
+import { formatMarketVersion, isSystemVersionCompatible } from "./design-market-semver.ts"
 
 /** Stable across personal and market design-system revisions; never a display name or file path. */
 export function designSystemKey(system?: DesignSystemInfo | null): string | null {

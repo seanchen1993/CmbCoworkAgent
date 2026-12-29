@@ -1,4 +1,5 @@
 import { registerRequirementDesignReviewHandlers } from "./requirement-design-review"
+import { readCapturePreviewFile, type CapturePreviewPath } from "../services/design/capture-preview"
 import { getYoloMode } from "../storage"
 import { readDesignConversation, withDesignSessionMutationLock, getDesignApprovalOwner,
   recordDesignPushResult } from "../services/design/conversation-execution"
@@ -3319,7 +3320,10 @@ export async function buildGitPanelState(
       maxBufferBytes: statusMaxBufferBytes,
       excludeDirs: excludeUntrackedDirs
     }),
-    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent })
+    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent }).catch((error) => {
+      if (!silent) console.warn("[GitPanel] skipped directory scan failed:", error)
+      return []
+    })
   ])
   const changedFileEntries = await collectChangedFileEntriesFromStatus(
     worktreePath,
@@ -4822,7 +4826,8 @@ export function registerModelHandlers(
   getMainWindow: () => BrowserWindow | null = () => null,
   trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false,
   designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
-    "workspaceTransition" | "commitWorkspaceTransition"> | undefined
+    "workspaceTransition" | "commitWorkspaceTransition"> | undefined,
+  capturePreviewPath?: CapturePreviewPath
 ): void {
   registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
   registerFileJobs(ipcMain, getMainWindow)
@@ -7269,7 +7274,14 @@ export function registerModelHandlers(
         if (knowledgeBaseId !== undefined) {
           await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
         }
-        const currentBranch = await readCurrentBranch(worktreePath, true)
+        let currentBranch: string | null
+        try {
+          currentBranch = await readCurrentBranch(worktreePath, true)
+        } catch {
+          const detail = "无法确定当前 Git 分支"
+          steps.push({ step: "final", status: "failed", detail })
+          return { success: false, kind: "failed", error: detail, steps }
+        }
         if (knowledgeBaseId !== undefined && !currentBranch) {
           return { success: false, error: "沉淀工作区未检出分支，无法推送", steps }
         }
@@ -7478,6 +7490,7 @@ export function registerModelHandlers(
         steps.push({ step: "final", status: "failed", detail: detail || "流程异常中断" })
         return {
           success: false,
+          kind: "failed",
           error: detail || (e instanceof Error ? e.message : "推送失败"),
           steps
         }
@@ -7515,7 +7528,8 @@ export function registerModelHandlers(
 
         const pullOne = async (
           worktreePath: string,
-          label: string
+          label: string,
+          exposeBranchReadError = false
         ): Promise<{ success: boolean; detail: string }> => {
           let releaseWrite: () => void
           try {
@@ -7524,7 +7538,15 @@ export function registerModelHandlers(
             return { success: false, detail: `${label}: ${getExecErrorText(error) || "无法读取 Git 工作树"}` }
           }
           try {
-            const currentBranch = await readCurrentBranch(worktreePath, true)
+            let currentBranch: string | null
+            try {
+              currentBranch = await readCurrentBranch(worktreePath, true)
+            } catch (error) {
+              const detail = exposeBranchReadError
+                ? getExecErrorText(error) || "无法确定当前 Git 分支"
+                : "无法确定当前 Git 分支"
+              return { success: false, detail: `${label}: ${detail}` }
+            }
             if (authorized && (!currentBranch || authorized.branchRef !== `refs/heads/${currentBranch}`)) {
               throw new Error("请选择本地分支后再拉取")
             }
@@ -7569,7 +7591,7 @@ export function registerModelHandlers(
           if (repos.length > 1) {
             const results: Array<{ success: boolean; detail: string }> = []
             for (const repo of repos) {
-              results.push(await pullOne(repo.repoPath, repo.displayPath))
+              results.push(await pullOne(repo.repoPath, repo.displayPath, true))
             }
             // One pull action may touch many nested repositories. Publish one
             // conservative workspace rescan after the whole batch, not one per
@@ -7595,7 +7617,7 @@ export function registerModelHandlers(
           return { success: false, error: target.error }
         }
         const result = await pullOne(target.worktreePath, path.basename(target.worktreePath))
-        if (!result.success) return { success: false, error: result.detail }
+        if (!result.success) return { success: false, kind: "failed", error: result.detail }
         notifyWorkspaceFilesChanged(threadId, target.worktreePath, authorized ? "meta" : "file")
         if (
           context.workspacePath &&
@@ -8109,6 +8131,20 @@ export function registerModelHandlers(
     return { fixedRoots, configuredRoots }
   }
 
+  async function readRendererFile(senderId: number, filePath: string, kind: "text" | "data") {
+    if (capturePreviewPath) {
+      const preview = await readCapturePreviewFile(senderId, filePath, kind, capturePreviewPath)
+      if (preview) return preview
+    }
+    const scopes = await collectAuthorizedRendererFileScopes()
+    return readAuthorizedRendererFile({
+      senderId, filePath,
+      maxBytes: kind === "text" ? 5 * 1024 * 1024 : MAX_INLINE_DATA_URL_FILE_SIZE,
+      authorizedRoots: scopes.fixedRoots,
+      configuredRoots: scopes.configuredRoots
+    })
+  }
+
   // Read any file as plain UTF-8 text (for code context)
   ipcMain.handle(
     "file:read-text",
@@ -8120,18 +8156,11 @@ export function registerModelHandlers(
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: 5 * 1024 * 1024,
-          authorizedRoots: scopes.fixedRoots,
-          configuredRoots: scopes.configuredRoots
-        })
+        const { filePath: resolvedPath, buffer } = await readRendererFile(event.sender.id, filePath, "text")
         assertChatAttachmentWindow(event, getMainWindow)
         return {
           success: true,
@@ -8150,7 +8179,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件超过 5 MB 限制" }
+          return { success: false, error: "文件超过读取大小限制", errorCode: "TOO_LARGE" }
         }
         return { success: false, error: e instanceof Error ? e.message : "读取文件失败" }
       }
@@ -8172,14 +8201,7 @@ export function registerModelHandlers(
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer, size } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
-          authorizedRoots: scopes.fixedRoots,
-          configuredRoots: scopes.configuredRoots
-        })
+        const { filePath: resolvedPath, buffer, size } = await readRendererFile(event.sender.id, filePath, "data")
         assertChatAttachmentWindow(event, getMainWindow)
         const mimeType = getDataUrlMimeType(resolvedPath)
         return {
