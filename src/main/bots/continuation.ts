@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { botTaskAcceptsUserInput, botTaskAudience, isSpaceGroupRequest, type BotTask } from "../../shared/bots/contracts"
+import { mentionScope } from "./zhaohu-group-context"
 import { isWorkQuestion } from "./work-update-policy"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 
@@ -34,9 +35,7 @@ export function isWorkUserRevision(task: BotTask): boolean {
 
 /** Only accepted user input, never collaborator feedback, owns the next group reply. */
 export function isImGroupReplyInput(task: BotTask): boolean {
-  const route = task.mockSource ?? task.origin.groupReplySource
-  return route?.transport === "im" && !route.personal &&
-    (task.origin.kind === "user" || isWorkUserRevision(task))
+  return (task.origin.kind === "user" || isWorkUserRevision(task)) && !!mentionScope(task)
 }
 
 /** Separate IM events and locally selected skills normally keep their own turn. */
@@ -54,6 +53,11 @@ function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
   // Project work can receive both desktop and group instructions on the same thread.
   // A different audience must be admitted separately with its own connector grants.
   if (isSpaceGroupRequest(source) !== isSpaceGroupRequest(incoming)) return false
+  // A queued private turn cannot borrow an older instruction's group after rebinding.
+  const prior = source.origin.projectMentionGroup
+  const nextGroup = incoming.origin.projectMentionGroup
+  if (prior?.bindingId !== nextGroup?.bindingId || prior?.grantVersion !== nextGroup?.grantVersion ||
+      source.origin.appGroupGrantVersion !== incoming.origin.appGroupGrantVersion) return false
   const original = source.mockSource
   const next = incoming.mockSource
   if (!original || !next) return original === next &&

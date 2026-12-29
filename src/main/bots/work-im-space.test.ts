@@ -148,6 +148,45 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
 }
 
 describe("M4 project Zhaohu channels", () => {
+  it.each(["app", "group", "dm", "replace"] as const)("routes project mentions only to the admitted group (%s)", async mode => {
+    const memberRef = "d".repeat(64)
+    const f = fixture(async (task, host) => {
+      const page = await host.searchGroupMembers(task.id, undefined, "", 0, "产品")
+      expect(page.members.map(m => m.memberRef)).toEqual([memberRef])
+      host.setReplyMentions(task.id, [memberRef])
+      if (mode === "replace") await f.bind("alpha", "新群", "new", group.id)
+      return { state: "completed", result: "请核对" }
+    })
+    Object.assign(f.client, { supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef, name: "小王", role: "member" }], hasMore: false }) })
+    await f.prepare()
+    const group = await f.bind("alpha", "项目甲", "group-a")
+    const id = f.scopeId(group.id)
+    await f.bind("beta", "项目乙", "group-b")
+    await f.service.searchGroupMembers(id, "小王")
+    await f.service.setMemberRoles(id, group.version, memberRef, ["产品"])
+    if (mode === "group") await f.send(group, "incoming", "请通知")
+    else if (mode === "dm") {
+      const config = f.host.getProjectConfig("alpha")!
+      const pending = await f.service.create(f.bot.id, "dm", "private", undefined, {
+        mode: "space_connect", projectId: "alpha", spaceId: config.spaceId
+      })
+      const dm = { ...pending, state: "active" as const, conversationKey: "本人" }
+      f.remote.set(dm.id, dm)
+      await f.service.list(f.bot.id)
+      await f.send(dm, "incoming-dm", "私下讨论")
+    } else await f.host.sendProjectMessage("alpha", { botId: f.bot.id, requestId: "request", message: "私下讨论" })
+    await vi.waitFor(() => expect(f.received.length && f.store.getTask(f.received[0].id).state).toBe("completed"))
+    expect(f.errors).not.toHaveBeenCalled()
+    const posts = () => f.client.submitReply.mock.calls.map(([r]) => r).filter(r => r.conversationKey !== "本人")
+    if (mode === "replace") {
+      expect(posts()).toEqual([])
+      expect(f.db.exec("SELECT id FROM bot_im_outbox WHERE mention_refs_json IS NOT NULL")[0].values).toEqual([])
+    } else {
+      await vi.waitFor(() => expect(posts()).toHaveLength(1))
+      expect(posts()[0]).toMatchObject({ conversationKey: "项目甲", message: { content: "请核对", mentionMemberRefs: [memberRef] } })
+    }
+  })
   it("creates a group on the exact project thread and keeps roles local to its live grant", async () => {
     const f = fixture()
     await f.prepare()
@@ -175,7 +214,9 @@ describe("M4 project Zhaohu channels", () => {
       members: [{ openId: "P1", name: "陈晓" }]
     })
     expect((await f.service.searchGroupMembers(id, "", 0, "测试")).members).toMatchObject([{ businessRoles: ["测试"] }])
-    expect(f.store.imGateway.hasMemberDirectory(f.scopeId(other.id), other.version)).toBe(false)
+    // Manually linked projects also support roles, isolated from the newly created group.
+    expect(f.store.imGateway.hasMemberDirectory(f.scopeId(other.id), other.version)).toBe(true)
+    expect((await f.service.searchGroupMembers(f.scopeId(other.id), "", 0, "测试")).members).toEqual([])
     const event = await f.send(f.remote.get(wire)!, "new-group-event", "本群问题")
     expect(f.store.getTask(event!.taskId!)).toMatchObject({ spaceId: input.selection.spaceId, threadId: input.expectedProjectThreadId })
     await f.service.revoke(f.bot.id, wire, 1)

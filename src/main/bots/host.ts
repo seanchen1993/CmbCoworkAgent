@@ -331,7 +331,7 @@ export function featureBoardStatus(status: CatalogFeature["featureStatus"]): "to
 }
 
 // Keep the filter that selected each person until the model commits the recipients.
-type ReplyCandidate = { businessRole?: string; legacyLabels?: string[] }
+type ReplyCandidate = { businessRole?: string; legacyLabels?: string[]; manual?: boolean }
 
 function memberLabels(member?: { name: string; nickname?: string }): string[] {
   if (!member) return []
@@ -657,6 +657,12 @@ export class LocalBotHost {
     if (!run || run.controller.signal.aborted) return null
     const request = this.runtime.pendingUserInput?.(run.task)
     if (!canAnswerWorkRequest(request, run.task) || request.requestId !== requestId || request.kind) return null
+    const addressed = botInteractionRoutes.addressedQuestion(request.threadId, requestId)
+    if (addressed?.addressed && addressed.durableBindingId && addressed.addressed.taskId === taskId) {
+      const group = this.imGateway.binding(addressed.durableBindingId)
+      if (!group || group.binding.conversationKey !== addressed.conversationKey) return null
+      return { request, target: { ...group, title: addressed.addressed.groupName, conversationKey: addressed.conversationKey }, directed: true }
+    }
     const target = this.store.questionGroupTarget(run.task)
     return target && { request, target }
   }
@@ -2407,10 +2413,9 @@ export class LocalBotHost {
     }
     const bot = this.store.getBot(route.binding.botId)
     if (bot.archived || bot.deleting) return
-    const source = task.mockSource ?? task.origin.groupReplySource
+    const source = this.store.mentionTarget(task)
     if (task.workId !== work.id || task.threadId !== work.threadId || route.binding.botId !== work.botId ||
-        task.spaceId || source?.personal || source?.transport !== "im" ||
-        source.bindingId !== route.id || route.binding.version !== source.grantVersion || !this.store.im.groupReplyAllowed(task)) return
+        task.spaceId || source?.bindingId !== route.id || route.binding.version !== source.grantVersion) return
     const context = this.store.contexts.forBinding(work.botId, route.id)
     const scope = work.threadContext?.groupScopeId
     if (work.audienceKey !== `im:${scope ?? route.id}` || (context && !context.connected) ||
@@ -3523,7 +3528,8 @@ export class LocalBotHost {
       .find(run => run.question)
     const question = asking?.question
     if (asking && question && !question.kind && canAnswerWorkRequest(question, asking.task)) {
-      const route = botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.forQuestion(question.threadId)
+      const route = botInteractionRoutes.addressedQuestion(question.threadId, question.requestId) ??
+        botInteractionRoutes.queuedGroup(question.threadId) ?? botInteractionRoutes.forQuestion(question.threadId)
       const proof = asking.task.mockSource ?? asking.task.origin.groupReplySource
       const nativeBindingId = !route && !work.spaceId && proof?.transport === "im" && !proof.personal &&
         this.store.im.groupReplyAllowed(asking.task) ? proof.bindingId : undefined
@@ -3809,18 +3815,14 @@ export class LocalBotHost {
     if (!botInteractionRoutes.members?.supported()) throw new BotError("CONFLICT", IM_GROUP_MENTIONS_UNAVAILABLE)
   }
 
-  /** Only the current IM instruction grants access. A supplied ID can verify the binding, never select one. */
-  private mentionDestination(taskId: string, groupId?: string, intent: "select" | "clear" = "select") {
+  /** A supplied ID can verify the instruction's frozen group, never select another one. */
+  private mentionDestination(taskId: string, groupId?: string) {
     this.requireRunning()
     const run = this.active.get(taskId)
     if (!run || run.controller.signal.aborted) throw new BotError("CONFLICT", "当前对话已结束。")
     const task = this.store.getTask(taskId)
-    const proof = task.mockSource ?? task.origin.groupReplySource
-    if (proof?.transport !== "im" || proof.personal || (groupId !== undefined && groupId !== proof.bindingId) ||
-        botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId) ||
-        !this.groupReplyAllowed(task) || task.state !== "running" || task.spaceId ||
-        !["user", "mock", "work", "schedule"].includes(task.origin.kind) ||
-        (intent === "select" && !this.store.im.allowsReplyMentions(proof.bindingId, task.workId)))
+    const proof = this.store.mentionTarget(task)
+    if (!proof || (groupId !== undefined && groupId !== proof.bindingId) || task.state !== "running")
       throw new BotError("CONFLICT", "只能在已授权的当前招乎群中选择成员。")
     // Keep the original delivery grant. The instruction and its directory proofs
     // can change independently when a new user input joins the physical run.
@@ -3836,45 +3838,70 @@ export class LocalBotHost {
     const target = this.mentionDestination(taskId, id)
     if (target.reply !== reply) throw new BotError("CONFLICT", "本轮指令已变化，请重新查询群成员。")
     const legacy = target.task.threadContext?.mode === "reuse_bot_thread"
+    const manual = this.store.im.manualWork(id, target.task.workId)
     // Browsing the roster must preserve the last targeted lookup. Only an
     // explicit name or role filter can replace the reason a candidate matched.
     const browsing = !businessRole && !keyword.trim()
     for (const member of page.members) {
       if (browsing && reply.candidates.has(member.memberRef)) continue
       reply.candidates.set(member.memberRef, legacy
-        ? { legacyLabels: memberLabels(member) }
-        : { businessRole: businessRole?.trim() })
+        ? { legacyLabels: memberLabels(member), manual }
+        : { businessRole: businessRole?.trim(), manual })
     }
     const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
     return !sender ? page : { ...page, members: page.members.map(member =>
       member.memberRef === sender ? { ...member, isSender: true } : member) }
   }
 
+  private verifiedMembers(target: ReturnType<LocalBotHost["mentionDestination"]>, refs: string[]) {
+    const { id, version, task, reply } = target
+    const current = this.imGateway.groupMembers(id, version, refs, Date.now() - GROUP_MEMBER_FRESHNESS_MS)
+    const manual = this.store.im.manualWork(id, task.workId)
+    return refs.map(ref => {
+      const proof = reply.candidates.get(ref)
+      const member = current.get(ref)
+      if (manual && !proof?.manual)
+        throw new BotError("CONFLICT", "请在已授权的当前招乎群重新查询成员。")
+      if (!proof || (!proof.legacyLabels && !member) ||
+          (proof.businessRole && !member?.businessRoles?.includes(proof.businessRole)))
+        throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群重新核实提醒对象。")
+      return { ref, labels: proof.legacyLabels ?? memberLabels(member) }
+    })
+  }
+
+  /** Questions own their recipients. They never borrow or consume a pending final @. */
+  questionMentions(taskId: string, refs: string[]) {
+    this.checkGroupMentions(refs)
+    const target = this.mentionDestination(taskId)
+    const names = this.verifiedMembers(target, refs).map(m => m.labels[0])
+    const route = this.imGateway.binding(target.id)
+    if (!route?.binding.conversationKey || route.binding.version !== target.version)
+      throw new BotError("CONFLICT", "当前招乎群已断开。")
+    return { route, names, isCurrent: () => {
+      const run = this.active.get(taskId)
+      if (!run || run.controller.signal.aborted || run.replyContext !== target.reply) return false
+      const current = this.store.mentionTarget(this.store.getTask(taskId))
+      return current?.bindingId === target.id && current.grantVersion === target.version
+    } }
+  }
+
   /** Selection only. The completed reply or its reviewed work result owns delivery. */
   setReplyMentions(taskId: string, refs?: string[], includeSender = false): number {
-    const clearing = Array.isArray(refs) && refs.length === 0 && includeSender === false
-    const { task, id, version, reply } = this.mentionDestination(taskId, undefined, clearing ? "clear" : "select")
+    const target = this.mentionDestination(taskId)
+    const { task, id, version, reply } = target
     const { candidates } = reply
-    let selected: string[] = []
+    let selected: string[] | undefined
     const labels: string[] = []
     try {
       if (typeof includeSender !== "boolean" ||
           (refs === undefined ? !includeSender : !Array.isArray(refs) || (refs.length > 0 && !validMentionRefs(refs))))
         throw new BotError("INVALID_INPUT", "请选择有效且不重复的招乎群成员。")
-      // Recheck the whole selection synchronously, before replacing any part of it.
-      // Explicit names stay independent of changes to unrelated business roles.
-      const current = this.store.imGateway.groupMembers(id, version, refs ?? [], Date.now() - GROUP_MEMBER_FRESHNESS_MS)
       const alreadyMentioned = this.store.im.desktopMentionRefs(task)
       const recipients = new Set<string>()
-      for (const ref of refs ?? []) {
-        const proof = candidates.get(ref)
-        const member = current.get(ref)
-        if (!proof || (!proof.legacyLabels && !member) ||
-            (proof.businessRole && !member?.businessRoles?.includes(proof.businessRole)))
-          throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群重新核实提醒对象。")
-        if (alreadyMentioned.has(ref)) continue
-        recipients.add(ref)
-        labels.push(...(proof.legacyLabels ?? memberLabels(member)))
+      for (const member of this.verifiedMembers(target, refs ?? [])) {
+        if (alreadyMentioned.has(member.ref)) continue
+        recipients.add(member.ref)
+        labels.push(...member.labels)
       }
       if (includeSender) {
         const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
@@ -3892,8 +3919,10 @@ export class LocalBotHost {
       if (verified.length) this.checkGroupMentions(verified)
       selected = verified
     } finally {
-      // One authoritative replacement. A rejected input leaves no prior or partial selection.
-      this.store.im.setReplyMentions(task, selected, selected.length ? [...new Set(labels)] : [])
+      // A failed replacement retires the previous selection. A rejected first
+      // attempt in manual mode must not suppress the original requester's receipt.
+      if (selected || !this.store.im.manualWork(id, task.workId) || this.store.im.hasReplySelection(task.id))
+        this.store.im.setReplyMentions(task, selected ?? [], selected?.length ? [...new Set(labels)] : [])
     }
     return selected.length
   }

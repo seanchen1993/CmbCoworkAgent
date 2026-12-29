@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { BotTask } from "../../shared/bots/contracts"
+import { botTaskGroupId, type BotTask } from "../../shared/bots/contracts"
 import type { BotImGroupMember, BotImSpeaker } from "../../shared/bots/im-mentions"
 import { isMemberRef } from "../../shared/bots/im-mentions"
 import type { BotMockSource } from "../../shared/bots/mock-channel"
@@ -23,6 +23,22 @@ export function zhaohuGroupScope(task: BotTask): Scope | undefined {
   if (appGroupBindingId && appGroupGrantVersion)
     return { bindingId: appGroupBindingId, version: appGroupGrantVersion }
   return undefined
+}
+
+/** The target must already belong to this instruction. Never discover a group from the Bot ID. */
+export function mentionScope(task: BotTask): Scope | undefined {
+  if (botTaskGroupId(task) || (task.threadContext?.mode === "reuse_bot_thread" && !task.workId) ||
+      !["user", "mock", "work", "schedule"].includes(task.origin.kind)) return
+  const { mockSource: source, origin } = task
+  if (source && source.transport !== "im") return
+  const group = source?.personal ? origin.groupReplySource : source ?? origin.groupReplySource
+  if (group) return group.transport === "im" && !group.personal
+    ? { bindingId: group.bindingId, version: group.grantVersion } : undefined
+  if (task.spaceId) {
+    const target = origin.projectMentionGroup
+    return target && { bindingId: target.bindingId, version: target.grantVersion }
+  }
+  return zhaohuGroupScope(task)
 }
 
 function anonymousName(scope: Scope, ref: string) {

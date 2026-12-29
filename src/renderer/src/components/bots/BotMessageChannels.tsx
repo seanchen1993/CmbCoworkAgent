@@ -11,6 +11,7 @@ import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts
 import type { BotProjectConfig } from "../../../../shared/bots/work"
 import { BotAvatar } from "./BotAvatar"
 import { BotDetailRow } from "./BotDetailsPane"
+import { BotImGroupMembers } from "./BotImGroupMembers"
 import { BotGroupSyncOptions } from "./BotImGroupConnection"
 import "./bot-im-channel-dialog.css"
 import "./bot-message-channels.css"
@@ -20,7 +21,7 @@ export function BotChannelEntry({ channels, onOpen }: { channels: BotMessageChan
     description={channels.summary} onClick={onOpen} />
 }
 
-type Action = { type: "settings" | "disconnect"; item: MessageChannel }
+type Action = { type: "settings" | "members" | "disconnect"; item: MessageChannel }
 type Props = {
   client: BotClient
   bot: BotDefinition
@@ -120,6 +121,10 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
           <DropdownMenuItem onSelect={manage}><Settings2 />
             {!isGroup ? "管理私聊接入" : project ? "群同步方式" : "群设置与同步方式"}
           </DropdownMenuItem>
+          {project && isGroup && item.conversation && item.version !== undefined && api.searchGroupMembers &&
+            <DropdownMenuItem disabled={disabled || !item.connected} onSelect={() => select({ type: "members", item })}>
+              <UsersRound />群成员
+            </DropdownMenuItem>}
           {project && isGroup && <DropdownMenuItem disabled={disabled || !item.bindingId} onSelect={() => onSetup("group")}>
             <ArrowRightLeft />换绑招乎群</DropdownMenuItem>}
           {(project || (item.bindingId && item.version !== undefined)) && <>
@@ -147,7 +152,7 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
         <DialogTitle ref={title} tabIndex={-1} className="flex items-center gap-2 text-xl outline-none">
           {action && <button type="button" className="bot-icon-button" disabled={saving} onClick={back} aria-label="返回消息渠道">
             <ArrowLeft size={17} /></button>}
-          {action?.type === "disconnect" ? "解除接入" : action ? "同步方式" : "消息渠道"}
+          {action?.type === "disconnect" ? "解除接入" : action?.type === "members" ? "群成员" : action ? "同步方式" : "消息渠道"}
         </DialogTitle>
         <DialogDescription className="mt-2 flex min-w-0 items-center gap-2 text-[13px]">
           <BotAvatar color={bot.color} shape={bot.shape} size={19} animated={false} />
@@ -166,7 +171,10 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
                 {saving ? "正在解绑…" : "确认解绑"}
               </button>
             </div>
-          </> : item.kind === "group" && active?.conversation && api.setPublicationMode ?
+          </> : action.type === "members" && active?.conversation && active.version !== undefined ?
+            active.connected ? <BotImGroupMembers client={client} bindingId={active.conversation.id} bindingVersion={active.version} />
+              : <p role="status">本群连接已断开，请重新接入后再查看成员。</p>
+          : item.kind === "group" && active?.conversation && api.setPublicationMode ?
             <BotGroupSyncOptions group={active.conversation} busy={saving}
               mode={active.conversation.publicationMode ?? "key_updates"}
               saveMode={mode => api.setPublicationMode!(bot.id, active.conversation!.id, mode)} />

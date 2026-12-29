@@ -59,7 +59,7 @@ export function botMessageChannels(
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
   // A DM or a separate group belongs in the channel list, not the send controls.
   const label = unavailable ? "查看消息渠道"
-    : !group ? undefined : toGroup ? "同步至" + group.name : "仅本人"
+    : !group ? undefined : toGroup ? "同步至" + group.name : "本条仅本人"
   const compact = !unavailable && toGroup ? "同步至招乎群" : undefined
   return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable,
     attention: project && dm && group ? snapshot.imAttention : undefined }

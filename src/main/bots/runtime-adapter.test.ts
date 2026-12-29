@@ -433,8 +433,8 @@ function port(
         groupTurnContext: fixture.groupTurnContext,
         threadContexts: { groupBackground: fixture.groupBackground },
         projectConfigForThread,
-        imChannel: { openingReply: fixture.imOpening, hasReplySelection: fixture.pendingReply,
-          allowsReplyMentions: (id: string, workId?: string) => !workId || imGateway?.publicationMode?.(id) !== "manual" },
+        imChannel: { openingReply: fixture.imOpening, hasReplySelection: fixture.pendingReply },
+        questionMentions: () => ({ route: imGateway?.binding("group-ref"), names: ["张三"], isCurrent: () => true }),
         projectKnowledgeIds,
         spaceImTargets,
         getImNotificationSettings: () => ({ attention: fixture.attention() }),
@@ -777,6 +777,44 @@ describe("Bot Runtime integration", () => {
       lease.release()
       disconnect()
     }
+  })
+
+  it("gives a private App turn a one-question route without changing the thread or approval audience", async () => {
+    const current: BotTask = { ...task,
+      threadContext: { threadId: bot.threadId, revision: 1, groupScopeId: "group-ref",
+        nativeConversationId: "native-group", mode: "connect_current" },
+      origin: { kind: "user", appGroupBindingId: "group-ref", appGroupGrantVersion: 1 }
+    }
+    const members = botInteractionRoutes.setGroupMembers({ supported: () => true, search: vi.fn() })
+    const stop = botInteractionRoutes.setTransport(() => true)
+    const binding = { id: "wire", kind: "group", version: 1, state: "active", conversationKey: "team" }
+    const gateway = { binding: () => ({ id: "group-ref", binding, principal: "owner", realm: "test" }) }
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      expect(context.additionalTools?.map(t => t.name)).toEqual(expect.arrayContaining([
+        "bot_search_group_members", "bot_set_reply_mentions"
+      ]))
+      const address = context.interactionWaitHooks!.addressGroupQuestion!
+      const refs = ["a".repeat(64)]
+      expect(() => address("other", "first", refs)).toThrow("当前对话")
+      const release = address(current.threadId, "first", refs)
+      try {
+        expect(botInteractionRoutes.addressedQuestion(current.threadId, "first")).toMatchObject({
+          kind: "group", conversationKey: "team", botBindingRef: "binding:wire:1",
+          addressed: { refs, names: ["张三"] }
+        })
+        expect(botInteractionRoutes.addressedQuestion(current.threadId, "other")).toBeUndefined()
+        expect(botInteractionRoutes.get(current.threadId)).toBeNull()
+        expect(botInteractionRoutes.forQuestion(current.threadId)).toBeNull()
+      } finally { release() }
+      expect(botInteractionRoutes.addressedQuestion(current.threadId, "first")).toBeUndefined()
+      context.onFinalAssistant?.({ messageId: "reply", finalText: "已处理" })
+      context.onRunTerminated?.({ outcome: "success", code: "done" })
+      return { completion: Promise.resolve() }
+    })
+    const lease = port(undefined, undefined, gateway as unknown as LocalBotHost["imGateway"]).acquire(bot, current)!
+    try {
+      await expect(lease.execute(new AbortController().signal, vi.fn())).resolves.toMatchObject({ state: "completed" })
+    } finally { lease.release(); members(); stop() }
   })
 
   it.each(["app_only", "queued", "blocked"] as const)("includes the group file disposition %s in the tool receipt", async state => {

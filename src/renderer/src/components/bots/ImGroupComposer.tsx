@@ -66,7 +66,7 @@ export function ImGroupComposer({
   const destination = groupDraftDestination(draft, intent, directOnce)
   const oneOff = destination === "group" && intent !== "group"
   const audienceLabel = oneOff ? "本条发到「" + conversation.title + "」" :
-    channelHint?.label ?? (destination === "sync" ? "同步到群" : "仅本人")
+    channelHint?.label ?? (destination === "sync" ? "同步到群" : "本条仅本人")
   const compact = oneOff ? "本条发群" : channelHint?.compact
   const audienceText = compact ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>

@@ -11,7 +11,8 @@ import { usesBotMainThread, botImCardRoute } from "../../shared/bots/im-channel"
 import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
-import { botInteractionRoutes } from "../services/im/bot-interaction-route"
+import { botInteractionRoutes, type BotInteractionRoute } from "../services/im/bot-interaction-route"
+import { mentionScope } from "./zhaohu-group-context"
 import { botAttentionTarget, botWorkTargetAllowed } from "../../shared/bots/channel-policy"
 import type { StoredBotImBinding } from "./im-gateway-store"
 import { botMemoryContext } from "../../shared/bots/memory-scope"
@@ -1257,7 +1258,7 @@ export function createLocalBotRunPort(
           const canQueueGroupInput = imBinding?.binding.kind === "group" && isBotGroupInteraction(task)
           const allowImInput = Boolean(imBinding?.binding.conversationKey && (canQueueGroupInput ||
             botInteractionRoutes.available({ realm: imBinding.realm, principalId: imBinding.principal })))
-          const interactionFor = (imBinding: StoredBotImBinding) => {
+          const interactionFor = (imBinding: StoredBotImBinding): BotInteractionRoute | undefined => {
             if (!imBinding.binding.conversationKey) return
             const imEvent = replySource?.transport === "im" && replySource.eventId &&
                 replySource.bindingId === imBinding.id && replySource.grantVersion === imBinding.binding.version
@@ -1298,6 +1299,9 @@ export function createLocalBotRunPort(
                     work ? `「${work.title}」需要绑定 Bot 的同事在 App 中打开这项任务，确认是否允许操作。` : `请绑定「${bot.name}」的同事在 App 打开本群对话，确认是否允许操作。`)
                 } : {}),
               ...botImCardRoute(imBinding.binding, imEvent?.payload.event.eventId),
+              senderName: () => imEvent && imBinding.binding.kind === "group"
+                ? host.imGateway.groupMember(imBinding.id, imBinding.binding.version, imEvent.payload.route.senderId)?.name
+                : undefined,
               senderId:
                 imBinding.binding.kind === "group"
                   ? imEvent?.payload.route.senderId ?? (replySource?.bindingId === imBinding.id ? replySource.senderId : undefined) ??
@@ -1465,12 +1469,10 @@ export function createLocalBotRunPort(
           const knowledgeTools = projectIds.length
             ? [createBotProjectKnowledgeTool(projectIds, false, checkKnowledgeGrant)]
             : []
-          const mentionSource = task.mockSource ?? task.origin.groupReplySource
+          const mentionSource = mentionScope(task)
           const memberSearch = botInteractionRoutes.members?.supported() === true
-          const groupMentionTools = memberSearch && !sharedMain && !task.spaceId && !reporting &&
-            !botTaskGroupId(task) && mentionSource?.transport === "im" && !mentionSource.personal &&
-            ["user", "mock", "work", "schedule"].includes(task.origin.kind) &&
-            host.imChannel.allowsReplyMentions(mentionSource.bindingId, task.workId)
+          const groupMentionTools = memberSearch && !sharedMain && !reporting && mentionSource &&
+            (!spaceWork || (spaceWork.syncToGroup && spaceWork.imOwnerBinding === undefined && !spaceWork.featureSlug))
               ? [createGroupMemberSearchTool(task, getHost, signal),
                  createBotSetReplyMentionsTool(task, getHost, signal)]
               : []
@@ -2537,6 +2539,24 @@ export function createLocalBotRunPort(
                 },
                 allowDeferredUserInputRenderer: true,
                 interactionWaitHooks: {
+                  ...(groupMentionTools.length ? {
+                    addressGroupQuestion: (threadId: string, requestId: string, refs: string[]) => {
+                      signal.throwIfAborted()
+                      if (threadId !== task.threadId) throw new BotError("CONFLICT", "请在当前对话中提问。")
+                      const target = host.questionMentions(task.id, refs)
+                      const route = interactionFor(target.route)
+                      if (!route) throw new BotError("CONFLICT", "本群连接已变化。")
+                      const { id, binding } = target.route
+                      const isCurrent = () => !signal.aborted && target.isCurrent() && route.isCurrent()
+                      return botInteractionRoutes.addressQuestion(requestId, {
+                        ...route, durableBindingId: id, isCurrent,
+                        addressed: { refs, names: target.names, groupName: binding.peerLabel || binding.label, taskId: task.id },
+                        sendQuestionText: (deliveryId, text, recipients) =>
+                          botInteractionRoutes.workInputs?.sendText(id, deliveryId, text, isCurrent, recipients) ?? Promise.resolve(false),
+                        onQuestionUndeliverable: spaceWork ? route.onQuestionUndeliverable : undefined
+                      })
+                    }
+                  } : {}),
                   ...(work && groupMode && groupMode !== "manual" && !resultContext ? {
                     beforeGroupQuestion: async (threadId: string, fact: string | null) => {
                       if (threadId === task.threadId && !signal.aborted)
@@ -2692,7 +2712,7 @@ export function createLocalBotRunPort(
                           ...(reactionEligible
                             ? createBotReactionTools(task.id, getHost, signal)
                             : []),
-                          ...(!groupMentionTools.length && !scope?.groupScopeId && !work?.source &&
+                          ...(!scope?.groupScopeId && !work?.source &&
                           (task.origin.kind === "user" || task.origin.kind === "introduction" || reporting || profileContinuationRequest)
                             ? [...(!work ? [createBotGroupListTool(task, getHost, signal)] : []),
                                 createBotGroupMessageTool(task, getHost, signal, () => {})]

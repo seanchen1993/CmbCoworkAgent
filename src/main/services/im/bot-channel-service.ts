@@ -138,8 +138,8 @@ export class BotImChannelService {
         this.getHost().answerRecoveredGroupQuestion(response, principal, conversation, this.realm),
       hasCode: code => this.resolvedHost?.hasWorkUserInputCode(code) ?? false,
       hasCard: tag => this.getHost().hasWorkUserInputCard(tag),
-      sendText: (bindingId, deliveryId, text, isCurrent) =>
-        this.sendSpaceNotification(bindingId, deliveryId, text, isCurrent)
+      sendText: (bindingId, deliveryId, text, isCurrent, refs) =>
+        this.sendSpaceNotification(bindingId, deliveryId, text, isCurrent, refs)
     })
   }
   private readonly releaseTransport: () => void
@@ -1428,7 +1428,8 @@ export class BotImChannelService {
       this.reportError(error)
     }
   }
-  async sendSpaceNotification(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean): Promise<boolean> {
+  async sendSpaceNotification(bindingId: string, deliveryId: string, text: string, isCurrent: () => boolean,
+    refs?: string[]): Promise<boolean> {
     const route = this.getHost().imGateway.binding(bindingId)
     if (this.stopped || !this.client.supportsBotChannel() || !route || route.realm !== this.realm ||
         route.principal !== this.client.getStatus().principalId || route.binding.state !== "active" ||
@@ -1436,6 +1437,10 @@ export class BotImChannelService {
     const epoch = this.epoch
     for (const message of buildImProactiveReplies({ deliveryId, conversationKey: route.binding.conversationKey, text })) {
       if (this.stopped || this.epoch !== epoch || !isCurrent()) return false
+      if (refs && message.segment.index === 0) {
+        if (route.binding.kind !== "group" || !this.client.supportsGroupMentions?.()) return false
+        message.message.mentionMemberRefs = refs
+      }
       const reply = await this.client.submitReply(message)
       if (reply.state === "platform_unknown") return false
     }

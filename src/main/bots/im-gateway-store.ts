@@ -367,8 +367,8 @@ export class BotImGatewayStore {
         }
       : null
   }
-  /** A group created for a project owns its invitee roles only while that exact grant
-   * is installed on the original project thread. Manual project links stay unchanged. */
+  /** A project directory belongs to its exact active link and original project thread,
+   * whether the owner created a group or connected an existing one. */
   hasMemberDirectory(id: string, version: number): boolean {
     return !!this.rows(`SELECT 1 FROM bot_im_bindings b JOIN bots bot ON b.bot_id=bot.id
       JOIN bot_im_routes r ON r.id=b.id AND r.bot_id=b.bot_id
@@ -380,10 +380,10 @@ export class BotImGatewayStore {
         AND (json_extract(r.binding_json,'$.spaceProjectId') IS NULL
           OR json_extract(r.binding_json,'$.spaceProjectId')=json_extract(i.target,'$.spaceConnect.projectId'))
         AND (json_extract(i.target,'$.spaceConnect') IS NULL OR (
-          i.ready=1 AND json_extract(i.target,'$.spaceConnect.createdGroup')=1 AND EXISTS (
+          i.ready=1 AND EXISTS (
             SELECT 1 FROM space_im_channels link JOIN bot_spaces s ON s.id=link.space_id
             WHERE link.space_id=json_extract(i.target,'$.spaceConnect.spaceId') AND link.channel_type='group'
-              AND link.binding_id=b.id AND link.bot_id=b.bot_id AND s.default_bot_id=b.bot_id
+              AND link.binding_id=b.id AND link.bot_id=b.bot_id AND link.sync_enabled=1 AND s.default_bot_id=b.bot_id
               AND s.main_thread_id=json_extract(i.target,'$.threadId'))))
         AND ctx.mode IS NOT 'reuse_bot_thread' AND json_extract(i.target,'$.mode') IS NOT 'reuse_bot_thread'`,
       [id, version]).length

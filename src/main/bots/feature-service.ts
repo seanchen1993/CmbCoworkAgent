@@ -863,6 +863,9 @@ export async function startFeatureTurn(
       prefix: `【${owner.title}】`,
       ...botImCardRoute(target.binding, event?.payload.event.eventId),
       senderId: event?.payload.route.senderId,
+      senderName: () => event && target.binding.kind === "group"
+        ? host.imGateway.groupMember(target.id, target.binding.version, event.payload.route.senderId)?.name
+        : undefined,
       isCurrent,
       onQuestionUndeliverable: (requestId) => {
         if (!isCurrent()) return

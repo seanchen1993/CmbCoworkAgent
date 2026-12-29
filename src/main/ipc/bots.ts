@@ -506,6 +506,7 @@ export function registerBotHandlers(
     const source = host.pendingQuestionGroupTarget(taskId, requestId)
     if (!source) return null
     const { imRemoteUserInputService } = await import("../services/im/remote-user-input-service")
+    if (source.directed) return (await imRemoteUserInputService.addressedQuestionStatus(source.request)) ?? null
     const state = await imRemoteUserInputService.shareGroupQuestion(source.request, source.target,
       () => {
         const current = host.pendingQuestionGroupTarget(taskId, requestId)?.target

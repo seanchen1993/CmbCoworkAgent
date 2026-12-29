@@ -1228,6 +1228,26 @@ describe("Bot conversation foundation", () => {
     }
   )
 
+  it("addresses one reply from a linked main thread and keeps the owner's original private", async () => {
+    const ref = "a".repeat(64)
+    const f = setup(true, async (task, host) => {
+      await host.searchGroupMembers(task.id, undefined, "小王", 0)
+      host.setReplyMentions(task.id, [ref])
+      return { state: "completed", result: "请评估" }
+    })
+    Object.assign(f.client, { supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef: ref, name: "小王", role: "member" }], hasMore: false }) })
+    const pending = await f.service.create(f.bot.id, "group", "attach", undefined, { mode: "connect_current" })
+    const group = await f.active(pending, "协作群")
+    const id = botImScopeId("realm", "owner", group.id)
+    f.host.sendImConversation(f.bot.id, id, "one", "私下分析", "app")
+    await eventually(() => f.client.submitReply.mock.calls.length > 0 || f.errors.length > 0)
+    expect(f.errors).toEqual([])
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "请评估", mentionMemberRefs: [ref] }
+    ])
+  })
+
   it("switches a personal channel only on confirmation and forwards App and group turns on the original Bot thread", async () => {
     let originalWorkId = ""
     const f = setup(true, async (task, host) => {
@@ -6366,6 +6386,88 @@ describe("Zhaohu member mentions", () => {
     supportsGroupMentions: (): boolean => true, searchGroupMembers: vi.fn(async () => ({ members, hasMore: false }))
   })
 
+  it.each(["app", "dm", "manual", "sync", "clear", "cancel", "expired"] as const)(
+    "publishes only the addressed answer for a group conversation (%s)", async mode => {
+      const f = fixture(async (task, host) => {
+        if (task.message === "后续私聊") return { state: "completed", result: "仅自己看" }
+        await host.searchGroupMembers(task.id, undefined, "", 0, "产品")
+        host.setReplyMentions(task.id, [refs[0]])
+        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+        const question = host.questionMentions(task.id, [refs[1]])
+        expect(question.names).toEqual(["王宁"])
+        expect(question.route.id).toBe(id)
+        expect(() => host.questionMentions(task.id, ["f".repeat(64)])).toThrow("核实")
+        if (mode === "clear") host.setReplyMentions(task.id, [])
+        if (mode === "expired") f.db.run("UPDATE bot_im_bindings SET revoked=1 WHERE id=?", [id])
+        if (mode === "cancel") host.cancel(task.id)
+        return { state: "completed", result: "评估一下" }
+      })
+      enable(f.client)
+      const group = await f.binding(), dm = await f.binding("dm")
+      const id = scoped(group)
+      await f.host.movePersonal(dm, { id, version: group.version })
+      await f.service.searchGroupMembers(id, "")
+      await f.service.setMemberRoles(id, group.version, refs[0], ["产品"])
+      const policy = mode === "sync" ? "sync_conversation" : mode === "manual" ? "manual" : "key_updates"
+      f.host.setGroupPublicationMode(f.bot.id, id, policy)
+      if (mode === "dm" || mode === "sync") await f.service.receive(f.event(dm, "private", "私下的指令"))
+      else f.host.sendImConversation(f.bot.id, id, "private", "私下的指令", "app")
+      const messages = (key: string | null) => f.client.submitReply.mock.calls.map(([r]) => r)
+        .filter(r => r.conversationKey === key).map(r => r.message)
+      await eventually(() => f.calls.length === 1 && ["cancelled","failed","completed"].includes(f.store.getTask(f.calls[0].id).state))
+      expect(f.errors).toEqual([])
+      expect(f.store.getTask(f.calls[0].id).state).toBe(mode === "cancel" ? "cancelled" : "completed")
+      if (mode !== "expired") {
+        f.host.sendImConversation(f.bot.id, id, "later", "后续私聊", "app")
+        await eventually(() => messages(dm.conversationKey).some(m => m.content === "仅自己看"))
+      }
+      const actual = messages(group.conversationKey)
+      if (mode === "clear" || mode === "cancel" || mode === "expired") expect(actual).toEqual([])
+      else {
+        expect(actual).toHaveLength(mode === "sync" ? 2 : 1)
+        expect(actual.at(-1)).toEqual({ type: "text", content: "评估一下", mentionMemberRefs: [refs[0]] })
+        expect(messages(dm.conversationKey).filter(m => m.content === "评估一下"))
+          .toEqual([{ type: "text", content: "评估一下" }])
+        expect(f.store.imGateway.publicationMode(id)).toBe(policy)
+      }
+    }
+  )
+
+  it("honors an explicit work @ chosen under manual mode without changing the default", async () => {
+    const f = fixture(async (task, host) => {
+      if (task.workId) {
+        await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+        host.setReplyMentions(task.id, [refs[1]])
+      }
+      return { state: "completed", result: "请看结果" }
+    })
+    enable(f.client)
+    const group = await f.binding()
+    const id = scoped(group)
+    f.host.setGroupPublicationMode(f.bot.id, id, "manual")
+    await f.host.createWork({ botId: f.bot.id, operationId: "manual-check", title: "核对", goal: "核对账单", imConversationId: id })
+    await eventually(() => f.client.submitReply.mock.calls.length > 0)
+    expect(f.errors).toEqual([])
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "请看结果", mentionMemberRefs: [refs[1]] }
+    ])
+    expect(f.store.imGateway.publicationMode(id)).toBe("manual")
+  })
+
+  it("drops an unsent private turn's @ when a later instruction supersedes it", async () => {
+    const f = fixture(undefined, undefined, () => false)
+    enable(f.client)
+    const id = scoped(await f.binding())
+    const send = (key: string) => f.store.sendAppGroupConversation(f.bot.id, id, key, key, "app")
+    const first = f.store.transition(send("first").id, "running")
+    f.store.im.setReplyMentions(first, [refs[1]], ["王宁"])
+    const correction = send("correction")
+    expect(f.store.injectIntoRun(correction.id, first.id)).toBe(true)
+    expect(f.store.im.hasReplySelection(first.id)).toBe(false)
+    f.store.settleRun(first.id, [correction.id], "completed", null, "留在本地")
+    expect(f.db.exec("SELECT id FROM bot_im_outbox WHERE binding_id=?", [id])[0].values).toEqual([])
+  })
+
   it("projects only the current authenticated group author without rewriting earlier input", async () => {
     const f = fixture(undefined, undefined, () => false)
     const directory = enable(f.client)
@@ -8349,6 +8451,7 @@ describe("desktop messages to a Zhaohu group", () => {
 
   it.each([
     "text", "card", "partial", "app", "rebound", "clear", "manual", "replace", "clear on resume", "repair", "stale",
+    "addressed", "addressed and private",
     "confirm app", "confirm repair", "confirm only", "review only", "unarmed", "declined", "stale review"
   ] as const)("restores the original group question and resumes exactly once (%s)", async kind => {
     const dir = await mkdtemp(join(tmpdir(), "bot-group-question-"))
@@ -8365,6 +8468,7 @@ describe("desktop messages to a Zhaohu group", () => {
       getThread: () => null, conversations: { getReplyMode: () => "card" } as never, cards: cards as never })
     const live = newRemote()
     const [author, chosen, replacement] = ["a", "b", "c"].map(id => id.repeat(64))
+    const addressed = kind === "addressed" || kind === "addressed and private"
     const repair = kind === "repair" || kind === "confirm repair"
     const delivery: import("../../shared/bots/work").BotResultDelivery | undefined =
       kind === "review only" ? { review: "independent" } :
@@ -8390,26 +8494,32 @@ describe("desktop messages to a Zhaohu group", () => {
           expect(host.armWorkResultReview(task.id, "audit", true)).toBe(true)
         if (kind !== "partial") {
           await host.searchGroupMembers(task.id, undefined, "王宁", 0)
-          host.setReplyMentions(task.id, kind === "clear" ? [] : [chosen])
+          if (kind !== "addressed and private") host.setReplyMentions(task.id, kind === "clear" ? [] : [chosen])
         }
         if (repair) return { state: "completed", result: "账单初稿" }
       }
       taskId = task.id
       claimLocalThreadRunLease({ threadId: task.threadId, owner: "bot", runId: taskId })
-      const releaseRoute = botInteractionRoutes.register({ threadId: task.threadId, kind: "group", realm: "realm",
+      const requestId = "month-question"
+      const target = addressed && host.questionMentions(task.id, [chosen])
+      const releaseRoute = target ? botInteractionRoutes.addressQuestion(requestId, {
+        threadId: task.threadId, kind: "group", realm: "realm", principalId: "owner", conversationKey: room,
+        prefix: "核账", workId, durableBindingId: bindingId, botBindingRef: "binding:room:1", isCurrent: target.isCurrent,
+        addressed: { taskId, refs: [chosen], names: target.names, groupName: "核账群" }
+      }) : botInteractionRoutes.register({ threadId: task.threadId, kind: "group", realm: "realm",
         principalId: "owner", conversationKey: room, prefix: "核账", workId, durableBindingId: bindingId,
         isCurrent: () => host.groupReplyAllowed(task), sendAppApprovalNotice: () => false,
         sendQuestionText: async (id, text) => host.sendGroupInteraction(task.id, id, text) })
       try {
         waiting(true)
-        await requestUserInput({ threadId: task.threadId, questions, allowDeferredRenderer: true, abortSignal: signal })
+        await requestUserInput({ requestId, threadId: task.threadId, questions, allowDeferredRenderer: true, abortSignal: signal })
         return { state: "completed" }
       } finally { releaseRoute(); releaseLocalThreadRunLease(task.threadId, "bot", taskId) }
     }, undefined, () => true, undefined, undefined, 2, undefined, undefined, {
       pendingUserInput: task => getPendingUserInputForThread(task.threadId),
       subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges, bindWorkUserInputResponse
     })
-    const useCard = kind === "card" || kind === "partial"
+    const useCard = addressed || kind === "card" || kind === "partial"
     Object.assign(f.client, { supportsBotCards: () => useCard, supportsGroupMentions: () => true,
       searchGroupMembers: async () => ({ members: [{ memberRef: chosen, name: "王宁", role: "member" }], hasMore: false }) })
     const group = await f.binding(), other = await f.binding()
@@ -8418,7 +8528,8 @@ describe("desktop messages to a Zhaohu group", () => {
     const otherBinding = botImScopeId("realm", "owner", other.id)
     const request = f.event(group, "audit", "请核账")
     request.route.senderId = author
-    await f.service.receive(request)
+    if (addressed) f.host.sendImConversation(f.bot.id, bindingId, "private-ask", "检查一下", "app")
+    else await f.service.receive(request)
     let restored: LocalBotHost | undefined, db: NativeSqliteAdapter | undefined
     let reconnect: BotImChannelService | undefined, after: ImRemoteUserInputService | undefined
     try {
@@ -8505,7 +8616,9 @@ describe("desktop messages to a Zhaohu group", () => {
       else expect(await text()).toContain("任务将继续执行")
       expect(resume()).toHaveLength(1)
       expect(resume()[0]).toMatchObject({ workId, threadId: first.request.threadId, origin: {
-        groupReplySource: { bindingId, eventId: expect.any(String) }, resumedUserInput: { response: { answers: response.answers } } } })
+        ...(addressed ? { appGroupBindingId: bindingId } : { groupReplySource: { bindingId, eventId: expect.any(String) } }),
+        resumedUserInput: { response: { answers: response.answers } } } })
+      if (addressed) expect(resume()[0].origin.groupReplySource).toBeUndefined()
       expect(await text()).not.toContain("任务将继续执行")
       expect(() => restored!.answerWorkQuestion(f.bot.id, taskId, response, bindingId)).toThrow()
       expect(resume()).toHaveLength(1)
@@ -8557,6 +8670,13 @@ describe("desktop messages to a Zhaohu group", () => {
         store.settle(publish.id, "completed", null)
         expect(replies()[0][1]).toContain("正式核对结果")
         expect(replies()[0][1]).not.toContain("已按答复核对")
+      }
+      if (addressed) {
+        expect(replies()).toEqual([])
+        const directed = db.exec("SELECT mention_refs_json FROM bot_im_outbox WHERE work_id=? AND delivery_kind='mention:reply'", [workId])[0].values
+        expect(directed).toHaveLength(kind === "addressed" ? 1 : 0)
+        if (directed.length) expect(JSON.parse(String(directed[0][0])).mentionMemberRefs).toEqual([chosen])
+        return
       }
       const final = replies()
       expect(final).toHaveLength(1)

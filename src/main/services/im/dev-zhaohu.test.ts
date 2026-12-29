@@ -180,9 +180,14 @@ it("creates a mock group without a pairing code, keeps it selectable after resta
   }
   await client.submitReply(welcome)
   await client.submitReply(welcome)
+  const question = { ...welcome, deliveryId: "user-input-request:test:0", idempotencyKey: "question:reply:0",
+    message: { type: "text" as const, content: "请确认范围，回复 /回答 ABCDEF 1", mentionMemberRefs: [member.memberRef] } }
+  await client.submitReply(question)
+  await client.submitReply(question)
   expect((await platform(room, "今天进展如何")).ok).toBe(true)
   const expected = [
     { sender: "Bot", text: welcome.message.content },
+    { sender: "Bot", text: question.message.content + " @同事" },
     { sender: "群成员", text: "今天进展如何" },
     { sender: "Bot", text: "已收到：今天进展如何" }
   ]

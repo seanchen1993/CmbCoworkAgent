@@ -259,6 +259,8 @@ export type BotTaskOrigin = {
   appGroupBindingId?: string
   /** Binding generation at admission, used to fence a later cross-Bot return. */
   appGroupGrantVersion?: number
+  /** Project conversation's group at admission. Only a verified explicit @ can publish to it. */
+  projectMentionGroup?: { bindingId: string; grantVersion: number }
   /** Frozen reply destination of an outstanding group request. Never an execution permit. */
   groupReplySource?: BotMockSource
   /** Host-only lineage for telemetry. Never a delivery or authorization grant. */

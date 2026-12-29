@@ -29,6 +29,7 @@ async function main() {
       const state=window.fixture={calls:0, sent:false, fail:false, answer:null}
       window.api={bots:{im:{questionGroupShare:async(task,id,send)=>{
         if(send){state.calls++;if(state.fail)throw Error("offline");state.sent=true}
+        if(state.directed) return {groupName,state:state.directed,mentionNames:["张三","李四","许多字的姓名".repeat(5)]}
         return {groupName,state:state.sent?"sent":"ready"}
       }}}}
       root.render(<UserInputRequestDialog presentation="bot" request={request} onSubmit={value=>{state.answer=value;root.unmount()}} />)
@@ -74,6 +75,17 @@ async function main() {
       assert.equal(await page.getByRole("menuitem", { name: /已发到群/ }).isDisabled(), true)
       await page.keyboard.press("Escape")
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      const update = async (status: string) => page.evaluate(status => {
+        (window as any).fixture.directed = status
+        window.dispatchEvent(new CustomEvent("bot-question-group-share", { detail: "scope" }))
+      }, status)
+      await update("sent")
+      await page.getByRole("status").filter({ hasText: "@张三 @李四" }).waitFor()
+      assert.equal(await menu.count(), 0)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      if (shots) await page.locator("main").screenshot({path: join(shots, "addressed-" + width + ".png"), animations:"disabled"})
+      await update("unconfirmed")
+      await page.getByRole("alert").filter({hasText:"未确认群提醒"}).waitFor()
       await page.getByRole("button", { name: /^按项目汇总/ }).click()
       assert.equal(await page.evaluate(() => (window as any).fixture.answer.answers.scope.label), "按项目汇总")
       assert.deepEqual(errors, [])

@@ -137,6 +137,7 @@ export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
           <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
         </label>
       })}
+      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">委托 Bot @ 群成员时，对应的回复或提问会发到本群，所有群成员可见。</p>
       {saveError && <p role="alert">{saveError}</p>}
     </fieldset>
 }

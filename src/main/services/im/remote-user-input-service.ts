@@ -1,6 +1,6 @@
 import { isMemberRef } from "../../../shared/bots/im-mentions"
 import { canSkipBlankQuestions } from "../../../shared/user-input-options"
-import { botInteractionRoutes, type WorkInputImReference } from "./bot-interaction-route"
+import { botInteractionRoutes, type BotInteractionRoute, type WorkInputImReference } from "./bot-interaction-route"
 import { botImCardRoute, type BotImBinding } from "../../../shared/bots/im-channel"
 import { randomBytes } from "node:crypto"
 import { existsSync, realpathSync, statSync } from "node:fs"
@@ -60,18 +60,22 @@ interface RemoteUserInputRoute {
   botEventId?: string
   botBindingRef?: string
   senderId?: string
+  senderName?: BotInteractionRoute["senderName"]
+  addressed?: BotInteractionRoute["addressed"]
   isCurrent?: () => boolean
   featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
   onQuestionDelivered?: (requestId: string) => void
-  sendQuestionText?: (deliveryId: string, text: string) => Promise<boolean>
+  sendQuestionText?: BotInteractionRoute["sendQuestionText"]
   onQuestionUndeliverable?: (requestId: string) => void
 }
 
 interface RemoteUserInputSession {
   request: Readonly<UserInputRequest>
   route: RemoteUserInputRoute
+  mentionLabel?: string
+  deliveryUnknown?: boolean
   code: string
   questionIndex: number
   recovered?: true
@@ -405,6 +409,7 @@ export class ImRemoteUserInputService {
       interaction.interactionId,
       buildAnsweredCard({
         targetLabel: interaction.targetLabel,
+        mentionLabel: session.mentionLabel,
         outcome,
         answers: session.request.questions.flatMap((question) => {
           const answer = session.answers[question.id]
@@ -615,6 +620,16 @@ export class ImRemoteUserInputService {
   private async handlePending(request: Readonly<UserInputRequest>): Promise<void> {
     const settings = this.dependencies.getSettings()
     if (request.questions.length === 0) return
+    const addressed = botInteractionRoutes.addressedQuestion(request.threadId, request.requestId)
+    if (addressed) {
+      // Never re-route a directed question to a previously configured DM, another
+      // group or an ordinary card if the chosen destination becomes unavailable.
+      if (!request.kind && !request.originalGroupSenderOnly && settings.enabled && addressed.isCurrent() &&
+          botInteractionRoutes.members?.supported())
+        await this.startDelivery(request, addressed, !botInteractionRoutes.available(addressed))
+      else addressed.onQuestionUndeliverable?.(request.requestId)
+      return
+    }
     const queue = botInteractionRoutes.queuedGroup(request.threadId)
     if (!settings.enabled) {
       const route = queue ?? botInteractionRoutes.forQuestion(request.threadId)
@@ -634,11 +649,22 @@ export class ImRemoteUserInputService {
     await this.startDelivery(request, route, offline)
   }
 
+  async addressedQuestionStatus(request: Readonly<UserInputRequest>) {
+    const route = botInteractionRoutes.addressedQuestion(request.threadId, request.requestId)
+    if (!route?.addressed || route.addressed.taskId !== request.botTaskId) return
+    await this.deliveries.get(request.requestId)?.catch(() => {})
+    const session = this.sessions.get(request.requestId)
+    const confirmed = session?.route === route && !session.deliveryUnknown && route.isCurrent()
+    return { groupName: route.addressed.groupName, mentionNames: route.addressed.names,
+      state: confirmed ? "sent" as const : "unconfirmed" as const }
+  }
+
   /** Explicit desktop share grants one pending question access to its original group. */
   async shareGroupQuestion(request: Readonly<UserInputRequest>, target: {
     id: string; binding: BotImBinding; conversationKey: string; realm: string; principal: string; title: string
   }, isCurrent: () => boolean, send: boolean): Promise<"sent" | "ready" | null> {
-    const allowed = () => !request.kind && !request.originalGroupSenderOnly && target.binding.kind === "group" &&
+    const allowed = () => !request.kind && !request.originalGroupSenderOnly &&
+      !botInteractionRoutes.addressedQuestion(request.threadId, request.requestId) && target.binding.kind === "group" &&
       this.dependencies.getSettings().enabled && isCurrent() &&
       this.dependencies.getPendingForThread(request.threadId)?.requestId === request.requestId
     const inFlight = this.deliveries.get(request.requestId)
@@ -720,6 +746,11 @@ export class ImRemoteUserInputService {
       text: renderQuestion(session)
     })
 
+    if (route.addressed && !carded && this.dependencies.cards.interactions.findByRequestRef(request.requestId)) {
+      // A lost acknowledgement may leave a live card. Keep its answer path, don't send another @.
+      session.deliveryUnknown = true
+      return
+    }
     if (carded) {
       route.onQuestionDelivered?.(request.requestId)
       // The card carries the question in full, so no notice follows it. The
@@ -749,7 +780,7 @@ export class ImRemoteUserInputService {
     try {
       if (route.sendQuestionText) {
         const delivered = this.isStillPending(session) && await route.sendQuestionText(
-          `user-input-request:${request.requestId}:0`, renderQuestion(session))
+          `user-input-request:${request.requestId}:0`, renderQuestion(session), ...(route.addressed ? [route.addressed.refs] : []))
         if (delivered) {
           session.retryText = false
           route.onQuestionDelivered?.(request.requestId)
@@ -820,8 +851,10 @@ export class ImRemoteUserInputService {
     const interaction = await this.dependencies.cards.publish({
       kind: "user_input",
       botEventId: session.route.botEventId,
-      ...(session.route.kind === "group" && session.route.botEventId && !session.request.kind && isMemberRef(session.route.senderId)
-        ? { mentionMemberRefs: [session.route.senderId] } : {}),
+      ...(session.route.addressed
+        ? { mentionMemberRefs: session.route.addressed.refs, requireMentions: true }
+        : session.route.kind === "group" && session.route.botEventId && !session.request.kind && isMemberRef(session.route.senderId)
+          ? { mentionMemberRefs: [session.route.senderId] } : {}),
       botBindingRef: session.route.botBindingRef,
       threadId: session.route.threadId,
       principalId: session.route.principalId,
@@ -833,14 +866,25 @@ export class ImRemoteUserInputService {
         onRegistered: (tag: string) => botInteractionRoutes.workInputs?.reserveReference(session.request.requestId, { cardTag: tag })
       } : {}),
       targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
-      build: (tag) =>
-        buildQuestionCard({
+      build: (tag, mentions) => {
+        if (mentions?.length) {
+          try {
+            const names = session.route.addressed?.names ?? [session.route.senderName?.()]
+            session.mentionLabel = names.map(name => name?.replace(/[\p{Cc}\p{Cf}]/gu, "").trim())
+              .filter(Boolean).map(name => "@" + name).join(" ")
+          } catch {
+            // A cold or unavailable directory must not suppress the original sender's native @.
+          }
+        }
+        return buildQuestionCard({
+          mentionLabel: session.mentionLabel,
           allowSkip: canSkipBlankQuestions(session.request),
           group: session.route.kind === "group",
           targetLabel: session.route.prefix.replace(/[\u3010\u3011]/gu, "").trim(),
           questions: this.cardQuestions(session),
           tag
         })
+      }
     })
     return interaction !== null
   }

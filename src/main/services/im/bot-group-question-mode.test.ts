@@ -55,13 +55,14 @@ it("switches a group task between card and short-code answers through the Bot co
   const cards: RemoteImCardSendV1[] = []
   const replies: RemoteImReplyV1[] = []
   let mentions = false
+  let uncertain = false
   const gateway = {
     ...unavailableImGatewayClient,
     supportsGroupMentions: () => mentions,
     isAuthenticated: () => true,
     sendCard: async (card: RemoteImCardSendV1) => {
       cards.push(card)
-      return { state: "accepted" as const }
+      return uncertain ? { state: "rejected" as const, resultUnknown: true } : { state: "accepted" as const }
     },
     acknowledgeCardReceipt: vi.fn(async () => {}),
     updateCard: vi.fn(async () => ({ state: "accepted" as const })),
@@ -72,7 +73,8 @@ it("switches a group task between card and short-code answers through the Bot co
   }
   imCardPublisher.setGateway(gateway)
   const outbox = new ImReplyClient(gateway)
-  const disconnect = botInteractionRoutes.setTransport(() => true)
+  let supportsCards = true
+  const disconnect = botInteractionRoutes.setTransport(() => supportsCards)
   let unregister = botInteractionRoutes.register({
     threadId,
     realm: "test",
@@ -211,22 +213,84 @@ it("switches a group task between card and short-code answers through the Bot co
     })).toMatch(/不存在|不再/)
 
     unregister()
+    const senderName = vi.fn<() => string | undefined>(() => "王宁")
     const releaseEvent = botInteractionRoutes.register({
       threadId, realm: "test", principalId: "owner", conversationKey: group, kind: "group",
-      prefix: "【独立任务】", senderId: "a".repeat(64), botEventId: "origin", isCurrent: () => true
+      prefix: "【独立任务】", senderId: "a".repeat(64), senderName, botEventId: "origin", isCurrent: () => true
     })
     try {
-      for (const enabled of [false, true]) {
-        mentions = enabled
+      for (const mode of ["unsupported", "cold", "error", "known"]) {
+        mentions = mode !== "unsupported"
+        if (mode === "cold") senderName.mockReturnValueOnce(undefined)
+        if (mode === "error") senderName.mockImplementationOnce(() => { throw new Error("no directory") })
         const count = cards.length
         const answer = ask()
         await vi.waitFor(() => expect(cards).toHaveLength(count + 1))
         expect(cards[count].mentionMemberRefs).toEqual(mentions ? ["a".repeat(64)] : undefined)
+        expect(JSON.stringify(cards[count].content).includes("@王宁")).toBe(mode === "known")
+        if (!mentions) expect(senderName).not.toHaveBeenCalled()
         const requestId = getPendingUserInputForThread(threadId)!.requestId
         expect(submitUserInputResponse({ requestId, ignored: true, answers: {} })).toBe(true)
         await answer
       }
     } finally { releaseEvent() }
+
+    // An explicit question overrides a private audience once, not the thread's subsequent inputs.
+    const restoreDm = botInteractionRoutes.register({
+      threadId, realm: "test", principalId: "owner", conversationKey: "dm", kind: "dm",
+      prefix: "【私聊】", isCurrent: () => true
+    })
+    const restoreMembers = botInteractionRoutes.setGroupMembers({ supported: () => true, search: vi.fn() })
+    const refs = ["b".repeat(64), "c".repeat(64)]
+    const sendText = vi.fn(async (_id: string, _text: string, _refs?: string[]) => true)
+    const scoped = createRequestUserInputTool({
+      threadId, enableBotQuestionOptions: true, allowDeferredRenderer: true,
+      interactionWaitHooks: {
+        onWaitStart() {}, onWaitEnd() {},
+        addressGroupQuestion: (threadId, id, targets) => botInteractionRoutes.addressQuestion(id, {
+          threadId, realm: "test", principalId: "owner", conversationKey: group, kind: "group",
+          prefix: "【协作】", botBindingRef: "binding:test:1", senderId: "a".repeat(64),
+          isCurrent: () => true, sendQuestionText: sendText,
+          addressed: { refs: targets, names: ["张三", "李四"], groupName: "协作群", taskId: "task" }
+        })
+      }
+    })
+    try {
+      for (const mode of ["named", "unknown", "text", "no cards", "plain"]) {
+        supportsCards = mode !== "no cards"
+        uncertain = mode === "unknown"
+        await imConversationStateStore.setReplyMode(group, mode === "text" ? "text" : "card")
+        const before = cards.length
+        gateway.updateCard.mockClear()
+        const result = scoped.invoke({ questions, ...(mode === "plain" ? {} : { mentionMemberRefs: refs }) })
+        await vi.waitFor(() => expect(getPendingUserInputForThread(threadId)).toBeTruthy())
+        const id = getPendingUserInputForThread(threadId)!.requestId
+        if (mode === "text" || !supportsCards) {
+          expect(cards).toHaveLength(before)
+          expect(sendText).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.stringContaining("/回答"), refs)
+          sendText.mockClear()
+        } else {
+          const card = cards[before]
+          if (mode === "plain") {
+            expect(card.conversationKey).toBe("dm")
+            expect(card.mentionMemberRefs).toBeUndefined()
+            expect(JSON.stringify(card.content)).not.toContain("@张三")
+          } else {
+            expect(card).toMatchObject({ conversationKey: group, mentionMemberRefs: refs, botBindingRef: "binding:test:1" })
+            expect(JSON.stringify(card.content)).toContain("@张三 @李四")
+            expect(JSON.stringify(card.content)).not.toContain(refs[0])
+          }
+          expect(sendText).not.toHaveBeenCalled()
+        }
+        if (mode === "named") {
+          await router.handle(makeReceipt(cards[before], [{ key: "q0", value: "0" }]))
+          expect(JSON.stringify(gateway.updateCard.mock.calls)).toContain("@张三 @李四")
+          expect(JSON.stringify(gateway.updateCard.mock.calls)).not.toContain("mentionMemberRefs")
+        } else expect(submitUserInputResponse({ requestId: id, ignored: true, answers: {} })).toBe(true)
+        await result
+        expect(botInteractionRoutes.addressedQuestion(threadId, id)).toBeUndefined()
+      }
+    } finally { restoreDm(); restoreMembers() }
     unregister = botInteractionRoutes.register({
       threadId, realm: "test", principalId: "owner", conversationKey: group, kind: "group",
       prefix: "【独立任务】", botBindingRef: "binding:test:1", isCurrent: () => true

@@ -257,7 +257,8 @@ export interface BotImReplacement {
 
 export interface BotQuestionGroupShare {
   groupName: string
-  state: "ready" | "sent"
+  mentionNames?: string[]
+  state: "ready" | "sent" | "unconfirmed"
 }
 
 export type BotImNotificationKind = "featureProgress" | "featureReply"

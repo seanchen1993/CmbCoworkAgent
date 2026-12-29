@@ -300,19 +300,24 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     await wait(() => replies.length === 4 && fileDeliveries === 3)
     expect(replies[2].message.mentionMemberRefs).toEqual(["a".repeat(64)])
     expect(replies[3].message.mentionMemberRefs).toBeUndefined()
+    const refs = [page.members[0].memberRef]
+    expect(await service.sendSpaceNotification(before.id, "user-input-request:one:0", "请确认", () => true, refs)).toBe(true)
+    expect(replies.slice(4).map(r => r.message)).toEqual([{ type: "text", content: "请确认", mentionMemberRefs: refs }])
+    expect(await service.sendSpaceNotification(before.id, "user-input-request:cancel:0", "已取消", () => false, refs)).toBe(false)
+    expect(replies).toHaveLength(5)
   }
   if (kind === "dm") {
     await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
     host.send({ botId: bot.id, requestId: "app-input", message: "App 主对话" })
-    await wait(() => replies.length >= 3 && fileDeliveries === 2)
+    await wait(() => replies.length === 2 && fileDeliveries === 2)
     expect(runs).toBe(2)
     expect(replies.map(reply => reply.message.content)).toEqual([
       "已收到群内交办",
-      "来自 App 的消息\n---\nApp 主对话",
       "已收到群内交办"
     ])
     expect(replies.every(reply => reply.conversationKey === binding.conversationKey)).toBe(true)
-    expect(new Set(replies.map(reply => reply.deliveryId)).size).toBe(3)
+    expect(replies.every(reply => !reply.message.mentionMemberRefs)).toBe(true)
+    expect(new Set(replies.map(reply => reply.deliveryId)).size).toBe(2)
     expect(legacy).toBe(0)
     expect(errors).toEqual([])
   }

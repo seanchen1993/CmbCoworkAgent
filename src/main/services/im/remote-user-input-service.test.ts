@@ -12,6 +12,17 @@ import { ImRemoteUserInputService, imRemoteUserInputService } from "./remote-use
 import { buildQuestionCard } from "./card-builder"
 
 imRemoteUserInputService.dispose()
+
+it("keeps the original form intact if the optional recipient label would exceed the card limit", () => {
+  const input = { targetLabel: "测试任务", group: true, tag: "short",
+    questions: [{ key: "q0", header: "范围", question: "", options: [{label:"全部"}] }] }
+  const remaining = 15000 - Array.from(JSON.stringify(buildQuestionCard(input))).length
+  input.questions[0].question = "问".repeat(remaining)
+  const plain = buildQuestionCard(input)
+  expect(buildQuestionCard({ ...input, mentionLabel: "@王宁" })).toEqual(plain)
+  expect(plain.at(-1)).toMatchObject({ type: "interactive", submitStatus: 0 })
+})
+
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).reverse().forEach((cleanup) => cleanup()))
 

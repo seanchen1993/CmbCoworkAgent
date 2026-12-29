@@ -1,5 +1,6 @@
 import { tool } from "langchain"
 import { getHookAgentIdFromRequest } from "../../hooks/execution-context"
+import { MAX_GROUP_MENTIONS } from "../../../shared/bots/im-mentions"
 import { userInputTools } from "../tool-admission"
 import { AsyncKeyedLock } from "../../ipc/async-keyed-lock"
 import { randomUUID } from "node:crypto"
@@ -141,16 +142,22 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
   const questionForm = (
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
   )
-  const schema = (reviewDeadline ? questionForm.extend({
+  const address = context.enableBotQuestionOptions && context.interactionWaitHooks?.addressGroupQuestion
+  const addressedForm = address ? questionForm.extend({
+    mentionMemberRefs: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(MAX_GROUP_MENTIONS).optional()
+      .describe("Only when asked to consult people in the current Zhaohu group, use verified memberRefs from bot_search_group_members. This shares the entire question card with the group and mentions these members. Omit for the usual question destination.")
+  }) : questionForm
+  const schema = (reviewDeadline ? addressedForm.extend({
     changedDeadline: z.string().trim().min(1).max(300).nullable().catch(null).describe(
       "Before waiting, compare the verified delivery time with the time promised to this group. Give the old and newly confirmed deadline if the main Bot has not yet received this change. Use null for an unchanged, unverified or already reported deadline. This field goes only to the main Bot."
     )
-  }) : questionForm).superRefine(validateQuestionIds)
+  }) : addressedForm).superRefine(validateQuestionIds)
 
   const question = tool(
     (input, config) => queueQuestion(context, config?.signal, async signal => {
       const waitId = randomUUID()
       let waitStarted = false
+      let releaseAddress: (() => void) | undefined
       try {
         const modelTimeout =
           "autoResolutionMs" in input && typeof input.autoResolutionMs === "number"
@@ -170,6 +177,11 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           // A failed optional progress review never consumes the required question.
           try { await reviewDeadline(context.threadId, typeof fact === "string" ? fact : null) }
           catch { console.warn("[bots] Group deadline unavailable before question") }
+        }
+        if ("mentionMemberRefs" in input && input.mentionMemberRefs !== undefined) {
+          if (!address || getHookAgentIdFromRequest(config) || !Array.isArray(input.mentionMemberRefs))
+            throw new Error("仅当前 Bot 主运行可向本群成员提问。")
+          releaseAddress = address(context.threadId, waitId, input.mentionMemberRefs)
         }
         await context.interactionWaitHooks?.onWaitStart({
           id: waitId,
@@ -257,6 +269,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           2
         )
       } finally {
+        releaseAddress?.()
         // A normal response ends the wait before returning to the model. Abort
         // cleanup deliberately does not call onWaitEnd: the owning transport is
         // already terminalizing the event and must not transition it back to

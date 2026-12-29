@@ -5829,6 +5829,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** A Bot question can be addressed independently of its thread's ordinary replies. */
+  addressGroupQuestion?(threadId: string, requestId: string, memberRefs: string[]): () => void
   /** Only original group work may offer its owner a verified deadline before it waits. */
   beforeGroupQuestion?(threadId: string, changedDeadline: string | null): Promise<void>
   /** The request is registered and visible to the UI. */

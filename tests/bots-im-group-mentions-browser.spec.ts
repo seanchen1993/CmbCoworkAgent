@@ -20,6 +20,7 @@ type FixtureWindow = Window & {
     project(mode?: string): void
     openedChannels?: boolean
     settings(): void
+    projectMembers(): void
   }
 }
 
@@ -27,7 +28,7 @@ async function main() {
   const renderer = resolve("src/renderer/src")
   const stylesheet = await compile(await readFile(join(renderer, "index.css"), "utf8"), { base: renderer, onDependency: () => undefined })
   const files = ["bots/ImGroupComposer", "bots/GroupComposerActions", "bots/ImGroupMemberPicker",
-    "bots/BotImChannelDialog", "bots/BotImGroupMembers", "bots/ImMemberAvatar", "bots/ImMemberRoleFilter",
+    "bots/BotImChannelDialog", "bots/BotMessageChannels", "bots/BotImGroupMembers", "bots/ImMemberAvatar", "bots/ImMemberRoleFilter",
     "bots/ImMemberRoleEditor", "ui/dialog", "ui/tabs", "ui/popover", "ui/dropdown-menu"]
   const styles = stylesheet.build(new Scanner({}).scanFiles(await Promise.all(files.map(async name => ({
     content: await readFile(join(renderer, "components", name + ".tsx"), "utf8"), extension: "tsx"
@@ -39,6 +40,7 @@ async function main() {
       import { createRoot } from "react-dom/client"
       import { useProjectGroupMention } from "./components/bots/ProjectGroupMention"
       import { ImGroupComposer } from "./components/bots/ImGroupComposer"
+      import { BotMessageChannelsDialog } from "./components/bots/BotMessageChannels"
       import { BotImChannelDialog } from "./components/bots/BotImChannelDialog"
       import { useImGroupExecution } from "./components/bots/use-im-group-execution"
       const root = createRoot(document.getElementById("root"))
@@ -108,6 +110,13 @@ async function main() {
           group={{id:"room",bindingId:"raw",bindingVersion:1,state:"active",connected:true,
             title:"客户经营报表优化",publicationMode:"key_updates",contextMode:"independent"}}
           onClose={()=>root.render(null)} onOpenWork={()=>{}} />)
+      }
+      state.projectMembers = () => {
+        const conversation = {id:"room",bindingId:"raw",bindingVersion:1,spaceProjectId:"alpha",state:"active",connected:true}
+        const group = {kind:"group",connected:true,name:"支付协作群",conversation,bindingId:"raw",version:1,mode:"关键更新"}
+        root.render(<BotMessageChannelsDialog client={client} bot={{id:"bot",name:"协作助手",color:"#44bbaa"}}
+          channels={{group,independent:[]}} project={{title:"支付",config:{},refresh(){}}}
+          onSetup={()=>{}} onClose={()=>root.render(null)} />)
       }
       state.render()
     ` },
@@ -357,6 +366,15 @@ async function main() {
       await page.keyboard.press("Escape")
       await editor.waitFor({state:"hidden"})
       await dialog.waitFor()
+      await page.evaluate(() => (window as FixtureWindow).fixture.projectMembers())
+      await page.getByRole("button", {name:"管理支付协作群"}).click()
+      await page.getByRole("menuitem", {name:"群成员"}).click()
+      await page.getByRole("textbox", {name:"搜索姓名或群昵称"}).fill("林夏")
+      await page.getByRole("button", {name:/编辑角色.*林夏|林夏.*编辑角色/}).waitFor()
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
+      if (shots) await page.screenshot({path: join(shots, "project-members-" + width + ".png"), animations:"disabled"})
+      await page.getByRole("button", {name:"返回消息渠道"}).click()
+      await page.getByRole("button", {name:"管理支付协作群"}).waitFor()
       assert.deepEqual(errors, [])
       await page.close()
     }

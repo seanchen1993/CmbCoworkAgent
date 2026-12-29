@@ -94,7 +94,8 @@ const unfrozenReply = `state IN ('pending','sending') AND ${freshReply}
   AND mention_refs_json IS NOT NULL AND json_extract(mention_refs_json,'$.nativeAt')=1`
 const unfrozenWorkReply = `${unfrozenReply} AND ${workReply}`
 
-type ReplySelection = { mentionMemberRefs: string[]; replyLabels?: string[]; nativeAt: true }
+type ReplySelection = { mentionMemberRefs: string[]; replyLabels?: string[]; nativeAt: true; manual?: boolean }
+type MentionTarget = Pick<BotMockSource, "bindingId" | "grantVersion" | "conversationId">
 
 /** Publication intent comes from the caller. A reply can originate without an IM message. */
 type GroupPacketDestination =
@@ -958,9 +959,11 @@ export class BotMockChannelStore {
         '$.mentionMemberRefs',json('[]'),'$.replyLabels',json('[]'))
       WHERE work_id IS NOT NULL AND im_reply_mentions_json IS NOT NULL
         AND json_array_length(im_reply_mentions_json,'$.mentionMemberRefs')>0
+        AND json_extract(im_reply_mentions_json,'$.manual') IS NOT 1
         ${manual("json_extract(im_reply_mentions_json,'$.bindingId')", "json_extract(im_reply_mentions_json,'$.grantVersion')")}`, args)
     this.run(`UPDATE bot_im_outbox AS o INDEXED BY bot_im_unfrozen_replies SET mention_refs_json=NULL
-      WHERE ${unfrozenWorkReply} ${manual("o.binding_id", "o.grant_version")}`, args)
+      WHERE ${unfrozenWorkReply} AND json_extract(mention_refs_json,'$.manual') IS NOT 1
+        ${manual("o.binding_id", "o.grant_version")}`, args)
   }
 
   withdrawn(source: BotMockSource | undefined): boolean {
@@ -1050,6 +1053,26 @@ export class BotMockChannelStore {
     this.enqueueResult(task, owner, source, state, text, files, dispatchAcknowledged, false, receiptIds)
   }
 
+  /** Only an explicit selection can publish a private turn's answer. Keep the
+   * original delivery untouched and never copy the input, files or an error. */
+  publishAddressedReply(task: BotTask, text: string, packet?: BotWorkResultPublication) {
+    if (this.transport !== "im" || !text.trim() || task.injectedInto ||
+        (!packet && !this.rows("SELECT 1 FROM bot_tasks WHERE id=? AND im_reply_mentions_json IS NOT NULL", [task.id]).length))
+      return
+    const target = this.owner.mentionTarget(task)
+    if (!target) return
+    const selected = packet ? this.takePublishedReplyMentions(packet, target) :
+      this.takeReplyMentions([{ taskId: task.id, workId: task.workId, botId: task.botId,
+        threadId: task.threadId, executionIds: [task.id] }], target)
+    if (!selected?.mentionMemberRefs.length || this.sharedReplyCovers(task, target, text, undefined, selected)) return
+    const id = `im-mention-${task.id}`
+    this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
+      (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,mention_refs_json)
+      VALUES(?,?,?,?,?,?,?,?,?,'pending',?,'mention:reply',?)`, [id, task.botId, target.bindingId, target.grantVersion,
+      target.conversationId, `app-${task.id}`, task.id, task.workId ?? null, text.slice(0,60000), this.now(), JSON.stringify(selected)])
+    this.changed()
+  }
+
   private syncedGroup(task: BotTask) {
     const source = task.origin.groupReplySource
     if (!task.mockSource?.personal || task.origin.kind !== "mock" || task.workId ||
@@ -1104,7 +1127,7 @@ export class BotMockChannelStore {
   }
   /** A saved message can be shared before the run settles. A plain share covers
    * the body, but only the same set of recipients can satisfy a directed reply. */
-  private sharedReplyCovers(task: BotTask, source: BotMockSource, output: string,
+  private sharedReplyCovers(task: BotTask, source: MentionTarget & { desktopMessageId?: string }, output: string,
     files: BotDeliveredFile[] | undefined, selected: ReplySelection | null): boolean {
     const shares = this.rows(`SELECT id,text,state,mention_refs_json FROM bot_im_outbox
       WHERE source_task_id=? AND (delivery_kind GLOB 'stage:*' OR delivery_kind GLOB 'mention:*')
@@ -1476,16 +1499,17 @@ export class BotMockChannelStore {
     return true
   }
 
-  /** Manual reporting limits work updates. Direct conversation replies retain their own scope. */
-  allowsReplyMentions(bindingId: string, workId?: string): boolean {
-    return !workId || this.owner.imGateway.publicationMode(bindingId) !== "manual"
+  /** Switching to manual retires outstanding work reminders. An explicit choice
+   * made under manual mode still belongs to that instruction, including on resume. */
+  manualWork(bindingId: string, workId?: string): boolean {
+    return !!workId && this.owner.imGateway.publicationMode(bindingId) === "manual"
   }
 
   /** The answer continues this input, including a choice made before a repair.
    * Move it once, in the transaction which enqueues the replacement execution. */
   resumeReplyMentions(paused: BotTask, resumed: BotTask): void {
-    const target = resumed.origin.groupReplySource
-    if (this.transport !== "im" || target?.transport !== "im" || target.personal ||
+    const target = this.owner.mentionTarget(resumed)
+    if (this.transport !== "im" || !target ||
         !paused.workId || paused.workId !== resumed.workId || paused.botId !== resumed.botId ||
         paused.threadId !== resumed.threadId || resumed.origin.kind !== "work" ||
         !resumed.origin.resumedUserInput || resumed.origin.sourceTaskId !== paused.id) return
@@ -1528,15 +1552,14 @@ export class BotMockChannelStore {
   }
 
   setReplyMentions(task: BotTask, mentionMemberRefs: string[], replyLabels: string[] = []): void {
-    const target = this.deliveryTarget(task, true)
-    if (this.transport !== "im" || !target || target.state !== "pending" || task.state !== "running")
+    const target = this.owner.mentionTarget(task)
+    if (this.transport !== "im" || !target || task.state !== "running")
       throw new BotError("CONFLICT", "当前群已断开。")
-    if (mentionMemberRefs.length && !this.allowsReplyMentions(target.bindingId, task.workId))
-      throw new BotError("CONFLICT", "手动汇报模式下不能设置任务提醒。")
     // Work has an implicit requester. Persist an explicit empty choice through review
     // so clearing or rejecting a replacement cannot silently reselect that requester.
     const selection = mentionMemberRefs.length || task.workId ? JSON.stringify({
-      bindingId: target.bindingId, grantVersion: target.version, conversationId: target.conversationId,
+      bindingId: target.bindingId, grantVersion: target.grantVersion, conversationId: target.conversationId,
+      ...(this.manualWork(target.bindingId, task.workId) ? { manual: true } : {}),
       mentionMemberRefs, replyLabels
     }) : null
     this.transaction(() => {
@@ -1546,7 +1569,7 @@ export class BotMockChannelStore {
     })
   }
 
-  private takePublishedReplyMentions(packet: BotWorkResultPublication, target: BotMockSource) {
+  private takePublishedReplyMentions(packet: BotWorkResultPublication, target: MentionTarget) {
     const sources = packet.sources?.length ? packet.sources : [packet]
     return this.takeReplyMentions(sources.map(source => ({
       taskId: source.executionTaskId, workId: source.workId, botId: packet.botId, threadId: source.workThreadId,
@@ -1558,7 +1581,7 @@ export class BotMockChannelStore {
    * clears distinct from a missing selection, which alone permits requester fallback.
    * Source order comes from the verified publication, never from completion time. */
   private takeReplyMentions(inputs: { taskId: string; workId?: string; botId: string; threadId: string; executionIds: string[] }[],
-    target: BotMockSource): ReplySelection | null {
+    target: MentionTarget): ReplySelection | null {
     const rows = this.rows(`SELECT s.key AS source, t.id, t.im_reply_mentions_json AS choice
       FROM json_each(?) s
       JOIN bot_tasks final ON final.id=json_extract(s.value,'$.taskId') AND final.state='completed'
@@ -1576,11 +1599,12 @@ export class BotMockChannelStore {
     if (!rows.length) return null
     this.run("UPDATE bot_tasks SET im_reply_mentions_json=NULL WHERE id IN (SELECT value FROM json_each(?))",
       [JSON.stringify(rows.map(row => row.id))])
-    if (!this.allowsReplyMentions(target.bindingId, inputs[0].workId)) return { mentionMemberRefs: [], nativeAt: true }
     const choices = new Map<number, ReplySelection>()
     for (const row of rows) choices.set(Number(row.source), JSON.parse(String(row.choice)))
-    const selected = [...choices.values()]
+    const manual = this.manualWork(target.bindingId, inputs[0].workId)
+    const selected = [...choices.values()].filter(choice => !manual || choice.manual)
     return {
+      ...(manual ? { manual: true } : {}),
       mentionMemberRefs: [...new Set(selected.flatMap(choice => choice.mentionMemberRefs))],
       replyLabels: [...new Set(selected.flatMap(choice => choice.replyLabels ?? []))],
       nativeAt: true
