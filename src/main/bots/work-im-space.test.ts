@@ -533,7 +533,9 @@ describe("M4 project Zhaohu channels", () => {
     await vi.waitFor(() => expect(targets("桌面不发群")).toEqual(expected(dm)))
   })
 
-  it.each(["manual", "key_updates"] as const)("keeps a project @ to one App turn (%s)", async mode => {
+  it.each([
+    ["manual", true], ["key_updates", true], ["manual", false], ["key_updates", false]
+  ] as const)("keeps a project group post to one App turn (%s, mention=%s)", async (mode, mention) => {
     const f = fixture()
     await f.prepare()
     const group = await f.bind("alpha", "项目群", "group")
@@ -544,8 +546,8 @@ describe("M4 project Zhaohu channels", () => {
     f.service.start()
     const id = f.scopeId(group.id)
     f.host.setGroupPublicationMode(f.bot.id, id, mode)
-    const refs = ["a".repeat(64)]
-    f.host.sendImConversation(f.bot.id, id, "once", "请确认", "group", [], undefined, undefined, refs, ["小王"])
+    const refs = mention ? ["a".repeat(64)] : undefined
+    f.host.sendImConversation(f.bot.id, id, "once", "请确认", "group", [], undefined, undefined, refs, mention ? ["小王"] : undefined)
     await vi.waitFor(() => expect(f.delivered()).toHaveLength(3))
     const posts = () => f.client.submitReply.mock.calls.map(([r]) => r)
       .filter(r => r.conversationKey === "项目群").map(r => r.message)

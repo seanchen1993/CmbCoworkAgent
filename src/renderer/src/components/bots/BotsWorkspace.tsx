@@ -1238,13 +1238,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       : activityByConversation.get(selectedConversationKey)
   useBotReadState(client, conversationActivity, canAcknowledge)
 
-  const privateMainId = !selectedIm && !activeWorkId ? selected?.id : undefined
   const channels = useMemo(() => selected && snapshot && client.im && !selectedIm && !selectedProjectId
     ? botMessageChannels(selected, snapshot) : undefined, [selected, snapshot, client.im, selectedIm, selectedProjectId])
   const openChannels = () => { if (selected) setImEntry({ botId: selected.id, overview: true }) }
-  const personalIm = privateMainId
-    ? snapshot?.personalIm?.find((entry) => entry.botId === privateMainId && !entry.projectId && !entry.dmGroup)
-    : undefined
   const carryGroupDraft = async (
     group: BotGroup,
     isCurrent: () => boolean,
@@ -2808,7 +2804,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           ) : selected ? (
             <>
               <BotConversationHeader bot={selected} hostId={client.hostId} open={personalDetailOpen}
-                triggerRef={detailTriggerRef} onToggle={togglePersonalDetail} personalImConnected={personalIm?.connected}
+                triggerRef={detailTriggerRef} onToggle={togglePersonalDetail} channels={channels}
                 heading={activeWorkId ? (
                   <div className="bot-task-heading">
                     <button type="button" className="bot-task-parent" title={taskParentLabel}
@@ -2855,7 +2851,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   bot={selected}
                   work={selectedWork}
                   workDirectory={works}
-                  channelHint={!activeWorkId && channels?.label ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
+                  channelHint={!activeWorkId && channels?.label ? { label: channels.label, compact: channels.compact } : undefined}
                   workRevision={snapshot?.revision ?? 0}
                   onConfigureModel={() => openBotEditor(selected)}
                   onOpenWork={openWork}

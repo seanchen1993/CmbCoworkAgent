@@ -1,36 +1,59 @@
 import { useId, useRef, useState, type ReactNode, type Ref } from "react"
 import { createPortal } from "react-dom"
-import { FolderOpen, Info, PanelRight } from "lucide-react"
+import { FolderOpen, Info, MessageCircle, PanelRight, UsersRound } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import { BotAvatar } from "./BotAvatar"
 import { BotExecutionDetailsToggle } from "./BotExecutionDetailsToggle"
 import { BotProjectGuide } from "./BotProjectGuide"
 
-const connectionLabels = { online: "招乎", offline: "离线", revoked: "已解除接入" }
+type TitleChannels = {
+  dm?: { connected: boolean }
+  group?: { connected: boolean; state?: "active" | "revoked" }
+}
+
+function titleConnections(channels?: TitleChannels) {
+  if (channels?.group?.state === "revoked")
+    return [{ kind: "group", state: "revoked", label: "已解除接入", status: "招乎群聊已解除接入" }]
+  const both = !!channels?.dm && !!channels.group
+  return (["dm", "group"] as const).flatMap(kind => {
+    const channel = channels?.[kind]
+    if (!channel) return []
+    const name = kind === "dm" ? "私聊" : "群聊"
+    return [{
+      kind,
+      state: channel.connected ? "online" : "offline",
+      label: channel.connected ? (both ? name : "招乎" + name) : name + "离线",
+      status: "招乎" + name + (channel.connected ? "在线" : "离线")
+    }]
+  })
+}
 
 export function BotConversationTitle({
-  title, label, open, onToggle, connection, children
+  title, label, open, onToggle, channels, children
 }: {
   title: string
   label: string
   open: boolean
   onToggle(): void
-  connection?: { state: keyof typeof connectionLabels; label: string }
+  channels?: TitleChannels
   children: ReactNode
 }) {
   const statusId = useId()
-  const status = connection?.label
+  const connections = titleConnections(channels)
+  const status = connections.map(connection => connection.status).join("，")
   return (
     <>
       <button type="button" className="bot-title-pill" title={status ? `${title} · ${status}` : title}
         aria-label={label} aria-describedby={status ? statusId : undefined} aria-expanded={open} onClick={onToggle}>
         {children}
-        {connection && (
-          <span className="bot-title-connection" data-connection={connection.state} aria-hidden="true">
-            <span className="bot-title-connection-label">{connectionLabels[connection.state]}</span>
+        {connections.map(connection => (
+          <span key={connection.kind} className="bot-title-connection" data-channel={connection.kind}
+            data-connection={connection.state} aria-hidden="true">
+            <span className="bot-title-connection-label">{connection.label}</span>
+            {connection.kind === "dm" ? <MessageCircle size={13} /> : <UsersRound size={13} />}
           </span>
-        )}
+        ))}
       </button>
       {status && <span id={statusId} className="sr-only" role="status">{status}</span>}
     </>
@@ -62,13 +85,13 @@ export function ProjectConversationHint({ className = "" }: { className?: string
 }
 
 export function BotConversationHeader({
-  bot, hostId, projectTitle, actionsContainer, personalImConnected, heading, actions, children, open, onToggle, triggerRef
+  bot, hostId, projectTitle, actionsContainer, channels, heading, actions, children, open, onToggle, triggerRef
 }: {
   bot: BotDefinition
   hostId: string
   projectTitle?: string
   actionsContainer?: HTMLDivElement | null
-  personalImConnected?: boolean
+  channels?: TitleChannels
   heading?: ReactNode
   actions?: ReactNode
   children?: ReactNode
@@ -91,10 +114,7 @@ export function BotConversationHeader({
 
   const title = (
     <BotConversationTitle
-      connection={personalImConnected === undefined ? undefined : {
-        state: personalImConnected ? "online" : "offline",
-        label: personalImConnected ? "已连接招乎" : "招乎已离线"
-      }}
+      channels={channels}
       title={projectTitle ? `${projectTitle} · 负责 Bot：${bot.name}` : bot.name}
       label={open ? "关闭 Bot 详情" : "查看 Bot 详情"} open={open} onToggle={onToggle}>
       {projectTitle && <>

@@ -64,7 +64,6 @@ export interface ChatToolResultInfo {
   is_error?: boolean
 }
 
-export const CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD = 100
 const DETACHED_HOOK_LOG_WINDOW_SIZE = 80
 const emptyCompactSourceMessages: readonly Message[] = []
 

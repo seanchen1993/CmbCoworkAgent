@@ -3,18 +3,13 @@ import { ImGroupMemberPicker } from "./ImGroupMemberPicker"
 import type { BotImGroupMember } from "../../../../shared/bots/im-mentions"
 import { WorkReferenceChip } from "./BotWorkReference"
 import { useEffect, useRef, useState } from "react"
-import { Check, ChevronDown, FileText, Plus, Reply, Send, UsersRound, X } from "lucide-react"
+import { FileText, Plus, Reply, UsersRound, X } from "lucide-react"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
-import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
+import { BotGroupAudienceMenu } from "./BotGroupAudienceMenu"
 import { EMPTY_GROUP_DRAFT, groupDraftDestination, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
-import {
-  configurablePublicationMode,
-  groupPublicationOptions,
-  noGroupPostLabel,
-  publicationModeLabels
-} from "@/lib/bot-group-publication"
+import { configurablePublicationMode } from "@/lib/bot-group-publication"
 import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
@@ -35,7 +30,9 @@ export function ImGroupComposer({
   const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
-  const [directOnce, setDirectOnce] = useState(false)
+  const [localOnce, setLocalOnce] = useState(false)
+  const projectOnce = !!onClearRecipients && !!draft.projectPostVersion && draft.projectPostVersion === conversation.bindingVersion
+  const directOnce = localOnce || projectOnce
   const form = useRef<HTMLFormElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const [picker, setPicker] = useState<{ at?: number } | null>(null)
@@ -55,22 +52,15 @@ export function ImGroupComposer({
   }, [reply])
   const previousReference = useRef(reference)
   useEffect(() => {
-    if (previousReference.current && previousReference.current.workId !== reference?.workId) setDirectOnce(false)
+    if (previousReference.current && previousReference.current.workId !== reference?.workId) setLocalOnce(false)
     previousReference.current = reference
     if (reference) input.current?.focus({ preventScroll: true })
   }, [reference])
-  const mode = intent !== "group" && configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
-  const appGroup = intent === "app" && conversation.contextMode === "connect_current" ? conversation.title : undefined
+  const mode = intent !== "group" || (conversation.spaceProjectId && channelHint)
+    ? configurablePublicationMode(conversation, !!client.im?.setPublicationMode, !!channelHint) : undefined
   const retryIntent = draft.request?.revision === draft.revision ? draft.request?.imIntent : undefined
   const destination = groupDraftDestination(draft, intent, directOnce)
   const oneOff = destination === "group" && intent !== "group"
-  const audienceLabel = oneOff ? "本条发到「" + conversation.title + "」" :
-    channelHint?.label ?? (destination === "sync" ? "同步到群" : noGroupPostLabel)
-  const compact = oneOff ? "本条发群" : channelHint?.compact
-  const audienceText = compact ? <>
-    <span className="bot-channel-wide truncate">{audienceLabel}</span>
-    <span className="bot-channel-compact">{compact}</span>
-  </> : <span className="truncate">{audienceLabel}</span>
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
   const busy = saving || draft.sending
@@ -103,16 +93,18 @@ export function ImGroupComposer({
     setError("")
     await sendImGroupDraft(client, conversation.botId, conversation.id, intent, directOnce, conversation.bindingVersion)
     if (mounted.current && !useBotGroupDrafts.getState().drafts[key]?.error) {
-      setDirectOnce(false)
+      setLocalOnce(false)
     }
   }
   async function changeMode(value: BotGroupPublicationMode) {
-    setDirectOnce(false)
-    if (!client.im?.setPublicationMode || value === mode) return
+    if (!client.im?.setPublicationMode) return
     setSaving(true)
     setError("")
-    try { await client.im.setPublicationMode(conversation.botId, conversation.id, value) }
-    catch (e) { if (mounted.current) setError(botErrorMessage(e)) }
+    try {
+      if (value !== mode) await client.im.setPublicationMode(conversation.botId, conversation.id, value)
+      setLocalOnce(false)
+      if (projectOnce && !selection) onClearRecipients?.()
+    } catch (e) { if (mounted.current) setError(botErrorMessage(e)) }
     finally { if (mounted.current) setSaving(false) }
   }
   async function attach() {
@@ -206,53 +198,13 @@ export function ImGroupComposer({
             void send()
           }
         }} />
-      {!mode && !channelHint && oneOff && <span className="bot-im-audience" title={audienceLabel}>
-        {audienceText}
-      </span>}
-      {!mode && channelHint && <button className="bot-im-audience bot-channel-reach" type="button"
-        aria-haspopup="dialog" aria-label={audienceLabel} title={`${audienceLabel} · 查看消息渠道`} onClick={channelHint.onOpen}>
-        {audienceText}<ChevronDown size={13}/>
-      </button>}
-      {mode && <DropdownMenu>
-        <DropdownMenuTrigger asChild><button className={channelHint ? "bot-im-audience bot-channel-reach" : "bot-im-audience"} type="button" aria-label="发群方式"
-          title={oneOff || channelHint ? audienceLabel : appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
-          {audienceText}<ChevronDown size={13}/>
-        </button></DropdownMenuTrigger>
-        <DropdownMenuContent align="end" side="top" className="bot-im-audience-menu">
-          {channelHint && <><DropdownMenuItem onSelect={channelHint.onOpen}>查看消息渠道</DropdownMenuItem><DropdownMenuSeparator /></>}
-          {appGroup && <>
-            <div className="px-2.5 py-1.5 text-xs text-muted-foreground">
-              <div className="flex items-center gap-1.5 font-medium text-foreground">
-                <UsersRound size={14} aria-hidden="true" />
-                <span className="max-w-56 truncate" title={appGroup}>{appGroup}</span>
-              </div>
-              <p className="mt-1">Bot 回复群消息时可能参考这里的讨论。</p>
-            </div>
-            <DropdownMenuSeparator />
-          </>}
-          <div className="px-2.5 py-1.5 text-xs font-semibold text-muted-foreground">哪些内容同步到招乎群？</div>
-          {mode === "conversation_only" && <div className="px-2.5 py-1.5 text-xs text-muted-foreground">当前为「仅同步对话」，沿用旧设置</div>}
-          {groupPublicationOptions(conversation).map(([value, hint]) => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
-            <span><strong>{publicationModeLabels[value]}</strong><small>{hint}</small></span>
-            {value === mode && !oneOff && <Check size={15} aria-label="已选"/>}
-          </DropdownMenuItem>)}
-          {intent === "app" && !selection && (
-            <>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                disabled={!conversation.connected}
-                onSelect={() => {
-                  setDirectOnce(!directOnce)
-                  input.current?.focus()
-                }}
-              >
-                <Send size={15} />
-                <span>{directOnce ? "取消本条发群" : "仅这条发到群"}</span>
-              </DropdownMenuItem>
-            </>
-          )}
-        </DropdownMenuContent>
-      </DropdownMenu>}
+      <BotGroupAudienceMenu conversation={conversation} mode={mode} channelHint={channelHint}
+        intent={intent} disabled={busy || !!retryIntent} oneOff={oneOff} onChange={changeMode}
+        onToggleOnce={intent === "app" && !selection ? () => {
+          if (projectOnce) return onClearRecipients?.()
+          setLocalOnce(!directOnce)
+          input.current?.focus()
+        } : undefined} />
       <GroupComposerActions execution={execution} hasContent={hasContent} canSend={canSend}
         sending={draft.sending} label={label} />
       {(memberError || draft.error || draft.storageError || error) && <p role="alert">{memberError || error || draft.error || draft.storageError}</p>}

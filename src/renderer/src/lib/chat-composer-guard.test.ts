@@ -1238,6 +1238,23 @@ function bindQueuedReceipt(
   return { ...bindings, drain, reconcile, state }
 }
 
+it("keeps the Bot audience control beside submit inside the native composer", () => {
+  const placements: string[] = []
+  function visit(node: ts.Node) {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "composerSendAction") {
+      const bar = ts.findAncestor(node, parent => ts.isJsxElement(parent) &&
+        parent.openingElement.attributes.properties.some(attr =>
+          ts.isJsxAttribute(attr) && attr.name.getText(source) === "data-composer-actions"))
+      const side = ts.findAncestor(node, ts.isJsxElement)
+      if (bar && side && side !== bar) placements.push(side.getText(source))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  expect(placements).toHaveLength(1)
+  expect(placements[0]).toContain('type="submit"')
+})
+
 it.each([false, true])("resumes the main queue after leaving fullscreen preview (compact: %s)", async compactEnabled => {
   const app = ts.createSourceFile("App.tsx", readFileSync(new URL("../App.tsx", import.meta.url), "utf8"),
     ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)

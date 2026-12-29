@@ -146,6 +146,27 @@ it.each([
   expect(html).not.toContain("<select")
 })
 
+it.each(["key_updates", "manual", "sync_conversation"] as const)(
+  "shows the same in-composer menu for project posts (%s) when channel controls are available", publicationMode => {
+    const conversation = { ...room, spaceProjectId: "project", publicationMode }
+    const renderComposer = (hasChannels: boolean) => renderToStaticMarkup(createElement(ImGroupComposer, {
+      client: { hostId: "local", im: { setPublicationMode: vi.fn() } } as unknown as BotClient,
+      conversation, intent: publicationMode === "sync_conversation" ? "group" : "app",
+      channelHint: hasChannels ? { label: "同步至支付群" } : undefined
+    }))
+    expect(renderComposer(true)).toContain('aria-label="发群方式"')
+    expect(renderComposer(false)).not.toContain('aria-label="发群方式"')
+  }
+)
+
+it("keeps the audience visible without a channel management shortcut when settings are unavailable", () => {
+  const html = renderToStaticMarkup(createElement(ImGroupComposer, {
+    client: { hostId: "local" } as BotClient, conversation: room, intent: "app", channelHint: { label: "仅本人" }
+  }))
+  expect(html).toContain("仅本人")
+  expect(html).not.toMatch(/查看消息渠道|aria-haspopup="dialog"|aria-label="发群方式"/)
+})
+
 it("lets users draft offline with one cue in the empty group composer", () => {
   const html = renderToStaticMarkup(createElement(ImGroupComposer, {
     client: { hostId: "local" } as BotClient, conversation: { ...room, connected: false }

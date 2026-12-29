@@ -819,10 +819,10 @@ export class BotImChannelService {
         const active = existing[0]
         if (active.dmGroup?.id !== dmGroup?.id || active.dmGroup?.version !== dmGroup?.version ||
             active.spaceProjectId !== (selection?.mode === "space_connect" ? selection.projectId : undefined))
-          throw new BotError("CONFLICT", "本人私聊已接入其他会话，请刷新后确认切换。")
+          throw new BotError("DM_BINDING_CHANGED", "本人私聊已接入其他会话，请确认切换。")
         return active
       }
-      if (existing.length) throw new Error("私聊已接入其他 Bot，请重新选择接入并确认当前绑定。")
+      if (existing.length) throw new BotError("DM_BINDING_CHANGED", "私聊已接入其他 Bot，请确认当前绑定。")
     }
     if (replace) {
       await this.checkReplacement(kind, replace)
@@ -902,7 +902,7 @@ export class BotImChannelService {
           current.length > 1 ||
           (replace && current.some((binding) => binding.id !== replace!.bindingId))
         )
-          throw new Error("私聊接入已变化，请重新生成绑定指令。")
+          throw new BotError("DM_BINDING_CHANGED", "私聊接入已变化，请确认当前绑定。")
         if (!replace && current[0]) {
           const binding = current[0]
           replace = { botId: binding.botId, bindingId: binding.id, version: binding.version }
@@ -929,7 +929,8 @@ export class BotImChannelService {
   }
   private async checkReplacement(kind: "dm" | "group", replace: BotImReplacement): Promise<void> {
     const target = await this.findRemoteBinding(replace.botId, replace.bindingId)
-    if (!target) throw new Error("绑定不属于当前 Bot")
+    const conflict = (message: string) => kind === "dm" ? new BotError("DM_BINDING_CHANGED", message) : new Error(message)
+    if (!target) throw conflict("绑定不属于当前 Bot")
     if (
       target.kind !== kind ||
       !(
@@ -937,7 +938,7 @@ export class BotImChannelService {
         (target.state === "revoked" && target.version === replace.version + 1)
       )
     )
-      throw new Error("原接入已变化，请重新生成绑定指令。")
+      throw conflict("原接入已变化，请重新生成绑定指令。")
   }
   private async findRemoteBinding(botId: string, bindingId: string): Promise<BotImBinding | null> {
     this.getHost().getBot(botId)

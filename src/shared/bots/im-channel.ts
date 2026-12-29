@@ -365,7 +365,7 @@ export interface BotImClient {
     selection?: BotGroupContextSelection,
     conversationId?: string,
     dmGroup?: BotDmGroupTarget
-  ): Promise<BotImBinding>
+  ): Promise<BotImBinding | { kind: "dm_conflict"; message: string }>
   revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>

@@ -319,10 +319,7 @@ export function BotImConversation({
           </button>
         </div>
         <BotConversationTitle title={conversation.title} label="查看招乎群详情" open={detailOpen}
-          onToggle={onDetails} connection={{
-            state: conversation.state === "revoked" ? "revoked" : conversation.connected ? "online" : "offline",
-            label: imConversationStatus(conversation)
-          }}>
+          onToggle={onDetails} channels={{ group: conversation, dm: conversation.ownerDm }}>
           <UsersRound size={22} strokeWidth={1.6} className="shrink-0" aria-hidden="true" />
           <span>{conversation.title}</span>
         </BotConversationTitle>

@@ -6,7 +6,7 @@ import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
 import "./bot-im-conversation.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronDown, CircleAlert, Loader2, X } from "lucide-react"
+import { CircleAlert, Loader2, X } from "lucide-react"
 import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { toast } from "sonner"
 import { ChatContainer, type ManagedChatTurn } from "@/components/chat/ChatContainer"
@@ -114,7 +114,7 @@ export function BotConversation({
     !projectGroupBound && !work && projectConversation && projectGroup?.threadId === projectConversation.threadId &&
       projectGroup.spaceProjectId === projectConversation.projectId && projectGroup.botId === bot.id &&
       projectGroup.state === "active" && !bot.archived && !bot.deleting ? projectGroup : undefined,
-    projectConversation?.threadId ?? bot.threadId, threadContext)
+    projectConversation?.threadId ?? bot.threadId, threadContext, channelHint)
   const directGroup = Boolean(projectGroupBound || ordinaryGroup || projectMention.active)
   const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
     group.contextMode === "connect_current" && group.state === "active") : undefined)
@@ -789,14 +789,11 @@ export function BotConversation({
                 ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
                     client={client} botName={bot.name} execution={groupExecution} channelHint={channelHint}
                     onClearRecipients={projectMention.active ? projectMention.cancel : undefined} {...imComposer} />
-                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> } : projectMention.action
-                ? { ...managedTurn, composerAction: projectMention.action } : managedTurn}
+                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> }
+              : projectMention.action || projectMention.sendAction
+                ? { ...managedTurn, composerAction: projectMention.action, composerSendAction: projectMention.sendAction }
+                : managedTurn}
             composerNotice={<>
-              {!directGroup && !work && !readOnlyReason && channelHint && bot.threadContext?.mode !== "reuse_bot_thread" &&
-                <button type="button" className="bot-channel-reach" onClick={channelHint.onOpen} aria-haspopup="dialog"
-                  title={`${channelHint.label} · 查看消息渠道`}>
-                  <span className="truncate">{channelHint.label}</span><ChevronDown size={13} />
-                </button>}
               {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在消息渠道中解除本群接入。</div>}
               {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">

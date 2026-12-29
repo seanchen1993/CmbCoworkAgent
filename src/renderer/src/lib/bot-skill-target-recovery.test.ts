@@ -158,11 +158,12 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
   }
   const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true,
     projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"], collaborationPending = false,
-    projectGroup?: Parameters<typeof BotConversation>[0]["projectGroup"]) => {
+    projectGroup?: Parameters<typeof BotConversation>[0]["projectGroup"],
+    channelHint?: Parameters<typeof BotConversation>[0]["channelHint"]) => {
     hooks.cursor = 0
     hooks.effects = []
     return BotConversation({
-      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation, collaborationPending, projectGroup,
+      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation, collaborationPending, projectGroup, channelHint,
       client: task ? botWorkClient(client, task) : client,
       workDirectory: withDirectory ? workDirectory : undefined,
       ...(task ? { work: task } : {}),
@@ -200,16 +201,22 @@ it("keeps the project composer interactive and sends slash selections to the pro
 
 it.each(["manual", "key_updates"] as const)("keeps private project actions and offers @ only for the matching group (%s)", mode => {
   const f = fixture()
-  Object.assign(f.client, { im: { sendConversation: vi.fn(), searchGroupMembers: vi.fn() } })
+  Object.assign(f.client, { im: { sendConversation: vi.fn(), searchGroupMembers: vi.fn(), setPublicationMode: vi.fn() } })
   const project = { projectId: "alpha", threadId: "project-main", spaceId: "project-space" }
-  const turn = (threadId: string) => {
+  const turn = (threadId: string, hasChannels = true) => {
     const group = { id: "project-group", state: "active", botId: f.bot.id, bindingVersion: 2,
       spaceProjectId: project.projectId, threadId, connected: true, publicationMode: mode } as import("../../../shared/bots/im-channel").BotImConversation
-    const tree = f.render(undefined, [], false, false, project, false, group)
-    return find<Parameters<typeof ChatContainer>[0]>(tree, ChatContainer)!.props.managedTurn!
+    const tree = f.render(undefined, [], false, false, project, false, group,
+      hasChannels ? { label: "仅本人" } : undefined)
+    const chat = find<Parameters<typeof ChatContainer>[0]>(tree, ChatContainer)!.props
+    expect(find(chat.composerNotice, "button")).toBeUndefined()
+    return chat.managedTurn!
   }
   expect(turn("another-project").composerAction).toBeFalsy()
+  expect(turn("another-project").composerSendAction).toBeFalsy()
+  expect(turn(project.threadId, false).composerSendAction).toBeFalsy()
   const own = turn(project.threadId)
+  expect(own.composerSendAction).toBeTruthy()
   expect(own.composerAction).toBeTruthy()
   expect(own.composerReadOnlyReason).toBeUndefined()
   expect(own.chooseSkillTarget).toBeTypeOf("function")

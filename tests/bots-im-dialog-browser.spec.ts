@@ -70,6 +70,8 @@ createGroup:async input=>{
 list:async(_botId,before)=>{await state.listReady;return before?{items:state.older,before:null}:{items:state.bindings,before:state.older?'earlier':null}},
 create:async(botId,kind,operationId,replace,selection)=>{
   state.selections.push(selection);state.attempts.push(operationId);state.replacements.push(replace);
+  if(kind==='dm' && replace===null && state.targets.some(t=>t.kind==='dm'))
+    return { kind:'dm_conflict', message:'当前绑定已变化' }
   if(state.lost){state.lost=false;throw new Error('回包丢失，请重试')}
   const target=replace??(kind==='dm'?state.targets.find(t=>t.kind==='dm'):undefined);
   const b={id:'binding-'+operationId,botId,kind,label:'测试 Bot',state:'pending',version:1,conversationKey:null,createdAt:new Date().toISOString(),expiresAt:new Date(Date.now()+600000).toISOString(),instruction:'/绑定Bot abcdefghijklmnopqrstuvwx',...(target?{replacedBindingId:target.bindingId??target.id}:{})};
@@ -1164,6 +1166,50 @@ window.showDialog();`
     assert(await page.locator(".bot-im-connect-body").evaluate(el => el.scrollWidth <= el.clientWidth))
     await screenshot("bot-im-project-active-narrow.png", '[role="dialog"]')
     console.log("PASS: scoped active, pending and archived project bindings, pagination, keyboard and activation")
+    // Another Bot can take the DM between discovery and create. Do not retry
+    // the unbound request or revoke the newcomer without fresh consent.
+    const attemptsBefore = await page.evaluate(() => {
+      const w = window as any, f = w.fixture
+      Object.assign(f, { bindings: [], targets: [], older: undefined, lost: false, clipboard: "" })
+      w.showProjectDm()
+      return f.attempts.length
+    })
+    const copyDm = page.getByRole("button", { name: "复制接入指令", exact: true })
+    await page.getByRole("heading", { name: /接入本人招乎私聊/ }).waitFor()
+    await copyDm.waitFor()
+    await page.evaluate(() => {
+      const f = (window as any).fixture
+      f.targets = [{id:"dm-other", botId:"another", label:"另一位助手", state:"active", kind:"dm", version:4}]
+    })
+    await copyDm.click()
+    await confirmSwitch.waitFor()
+    await switchDm.getByText("另一位助手", { exact: true }).waitFor()
+    assert.equal(await page.getByRole("button", { name:"重试复制接入指令" }).count(), 0)
+    assert.deepEqual(await page.evaluate(() => {
+      const f = (window as any).fixture
+      return [f.attempts.length, f.replacements.at(-1), f.clipboard,
+        localStorage.getItem(`bot-im-create:local:${f.scope}:bot:dm:alpha:`)]
+    }), [attemptsBefore + 1, null, "", null])
+    await page.evaluate(() => (window as any).showProjectDialog())
+    await confirmSwitch.waitFor({ state:"detached" })
+    // Recover an operation saved by an earlier app version, even on reopen.
+    await page.evaluate(() => {
+      const w = window as any
+      localStorage.setItem(`bot-im-create:local:${w.fixture.scope}:bot:dm:alpha:`,
+        JSON.stringify({operationId:"stale",replace:null,selection:{mode:"space_connect",projectId:"alpha",spaceId:"space"}}))
+      w.showProjectDm()
+    })
+    await confirmSwitch.click()
+    const changed = await page.evaluate(() => {
+      const f = (window as any).fixture
+      return [f.attempts.slice(-2), f.replacements.at(-1), f.selections.at(-1)]
+    })
+    assert.notEqual(changed[0][0], changed[0][1])
+    assert.notEqual(changed[0][1], "stale")
+    assert.deepEqual(changed[1], { botId:"another", bindingId:"dm-other", version:4 })
+    assert.deepEqual(changed[2], { mode:"space_connect", projectId:"alpha", spaceId:"space" })
+    await page.evaluate(() => (window as any).showProjectDialog())
+    await page.getByRole("heading", { name: /接入招乎群/ }).waitFor()
     // Moving the same Bot to a project keeps the original DM proof. No code is issued.
     const beforeProject = await page.evaluate(() => {
       const w = window as any, f = w.fixture

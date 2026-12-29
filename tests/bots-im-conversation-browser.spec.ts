@@ -97,6 +97,25 @@ async function verifyRoomSidebar(page: Page) {
   await row.getByText("1 位 Bot", { exact: true }).waitFor()
 }
 
+async function verifyGroupTitle(page: Page) {
+  const groupTitle = page.locator(".bot-im-header .bot-title-pill")
+  await groupTitle.getByText("招乎群聊", { exact: true }).waitFor()
+  await page.evaluate(() => {
+    const f = (window as any).fixture
+    f.groups[0].ownerDm = { connected: false }
+    f.bump()
+  })
+  await groupTitle.locator('[data-channel="dm"][data-connection="offline"]').waitFor()
+  assert.equal(await groupTitle.locator('[data-channel="group"][data-connection="online"]').count(), 1)
+  assert.equal(await page.locator(".bot-im-header").getByRole("status").innerText(), "招乎私聊离线，招乎群聊在线")
+  await page.evaluate(() => {
+    const f = (window as any).fixture
+    delete f.groups[0].ownerDm
+    f.bump()
+  })
+  await groupTitle.getByText("招乎群聊", { exact: true }).waitFor()
+}
+
 async function verifyPrivateSidebar(page: Page) {
   // The private conversation and the task directory have separate unread cursors.
   await page.evaluate(() => {
@@ -125,8 +144,8 @@ async function verifyPrivateSidebar(page: Page) {
   const title = header.locator(".bot-title-pill")
   const connection = title.locator(".bot-title-connection")
   await title.locator('[data-connection="online"]').waitFor()
-  assert.equal(await connection.innerText(), "招乎")
-  assert.equal(await header.getByRole("status").innerText(), "已连接招乎")
+  assert.equal(await connection.innerText(), "招乎私聊")
+  assert.equal(await header.getByRole("status").innerText(), "招乎私聊在线")
   assert.equal(await title.getAttribute("aria-describedby"), await header.getByRole("status").getAttribute("id"))
   assert.equal(await page.locator(".bot-im-context").count(), 0)
   const layout = () => header.evaluate(node => ({
@@ -150,7 +169,7 @@ async function verifyPrivateSidebar(page: Page) {
     return result
   })
   assert.ok(compact.labelHidden && compact.visibleName && compact.withinTitle)
-  assert.match(compact.tooltip, /已连接招乎/)
+  assert.match(compact.tooltip, /招乎私聊在线/)
   await page.locator('[data-bot-row-key="im:group-b"]').click()
   await page.evaluate(() => {
     const f = (window as any).fixture
@@ -164,11 +183,11 @@ async function verifyPrivateSidebar(page: Page) {
   await privateRow.click()
   await privateDot.waitFor({ state: "detached" })
   await title.locator('[data-connection="offline"]').waitFor()
-  assert.equal(await connection.innerText(), "离线")
+  assert.equal(await connection.innerText(), "私聊离线")
   assert.ok(await connection.evaluate(node =>
     getComputedStyle(node, "::before").backgroundColor === getComputedStyle(node).color
   ))
-  assert.equal(await header.getByRole("status").innerText(), "招乎已离线")
+  assert.equal(await header.getByRole("status").innerText(), "招乎私聊离线")
   assert.deepEqual(await layout(), connectedLayout)
   await page.evaluate(() => {
     const f = (window as any).fixture
@@ -178,7 +197,17 @@ async function verifyPrivateSidebar(page: Page) {
   await connection.waitFor({ state: "detached" })
   assert.equal(await title.getAttribute("aria-describedby"), null)
   assert.deepEqual(await layout(), connectedLayout)
-  console.log("PASS: pinned and unpinned Bot overview read cursors and personal connection status")
+  // Only a group explicitly sharing this thread belongs in the main title.
+  await page.evaluate(() => {
+    const f = (window as any).fixture
+    const group = f.groups.find((item: { id: string }) => item.id === "group-b")
+    f.bots[0].threadContext = { mode: "connect_current", threadId: f.bots[0].threadId, revision: 1, groupScopeId: group.id }
+    Object.assign(group, { contextMode: "connect_current", threadId: f.bots[0].threadId, state:"active", connected:true })
+    f.bump()
+  })
+  await title.getByText("招乎群聊", { exact: true }).waitFor()
+  assert.equal(await connection.count(), 1)
+  console.log("PASS: private and shared thread titles, scoped group and DM status, and independent unread cursors")
 }
 
 async function main() {
@@ -213,6 +242,7 @@ async function main() {
                 if (
                   [
                     "./BotImConversation",
+                    "./BotGroupAudienceMenu",
                     "./BotImGroupMembers",
                     "./BotConversationHeader",
                     "./BotProjectGuide",
@@ -361,6 +391,7 @@ async function main() {
       console.error(error.stack)
     })
     await page.getByLabel("产品协作群消息记录").waitFor()
+    await verifyGroupTitle(page)
     await verifyRoomSidebar(page)
     if (process.argv.includes("--private-sidebar")) {
       await verifyPrivateSidebar(page)
@@ -1080,8 +1111,8 @@ async function main() {
     await details.getByText("演示约定", { exact: true }).waitFor()
     await details.getByText("体验组约定", { exact: true }).waitFor()
     assert.equal(await details.getByText("私人偏好", { exact: true }).count(), 0)
-    await page.locator('.bot-im-header [data-connection="offline"]').getByText("离线", { exact: true }).waitFor()
-    assert.equal(await page.locator(".bot-im-header").getByRole("status").innerText(), "离线 · 保留本地记录")
+    await page.locator('.bot-im-header [data-connection="offline"]').getByText("群聊离线", { exact: true }).waitFor()
+    assert.equal(await page.locator(".bot-im-header").getByRole("status").innerText(), "招乎群聊离线")
     await details.getByRole("button", { name: "返回详情", exact: true }).click()
     await page.evaluate(() => { (window as any).fixture.gatewayAvailable = false })
     const listsBefore = await page.evaluate(() => (window as any).fixture.bindingListReads)
@@ -1626,6 +1657,7 @@ async function main() {
     console.log(
       "PASS: revoked-only group deletion, cancellation, state-change guard, no undo, persistence and retained task return without restoring the list entry"
     )
+    await page.locator('.bot-im-header [data-connection="revoked"]').waitFor()
     await verifyPrivateSidebar(page)
     assert.deepEqual(errors, [])
     console.log(

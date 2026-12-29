@@ -871,6 +871,11 @@ button + [data-project-chat-actions]:not(:empty)::before {
   font-size: 11px;
   line-height: 14px;
 }
+.bot-title-connection + .bot-title-connection {
+  padding-inline-start: 0;
+  border: 0;
+}
+.bot-title-connection > svg { display: none; }
 .bot-title-connection::before {
   content: "";
   width: 6px;
@@ -888,6 +893,7 @@ button + [data-project-chat-actions]:not(:empty)::before {
 @container bot-connected-header (width < 460px) {
   .bot-title-connection { padding-inline-start: 0; border: 0; }
   .bot-title-connection-label { display: none; }
+  .bot-title-connection > svg { display: block; }
 }
 @container bot-connected-header (width < 380px) {
   /* Reclaim the empty left column when centering would hide the Bot name. */
@@ -4908,6 +4914,16 @@ button.bot-inline-mention:focus-visible {
 }
 [data-bot-composer]:has(.bot-im-compose-actions) .bot-private-input .bot-group-editor {
   padding-left: 82px;
+}
+[data-bot-composer] [data-composer-actions] .bot-im-audience {
+  align-self: center;
+  max-width: 76px;
+}
+[data-bot-composer]:has([data-composer-actions] .bot-im-audience) :is(.bot-group-editor, .composer-textarea) {
+  padding-right: 128px;
+}
+[data-bot-composer]:has([data-composer-actions] .bot-im-audience ~ button ~ button) :is(.bot-group-editor, .composer-textarea) {
+  padding-right: 166px;
 }
 .bot-private-input .bot-group-editor[contenteditable="false"] {
   opacity: 0.7;

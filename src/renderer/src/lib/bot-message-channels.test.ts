@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { BotDefinition, BotSnapshot } from "../../../shared/bots/contracts"
 import type { BotImConversation } from "../../../shared/bots/im-channel"
 import type { BotProjectConfig } from "../../../shared/bots/work"
-import { botMessageChannels } from "./bot-message-channels"
+import { botMessageChannels, canRetryDmBinding } from "./bot-message-channels"
 
 const bot = { id: "bot", threadId: "main" } as BotDefinition
 const room = {
@@ -20,6 +20,19 @@ const project = { mainThreadId: projectRoom.threadId, projectId: "p", defaultBot
   { channelType: "group", state: "active", syncEnabled: true, bindingId: projectRoom.id, label: room.title, connected: true },
   { channelType: "dm", state: "active", syncEnabled: true, bindingId: "private", connected: true }
 ] } as BotProjectConfig
+
+it("重新打开私聊接入时丢弃与当前绑定冲突的重试，保留回执未知的原操作", () => {
+  const current = { id: "dm", botId: "other", version: 3 }
+  const confirmed = { bindingId: current.id, botId: current.botId, version: current.version }
+  expect(canRetryDmBinding(null, current)).toBe(false)
+  expect(canRetryDmBinding(undefined, current)).toBe(false)
+  expect(canRetryDmBinding(confirmed, current)).toBe(true)
+  expect(canRetryDmBinding(confirmed, { ...current, version: 4 })).toBe(false)
+  expect(canRetryDmBinding(confirmed, { ...current, id: "new" })).toBe(false)
+  expect(canRetryDmBinding(confirmed, { ...current, botId: "changed" })).toBe(false)
+  expect(canRetryDmBinding(confirmed, undefined)).toBe(true)
+  expect(canRetryDmBinding(null, undefined)).toBe(true)
+})
 
 describe("Bot 消息渠道", () => {
   it("主对话没有接群时隐藏发送范围，保留消息渠道摘要", () => {
@@ -63,7 +76,7 @@ describe("Bot 消息渠道", () => {
   })
   it("群接到主对话后排除私聊和其他群，切换期间不推断投递目标", () => {
     const shared = { ...bot, threadContext: { mode: "connect_current", threadId: bot.threadId, revision: 2 } } as BotDefinition
-    expect(botMessageChannels(shared, channels)).toMatchObject({ unavailable: true, label: "查看消息渠道" })
+    expect(botMessageChannels(shared, channels)).toMatchObject({ unavailable: true, label: "群连接不可用" })
     const current = { ...room, id: "main-group", contextMode: "connect_current", threadId: bot.threadId } as const
     const model = botMessageChannels(shared, { ...channels, imConversations: [current, room] })
     expect(model.summary).toBe("App · 招乎群 · 1 个独立招乎群")

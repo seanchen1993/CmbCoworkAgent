@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 import {
-  CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD,
   resolveChatMessageVirtualInitialLocation,
   shouldVirtualizeChatMessageList,
   type ChatMessageVirtualInitialLocation
@@ -10,7 +9,6 @@ import {
 
 describe("chat message virtual list initial location", () => {
   it("keeps a non-empty conversation on one virtual list across 99/100/101", () => {
-    expect(CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD).toBe(100)
     expect(shouldVirtualizeChatMessageList(0)).toBe(false)
     expect(shouldVirtualizeChatMessageList(1)).toBe(true)
     expect(shouldVirtualizeChatMessageList(99)).toBe(true)

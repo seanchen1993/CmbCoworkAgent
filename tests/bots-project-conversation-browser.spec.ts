@@ -48,7 +48,7 @@ const client={hostId:"local",im:{
 },subscribe:()=>()=>{},markRead:async()=>{},
   snapshot:async()=>({host:{id:"local"},revision:1,bots:[bot],activities:[],groups:[],tasks:[],schedules,
     imAttention:"dm",
-    imConversations:[{id:"bound",botId:bot.id,spaceProjectId:"C",threadId:"main-C",state:"active",publicationMode:"sync_conversation"}]}),
+    imConversations:[{id:"bound",botId:bot.id,spaceProjectId:"C",threadId:"main-C",state:"active",publicationMode:state.mode ?? "sync_conversation"}]}),
   board:{
     pendingQuestion:async id=>({kind:"question",workId:id,taskId:"task-"+id,workTitle:"项目提问",
       request:{requestId:"question-"+id,questions:[{question:"请选择格式"}]}}),
@@ -82,8 +82,12 @@ window.api={userDirectory:{search:async()=>({scope:"im-"+"a".repeat(64),
  const w=rows.find(w=>w.threadId===id)
  return {thread_id:id,metadata:{botId:bot.id,botHostId:"local",botWorkId:w.id,botSpaceId:w.spaceId,botAudienceKey:"space:"+w.spaceId}}
 }}}
-state.show=(id,hidden=false,projectMode=false)=>root.render(<BoardBotConversation client={client} destination={{kind:"project",projectId:id}}
-  projectActionsContainer={projectMode?null:undefined}
+const boardActions = document.createElement("div")
+boardActions.setAttribute("data-project-chat-actions", "")
+document.body.append(boardActions)
+state.show=(id,hidden=false,projectMode=false)=>root.render(<BoardBotConversation key={state.mode} embedded={projectMode}
+  client={client} destination={{kind:"project",projectId:id}}
+  projectActionsContainer={projectMode?boardActions:undefined} onEditProject={projectMode?()=>state.settings=id:undefined}
   projectName={id==="A"?"支付渠道优化":id+" 协作空间"+"的长名称".repeat(12)} hideProjectHeader={hidden} onRequestBindBot={()=>state.settings=id}
   onOpenWork={d=>state.opened.push(d)} />)
 state.showBadge=()=>root.render(<ProjectZhaohuBadge client={client} projectId="D" projectName="移动支付"/>)
@@ -150,6 +154,7 @@ state.show("A")
     await button("创建例行任务").waitFor()
     await button("预览任务：A 项目任务 0").waitFor()
     assert.equal(await page.locator('[data-thread="main-A"]').getAttribute("data-reach"), null)
+    assert.equal(await page.locator(".bot-title-connection").count(), 0)
     await page.getByText("A 每周自检").waitFor()
     assert.doesNotMatch(await page.locator(".bot-details").innerText(), /other 项目任务|B 每周自检|private 每周自检/)
     await page.waitForFunction(() => document.querySelector(".bot-details-content")?.getAnimations().length === 0)
@@ -240,6 +245,12 @@ state.show("A")
     assert.equal(await page.locator("[data-group=bound]").count(), 1)
     assert.equal(await page.locator("[data-group=bound]").getAttribute("data-reach"), "同步至支付协作群")
     assert.match(await button("消息渠道").innerText(), /App · 招乎私聊 · 招乎群/)
+    const header = page.locator(".bot-personal-header")
+    const title = header.locator(".bot-title-pill")
+    assert.deepEqual(await title.locator(".bot-title-connection").allTextContents(), ["私聊", "群聊"])
+    assert.equal(await header.getByRole("status").innerText(), "招乎私聊在线，招乎群聊在线")
+    assert(await title.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+    await header.screenshot({path: "/tmp/bots-project-header-channels.png", animations:"disabled"})
     await page.locator(".bot-details").screenshot({ path: "/tmp/bots-channel-detail.png", animations: "disabled" })
     await button("消息渠道").click()
     const menu = page.getByRole("dialog", {name:"消息渠道"})
@@ -311,12 +322,37 @@ state.show("A")
       .every(el => el.scrollWidth <= el.clientWidth + 1)), true)
     await button("管理记忆").press("Escape")
     await button("打开详情").waitFor()
+    await header.screenshot({path: "/tmp/bots-project-header-compact.png", animations:"disabled"})
+    assert(await title.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "打开详情")
     await button("打开详情").click()
     await button("消息渠道").waitFor()
     await page.evaluate(() => Reflect.get(window, "fixture").show("C", false, true))
-    await button("消息渠道").waitFor({ state: "detached" })
-    assert.equal(await page.locator("[data-group=bound]").getAttribute("data-reach"), null)
+    await header.waitFor({ state: "detached" })
+    await page.locator("[data-project-chat-actions]").getByRole("button", {name:"关闭详情"}).waitFor()
+    assert.equal(await page.locator(".bot-title-connection").count(), 0)
+    assert.equal(await page.locator("[data-group=bound]").getAttribute("data-reach"), "同步至支付协作群")
+    await button("消息渠道").click()
+    await menu.getByText("招乎群 · 同步工作交流", {exact:true}).waitFor()
+    await button("管理支付协作群").click()
+    await page.getByRole("menuitem", { name: "群同步方式" }).waitFor()
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("Escape")
+    await menu.waitFor({ state: "detached" })
+    for (const mode of ["key_updates", "manual"]) {
+      await page.evaluate(value => {
+        const f = Reflect.get(window, "fixture")
+        f.mode = value
+        f.show("C", false, true)
+      }, mode)
+      await page.locator('[data-group="bound"][data-reach="仅本人"]').waitFor({ state: "attached" })
+      assert.equal(await page.locator(".bot-title-connection").count(), 0)
+      await page.locator("[data-project-chat-actions]").getByRole("button", {name:"打开详情"}).click()
+      await button("消息渠道").click()
+      await menu.getByText(mode === "key_updates" ? "招乎群 · 关键更新" : "招乎群 · 手动汇报", { exact: true }).waitFor()
+      await page.keyboard.press("Escape")
+      await menu.waitFor({ state: "detached" })
+    }
     // The board toolbar can be used before the project chat was ever opened.
     await page.evaluate(() => Reflect.get(window, "fixture").showBadge())
     await button("接入招乎").click()

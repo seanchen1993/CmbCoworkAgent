@@ -27,6 +27,8 @@ interface GroupDraft {
   workReference?: BotWorkReference
   imReply?: BotImMessageReply
   imMembers?: ImMentionSelection
+  /** In-memory choice for a single project post. Retries already retain imIntent. */
+  projectPostVersion?: number
   text: string
   targets: string[] | null
   mentions: BotGroupMention[]
@@ -81,7 +83,7 @@ export const useBotGroupDrafts = create<{
   restore(key: string): void
   edit(
     key: string,
-    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo" | "imReply" | "imMembers">>
+    patch: Partial<Pick<GroupDraft, "workReference" | "text" | "targets" | "attachments" | "mentions" | "replyTo" | "imReply" | "imMembers" | "projectPostVersion">>
   ): void
   prune(hostId: string, groupIds: readonly string[]): void
 }>()((set) => ({
@@ -405,6 +407,7 @@ async function deliverGroupDraft(
           workReference: !error && current.revision === request.revision ? undefined : current.workReference,
           imReply: !error && current.revision === request.revision ? undefined : current.imReply,
           imMembers: !error && current.imMembers === draft.imMembers ? undefined : current.imMembers,
+          projectPostVersion: error ? current.projectPostVersion : undefined,
           text: !error && current.revision === request.revision ? "" : current.text,
           mentions: !error && current.revision === request.revision ? [] : current.mentions,
           replyTo: !error && current.revision === request.revision ? null : current.replyTo,

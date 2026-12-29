@@ -205,7 +205,6 @@ import type {
   UserInputResponse
 } from "@/types"
 import {
-  CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD,
   ChatMessageVirtualList,
   getChatHistoryAnchorTop,
   shouldVirtualizeChatMessageList,
@@ -1079,6 +1078,7 @@ export interface ManagedChatTurn {
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
   composerAction?: React.ReactNode
+  composerSendAction?: React.ReactNode
   workReference?: import("../../../../shared/bots/work-reference").BotWorkReference
   userOwnsComposer?: boolean
   controlColor?: string
@@ -11872,22 +11872,6 @@ export function ChatContainer({
         />
       )}
       {nuxDialog}
-      {renderedIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
-        <TooltipProvider delayDuration={180}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                role="img"
-                aria-label="虚拟列表已启用"
-                className="pointer-events-auto absolute right-4 top-4 z-20 block size-2.5 rounded-full bg-emerald-500 ring-2 ring-background shadow-[0_0_0_1px_rgb(16_185_129/0.3)]"
-              />
-            </TooltipTrigger>
-            <TooltipContent side="left" sideOffset={8}>
-              虚拟列表已启用
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-      )}
 
       <ChatScrollNavigator
         sideComposer={sideComposer}
@@ -13408,6 +13392,7 @@ export function ChatContainer({
                         </div>
                         <div className={cn("ml-auto flex items-center justify-end gap-1.5", sideComposer ? "min-w-0 max-w-[65%]" : "shrink-0")}>
                           {sideComposer && <ModelSwitcher threadId={threadId} triggerRef={modelTrigger} />}
+                          {!effectiveInputDisabled && managedTurn?.composerSendAction}
                           <BackgroundShellStopButton key={threadId} threadId={threadId} />
                           {isLoading || managedTurn?.stopLabel ? (
                             <>

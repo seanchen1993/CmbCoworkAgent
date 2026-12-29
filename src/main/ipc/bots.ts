@@ -596,6 +596,13 @@ export function registerBotHandlers(
       throw new BotError("INVALID_INPUT", "私聊接入目标选择无效")
     return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
       conversationId === undefined ? undefined : botIdentifier(conversationId), dmGroupTarget(dmGroup))
+      .catch((error: unknown) => {
+        // Electron drops custom properties on thrown errors. Only an explicit
+        // binding conflict invalidates the retry, never an unknown delivery result.
+        if (kind === "dm" && error instanceof BotError && error.code === "DM_BINDING_CHANGED")
+          return { kind: "dm_conflict", message: error.message }
+        throw error
+      })
   })
   ipcMain.handle("bots:im:remove", (event, hostId, botId, id) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))

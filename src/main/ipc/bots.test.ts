@@ -5,6 +5,7 @@ import { mkdtempSync, renameSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { IpcMain } from "electron"
+import { BotError } from "../../shared/bots/contracts"
 import { botContinuationMessageId } from "../bots/continuation"
 import { parseGroup, parseSendBotMessage } from "../../shared/bots/validation"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
@@ -217,6 +218,20 @@ it("allows directory search without a Bot socket, only from the current main doc
   await expect(call("userDirectory:search", "测试")).resolves.toMatchObject({ users: [] })
   expect(searchUsers).toHaveBeenCalledExactlyOnceWith("测试")
   expect(im.requireBotChannel).not.toHaveBeenCalled()
+})
+
+it("returns only definite DM binding conflicts as a reselect result across IPC", async () => {
+  const frame = {}
+  const create = vi.fn().mockRejectedValueOnce(new BotError("DM_BINDING_CHANGED", "changed"))
+    .mockRejectedValueOnce(new Error("timeout"))
+    .mockRejectedValueOnce(new BotError("CONFLICT", "other"))
+  const im = { setBotHostResolver: vi.fn(), requireBotChannel: vi.fn().mockReturnValue({ create }),
+    botChannelStatus: () => ({ connected: true, available: true }) }
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame }, im)
+  const bind = () => call("bots:im:create", "local", "bot", "dm", "attempt", null)
+  await expect(bind()).resolves.toEqual({ kind: "dm_conflict", message: "changed" })
+  await expect(bind()).rejects.toThrow("timeout")
+  await expect(bind()).rejects.toThrow("other")
 })
 
 it("does not reserve a group with members picked under a different login", () => {

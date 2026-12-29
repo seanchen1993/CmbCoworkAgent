@@ -1,3 +1,4 @@
+import { canRetryDmBinding } from "@/lib/bot-message-channels"
 import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
 import { ImMentionLabels } from "./ImMentionLabels"
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
@@ -105,6 +106,24 @@ function BindingSections({ bindings, partial, currentLabel = "当前接入", onC
   </>
 }
 
+interface BindingOperation {
+  operationId: string
+  selection?: BotGroupContextSelection
+  replace?: BotImReplacement | null
+  label?: string
+}
+
+function readOperation(key: string): BindingOperation | null {
+  const saved = localStorage.getItem(key)
+  if (!saved) return null
+  try {
+    return JSON.parse(saved)
+  } catch {
+    localStorage.removeItem(key)
+    return null
+  }
+}
+
 export interface SpaceImDialogTarget {
   projectId: string
   projectName: string
@@ -178,15 +197,10 @@ function ChannelSetup({
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.status>> | null>(null)
   const [targets, setTargets] = useState<BotImBinding[]>([])
   const [targetId, setTargetId] = useState("")
-  const [targetLoading, setTargetLoading] = useState(false)
+  const [loadedTargetsKey, setLoadedTargetsKey] = useState<string | null>(null)
   const targetGeneration = useRef(0)
   const [targetError, setTargetError] = useState<string | null>(null)
-  const [retryOperation, setRetryOperation] = useState<{
-    operationId: string
-    replace?: BotImReplacement | null
-    selection?: BotGroupContextSelection
-    label?: string
-  } | null>(null)
+  const [retryOperation, setRetryOperation] = useState<BindingOperation | null>(null)
   const [switchNotice, setSwitchNotice] = useState<string | null>(null)
   const [bindings, setBindings] = useState<BotImBinding[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
@@ -420,17 +434,18 @@ function ChannelSetup({
     bot, works: client.works, groupStart, createKey: draftKey, enabled: !spaceGroup && kind === "group",
     reconnecting: !!groupId, retrying: !!retryOperation, retrySelection: retryOperation?.selection
   })
+  const targetLoading = !!api.replacementTargets && !creating && !groupId && !spaceGroup &&
+    !!status?.available && loadedTargetsKey !== createKey
   const target = targets.find((binding) => binding.kind === kind && binding.id === targetId)
   const loadTargets = useCallback(async () => {
     const generation = ++targetGeneration.current
+    setLoadedTargetsKey(null)
     if (creating || groupId || spaceGroup || !status?.available || !api.replacementTargets) {
       setTargets([])
       setTargetId("")
       setTargetError(null)
-      setTargetLoading(false)
       return
     }
-    setTargetLoading(true)
     setTargetError(null)
     try {
       const values = await api.replacementTargets(kind)
@@ -440,6 +455,13 @@ function ChannelSetup({
         setTargetId("")
         setTargetError("检测到多个私聊绑定，请刷新并核对当前接入。")
         return
+      }
+      if (kind === "dm" && values.length === 1) {
+        const saved = readOperation(createKey)
+        if (saved && !canRetryDmBinding(saved.replace, values[0])) {
+          localStorage.removeItem(createKey)
+          setRetryOperation(null)
+        }
       }
       setTargets(values)
       setTargetId((id) =>
@@ -453,31 +475,26 @@ function ChannelSetup({
       if (live.current && generation === targetGeneration.current)
         setTargetError(botErrorMessage(cause))
     } finally {
-      if (live.current && generation === targetGeneration.current) setTargetLoading(false)
+      if (live.current && generation === targetGeneration.current) setLoadedTargetsKey(createKey)
     }
-  }, [api, groupId, kind, spaceGroup, status?.available, status?.scope, creating])
+  }, [api, groupId, kind, spaceGroup, status?.available, createKey, creating])
   useEffect(() => {
     setTargets([])
     setTargetId("")
     setSwitchNotice(null)
     setRetryOperation(null)
-    const saved = localStorage.getItem(createKey)
-    if (saved) {
-      try {
-        const operation = JSON.parse(saved) as NonNullable<typeof retryOperation>
-        if (operation.selection?.mode === "reuse_bot_thread" || (sourceBindingId &&
-          (operation.selection?.mode !== "reconnect" || operation.selection.previousBindingId !== sourceBindingId || operation.replace))) {
-          localStorage.removeItem(createKey)
-        } else {
-          setRetryOperation(operation)
-          setGroupStart(groupStartDraft(operation.selection))
-        }
-      } catch {
+    const operation = readOperation(createKey)
+    if (operation) {
+      if (operation.selection?.mode === "reuse_bot_thread" || (sourceBindingId &&
+        (operation.selection?.mode !== "reconnect" || operation.selection.previousBindingId !== sourceBindingId || operation.replace))) {
         localStorage.removeItem(createKey)
+      } else {
+        setRetryOperation(operation)
+        setGroupStart(groupStartDraft(operation.selection))
       }
     }
   }, [createKey, sourceBindingId])
-  useEffect(() => { void loadTargets() }, [loadTargets, createKey])
+  useEffect(() => { void loadTargets() }, [loadTargets])
   async function copyInstruction(binding: BotImBinding) {
     if (binding.state !== "pending" || binding.localError || !binding.instruction) return
     const request = { id: binding.id, version: binding.version, state: "copying" as const }
@@ -527,6 +544,14 @@ function ChannelSetup({
       if (operation.selection) setGroupStart(groupStartDraft(operation.selection))
       const binding = await api.create(bot.id, operationKind, operation.operationId,
         operationKind === "dm" ? operation.replace ?? null : operation.replace, operation.selection, groupId, dmGroup)
+      if (binding.kind === "dm_conflict") {
+        if (readOperation(operationKey)?.operationId === operation.operationId) localStorage.removeItem(operationKey)
+        if (!live.current || (status?.scope && connectionScope.current !== status.scope)) return
+        setRetryOperation(null)
+        setSwitchNotice(api.replacementTargets ? null : binding.message)
+        await loadTargets()
+        return
+      }
       if (status?.scope && connectionScope.current !== status.scope) return
       if (groupKey) localStorage.setItem(groupKey + ":receipt", binding.id)
       localStorage.removeItem(operationKey)

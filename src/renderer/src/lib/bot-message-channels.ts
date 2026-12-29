@@ -1,8 +1,18 @@
 import type { BotDefinition, BotSnapshot } from "../../../shared/bots/contracts"
-import type { BotImConversation } from "../../../shared/bots/im-channel"
+import type { BotImBinding, BotImConversation, BotImReplacement } from "../../../shared/bots/im-channel"
 import type { BotProjectConfig } from "../../../shared/bots/work"
 import { botChannelPolicy, type BotChannelKind } from "../../../shared/bots/channel-policy"
 import { noGroupPostLabel, publicationModeLabels } from "./bot-group-publication"
+
+/** A successful revoke can leave no live DM after an interrupted switch.
+ * A different live grant always needs fresh consent, even on dialog reopen. */
+export function canRetryDmBinding(
+  previous: BotImReplacement | null | undefined,
+  current?: Pick<BotImBinding, "id" | "botId" | "version">
+) {
+  return !current || (previous?.bindingId === current.id &&
+    previous.botId === current.botId && previous.version === current.version)
+}
 
 export interface MessageChannel {
   kind: BotChannelKind
@@ -15,7 +25,7 @@ export interface MessageChannel {
 }
 
 export type BotMessageChannels = ReturnType<typeof botMessageChannels>
-export type BotChannelHint = { label: string; compact?: string; onOpen(): void }
+export type BotChannelHint = { label: string; compact?: string }
 
 /** Display the same accepted bindings and publication policies used by the composer.
  * A Bot can serve many separate chats. Only the current thread can mirror this input. */
@@ -58,7 +68,7 @@ export function botMessageChannels(
   const toDm = !!dm
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
   // A DM or a separate group belongs in the channel list, not the send controls.
-  const label = unavailable ? "查看消息渠道"
+  const label = unavailable ? "群连接不可用"
     : !group ? undefined : toGroup ? "同步至" + group.name : noGroupPostLabel
   const compact = !unavailable && toGroup ? "同步至招乎群" : undefined
   return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable,

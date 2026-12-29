@@ -5993,7 +5993,17 @@ it("never replaces an unexpected DM route and returns a live receipt after an un
   f.remote.set(pending.id, { ...pending, instruction: undefined, state: "active", conversationKey: "same-owner" })
   const retry = await f.service.create(f.bot.id, "dm", "fresh-dm", null)
   expect(retry).toMatchObject({ id: pending.id, state: "active" })
-  await expect(f.service.create(next.id, "dm", "changed-dm", null)).rejects.toThrow("私聊已接入其他 Bot")
+  for (const [project, group] of [
+    [undefined, undefined],
+    [{ mode: "space_connect", projectId: "alpha", spaceId: "space" }, undefined],
+    [undefined, { id: "dedicated", version: 1 }]
+  ] as const) {
+    await expect(f.service.create(next.id, "dm", "changed-dm", null, project, undefined, group))
+      .rejects.toMatchObject({ code: "DM_BINDING_CHANGED" })
+  }
+  await expect(f.service.create(next.id, "dm", "stale-dm", {
+    botId: f.bot.id, bindingId: pending.id, version: pending.version + 1
+  })).rejects.toMatchObject({ code: "DM_BINDING_CHANGED" })
   expect(f.remote.size).toBe(1)
   expect(f.remote.get(pending.id)?.state).toBe("active")
   expect(f.client.botBindingCommand.mock.calls.filter(([c]) => c.action === "revoke")).toHaveLength(0)

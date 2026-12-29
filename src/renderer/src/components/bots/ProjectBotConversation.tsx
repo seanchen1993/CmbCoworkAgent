@@ -48,10 +48,9 @@ export function ProjectBotConversation({
   onBound(): void
 }) {
   const { threadId, spaceId, projectId } = project
-  // The embedded project view keeps its existing toolbar, composer and binding flow.
   const routes = botMessageChannels(bot, snapshot, config)
-  const channels = projectActionsContainer === undefined && !onSettings && client.im && client.projectConfig
-    ? routes : undefined
+  // Both surfaces manage the same conversation. The board owns only the top bar.
+  const channels = client.im && client.projectConfig ? routes : undefined
   const [panel, setPanel] = useState<"overview" | { kind: "dm" | "group"; replaceBindingId?: string }>()
   const openChannels = () => setPanel("overview")
   const group = routes.toGroup ? routes.group : undefined
@@ -167,10 +166,10 @@ export function ProjectBotConversation({
         style={{ "--bot-detail-width": `${clampBotPanelWidth("detail", view.detailWidth)}px`,
           ...(view.accentMode === "bot" ? botChatAccent(bot.color) : {}) } as CSSProperties}>
         <div className="bots-conversation" inert={narrow && open} data-bot-floating-chat={!group || undefined}>
-          <BotConversationHeader bot={bot} hostId={client.hostId} open={open} triggerRef={trigger}
+          <BotConversationHeader bot={bot} hostId={client.hostId} open={open} triggerRef={trigger} channels={channels}
             actionsContainer={projectActionsContainer} projectTitle={title} onToggle={() => setOpen(!open)} />
           <BotConversation bot={bot} projectConversation={project} client={client}
-            channelHint={channels?.label ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
+            channelHint={channels?.label ? { label: channels.label, compact: channels.compact } : undefined}
             workRevision={snapshot.revision} bots={snapshot.bots} groups={snapshot.groups}
             imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
             projectGroup={projectGroup} projectGroupBound={!!group} tasks={mainTasks} schedules={schedules}

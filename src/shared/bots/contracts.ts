@@ -964,6 +964,7 @@ export interface BotClient {
 
 export type BotErrorCode =
   | "INVALID_INPUT"
+  | "DM_BINDING_CHANGED"
   | "NOT_FOUND"
   | "CONFLICT"
   | "UNSUPPORTED_HOST"

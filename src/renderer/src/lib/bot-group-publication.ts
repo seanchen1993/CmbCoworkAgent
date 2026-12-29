@@ -30,8 +30,8 @@ export function groupPublicationOptions(group: BotImConversation): ReadonlyArray
   ]
 }
 
-export function configurablePublicationMode(group: BotImConversation, canSave: boolean) {
-  if (!canSave || group.state !== "active" || group.spaceProjectId || group.contextMode === "reuse_bot_thread")
+export function configurablePublicationMode(group: BotImConversation, canSave: boolean, inProjectConversation = false) {
+  if (!canSave || group.state !== "active" || (group.spaceProjectId && !inProjectConversation) || group.contextMode === "reuse_bot_thread")
     return undefined
   return group.publicationMode ?? "key_updates"
 }
