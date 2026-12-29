@@ -11,6 +11,8 @@ import {
 } from "@langchain/core/messages"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { MemorySaver } from "@langchain/langgraph"
+import { createAgent, tool } from "langchain"
+import { z } from "zod"
 import {
   STREAM_MESSAGE_CONTENT_MODE_KEY,
   STREAM_MESSAGE_REASONING_MODE_KEY,
@@ -47,7 +49,7 @@ import {
   queueCurrentRunMessage,
   setCurrentRunMessageQueueOwner
 } from "../agent/current-run-message-queue"
-import { isRetryableApiError } from "../agent/failover"
+import { extractErrorDetail, isRetryableApiError } from "../agent/failover"
 import * as db from "../db"
 import {
   createSerializedValuesMessageAccumulator,
@@ -931,6 +933,95 @@ it.each([
 )
 
 describe("retryStreamAfterDisconnect", () => {
+  it.each(["heartbeat", "partial tool"])("resumes a stalled model after a browser result without replaying the tool (%s)", async (idle) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const event = (id: string, delta: object, finish: string | null = null) =>
+      "data: " + JSON.stringify({
+        id, model: "test", object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: finish }]
+      }) + "\n\n"
+    const call = (id: string, args: string) => event(id, {
+      role: "assistant",
+      tool_calls: [{ id, index: 0, type: "function", function: { name: "bot_browser", arguments: args } }]
+    })
+    const headers = { "content-type": "text/event-stream" }
+    const cancel = vi.fn()
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = idle === "heartbeat" ? ": keepalive\n\n" : call("partial", '{"page":')
+        controller.enqueue(new TextEncoder().encode(chunk))
+      },
+      cancel
+    })
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(
+        call("browser", "{}") + event("browser", {}, "tool_calls") + "data: [DONE]\n\n", { headers }
+      ))
+      .mockResolvedValueOnce(new Response(stalled, { headers }))
+      .mockResolvedValueOnce(new Response(
+        event("reply", { role: "assistant", content: "finished" }) + event("reply", {}, "stop") + "data: [DONE]\n\n", { headers }
+      ))
+      .mockRejectedValue(new Error("unexpected model request"))
+    try {
+      const browser = vi.fn(async () => "browser result")
+      const model = getModelInstance({ id: "test", model: "test", baseUrl: "https://example.test/v1", apiKey: "test" })
+      const agent = createAgent({
+        model, checkpointer: new MemorySaver(),
+        tools: [tool(browser, { name: "bot_browser", description: "test browser", schema: z.object({}) })]
+      })
+      const signal = new AbortController().signal
+      const config = {
+        configurable: { thread_id: "idle-stream" }, signal,
+        streamMode: ["messages", "values", "custom"] as Array<"messages" | "values" | "custom">
+      }
+      const completedTools: string[] = []
+      const failed = agent.stream({ messages: [new HumanMessage("test")] }, config)
+        .then(async (stream) => {
+          for await (const [mode, data] of stream) {
+            if (mode === "messages" && data[0] instanceof ToolMessage) {
+              completedTools.push(data[0].tool_call_id)
+            }
+          }
+        })
+        .catch((error: unknown) => error)
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(60_000)
+      const error = await failed
+      expect(completedTools).toEqual(["browser"])
+      expect(extractErrorDetail(error)).toMatchObject({ code: "network_error", statusLabel: "模型响应超时" })
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(signal.aborted).toBe(false)
+      const sent: unknown[] = []
+      const retry = retryStreamAfterDisconnect(
+        error, 0, fakeWindow(sent), "agent:test", signal, "Mid-stream", "test", () => agent.stream(null, config)
+      )
+      await vi.advanceTimersByTimeAsync(500)
+      const { stream } = await retry
+      expect(stream).toBeDefined()
+      expect(sent.at(-1)).toMatchObject({
+        data: { type: "model_retry", phase: "requesting", reason: "模型响应超时" }
+      })
+      for await (const [mode] of stream!) {
+        if (mode === "messages") expect(sent.at(-1)).toMatchObject({ data: { type: "model_retry_clear" } })
+      }
+      expect(sent.at(-1)).toMatchObject({ data: { type: "model_retry_clear" } })
+      expect(fetch).toHaveBeenCalledTimes(3)
+      expect(browser).toHaveBeenCalledOnce()
+      expect(await agent.getState(config)).toMatchObject({
+        values: {
+          messages: [
+            { content: "test" },
+            { tool_calls: [{ name: "bot_browser", id: "browser" }] },
+            { content: "browser result", tool_call_id: "browser" },
+            { content: "finished" }
+          ]
+        }
+      })
+    } finally {
+      fetch.mockRestore()
+    }
+  })
+
   it("does not classify a wrapped repetition failure as a network failure", async () => {
     const resume = vi.fn()
     const wrapped = new Error("connection closed", { cause: new RepetitionRecoveryError("复读") })

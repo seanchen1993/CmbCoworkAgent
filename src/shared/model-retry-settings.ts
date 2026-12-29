@@ -8,6 +8,7 @@ export const MODEL_RETRY_FIXED_DELAY_MS = 60_000
 // leave the retry deadline in charge even at the largest supported duration.
 export const MODEL_RETRY_SDK_TIMEOUT_MS = 2_147_483_647
 export const MODEL_ATTEMPT_TIMEOUT_MS = 60_000
+export const MODEL_STREAM_IDLE_TIMEOUT_MS = 60_000
 export const MAX_MODEL_RETRY_TIMEOUT_MINUTES = Math.floor(
   (MODEL_RETRY_SDK_TIMEOUT_MS - MODEL_ATTEMPT_TIMEOUT_MS) / 60_000
 )

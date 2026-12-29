@@ -366,6 +366,7 @@ import {
   isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
+  isModelStreamIdleTimeout,
   isResumableStreamFailure,
   extractErrorDetail,
   getStatusInfo,
@@ -5983,6 +5984,24 @@ interface StreamDisconnectRetryResult<T> {
   stream?: AsyncIterable<T>
 }
 
+// Opening a graph stream only creates the iterator. It can replay checkpoint
+// values and then wait for the model, so keep the timeout notice until a
+// message arrives or the resumed stream ends.
+async function* clearRetryOnMessage<T>(stream: AsyncIterable<T>, clear: () => void): AsyncIterable<T> {
+  let pending = true
+  try {
+    for await (const frame of stream) {
+      if (pending && Array.isArray(frame) && frame[0] === "messages") {
+        pending = false
+        clear()
+      }
+      yield frame
+    }
+  } finally {
+    if (pending) clear()
+  }
+}
+
 export async function retryStreamAfterDisconnect<T>(
   error: unknown,
   retries: number,
@@ -6001,13 +6020,15 @@ export async function retryStreamAfterDisconnect<T>(
   while (isResumableStreamFailure(retryError) && nextRetries < STREAM_DISCONNECT_MAX_RETRIES) {
     if (abortSignal.aborted || !isActive()) throw retryError
 
-    const emptyResponse = isEmptyModelResponseError(retryError)
+    const idleTimeout = isModelStreamIdleTimeout(retryError)
+    const reason = idleTimeout
+      ? "模型响应超时"
+      : isEmptyModelResponseError(retryError) ? "模型返回空响应" : "流连接中断"
     nextRetries += 1
     const delayMs = streamDisconnectRetryDelay(nextRetries)
     console.warn(
-      `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${emptyResponse ? "returned an empty response" : "stream disconnected"}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
+      `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${reason}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
     )
-    const reason = emptyResponse ? "模型返回空响应" : "流连接中断"
     notifyStreamDisconnectRetry(window, channel, nextRetries, reason, delayMs)
     await new Promise((resolve) => setTimeout(resolve, delayMs))
     if (abortSignal.aborted || !isActive()) throw retryError
@@ -6016,6 +6037,12 @@ export async function retryStreamAfterDisconnect<T>(
       notifyStreamDisconnectRetry(window, channel, nextRetries, reason, 0)
       const stream = await resume()
       if (abortSignal.aborted || !isActive()) throw retryError
+      if (idleTimeout) {
+        const resumed = clearRetryOnMessage(stream, () => {
+          if (isActive() && !abortSignal.aborted) clearStreamDisconnectRetry(window, channel)
+        })
+        return { error: retryError, retries: nextRetries, stream: resumed }
+      }
       clearStreamDisconnectRetry(window, channel)
       return { error: retryError, retries: nextRetries, stream }
     } catch (retryErr) {
