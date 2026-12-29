@@ -4171,6 +4171,11 @@ export class ElectronIPCTransport implements UseStreamTransport {
             reasoning,
             reasoningWireMode
           )
+          const reasoningOnlySnapshot =
+            contentDelta === undefined &&
+            contentSnapshotUpdate?.kind !== "replace" &&
+            reasoningUpdate !== undefined &&
+            (this.mainAssistantTextByMessageId.get(msgId) ?? "") !== ""
 
           if (
             contentDelta !== undefined ||
@@ -4195,6 +4200,18 @@ export class ElectronIPCTransport implements UseStreamTransport {
                 this.createCoordinatorAssistantSnapshotEvent({
                   id: msgId,
                   content: contentSnapshotUpdate.content,
+                  reasoning: reasoningUpdate,
+                  toolCalls: visibleToolCalls
+                })
+              )
+            } else if (reasoningOnlySnapshot) {
+              // A reasoning-only snapshot must not emit an empty messages frame.
+              // The SDK would replace the existing body before the custom snapshot
+              // could restore it. Apply both fields through the tuple-aware snapshot
+              // path so the prior body remains intact.
+              events.push(
+                this.createCoordinatorAssistantSnapshotEvent({
+                  id: msgId,
                   reasoning: reasoningUpdate,
                   toolCalls: visibleToolCalls
                 })

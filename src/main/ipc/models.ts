@@ -7273,7 +7273,14 @@ export function registerModelHandlers(
         if (knowledgeBaseId !== undefined) {
           await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
         }
-        const currentBranch = await readCurrentBranch(worktreePath, true)
+        let currentBranch: string | null
+        try {
+          currentBranch = await readCurrentBranch(worktreePath, true)
+        } catch {
+          const detail = "无法确定当前 Git 分支"
+          steps.push({ step: "final", status: "failed", detail })
+          return { success: false, kind: "failed", error: detail, steps }
+        }
         if (knowledgeBaseId !== undefined && !currentBranch) {
           return { success: false, error: "沉淀工作区未检出分支，无法推送", steps }
         }
@@ -7482,6 +7489,7 @@ export function registerModelHandlers(
         steps.push({ step: "final", status: "failed", detail: detail || "流程异常中断" })
         return {
           success: false,
+          kind: "failed",
           error: detail || (e instanceof Error ? e.message : "推送失败"),
           steps
         }
@@ -7519,7 +7527,8 @@ export function registerModelHandlers(
 
         const pullOne = async (
           worktreePath: string,
-          label: string
+          label: string,
+          exposeBranchReadError = false
         ): Promise<{ success: boolean; detail: string }> => {
           let releaseWrite: () => void
           try {
@@ -7528,7 +7537,15 @@ export function registerModelHandlers(
             return { success: false, detail: `${label}: ${getExecErrorText(error) || "无法读取 Git 工作树"}` }
           }
           try {
-            const currentBranch = await readCurrentBranch(worktreePath, true)
+            let currentBranch: string | null
+            try {
+              currentBranch = await readCurrentBranch(worktreePath, true)
+            } catch (error) {
+              const detail = exposeBranchReadError
+                ? getExecErrorText(error) || "无法确定当前 Git 分支"
+                : "无法确定当前 Git 分支"
+              return { success: false, detail: `${label}: ${detail}` }
+            }
             if (authorized && (!currentBranch || authorized.branchRef !== `refs/heads/${currentBranch}`)) {
               throw new Error("请选择本地分支后再拉取")
             }
@@ -7573,7 +7590,7 @@ export function registerModelHandlers(
           if (repos.length > 1) {
             const results: Array<{ success: boolean; detail: string }> = []
             for (const repo of repos) {
-              results.push(await pullOne(repo.repoPath, repo.displayPath))
+              results.push(await pullOne(repo.repoPath, repo.displayPath, true))
             }
             // One pull action may touch many nested repositories. Publish one
             // conservative workspace rescan after the whole batch, not one per
@@ -7599,7 +7616,7 @@ export function registerModelHandlers(
           return { success: false, error: target.error }
         }
         const result = await pullOne(target.worktreePath, path.basename(target.worktreePath))
-        if (!result.success) return { success: false, error: result.detail }
+        if (!result.success) return { success: false, kind: "failed", error: result.detail }
         notifyWorkspaceFilesChanged(threadId, target.worktreePath, authorized ? "meta" : "file")
         if (
           context.workspacePath &&
