@@ -4,6 +4,23 @@ import { BOT_CONTINUATION_KIND } from "../../shared/bots/turn-feedback"
 import { isBotCoordinationTool } from "./bot-tool-admission"
 import { acceptedBotDispatch } from "./bot-dispatch-feedback"
 
+/** A queued peer can take over work without being an independent-work UI acknowledgement. */
+function acceptedPeerDispatch(name: string, args: unknown, result: unknown): boolean {
+  if (name !== "bot_delegate" || !ToolMessage.isInstance(result) || result.status === "error" ||
+      result.name !== name || !result.tool_call_id || typeof result.content !== "string") return false
+  const recipient = (args as { botId?: unknown } | null)?.botId
+  if (typeof recipient !== "string" || !recipient.trim()) return false
+  try {
+    const receipt = JSON.parse(result.content)
+    return !receipt?.feedbackId && typeof receipt?.taskId === "string" && !!receipt.taskId &&
+      typeof receipt.botId === "string" && !!receipt.botId &&
+      (receipt.botId === recipient || receipt.botName === recipient.trim()) &&
+      ["queued", "running", "waiting_user", "completed"].includes(receipt.state)
+  } catch {
+    return false
+  }
+}
+
 /** Per physical main-chat turn. Never inherited by a worker or persisted as a user preference. */
 export interface ForegroundWorkBudget {
   beforeTool(name: string, args: unknown): string | undefined
@@ -20,12 +37,17 @@ export function createForegroundWorkBudget(options: {
   now?: () => number
   maxOperations?: number
   maxDurationMs?: number
+  collaboration?: boolean
+  allowPeerDispatch?: boolean
 }): ForegroundWorkBudget {
   const now = options.now ?? Date.now
   let started: number | undefined
   let operations = 0
   let handoffRequired = false
   let handedOff = false
+  const notice = options.collaboration
+    ? "This tool has NOT run. Move the remaining assignment to bot_work_create now with title and goal only. Include verified findings and completed actions. Do not repeat them, poll, or post a waiting message."
+    : NOTICE
   return {
     beforeTool(name, args) {
       if (
@@ -45,16 +67,17 @@ export function createForegroundWorkBudget(options: {
       if (handoffRequired || exhausted) {
         if (!handoffRequired) handedOff = false
         handoffRequired = true
-        return NOTICE
+        return notice
       }
       started ??= now()
       operations++
       return undefined
     },
     afterTool(name, result, args) {
-      if (handoffRequired && acceptedBotDispatch(name, args, result)) handedOff = true
+      if (handoffRequired && (acceptedBotDispatch(name, args, result) ||
+        (options.allowPeerDispatch && acceptedPeerDispatch(name, args, result)))) handedOff = true
     },
-    checkFinal: () => (handoffRequired && !handedOff ? NOTICE : undefined),
+    checkFinal: () => (handoffRequired && !handedOff ? notice : undefined),
     yieldCommand: options.yieldCommand
   }
 }

@@ -14,6 +14,7 @@ import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryS
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { dispatchedWorkDelivery, mergeWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
 import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
+import { collaborationTurn, type CollaborationExecution } from "./collaboration-turn"
 import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, canReactToBotWork, isLocalBotWork, botWorkInputBlockedReason, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import type {
   BotBoardActor, BotBoardTimeline, BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
@@ -223,6 +224,7 @@ import {
 import {
   BotError,
   botTaskGroupId,
+  botGroupTaskThread,
   botTaskWorkFamily,
   botTaskStateLabel,
   usesBotAttachmentLayout,
@@ -8256,8 +8258,8 @@ export class BotStore {
         : this.getBot(botId).threadId
     return this.rows(
       `SELECT * FROM bot_tasks WHERE bot_id=? AND state IN ('queued','running','waiting_user')
-       AND thread_id=?`,
-      [botId, threadId]
+       AND ${groupId ? "json_extract(origin_json,'$.groupId')=?" : "thread_id=?"}`,
+      [botId, groupId ?? threadId]
     ).map((row) => this.task(row))
   }
 
@@ -8750,7 +8752,7 @@ export class BotStore {
       botTaskGroupId(task) !== groupId ||
       (task.origin.fromBotId === botId
         ? (task.origin.returnWorkId ?? null) !== (workId ?? null) || row.project_thread !== (projectMainThreadId ?? "")
-        : task.threadId !== scope.threadId)
+        : task.threadId !== scope.threadId && task.origin.collaborationExecution?.parentThreadId !== scope.threadId)
     )
       throw new BotError("NOT_FOUND", "当前会话没有这条协作记录")
     if (groupId) {
@@ -8965,7 +8967,8 @@ export class BotStore {
          AND max(bot_id,json_extract(origin_json,'$.fromBotId'))=?
          AND COALESCE(json_extract(origin_json,'$.groupId'),'')=?
          AND ((json_extract(origin_json,'$.fromBotId')=? AND COALESCE(json_extract(origin_json,'$.returnWorkId'),'')=?
-               AND ${EXCHANGE_PROJECT_THREAD}=?) OR (bot_id=? AND thread_id=?))
+               AND ${EXCHANGE_PROJECT_THREAD}=?) OR (bot_id=? AND
+                 (thread_id=? OR json_extract(origin_json,'$.collaborationExecution.parentThreadId')=?)))
          ${cursor ? "AND (created_at,id)<(?,?)" : ""}
        ORDER BY created_at DESC,id DESC LIMIT 31`,
       [
@@ -8976,6 +8979,7 @@ export class BotStore {
         workId ?? "",
         projectMainThreadId ?? "",
         botId,
+        scope.threadId,
         scope.threadId,
         ...(cursor ? [cursor.createdAt, cursor.taskId] : [])
       ]
@@ -9455,11 +9459,13 @@ export class BotStore {
       AND (json_extract(t.origin_json,'$.rootWorkId') IS NULL OR EXISTS(SELECT 1 FROM bot_work_items root JOIN bots owner ON owner.id=root.bot_id WHERE root.id=json_extract(t.origin_json,'$.rootWorkId') AND root.state='active' AND owner.archived=0 AND owner.deleting=0))
       ${allowWork ? "" : "AND t.work_id IS NULL AND json_extract(t.origin_json,'$.rootWorkId') IS NULL"}
       AND NOT EXISTS (SELECT 1 FROM bot_tasks a WHERE a.thread_id=t.thread_id AND a.state IN ('running','waiting_user') ${independentPublication ? `AND ${lane("a")}=${lane("t")}` : ""} AND NOT (a.injected_into IS NOT NULL AND a.injected_into=t.id AND json_extract(a.origin_json,'$.feedbackForTaskId') IS NOT NULL))
-      AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion') AND EXISTS (
+      AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion')
+        AND json_extract(t.origin_json,'$.collaborationExecution') IS NULL AND EXISTS (
         SELECT 1 FROM bot_tasks turn INDEXED BY bot_tasks_queue JOIN bots member ON member.id=turn.bot_id
         WHERE turn.state IN ('queued','running') AND turn.injected_into IS NULL
         AND json_extract(turn.origin_json,'$.groupId')=json_extract(t.origin_json,'$.groupId')
         AND json_extract(turn.origin_json,'$.kind') IN ('group','discussion')
+        AND json_extract(turn.origin_json,'$.collaborationExecution') IS NULL
         AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion')
           AND json_extract(turn.origin_json,'$.kind')='group'
           AND member.archived=0 AND member.deleting=0
@@ -9483,6 +9489,7 @@ export class BotStore {
           AND c.continuation_result_json IS NOT NULL AND c.state!='accepted'
           AND c.continuation_consumed=0)))
       AND NOT (json_extract(t.origin_json,'$.kind')='discussion'
+        AND json_extract(t.origin_json,'$.collaborationExecution') IS NULL
         AND EXISTS (SELECT 1 FROM bot_group_messages m WHERE m.id=json_extract(t.origin_json,'$.messageId')
           AND m.group_id=json_extract(t.origin_json,'$.groupId') AND m.author_bot_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM bot_group_discussions d WHERE d.group_id=json_extract(t.origin_json,'$.groupId')
@@ -9496,7 +9503,7 @@ export class BotStore {
     // addressed discussion may also run beside them; later room requests still wait.
     // A waiting member keeps its Bot/thread protected. Peer jobs, replies and
     // detached commands retain their own lifecycle.
-    if (task.origin.kind !== "group") return task
+    if (task.origin.kind !== "group" || task.origin.collaborationExecution) return task
     const anchor = this.rows("SELECT ordinal FROM bot_group_messages WHERE id=? AND group_id=?", [
       task.origin.messageId,
       task.origin.groupId
@@ -9560,7 +9567,7 @@ export class BotStore {
       }
       const now = this.now()
       if (state === "running" && current.state === "queued" && current.workId && !current.injectedInto &&
-          (current.origin.kind === "work" || current.origin.kind === "user" ||
+          (current.origin.kind === "work" || current.origin.kind === "user" || current.origin.collaborationExecution ||
             (current.origin.kind === "schedule" && !current.origin.observation && !current.origin.fixedReminder))) {
         this.db.run("UPDATE bot_work_items SET last_run_at=? WHERE id=? AND bot_id=? AND thread_id=?",
           [now, current.workId, current.botId, current.threadId])
@@ -9618,6 +9625,68 @@ export class BotStore {
         this.noteWorkActivity(workId, "工作正在等待你处理", true, current.mockSource)
       this.changed()
       return this.getTask(id)
+    })
+  }
+
+  /** Transfer the same inbox row at the run boundary. Never send a completion to the caller here. */
+  promoteCollaboration(taskId: string, request: CollaborationExecution): BotTask {
+    return this.transaction(() => {
+      const task = this.getTask(taskId)
+      const bot = this.getBot(task.botId)
+      const room = botTaskGroupId(task)
+      if (task.state !== "running" || task.injectedInto || collaborationTurn(task) !== "assignment" ||
+          task.threadId !== request.parentThreadId || bot.archived || bot.deleting || this.taskRootCancelled(task) ||
+          !request.title.trim() || request.title.length > 120 || !request.goal.trim() || request.goal.length > 4000)
+        throw new BotError("CONFLICT", "原协作请求已变化，未转入独立执行。")
+      const origin = task.origin
+      if (origin.kind === "bot") {
+        const root = this.getTask(origin.rootTaskId)
+        const sender = this.getBot(origin.fromBotId)
+        if (sender.archived || sender.deleting || sender.hostId !== bot.hostId ||
+            root.mockSource || root.spaceId || root.workId || root.origin.appGroupBindingId ||
+            botTaskGroupId(root) !== room || (!room && root.origin.kind !== "user"))
+          throw new BotError("CONFLICT", "本次协作无法确认原用户交办，未创建独立任务。")
+      }
+      let work: BotWorkItem | undefined
+      if (room) {
+        const group = this.getGroup(room)
+        if (group.deleting || task.threadId !== botGroupTaskThread(task) || !group.memberIds.includes(bot.id) ||
+            (origin.kind === "bot" && !group.memberIds.includes(origin.fromBotId)))
+          throw new BotError("CONFLICT", "群成员或原会话已改变，未转入独立执行。")
+      } else {
+        if (origin.kind !== "bot" || bot.threadId !== task.threadId || bot.threadContext?.groupScopeId)
+          throw new BotError("CONFLICT", "原私聊会话已变化，未创建独立任务。")
+        const id = randomUUID()
+        this.insertWorkItem(id, bot.id, task.threadId, request.title, request.goal, undefined, undefined,
+          { syncToGroup: false, imOwnerBinding: "" })
+        work = this.getWork(bot.id, id)
+        this.workInvalidations.mark(id)
+      }
+      // A consumed correction belongs to the assignment even when it arrived while dispatching.
+      const corrections = this.rows(
+        "SELECT id,message,origin_json FROM bot_tasks WHERE injected_into=? AND thread_id=? AND state='running' ORDER BY rowid",
+        [task.id, task.threadId])
+      const execution = { ...request, ...(corrections.length ? { corrections: corrections.map(row => ({
+        kind: JSON.parse(String(row.origin_json)).kind, message: String(row.message)
+      })) } : {}) }
+      const next = { ...origin, collaborationExecution: execution }
+      const thread = work?.threadId ?? botGroupTaskThread({ ...task, origin: next })
+      if (!thread) throw new BotError("CONFLICT", "未找到协作执行会话。")
+      for (const row of corrections) this.transition(String(row.id), "completed")
+      this.db.run(`UPDATE bot_tasks SET state='queued', thread_id=?, work_id=?, origin_json=?,
+        thread_context_json=?, claimed_board_epoch=?, claimed_followup_epoch=?, bound_board_status=?,
+        work_update_version=?, continuation_checkpoint_id=NULL, work_restart_checkpoint=NULL, updated_at=?
+        WHERE id=? AND thread_id=? AND state='running'`,
+        [thread, work?.id ?? null, JSON.stringify(next), work?.threadContext ? JSON.stringify(work.threadContext) : null,
+          work?.boardEpoch ?? null, work?.followupEpoch ?? null, work?.boardStatus ?? null, work ? 2 : null,
+          this.now(), task.id, task.threadId])
+      if (this.db.getRowsModified() !== 1) throw new BotError("CONFLICT", "协作执行已停止。")
+      // A correction can be accepted between the last model boundary and the lease release.
+      this.db.run(`UPDATE bot_tasks SET thread_id=?, work_id=? WHERE thread_id=? AND state='queued'
+        AND bot_id=? AND json_extract(origin_json,'$.feedbackForTaskId')=?`,
+        [thread, work?.id ?? null, task.threadId, bot.id, task.id])
+      this.changed()
+      return this.getTask(task.id)
     })
   }
 
@@ -9800,10 +9869,11 @@ export class BotStore {
         // this already settled. Persist the main-thread IM outcome in this same
         // transaction; the mirror still checks the original binding time/scope.
         const reviewExecution = this.workResultReviewActiveForExecution(task.id)
-        if (!reviewExecution) this.mirrorPersonalResult(task, reason)
+        if (!reviewExecution && !task.origin.collaborationExecution) this.mirrorPersonalResult(task, reason)
         this.cancelQueuedReplyTurns(task)
         if (task.workId) {
-          this.recordWorkResult(task)
+          if (task.origin.collaborationExecution) this.settle(task.id, "interrupted", reason)
+          else this.recordWorkResult(task)
           if (!reviewExecution) this.noteWorkActivity(task.workId, reason, true, task.mockSource)
           continue
         }
@@ -10467,6 +10537,8 @@ export class BotStore {
   /** Same original human group instruction, never merely similar peer text. */
   sameGroupAssignment(source: BotTask, target: BotTask): boolean {
     if (source.mockSource || target.mockSource) return false
+    if ([source, target].some(task =>
+      task.origin.collaborationExecution?.corrections?.some(item => item.kind === "group"))) return false
     const root = (task: BotTask): BotTask | undefined => {
       if (task.origin.kind === "group" || task.origin.kind === "discussion") return task
       if (task.origin.kind !== "bot") return undefined
@@ -10497,6 +10569,37 @@ export class BotStore {
          AND message.group_id=? AND message.author_bot_id IS NULL AND message.ordinal>original.ordinal LIMIT 1`,
       [a.origin.messageId, ...owners, a.origin.groupId]
     ).length
+  }
+
+  /** A later direct user turn can correct only its own live, first-hop App handoff. */
+  private privateFeedbackAllowed(sender: BotTask, target: BotTask): boolean {
+    const origin = target.origin
+    if (origin.kind !== "bot" || !origin.expectsReply || origin.fromBotId !== sender.botId ||
+        origin.upstreamTaskId || origin.requestedRoutine || origin.rootWorkId || origin.groupId ||
+        origin.appGroupBindingId || target.mockSource || target.spaceId || target.threadContext?.groupScopeId ||
+        sender.origin.kind !== "user" || sender.mockSource || sender.spaceId || sender.workId ||
+        sender.origin.appGroupBindingId || sender.threadContext?.groupScopeId || sender.origin.workReference) return false
+    const root = origin.rootTaskId === sender.id ? sender : this.getTask(origin.rootTaskId)
+    const caller = this.getBot(sender.botId), recipient = this.getBot(target.botId)
+    if (caller.archived || caller.deleting || recipient.archived || recipient.deleting ||
+        caller.threadId !== sender.threadId || caller.threadContext?.groupScopeId ||
+        recipient.threadId !== (origin.collaborationExecution?.parentThreadId ?? target.threadId) ||
+        recipient.threadContext?.groupScopeId) return false
+    if (target.workId) {
+      const work = this.getWork(target.botId, target.workId)
+      if (!origin.collaborationExecution || work.userControl || work.dispatchStopped || work.source ||
+          work.state !== "active" || work.threadId !== target.threadId || work.parentThreadId !== recipient.threadId)
+        return false
+    }
+    return root.origin.kind === "user" && !root.mockSource && !root.workId && !root.spaceId &&
+      !root.origin.appGroupBindingId && root.threadId === sender.threadId && root.botId === sender.botId
+  }
+
+  canPresentCollaborationInput(botId: string, task: BotTask): boolean {
+    if (task.origin.kind !== "bot" || !task.origin.collaborationExecution || !task.workId ||
+        task.origin.fromBotId !== botId || this.taskRootCancelled(task)) return false
+    const root = this.getTask(task.origin.rootTaskId)
+    return this.privateFeedbackAllowed(root, task)
   }
 
   /** Reuse the durable task inbox for a directed public review; no new work. */
@@ -10595,16 +10698,20 @@ export class BotStore {
       let rootTaskId = (source.origin.kind === "bot" || source.origin.kind === "notification")
         ? source.origin.rootTaskId ?? source.id : source.id
       const prior = this.rows("SELECT id FROM bot_tasks WHERE request_id=?", [requestId])[0]
-      if (feedbackForTaskId) {
-        const target = this.getTask(feedbackForTaskId)
+      const feedbackTarget = feedbackForTaskId ? this.getTask(feedbackForTaskId) : undefined
+      if (feedbackTarget) {
+        const target = feedbackTarget
         const targetRoot = target.origin.kind === "bot" ? target.origin.rootTaskId : target.id
-        if (!groupId || source.mockSource || target.mockSource || outputs.length ||
-          target.botId !== targetBotId || !this.sameGroupAssignment(source, target) ||
+        const allowed = groupId ? this.sameGroupAssignment(source, target)
+          : !feedbackMessageId && this.privateFeedbackAllowed(source, target)
+        if (!allowed || source.mockSource || target.mockSource || outputs.length ||
+          target.botId !== targetBotId ||
           botTaskGroupId(target) !== groupId || this.taskRootCancelled(source) ||
           this.taskRootCancelled(target) ||
           !(target.origin.kind === "group" || (target.origin.kind === "bot" && target.origin.expectsReply)) ||
           (!prior && !["queued", "running", "waiting_user"].includes(target.state)))
-          throw new BotError("CONFLICT", "反馈仅能补充当前群同一任务链的未结束任务；不能新增任务或文件要求")
+          throw new BotError("CONFLICT", groupId ? "反馈仅能补充当前群同一任务链的未结束任务；不能新增任务或文件要求"
+            : "只能补充当前私聊已交给该 Bot 且尚未结束的协作，不能新增文件要求。")
         rootTaskId = targetRoot
       }
       if (prior) {
@@ -10621,6 +10728,12 @@ export class BotStore {
           JSON.stringify(origin.outputFiles ?? []) !== JSON.stringify(outputs)
         )
           throw new BotError("CONFLICT", "同一交办标识的输出文件要求已改变，请使用新的请求标识")
+        if (origin.collaborationExecution) {
+          if (previous.botId !== targetBotId || previous.message !== message || origin.fromBotId !== source.botId ||
+              origin.groupId !== groupId || origin.rootTaskId !== rootTaskId)
+            throw new BotError("CONFLICT", "同一交办标识的内容或目标已改变")
+          return previous
+        }
       }
       const count = Number(
         this.rows(
@@ -10633,7 +10746,7 @@ export class BotStore {
       const workReviewScopeId = !feedbackForTaskId && !groupId && !source.mockSource
         ? this.peerWorkReviewScope(source) : undefined
       const delegated = this.enqueue(
-        { botId: targetBotId, message, requestId },
+        { botId: targetBotId, message, requestId, ...(feedbackTarget?.workId ? { workId: feedbackTarget.workId } : {}) },
         {
           kind: "bot",
           fromBotId: source.botId,
@@ -10657,6 +10770,10 @@ export class BotStore {
         },
         source.mockSource
       )
+      if (!prior && feedbackTarget?.origin.collaborationExecution && feedbackTarget.threadId === botGroupTaskThread(feedbackTarget)) {
+        this.db.run("UPDATE bot_tasks SET thread_id=? WHERE id=?", [feedbackTarget.threadId, delegated.id])
+        return this.getTask(delegated.id)
+      }
       // Private coordination stays in its task/transcript. Only explicit room
       // messages are public; do not mirror tool arguments into the conversation.
       return delegated
@@ -10800,9 +10917,11 @@ export class BotStore {
         const senderTask = sender ? this.getTask(String(sender.id)) : undefined
         const groupId = child.origin.groupId
         const group = groupId && this.groups().find(item => item.id === groupId)
-        if (!senderTask || ["cancelled", "superseded", "interrupted"].includes(senderTask.state) || this.taskRootCancelled(senderTask) ||
-          !this.sameGroupAssignment(senderTask, source) || !group || group.deleting ||
-          !group.memberIds.includes(child.origin.fromBotId) || !group.memberIds.includes(source.botId)) {
+        if (!senderTask || senderTask.botId !== child.origin.fromBotId ||
+          ["cancelled", "superseded", "interrupted"].includes(senderTask.state) || this.taskRootCancelled(senderTask) ||
+          (groupId ? !this.sameGroupAssignment(senderTask, source) || !group || group.deleting ||
+            !group.memberIds.includes(child.origin.fromBotId) || !group.memberIds.includes(source.botId)
+            : !this.privateFeedbackAllowed(senderTask, source))) {
           this.transition(id, "cancelled", "反馈来源已失效，未送达")
           return false
         }
@@ -11089,7 +11208,7 @@ export class BotStore {
         this.recordWorkResult(task, visibleResult, files, !inputRejected && !(priorTask.state === "queued" && state === "failed"))
       if (
         !alreadySettled &&
-        !quietDelivery && !reviewExecution &&
+        !quietDelivery && !reviewExecution && !task.origin.collaborationExecution &&
         ["completed", "failed", "cancelled", "interrupted", "outcome_unknown"].includes(state)
       )
         this.mirrorPersonalResult(task, imReplyText, publicFiles)
@@ -11181,6 +11300,7 @@ export class BotStore {
           message,
           JSON.stringify({
             ...replyOrigin,
+            collaborationExecution: undefined,
             requestedRoutine: undefined,
             outputFiles: undefined,
             replyFiles: verifiedFiles,
@@ -13633,7 +13753,8 @@ export class BotStore {
 
   /** Share only this turn's outcome; the independent conversation still owns the full transcript. */
   private recordWorkResult(task: BotTask, result?: string, files?: BotDeliveredFile[], includeRequestContext = true): void {
-    if (task.boundBoardStatus === "done") return
+    // The peer outbox owns this reply, including interruption recovery.
+    if (task.boundBoardStatus === "done" || task.origin.collaborationExecution) return
     if (this.settleWorkReviewExecution(task, result, false)) return
     if (
       !task.workId ||
@@ -15860,7 +15981,7 @@ export class BotStore {
     )
       .flatMap((row) => {
         const seed = this.task(row)
-        if (seed.origin.kind !== "discussion") return []
+        if (seed.origin.kind !== "discussion" || seed.origin.collaborationExecution) return []
         const post = this.groupPostMessage(seed.origin.groupId, seed.origin.messageId)
         return post &&
           seed.requestId === this.groupPostSeedId(post.message.groupId, post.message.id, seed.botId)
@@ -16034,7 +16155,7 @@ export class BotStore {
       if (
         !groupId ||
         request.threadId !== task.threadId ||
-        task.threadId !== `group-${groupId}-${task.botId}` ||
+        task.threadId !== botGroupTaskThread(task) ||
         !ACTIVE_STATES.includes(task.state as (typeof ACTIVE_STATES)[number])
       )
         return false
@@ -16610,7 +16731,7 @@ export class BotStore {
   stopGroupDiscussion(groupId: string, messageId?: string): void {
     if (!messageId) {
       this.db.run(
-        "UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND request_id LIKE 'group-post-%' AND json_extract(origin_json,'$.kind')='discussion' AND json_extract(origin_json,'$.groupId')=?",
+        "UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND request_id LIKE 'group-post-%' AND json_extract(origin_json,'$.kind')='discussion' AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.collaborationExecution') IS NULL",
         [this.now(), groupId]
       )
       if (this.db.getRowsModified()) this.changed()
@@ -16625,6 +16746,7 @@ export class BotStore {
       this.db.run(
         `UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND continuation_checkpoint_id IS NULL
          AND id IN (SELECT value FROM json_each(?)) AND json_extract(origin_json,'$.kind')='discussion'
+         AND json_extract(origin_json,'$.collaborationExecution') IS NULL
          AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.messageId')=?`,
         [this.now(), JSON.stringify(state.initialTaskIds), groupId, state.messageId]
       )
@@ -16639,7 +16761,10 @@ export class BotStore {
     ])[0]
     if (!row) return undefined
     const state = groupDiscussionSchema.parse(JSON.parse(String(row.payload)))
-    return state.messageId === exceptMessageId ? undefined : (state.pendingTaskId ?? undefined)
+    if (state.messageId === exceptMessageId || !state.pendingTaskId) return
+    // Later conversation retires optional discussion, never a separately executing assignment.
+    if (exceptMessageId && this.getTask(state.pendingTaskId).origin.collaborationExecution) return
+    return state.pendingTaskId
   }
 
   advanceGroupDiscussions(): void {
@@ -16678,7 +16803,8 @@ export class BotStore {
         }
         const pending = state.pendingTaskId ? this.getTask(state.pendingTaskId) : null
         if (pending) {
-          if (["running", "waiting_user"].includes(pending.state)) return
+          if (["running", "waiting_user"].includes(pending.state) ||
+              (pending.state === "queued" && pending.origin.collaborationExecution)) return
           if (!["queued", "completed"].includes(pending.state)) {
             finish()
             return

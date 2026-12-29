@@ -32,7 +32,7 @@ import { createBotDispatchFeedbackMiddleware, type BotDispatchFeedbackHandler } 
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { getSideThreadContext, getSideThreadLifetimeSignal } from "../ipc/btw-chat"
 import { createSideConversationMiddleware } from "./side-conversation-context"
-import { BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
+import { BOT_COLLABORATION_PROMPT, BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
 import { createForegroundWorkBudgetMiddleware, type ForegroundWorkBudget } from "./foreground-work-budget"
 import {
   withCoordinatorNotificationDelivery,
@@ -3995,6 +3995,7 @@ export function getSystemPrompt(
   windowsSandbox?: "none" | "unelevated" | "readonly" | "elevated",
   options: {
     botCommunication?: boolean
+    botCollaboration?: boolean
     botTaskExecution?: boolean
     includeBackgroundExec?: boolean
     managedForegroundExec?: boolean
@@ -4111,7 +4112,8 @@ ${options.silentBackgroundServices ? "For a server/daemon needed during this tas
   if (options.botCommunication) {
     // The parent can review a held result on its worker thread. Paths and the
     // current clock belong to the turn, not the shared model/tool prefix.
-    return [BOT_COMMUNICATION_PROMPT, `Host environment: ${platform} (${process.arch}), shell ${shell}.`,
+    return [options.botCollaboration ? BOT_COLLABORATION_PROMPT : BOT_COMMUNICATION_PROMPT,
+      `Host environment: ${platform} (${process.arch}), shell ${shell}.`,
       sandboxSection, memorySection].filter(Boolean).join("\n\n")
   }
   return (
@@ -5608,6 +5610,7 @@ export interface CreateAgentRuntimeOptions {
   mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
+  botCollaboration?: boolean
   /** The independent task receives its clock with the current input. Keep its normal execution tools. */
   botTaskExecution?: boolean
   /** Host-only result event gate; preserves the main Bot's model-visible tool definitions. */
@@ -6558,6 +6561,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // worktree (the sandbox would refuse, so it would just fail confusingly).
   let systemPrompt = options.baseSystemPrompt ?? getSystemPrompt(fileRoot, windowsSandbox, {
     botCommunication: options.botCommunication,
+    botCollaboration: options.botCollaboration,
     botTaskExecution: options.botTaskExecution,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     filesystemAccess: options.filesystemAccess,

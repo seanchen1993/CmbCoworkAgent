@@ -16,6 +16,7 @@ import {
 } from "./bot-dispatch-feedback"
 import { createTurnCompletionGateMiddleware } from "./turn-completion-integrity"
 import { createOpeningReplyReminderMiddleware } from "./opening-reply-reminder"
+import { createCollaborationExecutionTool } from "../bots/tools"
 import { TURN_COMPLETION_GATE_MARKER_PREFIX } from "../../shared/checkpoint-transcript"
 import {
   createCurrentRunMessageQueueMiddleware,
@@ -67,6 +68,30 @@ class Model extends BaseChatModel {
 }
 
 describe("Bot dispatch feedback", () => {
+  it("hands a peer assignment off at the actual graph boundary without an extra model turn or greeting", async () => {
+    const args = { title: "分析依赖", goal: "复用清单，检查剩余依赖" }
+    const model = new Model([new AIMessage({ content: "", tool_calls: [
+      { id: "transfer", name: "bot_work_create", args, type: "tool_call" }
+    ] })])
+    const transfer = vi.fn()
+    const budget = createForegroundWorkBudget({ maxOperations: 0, yieldCommand: vi.fn(), collaboration: true })
+    expect(budget.beforeTool("execute", {})).toContain("bot_work_create")
+    const agent = createAgent({
+      model,
+      tools: registerBotTools([createCollaborationExecutionTool(new AbortController().signal, transfer)]),
+      middleware: [
+        createForegroundWorkBudgetMiddleware(budget),
+        createTurnCompletionGateMiddleware({ ownerRunToken: "transfer", checkFinalDelivery: () =>
+          transfer.mock.calls.length ? undefined : budget.checkFinal() }),
+        createBotDispatchFeedbackMiddleware(() => transfer.mock.calls.length ? "end" : "continue")
+      ]
+    })
+    const output = await agent.invoke({ messages: [user()] }, { configurable: { thread_id: "transfer" } })
+    expect(transfer).toHaveBeenCalledExactlyOnceWith(args)
+    expect(model.calls).toBe(1)
+    expect(output.messages.some(message => AIMessage.isInstance(message) && !!message.content)).toBe(false)
+  })
+
   it("uses the current request's acknowledgement and verified receipt", () => {
     expect(botDispatchFeedback([user(), dispatch(), result()])).toEqual({
       requestMessageId: "request",

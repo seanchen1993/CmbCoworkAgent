@@ -1090,14 +1090,14 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     dismissWorkPreview()
     setDetailOpen(!personalDetailOpen)
   }
-  const openBotMain = (id: string) =>
+  const openBotMain = (id: string, workId: string | null = null) =>
     updateView({
       selectedId: id,
       groupId: null,
       detailTab: "details",
       activeWorkIdByBot: {
         ...useBotViewStore.getState().hosts[client.hostId]?.activeWorkIdByBot,
-        [id]: null
+        [id]: workId
       }
     })
   useEffect(() => () => { approvalNavigation.current = null }, [client, currentBotId, currentImId, activeWorkId, newChat])
@@ -1121,14 +1121,21 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
         return
       }
       const { workId, target } = latest
-      if (target.botId === selected.id && target.workId === workId) {
+      if (target.workId === workId) {
         if (client.hostId !== "local" || !client.works) throw new Error("原审批会话已不可用。")
         const work = await client.works.get(target.botId, workId)
         if (!isCurrent()) return
         if (work.botId !== target.botId || work.id !== workId || work.threadId !== target.threadId ||
           (work.conversation && work.conversation.state !== "bound"))
           throw new Error("原审批会话已不可用。")
-        selectWork(work.id)
+        if (target.botId === selected.id) selectWork(work.id)
+        else {
+          const owner = snapshot?.bots.find(item => item.id === target.botId && item.threadId === work.parentThreadId)
+          if (!owner || owner.archived || owner.deleting || work.source || work.spaceId)
+            throw new Error("原审批会话已不可用。")
+          setApprovalReturn({ sourceBotId: selected.id, targetThreadId: target.threadId })
+          openBotMain(owner.id, work.id)
+        }
         return
       }
       const peer = snapshot?.bots.find(bot => bot.id === target.botId && bot.threadId === target.threadId)

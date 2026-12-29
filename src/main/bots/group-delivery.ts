@@ -189,7 +189,8 @@ export function createBotGroupListTool(
 export function createBotGroupDeliveryCheck(
   task: BotTask,
   peerDeliveryPosted = false,
-  peerResultOwner = false
+  peerResultOwner = false,
+  needsPublicResult = false
 ): TurnFinalDeliveryCheck {
   const groupId = botTaskGroupId(task)
   return (messages: readonly BaseMessage[]) => {
@@ -199,10 +200,9 @@ export function createBotGroupDeliveryCheck(
     const origin = task.origin
     const privateCallback =
       origin.kind === "bot" && !origin.expectsReply && !origin.upstreamTaskId
-    const textOnlyCallback = privateCallback && !origin.replyFiles?.length
+    const textOnlyCallback = privateCallback && !origin.replyFiles?.length && !needsPublicResult
     const mayPass =
-      task.origin.kind === "group" ||
-      task.origin.kind === "discussion" ||
+      ((task.origin.kind === "group" || task.origin.kind === "discussion") && !needsPublicResult) ||
       (privateCallback && (peerDeliveryPosted || textOnlyCallback))
     let start = 0
     for (let i = messages.length - 1; i >= 0; i--) {

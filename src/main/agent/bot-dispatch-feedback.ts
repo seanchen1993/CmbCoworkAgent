@@ -206,7 +206,7 @@ export function botDispatchFeedback(
 }
 
 /** A receipt ends the turn only when the host has no other reply to deliver. */
-export type BotDispatchFeedbackHandler = (feedback: BotDispatchFeedback | undefined) => void | "continue"
+export type BotDispatchFeedbackHandler = (feedback: BotDispatchFeedback | undefined) => void | "continue" | "end"
 
 /** After the steer queue, before the next model call. No synthetic hidden assistant turn. */
 export function createBotDispatchFeedbackMiddleware(onFeedback: BotDispatchFeedbackHandler) {
@@ -216,7 +216,10 @@ export function createBotDispatchFeedbackMiddleware(onFeedback: BotDispatchFeedb
       canJumpTo: ["end"],
       hook: (state) => {
         const feedback = botDispatchFeedback(state.messages)
-        if (onFeedback(feedback) === "continue" || !feedback) return undefined
+        const action = onFeedback(feedback)
+        // Local collaboration changes execution thread without publishing a second acceptance.
+        if (action === "end") return { jumpTo: "end" as const }
+        if (action === "continue" || !feedback) return undefined
         return {
           ...(!feedback.hadOpening || feedback.followup
             ? {

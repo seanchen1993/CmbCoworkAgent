@@ -27,6 +27,7 @@ import { getGlobalRoutingMode } from "../storage"
 import { botContextBudgetForRun } from "./context-budget"
 import { modelAttachmentTextBudget } from "../models/attachment-text-budget"
 import type { BotWorkDispatchSource } from "../../shared/bots/work"
+import type { CollaborationExecution } from "./collaboration-turn"
 import type {
   BotBoardAttachment, BotBoardPendingApproval, BotBoardWorkItem, BotWorkFeatureSnapshot, BotBoardWorkOperation, BotProjectConfig, BotWorkOutcomeReport, BotWorkWorkspace
 } from "../../shared/bots/work"
@@ -185,6 +186,7 @@ export interface BotRunLease {
         result?: string
         /** This communication turn ended on verified asynchronous dispatch receipts. */
         dispatchAcknowledged?: boolean
+        collaborationExecution?: CollaborationExecution
         files?: BotDeliveredFile[]
         /** Group text is published explicitly; final scratch stays private, including on failure. */
         explicitGroupMessages?: boolean
@@ -1561,9 +1563,12 @@ export class LocalBotHost {
       if (parent.botId !== origin.fromBotId || botTaskAudience(parent) !== scope.audience || botTaskGroupId(parent) ||
           botTaskWorkFamily(parent) !== root.workId || origin.returnWorkId !== parent.workId) return
     }
-    if (root.botId !== bot.id || !root.workId) return
+    const caller = root.botId !== bot.id && scope.audience === "desktop" && scope.threadId === bot.threadId &&
+      this.store.canPresentCollaborationInput(bot.id, root)
+    if ((!caller && root.botId !== bot.id) || !root.workId) return
     const work = this.store.conversations.forThread(root.threadId)
-    if (!work || work.id !== root.workId || work.botId !== bot.id || work.parentThreadId !== scope.threadId ||
+    if (!work || work.id !== root.workId || work.botId !== root.botId ||
+        work.parentThreadId !== (caller ? root.origin.collaborationExecution?.parentThreadId : scope.threadId) ||
         work.audienceKey !== scope.audience ||
         (scope.audience.startsWith("space:") && (!work.spaceId || work.audienceKey !== `space:${work.spaceId}`)) || work.state !== "active" || work.deletionPending ||
         (work.conversation && work.conversation.state !== "bound")) return
@@ -1592,7 +1597,8 @@ export class LocalBotHost {
     const interactions: BotWorkInteraction[] = []
     for (const { task: activeTask, lease } of this.active.values()) {
       if (!botTaskWorkFamily(activeTask) || (workId && botTaskWorkFamily(activeTask) !== workId) || botTaskAudience(activeTask) !== scope.audience ||
-          (activeTask.workId && activeTask.botId !== bot.id)) continue
+          (activeTask.workId && activeTask.botId !== bot.id && !(activeTask.origin.kind === "bot" &&
+            activeTask.origin.collaborationExecution && activeTask.origin.fromBotId === bot.id))) continue
       const request = this.runtime.pendingUserInput?.(activeTask)
       const requestIds = lease.approvalRequestIds
       if (!request && !requestIds?.size) continue
@@ -4017,7 +4023,8 @@ export class LocalBotHost {
     if (fresh && obsolete) this.cancel(obsolete)
     this.changed()
     for (const run of this.active.values()) {
-      if (botTaskGroupId(run.task) !== input.groupId || run.controller.signal.aborted) continue
+      if (botTaskGroupId(run.task) !== input.groupId || run.controller.signal.aborted ||
+          run.task.origin.collaborationExecution) continue
       if (
         run.task.origin.kind === "notification" &&
         run.task.origin.notificationKind === "command"
@@ -4043,7 +4050,8 @@ export class LocalBotHost {
     message: string,
     key: string,
     outputFiles: string[] = [],
-    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput },
+    feedbackForTaskId?: string
   ): BotTask {
     this.requireRunning()
     if (
@@ -4051,7 +4059,9 @@ export class LocalBotHost {
       this.store.taskRootCancelled(this.store.getTask(taskId))
     )
       throw new BotError("CONFLICT", "任务已停止，不能继续交办")
-    const task = this.store.delegate(taskId, target, message, key, outputFiles, undefined, undefined, routineRequest)
+    if (feedbackForTaskId && (routineRequest || botTaskGroupId(this.store.getTask(taskId))))
+      throw new BotError("CONFLICT", "仅可补充当前私聊的协作请求")
+    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest)
     this.changed()
     this.steerUserMessage(task)
     this.wake()
@@ -5588,6 +5598,7 @@ export class LocalBotHost {
     let finalText: string | undefined
     let files: BotDeliveredFile[] | undefined
     let dispatchAcknowledged = false
+    let collaborationExecution: CollaborationExecution | undefined
     let explicitGroupMessages = false
     let publicContribution = false
     let waitingCount = 0
@@ -5628,6 +5639,7 @@ export class LocalBotHost {
         reason = result.error ?? null
         finalText = result.result
         dispatchAcknowledged = result.dispatchAcknowledged === true
+        collaborationExecution = result.collaborationExecution
         files = result.files
         explicitGroupMessages = result.explicitGroupMessages === true
         publicContribution = result.publicContribution === true
@@ -5671,6 +5683,17 @@ export class LocalBotHost {
         }
       }
       try {
+        let promoted = false
+        if (!parked && state === "completed" && collaborationExecution && !controller.signal.aborted) {
+          try {
+            this.store.promoteCollaboration(task.id, collaborationExecution)
+            promoted = true // The executor still owes the original reply.
+          } catch (error) {
+            state = "failed"
+            reason = error instanceof Error ? error.message : "协作转入独立执行失败"
+            finalText = undefined
+          }
+        }
         // These messages were consumed by this exact graph, not separate queued runs.
         // Unconsumed messages stay queued and run normally after the lease releases.
         const retrying = retryPublication && !controller.signal.aborted &&
@@ -5678,7 +5701,7 @@ export class LocalBotHost {
         let quietBoardCheck = false
         if (deferredCheckpoint)
           this.store.deferTask(task.id, deferredCheckpoint, deferredFiles, consumedCommandIds)
-        else if (!retrying && !parked) {
+        else if (!retrying && !parked && !promoted) {
           const run = this.active.get(task.id)
           const boardOutcome = run?.boardOutcome
           const verification = state === "completed" && boardOutcome?.status === "complete_request"
@@ -5729,7 +5752,7 @@ export class LocalBotHost {
         }
         try {
           const acknowledgementOnly = state === "completed" && dispatchAcknowledged && !files?.length && !publicContribution
-          if (!parked && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
+          if (!parked && !promoted && !deferredCheckpoint && !quietBoardCheck && !acknowledgementOnly &&
               !(task.origin.kind === "work_result" && task.origin.review) &&
               !(task.workId && this.store.workResultReviewActiveForExecution(task.id))) {
             if (publicContribution) this.runtime.onSettled?.(task, state, finalText, files, true)

@@ -569,12 +569,9 @@ describe("Bot private memory context", () => {
       { ...fact("own", "OWN_GROUP_MARKER"), scope: { kind: "group", groupId: "g" } },
       { ...fact("other", "OTHER_GROUP_MARKER"), scope: { kind: "group", groupId: "h" } }
     ]
-    const group = buildBotPrompt(
-      bot,
-      { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } },
-      "/group",
-      memories
-    )
+    const member: BotTask = { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } }
+    const group = buildBotTurnContext(member, memories)
+    expect(buildBotPrompt(bot, member, "/group", memories)).not.toContain("OWN_GROUP_MARKER")
     expect(payload(group).map((entry) => entry.id)).toEqual(["shared", "own"])
     const privatePrompt = buildBotTurnContext(task, memories)
     expect(payload(privatePrompt).map((entry) => entry.id)).toEqual(["private", "shared"])
