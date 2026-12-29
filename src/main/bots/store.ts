@@ -1682,8 +1682,9 @@ export class BotStore {
       this.db.run(`UPDATE bot_work_items AS w SET im_owner_binding=COALESCE((
         SELECT CASE WHEN json_extract(parent.mock_source_json,'$.personal')=1
           THEN json_extract(parent.mock_source_json,'$.bindingId')
-          ELSE (SELECT binding_id FROM bot_im_outbox WHERE id='im-input-'||parent.id
-            AND bot_id=w.bot_id AND delivery_kind='dm_input') END
+          ELSE COALESCE(json_extract(parent.origin_json,'$.appReplyDm.bindingId'),
+            (SELECT binding_id FROM bot_im_outbox WHERE id='im-input-'||parent.id
+              AND bot_id=w.bot_id AND delivery_kind='dm_input')) END
         FROM bot_exchange_records start JOIN bot_tasks parent ON parent.id=json_extract(start.origin_json,'$.sourceTaskId')
         WHERE start.request_id='work-start-'||w.id AND start.work_id=w.id
           AND parent.space_id=w.space_id AND parent.bot_id=w.bot_id), '')
@@ -4779,8 +4780,17 @@ export class BotStore {
   }
   private projectWorkOwner(botId: string, spaceId: string, source?: BotTask) {
     if (source?.workId) return this.getWork(botId, source.workId).imOwnerBinding
+    if (source?.mockSource?.personal) {
+      // A reserved group copy restricts reads immediately, but only a confirmed
+      // copy may make work public. Freeze the decision when the work is created.
+      const post = source.origin.groupReplySource
+      if (!post?.desktopMessageId || !this.rows(
+        "SELECT 1 FROM bot_im_outbox WHERE id=? AND bot_id=? AND source_task_id=? AND binding_id=? AND grant_version=? AND delivery_kind='app_sync' AND state IN ('sent','accepted')",
+        [post.desktopMessageId, botId, source.id, post.bindingId, post.grantVersion]
+      ).length) return source.mockSource.bindingId
+      return undefined
+    }
     if (source && isSpaceGroupRequest(source)) return undefined
-    if (source?.mockSource?.personal) return source.mockSource.bindingId
     return this.imGateway.personalBinding(botId, source?.createdAt ?? this.now(), spaceId)?.id ?? ""
   }
 
@@ -8171,7 +8181,7 @@ export class BotStore {
       if (origin.kind === "user" && !targetWork && !botTaskGroupId({ origin }) &&
           (!mockSource || mockSource.desktopMessageId) &&
           (task.threadId === bot.threadId || task.threadId === project?.mainThreadId || context?.groupScopeId))
-        this.im.mirrorAppInput(task, cleanUserAttachmentContentForDisplay(this.replyInputBody(input.message, origin)))
+        this.im.captureAppReplyTarget(task)
       return task
     })
   }
@@ -15500,11 +15510,9 @@ export class BotStore {
       const group = this.appGroup(botId, bindingId)
       if (intent === "app") {
         const input = this.imMessageInput(botId, group, text, ids, quote)
-        const task = this.enqueue({ botId, requestId: botIdentifier(requestId), message: input.message,
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: input.message,
           inputFileIds: ids, workReference, replyToId: quote?.reply.id },
           { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
-        if (input.files.length) this.publishGroupInputFiles(task, input.files)
-        return task
       }
       const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
       return this.getTask(receipt.targetTaskId)
@@ -15600,14 +15608,10 @@ export class BotStore {
       id
     ])
     this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : "app_message", mention)
-    if (input?.files.length) this.publishGroupInputFiles(task, input.files)
-    return receipt
-  }
-
-  private publishGroupInputFiles(task: BotTask, files: ReturnType<BotStore["imMessageInput"]>["files"]) {
-    this.im.publishFiles(task, "desktop-input", files.map(({ file }) => ({
+    if (input?.files.length) this.im.publishGroupInputFiles(task, input.files.map(({ file }) => ({
       filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
     })))
+    return receipt
   }
 
   publishGroupMessage(

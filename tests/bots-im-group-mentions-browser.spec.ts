@@ -89,7 +89,7 @@ async function main() {
       )
       state.project = () => root.render(<ImGroupComposer client={client} intent="group"
         conversation={{id:"project",botId:"bot",title:"支付协作群",state:"active",connected:true,spaceProjectId:"alpha",bindingVersion:1}}
-        channelHint={{label:"同步至本人私聊及支付协作群",compact:"私聊及招乎群",onOpen:()=>state.openedChannels=true}} />)
+        channelHint={{label:"同步至支付协作群 · 回复同步私聊",compact:"发群 · 回复同步私聊",onOpen:()=>state.openedChannels=true}} />)
       state.settings = () => {
         state.unavailable = false
         state.searches = []
@@ -213,9 +213,9 @@ async function main() {
       await text.fill("换群后重新选择")
       assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
       await page.evaluate(() => (window as FixtureWindow).fixture.project())
-      const channels = form.getByRole("button", { name: "同步至本人私聊及支付协作群", exact: true })
+      const channels = form.getByRole("button", { name: "同步至支付协作群 · 回复同步私聊", exact: true })
       await channels.click()
-      assert.equal(await channels.innerText(), width === 360 ? "私聊及招乎群" : "同步至本人私聊及支付协作群")
+      assert.equal(await channels.innerText(), width === 360 ? "发群 · 回复同步私聊" : "同步至支付协作群 · 回复同步私聊")
       assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.openedChannels), true)
       assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
       if (shots) await form.screenshot({ path: join(shots, "channel-hint-"+width+".png"), animations:"disabled" })

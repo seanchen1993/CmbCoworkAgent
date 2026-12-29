@@ -299,6 +299,59 @@ describe("M4 project Zhaohu channels", () => {
     }
   )
 
+  it.each(["withdrawn", "pending", "accepted"] as const)(
+    "only shares project work after the group accepted the originating DM copy (%s)", async state => {
+      let workId = ""
+      let dispatch!: () => void
+      const ready = new Promise<void>(resolve => { dispatch = resolve })
+      const f = fixture(async (task, host) => {
+        if (task.workId) {
+          await host.updateWorkProgress(task.id, {
+            status: "blocked", summary: "等待资料", blockedReason: "需核对附件", actionHint: "补充说明"
+          })
+        } else {
+          await ready
+          workId = (await host.createWork(
+            { botId: task.botId, operationId: "create", title: "项目核对", goal: "整理相关材料" },
+            { taskId: task.id, callId: "create", key: "create" }
+          )).work.id
+        }
+        return { state: "completed", result: "已受理" }
+      })
+      await f.prepare()
+      const group = await f.bind("alpha", "项目群", "group")
+      const dm = await f.bind(null, "本人", "owner")
+      await f.host.setSpaceImDmSync("alpha", true)
+      f.advanceClock(1000)
+      f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
+      const order = new ImDeliveryOrder(() => null)
+      Object.assign(f.client, { deliveryOrder: order })
+      let release: (() => void) | undefined = await order.acquire("项目群", "bot", nextImDeliveryOrder())
+      const copy = () => f.database.prepare("SELECT state,reason_code FROM bot_im_outbox WHERE delivery_kind='app_sync'").get()
+      try {
+        await f.send(dm, "request", "核对")
+        await vi.waitFor(() => expect(copy()?.state).toBe("sending"))
+        if (state === "withdrawn") f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "key_updates")
+        if (state !== "pending") {
+          release()
+          release = undefined
+          await vi.waitFor(() => expect(copy()).toMatchObject(state === "withdrawn"
+            ? { state: "blocked", reason_code: "app_sync_disabled" } : { state: "accepted" }))
+        }
+        dispatch()
+        await vi.waitFor(() => expect(workId && f.store.getBoardWork(workId).boardStatus).toBe("blocked"))
+      } finally {
+        dispatch()
+        release?.()
+      }
+      expect(f.store.getBoardWork(workId).imOwnerBinding).toBe(state === "accepted" ? undefined : f.scopeId(dm.id))
+      await f.service.deliverWorkPushes()
+      const recipients = f.delivered().filter(item => item.text.includes("需核对附件")).map(item => item.conversation)
+      expect(recipients.sort()).toEqual(state === "accepted" ? ["本人", "项目群"] : ["本人"])
+      if (state === "withdrawn") expect(f.delivered().some(item => item.conversation === "项目群")).toBe(false)
+    }
+  )
+
   it("excludes DM assignments from group discovery, context, exact lookup and follow-up", async () => {
     let privateId = ""
     let observed: { items: string[]; priority: string[]; recent: string[]; named: string[]; blocked: boolean } | undefined
@@ -367,6 +420,8 @@ describe("M4 project Zhaohu channels", () => {
     await f.send(dm, "dm-only", "私聊不发群")
     await vi.waitFor(() => expect(targets("私聊不发群")).toEqual(expected(dm)))
     await vi.waitFor(() => expect(targets("群聊")).toEqual(expected(group)))
+    await f.host.sendProjectMessage("alpha", { botId: f.bot.id, requestId: "app-only", message: "桌面不发群" })
+    await vi.waitFor(() => expect(targets("桌面不发群")).toEqual(expected(dm)))
   })
 
   it("keeps project sidebar assignments local even when a group is connected", async () => {
@@ -670,12 +725,12 @@ describe("M4 project Zhaohu channels", () => {
     await check("本人发来", [dm.id])
     await check("群里发来", [group.id])
     await f.host.sendProjectMessage("alpha", { botId: f.bot.id, requestId: "app1", message: "只同步给本人" })
-    await check("只同步给本人", [dm.id, dm.id])
+    await check("只同步给本人", [dm.id])
     f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "sync_conversation")
     await f.send(personal, "private-synced", "本人同步到群")
     await check("本人同步到群", [group.id, group.id, dm.id])
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app2", "同时同步")
-    await check("同时同步", [dm.id, group.id, group.id, dm.id])
+    await check("同时同步", [group.id, group.id, dm.id])
     f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app3", "只同步到群")
     await check("只同步到群", [group.id, group.id])

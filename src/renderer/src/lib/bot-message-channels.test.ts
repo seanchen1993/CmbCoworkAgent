@@ -25,7 +25,7 @@ describe("Bot 消息渠道", () => {
   it("普通 Bot 只把独立群计入接入摘要，主对话不自动发给这些群", () => {
     const model = botMessageChannels(bot, channels)
     expect(model.summary).toBe("App · 招乎私聊 · 1 个独立招乎群")
-    expect(model.label).toBe("同步至本人私聊")
+    expect(model.label).toBe("回复同步至私聊")
     expect(model.independent.map(c => c.conversation?.id)).toEqual(["room"])
     expect(model.group).toBeUndefined()
   })
@@ -33,7 +33,7 @@ describe("Bot 消息渠道", () => {
     const personalIm = [{ botId: bot.id, connected: false, publicationMode: mode }]
     const model = botMessageChannels(bot, { ...channels, personalIm })
     expect(model.dm?.connected).toBe(false)
-    expect(model.label).toBe(mode === "sync_conversation" ? "同步至本人私聊" : "在 App 讨论")
+    expect(model.label).toBe(mode === "sync_conversation" ? "回复同步至私聊" : "在 App 讨论")
     expect(model.toDm).toBe(mode === "sync_conversation")
   })
   it("接入群专属会话的私聊不再显示为主对话渠道", () => {
@@ -65,8 +65,8 @@ describe("Bot 消息渠道", () => {
       .toBe("在 App 讨论")
   })
   it.each([
-    [true, true, "同步至本人私聊及支付协作群"],
-    [true, false, "同步至本人私聊"],
+    [true, true, "同步至支付协作群 · 回复同步私聊"],
+    [true, false, "回复同步至私聊"],
     [false, true, "同步至支付协作群"],
     [false, false, "在 App 讨论"]
   ] as const)("项目对话按当前设置显示发送范围，私聊 %s，群聊 %s", (dm, group, label) => {

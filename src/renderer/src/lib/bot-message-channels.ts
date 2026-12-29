@@ -17,6 +17,11 @@ export interface MessageChannel {
 export type BotMessageChannels = ReturnType<typeof botMessageChannels>
 export type BotChannelHint = { label: string; compact?: string; onOpen(): void }
 
+export function appSyncLabel(toDm: boolean, group?: string) {
+  if (group) return "同步至" + group + (toDm ? " · 回复同步私聊" : "")
+  return toDm ? "回复同步至私聊" : "在 App 讨论"
+}
+
 /** Display the same accepted bindings and publication policies used by the composer.
  * A Bot can serve many separate chats. Only the current thread can mirror this input. */
 export function botMessageChannels(
@@ -57,12 +62,11 @@ export function botMessageChannels(
     independent.length && `${independent.length} 个独立招乎群`].filter(Boolean).join(" · ")
   const toGroup = !!group && botChannelPolicy(current?.publicationMode ?? groupLink?.publicationMode).conversation
   const toDm = !!dm && botChannelPolicy(dmMode).conversation
-  const destinations = [toDm && "本人私聊", toGroup && group?.name].filter(Boolean).join("及")
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
   const unknownDm = !!dm && !dmMode
   const label = unavailable || unknownDm ? "查看消息渠道"
-    : destinations ? "同步至" + destinations : "在 App 讨论"
-  const compact = !unavailable && !unknownDm && toGroup ? toDm ? "私聊及招乎群" : "同步至招乎群" : undefined
+    : appSyncLabel(toDm, toGroup ? group?.name : undefined)
+  const compact = !unavailable && !unknownDm && toGroup ? toDm ? "发群 · 回复同步私聊" : "同步至招乎群" : undefined
   return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable, unknownDm,
     attention: project && dm && group ? snapshot.imAttention : undefined }
 }

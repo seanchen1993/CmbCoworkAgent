@@ -4123,8 +4123,8 @@ describe("authenticated IM on the existing Bot host", () => {
       const sync = mode === "sync_conversation"
       expect(rows("本人私聊")).toEqual(sync ? [id, id, personal] : [personal])
       f.host.sendImConversation(f.bot.id, id, "app-group-owner", "本人桌面", sync ? "sync" : "app")
-      await eventually(() => rows("本人桌面").length === (sync ? 4 : 2))
-      expect(rows("本人桌面")).toEqual(sync ? [personal, id, id, personal] : [personal, personal])
+      await eventually(() => rows("本人桌面").length === (sync ? 3 : 1))
+      expect(rows("本人桌面")).toEqual(sync ? [id, id, personal] : [personal])
       await f.service.receive(f.event(group, "group-input", "群里来信"))
       f.host.send({ botId: f.bot.id, requestId: "main", message: "主会话" })
       f.host.sendImConversation(f.bot.id, botImScopeId("realm", "owner", other.id), "other", "其他群", "app")
@@ -4139,7 +4139,7 @@ describe("authenticated IM on the existing Bot host", () => {
       expect(f.errors).toEqual([])
     })
 
-  it("mirrors a DM attachment once per destination and never mirrors a group member to the DM", async () => {
+  it("routes Bot files once per destination and keeps both group and App inputs out of the DM", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bot-owner-group-"))
     cleanups.push(() => rm(dir, { recursive: true, force: true }))
     const filePath = join(dir, "report.md")
@@ -4166,6 +4166,20 @@ describe("authenticated IM on the existing Bot host", () => {
     await f.service.receive(f.event(dm, "private-file", "本轮不发群"))
     await eventually(() => finished.length === 4)
     expect(routes[3]).toBe(dm.conversationKey)
+
+    const input = join(dir, "input.txt")
+    await writeFile(input, "draft")
+    const saved = await snapshotBotDeliveryFile(dir, input, new AbortController().signal)
+    const { scope } = f.host.imAttachmentContext(f.bot.id, id)
+    const [selected] = f.host.retainImSelection(f.bot.id, id, scope, [{ path: saved.attachmentPath, attachment: {
+      filename: "input.txt", filePath: "input.txt", size: saved.size, content: "draft", truncated: false, mimeType: "text/plain"
+    } }])
+    f.host.setGroupPublicationMode(f.bot.id, id, "sync_conversation")
+    f.host.sendImConversation(f.bot.id, id, "app-file", "整理附件", "sync", [selected.botInputId!])
+    await eventually(() => finished.length === 7)
+    expect(routes.slice(4).sort()).toEqual([group.conversationKey, group.conversationKey, dm.conversationKey].sort())
+    const recipients = f.db.exec("SELECT binding_id FROM bot_im_outbox WHERE json_extract(files_json,'$.files[0].name')='input.txt'")
+    expect(recipients[0].values).toEqual([[id]])
     expect(f.errors).toEqual([])
   })
 
@@ -4247,29 +4261,29 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(new BotStore(f.db).imGateway.publicationMode(id)).toBe("key_updates")
   })
 
-  it("mirrors only new main-thread App messages and replies to the owner's DM, never to groups", async () => {
+  it("mirrors only new Bot replies from the App main thread to the owner's DM", async () => {
     const f = fixture()
     f.host.send({ botId: f.bot.id, requestId: "before", message: "before binding" })
     await eventually(() => f.store.recentTasks()[0]?.state === "completed")
     const dm = await f.binding("dm"),
       group = await f.binding()
     f.host.send({ botId: f.bot.id, requestId: "after", message: "from App" })
-    await eventually(() => f.client.submitReply.mock.calls.length === 2)
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
     expect(f.calls.map((t) => t.threadId)).toEqual([f.bot.threadId, f.bot.threadId])
     expect(f.client.submitReply.mock.calls[0][0].conversationKey).toBe(dm.conversationKey)
-    expect(f.service.history(f.bot.id, dm.id).items.map((i) => i.text)).toEqual(["reply:from App", "from App"])
+    expect(f.service.history(f.bot.id, dm.id).items.map((i) => i.text)).toEqual(["reply:from App"])
     expect(f.service.history(f.bot.id, group.id).items).toEqual([])
     f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
     const local = f.host.send({ botId: f.bot.id, requestId: "local-only", message: "local only" })
     await eventually(() => f.store.getTask(local.id).state === "completed")
-    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(2)
+    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(1)
     expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true,
       bindingId: dm.id, bindingVersion: dm.version, publicationMode: "key_updates" }])
     expect(f.errors).toEqual([])
   })
 
   it.each(["off", "on", "disable-during-run", "enable-during-run", "manual", "key_updates", "sync_conversation"] as const)(
-    "uses the same admission for desktop DM text and tool attachments (%s)", async mode => {
+    "uses the same admission for Bot replies and tool attachments from the App (%s)", async mode => {
       const dir = await mkdtemp(join(tmpdir(), "bot-personal-sync-"))
       cleanups.push(() => rm(dir, { recursive: true, force: true }))
       const filePath = join(dir, "report.md")
@@ -4294,7 +4308,7 @@ describe("authenticated IM on the existing Bot host", () => {
       const expected = mode === "on" || mode === "sync_conversation"
       const task = f.host.send({ botId: f.bot.id, requestId: "local-report", message: "生成文档" })
       await eventually(() => f.store.getTask(task.id).state === "completed")
-      if (expected) await eventually(() => finished.length === 1 && f.client.submitReply.mock.calls.length === 2)
+      if (expected) await eventually(() => finished.length === 1 && f.client.submitReply.mock.calls.length === 1)
       expect(f.host.imFileStatuses(f.bot.id, task.threadId, "result")).toHaveLength(expected ? 1 : 0)
       expect(routes).toEqual(expected ? [dm.conversationKey] : [])
       expect(f.client.submitReply.mock.calls.some(([reply]) => reply.message.content === "已准备")).toBe(expected)
@@ -4323,18 +4337,36 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(read).toThrow()
   })
 
-  it("withdraws unsent App messages and replies when DM sync is turned off", async () => {
+  it("withdraws unsent Bot replies when DM sync is turned off", async () => {
     const f = fixture()
     const dm = await f.binding("dm")
     f.service.disconnected()
     const task = f.store.enqueue({ botId: f.bot.id, requestId: "offline", message: "offline text" })
     f.store.transition(task.id, "running")
     f.store.settle(task.id, "completed", null, "offline reply")
-    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(2)
+    expect(f.service.history(f.bot.id, dm.id).items.map(item => item.text)).toEqual(["offline reply"])
     f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
     expect(f.service.history(f.bot.id, dm.id).items).toEqual([])
     f.store.im.setOnline(f.bot.id, botImScopeId("realm", "owner", dm.id), true)
     expect(f.store.im.beginDelivery()).toBeNull()
+  })
+
+  it("rechecks the DM policy after a Bot reply waits for the delivery lane", async () => {
+    const f = fixture()
+    const dm = await f.binding("dm")
+    const order = new ImDeliveryOrder(() => null)
+    Object.assign(f.client, { deliveryOrder: order })
+    const release = await order.acquire(dm.conversationKey!, "card", nextImDeliveryOrder())
+    const history = () => f.service.history(f.bot.id, dm.id).items
+    try {
+      f.host.send({ botId: f.bot.id, requestId: "queued-dm", message: "生成摘要" })
+      await eventually(() => history().some(item => item.state === "sending"))
+      f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
+    } finally {
+      release()
+    }
+    await eventually(() => history().length === 0)
+    expect(f.client.submitReply).not.toHaveBeenCalled()
   })
 
   it("keeps App Bot failures in the owner's DM even with an active group binding", async () => {
@@ -4347,8 +4379,8 @@ describe("authenticated IM on the existing Bot host", () => {
 
     const dm = await f.binding("dm")
     f.host.send({ botId: f.bot.id, requestId: "after-dm", message: "Another private request" })
-    await eventually(() => f.client.submitReply.mock.calls.length === 2)
-    expect(f.client.submitReply.mock.calls[1][0]).toMatchObject({
+    await eventually(() => f.client.submitReply.mock.calls.length === 1)
+    expect(f.client.submitReply.mock.calls[0][0]).toMatchObject({
       conversationKey: dm.conversationKey,
       message: { content: expect.stringContaining(`错误原因：${failureText}`) }
     })
@@ -4431,9 +4463,9 @@ describe("authenticated IM on the existing Bot host", () => {
       f.store.transition(visible.id, "running")
       f.store.settle(visible.id, "completed", null, "Your report", [file])
       expect(f.db.exec("SELECT source_task_id,text FROM bot_im_outbox ORDER BY queue_seq")[0].values).toEqual([
-        [visible.id, APP_GROUP_MESSAGE_PREFIX + "Deliver my report"], [visible.id, "Your report"]
+        [visible.id, "Your report"]
       ])
-      expect(f.store.im.history(f.bot.id, localBinding.id).items).toHaveLength(2)
+      expect(f.store.im.history(f.bot.id, localBinding.id).items).toHaveLength(1)
       expect(f.errors).toEqual([])
     } finally { await rm(directory, { recursive: true, force: true }) }
   })
@@ -4979,14 +5011,12 @@ describe("authenticated IM on the existing Bot host", () => {
     const reopened = new BotStore(f.db)
     reopened.recover()
     const replies = reopened.im.history(f.bot.id, botImScopeId("realm", "owner", dm.id)).items
-    expect(replies).toHaveLength(2)
+    expect(replies).toHaveLength(1)
     const reply = replies.find(item => item.kind === "bot")
     expect(reply?.state).toBe("pending")
     expect(reply?.text).toContain("应用已重启")
     reopened.recover()
-    expect(reopened.im.history(f.bot.id, botImScopeId("realm", "owner", dm.id)).items).toHaveLength(
-      2
-    )
+    expect(reopened.im.history(f.bot.id, botImScopeId("realm", "owner", dm.id)).items).toHaveLength(1)
     expect(f.calls).toHaveLength(0)
   })
 
@@ -5315,12 +5345,7 @@ describe("authenticated IM on the existing Bot host", () => {
     const second = f.store.enqueue({ botId: f.bot.id, requestId: "two", message: "two" })
     f.store.injectIntoRun(second.id, first.id)
     f.store.settleRun(first.id, [second.id], "completed", null, "combined reply")
-    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(3)
-    for (const text of ["one", "two"]) {
-      const input = f.store.im.beginDelivery()!
-      expect(input.text).toBe(APP_GROUP_MESSAGE_PREFIX + text)
-      f.store.im.delivered(input.id, "accepted")
-    }
+    expect(f.service.history(f.bot.id, dm.id).items.map(item => item.text)).toEqual(["combined reply"])
     const queued = f.store.im.beginDelivery()!
     expect(queued.text).toBe("combined reply")
     const reopened = new BotStore(f.db)
@@ -7842,8 +7867,9 @@ describe("desktop messages to a Zhaohu group", () => {
     for (let i=0; i<2; i++) f.host.sendImConversation(f.bot.id, id, "with-owner", "", intent, ids)
     const files = f.db.exec("SELECT binding_id FROM bot_im_outbox WHERE files_json IS NOT NULL AND source_task_id<>?",
       [tasks[0].id])[0]?.values.flat() ?? []
+    expect(files).toEqual(intent === "app" ? [] : [id])
     const personal = botImScopeId("realm", "owner", dm.id)
-    expect(files.sort()).toEqual(intent === "app" ? [personal] : [id, personal].sort())
+    expect(f.db.exec("SELECT id FROM bot_im_outbox WHERE binding_id=?", [personal])[0].values).toEqual([])
   })
 
   it.each(["key_updates", "sync_conversation", "manual"] as const)(

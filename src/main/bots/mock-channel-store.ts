@@ -30,6 +30,14 @@ import {
   parseBotChannelSource as parseBotMockSource
 } from "./mock-channel-validation"
 
+const desktopInputCall = "desktop-input"
+const desktopInputKey = createHash("sha256").update(desktopInputCall).digest("hex")
+
+function validateDeliveryFiles(files: BotDeliveredFile[]) {
+  if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
+    throw new BotError("INVALID_INPUT", "交付附件记录无效")
+}
+
 // Old clients recorded a definite platform rejection as blocked. Other blocked and unknown
 // receipts can represent an expired grant or a message the group may already have received.
 const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
@@ -924,8 +932,9 @@ export class BotMockChannelStore {
   withdrawAppDmPosts(bindingId: string): void {
     this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='app_sync_disabled'
       WHERE state='pending' AND attempts=0 AND o.binding_id=? AND EXISTS (
-        SELECT 1 FROM bot_im_outbox input WHERE input.id='im-input-'||o.source_task_id
-        AND input.binding_id=o.binding_id AND input.delivery_kind='dm_input'
+        SELECT 1 FROM bot_tasks t WHERE t.id=o.source_task_id
+        AND json_extract(t.origin_json,'$.appReplyDm.bindingId')=o.binding_id
+        AND json_extract(t.origin_json,'$.appReplyDm.grantVersion')=o.grant_version
       )`, [bindingId])
   }
 
@@ -1158,29 +1167,22 @@ export class BotMockChannelStore {
     return this.owner.imGateway.personalBinding(task.botId, acceptedAt, task.spaceId, group)
   }
 
-  /** Text and files may mirror only an input admitted to this same grant. Never backfill on enable. */
-  private personalAppTarget(task: BotTask, input = false) {
+  captureAppReplyTarget(task: BotTask): void {
+    if (task.origin.kind !== "user") return
     const route = this.ownerTarget(task)
     if (!route || !this.personalPolicy(route.id).conversation) return
-    if (!input && !this.rows(
-      "SELECT 1 FROM bot_im_outbox WHERE id=? AND binding_id=? AND grant_version=? AND delivery_kind='dm_input' AND state!='blocked'",
-      [`im-input-${task.id}`, route.id, route.binding.version]
-    ).length) return
-    return route
+    task.origin.appReplyDm = { bindingId: route.id, grantVersion: route.binding.version }
+    this.run("UPDATE bot_tasks SET origin_json=? WHERE id=?", [JSON.stringify(task.origin), task.id])
   }
 
-  mirrorAppInput(task: BotTask, text: string): void {
-    const route = this.personalAppTarget(task, true)
-    if (!route) return
-    const [convo] = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [route.id])
-    if (!convo) return
-    this.enqueue(
-      `INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,
-        reply_to_message_id,source_task_id,text,state,created_at,delivery_kind)
-        VALUES(?,?,?,?,?,?,?,?,'pending',?,'dm_input')`,
-      [`im-input-${task.id}`, task.botId, route.id, route.binding.version, String(convo.id),
-        `app-${task.id}`, task.id, APP_GROUP_MESSAGE_PREFIX + (text.trim() || "分享了附件"), this.now()]
-    )
+  /** Recheck the original destination and policy for Bot text and files. Never backfill on enable. */
+  private personalAppTarget(task: BotTask) {
+    const grant = task.origin.kind === "user" && task.origin.appReplyDm
+    if (!grant) return
+    const route = this.ownerTarget(task)
+    if (route?.id !== grant.bindingId || route.binding.version !== grant.grantVersion ||
+        !this.personalPolicy(route.id).conversation) return
+    return route
   }
 
   /** Mirror new personal replies and their work attachments; never copy group/external transcripts. */
@@ -1308,7 +1310,7 @@ export class BotMockChannelStore {
       conversationId = source.conversationId
       messageId = source.messageId ?? `app-${task.id}`
       version = source.grantVersion
-    } else if (!groupOnly && task.origin.kind === "user" && !task.workId && task.threadContext?.groupScopeId) {
+    } else if (!groupOnly && task.origin.kind === "user" && !task.workId && (task.spaceId || task.threadContext?.groupScopeId)) {
       return this.ownerDeliveryTarget(task)
     } else {
       if (
@@ -1693,14 +1695,21 @@ ${help.instruction.slice(0, 500)}
     )
     if (this.db.getRowsModified()) this.changed()
   }
+  /** App input files belong only to the selected group post, never to a Bot reply. */
+  publishGroupInputFiles(task: BotTask, files: BotDeliveredFile[]) {
+    if (this.transport !== "im" || !files.length) return
+    validateDeliveryFiles(files)
+    const target = this.deliveryTarget(task, true)
+    if (!target) return
+    if (files.some(file => file.size > BOT_IM_FILE_MAX_BYTES))
+      throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发送。")
+    this.enqueueFiles(task, desktopInputCall, files, 0, target)
+  }
   publishFiles(task: BotTask, callId: string, files: BotDeliveredFile[], startIndex = 0, receiptIds?: string[]) {
     if (this.transport !== "im" || !files.length) return
-    if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
-      throw new BotError("INVALID_INPUT", "交付附件记录无效")
+    validateDeliveryFiles(files)
     const target = this.deliveryTarget(task)
     if (!target) return
-    if (callId === "desktop-input" && files.some(file => file.size > BOT_IM_FILE_MAX_BYTES))
-      throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发送。")
     return this.transaction(() => {
       this.enqueueFiles(task, callId, files, startIndex, target, receiptIds)
       const group = this.syncedGroup(task)
@@ -2122,13 +2131,17 @@ ${help.instruction.slice(0, 500)}
     if (kind.startsWith("group_update:"))
       return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).progress
     if (row.channel_kind !== "dm") return true
+    // Never forward App inputs, including copies still queued when the App restarted.
+    if (kind === "dm_input" || row.call_key === desktopInputKey) return false
     const source = String(row.source_task_id)
-    const related = this.rows(`SELECT o.delivery_kind,o.state,o.bot_id,o.created_at,t.space_id,
+    const related = this.rows(`SELECT o.delivery_kind,o.state,t.bot_id,t.created_at,t.space_id,
       CASE WHEN t.space_id IS NULL THEN COALESCE(json_extract(t.origin_json,'$.appGroupBindingId'),
         json_extract(t.mock_source_json,'$.bindingId')) END AS group_id
-      FROM bot_im_outbox o LEFT JOIN bot_tasks t ON t.id=o.source_task_id
-      WHERE o.id IN (?,?) AND o.binding_id=? AND o.grant_version=? AND o.delivery_kind IN ('dm_input','dm_progress')`,
-      [`im-input-${source}`, `im-personal-${source}`, bindingId, row.grant_version])[0]
+      FROM bot_tasks t LEFT JOIN bot_im_outbox o ON o.id='im-personal-'||t.id
+        AND o.binding_id=? AND o.grant_version=? AND o.delivery_kind='dm_progress'
+      WHERE t.id=? AND (o.id IS NOT NULL OR (json_extract(t.origin_json,'$.appReplyDm.bindingId')=?
+        AND json_extract(t.origin_json,'$.appReplyDm.grantVersion')=?))`,
+      [bindingId, row.grant_version, source, bindingId, row.grant_version])[0]
     if (!related) {
       // A same-Bot move retains the remote DM grant. Do not deliver late
       // personal answers or tool files from the previously selected chat.
@@ -2152,12 +2165,12 @@ ${help.instruction.slice(0, 500)}
       related.group_id == null ? undefined : String(related.group_id))
     if (route?.id !== bindingId) return false
     const policy = this.personalPolicy(bindingId)
-    return related.delivery_kind === "dm_input" ? policy.conversation : policy.progress
+    return related.delivery_kind === "dm_progress" ? policy.progress : policy.conversation
   }
   mayDeliver(id: string, stage: "start" | "continuation" = "start"): boolean {
     const row = this.rows(
       `SELECT o.state,o.reason_code,b.revoked,b.online,b.grant_version,o.grant_version AS frozen,
-        o.delivery_kind,o.binding_id,o.source_task_id,b.kind AS channel_kind,bot.archived,bot.deleting
+        o.delivery_kind,o.call_key,o.binding_id,o.source_task_id,b.kind AS channel_kind,bot.archived,bot.deleting
         FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.id=?`,
       [id]
     )[0]

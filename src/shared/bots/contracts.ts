@@ -267,6 +267,8 @@ export type BotTaskOrigin = {
   | { kind: "mock"; bindingId: string; eventId: string }
   | {
       kind: "user"
+      /** Owner DM eligible for Bot output at admission. App inputs stay out of the DM outbox. */
+      appReplyDm?: { bindingId: string; grantVersion: number }
       /** Host-created Task Detail comment, eligible for a direct Q&A reply. */
       boardComment?: true
       questionOnly?: true

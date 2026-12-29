@@ -10,7 +10,7 @@ import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../.
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { EMPTY_GROUP_DRAFT, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
-import type { BotChannelHint } from "@/lib/bot-message-channels"
+import { appSyncLabel, type BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -66,7 +66,7 @@ export function ImGroupComposer({
   const oneOff = destination === "group" && intent !== "group"
   const audienceLabel = oneOff ? "仅本条发群" :
     channelHint?.label ?? (conversation.ownerDm?.syncConversation
-      ? destination === "sync" ? "私聊及招乎群" : "同步至本人私聊"
+      ? appSyncLabel(true, destination === "sync" ? "招乎群" : undefined)
       : destination === "sync" ? "同步到群" : "在 App 讨论")
   const audienceText = channelHint?.compact && !oneOff ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>

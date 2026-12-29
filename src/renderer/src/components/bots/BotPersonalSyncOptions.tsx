@@ -38,12 +38,12 @@ export function BotPersonalSyncOptions({ binding, sync, busy }: {
     <fieldset className="bot-group-publication-options" disabled={busy || saving}>
       <legend>哪些内容同步到本人私聊？</legend>
       {settings.mode === "conversation_only" && <p className="bot-im-connect-hint" role="status">
-        当前为「仅同步对话」，沿用旧设置。选择下方任一方式后生效。
+        当前沿用「仅同步对话」，只同步 Bot 回复及随附文件。
       </p>}
       {([
-        ["manual", "不自动同步 App 对话和任务进展。"],
+        ["manual", "不自动同步 App 中的 Bot 回复和任务进展。"],
         ["key_updates", "同步任务的重要进展和成果。"],
-        ["sync_conversation", "同步任务进展，以及 App 当前会话中的消息、回复和附件。"]
+        ["sync_conversation", "同步任务进展、Bot 回复和交付的文件。你在 App 发送的文字和附件不会转发到私聊。"]
       ] as const).map(([mode, hint]) => (
         <label key={mode}>
           <input type="radio" name={name} checked={settings.mode === mode}

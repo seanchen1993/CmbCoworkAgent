@@ -54,7 +54,7 @@ function groupNotice({ group, linkedMain, independent, toGroup, toDm, unavailabl
   if (toGroup && group) return `App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会同步到「${group.name}」，群成员可见。`
   if (linkedMain) return "群里 @Bot 时，回复可能参考接群前的私聊记录。"
   if (independent.length) return "各群独立对话，主对话的新消息不会发到这些群。"
-  if (toDm) return "App 发起的对话和附件会同步到本人私聊。"
+  if (toDm) return "Bot 回复和交付的文件会同步到本人私聊。你在 App 发送的文字和附件不会转发到私聊。"
   if (unknownDm) return "请先核对招乎私聊的同步设置。"
   return "当前 App 对话不会逐条同步到招乎。"
 }
