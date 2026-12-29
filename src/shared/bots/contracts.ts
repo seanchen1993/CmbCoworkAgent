@@ -448,11 +448,31 @@ export function botTaskGroupId(task: Pick<BotTask, "origin">): string | undefine
     : undefined
 }
 
+export function botGroupMemberThread(groupId: string, botId: string): string {
+  return `group-${groupId}-${botId}`
+}
+
+/** Only a turn in the member's shared conversation can be steered by a new room post. */
+export function usesBotGroupMemberThread(task: BotTask): boolean {
+  const groupId = botTaskGroupId(task)
+  return !!groupId && task.threadId === botGroupMemberThread(groupId, task.botId)
+}
+
+/** Includes background work that has outlived the task preview window. */
+export function isBotGroupMemberThread(threadId: string, groupId: string, botId: string): boolean {
+  const member = botGroupMemberThread(groupId, botId)
+  return threadId === member || threadId.startsWith(`${member}-work-`)
+}
+
 /** App rooms have no private Work audience. Each promoted request keeps its own room-scoped thread. */
-export function botGroupTaskThread(task: Pick<BotTask, "id" | "botId" | "origin">): string | undefined {
+export function botGroupTaskThread(task: Pick<BotTask, "id" | "botId" | "origin"> & { threadId?: string }): string | undefined {
   const groupId = botTaskGroupId(task)
   if (!groupId) return
-  const member = `group-${groupId}-${task.botId}`
+  const member = botGroupMemberThread(groupId, task.botId)
+  // A receipt has its own task id. Admission pins it to the verified launcher's thread.
+  const receipt = (task.origin.kind === "notification" && task.origin.sourceTaskId) ||
+    (task.origin.kind === "bot" && !task.origin.expectsReply && !task.origin.feedbackForTaskId)
+  if (receipt && task.threadId && isBotGroupMemberThread(task.threadId, groupId, task.botId)) return task.threadId
   return task.origin.collaborationExecution ? `${member}-work-${task.id}` : member
 }
 

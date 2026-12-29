@@ -75,6 +75,28 @@ function previewTasks(
   }
 }
 
+async function verifyRoomSidebar(page: Page) {
+  const row = page.locator('[data-bot-row-key="group:local-group"]')
+  const threadId = "group-local-group-bot-work-run"
+  const tasks = previewTasks([{
+    id: "run", botId: "bot", threadId, state: "waiting_user",
+    origin: { kind: "group", groupId: "local-group", messageId: "question",
+      collaborationExecution: { parentThreadId: "group-local-group-bot", title: "审核", goal: "审核第一批" } }
+  }])
+  const update = (pending: typeof tasks, backgroundThreads: string[]) =>
+    page.evaluate(activity => {
+      const fixture = Reflect.get(window, "fixture")
+      Object.assign(fixture, activity)
+      fixture.bump()
+    }, { tasks: pending, backgroundThreads })
+  await update(tasks, [])
+  await row.getByText("等待你确认", { exact: true }).waitFor()
+  await update([], [threadId])
+  await row.getByText("正在处理", { exact: true }).waitFor()
+  await update([], [])
+  await row.getByText("1 位 Bot", { exact: true }).waitFor()
+}
+
 async function verifyPrivateSidebar(page: Page) {
   // The private conversation and the task directory have separate unread cursors.
   await page.evaluate(() => {
@@ -339,6 +361,7 @@ async function main() {
       console.error(error.stack)
     })
     await page.getByLabel("产品协作群消息记录").waitFor()
+    await verifyRoomSidebar(page)
     if (process.argv.includes("--private-sidebar")) {
       await verifyPrivateSidebar(page)
       assert.deepEqual(errors, [])

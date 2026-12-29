@@ -30,7 +30,7 @@ import { BotGroupQuestionAnswer } from "./BotGroupQuestionAnswer"
 import { BotGroupSearch } from "./BotGroupSearch"
 import { botGroupQuestionHistory, botGroupQuestionReplies } from "@/lib/bot-question-history"
 import { GroupComposerActions, type GroupExecution } from "./GroupComposerActions"
-import { botGroupActiveTasks } from "@/lib/bot-group-question"
+import { botGroupActiveTasks, botGroupBackgroundMembers } from "@/lib/bot-group-question"
 import { useGroupQuestions, type BotGroupPendingQuestion } from "./use-group-questions"
 import { BotMentionLabel } from "./BotMentionLabel"
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
@@ -57,6 +57,7 @@ import {
   ChatFileWorkspaceContext,
   ChatPresentationContext
 } from "@/components/chat/chat-presentation-context"
+import { usesBotGroupMemberThread } from "../../../../shared/bots/contracts"
 import type {
   BotClient,
   BotAttachmentRecipient,
@@ -365,10 +366,7 @@ export function BotGroupConversation({
   }
   const running = botGroupActiveTasks(group.id, tasks)
   const [stopping, setStopping] = useState(false)
-  const backgroundMembers = group.memberIds.filter((id) => {
-    const thread = `group-${group.id}-${id}`
-    return backgroundThreads.includes(thread) || collaborationThreads.includes(thread)
-  })
+  const backgroundMembers = botGroupBackgroundMembers(group, backgroundThreads, collaborationThreads)
   const executing = running.length > 0 || backgroundMembers.length > 0
   const stop = async () => {
     if (stopping) return
@@ -386,7 +384,8 @@ export function BotGroupConversation({
     (backgroundMembers.length
       ? undefined
       : (running.find((task) => task.state === "waiting_user") ?? running[0]))
-  const activityBot = bots.find((bot) => bot.id === (activityTask?.botId ?? backgroundMembers[0]))
+  const activity = activityTask ?? backgroundMembers[0]
+  const activityBot = bots.find((bot) => bot.id === activity?.botId)
   useEffect(() => {
     let disposed = false,
       pending = false,
@@ -1029,7 +1028,7 @@ export function BotGroupConversation({
               <div className="bot-group-progress">
                 {activityBot && (
                   <BotRuntimeAvatar
-                    threadId={activityTask?.threadId ?? `group-${group.id}-${activityBot.id}`}
+                    threadId={activity.threadId}
                     color={activityBot.color}
                     shape={activityBot.shape}
                     size={28}
@@ -1056,12 +1055,12 @@ export function BotGroupConversation({
                     </span>
                   ))}
                   {backgroundMembers
-                    .filter((id) => !running.some((task) => task.botId === id))
-                    .map((id, index) => (
-                      <span key={id}>
+                    .filter(({ botId }) => !running.some((task) => task.botId === botId))
+                    .map(({ botId, collaborating }, index) => (
+                      <span key={botId}>
                         {(running.length > 0 || index > 0) && "；"}
-                        {bots.find((bot) => bot.id === id)?.name ?? "Bot"}
-                        {collaborationThreads.includes(`group-${group.id}-${id}`) ? " 正在协作…" : " 正在工作…"}
+                        {bots.find((bot) => bot.id === botId)?.name ?? "Bot"}
+                        {collaborating ? " 正在协作…" : " 正在工作…"}
                       </span>
                     ))}
                 </div>
@@ -1085,7 +1084,7 @@ export function BotGroupConversation({
               readAttachmentImages={readAttachmentImages}
               send={send}
               jumpToReply={jumpToReply}
-              hasQuestions={questions.length > 0}
+              hasQuestions={questions.some(({ task }) => usesBotGroupMemberThread(task))}
             />
           </BotMessageReactionsProvider>
         )}

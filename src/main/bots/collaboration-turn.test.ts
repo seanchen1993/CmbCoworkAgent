@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { AIMessage, HumanMessage, ToolMessage } from "@langchain/core/messages"
-import type { BotTask } from "../../shared/bots/contracts"
+import { botGroupMemberThread, type BotTask } from "../../shared/bots/contracts"
 import { botGroupActiveTasks, botGroupQuestion } from "../../renderer/src/lib/bot-group-question"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { createForegroundWorkBudget } from "../agent/foreground-work-budget"
@@ -9,6 +9,7 @@ import { botDispatchFeedback } from "../agent/bot-dispatch-feedback"
 import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
 import { collaborationTurn } from "./collaboration-turn"
+import { botConnectorIds } from "./connector-policy"
 import { canDeliverBotFeedback, canSteerBotTask } from "./continuation"
 import { createBotGroupDeliveryCheck } from "./group-delivery"
 import { isBotCommunicationTurn } from "./prompt"
@@ -37,6 +38,211 @@ function room() {
 }
 
 describe("App collaboration scheduling and return routes", () => {
+  it("integrates a late child on the promoted caller thread and replies once to the original Bot", async () => {
+    const { store, a, b } = room()
+    const c = store.create({ name: "核对", instructions: "", color: "#188e87", modelRef: null })
+    const runs: BotTask[] = []
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    const host: LocalBotHost = new LocalBotHost(store, {
+      onAvailable: () => () => {},
+      acquire: (_bot, task) => ({
+        release: vi.fn(),
+        execute: async () => {
+          runs.push(task)
+          if (task.requestId === "root") host.delegate(task.id, b.id, "准备并核对", "assign")
+          if (task.botId === b.id && collaborationTurn(task) === "assignment") {
+            host.delegate(task.id, c.id, "核对文件", "child")
+            return { state: "completed", collaborationExecution: plan(task) }
+          }
+          if (task.botId === c.id) await pending
+          return { state: "completed", result: task.botId === b.id && task.requestId.startsWith("reply-") ? "已整合" : "已处理" }
+        }
+      })
+    }, Number.POSITIVE_INFINITY)
+    cleanup.push(async () => { release(); await host.stop() })
+    host.send({ botId: a.id, requestId: "root", message: "请协调核对" })
+    await vi.waitFor(() => expect(runs.some(t => t.workId && store.getTask(t.id).state === "completed")).toBe(true))
+    const worker = runs.find(t => t.workId)!
+    expect(store.exchange(a.id, worker.id).reply).toBeNull()
+    release()
+    await vi.waitFor(() => expect(store.exchange(a.id, worker.id).reply).toMatchObject({ message: "已整合", delivered: true }))
+    expect(runs.filter(t => t.requestId.startsWith("reply-"))).toMatchObject([
+      { botId: b.id, workId: worker.workId, threadId: worker.threadId },
+      { botId: a.id, threadId: a.threadId }
+    ])
+    const replyLink = runs.find(t => t.botId === a.id && t.requestId.startsWith("reply-"))!.requestId.slice(6)
+    expect(host.exchangeHistory(a.id, replyLink).anchor).toMatchObject({
+      taskId: worker.id, reply: { message: "已整合", delivered: true }
+    })
+    expect(() => host.exchangeHistory(c.id, replyLink)).toThrow()
+    expect(() => host.exchange(a.id, replyLink)).toThrow()
+    const child = runs.find(t => t.botId === c.id)!
+    const history = host.exchangeHistory(b.id, child.id, undefined, undefined, worker.workId)
+    expect(history.anchor.taskId).toBe(child.id)
+    expect(history.items.map(item => item.taskId)).toContain(child.id)
+    expect(() => host.exchangeHistory(b.id, child.id)).toThrow()
+    expect(() => host.exchange(b.id, child.id, undefined, worker.workId)).toThrow()
+    expect(store.recentTasks().some(t => t.origin.kind === "work_result")).toBe(false)
+  })
+
+  it.each(["outbox", "queued", "after transfer", "interrupted", "stopped"] as const)(
+    "preserves the exact integration route when the child returns (%s)", timing => {
+      const { store, a, b, send, active, db } = room()
+      const c = store.create({ name: "核对", instructions: "", color: "#188e87", modelRef: null })
+      const root = active(send("root"))
+      const peer = active(store.delegate(root.id, b.id, "检查", "assign"))
+      store.settle(root.id, "completed", null)
+      const transfer = () => active(store.promoteCollaboration(peer.id, plan(peer)))
+      let work = timing === "after transfer" ? transfer() : undefined
+      const child = active(store.delegate(peer.id, c.id, "核对", "child"))
+      store.settle(child.id, "completed", null, "已核对")
+      if (timing === "queued" || timing === "interrupted") store.flushReplies()
+      work ??= transfer()
+      store.settle(work.id, "completed", null, "待整合")
+      store.flushReplies()
+      const callback = active(store.nextQueued([])!)
+      expect(callback).toMatchObject({ threadId: work.threadId, workId: work.workId,
+        requestId: "reply-" + child.id, origin: { upstreamTaskId: peer.id, rootTaskId: root.id, returnWorkId: work.workId } })
+      expect(store.peerHandoffSource(callback)?.id).toBe(peer.id)
+      const resumed = timing === "interrupted" ? new BotStore(db) : store
+      if (timing === "stopped") {
+        expect(store.stopConversationPeers(a.id, a.threadId).tasks.map(t => t.id)).toContain(callback.id)
+        store.settle(callback.id, "cancelled", null)
+        store.flushReplies()
+        expect(store.recentTasks().filter(t => t.state === "queued")).toEqual([])
+        expect(store.exchange(a.id, peer.id).reply).toBeNull()
+        return
+      }
+      if (timing === "interrupted") resumed.recover()
+      else resumed.settle(callback.id, "completed", null, "已整合")
+      resumed.flushReplies()
+      resumed.flushReplies()
+      expect(resumed.recentTasks().filter(t => t.state === "queued")).toMatchObject([
+        { requestId: "reply-" + callback.id, threadId: a.threadId, origin: { kind: "bot", fromBotId: b.id } }
+      ])
+      expect(resumed.exchange(a.id, peer.id).reply?.message).toContain(timing === "interrupted" ? "重启" : "已整合")
+    }
+  )
+
+  it.each(["queued", "outbox", "after transfer", "legacy history"] as const)(
+    "keeps both returns of a nested room assignment on their own executors (%s)", timing => {
+      const { store, a, b, group, active, post, db } = room()
+      const c = store.create({ name: "核对", instructions: "", color: "#188e87", modelRef: null })
+      store.saveGroup({ name: group.name, memberIds: [...group.memberIds, c.id] }, group)
+      const root = active(post("room-chain"))
+      const transfer = (task: BotTask) => active(store.promoteCollaboration(task.id, plan(task)))
+      const early = timing === "after transfer" || timing === "legacy history"
+      let coordinator = early ? transfer(root) : undefined
+      const peer = active(store.delegate(root.id, b.id, "检查", "assign"))
+      let worker = early ? transfer(peer) : undefined
+      const child = active(store.delegate(peer.id, c.id, "核对", "child"))
+      const finish = (task: BotTask, result: string) => store.settle(task.id, "completed", null, result, undefined, true)
+      if (worker) finish(worker, "待整合")
+      finish(child, "内部核对")
+      if (timing === "queued") store.flushReplies()
+      if (!worker) {
+        worker = transfer(peer)
+        finish(worker, "待整合")
+      }
+      store.flushReplies()
+      const callback = active(store.nextQueued([])!)
+      expect(callback).toMatchObject({ requestId: "reply-" + child.id, threadId: worker.threadId,
+        botId: b.id, origin: { upstreamTaskId: peer.id, groupId: group.id } })
+      expect(callback.workId).toBeUndefined()
+      expect(store.peerHandoffSource(callback)?.id).toBe(peer.id)
+      finish(callback, "已整合")
+      if (timing === "queued") store.flushReplies()
+      coordinator ??= transfer(root)
+      finish(coordinator, "待汇总")
+      store.flushReplies()
+      const final = active(store.nextQueued([])!)
+      expect(final).toMatchObject({ requestId: "reply-" + callback.id, threadId: coordinator.threadId,
+        botId: a.id, origin: { rootTaskId: root.id, groupId: group.id } })
+      expect(final.origin).not.toHaveProperty("upstreamTaskId")
+      finish(final, "汇总")
+      if (timing === "legacy history") {
+        // The old App integrated on the member thread. Reading that receipt cannot grant a rerun.
+        db.run("UPDATE bot_tasks SET thread_id=? WHERE id=?", [peer.threadId, callback.id])
+      }
+      expect(store.exchange(a.id, peer.id, group.id).reply).toMatchObject({ message: "已整合", delivered: true })
+      const link = final.requestId.slice(6)
+      expect(store.exchangeHistory(a.id, link, group.id).anchor.taskId).toBe(peer.id)
+      expect(() => store.exchangeHistory(a.id, link)).toThrow()
+      expect(() => store.exchangeHistory(c.id, link, group.id)).toThrow()
+      expect(() => store.exchangeHistory(a.id, peer.id, group.id, link)).toThrow()
+      expect(store.exchangeHistory(b.id, peer.id, group.id).anchor.reply?.message).toBe("已整合")
+      expect(store.groupMessages(group.id).some(m => m.text === "内部核对" || m.text === "已整合")).toBe(false)
+      if (timing === "legacy history") {
+        db.run("UPDATE bot_tasks SET thread_id=? WHERE id=?", [b.threadId, callback.id])
+        expect(store.exchange(a.id, peer.id, group.id).reply).toBeNull()
+        expect(() => store.exchangeHistory(a.id, link, group.id)).toThrow()
+      }
+      store.flushReplies()
+      expect(store.nextQueued([])).toBeNull()
+    }
+  )
+
+  it("blocks a mismatched saved room receipt without delaying a valid reply", () => {
+    const { store, a, b, group, active, post, send, db } = room()
+    const other = store.saveGroup({ name: "另一群", memberIds: group.memberIds })
+    const root = active(post("room"))
+    const worker = active(store.promoteCollaboration(root.id, plan(root)))
+    const child = active(store.delegate(worker.id, b.id, "原群", "assign"))
+    store.settle(worker.id, "completed", null, "", undefined, true)
+    store.settle(child.id, "completed", null, "原群结果", undefined, true)
+    // Model a stale persisted caller, not a change authorized through the live API.
+    db.run("UPDATE bot_tasks SET thread_id=? WHERE id=?", [botGroupMemberThread(other.id, a.id), worker.id])
+    const privateRoot = active(send("private"))
+    const peer = active(store.delegate(privateRoot.id, b.id, "私聊", "assign"))
+    store.settle(privateRoot.id, "completed", null)
+    store.settle(peer.id, "completed", null, "私聊结果")
+    store.flushReplies()
+    store.flushReplies()
+    expect(store.recentTasks().filter(t => t.state === "queued")).toMatchObject([
+      { requestId: "reply-" + peer.id, threadId: a.threadId }
+    ])
+    expect(store.exchange(a.id, child.id, group.id).reply?.delivered).toBe(false)
+    expect(() => store.exchange(a.id, child.id, other.id)).toThrow()
+  })
+
+  it.each(["active", "completed", "suppressed", "unrelated"] as const)(
+    "requires the original private user command for a notification's handoff (%s)", state => {
+      const { store, a, b, send, active } = room()
+      store.update({ ...a, expectedVersion: a.version, allowedConnectorIds: ["shared", "caller"] })
+      store.update({ ...b, expectedVersion: b.version, allowedConnectorIds: ["shared", "recipient"] })
+      const source = active(send("root"))
+      store.acceptCommand(source.id, { id: "check", threadId: a.threadId, command: "check", cwd: "/test", startedAt: 1 })
+      store.settle(source.id, "completed", null)
+      store.settleCommand({ id: "check", threadId: a.threadId, exitCode: 0, output: "ok", truncated: false, cancelled: false })
+      const notification = active(state === "unrelated"
+        ? store.enqueue({ botId: a.id, requestId: "other", message: "check" },
+          { kind: "notification", notificationKind: "command", key: "check" })
+        : store.nextQueued([])!)
+      const peer = active(store.delegate(notification.id, b.id, "检查网页", "assign"))
+      expect(collaborationTurn(peer)).toBe("assignment")
+      if (state !== "active") store.settle(notification.id, "completed", null)
+      if (state === "suppressed") store.stopRunCommands(a.threadId, ["check"])
+      if (state === "unrelated" || state === "suppressed") {
+        expect(() => store.promoteCollaboration(peer.id, plan(peer))).toThrow("原用户交办")
+        expect(store.getTask(peer.id).workId).toBeUndefined()
+        return
+      }
+      const worker = active(store.promoteCollaboration(peer.id, plan(peer)))
+      expect(botConnectorIds(store, worker)).toEqual(["shared"])
+      expect(store.canPresentCollaborationInput(a.id, worker)).toBe(true)
+      if (state === "active") store.settle(notification.id, "completed", null)
+      const correction = active(send("correction"))
+      const note = store.delegate(correction.id, b.id, "仅核对", "note", [], worker.id)
+      expect(store.injectIntoRun(note.id, worker.id)).toBe(true)
+      store.settle(correction.id, "completed", null)
+      store.settleRun(worker.id, [note.id], "completed", null, "已核对")
+      store.flushReplies()
+      expect(store.nextQueued([])).toMatchObject({ threadId: a.threadId,
+        requestId: "reply-" + worker.id, origin: { rootTaskId: notification.id } })
+    }
+  )
+
   it("frees the recipient thread and queues exactly one reply behind a busy caller", async () => {
     const { store, a, b } = room()
     const unrelated = store.create({ name: "其他", instructions: "", modelRef: null, color: "#188e87" })

@@ -57,6 +57,7 @@ const state=window.historyFixture={reads:[],media:[],saves:[],privateSaves:[],gr
  const bots=['current','removed'].includes(mode)?[author,peer]:mode.startsWith('empty')?[]:[peer];
  root.render(<><Panel/>{mode==='native-links'?<ChatPresentationContext.Provider value='bot'><StreamingMarkdown threadId='group-g-native'>{'[URI相对文件](%41.md) '+String.fromCharCode(96)+'%41.md'+String.fromCharCode(96)}</StreamingMarkdown><BotMessageFilePreview client={client} botId='native' threadId='group-g-native' name='Native'/></ChatPresentationContext.Provider>:mode==='private'?<><BotDeliveredFile client={client} botId='private-bot' threadId='private-thread' filePath='/private/report.md'/><BotMessageFilePreview client={client} botId='private-bot' threadId='private-thread' name='Private'/></>:<><BotGroupConversation key={mode} client={client} group={group} bots={bots}
  collaborationThreads={mode==='delegated'?['group-g-peer']:['group-else-peer']}
+ backgroundThreads={mode==='independent-command'?['group-g-peer-work-run']:['group-else-peer-work-run','group-g-author-work-run']}
  tasks={mode==='current'?[{id:'task',threadId:'group-g-peer',botId:'peer',state:'running',origin:{kind:'group',groupId:'g',messageId:'request'}}]:[]} revision={1} userInitials='U' detailOpen={false} onEdit={()=>{}} onDetails={()=>{}} onOpenBot={()=>{}} onBrowser={()=>{}} onFiles={()=>{}}/><BotFilesPanel key={'library-'+mode} client={client} group={group} bot={bots.find(bot=>group.memberIds.includes(bot.id))} peers={bots}/></>}</>);
 }};
 const libraryPage=()=>({files:[{path:'library.md',is_dir:false,size:12,modified_at:'2026-10-25T00:00:00Z'}],cursor:null});
@@ -170,13 +171,19 @@ state.render('removed');`
     await stop.click()
     assert.equal(await input.innerText(), "留作补充")
     assert.equal(await page.evaluate(() => (window as any).historyFixture.requests.length), 0)
-    await input.fill("")
+    await input.press("ControlOrMeta+a")
+    await input.press("Backspace")
+    await send.waitFor({ state: "detached" })
     assert.deepEqual(await page.evaluate(() => (window as any).historyFixture.stops), ["g"],
       "whole-group Stop must address the group, including owners absent from the running list")
     await page.evaluate(() => (window as any).historyFixture.render("delegated"))
     await page.locator(".bot-group-progress").getByText(/Remaining member.*协作/).waitFor()
     await stop.click()
     assert.deepEqual(await page.evaluate(() => (window as any).historyFixture.stops), ["g", "g"])
+    await page.evaluate(() => Reflect.get(window, "historyFixture").render("independent-command"))
+    await page.locator(".bot-group-progress").getByText(/Remaining member.*工作/).waitFor()
+    await stop.click()
+    assert.deepEqual(await page.evaluate(() => Reflect.get(window, "historyFixture").stops), ["g", "g", "g"])
     await page.evaluate(() => (window as any).historyFixture.render("discussion-limit"))
     await stop.waitFor({ state: "detached" })
     await send.waitFor()

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest"
-import type { BotTask, BotTaskState } from "../../../shared/bots/contracts"
+import { usesBotGroupMemberThread, type BotTask, type BotTaskState } from "../../../shared/bots/contracts"
 import type { UserInputRequest } from "@/types"
-import { botGroupActiveTasks, botGroupQuestion } from "./bot-group-question"
+import {
+  botGroupActiveTasks,
+  botGroupBackgroundMembers,
+  botGroupQuestion,
+  botGroupThreadsById
+} from "./bot-group-question"
 
 const task: BotTask = {
   id: "task",
@@ -23,6 +28,46 @@ const request: UserInputRequest = {
 }
 
 describe("group question ownership", () => {
+  const group = { id: "room", memberIds: ["member"] }
+  const execution: BotTask = {
+    ...task,
+    threadId: "group-room-member-work-task",
+    origin: {
+      ...task.origin,
+      collaborationExecution: { parentThreadId: task.threadId, title: "审核", goal: "审核第一批" }
+    }
+  }
+  it("keeps member and independent questions separate, including background continuations", () => {
+    const other: BotTask = {
+      ...execution, id: "other", botId: "former", threadId: "group-room-former-work-other"
+    }
+    const caller = { ...task, state: "running" as const }
+    const resumed: BotTask = {
+      ...execution, id: "callback",
+      origin: { kind: "notification", notificationKind: "command", sourceTaskId: execution.id, groupId: group.id, key: "done" }
+    }
+    expect(usesBotGroupMemberThread(task)).toBe(true)
+    for (const owner of [execution, resumed]) {
+      const inbox = { ...request, botTaskId: owner.id, threadId: owner.threadId }
+      expect(usesBotGroupMemberThread(owner)).toBe(false)
+      expect(botGroupQuestion(group.id, owner, inbox)).toBe(inbox)
+      expect(botGroupQuestion(group.id, caller, inbox)).toBeNull()
+      expect(botGroupActiveTasks(group.id, [caller, owner])).toEqual([caller, owner])
+      const threads = botGroupThreadsById([group], [caller, owner, other, { ...execution, threadId: "private" }])
+      expect([...threads.get(group.id)!]).toEqual([task.threadId, execution.threadId])
+    }
+  })
+
+  it("keeps a group stoppable beyond the recent task window without following another room or former member", () => {
+    const foreign = ["group-other-member-work-task", "group-room-former-work-task", "private"]
+    expect(botGroupBackgroundMembers(group, foreign, [])).toEqual([])
+    expect(botGroupBackgroundMembers(group, [...foreign, execution.threadId], [])).toEqual([
+      { botId: task.botId, threadId: execution.threadId, collaborating: false }
+    ])
+    const threads = botGroupThreadsById([group], [], [...foreign, execution.threadId])
+    expect([...threads.get(group.id)!]).toEqual([task.threadId, execution.threadId])
+  })
+
   it.each(["running", "waiting_user"] as const)(
     "keeps the %s owner selectable after consuming an ordinary group message",
     state => {
@@ -62,7 +107,7 @@ describe("group question ownership", () => {
   it("shows one activity per member and never masks an active question with a queued receipt", () => {
     const queued = { ...task, id: "queued", state: "queued" as const }
     const running = { ...task, id: "running", state: "running" as const }
-    const other = { ...task, id: "other", botId: "other-member" }
+    const other = { ...task, id: "other", botId: "other-member", threadId: "group-room-other-member" }
     expect(botGroupActiveTasks("room", [queued, running, task, other])).toEqual([task, other])
     expect(botGroupActiveTasks("room", [task, running, queued])).toEqual([task])
   })

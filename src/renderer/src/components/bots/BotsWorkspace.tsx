@@ -2,6 +2,7 @@ import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
 import { BotRecentActivity } from "./BotRecentActivity"
 import { BotBrowserHelpCard } from "./BotBrowserHelpCard"
 import { configurablePublicationMode } from "@/lib/bot-group-publication"
+import { botGroupThreadsById } from "@/lib/bot-group-question"
 import type { ReferenceWork } from "./BotWorkReference"
 import type { BotWorkReference } from "../../../../shared/bots/work-reference"
 import { BotShareWorkResult } from "./BotShareWorkResult"
@@ -860,6 +861,9 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     }
     return result
   }, [snapshot?.tasks])
+  const groupThreads = useMemo(() => botGroupThreadsById(
+    snapshot?.groups ?? [], snapshot?.tasks ?? [], snapshot?.backgroundThreads, snapshot?.collaborationThreads
+  ), [snapshot?.groups, snapshot?.tasks, snapshot?.backgroundThreads, snapshot?.collaborationThreads])
   const activeWorkId = selectedIm
     ? (view.activeImWorkIdByConversation?.[selectedIm.id] ?? null)
     : selected
@@ -1932,12 +1936,11 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       : { kind: "agent-list" }
   }
   const renderGroupRow = (group: BotGroup, pinned = false) => {
-    const memberStates = group.memberIds.map((id) => {
-      const threadId = `group-${group.id}-${id}`
+    const memberStates = Array.from(groupThreads.get(group.id) ?? [], threadId => {
       return botConversationState(
         tasksByThread.get(threadId) ?? [],
         threadSummaries[threadId],
-        snapshot?.backgroundThreads?.includes(threadId)
+        snapshot?.backgroundThreads?.includes(threadId) || snapshot?.collaborationThreads?.includes(threadId)
       )
     })
     const state = memberStates.includes("waiting_user")
@@ -3017,8 +3020,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                 group={selectedGroup} bots={snapshot?.bots ?? []} client={client}
                 groupLabels={memoryGroupLabels}
                 schedules={(snapshot?.schedules ?? []).filter(s => s.audienceKey === `group:${selectedGroup.id}`)}
-                tasks={selectedGroup.memberIds.flatMap(id =>
-                  tasksByThread.get(`group-${selectedGroup.id}-${id}`) ?? [])}
+                tasks={[...(groupThreads.get(selectedGroup.id) ?? [])].flatMap(id => tasksByThread.get(id) ?? [])}
                 tab={view.groupDetailTab ?? "details"}
                 onTabChange={groupDetailTab => updateView({ groupDetailTab })}
                 onSettings={() => openGroupEditor(selectedGroup)}

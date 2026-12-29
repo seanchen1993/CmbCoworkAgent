@@ -107,6 +107,8 @@ import {
   BOT_PROTOCOL_VERSION,
   LOCAL_BOT_HOST_ID,
   BotError,
+  botGroupMemberThread,
+  usesBotGroupMemberThread,
   botTaskGroupId,
   botTaskAcceptsUserInput,
   botTaskWorkFamily,
@@ -3751,14 +3753,7 @@ export class LocalBotHost {
     }
     for (const id of previous?.memberIds ?? []) {
       if (group.memberIds.includes(id)) continue
-      const threadId = `group-${group.id}-${id}`
-      const peers = this.store.stopConversationPeers(id, threadId)
-      for (const task of this.store.pendingTasksForThread(threadId)) this.cancelSingleTask(task.id)
-      for (const task of peers.tasks) this.cancelSingleTask(task.id, false)
-      this.store.suppressCommands(threadId)
-      this.cancelWorkflows([...peers.workflows, ...this.store.suppressConversationWorkflows(threadId)])
-      if (peers.commandIds.length)
-        void Promise.resolve(this.runtime.cancelBackgroundCommands?.(peers.commandIds)).catch(this.reportError)
+      this.stopThreadRuns(id, botGroupMemberThread(group.id, id), this.store.pendingConversationTasks(id, group.id), group.id)
       try {
         void Promise.resolve(this.runtime.removeGroupMemberBrowser?.(group.id, id)).catch(
           this.reportError
@@ -3766,7 +3761,6 @@ export class LocalBotHost {
       } catch (error) {
         this.reportError(error)
       }
-      void Promise.resolve(this.runtime.cancelBackground?.(threadId)).catch(this.reportError)
     }
     this.changed()
     this.wake()
@@ -4050,7 +4044,7 @@ export class LocalBotHost {
     this.changed()
     for (const run of this.active.values()) {
       if (botTaskGroupId(run.task) !== input.groupId || run.controller.signal.aborted ||
-          run.task.origin.collaborationExecution) continue
+          !usesBotGroupMemberThread(run.task)) continue
       if (
         run.task.origin.kind === "notification" &&
         run.task.origin.notificationKind === "command"
@@ -5261,7 +5255,7 @@ export class LocalBotHost {
     const threadId = workId
       ? this.getWork(botId, workId).threadId
       : groupId
-        ? `group-${groupId}-${botId}`
+        ? botGroupMemberThread(groupId, botId)
         : bot.threadId
     if (workId && scope === "conversation") this.store.stopWorkConversationReview(botId, workId)
     // Read the inbox now, rather than a possibly stale renderer snapshot.
@@ -5269,17 +5263,28 @@ export class LocalBotHost {
     const pending = workId
       ? this.store.pendingWorkFamily(botId, workId, scope === "conversation")
       : this.store.pendingConversationTasks(botId, groupId)
-    const peers = this.store.stopConversationPeers(botId, threadId)
+    const result = this.stopThreadRuns(botId, threadId, pending, groupId, workId)
+    if (revision !== this.store.revision()) {
+      this.changed()
+      this.wake()
+    }
+    return result
+  }
+
+  private stopThreadRuns(botId: string, threadId: string, pending: BotTask[], groupId?: string, workId?: string) {
+    // Capture every launcher before suppressing pending receipts or retiring peer branches.
+    const threads = groupId ? this.store.groupMemberThreads(groupId, botId, pending) : [threadId]
+    const peers = this.store.stopConversationPeers(botId, threadId, groupId)
     const workflows = [
       ...peers.workflows,
-      ...this.store.suppressConversationWorkflows(threadId, workId)
+      ...threads.flatMap(id => this.store.suppressConversationWorkflows(id, workId))
     ]
     const workflowCleanup = this.cancelWorkflows(workflows)
     for (const task of pending) this.cancelSingleTask(task.id, !workId)
     // The stopped branch reports once through its owner, not each unstarted descendant.
     for (const task of peers.tasks) this.cancelSingleTask(task.id, false)
-    this.store.suppressCommands(threadId)
-    const cleanup = [Promise.resolve(this.runtime.cancelBackground?.(threadId))]
+    for (const id of threads) this.store.suppressCommands(id)
+    const cleanup = threads.map(id => Promise.resolve(this.runtime.cancelBackground?.(id)))
     if (workflowCleanup) cleanup.push(workflowCleanup)
     const commandIds = [...new Set([
       ...peers.commandIds,
@@ -5287,15 +5292,11 @@ export class LocalBotHost {
     ])]
     if (commandIds.length) cleanup.push(Promise.resolve(this.runtime.cancelBackgroundCommands?.(commandIds)))
     for (const job of cleanup) void job.catch(this.reportError)
-    if (revision !== this.store.revision()) {
-      this.changed()
-      this.wake()
-    }
     const affectedTasks = [...pending, ...peers.tasks]
     return {
       cleanup,
       taskIds: new Set(affectedTasks.map(task => task.id)),
-      affectedThreads: new Set([threadId, ...affectedTasks.map(task => task.threadId), ...workflows.map(run => run.threadId)])
+      affectedThreads: new Set([...threads, ...affectedTasks.map(task => task.threadId), ...workflows.map(run => run.threadId)])
     }
   }
 
