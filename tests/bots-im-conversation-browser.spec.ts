@@ -232,7 +232,6 @@ async function main() {
                     "./BotExecutionDetailsToggle",
                     "./BotImChannelDialog",
                     "./BotMessageChannels",
-                    "./BotPersonalSyncOptions",
                     "./BotImGroupConnection",
                     "./BotImBindingReceipt",
                     "./BotGroupChatStart",
@@ -955,7 +954,7 @@ async function main() {
     await imMenuEntry.click()
     const channels = page.getByRole("dialog", { name: "消息渠道" })
     await channels.getByText(/独立招乎群 2/).first().waitFor()
-    await channels.getByText("同步工作交流", { exact: true }).waitFor()
+    await channels.getByText("接收 Bot 回复、任务进展和交付文件", { exact: true }).waitFor()
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").bindingListReads), before)
     await channels.screenshot({ path: join(artifacts, "bot-message-channels.png"), animations: "disabled" })
     const selectedGroup = channels.locator(".bot-channel-row").filter({ hasText: "产品协作群" })
@@ -981,10 +980,9 @@ async function main() {
     await backToChannels()
     await page.evaluate(() => { delete (window as any).api.bots.im.setPublicationMode })
     await channels.getByRole("button", { name: "管理招乎私聊" }).click()
-    await page.getByRole("menuitem", { name: "同步方式" }).click()
-    await page.getByRole("radio", { name: /^手动汇报/ }).check()
-    await page.getByRole("button", { name: "返回消息渠道" }).click()
-    await channels.getByText("手动汇报", { exact: true }).waitFor()
+    await page.getByRole("menuitem", { name: "管理私聊接入" }).waitFor()
+    assert.equal(await page.getByRole("menuitem", { name: /同步方式/ }).count(), 0)
+    await page.keyboard.press("Escape")
     await page.evaluate(() => {
       const f = Reflect.get(window, "fixture")
       for (let i = 0; i < 15; ++i)

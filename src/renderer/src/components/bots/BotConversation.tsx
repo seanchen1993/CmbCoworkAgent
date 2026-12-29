@@ -46,6 +46,7 @@ import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
 
 import { ImGroupComposer } from "./ImGroupComposer"
+import { useProjectGroupMention } from "./ProjectGroupMention"
 import { useImGroupExecution } from "./use-im-group-execution"
 import type { ImComposerTarget } from "./use-im-group-reply"
 import { BotContextBanner } from "./BotContextBanner"
@@ -108,7 +109,13 @@ export function BotConversation({
     [groups, bots, bot.id, bot.hostId]
   )
   const ordinaryGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
-  const directGroup = Boolean(projectGroupBound || ordinaryGroup)
+  const threadContext = useThreadContext()
+  const projectMention = useProjectGroupMention(client,
+    !projectGroupBound && !work && projectConversation && projectGroup?.threadId === projectConversation.threadId &&
+      projectGroup.spaceProjectId === projectConversation.projectId && projectGroup.botId === bot.id &&
+      projectGroup.state === "active" && !bot.archived && !bot.deleting ? projectGroup : undefined,
+    projectConversation?.threadId ?? bot.threadId, threadContext)
+  const directGroup = Boolean(projectGroupBound || ordinaryGroup || projectMention.active)
   const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
     group.contextMode === "connect_current" && group.state === "active") : undefined)
   const projectId = projectConversation?.projectId
@@ -118,7 +125,7 @@ export function BotConversation({
   const imComposer: ImComposerTarget | undefined = directGroup && destination && !bot.archived && !bot.deleting
     ? {
         conversation: destination,
-        intent: ordinaryGroup ? botChannelPolicy(destination.publicationMode).conversation ? "sync" : "app" : "group"
+        intent: projectGroupBound ? "group" : botChannelPolicy(destination.publicationMode).conversation ? "sync" : "app"
       }
     : undefined
   const sendMessage = useCallback<BotClient["send"]>(async input => {
@@ -163,7 +170,6 @@ export function BotConversation({
   const savedDraftError = useRef<string | null>(null)
   const [workSettingsError, setWorkSettingsError] = useState<string | null>(null)
   const [workSettingsRetry, setWorkSettingsRetry] = useState(0)
-  const threadContext = useThreadContext()
   const [sendingRevision, setSendingRevision] = useState(0)
   const [controlFocusRequest, setControlFocusRequest] = useState<{ id: number; target: "composer" | "control" }>()
   const [skillDraft, setSkillDraft] = useState<{
@@ -781,8 +787,10 @@ export function BotConversation({
             managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
               composerHeader: imComposer
                 ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
-                    client={client} botName={bot.name} execution={groupExecution} channelHint={channelHint} {...imComposer} />
-                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> } : managedTurn}
+                    client={client} botName={bot.name} execution={groupExecution} channelHint={channelHint}
+                    onClearRecipients={projectMention.active ? projectMention.cancel : undefined} {...imComposer} />
+                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> } : projectMention.action
+                ? { ...managedTurn, composerAction: projectMention.action } : managedTurn}
             composerNotice={<>
               {!directGroup && !work && !readOnlyReason && channelHint && bot.threadContext?.mode !== "reuse_bot_thread" &&
                 <button type="button" className="bot-channel-reach" onClick={channelHint.onOpen} aria-haspopup="dialog"

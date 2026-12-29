@@ -1078,6 +1078,7 @@ export interface ManagedChatTurn {
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
+  composerAction?: React.ReactNode
   workReference?: import("../../../../shared/bots/work-reference").BotWorkReference
   userOwnsComposer?: boolean
   controlColor?: string
@@ -13356,6 +13357,7 @@ export function ChatContainer({
                             onClick={() => void handleAttachClick()}
                           />
                           )}
+                          {!effectiveInputDisabled && managedTurn?.composerAction}
                           {sideComposer && (
                             <span title="沿用现有全局审批设置" className="inline-flex h-7 items-center gap-1.5 px-1.5 text-xs text-muted-foreground">
                               <Hand className="size-4" />{yoloModeLoaded ? (yoloMode ? "自动批准" : "变更前确认") : "审批设置"}

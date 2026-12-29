@@ -55,7 +55,7 @@ export function ProjectBotConversation({
   const [panel, setPanel] = useState<"overview" | { kind: "dm" | "group"; replaceBindingId?: string }>()
   const openChannels = () => setPanel("overview")
   const group = routes.toGroup ? routes.group : undefined
-  const projectGroup = group?.conversation
+  const projectGroup = routes.group?.conversation
   const audience = `space:${spaceId}`
   const tasks = useMemo(() => snapshot.tasks.filter(task => task.botId === bot.id &&
     (task.spaceId === spaceId || (!task.spaceId && task.threadId === threadId))), [snapshot.tasks, bot.id, spaceId, threadId])

@@ -19,7 +19,6 @@ type CreationWindow = typeof window & {
     replacements: Array<BotImReplacement | null | undefined>
     clipboard?: string
     clipboardDenied?: boolean
-    personalMode?: string | null
     mainOpened: number
     close: number
     createError?: string
@@ -61,11 +60,6 @@ window.setFixtureTheme=applyThemePreference;applyThemePreference('cmbdevclaw-whi
 const state=window.fixture={connected:false,available:false,settingsOpened:0,attempts:[],selections:[],bindings:[],opened:[],historyReads:0,openedGroups:[],mainOpened:0,close:0,lost:true,targets:[],replacements:[],scope:'test-environment'};
 Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{if(state.clipboardDenied)throw Error('denied');state.clipboard=text}}});
 const api={status:async()=>({connected:state.connected,available:state.available,scope:state.scope,accountScope:state.accountScope,groupCreation:state.groupCreation,groupCreationUnavailableReason:state.reason}),replacementTargets:async(kind)=>state.targets.filter(b=>b.kind===kind),
-personalSync:async(botId,id,version,mode)=>{
-  if(!state.bindings.some(b=>b.botId===botId&&b.id===id&&b.version===version&&b.kind==='dm'&&b.state==='active'))throw Error('接入已变化')
-  if(mode!==undefined)state.personalMode=mode
-  return {mode:state.personalMode??"sync_conversation"}
-},
 createGroup:async input=>{
   if(!state.groupCreation)return {status:'failed', unavailableReason:state.reason??'GROUP_CREATE_NOT_NEGOTIATED'};
   state.newGroups.push(input);
@@ -574,15 +568,9 @@ window.showDialog();`
     await page.getByRole("button", { name: "返回接入设置" }).click()
     assert(await directChat.isChecked())
     await page.getByText("本人私聊已接入当前 Bot 主对话。", { exact: true }).waitFor()
-    const personalSync = page.getByRole("group", { name: "哪些内容同步到本人私聊？" })
-    const full = personalSync.getByRole("radio", { name: /^同步工作交流/ })
-    assert.equal(await personalSync.getByRole("radio").count(), 3)
-    assert(await full.isChecked())
-    await personalSync.getByRole("radio", { name: /^关键更新/ }).check()
-    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), "key_updates")
+    assert.equal(await page.getByRole("group", { name: "哪些内容同步到本人私聊？" }).count(), 0)
+    assert(await page.getByText(/私聊接收 Bot 回复、任务进展和交付文件/).isVisible())
     await screenshot("bot-dm-sync.png", '[role="dialog"]')
-    await full.check()
-    assert.equal(await page.evaluate(() => (window as CreationWindow).fixture.personalMode), "sync_conversation")
     assert.equal(await copyGroup.count(), 0)
     assert.equal(await page.getByRole("button", { name: "换绑并复制指令", exact: true }).count(), 0)
     // Explicit revocation restores the normal entry. Re-entering settings alone never revokes.

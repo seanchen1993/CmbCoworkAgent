@@ -321,6 +321,12 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
 export const imDraftKey = (hostId: string, bindingId: string, intent: BotGroupComposerIntent) =>
   groupDraftKey(hostId, intent === "group" ? bindingId : bindingId + ":" + intent)
 
+/** A selected recipient publishes only this draft. A retry keeps its frozen destination. */
+export function groupDraftDestination(draft: GroupDraft, intent: BotGroupComposerIntent, directOnce: boolean) {
+  if (hasUnchangedGroupRequest(draft) && draft.request?.imIntent) return draft.request.imIntent
+  return directOnce || (intent === "app" && draft.imMembers?.members.length) ? "group" : intent
+}
+
 export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group", directOnce = false, bindingVersion?: number): Promise<void> {
   const send = client.im?.sendConversation
   const key = imDraftKey(client.hostId, bindingId, intent)
@@ -329,7 +335,7 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
   if (!send || (!text && !draft.attachments.length) || draft.sending) return
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
     ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
-    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: directOnce ? "group" as const : intent,
+    id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: groupDraftDestination(draft, intent, directOnce),
     ...(draft.imReply ? { imReply: draft.imReply } : {}),
     ...(draft.imMembers ? { mentionMemberRefs: draft.imMembers.members.map(m => m.memberRef) } : {}),
     ...(draft.workReference ? { workReference: draft.workReference, referenceInParent: true as const } : {})

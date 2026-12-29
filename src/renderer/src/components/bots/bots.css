@@ -4906,6 +4906,9 @@ button.bot-inline-mention:focus-visible {
   max-height: 204px;
   padding: 14px 94px 14px 46px;
 }
+[data-bot-composer]:has(.bot-im-compose-actions) .bot-private-input .bot-group-editor {
+  padding-left: 82px;
+}
 .bot-private-input .bot-group-editor[contenteditable="false"] {
   opacity: 0.7;
 }

@@ -3,7 +3,9 @@ import type { BotChannelMode } from "./im-channel"
 export type BotChannelKind = "group" | "dm"
 
 export function botChannelMode(kind: BotChannelKind, saved: unknown): BotChannelMode {
-  if (saved == null) return kind === "dm" ? "sync_conversation" : "key_updates"
+  // The owner DM follows its App conversation, regardless of a previously saved preference.
+  if (kind === "dm") return "sync_conversation"
+  if (saved == null) return "key_updates"
   if (saved === "sync_conversation" || saved === "key_updates" || saved === "conversation_only") return saved
   return "manual"
 }

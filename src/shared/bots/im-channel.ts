@@ -136,7 +136,7 @@ export interface BotImConversation {
   bindingVersion?: number
   publicationMode?: BotChannelMode
   showPublicationUpgrade?: boolean
-  ownerDm?: { connected: boolean; syncConversation: boolean }
+  ownerDm?: { connected: boolean }
   /** Local stable scope. The visible binding id still identifies this entrance. */
   groupScopeId?: string
   spaceProjectId?: string
@@ -262,9 +262,6 @@ export interface BotQuestionGroupShare {
 
 export type BotImNotificationKind = "featureProgress" | "featureReply"
 export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
-export interface BotPersonalSync {
-  mode: BotChannelMode
-}
 
 /** The local route, not the wire binding ID. Pins an explicit share to one group and grant. */
 export interface BotImFileScope {
@@ -295,8 +292,6 @@ export interface BotImClient {
   groupFileStatuses?(scope: BotImFileScope, files: Array<{ filePath: string; attachmentPath: string }>, callId: string):
     Promise<import("./mock-channel").BotFileDeliveryStatus[]>
   getNotificationSettings(): Promise<BotImNotificationSettings>
-  /** Omit mode to read, pass null to follow the existing notification settings. */
-  personalSync?(botId: string, externalId: string, version: number, mode?: BotGroupPublicationMode | null): Promise<BotPersonalSync>
   setNotification(
     kind: BotImNotificationKind | "attention",
     channel: "group" | "dm",

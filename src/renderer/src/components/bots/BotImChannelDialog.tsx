@@ -29,7 +29,6 @@ import { useZhaohuGroupDraft } from "./use-zhaohu-group-draft"
 import { BotGroupChatStart } from "./BotGroupChatStart"
 import { groupStartDraft, useGroupStartSelection } from "./use-group-start-selection"
 import { BotImGroupConnection } from "./BotImGroupConnection"
-import { BotPersonalSyncOptions } from "./BotPersonalSyncOptions"
 import { BotImBindingReceipt } from "./BotImBindingReceipt"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { refreshBotImHistory } from "@/lib/bot-im-history"
@@ -1080,10 +1079,7 @@ function ChannelSetup({
                   打开主对话 <ArrowRight size={15} aria-hidden="true" />
                 </button>}
               </div>
-              {!spaceProject && personal && api.personalSync && (
-                <BotPersonalSyncOptions key={JSON.stringify([bot.id, personal.id, personal.version])}
-                  binding={personal} sync={api.personalSync} busy={busy} />
-              )}
+              <p className="bot-im-connect-hint">私聊接收 Bot 回复、任务进展和交付文件。你在 App 发送的文字和附件不会转发到私聊。</p>
             </>) : <div className="bot-im-connect-create">
               <p aria-live="polite">
                 {bot.archived

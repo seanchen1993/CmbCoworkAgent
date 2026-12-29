@@ -44,6 +44,14 @@ vi.mock("./thread-context", () => ({
   useThreadContext: () => ({ getThreadActions: () => hooks.queue }),
   useThreadStateSelector: () => "[]"
 }))
+// This harness calls BotConversation directly. Read the real group draft store
+// synchronously, as for the app store below, without mounting a React subscription.
+vi.mock("./bot-group-drafts", async original => {
+  const module = await original<typeof import("./bot-group-drafts")>()
+  const store = module.useBotGroupDrafts
+  return { ...module, useBotGroupDrafts: Object.assign(
+    (select: (state: ReturnType<typeof store.getState>) => unknown) => select(store.getState()), store) }
+})
 vi.mock("./store", () => {
   const getState = () => ({ threads: hooks.threads, addThreadSummary: hooks.addThreadSummary, pluginVersion: 1 })
   return { useAppStore: Object.assign((select: (state: ReturnType<typeof getState>) => unknown) =>
@@ -149,11 +157,12 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     current: { current: { botId: bot.id, selectedId: null, audience: "desktop" } }
   }
   const render = (task?: BotWorkItem, tasks: BotTask[] = [], backgroundBusy = false, withDirectory = true,
-    projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"], collaborationPending = false) => {
+    projectConversation?: Parameters<typeof BotConversation>[0]["projectConversation"], collaborationPending = false,
+    projectGroup?: Parameters<typeof BotConversation>[0]["projectGroup"]) => {
     hooks.cursor = 0
     hooks.effects = []
     return BotConversation({
-      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation, collaborationPending,
+      bot, bots: [bot], tasks, schedules: [], backgroundBusy, projectConversation, collaborationPending, projectGroup,
       client: task ? botWorkClient(client, task) : client,
       workDirectory: withDirectory ? workDirectory : undefined,
       ...(task ? { work: task } : {}),
@@ -167,7 +176,7 @@ function fixture(mentions?: BotMessageMention[], attachments = [pickerAttachment
     if (queued?.botSkillTarget || queued?.handoffRequestedAt || queued?.botHandoffTarget) return sendDefault()
     return find<Parameters<typeof ChatContainer>[0]>(render(), ChatContainer)!.props.managedTurn!.chooseSkillTarget!(queued!)
   }
-  return { queued: () => queued, submit, sendDefault, dialog, render, bot, work, original,
+  return { queued: () => queued, submit, sendDefault, dialog, render, bot, work, original, client,
     validateSkillWorkspace, create, get, send, requestReceipts, messageReply, onOpenWork, expose, cancel, stopConversation,
     error: () => hooks.slots[1] }
 }
@@ -187,6 +196,24 @@ it("keeps the project composer interactive and sends slash selections to the pro
   await managed.submitDraft!(f.original)
   expect(f.send).toHaveBeenCalledWith(expect.objectContaining({ explicitSkill }), project.projectId, project.threadId)
   expect(f.queued()).toBeUndefined()
+})
+
+it.each(["manual", "key_updates"] as const)("keeps private project actions and offers @ only for the matching group (%s)", mode => {
+  const f = fixture()
+  Object.assign(f.client, { im: { sendConversation: vi.fn(), searchGroupMembers: vi.fn() } })
+  const project = { projectId: "alpha", threadId: "project-main", spaceId: "project-space" }
+  const turn = (threadId: string) => {
+    const group = { id: "project-group", state: "active", botId: f.bot.id, bindingVersion: 2,
+      spaceProjectId: project.projectId, threadId, connected: true, publicationMode: mode } as import("../../../shared/bots/im-channel").BotImConversation
+    const tree = f.render(undefined, [], false, false, project, false, group)
+    return find<Parameters<typeof ChatContainer>[0]>(tree, ChatContainer)!.props.managedTurn!
+  }
+  expect(turn("another-project").composerAction).toBeFalsy()
+  const own = turn(project.threadId)
+  expect(own.composerAction).toBeTruthy()
+  expect(own.composerReadOnlyReason).toBeUndefined()
+  expect(own.chooseSkillTarget).toBeTypeOf("function")
+  expect(own.attachFiles).toBeTypeOf("function")
 })
 
 it("sends a fresh slash selection through the main host without a destination dialog", async () => {

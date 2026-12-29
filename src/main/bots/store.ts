@@ -2107,23 +2107,21 @@ export class BotStore {
   /** Preserve each live binding's effective settings once, including chat without progress.
    * Only projects and groups sharing the main thread inherited the group chat switch. */
   private migrateChannelModes() {
-    const legacy = { appChat: { group: false, dm: true }, taskProgress: { group: true, dm: true } }
+    const legacy = { appChat: false, taskProgress: true }
     for (const { kind, channel, enabled } of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications")) {
-      if ((kind === "appChat" || kind === "taskProgress") && (channel === "group" || channel === "dm"))
-        legacy[kind][channel] = Boolean(enabled)
+      if ((kind === "appChat" || kind === "taskProgress") && channel === "group")
+        legacy[kind] = Boolean(enabled)
     }
-    const bindings = this.rows(`SELECT b.id,b.kind,b.publication_mode,ctx.mode,sc.space_id
+    const bindings = this.rows(`SELECT b.id,b.publication_mode,ctx.mode,sc.space_id
       FROM bot_im_bindings b LEFT JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
       LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=c.bot_id
       LEFT JOIN space_im_channels sc ON sc.binding_id=b.id AND sc.channel_type='group'
-      WHERE b.revoked=0`)
+      WHERE b.revoked=0 AND b.kind='group'`)
     for (const row of bindings) {
-      const kind = row.kind === "group" ? "group" : "dm"
-      const previous = botChannelPolicy(botChannelMode(kind, row.publication_mode))
+      const previous = botChannelPolicy(botChannelMode("group", row.publication_mode))
       const inherits = row.mode === "connect_current" || (row.space_id && row.publication_mode == null)
-      const chat = kind === "dm" ? legacy.appChat.dm && previous.conversation
-        : inherits ? legacy.appChat.group : previous.conversation
-      const progress = legacy.taskProgress[kind] && (previous.progress || (row.mode === "connect_current" && chat))
+      const chat = inherits ? legacy.appChat : previous.conversation
+      const progress = legacy.taskProgress && (previous.progress || (row.mode === "connect_current" && chat))
       const mode = chat ? progress ? "sync_conversation" : "conversation_only" : progress ? "key_updates" : "manual"
       if (row.publication_mode !== mode)
         this.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE id=?", [mode, row.id])
@@ -2153,24 +2151,6 @@ export class BotStore {
     return settings
   }
 
-  personalSync(botId: string, externalId: string, version: number, mode?: BotGroupPublicationMode | null) {
-    return this.transaction(() => {
-      const route = this.imGateway.personalGrant(botId)
-      if (!route || route.binding.id !== externalId || route.binding.version !== version)
-        throw new BotError("CONFLICT", "本人私聊接入已变化，请重新打开招乎接入。")
-      if (mode !== undefined) {
-        this.imGateway.setPersonalMode(route.id, mode)
-        const policy = botChannelPolicy(botChannelMode("dm", mode))
-        if (!policy.conversation) this.im.withdrawAppDmPosts(route.id)
-        if (!policy.progress) {
-          this.im.withdrawDmProgress(route.id)
-          this.withdrawTaskProgress(route.id)
-        }
-      }
-      return { mode: this.imGateway.personalMode(route.id) }
-    })
-  }
-
   setImNotification(kind: BotImNotificationKind | "attention", channel: "group" | "dm", enabled: boolean) {
     this.transaction(() => {
       if (kind === "attention") {
@@ -2190,9 +2170,8 @@ export class BotStore {
     if (!work.featureSlug && !work.syncToGroup) return
     if (work.featureSlug) return this.getImNotificationSettings().featureProgress
     const routes = work.spaceId ? this.spaceImChannels(work.spaceId, work.botId) : []
-    const progress = (kind: "dm" | "group") =>
-      botChannelPolicy(botChannelMode(kind, routes.find(r => r.channelType === kind)?.publicationMode)).progress
-    return { group: progress("group"), dm: progress("dm") }
+    const group = routes.find(r => r.channelType === "group")
+    return { group: botChannelPolicy(group?.publicationMode).progress, dm: true }
   }
 
   workImRoute(push: WorkImPush): StoredBotImBinding | undefined {

@@ -16,7 +16,7 @@ interface Props {
 }
 
 export function ImGroupMemberPicker({ anchor, open, disabled, onOpenChange, ...props }: Props & {
-  anchor: RefObject<HTMLFormElement | null>
+  anchor: RefObject<HTMLElement | null>
   open: boolean
   disabled: boolean
   onOpenChange: (open: boolean) => void

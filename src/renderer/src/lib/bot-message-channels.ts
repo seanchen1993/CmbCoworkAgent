@@ -17,11 +17,6 @@ export interface MessageChannel {
 export type BotMessageChannels = ReturnType<typeof botMessageChannels>
 export type BotChannelHint = { label: string; compact?: string; onOpen(): void }
 
-export function appSyncLabel(toDm: boolean, group?: string) {
-  if (group) return "同步至" + group + (toDm ? " · 回复同步私聊" : "")
-  return toDm ? "回复同步至私聊" : "在 App 讨论"
-}
-
 /** Display the same accepted bindings and publication policies used by the composer.
  * A Bot can serve many separate chats. Only the current thread can mirror this input. */
 export function botMessageChannels(
@@ -40,11 +35,10 @@ export function botMessageChannels(
   const personal = !linkedMain && !legacy ? snapshot.personalIm?.find(item =>
     item.botId === bot.id && !item.dmGroup && item.projectId === project?.projectId &&
     (!project || (dmLink && item.bindingId === dmLink.externalBindingId))) : undefined
-  const dmMode = personal?.publicationMode ?? dmLink?.publicationMode
   const dm: MessageChannel | undefined = dmLink || personal ? {
     kind: "dm", name: "招乎私聊", connected: !!(dmLink ?? personal)?.connected,
     bindingId: dmLink?.externalBindingId ?? personal?.bindingId, version: personal?.bindingVersion ?? dmLink?.bindingVersion,
-    mode: dmMode ? publicationModeLabels[dmMode] : "同步方式待确认"
+    mode: "接收 Bot 回复、任务进展和交付文件"
   } : undefined
   const describeGroup = (conversation?: BotImConversation): MessageChannel => {
     const mode = conversation?.publicationMode ?? groupLink?.publicationMode
@@ -61,12 +55,10 @@ export function botMessageChannels(
   const summary = ["App", dm && "招乎私聊", group && "招乎群",
     independent.length && `${independent.length} 个独立招乎群`].filter(Boolean).join(" · ")
   const toGroup = !!group && botChannelPolicy(current?.publicationMode ?? groupLink?.publicationMode).conversation
-  const toDm = !!dm && botChannelPolicy(dmMode).conversation
+  const toDm = !!dm
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
-  const unknownDm = !!dm && !dmMode
-  const label = unavailable || unknownDm ? "查看消息渠道"
-    : appSyncLabel(toDm, toGroup ? group?.name : undefined)
-  const compact = !unavailable && !unknownDm && toGroup ? toDm ? "发群 · 回复同步私聊" : "同步至招乎群" : undefined
-  return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable, unknownDm,
+  const label = unavailable ? "查看消息渠道" : toGroup && group ? "同步至" + group.name : "仅本人"
+  const compact = !unavailable && toGroup ? "同步至招乎群" : undefined
+  return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable,
     attention: project && dm && group ? snapshot.imAttention : undefined }
 }

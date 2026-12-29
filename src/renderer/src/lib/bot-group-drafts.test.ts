@@ -844,10 +844,10 @@ describe("Zhaohu member mentions", () => {
     expect(useBotGroupDrafts.getState().drafts[draftKey].imMembers).toBeUndefined()
   })
 
-  it("does not silently downgrade a mention after switching group, version, destination or client", async () => {
+  it("does not silently downgrade a mention after switching group, version or client", async () => {
     const send = vi.fn()
     const client = clientWith(send)
-    for (const [id, version, intent] of [["room", 4, "sync"], ["other", 3, "sync"], ["room", 3, "app"]] as const) {
+    for (const [id, version, intent] of [["room", 4, "sync"], ["other", 3, "sync"]] as const) {
       const target = imDraftKey(client.hostId, id, intent)
       useBotGroupDrafts.getState().edit(target, { text: "核对", imMembers: selected })
       await sendImGroupDraft(client, "bot", id, intent, false, version)
@@ -868,7 +868,7 @@ describe("Zhaohu member mentions", () => {
     const client = clientWith(send)
     const target = imDraftKey(client.hostId, "room", "app")
     useBotGroupDrafts.getState().edit(target, { text: "通知", imMembers: selected })
-    await sendImGroupDraft(client, "bot", "room", "app", true, 3)
+    await sendImGroupDraft(client, "bot", "room", "app", false, 3)
     await sendImGroupDraft(client, "bot", "room", "app", false, 3)
     expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
     expect(send.mock.calls[1]).toMatchObject(["bot", "room", expect.any(String), "通知", "group", undefined, undefined, undefined, references, ["李明", "李明"]])

@@ -929,22 +929,6 @@ export class BotMockChannelStore {
     this.changed()
   }
 
-  withdrawAppDmPosts(bindingId: string): void {
-    this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='app_sync_disabled'
-      WHERE state='pending' AND attempts=0 AND o.binding_id=? AND EXISTS (
-        SELECT 1 FROM bot_tasks t WHERE t.id=o.source_task_id
-        AND json_extract(t.origin_json,'$.appReplyDm.bindingId')=o.binding_id
-        AND json_extract(t.origin_json,'$.appReplyDm.grantVersion')=o.grant_version
-      )`, [bindingId])
-  }
-
-  withdrawDmProgress(bindingId: string): void {
-    this.run(`UPDATE bot_im_outbox AS o SET state='blocked',reason_code='optional_withdrawn'
-      WHERE state='pending' AND attempts=0 AND o.binding_id=? AND EXISTS (
-        SELECT 1 FROM bot_im_outbox parent WHERE parent.id='im-personal-'||o.source_task_id
-        AND parent.delivery_kind='dm_progress' AND parent.binding_id=o.binding_id)`, [bindingId])
-  }
-
   withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
     if (mode !== "sync_conversation") {
       this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='app_sync_disabled'
@@ -1149,10 +1133,6 @@ export class BotMockChannelStore {
     return false
   }
 
-  private personalPolicy(bindingId: string) {
-    return botChannelPolicy(this.owner.imGateway.personalMode(bindingId))
-  }
-
   private ownerTarget(task: BotTask) {
     const group = task.spaceId ? undefined : task.origin.appGroupBindingId ??
       (task.mockSource?.desktopMessageId ? task.mockSource.bindingId : undefined)
@@ -1170,18 +1150,17 @@ export class BotMockChannelStore {
   captureAppReplyTarget(task: BotTask): void {
     if (task.origin.kind !== "user") return
     const route = this.ownerTarget(task)
-    if (!route || !this.personalPolicy(route.id).conversation) return
+    if (!route) return
     task.origin.appReplyDm = { bindingId: route.id, grantVersion: route.binding.version }
     this.run("UPDATE bot_tasks SET origin_json=? WHERE id=?", [JSON.stringify(task.origin), task.id])
   }
 
-  /** Recheck the original destination and policy for Bot text and files. Never backfill on enable. */
+  /** Recheck the original DM grant for Bot text and files. Never backfill on binding. */
   private personalAppTarget(task: BotTask) {
     const grant = task.origin.kind === "user" && task.origin.appReplyDm
     if (!grant) return
     const route = this.ownerTarget(task)
-    if (route?.id !== grant.bindingId || route.binding.version !== grant.grantVersion ||
-        !this.personalPolicy(route.id).conversation) return
+    if (route?.id !== grant.bindingId || route.binding.version !== grant.grantVersion) return
     return route
   }
 
@@ -1232,7 +1211,6 @@ export class BotMockChannelStore {
       )
       progress = !requestedHere.length
     }
-    if (progress && !this.personalPolicy(binding.id).progress) return
     const convo = this.rows("SELECT id FROM bot_mock_conversations WHERE binding_id=?", [
       binding.id
     ])[0]
@@ -1539,6 +1517,16 @@ export class BotMockChannelStore {
   }
 
   /** No outbox entry until a public answer exists. A work review can outlive the executing run. */
+  /** A desktop @ belongs to the original post. Do not ping that member again on its reply. */
+  desktopMentionRefs(task: BotTask): Set<string> {
+    const source = task.mockSource ?? task.origin.groupReplySource
+    if (!source?.desktopMessageId) return new Set()
+    const [post] = this.rows(`SELECT mention_refs_json FROM bot_im_outbox WHERE id=? AND source_task_id=?
+      AND binding_id=? AND grant_version=? AND delivery_kind IN ('app_message','app_sync')`,
+      [source.desktopMessageId, task.id, source.bindingId, source.grantVersion])
+    return new Set(post?.mention_refs_json ? JSON.parse(String(post.mention_refs_json)).mentionMemberRefs : [])
+  }
+
   setReplyMentions(task: BotTask, mentionMemberRefs: string[], replyLabels: string[] = []): void {
     const target = this.deliveryTarget(task, true)
     if (this.transport !== "im" || !target || target.state !== "pending" || task.state !== "running")
@@ -2134,7 +2122,7 @@ ${help.instruction.slice(0, 500)}
     // Never forward App inputs, including copies still queued when the App restarted.
     if (kind === "dm_input" || row.call_key === desktopInputKey) return false
     const source = String(row.source_task_id)
-    const related = this.rows(`SELECT o.delivery_kind,o.state,t.bot_id,t.created_at,t.space_id,
+    const related = this.rows(`SELECT o.state,t.bot_id,t.created_at,t.space_id,
       CASE WHEN t.space_id IS NULL THEN COALESCE(json_extract(t.origin_json,'$.appGroupBindingId'),
         json_extract(t.mock_source_json,'$.bindingId')) END AS group_id
       FROM bot_tasks t LEFT JOIN bot_im_outbox o ON o.id='im-personal-'||t.id
@@ -2163,9 +2151,7 @@ ${help.instruction.slice(0, 500)}
     const spaceId = related.space_id == null ? undefined : String(related.space_id)
     const route = this.owner.imGateway.personalBinding(String(related.bot_id), Number(related.created_at), spaceId,
       related.group_id == null ? undefined : String(related.group_id))
-    if (route?.id !== bindingId) return false
-    const policy = this.personalPolicy(bindingId)
-    return related.delivery_kind === "dm_progress" ? policy.progress : policy.conversation
+    return route?.id === bindingId
   }
   mayDeliver(id: string, stage: "start" | "continuation" = "start"): boolean {
     const row = this.rows(

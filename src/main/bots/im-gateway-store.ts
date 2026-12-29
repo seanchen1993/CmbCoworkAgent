@@ -259,7 +259,7 @@ export class BotImGatewayStore {
   personalStatuses() {
     return this.rows(
       `SELECT r.bot_id,MIN(b.online) AS online,e.entity_id AS project_id,g.group_id,g.group_version,
-        json_extract(r.binding_json,'$.id') AS binding_id,b.grant_version,b.publication_mode
+        json_extract(r.binding_json,'$.id') AS binding_id,b.grant_version
       FROM bot_im_personal_links l
       JOIN bot_im_routes r ON r.id=l.binding_id JOIN bot_im_bindings b ON b.id=r.id
       JOIN bot_im_personal_owners o ON o.bot_id=r.bot_id AND o.realm=r.realm AND o.principal=r.principal
@@ -276,7 +276,7 @@ export class BotImGatewayStore {
       ...(row.project_id ? { projectId: String(row.project_id) } : {}),
       ...(row.group_id ? { dmGroup: { id: String(row.group_id), version: Number(row.group_version) } } : {}),
       bindingId: String(row.binding_id), bindingVersion: Number(row.grant_version),
-      publicationMode: botChannelMode("dm", row.publication_mode)
+      publicationMode: botChannelMode("dm", null)
     }))
   }
   quitNoticeBindings(realm: string, principal: string): { id: string; version: number; running: number }[] {
@@ -344,15 +344,6 @@ export class BotImGatewayStore {
   publicationMode(id: string) {
     const [row] = this.rows("SELECT publication_mode FROM bot_im_bindings WHERE id=? AND kind='group'", [id])
     return botChannelMode("group", row?.publication_mode)
-  }
-  personalMode(id: string) {
-    const [row] = this.rows("SELECT publication_mode FROM bot_im_bindings WHERE id=? AND kind='dm' AND revoked=0", [id])
-    return botChannelMode("dm", row?.publication_mode)
-  }
-  setPersonalMode(id: string, mode: BotGroupPublicationMode | null): void {
-    this.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE id=? AND kind='dm' AND revoked=0 AND publication_mode IS NOT ?",
-      [mode, id, mode])
-    if (this.db.getRowsModified()) this.changed()
   }
   setPublicationMode(botId: string, id: string, mode?: BotGroupPublicationMode): void {
     if (mode !== undefined && mode !== "manual" && mode !== "sync_conversation" && mode !== "key_updates")

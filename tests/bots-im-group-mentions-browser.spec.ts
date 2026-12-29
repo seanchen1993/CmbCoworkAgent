@@ -17,7 +17,7 @@ type FixtureWindow = Window & {
     legacy: boolean
     finishStop(): void
     render(id: string, intent: string, version?: number): void
-    project(): void
+    project(mode?: string): void
     openedChannels?: boolean
     settings(): void
   }
@@ -37,6 +37,7 @@ async function main() {
   const bundle = await build({
     stdin: { resolveDir: renderer, loader: "tsx", contents: `
       import { createRoot } from "react-dom/client"
+      import { useProjectGroupMention } from "./components/bots/ProjectGroupMention"
       import { ImGroupComposer } from "./components/bots/ImGroupComposer"
       import { BotImChannelDialog } from "./components/bots/BotImChannelDialog"
       import { useImGroupExecution } from "./components/bots/use-im-group-execution"
@@ -87,9 +88,19 @@ async function main() {
       state.render = (id="room", intent="sync", version=1) => root.render(
         <Group key={JSON.stringify([id, intent, version])} id={id} intent={intent} version={version} />
       )
-      state.project = () => root.render(<ImGroupComposer client={client} intent="group"
-        conversation={{id:"project",botId:"bot",title:"支付协作群",state:"active",connected:true,spaceProjectId:"alpha",bindingVersion:1}}
-        channelHint={{label:"同步至支付协作群 · 回复同步私聊",compact:"发群 · 回复同步私聊",onOpen:()=>state.openedChannels=true}} />)
+      const projectDraft = {draftInput:"请确认时间",draftAttachments:[],draftMentionedWorkspaceFiles:[]}
+      const context = { getThreadState:()=>projectDraft, getThreadActions:()=>({setDraftInput:text=>projectDraft.draftInput=text}) }
+      function Project({mode}) {
+        const group = {id:"project",botId:"bot",title:"支付协作群",state:"active",connected:true,spaceProjectId:"alpha",
+          publicationMode:mode,threadId:"main-project",bindingVersion:1}
+        const full = mode==="sync_conversation"
+        const mention = useProjectGroupMention(client,full?undefined:group,group.threadId,context)
+        if(!full && !mention.active) return <div data-private>{mention.action}<span>{projectDraft.draftInput}</span></div>
+        return <ImGroupComposer client={client} intent={full?"group":"app"} conversation={group}
+          onClearRecipients={full?undefined:mention.cancel}
+          channelHint={{label:full?"同步至支付协作群":"仅本人",compact:full?"同步至招乎群":undefined,onOpen:()=>state.openedChannels=true}} />
+      }
+      state.project = (mode="sync_conversation") => root.render(<Project mode={mode} />)
       state.settings = () => {
         state.unavailable = false
         state.searches = []
@@ -187,18 +198,40 @@ async function main() {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       await page.keyboard.press("Escape")
       await page.evaluate(() => (window as FixtureWindow).fixture.render("other", "app"))
-      await page.getByText("在 App 讨论").waitFor()
+      await page.getByText("仅本人").waitFor()
       await stop.waitFor()
       assert.equal(await send.count(), 0)
       if (shots) await form.screenshot({ path: join(shots, "running-empty-"+width+".png"), animations:"disabled" })
       await text.fill("再加一条补充要求")
       assert(await send.isEnabled())
       if (shots) await form.screenshot({ path: join(shots, "running-app-"+width+".png"), animations:"disabled" })
-      assert.equal(await trigger.count(),0)
+      assert.equal(await trigger.count(),1)
+      const pickFirst = async () => {
+        await trigger.click()
+        await options.first().click()
+        await done.click()
+      }
+      const clearFirst = page.getByRole("button", { name: "取消提醒 李明 · 开发一组" })
+      await pickFirst()
+      await form.getByTitle("本条发到「产品协作群」").waitFor()
+      if (shots) await form.screenshot({ path: join(shots, "member-once-"+width+".png"), animations:"disabled" })
+      await clearFirst.click()
+      await page.getByText("仅本人").waitFor()
+      await pickFirst()
+      await send.click()
+      await page.getByText("仅本人").waitFor()
       assert.equal(await page.getByRole("group", {name:"提醒对象"}).count(),0)
+      await text.fill("仅本人 @王宁")
+      await text.press("Enter")
+      await page.waitForFunction(() => (window as FixtureWindow).fixture.sent.length === 3)
+      const posts = await page.evaluate(() => (window as FixtureWindow).fixture.sent.slice(1))
+      assert.deepEqual(posts.map(request => request[4]), ["group","app"])
+      assert.deepEqual(posts[0][8], ["1".padStart(64, "0")])
+      assert.equal(posts[1][8], undefined)
+      await text.fill("下一条手动发群")
       await page.getByRole("button", {name:"发群方式"}).click()
       await page.getByRole("menuitem", {name:/仅这条发到群/}).click()
-      await page.getByText("仅本条发群", {exact: true}).waitFor()
+      await form.getByTitle("本条发到「产品协作群」").waitFor()
       assert(await stop.isVisible())
       assert(await send.isEnabled())
       if (shots) await form.screenshot({ path: join(shots, "running-once-"+width+".png"), animations:"disabled" })
@@ -212,10 +245,29 @@ async function main() {
       await page.getByText(/群连接已变化/).waitFor()
       await text.fill("换群后重新选择")
       assert.equal(await page.locator('button[type="submit"]').isDisabled(),true)
+      await page.evaluate(() => {
+        const state = (window as FixtureWindow).fixture
+        state.unavailable = false
+        state.project("key_updates")
+      })
+      await pickFirst()
+      await form.getByTitle(/本条发到「支付协作群」/).waitFor()
+      assert.equal(await text.inputValue(), "请确认时间")
+      assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
+      if (shots) await form.screenshot({ path: join(shots, "project-once-"+width+".png"), animations:"disabled" })
+      await text.fill("改到明天")
+      await clearFirst.click()
+      await page.getByText("改到明天", {exact:true}).waitFor()
+      await pickFirst()
+      await send.click()
+      await page.locator("[data-private]").waitFor()
+      const projectPost = await page.evaluate(() => (window as FixtureWindow).fixture.sent.at(-1)!)
+      assert.deepEqual(projectPost.slice(3,5), ["改到明天","group"])
+      assert.deepEqual(projectPost[8], ["1".padStart(64, "0")])
       await page.evaluate(() => (window as FixtureWindow).fixture.project())
-      const channels = form.getByRole("button", { name: "同步至支付协作群 · 回复同步私聊", exact: true })
+      const channels = form.getByRole("button", { name: "同步至支付协作群", exact: true })
       await channels.click()
-      assert.equal(await channels.innerText(), width === 360 ? "发群 · 回复同步私聊" : "同步至支付协作群 · 回复同步私聊")
+      assert.equal(await channels.innerText(), width === 360 ? "同步至招乎群" : "同步至支付协作群")
       assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.openedChannels), true)
       assert(await form.evaluate(el => el.scrollWidth <= el.clientWidth))
       if (shots) await form.screenshot({ path: join(shots, "channel-hint-"+width+".png"), animations:"disabled" })

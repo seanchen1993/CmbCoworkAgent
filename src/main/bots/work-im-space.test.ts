@@ -424,6 +424,31 @@ describe("M4 project Zhaohu channels", () => {
     await vi.waitFor(() => expect(targets("桌面不发群")).toEqual(expected(dm)))
   })
 
+  it.each(["manual", "key_updates"] as const)("keeps a project @ to one App turn (%s)", async mode => {
+    const f = fixture()
+    await f.prepare()
+    const group = await f.bind("alpha", "项目群", "group")
+    await f.bind(null, "本人", "owner")
+    const config = await f.host.setSpaceImDmSync("alpha", true)
+    f.advanceClock(1000)
+    Object.assign(f.client, { supportsGroupMentions: () => true })
+    f.service.start()
+    const id = f.scopeId(group.id)
+    f.host.setGroupPublicationMode(f.bot.id, id, mode)
+    const refs = ["a".repeat(64)]
+    f.host.sendImConversation(f.bot.id, id, "once", "请确认", "group", [], undefined, undefined, refs, ["小王"])
+    await vi.waitFor(() => expect(f.delivered()).toHaveLength(3))
+    const posts = () => f.client.submitReply.mock.calls.map(([r]) => r)
+      .filter(r => r.conversationKey === "项目群").map(r => r.message)
+    expect(posts().map(post => post.mentionMemberRefs)).toEqual([refs, undefined])
+    expect(f.received[0].threadId).toBe(config.mainThreadId)
+    await f.host.sendProjectMessage("alpha", { botId: f.bot.id, requestId: "next", message: "继续讨论" })
+    await vi.waitFor(() => expect(f.delivered()).toHaveLength(4))
+    expect(posts()).toHaveLength(2)
+    expect(f.store.imGateway.publicationMode(id)).toBe(mode)
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
   it("keeps project sidebar assignments local even when a group is connected", async () => {
     const f = fixture()
     f.pauseWork()
@@ -574,7 +599,7 @@ describe("M4 project Zhaohu channels", () => {
     f.host.setImNotification("attention", "group", true)
     expect(f.host.getImNotificationSettings().attention).toBe("group")
     f.host.setImNotification("featureProgress", "group", false)
-    f.host.personalSync(f.bot.id, dm.id, dm.version, "manual")
+    f.database.prepare("UPDATE bot_im_bindings SET publication_mode='manual' WHERE id=?").run(f.scopeId(dm.id))
     for (const project of projectIds) {
       await f.bind(project, "项目群" + project, "bind-" + project)
       await f.host.setSpaceImDmSync(project, true)
@@ -588,12 +613,13 @@ describe("M4 project Zhaohu channels", () => {
       f.transition(privateTask, "blocked")
       const pushes = f.database.prepare("SELECT work_id,channel_type FROM bot_work_im_pushes WHERE space_id=? ORDER BY channel_type")
       expect(pushes.all(feature.spaceId)).toEqual([
-        { work_id: feature.id, channel_type: "dm" }, { work_id: task.id, channel_type: "group" }
+        { work_id: feature.id, channel_type: "dm" }, { work_id: task.id, channel_type: "dm" },
+        { work_id: task.id, channel_type: "group" }
       ])
     }
   })
 
-  it("旧版双开关只迁移一次，群、私聊和项目特性保持各自的投递范围", async () => {
+  it("只迁移群设置，旧私聊开关不影响本人接收，项目特性设置保持不变", async () => {
     const f = fixture()
     await f.prepare()
     const dm = await f.bind(null, "本人", "legacy-private")
@@ -608,15 +634,14 @@ describe("M4 project Zhaohu channels", () => {
         ('featureReply','dm',1)`)
     const migrated = reopen()
     expect(migrated.imGateway.publicationMode(id)).toBe("conversation_only")
-    expect(migrated.personalSync(f.bot.id, dm.id, dm.version).mode).toBe("key_updates")
+    expect(migrated.imGateway.personalStatuses()[0]).toMatchObject({ bindingId: dm.id, publicationMode: "sync_conversation" })
     expect(migrated.getImNotificationSettings().featureReply.dm).toBe(true)
     expect(migrated.imGateway.groupConversations().find(c => c.id === id)?.publicationMode).toBe("conversation_only")
     expect(() => migrated.requireDesktopProjectThread(f.bot.id, migrated.requireProjectConfig("alpha").mainThreadId!)).toThrow()
     migrated.setGroupPublicationMode(f.bot.id, id, "key_updates")
-    migrated.personalSync(f.bot.id, dm.id, dm.version, "sync_conversation")
     const restored = reopen()
     expect(restored.imGateway.publicationMode(id)).toBe("key_updates")
-    expect(restored.personalSync(f.bot.id, dm.id, dm.version).mode).toBe("sync_conversation")
+    expect(restored.imGateway.personalStatuses()[0].publicationMode).toBe("sync_conversation")
     expect(restored.getImNotificationSettings()).not.toHaveProperty("taskProgress")
   })
 
@@ -731,12 +756,9 @@ describe("M4 project Zhaohu channels", () => {
     await check("本人同步到群", [group.id, group.id, dm.id])
     f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app2", "同时同步")
     await check("同时同步", [group.id, group.id, dm.id])
-    f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
-    f.host.sendImConversation(f.bot.id, f.scopeId(group.id), "app3", "只同步到群")
-    await check("只同步到群", [group.id, group.id])
     await f.host.setSpaceImDmSync("alpha", false)
     expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true,
-      bindingId: personal.id, bindingVersion: personal.version, publicationMode: "key_updates" }])
+      bindingId: personal.id, bindingVersion: personal.version, publicationMode: "sync_conversation" }])
     await f.send(personal, "main-in", "回到主对话")
     await vi.waitFor(() => expect(f.received.find(item => item.message === "回到主对话")?.threadId).toBe(f.bot.threadId))
   })

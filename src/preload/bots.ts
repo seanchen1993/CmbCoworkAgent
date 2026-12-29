@@ -111,8 +111,6 @@ export const localBotsApi: BotClient = {
     getNotificationSettings: () => ipcRenderer.invoke("bots:im:notifications", LOCAL_BOT_HOST_ID),
     movePersonal: (current, group, projectId) =>
       ipcRenderer.invoke("bots:im:move-personal", LOCAL_BOT_HOST_ID, current, group, projectId),
-    personalSync: (botId, externalId, version, mode) =>
-      ipcRenderer.invoke("bots:im:personal-sync", LOCAL_BOT_HOST_ID, botId, externalId, version, mode),
     setNotification: (kind, channel, enabled) =>
       ipcRenderer.invoke("bots:im:set-notification", LOCAL_BOT_HOST_ID, kind, channel, enabled),
     searchGroupMembers: (bindingId, keyword, offset, businessRole) =>

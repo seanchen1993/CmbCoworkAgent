@@ -12,7 +12,6 @@ import type { BotProjectConfig } from "../../../../shared/bots/work"
 import { BotAvatar } from "./BotAvatar"
 import { BotDetailRow } from "./BotDetailsPane"
 import { BotGroupSyncOptions } from "./BotImGroupConnection"
-import { BotPersonalSyncOptions } from "./BotPersonalSyncOptions"
 import "./bot-im-channel-dialog.css"
 import "./bot-message-channels.css"
 
@@ -48,14 +47,13 @@ function ChannelRow({ icon, name, online, note, children }: {
   </div>
 }
 
-function groupNotice({ group, linkedMain, independent, toGroup, toDm, unavailable, unknownDm, legacy }: BotMessageChannels) {
+function groupNotice({ group, linkedMain, independent, toGroup, toDm, unavailable, legacy }: BotMessageChannels) {
   if (legacy) return "此对话沿用旧版群接入，解除后可以恢复私聊。"
   if (unavailable) return "招乎群的接入状态正在更新，请确认连接后再发送。"
   if (toGroup && group) return `App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会同步到「${group.name}」，群成员可见。`
   if (linkedMain) return "群里 @Bot 时，回复可能参考接群前的私聊记录。"
   if (independent.length) return "各群独立对话，主对话的新消息不会发到这些群。"
   if (toDm) return "Bot 回复和交付的文件会同步到本人私聊。你在 App 发送的文字和附件不会转发到私聊。"
-  if (unknownDm) return "请先核对招乎私聊的同步设置。"
   return "当前 App 对话不会逐条同步到招乎。"
 }
 
@@ -95,7 +93,6 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
         project.refresh()
       } else {
         if (project || !item.bindingId || item.version === undefined) throw new Error(changed)
-        if (item.kind === "dm") await api.personalSync?.(bot.id, item.bindingId, item.version)
         await api.revoke(bot.id, item.bindingId, item.version, item.conversation?.id)
       }
       select()
@@ -108,7 +105,7 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
     const context = isGroup && !separate ? "招乎群 · " : ""
     const manage = () => {
       if (!project && item.conversation) onSetup("group", item.conversation.id)
-      else if (!project && (!api.personalSync || !item.bindingId || !item.version)) onSetup("dm")
+      else if (!isGroup) onSetup("dm")
       else select({ type: "settings", item })
     }
     return <ChannelRow key={item.conversation?.id ?? item.kind} name={item.name} online={item.connected}
@@ -121,7 +118,7 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
           {separate && item.conversation && onVisit &&
             <DropdownMenuItem onSelect={() => onVisit(item.conversation!.id)}><ArrowUpRight />打开群对话</DropdownMenuItem>}
           <DropdownMenuItem onSelect={manage}><Settings2 />
-            {project ? "查看同步方式" : isGroup ? "群设置与同步方式" : "同步方式"}
+            {!isGroup ? "管理私聊接入" : project ? "群同步方式" : "群设置与同步方式"}
           </DropdownMenuItem>
           {project && isGroup && <DropdownMenuItem disabled={disabled || !item.bindingId} onSelect={() => onSetup("group")}>
             <ArrowRightLeft />换绑招乎群</DropdownMenuItem>}
@@ -173,9 +170,6 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
             <BotGroupSyncOptions group={active.conversation} busy={saving}
               mode={active.conversation.publicationMode ?? "key_updates"}
               saveMode={mode => api.setPublicationMode!(bot.id, active.conversation!.id, mode)} />
-          : item.kind === "dm" && api.personalSync && item.bindingId && item.version !== undefined ?
-            <BotPersonalSyncOptions binding={{ botId: bot.id, id: item.bindingId, version: item.version }}
-              sync={api.personalSync} busy={saving} />
           : <p className="break-words">{item.name} · {active?.mode}</p>
         ) : <>
           <h3 className="bot-channel-section">当前对话</h3>

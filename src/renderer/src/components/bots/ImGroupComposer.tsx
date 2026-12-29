@@ -8,21 +8,21 @@ import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
-import { EMPTY_GROUP_DRAFT, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import { EMPTY_GROUP_DRAFT, groupDraftDestination, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
-import { appSyncLabel, type BotChannelHint } from "@/lib/bot-message-channels"
+import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
 
 const modeHints: Record<BotGroupPublicationMode, string> = {
-  key_updates: "在 App 讨论，群里收重要进展",
+  key_updates: "仅同步重要进展，选中 @ 成员时本条发群",
   sync_conversation: "App 和招乎私聊的消息、附件及 Bot 回复都发到群",
-  manual: "自己选哪些进展发到群"
+  manual: "手动选择发群内容，选中 @ 成员时本条发群"
 }
 
 export function ImGroupComposer({
-  client, conversation, intent = "group", botName = "Bot", execution, channelHint
+  client, conversation, intent = "group", botName = "Bot", execution, channelHint, onClearRecipients
 }: {
   client: BotClient
   conversation: BotImConversation
@@ -30,6 +30,7 @@ export function ImGroupComposer({
   botName?: string
   execution?: GroupExecution
   channelHint?: BotChannelHint
+  onClearRecipients?(): void
 }) {
   const key = imDraftKey(client.hostId, conversation.id, intent)
   const draft = useBotGroupDrafts(state => state.drafts[key] ?? EMPTY_GROUP_DRAFT)
@@ -62,15 +63,14 @@ export function ImGroupComposer({
   const mode = intent !== "group" && configurablePublicationMode(conversation, !!client.im?.setPublicationMode)
   const appGroup = intent === "app" && conversation.contextMode === "connect_current" ? conversation.title : undefined
   const retryIntent = draft.request?.revision === draft.revision ? draft.request?.imIntent : undefined
-  const destination = retryIntent ?? (directOnce ? "group" : intent)
+  const destination = groupDraftDestination(draft, intent, directOnce)
   const oneOff = destination === "group" && intent !== "group"
-  const audienceLabel = oneOff ? "仅本条发群" :
-    channelHint?.label ?? (conversation.ownerDm?.syncConversation
-      ? appSyncLabel(true, destination === "sync" ? "招乎群" : undefined)
-      : destination === "sync" ? "同步到群" : "在 App 讨论")
-  const audienceText = channelHint?.compact && !oneOff ? <>
+  const audienceLabel = oneOff ? "本条发到「" + conversation.title + "」" :
+    channelHint?.label ?? (destination === "sync" ? "同步到群" : "仅本人")
+  const compact = oneOff ? "本条发群" : channelHint?.compact
+  const audienceText = compact ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>
-    <span className="bot-channel-compact">{channelHint.compact}</span>
+    <span className="bot-channel-compact">{compact}</span>
   </> : <span className="truncate">{audienceLabel}</span>
   const label = reference ? "询问进展，或补充要求…" : destination === "app" ? `给 ${botName} 发消息…` : `发到「${conversation.title}」`
   const offline = destination === "group" && !conversation.connected
@@ -79,14 +79,15 @@ export function ImGroupComposer({
   const search = client.im?.searchGroupMembers
   const staleMembers = selection && (selection.bindingId !== conversation.id || selection.bindingVersion !== conversation.bindingVersion)
   const memberError = !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择提醒对象。"
-    : destination === "app" ? "在 App 讨论不会提醒群成员。请先选择“仅这条发到群”，或移除提醒对象。"
+    : destination === "app" ? "原消息仅本人可见，请重新选择提醒对象。"
     : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除提醒对象。"
     : !draft.text.trim() && draft.attachments.length ? "请填写要发给群成员的消息。" : ""
   const hasContent = !!draft.text.trim() || draft.attachments.length > 0
   const canSend = !busy && !offline && !staleQuote && !memberError && hasContent
-  const canPick = destination !== "app" && conversation.connected && !staleMembers && !busy && !!search
+  const canPick = conversation.connected && !staleMembers && !busy && !!search
 
   function selectMembers(members: BotImGroupMember[]) {
+    if (!members.length && onClearRecipients) return onClearRecipients()
     const at = picker?.at
     // Keep a literal @ on dismissal. Only an explicit choice creates a recipient.
     const consume = at !== undefined && draft.text[at] === "@"
@@ -136,7 +137,7 @@ export function ImGroupComposer({
   }
   return (
     <form ref={form} className="bot-group-composer bot-im-compose" aria-label={label}
-      data-audience={!!mode || !!channelHint || undefined}
+      data-audience={!!mode || !!channelHint || oneOff || undefined}
       onSubmit={event => { event.preventDefault(); void send() }}>
       {reference && <WorkReferenceChip reference={reference} disabled={busy || !!retryIntent} onClear={() => {
         useBotGroupDrafts.getState().edit(key, { workReference: undefined })
@@ -168,6 +169,9 @@ export function ImGroupComposer({
             onClick={() => useBotGroupDrafts.getState().edit(key, {attachments: draft.attachments.filter((_, n) => n !== i)})}><X size={14}/></button>
         </span>)}
       </div>}
+      {oneOff && <span className="bot-im-once-target truncate" title={conversation.title}>
+        <UsersRound size={13} aria-hidden="true" />{conversation.title}
+      </span>}
       {selection && <div className="bot-im-mentions" aria-label="提醒对象" role="group">
         {selection.members.map(member => <button key={member.memberRef} type="button" disabled={busy}
           title={member.nickname ? member.name + " · " + member.nickname : member.name}
@@ -180,13 +184,14 @@ export function ImGroupComposer({
       <div className="bot-im-compose-actions">
         {client.im?.attachFiles && <button className="bot-icon-button" type="button" aria-label="添加文件" title="添加文件"
           disabled={busy || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES} onClick={() => void attach()}><Plus size={19}/></button>}
-        {destination !== "app" && search && <ImGroupMemberPicker
+        {search && <ImGroupMemberPicker
           anchor={form} bindingId={conversation.id} search={search} selected={selection?.members ?? []}
           disabled={!canPick} open={!!picker && canPick} onChange={selectMembers}
           onOpenChange={open => setPicker(open ? {} : null)}
           onDone={() => input.current?.focus({ preventScroll: true })} />}
       </div>
-      <textarea ref={input} rows={1} maxLength={30000} aria-label={label} placeholder={offline ? "招乎离线，可以先写草稿" : label}
+      <textarea ref={input} rows={1} maxLength={30000} autoFocus={!!onClearRecipients}
+        readOnly={!!onClearRecipients && draft.sending} aria-label={label} placeholder={offline ? "招乎离线，可以先写草稿" : label}
         value={draft.text} onChange={event => {
           const { value, selectionStart } = event.target
           const at = selectionStart - 1
@@ -202,13 +207,16 @@ export function ImGroupComposer({
             void send()
           }
         }} />
+      {!mode && !channelHint && oneOff && <span className="bot-im-audience" title={audienceLabel}>
+        {audienceText}
+      </span>}
       {!mode && channelHint && <button className="bot-im-audience bot-channel-reach" type="button"
         aria-haspopup="dialog" aria-label={audienceLabel} title={`${audienceLabel} · 查看消息渠道`} onClick={channelHint.onOpen}>
         {audienceText}<ChevronDown size={13}/>
       </button>}
       {mode && <DropdownMenu>
         <DropdownMenuTrigger asChild><button className={channelHint ? "bot-im-audience bot-channel-reach" : "bot-im-audience"} type="button" aria-label="发群方式"
-          title={channelHint ? audienceLabel : appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
+          title={oneOff || channelHint ? audienceLabel : appGroup ? `${publicationModeLabels[mode]} · ${appGroup}` : publicationModeLabels[mode]} disabled={busy || !!retryIntent}>
           {audienceText}<ChevronDown size={13}/>
         </button></DropdownMenuTrigger>
         <DropdownMenuContent align="end" side="top" className="bot-im-audience-menu">
@@ -226,9 +234,9 @@ export function ImGroupComposer({
           {mode === "conversation_only" && <div className="px-2.5 py-1.5 text-xs text-muted-foreground">当前为「仅同步对话」，沿用旧设置</div>}
           {(Object.keys(modeHints) as BotGroupPublicationMode[]).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
             <span><strong>{publicationModeLabels[value]}</strong><small>{modeHints[value]}</small></span>
-            {value === mode && !directOnce && <Check size={15} aria-label="已选"/>}
+            {value === mode && !oneOff && <Check size={15} aria-label="已选"/>}
           </DropdownMenuItem>)}
-          {intent === "app" && <><DropdownMenuSeparator/><DropdownMenuItem disabled={!conversation.connected}
+          {intent === "app" && !selection && <><DropdownMenuSeparator/><DropdownMenuItem disabled={!conversation.connected}
             onSelect={() => { setDirectOnce(!directOnce); input.current?.focus() }}><Send size={15}/><span>{directOnce ? "取消本条发群" : "仅这条发到群"}
               {search && !directOnce && <small>可 @ 招乎群成员</small>}</span></DropdownMenuItem></>}
         </DropdownMenuContent>

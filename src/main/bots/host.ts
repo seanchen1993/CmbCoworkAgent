@@ -14,7 +14,6 @@ import {
   type BotWorkFollowupInput,
   type BotWorkFollowupResult
 } from "./task-wakeup"
-import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
@@ -587,8 +586,7 @@ export class LocalBotHost {
     for (const group of imConversations) {
       const dm = linked.get(group.id)
       if (dm && dm.botId === group.botId && group.state === "active" && dm.dmGroup?.version === group.bindingVersion)
-        group.ownerDm = { connected: dm.connected,
-          syncConversation: botChannelPolicy(dm.publicationMode).conversation }
+        group.ownerDm = { connected: dm.connected }
     }
     return {
       host: {
@@ -2352,10 +2350,6 @@ export class LocalBotHost {
   getImNotificationSettings() {
     return this.store.getImNotificationSettings()
   }
-  personalSync(...args: Parameters<BotStore["personalSync"]>) {
-    this.requireRunning()
-    return this.updateImState(() => this.store.personalSync(...args))
-  }
   setImNotification(...args: Parameters<BotStore["setImNotification"]>) {
     this.requireRunning()
     const settings = this.store.setImNotification(...args)
@@ -3864,15 +3858,18 @@ export class LocalBotHost {
       // Recheck the whole selection synchronously, before replacing any part of it.
       // Explicit names stay independent of changes to unrelated business roles.
       const current = this.store.imGateway.groupMembers(id, version, refs ?? [], Date.now() - GROUP_MEMBER_FRESHNESS_MS)
+      const alreadyMentioned = this.store.im.desktopMentionRefs(task)
+      const recipients = new Set<string>()
       for (const ref of refs ?? []) {
         const proof = candidates.get(ref)
         const member = current.get(ref)
         if (!proof || (!proof.legacyLabels && !member) ||
             (proof.businessRole && !member?.businessRoles?.includes(proof.businessRole)))
           throw new BotError("INVALID_INPUT", "请先使用 bot_search_group_members 在本群重新核实提醒对象。")
+        if (alreadyMentioned.has(ref)) continue
+        recipients.add(ref)
         labels.push(...(proof.legacyLabels ?? memberLabels(member)))
       }
-      const recipients = new Set(refs)
       if (includeSender) {
         const sender = reply.source && this.store.im.replySender(reply.source)?.memberRef
         if (!sender) throw new BotError("CONFLICT", "本轮没有可核实的招乎发信人。")

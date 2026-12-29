@@ -1200,6 +1200,34 @@ describe("Bot conversation foundation", () => {
     expect(await f.active(retry, "existing-group")).toMatchObject({ state: "active", contextMode: "independent" })
   })
 
+  it.each(["manual", "key_updates"] as const)(
+    "uses one explicit @ on a group connected to the ordinary main chat (%s)", async mode => {
+      const refs = ["c".repeat(64)]
+      const f = setup(true, async (task, host) => {
+        if (task.message === "这条发群") {
+          await host.searchGroupMembers(task.id, undefined, "小王", 0)
+          expect(host.setReplyMentions(task.id, refs)).toBe(0)
+        }
+        return { state: "completed", result: "好的" }
+      })
+      Object.assign(f.client, { supportsGroupMentions: () => true,
+        searchGroupMembers: async () => ({ members: [{ name: "小王", memberRef: refs[0], role: "member" }], hasMore: false }) })
+      const pending = await f.service.create(f.bot.id, "group", "at-main", undefined, { mode: "connect_current" })
+      const group = await f.active(pending, "协作群")
+      const id = botImScopeId("realm", "owner", group.id)
+      f.host.setGroupPublicationMode(f.bot.id, id, mode)
+      f.host.sendImConversation(f.bot.id, id, "at", "这条发群", "group", [], undefined, undefined, refs, ["小王"])
+      await eventually(() => f.client.submitReply.mock.calls.length === 2)
+      f.host.sendImConversation(f.bot.id, id, "next", "仅本人", "app")
+      await eventually(() => f.calls.length === 2 && f.calls.every(task => f.store.getTask(task.id).state === "completed"))
+      expect(f.calls.every(task => task.threadId === f.bot.threadId)).toBe(true)
+      expect(f.client.submitReply.mock.calls.map(([r]) => r.message.mentionMemberRefs)).toEqual([refs, undefined])
+      expect(f.client.submitReply.mock.calls[1][0].message.content).toBe("好的")
+      expect(f.store.imGateway.publicationMode(id)).toBe(mode)
+      expect(f.errors).toEqual([])
+    }
+  )
+
   it("switches a personal channel only on confirmation and forwards App and group turns on the original Bot thread", async () => {
     let originalWorkId = ""
     const f = setup(true, async (task, host) => {
@@ -4273,16 +4301,12 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.client.submitReply.mock.calls[0][0].conversationKey).toBe(dm.conversationKey)
     expect(f.service.history(f.bot.id, dm.id).items.map((i) => i.text)).toEqual(["reply:from App"])
     expect(f.service.history(f.bot.id, group.id).items).toEqual([])
-    f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
-    const local = f.host.send({ botId: f.bot.id, requestId: "local-only", message: "local only" })
-    await eventually(() => f.store.getTask(local.id).state === "completed")
-    expect(f.service.history(f.bot.id, dm.id).items).toHaveLength(1)
     expect(f.host.snapshot().personalIm).toEqual([{ botId: f.bot.id, connected: true,
-      bindingId: dm.id, bindingVersion: dm.version, publicationMode: "key_updates" }])
+      bindingId: dm.id, bindingVersion: dm.version, publicationMode: "sync_conversation" }])
     expect(f.errors).toEqual([])
   })
 
-  it.each(["off", "on", "disable-during-run", "enable-during-run", "manual", "key_updates", "sync_conversation"] as const)(
+  it.each(["manual", "key_updates", "sync_conversation", "conversation_only"] as const)(
     "uses the same admission for Bot replies and tool attachments from the App (%s)", async mode => {
       const dir = await mkdtemp(join(tmpdir(), "bot-personal-sync-"))
       cleanups.push(() => rm(dir, { recursive: true, force: true }))
@@ -4292,68 +4316,43 @@ describe("authenticated IM on the existing Bot host", () => {
       const file = { name: "report.md", filePath,
         ...await snapshotBotDeliveryFile(dir, filePath, new AbortController().signal) }
       const f = fixture(async (task, host) => {
-        if (mode === "disable-during-run") host.personalSync(task.botId, dm.id, dm.version, "key_updates")
-        if (mode === "enable-during-run") host.personalSync(task.botId, dm.id, dm.version, "sync_conversation")
         host.publishImFiles(task.id, "result", [file])
         return { state: "completed", result: "已准备", files: [file] }
       })
       const { routes, finished } = simulateFileDelivery(f.client)
       const dm = await f.binding("dm")
       await f.binding()
-      f.host.personalSync(f.bot.id, dm.id, dm.version, mode === "off" || mode === "enable-during-run" ? "key_updates" : "sync_conversation")
-      if (mode === "manual" || mode === "key_updates" || mode === "sync_conversation") {
-        f.host.personalSync(f.bot.id, dm.id, dm.version, mode)
-        expect(f.host.personalSync(f.bot.id, dm.id, dm.version).mode).toBe(mode)
-      }
-      const expected = mode === "on" || mode === "sync_conversation"
+      // Retired DM preferences cannot silence either part of a new delivery.
+      f.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE kind='dm'", [mode])
       const task = f.host.send({ botId: f.bot.id, requestId: "local-report", message: "生成文档" })
       await eventually(() => f.store.getTask(task.id).state === "completed")
-      if (expected) await eventually(() => finished.length === 1 && f.client.submitReply.mock.calls.length === 1)
-      expect(f.host.imFileStatuses(f.bot.id, task.threadId, "result")).toHaveLength(expected ? 1 : 0)
-      expect(routes).toEqual(expected ? [dm.conversationKey] : [])
-      expect(f.client.submitReply.mock.calls.some(([reply]) => reply.message.content === "已准备")).toBe(expected)
-      // The same preference never suppresses a direct request from the owner.
+      await eventually(() => finished.length === 1 && f.client.submitReply.mock.calls.length === 1)
+      expect(f.host.imFileStatuses(f.bot.id, task.threadId, "result")).toHaveLength(1)
+      expect(routes).toEqual([dm.conversationKey])
+      expect(f.client.submitReply.mock.calls[0][0].message.content).toBe("已准备")
       await f.service.receive(f.event(dm, "direct-report", "本人交办"))
-      await eventually(() => finished.length === (expected ? 2 : 1))
+      await eventually(() => finished.length === 2)
       expect(routes.every(route => route === dm.conversationKey)).toBe(true)
       expect(f.errors).toEqual([])
     }
   )
 
-  it("does not move a private setting across grants or apply it to a group", async () => {
+  it("does not send a pending App reply to a DM moved to another conversation", async () => {
     const f = fixture()
     const dm = await f.binding("dm")
     const group = await f.binding()
-    const read = () => f.host.personalSync(f.bot.id, dm.id, dm.version)
-    expect(read().mode).toBe("sync_conversation")
-    expect(() => f.host.personalSync(f.bot.id, group.id, group.version, "manual")).toThrow()
-    expect(() => f.host.personalSync(f.bot.id, dm.id, dm.version + 1, "manual")).toThrow()
-    f.host.personalSync(f.bot.id, dm.id, dm.version, "manual")
-    expect(f.host.snapshot().personalIm?.[0]?.publicationMode).toBe("manual")
-    expect(f.store.imGateway.publicationMode(botImScopeId("realm", "owner", group.id))).toBe("key_updates")
-    f.host.personalSync(f.bot.id, dm.id, dm.version, null)
-    expect(read().mode).toBe("sync_conversation")
-    await f.service.revoke(f.bot.id, dm.id, dm.version)
-    expect(read).toThrow()
-  })
-
-  it("withdraws unsent Bot replies when DM sync is turned off", async () => {
-    const f = fixture()
-    const dm = await f.binding("dm")
-    f.service.disconnected()
-    const task = f.store.enqueue({ botId: f.bot.id, requestId: "offline", message: "offline text" })
+    const task = f.store.enqueue({ botId: f.bot.id, requestId: "original", message: "主对话" })
     f.store.transition(task.id, "running")
-    f.store.settle(task.id, "completed", null, "offline reply")
-    expect(f.service.history(f.bot.id, dm.id).items.map(item => item.text)).toEqual(["offline reply"])
-    f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
+    await f.host.movePersonal(dm, { id: botImScopeId("realm", "owner", group.id), version: group.version })
+    f.store.settle(task.id, "completed", null, "主对话回复")
     expect(f.service.history(f.bot.id, dm.id).items).toEqual([])
-    f.store.im.setOnline(f.bot.id, botImScopeId("realm", "owner", dm.id), true)
-    expect(f.store.im.beginDelivery()).toBeNull()
+    expect(f.service.history(f.bot.id, group.id).items).toEqual([])
   })
 
-  it("rechecks the DM policy after a Bot reply waits for the delivery lane", async () => {
+  it("rechecks the DM destination after a Bot reply waits for the delivery lane", async () => {
     const f = fixture()
     const dm = await f.binding("dm")
+    const group = await f.binding()
     const order = new ImDeliveryOrder(() => null)
     Object.assign(f.client, { deliveryOrder: order })
     const release = await order.acquire(dm.conversationKey!, "card", nextImDeliveryOrder())
@@ -4361,7 +4360,7 @@ describe("authenticated IM on the existing Bot host", () => {
     try {
       f.host.send({ botId: f.bot.id, requestId: "queued-dm", message: "生成摘要" })
       await eventually(() => history().some(item => item.state === "sending"))
-      f.host.personalSync(f.bot.id, dm.id, dm.version, "key_updates")
+      await f.host.movePersonal(dm, { id: botImScopeId("realm", "owner", group.id), version: group.version })
     } finally {
       release()
     }
@@ -4503,7 +4502,7 @@ describe("authenticated IM on the existing Bot host", () => {
     expect(f.errors).toEqual([])
   })
 
-  it.each([true, false])("保留原私聊的任务答复，本人私聊是否同步进展为 %s", async (enabled) => {
+  it("本人私聊接收 App 和私聊交办的任务结果，群成员交办仍在原群回复", async () => {
     let workId = ""
     const f = fixture(async (task, host) => {
       if (task.origin.kind === "work_result")
@@ -4546,7 +4545,6 @@ describe("authenticated IM on the existing Bot host", () => {
       state: "active"
     })
     expect(work.source).toBeUndefined()
-    f.host.personalSync(f.bot.id, dm.id, dm.version, enabled ? "sync_conversation" : "manual")
     f.host.send({ botId: f.bot.id, requestId: "desktop-edit", message: "revise" })
     await eventually(
       () => f.calls.length === 6 && f.store.recentTasks().every((t) => t.state === "completed")
@@ -4568,9 +4566,9 @@ describe("authenticated IM on the existing Bot host", () => {
     const replies = f.service.history(f.bot.id, dm.id).items.filter((i) => i.kind === "bot")
     expect(replies.filter((i) => i.text.startsWith("notice:"))).toHaveLength(0)
     const reports = replies.filter((i) => i.text.startsWith("report:"))
-    expect(reports).toHaveLength(enabled ? 3 : 2)
+    expect(reports).toHaveLength(3)
     expect(reports.some((i) => i.text.includes("from DM"))).toBe(true)
-    expect(reports.some((i) => i.text.includes("from App"))).toBe(enabled)
+    expect(reports.some((i) => i.text.includes("from App"))).toBe(true)
     expect(replies.every((i) => i.text !== "handled:group")).toBe(true)
     expect(f.errors).toEqual([])
   })
@@ -6645,6 +6643,37 @@ describe("Zhaohu member mentions", () => {
     expect(f.db.exec("SELECT mention_refs_json FROM bot_im_outbox WHERE delivery_kind='app_message'")[0].values)
       .toEqual([[JSON.stringify({ mentionMemberRefs: refs, labels: ["王宁","王宁"] })]])
   })
+
+  it.each(["manual", "key_updates", "sync_conversation"] as const)(
+    "only reminds each App-selected member on the original post (%s)", async mode => {
+      const f = fixture(async (task, host) => {
+        if (task.message === "核对") {
+          await host.searchGroupMembers(task.id, undefined, "王宁", 0)
+          // The Bot independently selected both people with the same name.
+          host.setReplyMentions(task.id, refs)
+        }
+        return { state: "completed", result: "核对完毕" }
+      })
+      enable(f.client)
+      const group = await f.binding(), dm = await f.binding("dm")
+      const id = scoped(group)
+      await f.host.movePersonal(dm, { id, version: group.version })
+      f.host.setGroupPublicationMode(f.bot.id, id, mode)
+      const full = mode === "sync_conversation"
+      f.host.sendImConversation(f.bot.id, id, "once", "核对", full ? "sync" : "group",
+        [], undefined, undefined, [refs[0]], ["王宁"])
+      const sent = (key: string | null) => f.client.submitReply.mock.calls.map(([r]) => r)
+        .filter(reply => reply.conversationKey === key).map(reply => reply.message)
+      await eventually(() => sent(group.conversationKey).length === 2 && sent(dm.conversationKey).length === 1)
+      expect(sent(group.conversationKey).map(m => m.mentionMemberRefs)).toEqual([[refs[0]], [refs[1]]])
+      expect(sent(dm.conversationKey)).toEqual([{ type: "text", content: "核对完毕" }])
+      expect(f.store.imGateway.publicationMode(id)).toBe(mode)
+      f.host.sendImConversation(f.bot.id, id, "next", "下一条", full ? "sync" : "app")
+      await eventually(() => sent(dm.conversationKey).length === 2)
+      expect(sent(group.conversationKey)).toHaveLength(full ? 4 : 2)
+      expect(f.errors).toEqual([])
+    }
+  )
 
   it("fails explicitly when a selected member has left instead of sending the message as plain text", async () => {
     const f = fixture()
