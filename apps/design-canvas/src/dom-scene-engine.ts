@@ -8,7 +8,7 @@ import {
   DOM_SCENE_LIMITS,
   type DomSceneEngine
 } from "../../../src/main/services/design/canvas/dom-to-scene"
-import { exportSceneJson, loadSceneJson } from "./scene-json"
+import { exportSceneBundle, loadSceneJson } from "./scene-json"
 import { DOM_LAYOUT_FIELDS } from "../../../src/main/services/design/canvas/dom-layout"
 import { isDomVectorSvg } from "../../../src/main/services/design/canvas/dom-svg"
 import type { DomTokenReading } from "../../../src/main/services/design/canvas/dom-design-tokens"
@@ -139,14 +139,20 @@ export const domSceneEngine: DomSceneEngine = {
         return { variables: tokens.length, variableBindings }
       },
       componentize: (name, ids) => componentizeDomLayers(graph, name, ids, DOM_SCENE_LIMITS.sceneNodes),
-      serialize: () => JSON.parse(exportSceneJson(graph, page.id, 0))
+      serialize: () => {
+        const bundle = exportSceneBundle(graph, page.id, 0)
+        return { scene: JSON.parse(bundle.json), images: bundle.images }
+      }
     }
   },
-  validate(scene) {
-    loadSceneJson(JSON.stringify(scene))
+  validate(bundle) {
+    loadSceneJson(JSON.stringify(bundle.scene), new Map(Object.entries(bundle.images)))
   },
-  occupied(scene) {
-    const { graph, pageId } = loadSceneJson(JSON.stringify(scene))
+  occupied(bundle) {
+    const { graph, pageId } = loadSceneJson(
+      JSON.stringify(bundle.scene),
+      new Map(Object.entries(bundle.images))
+    )
     return graph.getChildren(pageId).map((node) => getAxisAlignedWorldBounds(node, graph))
   }
 }

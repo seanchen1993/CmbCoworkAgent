@@ -22,6 +22,7 @@ import {
   type CanvasEditorThemeUpdate,
   type CanvasThemeUpdate
 } from "../../../../shared/design-canvas-theme"
+import { cloneCanvasBinaryImages } from "../../../../shared/design-canvas-scene"
 
 interface CommandOptions {
   signal?: AbortSignal
@@ -42,6 +43,7 @@ interface ActiveEditor {
   theme?: CanvasEditorThemeUpdate
   themeSubscribed: boolean
   documentId?: string
+  pluginIncarnation: number
 }
 
 interface EditorAttachmentOptions {
@@ -49,6 +51,22 @@ interface EditorAttachmentOptions {
   theme?: CanvasThemeUpdate
   onChange: (change: CanvasEditorChange) => void
   onClosed: () => void
+  onRequestPreviewMode?: (mode: "preview" | "editor") => void
+}
+
+function normalizeCommandResponse(response: CanvasCommandResponse): CanvasCommandResponse {
+  if (!response.ok || !response.value || typeof response.value !== "object" ||
+      !("json" in response.value) || typeof response.value.json !== "string")
+    return response
+  return {
+    ...response,
+    value: {
+      json: response.value.json,
+      images: cloneCanvasBinaryImages(
+        "images" in response.value ? response.value.images : undefined
+      )
+    }
+  }
 }
 
 export class DesignCanvasEditorHost {
@@ -61,6 +79,14 @@ export class DesignCanvasEditorHost {
 
   get webContents() {
     return this.active?.view.webContents
+  }
+
+  get editorEpoch(): string | undefined {
+    return this.active?.epoch
+  }
+
+  get pluginIncarnation(): number | undefined {
+    return this.active?.pluginIncarnation
   }
 
   get attemptedExternalUrls(): readonly string[] {
@@ -126,6 +152,7 @@ export class DesignCanvasEditorHost {
       tail: Promise.resolve(),
       closing: false,
       themeSubscribed: false,
+      pluginIncarnation: 0,
       theme: options?.theme && { ...options.theme, editorEpoch: epoch },
       closed: options?.onClosed,
       rejectReady: ready.reject
@@ -143,6 +170,24 @@ export class DesignCanvasEditorHost {
         this.sendTheme(active)
       })
     }
+    if (options?.onRequestPreviewMode) {
+      listen<{ editorEpoch: string; mode?: unknown }>(
+        DESIGN_CANVAS_CHANNELS.requestPreviewMode,
+        (event, payload) => {
+          if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
+          if (payload.mode === "preview" || payload.mode === "editor")
+            options.onRequestPreviewMode?.(payload.mode)
+        }
+      )
+    }
+    listen<{ editorEpoch: string; incarnation: number }>(
+      DESIGN_CANVAS_CHANNELS.pluginIncarnation,
+      (event, payload) => {
+        if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
+        if (Number.isSafeInteger(payload?.incarnation) && payload.incarnation >= 0)
+          active.pluginIncarnation = payload.incarnation
+      }
+    )
     listen<CanvasEditorReadyPayload>(DESIGN_CANVAS_CHANNELS.ready, (event, payload) => {
       if (!this.accept(active, event, payload?.editorEpoch)) return
       if (
@@ -161,7 +206,14 @@ export class DesignCanvasEditorHost {
         typeof response.requestId === "string" &&
         typeof response.ok === "boolean"
       ) {
-        active.pending.get(response.requestId)?.(response)
+        try {
+          active.pending.get(response.requestId)?.(normalizeCommandResponse(response))
+        } catch (error) {
+          active.pending.get(response.requestId)?.(
+            undefined,
+            error instanceof Error ? error : new Error(String(error))
+          )
+        }
       }
     })
 
@@ -170,8 +222,15 @@ export class DesignCanvasEditorHost {
         DESIGN_CANVAS_CHANNELS.change,
         (event, payload) => {
           if (!this.accept(active, event, payload?.editorEpoch) || active.closing) return
-          if (["dirty", "commit", "history", "context-lost", "viewport", "image-selection"].includes(payload.type))
-            options.onChange(payload)
+          if (!["dirty", "commit", "history", "context-lost", "viewport", "image-selection"].includes(payload.type)) return
+          if (payload.type === "commit" && payload.images) {
+            try {
+              options.onChange({ ...payload, images: cloneCanvasBinaryImages(payload.images) })
+            } catch {
+              try { options.onChange({ type: "context-lost" }) }
+              catch { this.close(active) }
+            }
+          } else options.onChange(payload)
         }
       )
       this.fonts.warm()
@@ -374,10 +433,15 @@ export class DesignCanvasEditorHost {
       active.pending.set(requestId, finish)
       options.signal?.addEventListener("abort", cancel, { once: true })
       try {
+        const safeCommand = command.type === "load_scene_json" && command.images
+          ? { ...command, images: cloneCanvasBinaryImages(command.images) }
+          : command.type === "import_fig"
+            ? { ...command, bytes: Uint8Array.from(command.bytes) }
+            : command
         contents.send(DESIGN_CANVAS_CHANNELS.command, {
           editorEpoch: active.epoch,
           requestId,
-          command
+          command: safeCommand
         })
       } catch (error) {
         finish(undefined, error instanceof Error ? error : new Error(String(error)))

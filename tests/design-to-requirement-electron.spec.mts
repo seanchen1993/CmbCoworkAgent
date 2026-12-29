@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { build } from "esbuild"
 import { _electron } from "playwright"
+import { createDesignState, type DesignSessionSnapshot } from "../src/shared/managed-design-session"
 import {
   REQUIREMENT_DESIGN_HANDOFF_CHANNEL,
   type RequirementDesignHandoffResult
@@ -46,6 +47,8 @@ try {
       import { join } from "node:path"
       import { initializeDatabase } from "./src/main/db"
       import { registerRequirementDesignReviewHandlers } from "./src/main/ipc/requirement-design-review"
+      import { registerDesignHandlers } from "./src/main/ipc/design"
+      import { registerRequirementHandlers } from "./src/main/ipc/requirements"
       import { DesignSessionStore } from "./src/main/services/design/session-store"
       import { writeDesignSourceBundle } from "./src/main/services/design/requirement-baseline"
       import { requirementDesignPageKey } from "./src/main/services/design/requirement-source"
@@ -87,7 +90,19 @@ try {
           prdManifest: { prd: { file: "requirements.md" }, functions: [{ fr: "FR1", htmlId: sessionId, prototypeDesignPageKey: pageKey }] }
         }] }))
         const window = new BrowserWindow({ show: false, webPreferences: { preload: process.env.FIXTURE_PRELOAD, sandbox: true, contextIsolation: true } })
+        const designHandlers = registerDesignHandlers((candidate) => candidate === window, () => window)
+        registerRequirementHandlers(ipcMain, () => window, {
+          read: designHandlers.readRequirementDesignPage, inspect: designHandlers.inspectRequirementDesignPage
+        }, designHandlers.guardRequirementWorkspaceDeletion)
         registerRequirementDesignReviewHandlers(ipcMain, () => window)
+        ipcMain.handle("fixture:write-design-artifact", async (_event, id) => {
+          const root = sessions.get(id).workspacePath
+          const directory = join(root, ".cmb-design", id + "_design-main")
+          await mkdir(directory, { recursive: true })
+          const file = join(directory, "index.html")
+          await writeFile(file, id)
+          return file
+        })
         ipcMain.handle("fixture:read-feature-input", async (_event, path) => {
           // Feature sessions receive absolute paths even when their cwd is a third workspace.
           const featureInput = await readFile(path, "utf8")
@@ -102,6 +117,7 @@ try {
     },
     bundle: true,
     outfile: entry,
+    define: { "import.meta.url": "__filename", "import.meta.env": "{}" },
     platform: "node",
     format: "cjs",
     packages: "external"
@@ -121,9 +137,14 @@ try {
       contents: `
       import { createRoot } from "react-dom/client"
       import { ProductModeView } from "./src/renderer/src/components/requirement/ProductModeView"
-      import { useProductModeController } from "./src/renderer/src/components/requirement/useProductModeController"
-      useProductModeController.setState({ activeModeTab: "design", productNavigationVisible: false })
-      createRoot(document.getElementById("root")).render(<ProductModeView />)
+      import { DesignModeEntryView } from "./src/renderer/src/components/design/DesignModeEntryView"
+      import { useAppStore } from "./src/renderer/src/lib/store"
+      const Workspace = () => useAppStore(state => state.mainView) === "product"
+        ? <ProductModeView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
+        : <DesignModeEntryView sidebarWidth={260} sidebarCollapsed={false} onSidebarResize={() => {}} />
+      createRoot(document.getElementById("root")).render(
+        <Workspace />
+      )
     `
     },
     bundle: true,
@@ -142,10 +163,20 @@ try {
         setup(builder) {
           builder.onLoad({ filter: /\/lib\/store\.ts$/ }, () => ({
             contents: `
-          export const useAppStore = {
-            subscribe: () => () => {},
-            getState: () => ({ setMainView: () => {} })
+          import { useEffect, useState } from "react"
+          const listeners = new Set()
+          const appState = {
+            accountRevision: 0,
+            mainView: "design",
+            sidebarCollapsed: false,
+            setMainView(view) { appState.mainView = view; listeners.forEach(listener => listener()) },
+            setSidebarCollapsed(collapsed) { appState.sidebarCollapsed = collapsed; listeners.forEach(listener => listener()) }
           }
+          export const useAppStore = Object.assign((selector) => {
+            const [, rerender] = useState(0)
+            useEffect(() => { const listener = () => rerender(value => value + 1); listeners.add(listener); return () => listeners.delete(listener) }, [])
+            return selector(appState)
+          }, { getState: () => appState, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener) } })
         `
           }))
           builder.onLoad({ filter: /\/ProductModeNavigation\.tsx$/ }, () => ({
@@ -286,6 +317,63 @@ try {
     assert(live.success, live.success ? undefined : live.error)
     assert.equal(live.prototypes[0].revision, "live")
     assert.match(live.featureInput ?? "", /Live original/)
+    const shared = await page.evaluate(async ({ workspacePath, state }) => {
+      const invoke = window.electron.ipcRenderer.invoke
+      const root = await invoke("design:session-open", "ds_handoff", { preserveWorkspace: true }) as DesignSessionSnapshot
+      const first = await invoke("design:session-create", {
+        id: "ds_forward_first", meta: { id: "ds_forward_first", title: "First", kind: "prompt", createdAt: 1, updatedAt: 1 },
+        state,
+        requirementWorkspace: { source: "local", requirementId: "req_handoff", workspacePath }
+      }) as DesignSessionSnapshot
+      const sibling = await invoke("design:session-create", {
+        id: "ds_forward_sibling", meta: { id: "ds_forward_sibling", title: "Sibling", kind: "prompt", createdAt: 1, updatedAt: 1 },
+        state,
+        requirementWorkspace: { source: "local", requirementId: "req_handoff", workspacePath }
+      }) as DesignSessionSnapshot
+      const file = await invoke("fixture:write-design-artifact", first.id) as string
+      const siblingFile = await invoke("fixture:write-design-artifact", sibling.id) as string
+      const protectedDeletion = await invoke("requirements:delete", "req_handoff") as { success: boolean; error: string }
+      await invoke("design:session-delete", first.id)
+      return { root, first, sibling, file, siblingFile, protectedDeletion }
+    }, { workspacePath: requirementWorkspace, state: createDesignState() })
+    assert.equal(shared.root.workspacePath, join(directory, "design"))
+    assert.equal(shared.first.workspacePath, requirementWorkspace)
+    assert.equal(shared.sibling.workspacePath, requirementWorkspace)
+    assert.equal(shared.first.workspacePolicyVersion, 1)
+    assert.match(shared.protectedDeletion.error, /仍被设计使用/)
+    await assert.rejects(readFile(shared.file))
+    assert.equal(await readFile(shared.siblingFile, "utf8"), "ds_forward_sibling")
+    const roundTrip = await page.evaluate(async ({ workDir, state }) => {
+      const invoke = window.electron.ipcRenderer.invoke
+      const inspected = await invoke("design:read-requirement-design-page", {
+        mode: "inspect", sessionId: "ds_handoff"
+      }) as import("../src/shared/requirement-design-source").DesignRequirementSourceInspectResult
+      if (!inspected.success) throw new Error(inspected.error)
+      const { selector, snapshotToken } = inspected.pages[0]
+      const created = await invoke("requirements:create", {
+        systemId: "test", title: "设计生成需求", workDir,
+        source: { type: "text", fileName: "", design: {
+          commandId: "test-round-trip", duplicatePolicy: "create-another", pages: [{ selector, snapshotToken }]
+        } }
+      }) as Awaited<ReturnType<typeof window.api.requirements.create>>
+      if (!created.success || !created.requirement) throw new Error(created.error)
+      const { reqId, requirementPath } = created.requirement
+      const id = "ds_round_trip"
+      const empty = await invoke("design:session-create", {
+        id, meta: { id, kind: "prompt", title: "Empty", createdAt: 1, updatedAt: 1 }, state
+      }) as DesignSessionSnapshot
+      await invoke("design:session-open", id, { preserveWorkspace: true })
+      const bound = await invoke("design:session-requirement-workspace", {
+        id, expectedWorkspaceRevision: empty.workspaceRevision,
+        requirementWorkspace: { source: "local", requirementId: reqId, workspacePath: requirementPath }
+      }) as import("../src/shared/managed-design-session").DesignRequirementWorkspaceResult
+      return { requirementPath, bound, workDir: await invoke("requirements:get-work-dir") }
+    }, { workDir: shared.root.workspacePath!, state: createDesignState() })
+    assert.equal(roundTrip.workDir, shared.root.workspacePath)
+    assert.equal(resolve(roundTrip.requirementPath, "../.."), shared.root.workspacePath)
+    assert.equal(roundTrip.bound.status, "ready")
+    assert.equal(roundTrip.bound.snapshot.workspacePath, roundTrip.requirementPath)
+    assert.match(await readFile(join(roundTrip.requirementPath, "source/design/context.md"), "utf8"), /runs\//)
     await page.evaluate(() => window.electron.ipcRenderer.invoke("fixture:remove-live"))
     const archived = await readPrototype()
     assert(archived.success, archived.success ? undefined : archived.error)

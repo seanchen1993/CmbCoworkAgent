@@ -7,8 +7,33 @@ import {
   type CanvasDomCompilerRequest,
   type CanvasDomCompilerResult
 } from "../../../../shared/design-canvas-dom-ipc"
+import { assertNoMixedCanvasImageTransports, cloneCanvasBinaryImages } from "../../../../shared/design-canvas-scene"
 import { installCanvasEditorProtocol } from "./editor-protocol"
 import { abortableCapture } from "../page-capture"
+
+function normalizeCompilerRequest(request: CanvasDomCompilerRequest): CanvasDomCompilerRequest {
+  if (request.type === "compile") return request
+  if (request.type === "merge") {
+    return {
+      ...request,
+      targetImages: cloneCanvasBinaryImages(request.targetImages),
+      imported: { ...request.imported, images: cloneCanvasBinaryImages(request.imported.images) }
+    }
+  }
+  return {
+    ...request,
+    targetImages: cloneCanvasBinaryImages(request.targetImages),
+    imported: { ...request.imported, images: cloneCanvasBinaryImages(request.imported.images) }
+  }
+}
+
+function normalizeCompilerResult(result: CanvasDomCompilerResult): CanvasDomCompilerResult {
+  const images = cloneCanvasBinaryImages(result.images)
+  const inline = result.scene?.graph?.images as { $canvasType?: string; entries?: unknown }
+  const inlineEntries = inline?.$canvasType === "map" && Array.isArray(inline.entries) ? inline.entries : []
+  assertNoMixedCanvasImageTransports(inlineEntries.length > 0, images)
+  return { ...result, images }
+}
 
 export async function runDomCompiler(
   request: CanvasDomCompilerRequest,
@@ -17,6 +42,7 @@ export async function runDomCompiler(
 ): Promise<CanvasDomCompilerResult> {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30_000)])
   deadline.throwIfAborted()
+  const safeRequest = normalizeCompilerRequest(request)
   const epoch = randomUUID()
   const protocol = installCanvasEditorProtocol(options.resourcesDir, "dom-compiler-" + epoch, true)
   const window = new BrowserWindow({
@@ -39,15 +65,19 @@ export async function runDomCompiler(
     event.senderFrame === contents.mainFrame &&
     event.senderFrame?.url === url
   const ready = (event: IpcMainEvent, payload: { epoch?: string }) => {
-    if (accept(event, payload?.epoch ?? "")) contents.send(CANVAS_DOM_COMPILER.request, request)
+    if (accept(event, payload?.epoch ?? "")) contents.send(CANVAS_DOM_COMPILER.request, safeRequest)
   }
   const result = (
     event: IpcMainEvent,
     payload: { epoch: string; result?: CanvasDomCompilerResult; error?: string }
   ) => {
     if (!accept(event, payload?.epoch)) return
-    if (payload.result) pending.resolve(payload.result)
-    else pending.reject(new Error(payload.error || "画布编译失败"))
+    try {
+      if (payload.result) pending.resolve(normalizeCompilerResult(payload.result))
+      else pending.reject(new Error(payload.error || "画布编译失败"))
+    } catch (error) {
+      pending.reject(error instanceof Error ? error : new Error(String(error)))
+    }
   }
   const gone = () => pending.reject(new Error("画布编译进程已关闭"))
   contents.once("render-process-gone", gone)

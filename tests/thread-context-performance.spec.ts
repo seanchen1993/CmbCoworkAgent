@@ -146,10 +146,12 @@ async function main(): Promise<void> {
     /requestId === loadRequestIdRef\.current/,
     "late LSP responses from a previous task must not replace the current status"
   )
-  const hooksEffectsStart = rightPanelSource.indexOf("if (!hooksOpen) return undefined")
+  const hooksEffectsStart = rightPanelSource.indexOf(
+    "if (!hooksOpen || !workPanelVisible) return undefined"
+  )
   assert.ok(hooksEffectsStart >= 0, "the Hooks section must have a closed-state hydration gate")
   assert.ok(
-    rightPanelSource.match(/if \(!hooksOpen\) return undefined/g)?.length === 1,
+    rightPanelSource.match(/if \(!hooksOpen \|\| !workPanelVisible\) return undefined/g)?.length === 1,
     "full Hooks hydration must stay dormant while closed"
   )
   assert.match(
@@ -536,7 +538,7 @@ async function main(): Promise<void> {
   const firstPagePublishSource = loadHistorySource.slice(firstPageAwait, metadataAwait)
   assert.match(
     firstPagePublishSource,
-    /actions\.setMessages\((?:preserveBotNotices\()?visiblePersistedThreadMessages\)?\)/,
+    /actions\.setMessages\(preserveDurableNotices\(visiblePersistedThreadMessages\)\)/,
     "a non-empty durable page must be published on its first continuation"
   )
   assert.match(
@@ -582,12 +584,12 @@ async function main(): Promise<void> {
   )
   assert.match(
     loadHistorySource,
-    /messagePageResult\.succeeded &&\s*shouldBootstrapLegacyCheckpointTranscript\(messagePageResult\.page\)[\s\S]*if \(shouldBootstrapLegacyTranscript\)[\s\S]*bootstrapLegacyCheckpointTranscript\(threadId\)[\s\S]*getLatestCheckpointRuntimeState\(threadId\)/,
+    /messagePageResult\.succeeded &&\s*shouldBootstrapLegacyCheckpointTranscript\(messagePageResult\.page\)[\s\S]*if \(shouldBootstrapLegacyTranscript\)[\s\S]*bootstrapLegacyCheckpointTranscript\(\s*threadId(?:,\s*options)?\s*\)[\s\S]*getLatestCheckpointRuntimeState\(threadId(?:,\s*options)?\s*\)/,
     "an empty or interrupted legacy transcript must be imported through the bounded worker bridge"
   )
   assert.match(
     loadHistorySource,
-    /bootstrapLegacyCheckpointTranscript\(threadId\)[\s\S]*if \(!bootstrap\) \{[\s\S]*throw new Error\([\s\S]*criticalHistoryHydrationFailed = true/,
+    /bootstrapLegacyCheckpointTranscript\(\s*threadId(?:,\s*options)?\s*\)[\s\S]*if \(!bootstrap\) \{[\s\S]*throw new Error\([\s\S]*criticalHistoryHydrationFailed = true/,
     "a cancelled legacy bootstrap must remain unknown and enter the bounded retry chain"
   )
   assert.match(
@@ -597,7 +599,7 @@ async function main(): Promise<void> {
   )
   assert.match(
     loadHistorySource,
-    /if \(criticalHistoryHydrationFailed\) \{[\s\S]*scheduleThreadHistoryHydrationRetry\(threadId, loadGeneration, foregroundToken\)[\s\S]*else \{[\s\S]*delete threadHistoryHydrationRetryCountsRef\.current\[threadId\]/,
+    /if \(criticalHistoryHydrationFailed \|\| runtimeHydrationFailed\) \{[\s\S]*scheduleThreadHistoryHydrationRetry\(threadId, loadGeneration, foregroundToken\)[\s\S]*else \{[\s\S]*delete threadHistoryHydrationRetryCountsRef\.current\[threadId\]/,
     "the shared history retry backoff must reset only after page, goal and checkpoint hydration all succeed"
   )
   assert.match(
@@ -607,13 +609,13 @@ async function main(): Promise<void> {
   )
   assert.match(
     loadHistorySource,
-    /const checkpointRuntimeResult = await checkpointRuntimeLoad\s*if \(!checkpointRuntimeResult\.succeeded\) throw checkpointRuntimeResult\.error[\s\S]*catch \(error\) \{\s*if \(!isCurrentLoad\(\)\) return\s*criticalHistoryHydrationFailed = true/,
+    /const checkpointRuntimeResult = await checkpointRuntimeLoad[\s\S]*if \(checkpointRuntimeResult && !checkpointRuntimeResult\.succeeded\) \{\s*throw checkpointRuntimeResult\.error[\s\S]*catch \(error\) \{\s*if \(!isCurrentLoad\(\)\) return\s*runtimeHydrationFailed = true/,
     "a failed checkpoint read must enter recovery instead of becoming an empty runtime state"
   )
   const subagentResultSource = loadHistorySource.slice(subagentAwait)
   assert.match(
     subagentResultSource,
-    /if \(subagentTranscriptResult\.succeeded\) \{[\s\S]*subagentTranscriptHydrationSucceeded = true[\s\S]*else if \(!subagentTranscriptHydrationSucceeded\) \{\s*scheduleSubagentTranscriptHydrationRetry/,
+    /if \(subagentTranscriptResult && !canMutateHistory\(\)\)[\s\S]*else if \(subagentTranscriptResult\?\.succeeded\)[\s\S]*subagentTranscriptHydrationSucceeded = true[\s\S]*else if \(subagentTranscriptResult\)[\s\S]*scheduleSubagentTranscriptHydrationRetry/,
     "a failed subagent transcript read must use its independent retry path"
   )
   assert.doesNotMatch(
@@ -653,12 +655,12 @@ async function main(): Promise<void> {
   )
   assert.match(
     source,
-    /loadMessageWindowAround: async[\s\S]*targetMessageId: target\.messageId[\s\S]*createTargetedThreadMessageWindow[\s\S]*restoreLatestMessageWindow: async/,
+    /loadMessageWindowAround: async[\s\S]*targetMessageId,\s*limit: TARGETED_THREAD_MESSAGE_PAGE_LIMIT[\s\S]*createTargetedThreadMessageWindow[\s\S]*restoreLatestMessageWindow: async/,
     "durable search results and evicted latest pages must be rehydratable without a full transcript read"
   )
   assert.match(
     source,
-    /createForwardThreadMessagePageWindow\(\s*target\.messageId\s*\)[\s\S]*loadReleasedMessageWindow: async[\s\S]*anchorMessageId:[\s\S]*verifiedAnchorMessageId/,
+    /createForwardThreadMessagePageWindow\(\s*durableTarget\s*\)[\s\S]*loadReleasedMessageWindow: async[\s\S]*anchorMessageId:[\s\S]*verifiedAnchorMessageId/,
     "targeted windows must recover the gap page-by-page instead of jumping directly to latest"
   )
   assert.match(
@@ -938,7 +940,7 @@ async function main(): Promise<void> {
   )
   assert.match(
     initializeSource,
-    /attemptMatchesForeground[\s\S]*shouldRestartSubagentPersist[\s\S]*delete subagentTranscriptPersistRetryCountRef\.current\[threadId\][\s\S]*scheduleSubagentTranscriptsPersist\(threadId\)/,
+    /attemptMatchesForeground[\s\S]*shouldRestartSubagentPersist[\s\S]*if \(writableOpen\) delete subagentTranscriptPersistRetryCountRef\.current\[threadId\][\s\S]*scheduleSubagentTranscriptsPersist\(threadId,\s*canPersistOnOpen\)/,
     "explicitly revisiting a resident task must reset and restart exhausted subagent persistence"
   )
   assert.equal(

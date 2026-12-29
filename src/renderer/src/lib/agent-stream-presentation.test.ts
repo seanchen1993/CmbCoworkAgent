@@ -1,7 +1,8 @@
 import { createElement } from "react"
 import { renderToReadableStream, renderToStaticMarkup } from "react-dom/server"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
 import { useAgentStreamPresentation } from "../components/chat/useAgentStreamPresentation"
+import { getWorkerToolUiKey } from "./worker-tool-result-key"
 import { workflowResultIsString } from "./workflow-run-view"
 import type { Message } from "../types"
 
@@ -173,5 +174,219 @@ describe("compact agent history", () => {
       expect(header).toContain(`>${label}<`)
       expect(header.includes('aria-expanded="false"')).toBe(index === 1 || nextMessageRole === "user")
     }
+  })
+})
+
+describe("agent command receipts", () => {
+  const rejected = "Command rejected by user.\n[Command failed with exit code 1]"
+  const sandboxError =
+    "错误：沙箱启动失败，命令未执行。\n原因：spawn EPERM\n请检查沙箱配置或在设置中关闭沙箱模式后重试。"
+  const failed = "B-fast\n\n[Command failed with exit code 7]"
+  const success = "[Command succeeded with exit code 0]"
+  const call = { id: "cmd", name: "execute", args: { command: "node -v" } }
+  const parent = { ...messages[1], tool_calls: [call] }
+  const key = getWorkerToolUiKey(parent.id, call.id, 0)
+
+  function present(
+    rows: Message[],
+    options: Partial<Parameters<typeof useAgentStreamPresentation>[0]> = {}
+  ) {
+    const capture = vi.fn<(view: ReturnType<typeof useAgentStreamPresentation>) => void>()
+    function Probe() {
+      capture(
+        useAgentStreamPresentation({
+          compact: false,
+          messages: rows,
+          scope: "test",
+          threadId: "parent",
+          isTailWindow: false,
+          isRunning: false,
+          isCompleted: true,
+          ...options
+        })
+      )
+      return null
+    }
+    renderToStaticMarkup(createElement(Probe))
+    return capture.mock.calls[0][0]
+  }
+
+  it.each([
+    [rejected, "REJECTED", "已拒绝", undefined],
+    [failed, "ERROR", "执行失败", undefined],
+    [success, "OK", "已执行", undefined],
+    [rejected, "ERROR", "执行失败", "cmb_command_failed"],
+    [
+      rejected.replace("\n", "\n\n[Hook notice]\nQA feedback\n"),
+      "REJECTED",
+      "已拒绝",
+      "cmb_command_rejected"
+    ]
+  ])(
+    "renders the command badge in both layouts for %s",
+    async (content, standard, compactLabel, status) => {
+      const { MessageBubble } = await import("../components/chat/MessageBubble")
+      vi.stubGlobal("window", {})
+      onTestFinished(() => {
+        vi.unstubAllGlobals()
+      })
+      for (const compact of [false, true]) {
+        const rows = [messages[0], parent, { ...messages[2], content, status }]
+        const { compactBubbles, toolResults, toolCallStates } = present(rows, {
+          compact,
+          isTailWindow: true
+        })
+        const stream = await renderToReadableStream(
+          createElement(MessageBubble, {
+            message: parent,
+            threadId: "parent",
+            compact: compactBubbles?.get(1),
+            toolResults,
+            toolCallStates,
+            isLoading: false,
+            isStreaming: false
+          })
+        )
+        await stream.allReady
+        const html = await new Response(stream).text()
+        expect(html).toContain(compact ? compactLabel : `>${standard}<`)
+        expect(toolResults.get(key)?.is_error).toBe(content !== success)
+      }
+    },
+    30_000
+  )
+
+  it.each([
+    [rejected.replace("\n", "\r\n"), "rejected"],
+    [`stdout\n${rejected}`, "failed"],
+    [rejected.replace("code 1", "code 7"), "failed"],
+    [rejected.replace("\n", "\n\n[Hook notice] extra\n"), "failed"],
+    [`${"x".repeat(10000)}\n${failed}\r\n[Output was truncated due to size limits]`, "failed"],
+    ["Background task was cancelled before it started.", "interrupted"],
+    [`${rejected}\n${success}`, undefined],
+    ["Command rejected by user.", undefined],
+    [sandboxError, "failed"],
+    [sandboxError.replaceAll("\n", "\r\n"), "failed"],
+    [sandboxError + "\n" + success, undefined],
+    [sandboxError.split("\n")[0], undefined],
+    [
+      "The foreground wait has ended. The existing command continues in the background (id: t)",
+      undefined
+    ],
+    ["legacy output", undefined]
+  ] as const)("projects only a complete receipt on an older page (#%#)", (content, expected) => {
+    const receipt = Object.freeze({ ...messages[2], content, is_error: false })
+    const { toolCallStates, toolResults } = present([parent], {
+      toolResultMessages: [parent, receipt]
+    })
+    expect(toolCallStates?.get(key)?.status).toBe(expected)
+    expect(toolResults.get(key)).toMatchObject({ content, is_error: !!expected })
+    expect(receipt.is_error).toBe(false)
+  })
+
+  it("recognizes numbered SDK command previews only within the native wrapper", () => {
+    const header =
+      "Tool result too large, the result of this tool call cmd was saved in the filesystem at this path: /large_tool_results/cmd\n"
+    const preview = header + "     1\tB-fast\n     2\t[Command failed with exit code 7]"
+    for (const content of [
+      preview,
+      preview + "\n     3\t[Output was truncated due to size limits]"
+    ]) {
+      const view = present([parent, { ...messages[2], content }])
+      expect(view.toolCallStates?.get(key)?.status).toBe("failed")
+      expect(view.toolResults.get(key)).toMatchObject({ content, is_error: true })
+    }
+    for (const content of [
+      preview.slice(header.length),
+      preview + "\n" + success,
+      header + "     1\t" + success,
+      preview + "\nmore"
+    ]) {
+      const view = present([parent, { ...messages[2], content }])
+      expect(view.toolCallStates?.get(key)).toBeUndefined()
+      expect(view.toolResults.get(key)?.is_error).toBe(false)
+    }
+  })
+
+  it("never shows a success detail if an old workflow snapshot lost its command footer", async () => {
+    const { ToolCallRenderer } = await import("../components/chat/ToolCallRenderer")
+    const content = "x".repeat(24_000) + "\n…[truncated 8042 chars]"
+    const view = present([parent, { ...messages[2], content }])
+    const status = view.toolCallStates?.get(key)?.status
+    expect(status).toBe("result_unloaded")
+    expect(view.toolResults.get(key)).toMatchObject({ content, is_error: false })
+    for (const initiallyExpanded of [true, false]) {
+      const html = renderToStaticMarkup(
+        createElement(ToolCallRenderer, {
+          initiallyExpanded,
+          toolCall: call,
+          threadId: "parent",
+          result: content,
+          status
+        })
+      )
+      expect(html).toContain("结果未载入")
+      expect(html).not.toContain("Command completed")
+      if (initiallyExpanded) expect(html).toContain("truncated 8042 chars")
+    }
+    const error = present([parent, { ...messages[2], content, is_error: true }])
+    expect(error.toolCallStates?.get(key)?.status).toBe("failed")
+  }, 30_000)
+
+  it("keeps explicit errors and ignores similar output from other tools", () => {
+    for (const content of [success, []]) {
+      const view = present([parent, { ...messages[2], content, is_error: true }])
+      expect(view.toolCallStates?.get(key)?.status).toBe("failed")
+    }
+    for (const name of ["code_exec", "read_file"]) {
+      const view = present([
+        { ...parent, tool_calls: [{ ...call, name }] },
+        { ...messages[2], content: rejected }
+      ])
+      expect(view.toolCallStates).toBeUndefined()
+      expect(view.toolResults.get(key)?.is_error).toBe(false)
+    }
+  })
+
+  it("settles only the matching command despite stale approval and a running sibling", () => {
+    const row = { ...parent, tool_calls: [call, { ...call, id: "second" }] }
+    const options = {
+      isTailWindow: true,
+      isRunning: true,
+      isCompleted: false,
+      liveBatch: {
+        parentId: row.id,
+        slots: [
+          { callId: "cmd", slot: 0, phase: "awaiting_approval" as const },
+          { callId: "second", slot: 1, phase: "running" as const }
+        ]
+      }
+    }
+    const before = present(
+      [row, { ...messages[2], tool_call_id: "unknown", content: failed }],
+      options
+    )
+    expect(before.toolCallStates?.get(key)?.phase).toBe("awaiting_approval")
+    const after = present([row, { ...messages[2], content: rejected }], options)
+    expect(after.toolCallStates?.get(key)?.status).toBe("rejected")
+    expect(after.toolCallStates?.get(key)?.phase).toBeUndefined()
+    expect(after.toolCallStates?.get(getWorkerToolUiKey(row.id, "second", 1))?.phase).toBe(
+      "running"
+    )
+  })
+
+  it("isolates reused call IDs across worker turns and duplicate slots", () => {
+    const first = { ...parent, id: "worker-turn-w-1::a", tool_calls: [call, call] }
+    const second = { ...parent, id: "worker-turn-w-2::a" }
+    const { toolCallStates, toolResults } = present([
+      first,
+      { ...messages[2], id: "worker-turn-w-1::r1", content: success },
+      { ...messages[2], id: "worker-turn-w-1::r2", content: failed },
+      second,
+      { ...messages[2], id: "worker-turn-w-2::r1", content: rejected }
+    ])
+    expect(toolResults.get(getWorkerToolUiKey(first.id, call.id, 0))?.is_error).toBe(false)
+    expect(toolCallStates?.get(getWorkerToolUiKey(first.id, call.id, 1))?.status).toBe("failed")
+    expect(toolCallStates?.get(getWorkerToolUiKey(second.id, call.id, 0))?.status).toBe("rejected")
   })
 })

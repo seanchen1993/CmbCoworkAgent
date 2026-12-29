@@ -1,4 +1,6 @@
-import { sameToolBatch, type ToolDisplayPhase, type ToolInvocation } from "../../../shared/tool-phase"
+import { getWorkerToolUiKey } from "../../../shared/tool-result-ownership"
+import { parseWorkerTurnScopedId } from "./worker-message-content"
+import { sameToolBatch, type AgentToolBatch, type ToolDisplayPhase, type ToolInvocation } from "../../../shared/tool-phase"
 import {
   getMessageProviderOccurrence,
   getMessageProviderSourceId
@@ -7,18 +9,18 @@ import type { Message, ToolCallState } from "../types"
 
 // Only the currently dispatched batch can be live. Keep early notifications
 // independent of snapshots and of the legacy state indexed by raw call ID.
-export interface LiveToolPhases {
+export interface LiveToolPhases<Phase extends ToolDisplayPhase = ToolDisplayPhase> {
   parentId: string
   provider_source_id?: string
   provider_occurrence?: number
-  slots: ReadonlyMap<number, { id: string; phase: ToolDisplayPhase }>
+  slots: ReadonlyMap<number, { id: string; phase: Phase }>
 }
 
-export function recordToolPhase(
-  previous: LiveToolPhases | undefined,
+export function recordToolPhase<Phase extends ToolDisplayPhase>(
+  previous: LiveToolPhases<Phase> | undefined,
   call: ToolInvocation,
-  phase: ToolDisplayPhase
-): LiveToolPhases {
+  phase: Phase
+): LiveToolPhases<Phase> {
   const { parentId, provider_source_id, provider_occurrence } = call
   const slots = new Map(sameToolBatch(previous, call) ? previous?.slots : undefined)
   slots.set(call.slot, { id: call.callId, phase })
@@ -64,5 +66,47 @@ export function toolPhaseLabel(state: ToolCallState | undefined): string | undef
   if (state.phase === "admitting") return "等待准入"
   if (state.phase === "declined") return "已拒绝，正在收尾"
   if (state.phase === "resuming") return "等待恢复"
+  if (state.phase === "settled") return "执行结束，等待结果"
+  if (state.phase === "not_started") return "未执行，等待结果"
   return "处理中"
+}
+
+// Child transcripts use local row IDs. Worker and workflow snapshots can also
+// carry a provider tuple or wire aliases. Never apply a phase to historical rows.
+export function agentToolStates(
+  messages: readonly Message[],
+  batch: AgentToolBatch | undefined,
+  results: ReadonlyMap<string, unknown>,
+  workerTurn?: number
+): Map<string, ToolCallState> | undefined {
+  if (!batch?.slots.length) return
+  const parent = messages.findLast(message => message.role !== "tool")
+  if (parent?.role !== "assistant" || !parent.tool_calls?.length) return
+  const matches = (row: Message) => {
+    if (row.role !== "assistant") return false
+    const scoped = parseWorkerTurnScopedId(row.id)
+    if (workerTurn !== undefined && scoped && scoped.turn !== workerTurn) return false
+    const source = getMessageProviderSourceId(row)
+    const rawSource = parseWorkerTurnScopedId(source)?.rawId ?? source
+    if (batch.provider_occurrence !== undefined) {
+      return batch.provider_source_id === rawSource &&
+        batch.provider_occurrence === (getMessageProviderOccurrence(row) ?? 1)
+    }
+    return row.id === batch.parentId || scoped?.rawId === batch.parentId ||
+      rawSource === batch.parentId || row.worker_provider_wire_ids?.includes(batch.parentId)
+  }
+  if (!matches(parent) || messages.some(row => row !== parent && matches(row))) return
+  const states = new Map<string, ToolCallState>()
+  for (const { slot, callId, phase } of batch.slots) {
+    const call = parent.tool_calls[slot]
+    if (call?.id !== callId || !callId || call.name === "structured_output" ||
+        parent.tool_calls.some((other, i) => i !== slot && other.id === callId)) continue
+    const key = getWorkerToolUiKey(parent.id, callId, slot)
+    if (results.has(key)) continue
+    states.set(key, {
+      id: callId, phase, updatedAt: parent.created_at,
+      status: phase === "running" ? "running" : phase === "awaiting_approval" ? "awaiting_approval" : "queued"
+    })
+  }
+  return states.size ? states : undefined
 }

@@ -79,6 +79,7 @@ export class FileAttachmentParserClient {
     return this.queue.length + Number(!!this.active)
   }
 
+  // parse() transfers source.bytes to the worker thread, detaching the caller's ArrayBuffer.
   async parse(
     source: FileAttachmentParserSource,
     maxLength: number | undefined,

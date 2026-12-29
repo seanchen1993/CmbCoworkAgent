@@ -7,17 +7,21 @@ import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "..
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
 import { readFileJobBytes } from "../../../shared/read-file-job"
 import { botMentionTextBudgets } from "../features/mentions/atFileAttachments"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY, type AttachmentBudgetPolicy } from "../../../shared/attachment-budget-policy"
 
 export const THREAD_ATTACHMENT_SURFACES: readonly string[] = [
   "default", "requirement-session", "harness-project", "harness-feature-session"
 ]
 
 /** Check the complete batch before reading a browser File into an ArrayBuffer. */
-export function browserFileBudgetError(files: readonly { name: string; size: number }[], existingBytes = 0) {
+export function browserFileBudgetError(files: readonly { name: string; size: number }[], existingBytes = 0, policy: AttachmentBudgetPolicy = DEFAULT_ATTACHMENT_BUDGET_POLICY) {
   const totalError = attachmentSourceBudgetError(files, existingBytes)
   if (totalError) return totalError
   for (const file of files) {
-    const limit = attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
+    const image = isChatImagePath(file.name)
+    const limit = file.size > (image ? policy.maxImageBytes : policy.maxDocumentBytes)
+      ? `${image ? "单张图片" : "单个文档"}不能超过 ${image ? policy.maxImageBytes / (1024 * 1024) : policy.maxDocumentBytes / (1024 * 1024)} MiB`
+      : attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
     if (limit) return `文件“${file.name}”${limit}`
   }
   return undefined
@@ -68,8 +72,10 @@ interface JobOptions {
   deferRecovery?: boolean
   workspacePath?: string | null
   retract(id: string, attempt?: number): void
-  publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void
+  publish(file: FileAttachment, insert: (files: readonly FileAttachment[]) => FileAttachment[]): void | Promise<void>
+  onError?(id: string, error: Error): void
   validate?(file: FileAttachment): void
+  policy?: AttachmentBudgetPolicy
 }
 const pendingMessage = "读取尚未完成，请重新选择原文件。"
 
@@ -141,6 +147,33 @@ export class ComposerFileJobs {
   // A remounted composer must observe the original handoff until its host ACK settles.
   private static readonly saving = new Map<string, ComposerFileJobs>()
   static forDraft(key: string) { return this.saving.get(key) ?? new ComposerFileJobs(key) }
+  static rekey(from: string, to: string, nextScope?: FileJobScope) {
+    if (from === to) return
+    try {
+      const sourceKey = FILE_JOB_DRAFT_PREFIX + from
+      const targetKey = FILE_JOB_DRAFT_PREFIX + to
+      const source = localStorage.getItem(sourceKey)
+      if (source) {
+        let value = source
+        if (nextScope) {
+          try {
+            const rows = JSON.parse(source)
+            if (Array.isArray(rows))
+              value = JSON.stringify(rows.map(row => row && typeof row === "object" && row.receiptToken
+                ? { ...row, receiptScope: nextScope }
+                : row))
+          } catch { /* Keep the original durable descriptor for recovery. */ }
+        }
+        localStorage.setItem(targetKey, value)
+        localStorage.removeItem(sourceKey)
+      }
+    } catch { /* A disabled browser store still permits the active handoff. */ }
+    const controller = this.saving.get(from)
+    if (controller) {
+      this.saving.delete(from)
+      this.saving.set(to, controller)
+    }
+  }
   private rows: ComposerFileRow[]
   private readonly listeners = new Set<() => void>()
   private readonly inputs = new Map<string, ComposerFileInput>()
@@ -184,9 +217,12 @@ export class ComposerFileJobs {
         }
         this.forgetReceipts(scope, [ticket])
       }
-    } catch {
-      if (this.live) for (const row of this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id)))
-        this.patch(row.id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+    } catch (error) {
+      if (this.live) for (const row of this.rows.filter(row => row.receiptToken && !this.transfers.has(row.id))) {
+        const failure = error instanceof Error ? error : new Error("未能确认附件保存结果，请重试核对。")
+        this.patch(row.id, { state: "failed", error: failure.message, canRetry: true })
+        try { options.onError?.(row.id, failure) } catch { /* Error reporting must not change job state. */ }
+      }
     } finally { this.recovering = false }
   }
   private forgetReceipts(scope: FileJobScope, tickets: FileJobTicket[]) {
@@ -269,6 +305,19 @@ export class ComposerFileJobs {
     this.inputs.delete(id)
     this.update(this.rows.filter(row => row.id !== id))
   }
+  discard = (id: string) => {
+    if (this.transfers.has(id)) return
+    const row = this.rows.find((item) => item.id === id)
+    if (!row) return
+    this.options().retract(id, row.attempt)
+    if (row.receiptToken)
+      void window.api.file.cancelJob({ token: row.receiptToken, attachmentId: id, attempt: row.attempt }).catch(() => undefined)
+    this.release(id)
+    const input = this.inputs.get(id)
+    if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
+    this.inputs.delete(id)
+    this.update(this.rows.filter((item) => item.id !== id))
+  }
   retry = async (id: string) => {
     if (this.rows.some(row => row.id === id && row.receiptToken)) return this.recoverHandoffs()
     const input = this.inputs.get(id)
@@ -289,9 +338,10 @@ export class ComposerFileJobs {
     const pending = this.rows.filter(row => row.state !== "ready")
     const published = new Set(budget.jobIds)
     const unpublished = pending.filter(row => !published.has(row.id))
-    if (inputs.length + budget.count - (mentions?.replacedCount ?? 0) + unpublished.length > MAX_ATTACHMENT_PICKER_FILES) {
+    const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+    if (inputs.length + budget.count - (mentions?.replacedCount ?? 0) + unpublished.length > policy.maxFiles) {
       forgetPaste(inputs)
-      throw new Error(`附件超过客户端处理上限（${MAX_ATTACHMENT_PICKER_FILES} 个）`)
+      throw new Error(`附件超过客户端处理上限（${policy.maxFiles} 个）`)
     }
     const bytes = inputs.flatMap((input): { name: string; size: number }[] =>
       input.kind === "file" ? [input.file] :
@@ -363,7 +413,8 @@ export class ComposerFileJobs {
         const input = this.inputs.get(row.id)
         return input?.kind === "workspace" ? [input.filePath] : []
       }) : []
-      let remaining = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - budget().chars)
+      const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+      let remaining = Math.max(0, policy.maxTextChars - budget().chars)
       const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
       const tickets = await window.api.file.reserveJobs({ ...scope, ...this.options().context?.() }, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
@@ -401,11 +452,13 @@ export class ComposerFileJobs {
     await Promise.all(running)
   }
   private fail(id: string, error: unknown) {
+    const failure = error instanceof Error ? error : new Error(String(error || "文件解析失败"))
     const input = this.inputs.get(id)
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
     if (!canRetry) this.inputs.delete(id)
-    this.patch(id, { state: "failed", error: error instanceof Error ? error.message : "文件解析失败", canRetry, receiptToken: undefined })
+    this.patch(id, { state: "failed", error: failure.message, canRetry, receiptToken: undefined })
+    try { this.options().onError?.(id, failure) } catch { /* Error reporting must not change job state. */ }
   }
   private async run(ticket: FileJobTicket, scope: FileJobScope) {
     const { attachmentId: id, attempt } = ticket
@@ -428,13 +481,14 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       const currentBudget = this.options().budget()
       const available = Math.max(0, MAX_ATTACHMENT_TOTAL_CHARS - currentBudget.chars)
-      const maxLength = scope.fairText ? MAX_ATTACHMENT_TOTAL_CHARS :
+      const policy = this.options().policy ?? DEFAULT_ATTACHMENT_BUDGET_POLICY
+      const maxLength = scope.fairText ? policy.maxTextChars :
         input.kind === "workspace" ? Math.min(input.maxChars ?? available, available) : available
       const result = await api.runJob(ticket, bytes, maxLength, currentBudget)
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, attachmentId: id, draftJobId: id, draftJobAttempt: attempt }
+      const tagged: TaggedFile = { ...result, attachmentId: result.attachmentId ?? id, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath
@@ -444,7 +498,7 @@ export class ComposerFileJobs {
       ComposerFileJobs.saving.set(this.key, this)
       this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })
       if (!this.live) throw new Error("草稿已关闭，请重新选择附件。")
-      publish(tagged, files => {
+      await publish(tagged, files => {
         const ordered = orderedComposerFileRows([...files, tagged], this.rows, true)
         return ordered.flatMap(row => "file" in row ? [row.file] : [])
       })
@@ -461,7 +515,9 @@ export class ComposerFileJobs {
           // The commit result is unknown. Keep its original descriptor and proof until verified.
           this.transfers.delete(id)
           this.tickets.delete(id)
-          this.patch(id, { state: "failed", error: "未能确认附件保存结果，请重试核对。", canRetry: true })
+          const failure = new Error("未能确认附件保存结果，请重试核对。")
+          this.patch(id, { state: "failed", error: failure.message, canRetry: true })
+          try { this.options().onError?.(id, failure) } catch { /* Error reporting must not change job state. */ }
           return
         }
         if (!accepted.includes(id)) throw error
@@ -498,7 +554,7 @@ export function useComposerFileJobs(options: JobOptions) {
   useLayoutEffect(() => { if (!options.deferRecovery) void controller.recoverHandoffs() }, [controller, options.deferRecovery])
   const rows = useSyncExternalStore(controller.subscribe, controller.snapshot, controller.snapshot)
   return { controller, rows, blocked: controller.hasUnresolved(), hasUnresolved: controller.hasUnresolved,
-    add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, reselect: controller.reselect }
+    add: controller.add, retry: controller.retry, cancel: controller.cancel, remove: controller.remove, discard: controller.discard, reselect: controller.reselect }
 }
 
 export function readComposerPaste(data: DataTransfer, trusted: boolean) {

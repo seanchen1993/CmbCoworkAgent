@@ -50,6 +50,55 @@ it("does not start a file job if the editor rejects replacement of a saving atom
   expect(jobs.snapshot()).toEqual([])
   expect(api.reserveJobs).not.toHaveBeenCalled()
 })
+
+it("preserves the host attachment id returned by the job and reports async publish failures", async () => {
+  const { jobs, api, files, budget } = fixture()
+  const errors: Error[] = []
+  const retract = vi.fn()
+  jobs.configure({
+    scope: { kind: "thread", threadId: "thread", workspacePath: "W:/work" },
+    key: "current",
+    budget: () => budget,
+    publish: async () => { throw new Error("设计会话保存失败") },
+    retract,
+    onError: (_id, error) => errors.push(error)
+  })
+  api.runJob.mockResolvedValueOnce({
+    filename: "host.txt", filePath: "", attachmentId: "host-attachment", content: "host",
+    size: 1, mimeType: "text/plain", truncated: false
+  } as FileAttachment)
+  await jobs.add([upload("host.txt")])
+  expect(files()).toEqual([])
+  expect(retract).toHaveBeenCalledOnce()
+  expect(jobs.snapshot()[0]).toMatchObject({ state: "failed", error: "设计会话保存失败", canRetry: true })
+  expect(errors.map(error => error.message)).toEqual(["设计会话保存失败"])
+})
+
+it("keeps a staged attachment id when publishing succeeds", async () => {
+  const { jobs, api, files } = fixture()
+  api.runJob.mockResolvedValueOnce({
+    filename: "host.txt", filePath: "", attachmentId: "host-attachment", content: "host",
+    size: 1, mimeType: "text/plain", truncated: false
+  } as FileAttachment)
+  await jobs.add([upload("host.txt")])
+  expect(files()[0]).toMatchObject({ attachmentId: "host-attachment" })
+  expect(fileJobId(files()[0])).toBe(jobs.snapshot()[0].id)
+})
+
+it("allows a new attachment while a failed row remains visible", async () => {
+  const { jobs, api, files } = fixture()
+  api.reserveJobs.mockRejectedValueOnce(new Error("首次附件失败"))
+
+  await jobs.add([upload("failed.txt")])
+  expect(jobs.snapshot()[0]).toMatchObject({ state: "failed", filename: "failed.txt" })
+
+  await jobs.add([upload("next.txt")])
+  expect(jobs.snapshot()).toEqual([
+    expect.objectContaining({ state: "failed", filename: "failed.txt" }),
+    expect.objectContaining({ state: "ready", filename: "next.txt" })
+  ])
+  expect(files()).toEqual([expect.objectContaining({ filename: "next.txt" })])
+})
 beforeEach(() => {
   const saved = new Map<string, string>()
   vi.stubGlobal("localStorage", { getItem: (key: string) => saved.get(key) ?? null,

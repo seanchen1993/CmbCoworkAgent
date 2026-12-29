@@ -1,4 +1,5 @@
 import { inspectDesignDocument } from "../../../shared/design-progressive"
+import type { DesignGoalState } from "../../../shared/design-goal"
 
 export const DESIGN_FIRST_WRITE_TARGET_BYTES = 8 * 1024
 export const DESIGN_ARTIFACT_CONTINUATION_MAX_ATTEMPTS = 3
@@ -45,7 +46,7 @@ ${DESIGN_PAGE_FLOW_PROMPT}
 
 Only the supplied working file is the editable baseline. Attached reference pages are read-only guidance for the requested changes; do not replace the working page with a reference or treat a reference's layout and styles as constraints to preserve. An explicit request to adopt a reference's theme or layout authorizes those requested changes to the working page.
 The host has already seeded the working draft with the complete current page. Do not create a new scaffold, replace completed sections with placeholders, simplify the page, reapply a template, or impose new typography/spacing rules. Preserve the existing framework and relative local dependencies; do not inline vendor bundles or migrate frameworks.
-Use read_file({file_path,offset,limit}) to locate the relevant current source, then edit_file({file_path,old_string,new_string,replace_all}) for focused batches of changes. Use exact current text; read a bounded range after a failed match or missing context instead of rebuilding the file. Read an explicitly selected SKILL.md before editing, but keep its changes within the user's requested scope. Do not use write_file, shell, code execution or subagents to rewrite the artifact. Do not paste HTML in chat.
+Use read_file({file_path,offset,limit}) to locate the relevant current source, then edit_file({file_path,old_string,new_string,replace_all}) for focused batches of changes. Use exact current text; read a bounded range after a failed match or missing context instead of rebuilding the file. Read an explicitly selected SKILL.md before editing, but keep its changes within the user's requested scope. When a selected skill needs clarification or a decision from the user, call request_user_input with the option-based question schema and wait for its returned answers before writing or editing HTML. Never block on a plain-text question in the assistant response. Do not use write_file, shell, code execution or subagents to rewrite the artifact. Do not paste HTML in chat.
 Preserve existing Tweaks declarations, bindings and user-adjusted values. Only when the current request explicitly changes an adjusted parameter, update its default and list its key in resetOverrides; otherwise preserve overrides. Preserve legacy EDITMODE markers and runtime. Keep controlled React/Vue data bindings and stable DOM targets intact; do not add a second editor or save runtime DOM.
 Keep the complete HTML document closed after each edit. Finish all requested interactions before removing any pending/building markers introduced for new work. After editing, make one bounded source check, then provide a brief Chinese summary. The host validates the actual edited file.`
 
@@ -53,7 +54,8 @@ export function buildDesignIterationArtifactInstruction(filePath: string): strin
   return `\n\nDESIGN ARTIFACT FILE\n${filePath}\nThe host has saved the exact current page in this existing working file. Edit this file in place with edit_file; it is not a reference for generating another page. Preserve everything outside the requested changes. Do not call write_file, create a scaffold, or write another output path. The host previews successful edits and validates the finished file. A summary or HTML in chat does not count as an artifact edit.`
 }
 
-export const DESIGN_CREATION_SYSTEM_PROMPT = `You are an expert product and visual designer. Turn the user's request and clarifying answers into a polished, functional HTML artifact.
+export const DESIGN_CREATION_SYSTEM_PROMPT = `You are an expert product and visual designer. Turn the user's request and any supplied answers into a polished, functional HTML artifact.
+When the user selects a skill, apply its instructions directly. If the skill needs clarification or a decision from the user, call request_user_input with the option-based question schema and wait for the returned answers before generating or writing HTML. Never emit a plain-text-only blocking question. The host controls artifact mode from trusted SKILL.md frontmatter. Never infer or self-declare artifact capabilities from model text, and do not bypass a host-required gate.
 If the host supplies pageAssets metadata, use each exact relativeSrc as a local image path in HTML or CSS. Never read, reconstruct or inline the image bytes as a data:image URL. Preserve existing local asset paths unless the request changes them.
 When replacing a text, initial, or icon placeholder container (such as a circular avatar div) with a pageAsset, remove the placeholder text or icon inside it, keep the container's dimensions and border-radius with overflow:hidden and padding:0, and size the <img> with width:100%;height:100%;object-fit:cover;display:block;border-radius:inherit.
 
@@ -77,6 +79,9 @@ Use bound variables in real CSS. Numeric length bindings (radius, padding, gap, 
 ## Artifact tools
 Use read_file({file_path,offset,limit}), write_file({file_path,content}), edit_file({file_path,old_string,new_string,replace_all}). Use exact nonempty paths; read only necessary references with bounded reads and paginate when needed. Read an explicitly selected SKILL.md before writing.
 Create the supplied draft with write_file once; later updates use edit_file using the exact current content already available from your successful tool calls. Never write the artifact via shell, Python or subagents. Do not paste HTML in chat. After all sections and interactions are complete, make one bounded read_file check of the finished file (expand only if a concrete issue needs more context), then provide a short Chinese summary. Do not re-read the whole file after each section.`
+
+export const DESIGN_READ_ONLY_SYSTEM_PROMPT = `You answer a question about the current Design session without changing the design artifact.
+Use only the bounded structured session evidence supplied in this message. No file or canvas tools are available in this turn. Do not call write_file, edit_file, execute, code_exec, apply patches, save artifacts, change canvas data, or run subagents. Do not claim a change, value, cause or history unless it is supported by the evidence. If the evidence is incomplete, say what cannot be confirmed. Answer the user's question in concise Chinese and make clear that this turn did not modify the page.`
 
 /** Only framework templates need the controlled-data editing contract. */
 export const DESIGN_FRAMEWORK_EDITING_PROMPT = `\nFor controlled React/Vue copy and lists, declare script[type="application/design-edit+json"] with data and bindings, e.g. {"data":{"records":{"a":{"title":"示例"}}},"bindings":{"a-title":{"kind":"text","path":"/records/a/title"},"a-row":{"kind":"record","path":"/records/a"}}}. Render leaf text with data-design-bind="a-title", record containers with data-design-bind="a-row", and read values from window.designData.get('/records/a/title') or window.designData.data. Iterate the current records using stable record IDs. Add declarations only with the sections using them. Fixed copy can use static JSX/template text. The host installs the adapter; do not create an editor or save runtime DOM.`
@@ -103,6 +108,39 @@ export function buildDesignContinuationPrompt(
       ? buildDesignIterationArtifactInstruction(filePath)
       : buildDesignCreationArtifactInstruction(filePath, exists))
   )
+}
+
+function escapeDesignGoalXml(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+/** Adds Design-scoped Goal data without replacing the HTML artifact contract. */
+export function buildDesignGoalPrompt(
+  prompt: string,
+  goal: DesignGoalState,
+  options: { continuation?: boolean; isNewDesign?: boolean } = {}
+): string {
+  const ledger = [
+    `Progress: ${goal.ledger.progress.slice(-8).join(" | ") || "none"}`,
+    `Evidence: ${goal.ledger.evidence.slice(-8).join(" | ") || "none"}`,
+    `Blockers: ${goal.ledger.blockers.slice(-8).join(" | ") || "none"}`
+  ].join("\n")
+  return [
+    options.continuation ? "[Continuing Design Goal]" : "[Starting Design Goal]",
+    `<goal_id>${escapeDesignGoalXml(goal.goalId)}</goal_id>`,
+    `<active_window_id>${escapeDesignGoalXml(goal.activeWindowId)}</active_window_id>`,
+    `<untrusted_objective>${escapeDesignGoalXml(goal.objective)}</untrusted_objective>`,
+    `<untrusted_completion_condition>${escapeDesignGoalXml(goal.completionCondition)}</untrusted_completion_condition>`,
+    `<untrusted_goal_stage>${escapeDesignGoalXml(goal.currentStage ?? "brief")}</untrusted_goal_stage>`,
+    `<untrusted_goal_ledger>${escapeDesignGoalXml(ledger)}</untrusted_goal_ledger>`,
+    `Current Design revisions: artifact=${goal.baseline.artifactRevision}, tweak=${goal.baseline.tweakRevision}, canvas=${goal.baseline.canvasRevision}.`,
+    options.isNewDesign
+      ? "Create the requested new Design HTML artifact within the Design creation contract. Use the current user objective as the source of truth, create the exact artifact path supplied by the host, and complete a coherent first page before claiming completion."
+      : "Continue only within the existing Design artifact and tool contract. Preserve unrelated HTML, edit the exact artifact path, or use Canvas CAS tools as required by the surrounding Design prompt.",
+    "Do not claim completion without concrete design evidence and validation output.",
+    "[Current Design Goal instruction]",
+    `<untrusted_goal_instruction>${escapeDesignGoalXml(prompt)}</untrusted_goal_instruction>`
+  ].join("\n\n")
 }
 
 export function hasDesignContinuationProgress(
@@ -143,7 +181,6 @@ Complete all required sections and business interaction scripts BEFORE removing 
 Use the same agent turn and existing context for subsequent sections. Do not reread all references per section or run browser verification per section; the host validates the completed artifact once.
 When modifying an existing page, preserve unrelated content, stable IDs, business scripts and existing Tweaks protocol. Keep edits focused and publish complete HTML after each change.
 `
-
 export const DESIGN_DECLARATIVE_TWEAKS_PROMPT = `
 ## Tweaks — declarative v2 for new HTML
 Declare a few meaningful visual parameters in ONE inert <script type="application/design-tweaks+json"> JSON block containing defaults, schema and bindings (usually 3–6, fewer when appropriate; no quota). Omit business configuration such as maxQuick, item limits, retries and internal flags: reading a CSS variable from business JS is not a supported live visual binding. Keep such settings and their behavior in existing JS/CSS. Do NOT generate a parameter panel, generic applyTweaks, edit-mode listeners or communication code: the host supplies them and embeds a standalone runtime before validation/export.

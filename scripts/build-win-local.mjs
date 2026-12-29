@@ -21,6 +21,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import canvasPackage from "./design-canvas-package.cjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
@@ -122,9 +123,11 @@ function verifyPackage(load, unpacked) {
   verifyX64(join(resources, "bin", "win32", "rg.exe"))
   assert(statSync(join(resources, "bin", "win32", "codex.exe.gz")).size > 0)
   load("./scripts/design-canvas-manifest.cjs").verifyDesignCanvasResources(resources)
+  canvasPackage.assertCanvasPluginWorkerUnpacked(resources)
 
   const asar = load("@electron/asar")
   const file = join(resources, "app.asar")
+  canvasPackage.assertCanvasAsarEntries(file, asar)
   const pkg = JSON.parse(asar.extractFile(file, "package.json"))
   assert.equal(pkg.version, manifest.version)
   const files = new Set(asar.listPackage(file))

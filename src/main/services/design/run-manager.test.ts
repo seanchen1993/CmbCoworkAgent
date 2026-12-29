@@ -4,6 +4,8 @@ import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import {
   createDesignState,
   firstDesignRunKind,
+  normalizeDesignSkillReference,
+  shouldUseReadOnlyAnswer,
   type DesignBrief,
   type DesignRunEvent,
   type DesignRunRequest,
@@ -12,6 +14,7 @@ import {
 } from "../../../shared/managed-design-session"
 import { DesignSessionStore } from "./session-store"
 import { DesignRunManager, type DesignRunDependencies } from "./run-manager"
+import type { DesignModeTelemetry } from "./design-mode-telemetry"
 import { inspectDesignDocument, type DesignDraftPreview } from "../../../shared/design-progressive"
 import { readTweakDeclaration, materializeTweaks } from "../../../shared/design-tweaks"
 
@@ -79,10 +82,119 @@ describe("background design conversations", () => {
     expect(firstDesignRunKind(mode, "制作销售面板")).toBe("questions")
     expect(firstDesignRunKind(mode, "请参考链接页面，直接生成可编辑设计。")).toBe(agent)
     expect(firstDesignRunKind(mode, "跳过澄清")).toBe(agent)
-    expect(firstDesignRunKind(mode, "还原截图", { image: true })).toBe(
+    expect(firstDesignRunKind(mode, "还原截图", { image: true })).toBe("questions")
+    expect(firstDesignRunKind(mode, "直接生成截图页面", { image: true })).toBe(
       mode === "vector" ? "canvas" : "image"
     )
-    if (mode === "html") expect(firstDesignRunKind(mode, "使用技能", { skill: true })).toBe("agent")
+    expect(firstDesignRunKind(mode, "页面现在是什么颜色？", { hasExistingDesign: false })).toBe("questions")
+    expect(firstDesignRunKind(mode, "直接生成", { briefPending: true, hasExistingDesign: true })).toBe("questions")
+  })
+
+  it("routes read-only answers only for a non-blank, non-pending artifact", () => {
+    const question = "页面现在是什么颜色？"
+    const pending = { id: "brief", revision: 0, prompt: "", userPrompt: "", status: "pending" as const }
+    const confirmed = { id: "brief", revision: 1, prompt: "", userPrompt: "", status: "confirmed" as const }
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: undefined, brief: undefined })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: { source: "blank", revision: 0 }, brief: confirmed })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "", draftPreview: null, canvas: { source: "blank", revision: 1 }, brief: confirmed })).toBe(true)
+    expect(shouldUseReadOnlyAnswer(question, { html: "<html></html>", draftPreview: null, canvas: undefined, brief: pending })).toBe(false)
+    expect(shouldUseReadOnlyAnswer(question, { html: "<html></html>", draftPreview: null, canvas: undefined, brief: confirmed })).toBe(true)
+  })
+
+  it("completes a read-only answer without finalizing or mutating the artifact", async () => {
+    const finalize = vi.fn((event: DesignRunEvent) => event)
+    const h = harness({ finalize })
+    h.create()
+    h.manager.patch("ds_a", {
+      html: "<p>current</p>",
+      artifactPath: "/workspace/index.html",
+      artifactRevision: 4,
+      appliedPatch: { id: "p4", revision: 4, mode: "live", targetIds: ["title"], summary: "更新标题" }
+    })
+    const beforeRevision = h.manager.get("ds_a").state.artifactRevision
+    const emit = await h.start("ds_a", "answer", "answer")
+    emit({ type: "token", token: "只读回答" })
+    emit({ type: "done", answer: "只读回答" })
+    await vi.advanceTimersByTimeAsync(100)
+    const state = h.manager.get("ds_a").state
+    expect(finalize).not.toHaveBeenCalled()
+    expect(state.html).toBe("<p>current</p>")
+    expect(state.artifactRevision).toBe(beforeRevision)
+    expect(state.lastCompletedRunId).toBeTruthy()
+    expect(state.messages.at(-1)?.content).toBe("只读回答")
+  })
+
+  it("persists bounded read-only turns and injects them into the next edit", async () => {
+    const h = harness()
+    h.create()
+    h.manager.patch("ds_a", { html: "<p>current</p>", artifactRevision: 1, artifactPath: "/workspace/index.html" })
+    const answer = await h.start("ds_a", "answer-context", "answer")
+    answer({ type: "done", answer: "方案 2 是把按钮改成蓝色" })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.readOnlyTurns).toHaveLength(1)
+    const edit = await h.start("ds_a", "edit-context", "agent")
+    expect(h.execute).toHaveBeenCalledWith(expect.objectContaining({ prompt: expect.stringContaining("方案 2 是把按钮改成蓝色") }), expect.any(String), expect.any(Function), expect.anything())
+    edit({ type: "error", error: "stop" })
+    await vi.advanceTimersByTimeAsync(100)
+  })
+
+  it("records answer-only patch fallbacks in the read-only transcript", async () => {
+    const h = harness()
+    h.create()
+    h.manager.patch("ds_a", { html: "<p>current</p>", artifactRevision: 1, artifactPath: "/workspace/index.html" })
+    h.manager.start({
+      designSessionId: "ds_a", requestId: "patch-answer", kind: "patch", prompt: "页面说明",
+      patch: { artifactRevision: 1, targets: [], variationId: null }
+    })
+    await Promise.resolve()
+    const patchRun = h.emitters.get("patch-answer")!
+    patchRun({ type: "done", answer: "当前页面说明", answerOnly: true })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.readOnlyTurns?.at(-1)?.answer).toBe("当前页面说明")
+  })
+
+  it("persists and clears a design-bound external user input request", async () => {
+    const h = harness()
+    h.create()
+    await h.start()
+    const runId = h.manager.get("ds_a").activeRunId!
+    const request = {
+      requestId: "input-1",
+      threadId: "design-main",
+      kind: "design_skill_question" as const,
+      questions: [{ header: "范围", id: "scope", question: "选择范围", options: [{ label: "首页", description: "" }] }],
+      createdAt: new Date().toISOString(),
+      designBinding: { sessionId: "ds_a", runId, windowId: 0 }
+    }
+    h.manager.recordExternalEvent("ds_a", runId, { type: "user_input_request", userInput: request })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.pendingUserInput?.requestId).toBe("input-1")
+    h.manager.recordExternalEvent("ds_a", runId, { type: "user_input_resolved", userInput: request })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(h.manager.get("ds_a").state.pendingUserInput).toBeNull()
+    h.manager.stop("ds_a")
+  })
+
+  it("distinguishes a slash-menu template from a skill even after a questionnaire retry", async () => {
+    const ref = { name: "销售", path: "/sales/SKILL.md" }
+    const templateSkill = normalizeDesignSkillReference({ ...ref, source: "template" })!
+    expect(normalizeDesignSkillReference(ref, { ...templateSkill, path: ` ${ref.path} ` })).toEqual(templateSkill)
+    expect(firstDesignRunKind("html", "制作报表", { skill: ref })).toBe("agent")
+    expect(firstDesignRunKind("html", "制作报表", { skill: templateSkill })).toBe("questions")
+    expect(firstDesignRunKind("html", "直接生成报表", { skill: templateSkill })).toBe("agent")
+    expect(normalizeDesignSkillReference({ ...ref, path: " " })).toBeNull()
+    const h = harness()
+    h.create()
+    h.manager.start({
+      designSessionId: "ds_a", requestId: "template", kind: "questions", prompt: pendingBrief.prompt
+    }, true, { brief: { ...pendingBrief, templateSkill } })
+    await Promise.resolve()
+    h.emitters.get("template")!({ type: "error", error: "问答中断" })
+    h.finishes.get("template")!()
+    await Promise.resolve()
+    h.manager.retry("ds_a", "template-retry")
+    expect(h.store.get("ds_a")!.state.brief?.templateSkill).toEqual(templateSkill)
+    expect(() => h.manager.setOutputMode("ds_a", "vector")).toThrow("页面模板仅支持 HTML")
   })
 
   it.each(["html", "vector"] as const)(
@@ -199,7 +311,12 @@ describe("background design conversations", () => {
       sourceInfo: { kind: "import_html" as const, label: "Hello" }, userMessage: "import", assistantMessage: "done"
     }
     project.mockImplementationOnce(() => { throw new Error("disk busy") })
-    const created = h.manager.commitImportedDesign("ds_a", { ...imported, titleOverride: "项目压缩包" })
+    const group = h.manager.createGroup({ title: "导入" })
+    const created = h.manager.commitImportedDesign("ds_a", { ...imported, titleOverride: "项目压缩包",
+      groupId: group.id, initialSettings: { memoryEnabled: true } })
+    expect(h.changes[0].snapshot).toMatchObject({
+      meta: { groupId: group.id }, settings: { memoryEnabled: true, outputStyle: "default" }
+    })
     expect(created.meta).toMatchObject({ title: "项目压缩包", titleOverride: "项目压缩包", sourceLabel: "Hello" })
     expect(h.manager.patch("ds_a", { messages: [{ role: "user", content: "继续编辑" }] }).meta.title).toBe("项目压缩包")
     expect(h.store.pendingProjections()).toEqual([{ id: "ds_a", revision: 1 }])
@@ -213,6 +330,121 @@ describe("background design conversations", () => {
     })).toThrow("database busy")
     expect(project).toHaveBeenCalledTimes(2)
     expect(h.manager.get("ds_a").state.artifactPackage).toEqual(artifactPackage)
+  })
+
+  it("emits one session and artifact fact for group expansion without an import fact", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const artifactPackage = { version: "pkg_group", entryPath: "detail.html", assetCount: 0, sourceKind: "html" } as const
+    h.manager.commitImportedDesign("ds_group", {
+      createNew: true,
+      workspacePath: "/workspace",
+      html: "<h1>关联页面</h1>",
+      artifactPath: "/workspace/detail.html",
+      artifactPackage,
+      artifactMetadata: { artifactId: "ds_group_design-main", createdAt: "", updatedAt: "", artifactPackage },
+      sourceInfo: { kind: "import_html", label: "关联页面" },
+      userMessage: "关联页面",
+      assistantMessage: "已创建",
+      operation: "group_expansion"
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledOnce()
+    expect(telemetry.importCompleted).not.toHaveBeenCalled()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledOnce()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactKind: "group_expansion" }))
+  })
+
+  it("emits only session creation for a blank canvas", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const state = { ...createDesignState(), canvas: { source: "blank" as const, revision: 0 } }
+    h.manager.create({
+      id: "ds_blank",
+      meta: { id: "ds_blank", kind: "canvas", title: "空白画布", createdAt: 1, updatedAt: 1, canvas: { source: "blank", revision: 0 } },
+      state,
+      workspacePath: "/workspace"
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledWith(expect.objectContaining({ sourceKind: "blank_canvas", sessionKind: "canvas" }))
+    expect(telemetry.importCompleted).not.toHaveBeenCalled()
+  })
+
+  it("keeps creation attribution and import metadata on a new session", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.manager.create({
+      id: "ds_url_import",
+      meta: { id: "ds_url_import", kind: "import_url", title: "网页", createdAt: 1, updatedAt: 1 },
+      state: { ...createDesignState(), sourceInfo: { kind: "import_url", label: "网页" } },
+      workspacePath: "/workspace",
+      telemetryContext: {
+        entrySurface: "requirement_space",
+        requirementId: "req-1",
+        requirementAttribution: "requirement_space"
+      },
+      telemetry: {
+        requestId: "url-1",
+        jobId: "url-1",
+        commandId: "url-1",
+        importSource: "url",
+        importMode: "new_session"
+      }
+    })
+    expect(telemetry.sessionCreated).toHaveBeenCalledWith(expect.objectContaining({
+      entrySurface: "requirement_space",
+      requirementId: "req-1",
+      requirementAttribution: "requirement_space"
+    }))
+    expect(telemetry.importCompleted).toHaveBeenCalledWith(expect.objectContaining({
+      importMode: "new_session",
+      importSource: "url",
+      jobId: "url-1"
+    }))
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactKind: "import" }))
+  })
+
+  it("emits import telemetry with distinct modes for new and existing sessions", () => {
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    const artifactPackage = { version: "pkg_mode", entryPath: "index.html", assetCount: 0, sourceKind: "html" } as const
+    const options = {
+      workspacePath: "/workspace", html: "<h1>导入</h1>", artifactPath: "/workspace/index.html", artifactPackage,
+      artifactMetadata: { artifactId: "mode", createdAt: "", updatedAt: "", artifactPackage },
+      sourceInfo: { kind: "import_html" as const, label: "导入" }, userMessage: "导入", assistantMessage: "完成",
+      operation: "external_import" as const, telemetry: { jobId: "job", commandId: "command", importSource: "html" }
+    }
+    h.manager.commitImportedDesign("ds_new_import", { ...options, createNew: true })
+    h.manager.commitImportedDesign("ds_existing", { ...options, createNew: true, telemetry: { ...options.telemetry, jobId: "job-2", commandId: "command-2" } })
+    h.manager.commitImportedDesign("ds_existing", { ...options, createNew: false, telemetry: { ...options.telemetry, jobId: "job-3", commandId: "command-3" } })
+    expect(telemetry.importCompleted).toHaveBeenNthCalledWith(1, expect.objectContaining({ importMode: "new_session" }))
+    expect(telemetry.importCompleted).toHaveBeenNthCalledWith(3, expect.objectContaining({ importMode: "insert_existing" }))
   })
 
   it.each([
@@ -1116,6 +1348,36 @@ describe("background design conversations", () => {
     h.finishes.get("questions")!()
   })
 
+  it("treats a Stage 2 gate pause as quiescent and omits terminal failure telemetry", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.create()
+    const emit = await h.start("ds_a", "gate-pause")
+    emit({ type: "error", errorCode: "design-gate-pending", preserveGate: true, error: "请选择页面" })
+    const snapshot = h.manager.get("ds_a")
+    expect(snapshot.activeRunId).toBeNull()
+    expect(snapshot.state.generationState).toBe("questions_ready")
+    expect(snapshot.state.messages.at(-1)).toMatchObject({ errorCode: "design-gate-pending", content: "请选择页面" })
+    expect(telemetry.runFinished).not.toHaveBeenCalled()
+    expect(telemetry.artifactCommitted).not.toHaveBeenCalled()
+  })
+
+  it("reports a normal questionnaire completion as completed", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
+    h.create()
+    const emit = await h.start("ds_a", "normal-questions", "questions")
+    emit({ type: "done", questions: [{ id: "scope", type: "text", label: "范围" }] })
+    expect(telemetry.runFinished).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }))
+    expect(telemetry.runFinished).not.toHaveBeenCalledWith(expect.objectContaining({ status: "interrupted" }))
+  })
+
   it("supplements confirmed requirements before a page exists and ignores cancelled question events", async () => {
     const h = harness()
     h.create()
@@ -1256,7 +1518,7 @@ describe("background design conversations", () => {
     expect(write).toHaveBeenCalledOnce()
     expect(write.mock.calls[0][0]).toMatch(/^UPDATE design_sessions SET last_seen_seq/)
     expect(h.store.get("ds_a")).toMatchObject({
-      seq: before.seq, lastSeenSeq: before.seq, meta: { unread: false }, state: persistedBefore.state
+      seq: before.seq + 1, lastSeenSeq: before.seq, meta: { unread: false }, state: persistedBefore.state
     })
     expect(h.db.exec("SELECT payload FROM design_messages ORDER BY ordinal")).toEqual(history)
     h.manager.markRead("ds_a", before.seq - 1)
@@ -1380,7 +1642,15 @@ it("retains newer composer UI while buffered model events finalize", async () =>
 
 describe("startup summary loading and bounded LRU cache", () => {
   it("loads only summaries on startup and recovers busy sessions via targeted reads", async () => {
-    const h = harness()
+    const telemetry = {
+      sessionCreated: vi.fn(),
+      runStarted: vi.fn(),
+      runFinished: vi.fn(),
+      importCompleted: vi.fn(),
+      artifactCommitted: vi.fn(),
+      sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = harness({ telemetry })
     h.create("ds_idle_1")
     h.create("ds_idle_2")
     h.create("ds_busy")
@@ -1403,6 +1673,7 @@ describe("startup summary loading and bounded LRU cache", () => {
     const items = reopened.list()
     expect(items.map((i) => i.id)).toEqual(["ds_busy", "ds_idle_2", "ds_idle_1"])
     expect(items.find((i) => i.id === "ds_busy")?.generationState).toBe("interrupted")
+    expect(telemetry.runFinished).toHaveBeenCalledWith(expect.objectContaining({ status: "interrupted", designSessionId: "ds_busy" }))
   })
 
   it("keeps cold-load normalization cleared across eviction while preserving commits from this session", () => {
@@ -1713,10 +1984,73 @@ describe("managed canvas runs", () => {
     await h.manager.waitForCanvas(h.id)
   })
 
+  it("keeps the atomic Goal turn marker on vector canvas runs", async () => {
+    const h = canvasHarness()
+    const goalTurn = {
+      goalId: "goal", activeWindowId: "window", turn: 1,
+      baselineArtifactRevision: 0, baselineTweakRevision: 0, baselineCanvasRevision: 0,
+      hiddenContinuation: false
+    } as const
+    const first = await h.start("goal-canvas", { goalTurn })
+    expect(h.store.latestRequest(h.id)?.goalTurn).toEqual(goalTurn)
+    first.emit({ type: "error", error: "fixture" })
+    h.finishes.get("goal-canvas")?.()
+    await h.manager.waitForCanvas(h.id)
+  })
+
+  it("persists native view and layout plans across a partial retry", async () => {
+    const h = canvasHarness()
+    const first = await h.start("view-plan")
+    first.emit({
+      type: "canvas_view_plan",
+      canvasViewPlan: {
+        version: 1,
+        profile: "requirement-prototype",
+        items: [{ id: "login", title: "登录页", kind: "screen", dedupeKey: "screen:login", width: 1440, height: 900, presentation: "artboard" }]
+      },
+      canvasSections: ["login"]
+    })
+    first.emit({
+      type: "canvas_layout_plan",
+      canvasLayoutPlan: {
+        version: 1,
+        pageId: "page",
+        baseRevision: 0,
+        bounds: { x: 0, y: 0, width: 1440, height: 900 },
+        shells: [{
+          viewId: "login",
+          parentId: "page",
+          title: "登录页",
+          x: 0,
+          y: 0,
+          width: 1440,
+          height: 900,
+          contentBounds: { x: 0, y: 0, width: 1440, height: 900 }
+        }]
+      }
+    })
+    first.emit({ type: "done", canvasOutcome: "partial" })
+    expect(h.manager.get(h.id).state.canvasRun).toMatchObject({
+      viewPlan: { items: [{ id: "login" }] },
+      layoutPlan: { pageId: "page" },
+      sections: ["login"]
+    })
+    h.finishes.get("view-plan")?.()
+    await h.manager.waitForCanvas(h.id)
+    const retry = h.manager.retry(h.id, "view-plan-retry")
+    expect(retry.state.canvasRun).toMatchObject({
+      viewPlan: { items: [{ id: "login" }] },
+      layoutPlan: { pageId: "page" }
+    })
+  })
+
   it("upgrades a legacy document-only request on retry and keeps its normalized copy on subsequent runs", async () => {
     const h = canvasHarness()
     const { emit } = await h.start("legacy-source", {
-      canvasReferences: { documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }] }
+      canvasReferences: {
+        documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }],
+        images: [{ base64: "image-bytes", mimeType: "image/webp" }]
+      }
     })
     emit({ type: "error", error: "fixture" })
     h.finishes.get("legacy-source")?.()
@@ -1731,7 +2065,10 @@ describe("managed canvas runs", () => {
     expect(h.store.latestRequest(h.id)).toMatchObject({ canvasDocuments: [
       { documentId: "legacy-doc", filename: "需求.docx", text: "同一正文", truncated: true }
     ] })
-    expect(h.store.latestRequest(h.id)?.canvasReferences).toBeUndefined()
+    expect(h.store.latestRequest(h.id)?.canvasReferences).toMatchObject({
+      documents: [{ filename: "需求.docx", text: "同一正文", truncated: true }],
+      images: [{ base64: "image-bytes", mimeType: "image/webp" }]
+    })
     h.emitters.get("legacy-upgrade")?.({ type: "error", error: "fixture" })
     h.finishes.get("legacy-upgrade")?.()
     await h.manager.waitForCanvas(h.id)
@@ -1758,6 +2095,24 @@ describe("managed canvas runs", () => {
     expect(h.store.pendingProjections()).toEqual([])
     expect(h.deps.finalize).not.toHaveBeenCalled()
     expect(h.deps.recoverDraft).not.toHaveBeenCalled()
+  })
+
+  it("uses canvas revisions for artifact telemetry and skips inspection-only runs", async () => {
+    const telemetry = {
+      sessionCreated: vi.fn(), runStarted: vi.fn(), runFinished: vi.fn(),
+      importCompleted: vi.fn(), artifactCommitted: vi.fn(), sessionDeleted: vi.fn()
+    } as unknown as DesignModeTelemetry
+    const h = canvasHarness({ telemetry })
+    const first = await h.start("canvas-inspection")
+    first.emit({ type: "done", canvasSummary: "仅检查" })
+    h.finishes.get("canvas-inspection")?.()
+    await h.manager.waitForCanvas(h.id)
+    expect(telemetry.artifactCommitted).not.toHaveBeenCalled()
+    const second = await h.start("canvas-commit")
+    h.commit(second.runId)
+    second.emit({ type: "done", canvasSummary: "已修改" })
+    expect(telemetry.artifactCommitted).toHaveBeenCalledOnce()
+    expect(telemetry.artifactCommitted).toHaveBeenCalledWith(expect.objectContaining({ artifactRevision: 1, artifactKind: "canvas" }))
   })
 
   it("keeps live canvas prose out of the timeline and tracks argument-free parallel calls", async () => {
@@ -1865,14 +2220,120 @@ it("keeps design approvals ordered and ignores a late resolution for a different
   const h = harness()
   h.create()
   await h.start()
+  const group = h.manager.createGroup({ title: "审批" })
+  h.manager.setSessionGroup("ds_a", group.id)
   const runId = h.manager.get("ds_a").activeRunId!
   h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "commit", operation: "git_commit" })
   h.manager.approvalForRun("ds_a", runId, { _orchestratorRequestId: "push", operation: "git_push" })
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
+  expect(h.manager.listGroups().groups[0]).toMatchObject({ childCount: 1, approvalCount: 1, runningCount: 0, unreadCount: 1 })
   h.manager.approvalRemoved("unrelated-request")
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("commit")
   h.manager.approvalRemoved("commit")
   expect(h.manager.get("ds_a").state.pendingApproval?._orchestratorRequestId).toBe("push")
   h.manager.approvalRemoved("push")
   expect(h.manager.get("ds_a").state.pendingApproval).toBeNull()
+  expect(h.manager.listGroups().groups[0]).toMatchObject({ approvalCount: 0, runningCount: 1 })
+})
+
+describe("grouped design run state", () => {
+  it("applies every affected row to both caches before publishing metadata, including cold sessions", () => {
+    const publishGroups = vi.fn()
+    const h = harness({ publishGroups })
+    const group = h.manager.createGroup({ title: "一组" })
+    expect(publishGroups).toHaveBeenCalledWith({ revision: 1, groups: [expect.objectContaining({ childCount: 0 })] })
+    h.create("ds_a")
+    h.create("ds_b")
+    for (const id of ["ds_a", "ds_b"]) h.manager.setSessionGroup(id, group.id, null)
+    const previous = h.manager.get("ds_a")
+    const before = h.changes.length
+    const publish = h.deps.publish
+    h.deps.publish = change => {
+      for (const id of ["ds_a", "ds_b"]) {
+        expect(h.manager.getSummary(id).meta).toEqual(h.store.get(id)?.meta)
+        expect(h.manager.get(id)).toMatchObject({ seq: h.store.get(id)?.seq, meta: h.store.get(id)?.meta })
+      }
+      publish(change)
+    }
+    h.manager.reorderSession("ds_b", "ds_a")
+    expect(h.changes.slice(before)).toHaveLength(2)
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_a", baseSeq: previous.seq, seq: previous.seq + 1,
+      metadataOnly: true, meta: { groupId: group.id, groupPosition: 2 } })
+    expect(h.changes.at(-1)?.snapshot).toBeUndefined()
+    expect(h.manager.get("ds_a").state).toEqual(previous.state)
+    h.manager.dissolveGroup(group.id)
+    expect(h.manager.listGroups()).toEqual({ revision: 2, groups: [] })
+    expect(publishGroups).toHaveBeenLastCalledWith({ revision: 2, groups: [] })
+    const cold = new DesignRunManager(h.store, { ...h.deps, publish })
+    const reads = vi.spyOn(h.store, "get")
+    cold.setSessionPinned("ds_a", true)
+    expect(reads).not.toHaveBeenCalled()
+    expect(cold.get("ds_a").meta.pinned).toBe(true)
+  })
+
+  it("keeps a buffered run alive across promotion, pin, reorder, movement and dissolution", async () => {
+    const h = harness()
+    h.create()
+    h.create("ds_b")
+    const emit = await h.start()
+    emit({ type: "token", token: "草稿。" })
+    const request = { requestId: "upgrade", id: "ds_a", title: "产品" }
+    const group = h.manager.promoteSessionToGroup(request)
+    expect(h.manager.promoteSessionToGroup(request).id).toBe(group.id)
+    h.manager.setSessionGroup("ds_b", group.id)
+    h.manager.setSessionPinned("ds_b", true)
+    h.manager.setSessionPinned("ds_a", true)
+    h.manager.reorderSession("ds_a", "ds_b")
+    const before = h.manager.get("ds_a")
+    expect(h.manager.listGroups().groups[0]).toMatchObject({ childCount: 2, runningCount: 1 })
+    await vi.advanceTimersByTimeAsync(100)
+    const placement = { groupId: group.id, groupPosition: 1, pinned: true }
+    expect(h.changes.at(-1)).toMatchObject({ id: "ds_a", seq: before.seq + 1, meta: placement,
+      snapshot: { activeRunId: before.activeRunId, meta: placement } })
+    expect(h.store.get("ds_a")?.state.messages.at(-1)?.executionEvents?.[0].content).toContain("草稿")
+    expect(h.manager.listGroups().groups[0].unreadCount).toBe(1)
+    const read = h.manager.get("ds_a").seq
+    h.manager.markRead("ds_a", read)
+    expect(h.changes.at(-1)).toMatchObject({ metadataOnly: true, baseSeq: read, seq: read + 1,
+      lastSeenSeq: read, meta: { unread: false, ...placement } })
+    expect(h.manager.listGroups().groups[0].unreadCount).toBe(0)
+    emit({ type: "token", token: "继续" })
+    h.manager.setSessionGroup("ds_a", null, group.id)
+    h.manager.setSessionGroup("ds_a", group.id, null)
+    h.manager.dissolveGroup(group.id)
+    emit({ type: "done", html: "<html><body>完成</body></html>" })
+    expect(h.store.get("ds_a")).toMatchObject({ activeRunId: null, lastSeenSeq: read,
+      meta: { groupId: null, groupPosition: 0, pinned: true }, state: { generationState: "done" } })
+    expect(h.manager.get("ds_a").meta).toEqual(h.store.get("ds_a")?.meta)
+    h.finishes.get("request-a")!()
+  })
+
+  it("overlays SQLite membership and the current sequence on an old full snapshot", () => {
+    const h = harness()
+    const stale = h.create()
+    const group = h.manager.createGroup({ title: "new" })
+    h.manager.setSessionGroup(stale.id, group.id)
+    h.manager.setSessionPinned(stale.id, true)
+    const current = h.manager.get(stale.id)
+    const result = h.manager["commit"](stale, [{ type: "edited" }])
+    expect(result).toMatchObject({ seq: current.seq + 1, meta: { groupId: group.id, pinned: true, groupPosition: 1 } })
+    expect(h.manager.getSummary(stale.id).meta).toEqual(result.meta)
+    expect(h.changes.at(-1)?.snapshot?.meta).toEqual(result.meta)
+    expect(h.store.get(stale.id)?.meta).toEqual(result.meta)
+  })
+
+  it("validates initial settings and replays the original creation options after moving", () => {
+    const h = harness()
+    const group = h.manager.createGroup({ title: "Start" })
+    const seed = { id: "ds_first", meta: { id: "ds_first", title: "new", createdAt: 1, updatedAt: 1, pinned: true },
+      groupId: group.id, initialSettings: { outputStyle: "learning" as const }, workspacePath: null, state: createDesignState() }
+    expect(() => h.manager.create({ ...seed, initialSettings: { memoryEnabled: 1 as never } })).toThrow("设置")
+    expect(h.manager.create(seed)).toMatchObject({ meta: { groupId: group.id, pinned: false },
+      settings: { outputStyle: "learning", memoryEnabled: false } })
+    h.manager.setSessionGroup(seed.id, null)
+    expect(h.manager.create(seed).meta.groupId).toBeNull()
+    expect(() => h.manager.create({ ...seed, groupId: null })).toThrow("参数不同")
+    expect(() => h.manager.create({ ...seed, initialSettings: {} })).toThrow("参数不同")
+    expect(h.store.get(seed.id)?.settings?.outputStyle).toBe("learning")
+  })
 })

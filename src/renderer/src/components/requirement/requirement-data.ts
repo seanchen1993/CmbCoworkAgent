@@ -40,6 +40,7 @@ export type RequirementPrdManifest = RequirementPrdManifestDesignExtension & {
 
 export type RequirementRecord = {
   id: string
+  creationEntry?: "draft" | "local"
   allowedSkillNames?: string[]
   threadIds: string[]
   developmentThreadIds: string[]
@@ -49,6 +50,8 @@ export type RequirementRecord = {
   workspaceMissing: boolean
   coreFilesMissing: boolean
   coreFilesMissingReason: string | null
+  createdAt?: string
+  createdAtTimestamp?: number
   updatedAt: string
   updatedAtTimestamp?: number
   system: string
@@ -68,6 +71,16 @@ export type RequirementRecord = {
   owner?: RequirementUser
   readOnly?: boolean
   functionCount?: number
+  functionTitles?: string[]
+  epicCode?: string
+  digitalProductName?: string
+  requirementType?: string
+  priority?: string
+}
+
+export function getAssignedRequirementSystem(requirement: Pick<RequirementRecord, "systemId" | "system">): string | null {
+  const name = requirement.system.trim()
+  return requirement.systemId.trim() && name && name !== "未分类需求" ? name : null
 }
 
 export type RequirementUser = {
@@ -122,6 +135,7 @@ export function fromPersistedRequirement(
   const abnormal = item.coreFilesMissing || item.workspaceMissing
   return {
     id: item.reqId,
+    creationEntry: item.creationEntry === "draft" ? "draft" : "local",
     allowedSkillNames: item.allowedSkillNames,
     threadIds: getRequirementThreadIds(item),
     developmentThreadIds: [...new Set(item.developmentThreadIds ?? [])],
@@ -131,6 +145,8 @@ export function fromPersistedRequirement(
     workspaceMissing: item.workspaceMissing,
     coreFilesMissing: item.coreFilesMissing,
     coreFilesMissingReason: item.coreFilesMissingReason,
+    createdAt: formatRequirementTime(item.createdAt),
+    createdAtTimestamp: Date.parse(item.createdAt),
     updatedAt: formatRequirementTime(item.updatedAt),
     updatedAtTimestamp: Date.parse(item.updatedAt),
     system: systemName,
@@ -190,29 +206,45 @@ export function isRequirementGenerated(requirement: RequirementRecord): boolean 
   return status === "generated" || status === "published"
 }
 
-function getRequirementUpdatedAtTimestamp(requirement: RequirementRecord): number {
-  if (
-    typeof requirement.updatedAtTimestamp === "number" &&
-    Number.isFinite(requirement.updatedAtTimestamp)
-  ) {
-    return requirement.updatedAtTimestamp
+export function getRequirementPrototypeStatus(
+  requirement: Pick<RequirementRecord, "prdManifest">,
+  designSessions: Record<string, { htmlId?: string; htmlFile?: string }> = {}
+): { hasPrototype: boolean; hasPrototypeDesignSession: boolean } {
+  const entries = [requirement.prdManifest.prd, ...requirement.prdManifest.functions, ...Object.values(designSessions)]
+  return {
+    hasPrototype: entries.some((entry) => Boolean(entry.htmlFile?.trim())),
+    hasPrototypeDesignSession: entries.some((entry) => Boolean(entry.htmlId?.trim()))
   }
-  const timestamp = Date.parse(requirement.updatedAt)
-  return Number.isFinite(timestamp) ? timestamp : 0
 }
 
-export function sortRequirementsByUpdatedAt(
-  requirements: RequirementRecord[]
+type RequirementTimeField = "createdAt" | "updatedAt"
+export type RequirementTimeSort = { field: RequirementTimeField; direction: "asc" | "desc" }
+export const DEFAULT_REQUIREMENT_TIME_SORT: RequirementTimeSort = { field: "updatedAt", direction: "desc" }
+
+export function sortRequirementsByTime(
+  requirements: RequirementRecord[],
+  field: RequirementTimeField = "updatedAt",
+  direction: "asc" | "desc" = "desc"
 ): RequirementRecord[] {
   return requirements
-    .map((requirement, index) => ({ requirement, index }))
+    .map((requirement) => {
+      const timestamp =
+        field === "createdAt" ? requirement.createdAtTimestamp : requirement.updatedAtTimestamp
+      const time = typeof timestamp === "number" && Number.isFinite(timestamp)
+        ? timestamp : Date.parse(requirement[field] ?? "")
+      return { requirement, time }
+    })
     .sort((left, right) => {
-      const timestampDifference =
-        getRequirementUpdatedAtTimestamp(right.requirement) -
-        getRequirementUpdatedAtTimestamp(left.requirement)
-      return timestampDifference || left.index - right.index
+      const leftValid = Number.isFinite(left.time)
+      const rightValid = Number.isFinite(right.time)
+      if (leftValid !== rightValid) return leftValid ? -1 : 1
+      return ((direction === "asc" ? 1 : -1) * (left.time - right.time)) || 0
     })
     .map(({ requirement }) => requirement)
+}
+
+export function sortRequirementsByUpdatedAt(requirements: RequirementRecord[]): RequirementRecord[] {
+  return sortRequirementsByTime(requirements)
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {

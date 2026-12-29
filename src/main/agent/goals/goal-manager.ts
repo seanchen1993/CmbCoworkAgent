@@ -1,13 +1,17 @@
-import { v4 as uuid } from "uuid"
+import { displayGoalPausedReason, GOAL_WAITING_FOR_USER_INPUT_REASON_PREFIX } from "../../../shared/goal-paused-reason"
 import {
-  displayGoalPausedReason,
-  GOAL_WAITING_FOR_USER_INPUT_REASON_PREFIX
-} from "../../../shared/goal-paused-reason"
-import { createNewGoal, normalizeGoalLedger } from "./goal-store"
+  createGoalState,
+  goalDecisionStateToOutcome,
+  pauseGoalState,
+  recordGoalDecisionState,
+  resumeGoalState,
+  sanitizeGoalJudgeReason,
+  sanitizeGoalReason,
+  truncateGoalText
+} from "./goal-state-machine"
 import type {
   GoalContext,
   GoalJudgeDecision,
-  GoalLedger,
   GoalStore,
   GoalTurnOutcome,
   ThreadGoal
@@ -15,57 +19,11 @@ import type {
 
 const DEFAULT_MAX_TURNS = 15
 export const MAX_GOAL_TEXT_CHARS = 4_000
-const MAX_CONSECUTIVE_PARSE_FAILURES = 3
-const MAX_LEDGER_ITEMS = 30
-const MAX_EVALUATOR_REASON_CHARS = 1_200
 const MAX_EVALUATOR_NEXT_PROMPT_CHARS = 1_000
 const STATUS_TITLES: Record<ThreadGoal["status"], string> = {
   active: "Goal 进行中",
   paused: "Goal 已暂停",
   complete: "✓ Goal 已完成"
-}
-
-function appendUnique(existing: string[], incoming: string[] | undefined): string[] {
-  if (!incoming || incoming.length === 0) return existing
-  const seen = new Set(existing.map((item) => item.trim()).filter(Boolean))
-  const next = [...existing]
-  for (const item of incoming) {
-    const trimmed = String(item).trim()
-    if (!trimmed || seen.has(trimmed)) continue
-    seen.add(trimmed)
-    next.push(trimmed)
-  }
-  return next.slice(-MAX_LEDGER_ITEMS)
-}
-
-function mergeLedger(
-  ledger: GoalLedger,
-  patch: Partial<GoalLedger> | undefined,
-  options: { preserveBlockers?: boolean } = {}
-): GoalLedger {
-  const normalized = normalizeGoalLedger(ledger)
-  const baseBlockers = options.preserveBlockers === true ? normalized.blockers : []
-  return {
-    progress: appendUnique(normalized.progress, patch?.progress),
-    evidence: appendUnique(normalized.evidence, patch?.evidence),
-    blockers: appendUnique(baseBlockers, patch?.blockers)
-  }
-}
-
-function sanitizeReason(reason: string | undefined, fallback: string): string {
-  const trimmed = (reason || "").trim()
-  return truncateMiddle(trimmed || fallback, MAX_EVALUATOR_REASON_CHARS)
-}
-
-function sanitizeJudgeReason(decision: GoalJudgeDecision): string {
-  if (decision.parseFailed) {
-    return "评估器输出格式无效，本轮按未完成继续处理。"
-  }
-  return sanitizeReason(decision.reason, "No evaluator reason provided.")
-}
-
-function markWaitingForUserInputReason(reason: string): string {
-  return `${GOAL_WAITING_FOR_USER_INPUT_REASON_PREFIX}${reason}`
 }
 
 export function displayGoalObjective(objective: string | null | undefined): string {
@@ -148,46 +106,25 @@ export class GoalManager {
   ): ThreadGoal {
     const trimmed = validateGoalText(text)
     return this.store.upsert(
-      createNewGoal({
+      createGoalState(
         threadId,
-        text: trimmed,
-        context: options.context,
-        maxTurns: Math.max(1, Math.floor(options.maxTurns ?? this.defaultMaxTurns))
-      })
+        trimmed,
+        Math.max(1, Math.floor(options.maxTurns ?? this.defaultMaxTurns)),
+        options.context
+      )
     )
   }
 
   pause(threadId: string, reason = "paused"): ThreadGoal | null {
     const goal = this.get(threadId)
     if (!goal || goal.status !== "active") return goal
-    return this.store.upsert({
-      ...goal,
-      status: "paused",
-      pausedReason: reason,
-      updatedAt: Date.now()
-    })
+    return this.store.upsert(pauseGoalState(goal, reason)!)
   }
 
   resume(threadId: string, options: { resetActiveWindow?: boolean } = {}): ThreadGoal | null {
     const goal = this.get(threadId)
-    if (!goal || goal.status === "complete") return goal
-    if (goal.status === "active" && !options.resetActiveWindow) return goal
-    const resumedAt = Date.now()
-    return this.store.upsert({
-      ...goal,
-      status: "active",
-      turnsUsed: 0,
-      pausedReason: null,
-      lastReason: null,
-      consecutiveParseFailures: 0,
-      ledger: {
-        ...goal.ledger,
-        blockers: []
-      },
-      activeWindowId: uuid(),
-      createdAt: resumedAt,
-      updatedAt: resumedAt
-    })
+    const resumed = resumeGoalState(goal, options)
+    return resumed ? this.store.upsert(resumed) : resumed
   }
 
   clear(threadId: string): void {
@@ -225,105 +162,12 @@ export class GoalManager {
       expectedActiveWindowId?: string
     } = {}
   ): GoalTurnOutcome | null {
-    const current = this.get(threadId)
-    if (!current || current.status !== "active") return null
-    if (options.expectedGoalId && current.goalId !== options.expectedGoalId) return null
-    if (
-      options.expectedActiveWindowId &&
-      current.activeWindowId !== options.expectedActiveWindowId
-    ) {
-      return null
-    }
-
-    const turnsUsed = current.turnsUsed + 1
-    const reason = sanitizeJudgeReason(decision)
-    const parseFailures = decision.parseFailed ? current.consecutiveParseFailures + 1 : 0
-    const base: ThreadGoal = {
-      ...current,
-      turnsUsed,
-      lastVerdict: decision.verdict,
-      lastReason: reason,
-      consecutiveParseFailures: parseFailures,
-      ledger: mergeLedger(current.ledger, decision.ledgerPatch, {
-        preserveBlockers: decision.verdict === "blocked"
-      }),
-      updatedAt: Date.now()
-    }
-
-    if (decision.verdict === "complete") {
-      const goal = this.store.upsert({
-        ...base,
-        status: "complete",
-        pausedReason: null
-      })
-      return {
-        goal,
-        shouldContinue: false,
-        notice: `✓ Goal 已完成 (${elapsedSeconds(goal)}s · ${goal.turnsUsed} 轮)：${reason}`
-      }
-    }
-
-    if (decision.verdict === "blocked") {
-      if (decision.blockerType === "needs_user_input") {
-        const pausedReason = markWaitingForUserInputReason(reason)
-        const goal = this.store.upsert({
-          ...base,
-          status: "paused",
-          pausedReason
-        })
-        return {
-          goal,
-          shouldContinue: false,
-          notice: `Goal 等待补充信息：${reason}。补充信息后请发送 /goal resume；停止请发送 /goal clear。`
-        }
-      }
-
-      const goal = this.store.upsert({
-        ...base,
-        status: "paused",
-        pausedReason: reason
-      })
-      return {
-        goal,
-        shouldContinue: false,
-        notice: `Goal 已暂停：${displayGoalPausedReason(reason)}`
-      }
-    }
-
-    if (parseFailures >= MAX_CONSECUTIVE_PARSE_FAILURES) {
-      const goal = this.store.upsert({
-        ...base,
-        status: "paused",
-        pausedReason: `Evaluator returned invalid JSON ${parseFailures} turns in a row.`
-      })
-      return {
-        goal,
-        shouldContinue: false,
-        notice: `Goal 已暂停：${displayGoalPausedReason(goal.pausedReason) || "evaluator 输出无效。"}`
-      }
-    }
-
-    if (turnsUsed >= current.maxTurns) {
-      const goal = this.store.upsert({
-        ...base,
-        status: "paused",
-        pausedReason: `Turn budget exhausted (${turnsUsed}/${current.maxTurns}).`
-      })
-      return {
-        goal,
-        shouldContinue: false,
-        notice: `Goal 已暂停：${displayGoalPausedReason(goal.pausedReason) || "轮次预算已用尽。"}`
-      }
-    }
-
-    const goal = this.store.upsert(base)
-    const continuationPrompt = buildGoalContinuationPrompt(goal, decision)
-    return {
-      goal,
-      shouldContinue: true,
-      continuationPrompt,
-      notice: `继续 Goal (${goal.turnsUsed}/${goal.maxTurns})：${reason}`
-    }
+    const state = recordGoalDecisionState(this.get(threadId), decision, options)
+    if (!state) return null
+    const goal = this.store.upsert(state.goal)
+    const continuationPrompt =
+      state.kind === "continue" ? buildGoalContinuationPrompt(goal, decision) : undefined
+    return goalDecisionStateToOutcome(state, continuationPrompt, elapsedSeconds(goal))
   }
 }
 
@@ -338,13 +182,6 @@ function renderEscapedList(items: string[]): string {
 
 function renderUntrustedGoalBlock(tag: string, value: string): string[] {
   return [`<${tag}>`, escapeXmlText(value), `</${tag}>`]
-}
-
-function truncateMiddle(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text
-  const headChars = Math.floor(maxChars * 0.65)
-  const tailChars = Math.floor(maxChars * 0.25)
-  return `${text.slice(0, headChars)}...(truncated ${text.length - headChars - tailChars} chars)...${text.slice(-tailChars)}`
 }
 
 function renderLedgerBlock(goal: ThreadGoal): string[] {
@@ -401,13 +238,13 @@ export function buildGoalContinuationPrompt(
   decision?: GoalJudgeDecision
 ): string {
   const reason = decision?.parseFailed
-    ? sanitizeJudgeReason(decision)
-    : sanitizeReason(
+    ? sanitizeGoalJudgeReason(decision)
+    : sanitizeGoalReason(
         decision?.reason?.trim() || goal.lastReason || "The goal is not complete yet.",
         "No evaluator reason provided."
       )
   const nextStep = decision?.nextPrompt?.trim()
-    ? truncateMiddle(decision.nextPrompt.trim(), MAX_EVALUATOR_NEXT_PROMPT_CHARS)
+    ? truncateGoalText(decision.nextPrompt.trim(), MAX_EVALUATOR_NEXT_PROMPT_CHARS)
     : ""
   return [
     "[Continuing active goal]",

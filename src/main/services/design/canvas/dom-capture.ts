@@ -12,6 +12,8 @@ import { canvasHash } from "./document-store"
 import { publicCaptureMessage } from "./dom-origin"
 import { DOM_SCENE_LIMITS } from "./dom-to-scene"
 import { DOM_SNAPSHOT_LIMITS, type DomAsset, type DomSnapshotNode } from "../../../../shared/design-canvas-dom-snapshot"
+import type { CanvasSplitOptions } from "../../../../shared/design-canvas-split"
+import { captureDomStates, menuContentKey } from "./dom-split-capture"
 import { extractCanvasDom } from "./dom-snapshot"
 import { mayCaptureDomPreview } from "./dom-svg"
 import type { CanvasDiagnostic } from "../../../../shared/design-canvas"
@@ -56,7 +58,7 @@ function cleanCss(css: string, report: (url: string) => void) {
   return css.replace(/data:[^"'\s)]+/gi, (value) => (rasterData(value) ? value : "about:blank"))
 }
 
-export function cleanCanvasReplayHtml(html: string, report: (url: string) => void, script: () => void) {
+export function cleanCanvasReplayHtml(html: string, report: (url: string) => void, script: () => void, recordings = false) {
   const doc = parse(html)
   const pending: HtmlNode[] = [doc]
   while (pending.length) {
@@ -66,6 +68,11 @@ export function cleanCanvasReplayHtml(html: string, report: (url: string) => voi
       if (!("tagName" in child)) return true
       const el: HtmlElement = child
       const get = (name: string) => el.attrs.find((attr) => attr.name === name)?.value ?? ""
+      if (el.tagName === "template") {
+        if (!recordings || (get("data-design-interaction") !== "click" && !/^(before|after)$/.test(get("data-state")))) return false
+        if (!("content" in el)) return false
+        pending.push((el as DefaultTreeAdapterMap["template"]).content)
+      }
       if (el.tagName === "script") script()
       const rel = get("rel").toLowerCase().split(/\s+/)
       for (const attr of el.attrs) {
@@ -89,7 +96,7 @@ export function cleanCanvasReplayHtml(html: string, report: (url: string) => voi
             part.value = cleanCss(String(part.value), report)
       }
       if (
-        ["script", "base", "object", "embed", "template"].includes(el.tagName) ||
+        ["script", "base", "object", "embed"].includes(el.tagName) ||
         el.attrs.some(({ name }) => ["data-design-host-runtime", "data-design-editor-mode", "data-design-host-overlay"].includes(name)) ||
         (el.tagName === "meta" && get("http-equiv")) ||
         (el.tagName === "link" && !rel.includes("stylesheet"))
@@ -120,6 +127,7 @@ export async function captureOfflineDom(
     files: readonly string[]
     entry: string
     title: string
+    split?: CanvasSplitOptions
     maxEntryBytes?: number
     viewport?: { width: number; height: number }
   },
@@ -220,9 +228,9 @@ export async function captureOfflineDom(
         let bytes = await readFile(file.file, { signal: deadline })
         if (file.type === "text/html")
           bytes = Buffer.from(
-            cleanCanvasReplayHtml(bytes.toString("utf8"), report, () =>
-              warn("static_html", "离线画布仅使用 HTML 和样式，页面脚本已停用")
-            )
+            cleanCanvasReplayHtml(bytes.toString("utf8"), report,
+              () => warn("static_html", "离线画布仅使用 HTML 和样式，页面脚本已停用"),
+              Boolean(input.split && input.split.mode !== "auto"))
           )
         if (file.type === "text/css") bytes = Buffer.from(cleanCss(bytes.toString("utf8"), report))
         if (file.type.startsWith("image/") && file.type !== "image/svg+xml")
@@ -272,7 +280,9 @@ export async function captureOfflineDom(
     const snapshot = await abortableCapture<Awaited<ReturnType<typeof extractCanvasDom>>>(
       contents.executeJavaScriptInIsolatedWorld(998, [
         {
-          code: `(${extractCanvasDom.toString()})(${DOM_SNAPSHOT_LIMITS.nodes}, ${DOM_SNAPSHOT_LIMITS.depth}, ${JSON.stringify(DOM_SNAPSHOT_LIMITS)})`
+          code: input.split
+            ? `(${captureDomStates.toString()})(${extractCanvasDom.toString()},${JSON.stringify(DOM_SNAPSHOT_LIMITS)},${JSON.stringify(input.split)},${menuContentKey.toString()})`
+            : `(${extractCanvasDom.toString()})(${DOM_SNAPSHOT_LIMITS.nodes}, ${DOM_SNAPSHOT_LIMITS.depth}, ${JSON.stringify(DOM_SNAPSHOT_LIMITS)})`
         }
       ]),
       deadline
@@ -316,7 +326,8 @@ export async function captureOfflineDom(
       references.set(url, result)
       return result
     }
-    const pending: DomSnapshotNode[] = [...snapshot.children]
+    if (snapshot.splitLimited) warn("split_limit", "部分交互或选项超过采集上限，可分次录制导入")
+    const pending: DomSnapshotNode[] = [...(snapshot.alternates ?? []).flatMap(state => state.children), ...snapshot.children]
     let svgBytes = 0
     const svgs = new Map<string, string | undefined>()
     while (pending.length) {

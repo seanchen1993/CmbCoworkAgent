@@ -12,6 +12,7 @@ import type { LocalMarketAssetsState } from "../../../../../shared/design-market
 import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 
 export function DesignMarketDownloaded({
+  onOpenNewDesign,
   downloaded,
   downloadingKey,
   onUpdateSystem,
@@ -25,6 +26,7 @@ export function DesignMarketDownloaded({
   onCopyTemplateLocal,
   onPreviewTemplate
 }: {
+  onOpenNewDesign?: (id: string) => void
   downloaded: LocalMarketAssetsState
   downloadingKey: string | null
   onUpdateSystem: (systemId: string) => void
@@ -46,7 +48,7 @@ export function DesignMarketDownloaded({
         </h3>
         {downloaded.systems.length === 0 ? (
           <p className="rounded-xl border border-dashed border-border bg-background-elevated p-6 text-xs text-muted-foreground">
-            本机尚未下载设计市场的设计系统。
+            本机尚未下载设计资源的设计系统。
           </p>
         ) : (
           <div className="space-y-2.5">
@@ -77,6 +79,11 @@ export function DesignMarketDownloaded({
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  {onOpenNewDesign && !sys.removedFromPicker && (
+                    <Button type="button" size="sm" onClick={() => onOpenNewDesign(sys.localId)}>
+                      用此系统新建设计
+                    </Button>
+                  )}
                   {sys.updateAvailable && !sys.removedFromPicker && (
                     <Button
                       type="button"
@@ -137,7 +144,7 @@ export function DesignMarketDownloaded({
         </h3>
         {downloaded.templates.length === 0 ? (
           <p className="rounded-xl border border-dashed border-border bg-background-elevated p-6 text-xs text-muted-foreground">
-            本机尚未下载设计市场的模板。
+            本机尚未下载设计资源的模板。
           </p>
         ) : (
           <div className="space-y-2.5">

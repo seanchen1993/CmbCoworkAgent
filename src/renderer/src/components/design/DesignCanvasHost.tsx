@@ -13,6 +13,7 @@ import { useCanvasPreview } from "./use-canvas-preview"
 import { createCanvasThemeSnapshot } from "@/lib/design-canvas-theme"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { getThemeDefinition } from "@/lib/theme-registry"
+import { VectorPreviewPlayer } from "./VectorPreviewPlayer"
 
 function designCanvasBounds(
   rect: Pick<DOMRect, "x" | "y" | "width" | "height">,
@@ -33,7 +34,9 @@ export function DesignCanvasHost({
   running,
   onImageSelection,
   onReadyChange,
-  active
+  active,
+  mode = "editor",
+  onModeChange
 }: {
   sessionId: string
   previewRevision?: number
@@ -42,24 +45,51 @@ export function DesignCanvasHost({
   onImageSelection?: (sessionId: string | null) => void
   onReadyChange?: (sessionId: string | null) => void
   active: boolean
+  mode?: "editor" | "preview"
+  onModeChange?: (mode: "editor" | "preview") => void
 }) {
   const element = useRef<HTMLDivElement>(null)
+  const leaseRef = useRef<CanvasAttachment | undefined>(undefined)
+  const detachPromiseRef = useRef<Promise<void> | null>(null)
   const [availability, setAvailability] = useState<CanvasAvailabilityStatus | null>(null)
   const [message, setMessage] = useState("")
   const [occluded, setOccluded] = useState(false)
   const [recovering, setRecovering] = useState(false)
   const [retry, setRetry] = useState(0)
+  const [detached, setDetached] = useState(mode === "editor")
   const preview = useCanvasPreview(sessionId, previewRevision)
+  const editorActive = active && mode === "editor"
+
+  useLayoutEffect(() => {
+    window.api.designCanvasPlugins?.setModalVisibility?.(occluded)
+    return () => window.api.designCanvasPlugins?.setModalVisibility?.(false)
+  }, [occluded])
+
+  const enterPreview = async () => {
+    try {
+      await getDesignSessionClient().flushCanvas(sessionId)
+    } catch (error) {
+      setMessage(`编辑尚未保存：${String(error)}`)
+      return
+    }
+    setDetached(false)
+    onModeChange?.("preview")
+  }
 
   useLayoutEffect(() => {
     const attachment = getDesignSessionClient().getCanvasAttachment(sessionId)
-    if (active && attachment) void window.api.design.canvas.refresh?.(attachment).catch(() => undefined)
-  }, [active, sessionId, revision, running])
+    if (editorActive && attachment) void window.api.design.canvas.refresh?.(attachment).catch(() => undefined)
+  }, [editorActive, sessionId, revision, running])
 
   useLayoutEffect(() => {
+    if (!editorActive) {
+      if (!leaseRef.current && !detachPromiseRef.current) setDetached(true)
+      return
+    }
+    setDetached(false)
     const target = element.current
     const api = window.api.design.canvas
-    if (!active || !target || !api) return
+    if (!editorActive || !target || !api) return
     const client = getDesignSessionClient()
     let canceled = false
     let lease: CanvasAttachment | undefined
@@ -164,7 +194,11 @@ export function DesignCanvasHost({
       .then(async (result) => {
         if (result.status === "ready") {
           lease = { sessionId, attachmentId: result.attachmentId }
-          if (canceled) return api.detach(lease)
+          leaseRef.current = lease
+          if (canceled) {
+            leaseRef.current = undefined
+            return api.detach(lease)
+          }
           await syncTheme().catch(() => undefined)
           if (canceled) return
           client.setCanvasAttachment(lease)
@@ -195,22 +229,42 @@ export function DesignCanvasHost({
       document.removeEventListener("visibilitychange", sync)
       if (lease) {
         const current = lease
+        leaseRef.current = undefined
         client.clearCanvasAttachment(current)
-        void api
+        const detachPromise = api
           .setViewport({ ...current, viewportSeq: ++sequence, bounds: read(), visible: false })
-          .finally(() => api.detach(current))
           .catch(() => undefined)
-      }
+          .then(() => api.detach(current).catch(() => undefined))
+          .then(() => setDetached(true))
+        detachPromiseRef.current = detachPromise
+        void detachPromise.finally(() => {
+          if (detachPromiseRef.current === detachPromise) detachPromiseRef.current = null
+        })
+      } else if (!detachPromiseRef.current) setDetached(true)
     }
-  }, [active, sessionId, retry, onImageSelection, onReadyChange])
+  }, [editorActive, sessionId, retry, onImageSelection, onReadyChange])
 
   const ready = availability?.status === "ready"
   const showBanner = ready && !recovering && !occluded && Boolean(message)
   const status = message || (!ready
     ? availability?.message || "正在打开画布…"
     : !preview ? revision === 0 ? "空白画布" : "画布预览正在准备" : "")
+  if (mode === "preview") return (
+    <div style={{ display: "flex", flex: 1, minWidth: 0, minHeight: 0, flexDirection: "column" }}>
+      {!detached ? <div className="design-chrome-canvas-status" role="status">正在切换到预览…</div> : (
+        <VectorPreviewPlayer
+          sessionId={sessionId}
+          revision={revision}
+          running={running}
+          fallbackPreview={preview}
+          onClose={() => onModeChange?.("editor")}
+        />
+      )}
+    </div>
+  )
   return (
     <div style={{ display: "flex", flex: 1, flexDirection: "column", minWidth: 0, minHeight: 0 }}>
+      {onModeChange && <div className="design-vector-editor-toolbar"><button type="button" onClick={() => void enterPreview()}>预览</button></div>}
       {showBanner && <div className="design-chrome-canvas-banner" role="status">{message}</div>}
       <div ref={element} data-testid="design-canvas-host" data-occluded={occluded}
         className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden design-chrome-canvas-preview"

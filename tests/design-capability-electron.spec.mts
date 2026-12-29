@@ -380,8 +380,7 @@ try {
       )
       .then((thread) => thread.thread_id)
   const existingThread = await createThread("Existing coding thread", otherWorkspace)
-  const pullThread = await createThread("Pull coding thread", workspace)
-  const attachment = await browser.evaluate(async (workspace) => {
+  const { sessionWorkspace, ...attachment } = await browser.evaluate(async (workspace) => {
     const { canvas } = window.api.design
     const stage = await canvas.stagePixsoImport({
       mode: "new",
@@ -396,19 +395,22 @@ try {
     })
     if (created.status !== "created") throw new Error(JSON.stringify(created))
     const sessionId = created.session.id
+    const sessionWorkspace = created.session.workspacePath
+    if (!sessionWorkspace) throw new Error("Fixture design session workspace is missing")
     const status = await canvas.attach({
       sessionId,
       bounds: { x: 0, y: 0, width: 720, height: 510 },
       viewportSeq: 1
     })
     if (status.status !== "ready") throw new Error(JSON.stringify(status))
-    return { sessionId, attachmentId: status.attachmentId }
+    return { sessionId, attachmentId: status.attachmentId, sessionWorkspace }
   }, workspace)
+  const pullThread = await createThread("Pull coding thread", sessionWorkspace)
   const scope = await browser.evaluate((arg) => window.api.design.describeScope(arg), attachment)
   const board = scope.artboards.find((item) => item.name === "Shared artboard")
   const privateBoard = scope.artboards.find((item) => item.name === "Private artboard")
   assert.ok(board && privateBoard, JSON.stringify(scope))
-  const newThread = await createThread("New coding thread", workspace)
+  const newThread = await createThread("New coding thread", sessionWorkspace)
   const request: DesignAttachToThreadRequest = {
     ...attachment,
     threadId: newThread,
@@ -739,13 +741,14 @@ try {
   // Reload after the direct IPC fixtures so the real sidebar and Skill catalog see them.
   await browser.reload()
   const composer = browser.locator("textarea.composer-textarea:visible")
-  await browser.getByRole("tab", { name: "对话模式" }).click()
+  await browser.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await browser.getByRole("option", { name: "对话模式", exact: true }).click()
   await browser.locator(`[data-sidebar-thread-id="${existingThread}"]`).click()
   await composer.fill("保留已有草稿")
 
   async function openCanvasCodegen(): Promise<Locator> {
-    await browser.getByRole("tab", { name: "产品模式" }).click()
-    await browser.getByRole("button", { name: "原型设计", exact: true }).click()
+    await browser.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await browser.getByRole("option", { name: "设计模式", exact: true }).click()
     await browser.locator(`[data-design-session-id="${attachment.sessionId}"]`).click()
     const entry = browser.getByRole("button", { name: "生成代码", exact: true })
     await entry.waitFor()
@@ -836,8 +839,33 @@ try {
 
   const marker = "DESIGN_FIXTURE_" + randomUUID().replaceAll("-", "")
   const newDialog = await openCanvasCodegen()
-  assert.equal(await newDialog.getByRole("combobox", { name: "目标代码目录", exact: true }).inputValue(), workspace)
-  await newDialog.getByRole("combobox", { name: "技能（可选）" }).selectOption(demoSkill.path)
+  assert.equal(await newDialog.getByRole("combobox", { name: "目标代码目录", exact: true }).inputValue(), sessionWorkspace)
+  const skillPicker = newDialog.getByRole("combobox", { name: "技能（可选）" })
+  const skillSearch = browser.getByRole("searchbox", { name: "搜索技能" })
+  const skillList = browser.getByRole("listbox", { name: "技能" })
+  await skillPicker.click()
+  await browser.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "搜索技能")
+  await skillSearch.fill("本地")
+  await skillList.getByRole("option", { name: /snapshot-inspect/ }).waitFor()
+  assert.equal(await skillList.getByRole("option", { name: demoSkill.name }).count(), 0)
+  await skillSearch.fill("  SNAPSHOT-INSP  ")
+  assert.equal(await skillList.getByRole("option").count(), 1)
+  await skillSearch.press("Enter")
+  await skillList.waitFor({ state: "hidden" })
+  assert.match(await skillPicker.innerText(), /snapshot-inspect/)
+  await skillPicker.click()
+  assert.equal(await skillSearch.inputValue(), "")
+  await skillSearch.fill("no-such-design-skill")
+  await browser.getByText("未找到匹配的技能", { exact: true }).waitFor()
+  await skillSearch.press("Escape")
+  await skillList.waitFor({ state: "hidden" })
+  assert.match(await skillPicker.innerText(), /snapshot-inspect/)
+  await skillPicker.click()
+  await skillList.getByRole("option", { name: "不指定技能" }).click()
+  assert.equal(await skillPicker.innerText(), "不指定技能")
+  await skillPicker.click()
+  await skillSearch.fill(demoSkill.name)
+  await skillList.getByRole("option", { name: demoSkill.name }).click()
   await newDialog.getByRole("textbox", { name: "生成要求（可选）" }).fill(marker)
   await newDialog.getByRole("button", { name: "附加并打开会话" }).click()
   await browser.getByRole("list", { name: "设计附件" }).waitFor()
@@ -859,7 +887,7 @@ try {
           thread.metadata?.workspacePath === designWorkspace
       )?.thread_id
     },
-    { existing: existingThread, pull: pullThread, earlier: newThread, designWorkspace: workspace }
+    { existing: existingThread, pull: pullThread, earlier: newThread, designWorkspace: sessionWorkspace }
   )
   assert.ok(createdThread, "Dialog created a new thread in the canvas workspace")
   const [fromDialog] = await list(createdThread)

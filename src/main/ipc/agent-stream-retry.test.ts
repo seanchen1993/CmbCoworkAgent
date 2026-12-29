@@ -240,7 +240,7 @@ it.each(["T__wf_run_a1", "T__worker__B"])("settles a terminal image despite a se
 
 it("observes independent reads, actual admission order and cancellation without leaking arguments", async () => {
   const events: unknown[] = []
-  const hooks = buildDesktopRunHooks(fakeWindow(events), "phases", () => true, undefined, "desktop")
+  const hooks = buildDesktopRunHooks(fakeWindow(events), "phases", () => true, undefined, "normal")
   const middleware = createGradedToolConcurrencyMiddleware("phase-test", undefined, hooks)
   const wrap = middleware.wrapToolCall as unknown as (
     req: object, next: () => Promise<string>
@@ -295,8 +295,8 @@ it("mirrors only Bot main tool phases and attributes early sibling results befor
     mirror: (_, event) => events.push(event)
   })
   let live = true
-  expect(buildDesktopRunHooks(window, channel, () => true, undefined, "desktop").observeTool).toBeUndefined()
-  expect(buildDesktopRunHooks(window, channel, () => true, "feature", "desktop").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, undefined, "normal").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "feature", "normal").observeTool).toBeUndefined()
   expect(buildDesktopRunHooks(fakeWindow([]), channel, () => true, undefined, "bot").observeTool).toBeUndefined()
   const hooks = buildDesktopRunHooks(window, channel, () => live, "phase-bot", "bot")
   const gate = createGradedToolConcurrencyMiddleware("phase-bot", undefined, hooks)
@@ -387,10 +387,10 @@ it("fences old tool callbacks on reconnect, candidate replacement and stop", () 
   const window = fakeWindow(sent)
   const channel = "tool-phase-retry"
   let active = true
-  const create = () => buildDesktopRunHooks(window, channel, () => active, undefined, "desktop")
+  const create = () => buildDesktopRunHooks(window, channel, () => active, undefined, "normal")
   const call = { parentId: "a", callId: "id", slot: 0 }
   expect(buildDesktopRunHooks(window, channel, () => true, undefined, false).observeTool).toBeUndefined()
-  expect(buildDesktopRunHooks(window, channel, () => true, "managed", "desktop").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "managed", "normal").observeTool).toBeUndefined()
   const first = create()
   const old = first.observeTool!(call)
   setCurrentRunMessageQueueOwner(channel, "owner")
@@ -1110,4 +1110,97 @@ describe("retryStreamAfterDisconnect", () => {
     expect(result.retries).toBe(0)
     expect(sent).toEqual([])
   })
+})
+
+it("keeps nested status opt-in and isolates the task owner from main results", async () => {
+  const events: unknown[] = []
+  const hooks = buildDesktopRunHooks(fakeWindow(events), "nested", () => true, undefined, "normal")
+  const gate = createGradedToolConcurrencyMiddleware("nested-phases", undefined, {
+    observeChildTool: hooks.observeChildTool
+  })
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<string>
+  const toolCall = { name: "read_file", id: "inner", args: { file_path: "private" } }
+  const state = { messages: [new AIMessage({ id: "child", content: "", tool_calls: [toolCall] })] }
+  expect(await wrap({ state, toolCall }, async () => "no-owner")).toBe("no-owner")
+  expect(events).toHaveLength(0)
+  const runtime = { configurable: { cmb_subagent_owner_tool_call_id: "task" } }
+  expect(await wrap({ state, toolCall, runtime }, async () => {
+    expect(events).toHaveLength(2)
+    return "private"
+  })).toBe("private")
+  expect(events).toEqual(["admitting", "running", "settled"].map(toolPhase => ({
+    type: "custom", data: { type: "child_tool_phase", owner: "task", toolPhase,
+      invocation: { parentId: "child", callId: "inner", slot: 0 } }
+  })))
+  for (const managedThread of ["thread", undefined]) {
+    const excluded = buildDesktopRunHooks(
+      fakeWindow([]), "excluded", () => true, managedThread, managedThread ? "workflow" : false
+    )
+    expect(Object.keys(excluded)).toEqual(["retryHooks"])
+  }
+})
+
+it("observes direct tasks in workflow mode without enabling main graph or worker updates", () => {
+  const events: unknown[] = []
+  const hooks = buildDesktopRunHooks(fakeWindow(events), "workflow-task", () => true, undefined, "workflow")
+  expect(hooks.observeTool).toBeUndefined()
+  expect(hooks.openWorkerPhases).toBeUndefined()
+  expect(hooks.desktopAgentPhases).toBe(true)
+  const invocation = { parentId: "message", slot: 0, callId: "tool" }
+  hooks.observeChildTool?.("task", invocation)?.("running")
+  expect(events).toEqual([{
+    type: "custom", data: { type: "child_tool_phase", owner: "task", invocation, toolPhase: "running" }
+  }])
+  const worker = buildDesktopRunHooks(fakeWindow([]), "worker", () => true, undefined, "coordinator")
+  expect(worker.observeTool).toBeUndefined()
+  expect(worker.observeChildTool).toBeUndefined()
+  expect(worker.openWorkerPhases).toBeTypeOf("function")
+})
+
+it("does not replace a refusal or failed handler with an execution-ended phase", async () => {
+  const phases: string[] = []
+  const gate = createGradedToolConcurrencyMiddleware("nested-refusal", undefined, {
+    observeAgentTool: () => phase => { phases.push(phase) }
+  })
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<string>
+  const toolCall = { name: "execute", id: "write", args: { command: "echo test" } }
+  const state = { messages: [new AIMessage({ id: "approval", content: "", tool_calls: [toolCall] })] }
+  await wrap({ state, toolCall }, async () => {
+    await waitForToolApproval({
+      id: "approval", tool_call: toolCall, operation: "execute", cwd: process.cwd(),
+      safety_level: "needs_approval", allowed_decisions: ["approve", "reject"],
+      allowed_approval_types: ["approve", "reject"]
+    }, async () => ({ type: "reject" }))
+    return "rejected"
+  })
+  expect(phases).toEqual(["admitting", "running", "awaiting_approval", "declined"])
+  phases.length = 0
+  await expect(wrap({ state, toolCall }, async () => { throw new Error("failed") })).rejects.toThrow("failed")
+  expect(phases).toEqual(["admitting", "running"])
+})
+
+it("marks admission expiry without starting the queued child or claiming completion", async () => {
+  vi.useFakeTimers()
+  const phases: string[] = []
+  const gate = createGradedToolConcurrencyMiddleware("child-timeout", undefined, {
+    observeAgentTool: call => phase => { if (call.callId === "read") phases.push(phase) }
+  })
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<unknown>
+  const calls = [{ name: "execute", id: "hold", args: {} }, { name: "read_file", id: "read", args: {} }]
+  const state = { messages: [new AIMessage({ id: "parent", content: "", tool_calls: calls })] }
+  const held = Promise.withResolvers<string>()
+  const slow = wrap({ state, toolCall: calls[0] }, () => held.promise)
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    const next = vi.fn(async () => "unexpected")
+    const queued = wrap({ state, toolCall: calls[1] }, next)
+    await vi.advanceTimersByTimeAsync(91000)
+    expect(await queued).toMatchObject({ status: "error" })
+    expect(next).not.toHaveBeenCalled()
+    expect(phases).toEqual(["admitting", "not_started"])
+  } finally {
+    held.resolve("ok")
+    vi.useRealTimers()
+    await slow
+  }
 })

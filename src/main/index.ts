@@ -140,6 +140,7 @@ const nativeClosePrompt = createNativeClosePrompt()
 const mainLogForwardingGate = createMainLogForwardingGate()
 let mainWindow: BrowserWindow | null = null
 let shutdownDesignCanvas = () => Promise.resolve()
+let disposeCanvasPluginHandlers: () => Promise<void> | void = () => undefined
 let mainWindowStartupReady = false
 let mainWindowUnresponsive = false
 const trustedMainRendererUrl = resolveTrustedRendererUrl(
@@ -157,7 +158,8 @@ const EVENT_CATEGORIES = new Set<EventCategory>([
   "hook",
   "im",
   "workspace",
-  "product"
+  "product",
+  "design"
 ])
 
 function isTrackEventPayload(payload: unknown): payload is {
@@ -444,6 +446,7 @@ import { closeHarnessJsonCodecWorker } from "./harness-board/json-codec-client"
 import { registerUserInputHandlers } from "./ipc/user-input"
 import { registerBuiltinRobotHandlers } from "./ipc/builtin-robot"
 import { registerBuiltinBrowserIpc } from "./ipc/browser"
+import { registerCanvasPluginHandlers } from "./ipc/design-canvas-plugin"
 import {
   beginBuiltinBrowserAppQuitCleanup,
   disposeBuiltinBrowserForMainWindowEvent
@@ -553,6 +556,7 @@ protocol.registerSchemesAsPrivileged(
       privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true }
     })),
     { scheme: DESIGN_CANVAS_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+    { scheme: "design-canvas-plugin", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
     { scheme: DESIGN_CANVAS_CAPTURE_SCHEME, privileges: { standard: true, secure: true } }
   ]
 )
@@ -1311,7 +1315,8 @@ if (browserNativeMessagingHostLaunch) {
       trustedTaskRenderer
     )
     onTurnFileCapturesRecovered(() => getChatWindow()?.webContents.send("turnFiles:recovered"))
-    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities)
+    registerModelHandlers(ipcMain, getChatWindow, trustedTaskRenderer, getDesignCapabilities,
+      (owner, id) => design.capturePreviewPath(owner, id))
     registerWorkspaceFilePreviewHandlers(ipcMain, getChatWindow, canReadThreadHistory)
     registerWorkspaceFilePreviewProtocol()
     registerDesignAssetProtocol()
@@ -1336,10 +1341,11 @@ if (browserNativeMessagingHostLaunch) {
     const design = registerDesignHandlers((window) => window === mainWindow, getChatWindow)
     designServices.capabilities = design.capabilities
     shutdownDesignCanvas = design.shutdownCanvas
+    disposeCanvasPluginHandlers = registerCanvasPluginHandlers(ipcMain).dispose
     registerRequirementHandlers(ipcMain, getChatWindow, {
       read: design.readRequirementDesignPage,
       inspect: design.inspectRequirementDesignPage
-    })
+    }, design.guardRequirementWorkspaceDeletion)
     registerAdoptionTraceHandlers(ipcMain)
     registerFeatureGateHandlers(ipcMain)
     registerNotificationHandlers(ipcMain)
@@ -2088,7 +2094,11 @@ if (browserNativeMessagingHostLaunch) {
       ),
       Promise.resolve().then(() => closeWorkspaceFilePreviewProtocol()),
       Promise.resolve().then(() => closeDesignAssetProtocol()),
-      shutdownDesignCanvas().finally(disposeDesignCanvasEditorHost),
+      (async () => {
+        await disposeCanvasPluginHandlers()
+        await shutdownDesignCanvas()
+        await disposeDesignCanvasEditorHost()
+      })(),
       flushHookLogs().catch((err) => console.warn("[Main] flushHookLogs error:", err))
     ]).finally(async () => {
       await disposeBuiltinBrowserAfterAppCleanup()

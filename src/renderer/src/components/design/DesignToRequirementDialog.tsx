@@ -25,6 +25,8 @@ import type { SessionMeta } from "./types"
 export type RequirementDesignSelection = {
   sessionId: string
   title: string
+  /** The design session's actual workspace. New requirements should start here. */
+  workspacePath?: string | null
   selector?: DesignPageSelector
   allCanvasPages: boolean
   flush: () => Promise<void>
@@ -43,7 +45,7 @@ export function DesignToRequirementDialog({
   onClose: () => void
 }): React.JSX.Element {
   const [title, setTitle] = useState(selection.title)
-  const [workDir, setWorkDir] = useState<string | null>(null)
+  const [workDir, setWorkDir] = useState<string | null>(selection.workspacePath ?? null)
   const [systemId, setSystemId] = useState(() => getRequirementSettings().selectedSystemId)
   const [domainSelection, setDomainSelection] = useState<RequirementDomainSelection>()
   const [choosingSystem, setChoosingSystem] = useState(false)
@@ -106,9 +108,15 @@ export function DesignToRequirementDialog({
     void run(async () => {
       const tasks = await Promise.allSettled([
         inspect(selection.sessionId, "current"),
-        window.api.requirements.getWorkDir().then((path) => {
-          if (active.current) setWorkDir(path)
-        }),
+        // A design session is already bound to a concrete directory. Reuse it
+        // for the new requirement instead of silently falling back to the
+        // requirement mode's last directory. Older callers without a design
+        // workspace retain the existing fallback behavior.
+        ...(selection.workspacePath
+          ? []
+          : [window.api.requirements.getWorkDir().then((path) => {
+              if (active.current) setWorkDir(path)
+            })]),
         window.api.requirements.list().then((items) => {
           if (active.current) setRequirements(items)
         })
@@ -291,6 +299,14 @@ export function DesignToRequirementDialog({
                         }
                       />
                       {page.title}
+                      {page.pageRole && (
+                        <span className="rounded bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">
+                          {page.pageRole === "insight" ? "设计洞察" : page.pageRole === "screen" ? "页面" : page.pageRole === "modal" ? "弹层" : "画布"}
+                        </span>
+                      )}
+                      {page.displayLabel && page.displayLabel !== page.title && (
+                        <span className="text-xs text-muted-foreground">{page.displayLabel}</span>
+                      )}
                       {page.selector.kind === "html" && page.selector.variationId
                         ? ` · 方案 ${page.selector.variationId.toUpperCase()}`
                         : ""}

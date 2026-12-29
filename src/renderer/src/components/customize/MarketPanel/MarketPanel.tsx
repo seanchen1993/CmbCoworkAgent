@@ -26,7 +26,7 @@ import {
   BarChart3,
   Check,
   Calendar,
-  ChevronDown, ArrowLeft
+  ChevronDown, ArrowLeft, Layers
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -115,6 +115,12 @@ import {
   OrgSkillMarketTabTrigger,
   orgSkillTabIntro
 } from "./OrgSkillMarketTab"
+import { DesignMarketPanel } from "../../design/market/DesignMarketPanel"
+import {
+  isApplicationMarketTab,
+  isMarketPanelTab,
+  type MarketPanelTab
+} from "../../../../../shared/market-navigation"
 
 // Local storage helper functions for tracking user uploads
 const UPLOADED_ITEMS_KEY = "marketplace_uploaded_items"
@@ -253,13 +259,14 @@ function formatMarketListDateTime(value?: string): string {
   return `${year}/${month}/${day}`
 }
 
-type UploadFilterMode = "mine" | "installed" | "featured" | "certified"
+type UploadFilterMode = "mine" | "installed" | "featured" | "certified" | "needsUpdate"
 
 const uploadFilterOptions: Array<{ value: UploadFilterMode; label: string }> = [
   { value: "mine", label: "我上传的" },
   { value: "installed", label: "我安装的" },
   { value: "featured", label: "精品" },
-  { value: "certified", label: "认证" }
+  { value: "certified", label: "认证" },
+  { value: "needsUpdate", label: "待更新" }
 ]
 
 const uploadFilterValues = new Set<UploadFilterMode>(
@@ -726,9 +733,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       pluginVersion: state.pluginVersion
     }))
   )
-  const [botMarket, setBotMarket] = useState(marketInitialTab === "bot")
   const [publishedTemplate, setPublishedTemplate] = useState<BotMarketItem | null>(() => marketInitialTab === "bot" ? useAppStore.getState().marketInitialBotTemplate : null)
-  const [activeTab, setActiveTab] = useState<MarketItemType>("skill")
+  const [activeTab, setActiveTab] = useState<MarketPanelTab>(marketInitialTab === "bot" ? "bot" : "skill")
   const [searchQueries, setSearchQueries] = useState<Record<MarketItemType, string>>({
     skill: "",
     orgSkill: "",
@@ -816,7 +822,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   const installedPluginsRef = useRef<PluginMetadata[]>([])
   const updateNoticeShownRef = useRef<Set<string>>(new Set())
   const openItemDetailRef = useRef<(item: MarketItem) => Promise<void>>(async () => {})
-  const previousActiveTabRef = useRef<MarketItemType>(activeTab)
+  const previousActiveTabRef = useRef<MarketPanelTab>(activeTab)
   const currentUserCandidateSet = useMemo(
     () => new Set(currentUserUploadCandidates),
     [currentUserUploadCandidates]
@@ -867,8 +873,10 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       description: "安装后可一次性提供技能、MCP 连接器、钩子或界面能力，适合成套分发完整工作流。"
     }
   }
-  const activeTabIntro = tabIntros[activeTab]
-  const activeSearchQuery = searchQueries[activeTab] ?? ""
+  const activeTabIntro = isApplicationMarketTab(activeTab) ? tabIntros[activeTab] : null
+  const activeSearchQuery = isApplicationMarketTab(activeTab) ? searchQueries[activeTab] ?? "" : ""
+  const resourceTab: MarketItemType = isApplicationMarketTab(activeTab) ? activeTab : "skill"
+  const uploadResourceTab = resourceTab === "orgSkill" ? "skill" : resourceTab
 
   const setMarketPageForTab = useCallback((tab: MarketItemType, pageNum: number) => {
     const numericPageNum = Number.isFinite(pageNum) ? Math.floor(pageNum) : 1
@@ -884,6 +892,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   const setActiveMarketPage = useCallback(
     (pageNum: number) => {
+      if (!isApplicationMarketTab(activeTab)) return
       setMarketPageForTab(activeTab, pageNum)
       if (activeTab !== ORG_SKILL_MARKET_TYPE) {
         listCardContainerRef.current?.scrollTo({ top: 0 })
@@ -908,7 +917,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   const captureListScrollPosition = useCallback(() => {
     savedListScrollRef.current = {
-      activeTab,
+      activeTab: resourceTab,
       viewportTop: getScrollAreaViewport(listScrollAreaRef.current)?.scrollTop ?? 0,
       cardListTop: listCardContainerRef.current?.scrollTop ?? 0
     }
@@ -1195,16 +1204,19 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   useEffect(() => {
     if (marketInitialTab === "bot") {
       setPublishedTemplate(useAppStore.getState().marketInitialBotTemplate)
-      setBotMarket(true)
+      setActiveTab("bot")
       setDetailMode("list")
       useAppStore.setState({ marketInitialTab: null, marketInitialBotTemplate: null, marketInitialSkillFilters: null,
         marketInitialSkillDetailName: null, marketInitialSkillSearchQuery: null, marketInitialSkillCategory: null })
       return
     }
     if (marketInitialTab) {
-      setBotMarket(false)
+      if (!isMarketPanelTab(marketInitialTab)) {
+        useAppStore.setState({ marketInitialTab: null })
+        return
+      }
       const detailName = marketInitialSkillDetailName?.trim() || null
-      setActiveTab(marketInitialTab as MarketItemType)
+      setActiveTab(marketInitialTab)
       setDetailMode("list")
       setSelectedItemKey(null)
       setSelectedItemSnapshot(null)
@@ -1213,10 +1225,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       setCategoryFilter(null)
       setPendingInitialCategoryFilter(null)
       setUploadFilterModes([])
-      setSearchQueryForTab(
-        marketInitialTab as MarketItemType,
-        detailName || marketInitialSkillSearchQuery?.trim() || ""
-      )
+      if (isApplicationMarketTab(marketInitialTab)) {
+        setSearchQueryForTab(
+          marketInitialTab,
+          detailName || marketInitialSkillSearchQuery?.trim() || ""
+        )
+      }
       useAppStore.setState({
         marketInitialTab: null,
         marketInitialSkillDetailName: null,
@@ -1233,7 +1247,6 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     const hasInitialFilters = marketInitialSkillFilters !== null
     if (!hasInitialCategory && !hasInitialSearch && !hasInitialDetail && !hasInitialFilters) return
 
-    setBotMarket(false)
     setActiveTab("skill")
     setDetailMode("list")
     setSelectedItemKey(null)
@@ -1300,7 +1313,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }, [installedSkills])
 
   const uploaderItems =
-    botMarket || activeTab === ORG_SKILL_MARKET_TYPE
+    !isApplicationMarketTab(activeTab) || activeTab === ORG_SKILL_MARKET_TYPE
       ? null
       : { skill: skillsData, mcp: mcpsData, plugin: pluginsData }[activeTab]
   const uploaderIds = useMemo(
@@ -1341,6 +1354,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   // 新增：更新安装功能
   const confirmAndReplaceExistingLocalItem = async (item: MarketItem): Promise<boolean> => {
+    if (!isApplicationMarketTab(activeTab)) return false
     const itemName = item.name || item.id || ""
     if (!itemName) return true
 
@@ -1389,6 +1403,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }
 
   const handleUpdateInstall = async (item: MarketItem) => {
+    if (!isApplicationMarketTab(activeTab)) return
     const itemKey = item.id || item.name
 
     // 添加到更新中集合
@@ -1424,7 +1439,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       // 下载并安装最新版本
       const response = await marketApi.downloadItem(
         itemName,
-        activeTab,
+        resourceTab,
         false,
         item.featured === "精品",
         item
@@ -1433,12 +1448,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       if (response.success) {
         console.log(`Successfully updated and installed ${item.name}`)
         if (activeTab === "skill" || activeTab === "orgSkill") {
-          marketInstalledSourceStorage.addName(itemName, activeTab)
-          marketInstalledSourceStorage.addName(item.chinese_name || "", activeTab)
+          marketInstalledSourceStorage.addName(itemName, resourceTab)
+          marketInstalledSourceStorage.addName(item.chinese_name || "", resourceTab)
         }
-        marketInstalledVersionStorage.setVersion(itemName, activeTab, item.version)
+        marketInstalledVersionStorage.setVersion(itemName, resourceTab, item.version)
         toast.success(
-          `已为您更新并安装「${item.name}」到${getMarketTypeLabel(activeTab)}，请新开一个会话试试效果。`
+          `已为您更新并安装「${item.name}」到${getMarketTypeLabel(resourceTab)}，请新开一个会话试试效果。`
         )
 
         // 重新加载对应类型的已安装列表
@@ -1467,7 +1482,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   // Load data for current tab
   useEffect(() => {
-    if (botMarket) return
+    if (!isApplicationMarketTab(activeTab)) return
     let cancelled = false
     const getMarketDataByTab = async (tab: MarketItemType): Promise<MarketApiResponse> => {
       switch (tab) {
@@ -1595,7 +1610,6 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       cancelled = true
     }
   }, [
-    botMarket,
     activeTab,
     currentUserCandidateSet,
     currentUserSapId,
@@ -1616,6 +1630,11 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     }
     resetDetailState()
     setCategoryFilter(null)
+    if (!isApplicationMarketTab(activeTab)) {
+      setUploadFilterModes([])
+      setPendingInitialCategoryFilter(null)
+      setPendingOrgSkillDetailName(null)
+    }
   }, [activeTab])
 
   useEffect(() => {
@@ -1654,7 +1673,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     const extraCount = updatedItems.length - 1
     toast.info(
       extraCount > 0
-        ? `已安装的「${firstItem.name}」等 ${updatedItems.length} 个${getMarketTypeLabel(activeTab)}有更新，可点击更新安装。`
+        ? `已安装的「${firstItem.name}」等 ${updatedItems.length} 个${getMarketTypeLabel(resourceTab)}有更新，可点击更新安装。`
         : `已安装的「${firstItem.name}」有更新，可点击更新安装。`
     )
   }, [activeTab, currentData, loading])
@@ -1760,12 +1779,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
         })
         return
       }
-      const installFile = await marketApi.fetchInstallFile(item.name, activeTab)
+      const installFile = await marketApi.fetchInstallFile(item.name, resourceTab)
       const installFilename = installFile.filename || item.filename || `${item.name}`
 
-      if (!isAllowedDetailFile(activeTab, installFilename)) {
+      if (!isAllowedDetailFile(resourceTab, installFilename)) {
         throw new Error(
-          activeTab === "plugin" ? "Plugin 详情文件仅支持 .zip" : "MCP 详情文件仅支持 .json"
+          resourceTab === "plugin" ? "Plugin 详情文件仅支持 .zip" : "MCP 详情文件仅支持 .json"
         )
       }
 
@@ -1830,16 +1849,18 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
   const isMineUploadedItem = useCallback(
     (item: MarketItem): boolean => {
-      if (localStorageHelper.canDeleteItem(item.name, activeTab)) return true
+      if (localStorageHelper.canDeleteItem(item.name, resourceTab)) return true
       return doesMarketUserIdMatchCurrentUser(item.user_id, currentUserCandidateSet, currentUserSapId)
     },
     [activeTab, currentUserCandidateSet, currentUserSapId]
   )
 
   const toggleUploadFilterMode = useCallback((mode: UploadFilterMode) => {
-    setUploadFilterModes((prev) =>
-      prev.includes(mode) ? prev.filter((item) => item !== mode) : [...prev, mode]
-    )
+    setUploadFilterModes((prev) => {
+      if (mode === "needsUpdate") return prev.includes(mode) ? [] : [mode]
+      if (prev.includes(mode)) return prev.filter((item) => item !== mode)
+      return [...prev.filter((item) => item !== "needsUpdate"), mode]
+    })
   }, [])
 
   const uploadFilterLabel = useMemo(() => {
@@ -1868,6 +1889,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             if (mode === "installed") return item.installed
             if (mode === "featured") return item.featured === "精品"
             if (mode === "certified") return item.tag?.trim() === "认证"
+            if (mode === "needsUpdate") return item.installed && item.updateAvailable
             return false
           })
         ) {
@@ -1896,7 +1918,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     return sortSkillItemsByUsage(filteredData, skillUsageSummary, skillSortMode)
   }, [activeTab, filteredData, skillSortMode, skillUsageSummary])
   const visibleMarketData = activeTab === "skill" ? sortedSkillData : filteredData
-  const activeMarketPageNum = marketPageNums[activeTab] ?? 1
+  const activeMarketPageNum = marketPageNums[resourceTab] ?? 1
   const marketTotalItems = visibleMarketData.length
   const marketTotalPages = Math.max(1, Math.ceil(marketTotalItems / MARKET_FRONTEND_PAGE_SIZE))
   const safeMarketPageNum = Math.min(Math.max(1, activeMarketPageNum), marketTotalPages)
@@ -1918,11 +1940,13 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             ? "未找到精品项目"
             : uploadFilterModes[0] === "certified"
               ? "未找到认证项目"
+              : uploadFilterModes[0] === "needsUpdate"
+                ? "暂无待更新项目"
               : "暂无可用项目"
 
   useEffect(() => {
     if (activeTab === ORG_SKILL_MARKET_TYPE) return
-    resetMarketPageForTab(activeTab)
+    if (isApplicationMarketTab(activeTab)) resetMarketPageForTab(activeTab)
   }, [
     activeSearchQuery,
     activeTab,
@@ -1935,7 +1959,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   useEffect(() => {
     if (activeTab === ORG_SKILL_MARKET_TYPE) return
     if (activeMarketPageNum === safeMarketPageNum) return
-    setMarketPageForTab(activeTab, safeMarketPageNum)
+    if (isApplicationMarketTab(activeTab)) setMarketPageForTab(activeTab, safeMarketPageNum)
   }, [activeMarketPageNum, activeTab, safeMarketPageNum, setMarketPageForTab])
 
   const marketCategoryStats = useMemo(() => {
@@ -1976,6 +2000,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }, [activeTab, loading, marketCategoryStats, pendingInitialCategoryFilter])
 
   const openItemDetail = async (item: MarketItem) => {
+    if (!isApplicationMarketTab(activeTab)) return
     if (detailMode === "list") {
       captureListScrollPosition()
     }
@@ -2057,10 +2082,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }, [detailMode, restoreListScrollPosition])
 
   const handleDelete = (item: MarketItem) => {
+    if (!isApplicationMarketTab(activeTab)) return
     setDeleteDialog({ open: true, item })
   }
 
   const handleUninstall = async (item: MarketItem) => {
+    if (!isApplicationMarketTab(activeTab)) return
     const itemName = item.name || item.id || ""
     if (!itemName) return
 
@@ -2121,7 +2148,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     try {
       const itemName = deleteDialog.item.name || deleteDialog.item.id || ""
       // 修复type=undefined的问题：使用当前activeTab作为type
-      const itemType = deleteDialog.item.type || activeTab
+      const itemType = deleteDialog.item.type || resourceTab
 
       if (!itemName) {
         console.error("Item name is required for deletion")
@@ -2160,6 +2187,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }
 
   const handleDownload = async (item: MarketItem, downloadToLocal = false) => {
+    if (!isApplicationMarketTab(activeTab)) return
     const itemKey = item.id || item.name
 
     // Add to downloading set
@@ -2183,7 +2211,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
       // Use current activeTab as the type and pass the downloadToLocal flag
       const response = await marketApi.downloadItem(
         itemName,
-        activeTab,
+        resourceTab,
         downloadToLocal,
         item.featured === "精品",
         item
@@ -2196,12 +2224,12 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
           toast.success(`「${item.name}」已保存到本地。`)
         } else {
           if (activeTab === "skill" || activeTab === "orgSkill") {
-            marketInstalledSourceStorage.addName(itemName, activeTab)
-            marketInstalledSourceStorage.addName(item.chinese_name || "", activeTab)
+            marketInstalledSourceStorage.addName(itemName, resourceTab)
+            marketInstalledSourceStorage.addName(item.chinese_name || "", resourceTab)
           }
-          marketInstalledVersionStorage.setVersion(itemName, activeTab, item.version)
+          marketInstalledVersionStorage.setVersion(itemName, resourceTab, item.version)
           toast.success(
-            `「${item.name}」已安装到${getMarketTypeLabel(activeTab)}，请新开一个会话试试效果。`
+            `「${item.name}」已安装到${getMarketTypeLabel(resourceTab)}，请新开一个会话试试效果。`
           )
 
           // 重新加载对应类型的已安装列表 (only for app installs, not local downloads)
@@ -2236,17 +2264,20 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }
 
   const handleUploadSuccess = () => {
-    toast.success(`${getMarketTypeLabel(activeTab)}已上传到 Market，请新开一个会话试试效果。`)
+    if (!isApplicationMarketTab(activeTab)) return
+    toast.success(`${getMarketTypeLabel(resourceTab)}已上传到 Market，请新开一个会话试试效果。`)
     // Reload the current tab data
     triggerReload()
   }
 
   const handleUploadClick = () => {
+    if (!isApplicationMarketTab(activeTab)) return
     // Open upload dialog for all types
     setUploadDialog(true)
   }
 
   const handleUpdate = (item: MarketItem) => {
+    if (!isApplicationMarketTab(activeTab)) return
     setUpdateDialog({ open: true, item })
   }
 
@@ -2261,6 +2292,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     userId?: string,
     extraJson?: string
   ) => {
+    if (!isApplicationMarketTab(activeTab)) return { success: false, error: "当前 Tab 不支持上传" }
     try {
       if (!file) {
         return {
@@ -2284,7 +2316,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
 
       // If upload is successful, record it in localStorage
       if (result.success) {
-        localStorageHelper.addUploadedItem(name, activeTab)
+        localStorageHelper.addUploadedItem(name, resourceTab)
       }
 
       return result
@@ -2310,6 +2342,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
     extraJson?: string,
     ip?: string
   ) => {
+    if (!isApplicationMarketTab(activeTab)) return { success: false, error: "当前 Tab 不支持更新" }
     try {
       // 更新时允许文件为空，这样可以只更新元数据
       // if (!file) {
@@ -2346,7 +2379,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   }
 
   const handleUpdateSuccess = () => {
-    toast.success(`${getMarketTypeLabel(activeTab)}已更新到 Market，请新开一个会话试试效果。`)
+    if (!isApplicationMarketTab(activeTab)) return
+    toast.success(`${getMarketTypeLabel(resourceTab)}已更新到 Market，请新开一个会话试试效果。`)
     setUpdateDialog({ open: false, item: null })
     // Reload the current tab data
     triggerReload()
@@ -2474,7 +2508,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
   return (
     <div className="market-theme flex flex-1 flex-col overflow-hidden bg-background">
       {/* Header */}
-      {detailMode === "detail" && selectedItem  && (
+      {detailMode === "detail" && selectedItem && isApplicationMarketTab(activeTab) && (
         <div className="border-b border-border bg-background-elevated px-5 py-4">
           <div className="flex items-center justify-between mb-3">
             <div className="w-full flex items-center gap-2.5">
@@ -2528,9 +2562,9 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
           </div>
         </div>
       )}
-      {detailMode === "detail" && selectedItem ? (
+      {detailMode === "detail" && selectedItem && isApplicationMarketTab(activeTab) ? (
         <MarketDetailView
-          activeTab={activeTab}
+          activeTab={resourceTab}
           selectedItem={selectedItem}
           canManageSelectedItem={canManageMarketItem(selectedItem, isAdminModeActive)}
           detailFilePanel={renderDetailFilePanel()}
@@ -2559,11 +2593,10 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
         />
       ) : (
         <Tabs
-          value={botMarket ? "bot" : activeTab}
+          value={activeTab}
           onValueChange={(value) => {
-            setBotMarket(value === "bot")
             setPublishedTemplate(null)
-            if (value !== "bot") setActiveTab(value as MarketItemType)
+            if (isMarketPanelTab(value)) setActiveTab(value)
           }}
           className="flex-1 flex flex-col overflow-hidden"
         >
@@ -2597,8 +2630,15 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                   Bots
                 </TabsTrigger>
               )}
+              <TabsTrigger
+                value="design"
+                className="rounded-lg text-xs text-muted-foreground transition-all data-[state=active]:bg-background-elevated data-[state=active]:font-medium data-[state=active]:text-foreground data-[state=active]:shadow-sm"
+              >
+                <Layers className="size-3 mr-1.5" />
+                设计资源
+              </TabsTrigger>
             </TabsList>
-            {!botMarket && <div className="mt-3 mb-3 rounded-xl border border-border bg-background-elevated px-3.5 py-3">
+            {isApplicationMarketTab(activeTab) && activeTabIntro ? <div className="mt-3 mb-3 rounded-xl border border-border bg-background-elevated px-3.5 py-3">
               <div className="flex items-start gap-2.5">
                 {activeTab === "skill" ? (
                   <Sparkles className="mt-0.5 size-4 shrink-0 text-primary" />
@@ -2633,10 +2673,10 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                   </p>
                 </div>
               </div>
-            </div>}
+            </div> : null}
           </div>
 
-          {botMarket && window.api.bots?.templates && (
+          {activeTab === "bot" && window.api.bots?.templates && (
             <TabsContent value="bot" className="mt-0 flex-1 overflow-auto p-5">
               <BotTemplateLibrary key={publishedTemplate?.sha256 ?? "catalog"} market
                 api={window.api.bots.templates} initialTemplate={publishedTemplate}
@@ -2649,8 +2689,8 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
               />
             </TabsContent>
           )}
-          {!botMarket && <div className="flex-1 overflow-hidden bg-background">
-            <TabsContent value={activeTab} className="mt-0 h-full">
+          <div className="flex-1 overflow-hidden bg-background data-[state=inactive]:hidden" data-state={activeTab === "bot" ? "inactive" : "active"}>
+            {isApplicationMarketTab(activeTab) ? <TabsContent value={activeTab} className="mt-0 h-full">
               <ScrollArea className="h-full" ref={listScrollAreaRef}>
                 <div className="p-4 space-y-3">
                   {activeTab !== ORG_SKILL_MARKET_TYPE && (
@@ -2958,8 +2998,20 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
                   )}
                 </div>
               </ScrollArea>
+            </TabsContent> : null}
+            <TabsContent
+              value="design"
+              forceMount
+              className="mt-0 h-full data-[state=inactive]:hidden"
+            >
+              <DesignMarketPanel
+                mode="embedded"
+                onOpenNewDesign={(systemLocalId) =>
+                  useAppStore.getState().openNewDesignFromMarket(systemLocalId)
+                }
+              />
             </TabsContent>
-          </div>}
+          </div>
         </Tabs>
       )}
 
@@ -3023,7 +3075,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             open={uploadDialog}
             onOpenChange={setUploadDialog}
             onSuccess={handleUploadSuccess}
-            resourceType={activeTab}
+            resourceType={uploadResourceTab}
             onUpload={handleUniversalUpload}
           />
 
@@ -3032,7 +3084,7 @@ export const MarketPanel = React.memo(function MarketPanel(): React.JSX.Element 
             open={updateDialog.open}
             onOpenChange={(open) => setUpdateDialog({ open, item: null })}
             onSuccess={handleUpdateSuccess}
-            resourceType={activeTab}
+            resourceType={uploadResourceTab}
             onUpload={handleUniversalUpdate}
             isUpdate={true}
             existingItem={

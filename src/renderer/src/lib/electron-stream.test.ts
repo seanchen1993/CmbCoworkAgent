@@ -1282,6 +1282,94 @@ describe("Electron stream snapshot regression", () => {
     })
   })
 
+  it("applies a reasoning-only snapshot while preserving the existing body", async () => {
+    const { stream } = await run([
+      chunk({ ...ai("a", "独立正文旧草稿"), reasoning: "独立思考旧草稿" } as Message),
+      {
+        event: "custom",
+        data: {
+          type: "coordinator_ai_snapshot_message",
+          assistantMessage: { id: "a", type: "ai", reasoning: "独立思考更正" }
+        }
+      }
+    ])
+
+    expect(stream.messages).toHaveLength(1)
+    expect(stream.messages[0]).toMatchObject({
+      content: "独立正文旧草稿",
+      reasoning: "独立思考更正"
+    })
+    expect((stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考旧草稿"
+    )
+  })
+
+  it("preserves body and reasoning through serialized independent message snapshots", async () => {
+    const serializer = createStreamDataSerializer()
+    const transport = new ElectronIPCTransport()
+    const serialized = (kind: string, kwargs: Record<string, unknown>) => ({
+      lc: 1,
+      type: "constructor",
+      id: ["langchain_core", "messages", kind],
+      kwargs
+    })
+    const events: Event[] = []
+    const convertToSDKEvents = (
+      kind: string,
+      fields: Record<string, unknown>
+    ): void => {
+      const frame = serializer("messages", [
+        serialized(kind, { id: "independent-fields", ...fields }),
+        { langgraph_node: "agent" }
+      ])
+      events.push(
+        ...(transport as unknown as {
+          convertToSDKEvents: (event: unknown, threadId: string, mode: string) => Event[]
+        }).convertToSDKEvents(
+          { type: "stream", mode: "messages", ...frame },
+          "test",
+          "normal"
+        )
+      )
+    }
+
+    convertToSDKEvents("AIMessageChunk", {
+      content: "独立正文旧草稿",
+      additional_kwargs: { reasoning_content: "独立思考旧草稿" }
+    })
+    convertToSDKEvents("AIMessage", {
+      additional_kwargs: { reasoning_content: "独立思考更正" }
+    })
+    const afterReasoning = await run([...events])
+    expect(afterReasoning.stream.messages[0]).toMatchObject({
+      content: "独立正文旧草稿",
+      reasoning: "独立思考更正"
+    })
+    expect((afterReasoning.stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考旧草稿"
+    )
+
+    convertToSDKEvents("AIMessage", { content: "" })
+    const afterEmptyBody = await run([...events])
+    expect(afterEmptyBody.stream.messages[0]).toMatchObject({
+      content: "",
+      reasoning: "独立思考更正"
+    })
+
+    convertToSDKEvents("AIMessage", {
+      content: "独立正文恢复",
+      additional_kwargs: { reasoning_content: "" }
+    })
+    const afterRestore = await run([...events])
+    expect(afterRestore.stream.messages[0]).toMatchObject({
+      content: "独立正文恢复",
+      reasoning: ""
+    })
+    expect((afterRestore.stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考更正"
+    )
+  })
+
   it("replaces a degenerate stream with a clean reply even when the provider reuses the id", async () => {
     const stable = ai("previous", "已完成")
     const draft = {

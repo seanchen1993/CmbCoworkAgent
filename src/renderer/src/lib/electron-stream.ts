@@ -464,7 +464,7 @@ export function createElectronStream(options: ElectronStreamOptions) {
               }
               if (custom?.type === "coordinator_ai_snapshot_message") {
                 const snapshot = custom.assistantMessage as Partial<Message> | undefined
-                // Reasoning-only snapshots can omit content and skip the tuple update below.
+                // Reasoning-only snapshots may omit content while still replacing the visible reasoning.
                 if (retryBaseline?.completionGate && snapshot?.type === "ai") {
                   snapshotProgress = hasModelRetryProgress(retryBaseline, [snapshot])
                 }
@@ -472,7 +472,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
                   snapshot?.type === "ai" &&
                   typeof snapshot.id === "string" &&
                   snapshot.id &&
-                  (typeof snapshot.content === "string" || Array.isArray(snapshot.content))
+                  (typeof snapshot.content === "string" ||
+                    Array.isArray(snapshot.content) ||
+                    typeof (snapshot as { reasoning?: unknown }).reasoning === "string")
                 ) {
                   rememberAssistantWork(snapshot as AssistantSnapshot)
                   manager.setStreamValues({
