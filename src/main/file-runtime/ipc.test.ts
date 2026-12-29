@@ -317,6 +317,7 @@ it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async 
   const confirm = vi.fn(async () => false)
   const progress = vi.fn()
   expect(enterFileTask()).toBe(true)
+  expect(enterFileTask()).toBe(true)
   let pending
   try {
     pending = executeTask(
@@ -336,6 +337,7 @@ it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async 
     if (setting === "yolo") f.yolo = false
     else f.mode = "elevated"
   } finally {
+    leaveFileTask()
     leaveFileTask()
   }
   expect(await pending).toContain("已变化")

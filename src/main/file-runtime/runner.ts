@@ -241,7 +241,8 @@ export async function runFileProgram(
   request: Program,
   signal: AbortSignal,
   snapshots?: TurnSnapshots,
-  onLaunch?: () => void
+  onLaunch?: () => void,
+  progress?: (step: string) => void
 ): Promise<{ report: unknown; artifacts: { key: string; format: string; bytes: Uint8Array }[] }> {
   validate(request)
   requireValid(!signal.aborted, "cancelled")
@@ -297,7 +298,7 @@ export async function runFileProgram(
   }
   const result = await (
     snapshots
-      ? snapshots.run(runtime, signal, launch)
+      ? snapshots.run(runtime, signal, launch, progress)
       : withRuntimeSnapshot(runtime, signal, launch)
   ).catch((error) => {
     if (signal.aborted) throw new ProgramFailure("cancelled")

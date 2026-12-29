@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
 import { RuntimeCache, TurnSnapshots, verify, withRuntimeSnapshot } from "./trust"
+import { RuntimeFailure } from "./failure"
 import { compatibleRuntime, installedRuntimeIntact } from "../updater/update-chain"
 import { runDirect } from "./direct"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
@@ -364,32 +365,158 @@ it("rejects modified idle snapshots including equal-size, timestamp-restored con
   }
 }, 30000)
 
-it("does not share active trees and discards failed leases", async () => {
+it("shares one cold preparation and one warm check but not the caller's cancellation", async () => {
+  const cache = new RuntimeCache()
+  const runtime = await resolveRuntime(root, true, undefined, "launch")
+  const aborted = new AbortController()
+  const live = new AbortController().signal
+  const first = new TurnSnapshots(cache)
+  const second = new TurnSnapshots(cache)
+  const step = vi.fn()
+  const skipped = vi.fn()
+  const getRoot = async (s: { root: string }) => s.root
+  try {
+    const cancelled = first.run(runtime, aborted.signal, skipped, step)
+    const next = second.run(runtime, live, getRoot, step)
+    aborted.abort()
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" })
+    const path = await next
+    expect(skipped).not.toHaveBeenCalled()
+    expect(await Promise.all([
+      first.run(runtime, live, getRoot, step),
+      second.run(runtime, live, getRoot, step)
+    ])).toEqual([path, path])
+    expect(step.mock.calls.flat()).toEqual([
+      "准备内置环境", "等待共享环境就绪", "复用并检查内置环境", "等待共享环境就绪"
+    ])
+    await first.dispose()
+    expect(await second.run(runtime, live, getRoot)).toBe(path)
+  } finally {
+    await second.dispose()
+    await cache.dispose()
+  }
+}, 30000)
+
+it("discards abandoned preparation and permits a fresh attempt", async () => {
+  const cache = new RuntimeCache()
+  const runtime = await resolveRuntime(root, false, undefined, "launch")
+  const cancelled = new AbortController()
+  const turn = new TurnSnapshots(cache)
+  const step = vi.fn()
+  const action = vi.fn()
+  try {
+    const pending = turn.run(runtime, cancelled.signal, action, step)
+    cancelled.abort()
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+    expect(action).not.toHaveBeenCalled()
+    await turn.run(runtime, new AbortController().signal, action, step)
+    expect(action).toHaveBeenCalledOnce()
+    expect(step.mock.calls.flat()).toEqual(["准备内置环境", "准备内置环境"])
+  } finally {
+    await cache.dispose()
+  }
+}, 30000)
+
+it("retires on cleanup failure during cancellation without requiring Promise.withResolvers", async () => {
+  const cache = new RuntimeCache()
+  const runtime = await resolveRuntime(root)
+  const controller = new AbortController()
+  const turn = new TurnSnapshots(cache)
+  const available = Object.getOwnPropertyDescriptor(Promise, "withResolvers")
+  let path = ""
+  try {
+    Object.defineProperty(Promise, "withResolvers", { configurable: true, value: undefined })
+    await expect(turn.run(runtime, controller.signal, async s => {
+      path = s.root
+      controller.abort()
+      throw new RuntimeFailure("work")
+    })).rejects.toBeInstanceOf(RuntimeFailure)
+    expect(path).toBeTruthy()
+    await expect(readdir(path)).rejects.toMatchObject({ code: "ENOENT" })
+  } finally {
+    if (available) Object.defineProperty(Promise, "withResolvers", available)
+    else Reflect.deleteProperty(Promise, "withResolvers")
+    await cache.dispose()
+  }
+}, 30000)
+
+it("keeps active readers alive across failed leases, generation changes and shutdown", async () => {
+  const cache = new RuntimeCache()
+  const signal = new AbortController().signal
+  const first = new TurnSnapshots(cache)
+  const second = new TurnSnapshots(cache)
+  try {
+    for (const change of ["failure", "generation", "shutdown"]) {
+      const runtime = await resolveRuntime(root)
+      let replacement: string | undefined
+      const old = await first.run(runtime, signal, async (s) => {
+        expect(await second.run(runtime, signal, async other => other.root)).toBe(s.root)
+        if (change === "failure") {
+          await expect(second.run(runtime, signal, async () => {
+            throw Error("failed job")
+          })).rejects.toThrow("failed job")
+        } else if (change === "generation") {
+          await save({ ...fixture(), id: "next" })
+        } else {
+          await cache.dispose()
+          await expect(second.run(runtime, signal, async () => {})).rejects.toThrow()
+        }
+        if (change !== "shutdown") {
+          replacement = await second.run(await resolveRuntime(root), signal, async r => r.root)
+          expect(replacement).not.toBe(s.root)
+        }
+        expect(await readFile(s.python, "utf8")).toBe("exe")
+        return s.root
+      })
+      await expect(readdir(old)).rejects.toMatchObject({ code: "ENOENT" })
+      if (replacement) {
+        expect(await second.run(await resolveRuntime(root), signal, async r => r.root)).toBe(replacement)
+      }
+    }
+  } finally {
+    await cache.dispose()
+  }
+}, 30000)
+
+it("reuses a stable inventory but detects nested additions and restored mtimes", async () => {
+  const { stat, utimes } = await import("node:fs/promises")
+  const extra = join(root, "extra")
+  const folder = join(extra, "numpy")
+  const stamps = new Map<string, string>()
+  const index = { names: [] as string[], stamps: new Map<string, string>() }
+  const run = () => verify(extra, fixture().c.files, false, "full", stamps, "C", index)
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000)
+  try {
+    await run()
+    const names = index.names
+    await run()
+    expect(index.names).toBe(names)
+    const old = await stat(folder)
+    await writeFile(join(folder, "unexpected.py"), "shadow")
+    await utimes(folder, old.atime, old.mtime)
+    await expect(run()).rejects.toThrow("目录结构异常")
+  } finally {
+    now.mockRestore()
+  }
+})
+
+it("rejects a tampered tree for both concurrent callers and rebuilds on the next launch", async () => {
+  const { chmod } = await import("node:fs/promises")
   const cache = new RuntimeCache()
   const runtime = await resolveRuntime(root)
   const signal = new AbortController().signal
-  const first = new TurnSnapshots(cache),
-    concurrent = new TurnSnapshots(cache)
+  const action = vi.fn()
+  const run = () => new TurnSnapshots(cache).run(runtime, signal, action)
   try {
-    const getRoot = async (s: { root: string }) => s.root
-    const original = await first.run(runtime, signal, getRoot)
-    expect(await concurrent.run(runtime, signal, getRoot)).toBe(original)
-    let other = ""
-    await expect(
-      first.run(runtime, signal, async (active) => {
-        expect(active.root).toBe(original)
-        other = await concurrent.run(runtime, signal, getRoot)
-        expect(original).not.toBe(other)
-        throw Error("failed job")
-      })
-    ).rejects.toThrow("failed job")
-    await expect(readdir(original)).rejects.toMatchObject({ code: "ENOENT" })
-    expect(await concurrent.run(runtime, signal, getRoot)).toBe(other)
-    await cache.dispose()
-    await expect(readdir(other)).rejects.toMatchObject({ code: "ENOENT" })
+    const file = await new TurnSnapshots(cache).run(runtime, signal, async s => s.python)
+    await chmod(file, 0o600)
+    await writeFile(file, "bad")
+    const errors = await Promise.allSettled([run(), run()])
+    expect(errors.map(e => e.status)).toEqual(["rejected", "rejected"])
+    expect(action).not.toHaveBeenCalled()
+    await run()
+    expect(action).toHaveBeenCalledOnce()
   } finally {
-    await first.dispose()
-    await concurrent.dispose()
     await cache.dispose()
   }
 }, 30000)

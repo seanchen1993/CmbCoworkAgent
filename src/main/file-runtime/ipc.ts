@@ -341,7 +341,7 @@ export async function executeTask(
     if (turn) {
       await turn.loadInputSkills?.()
       check()
-      turn.direct.progress("校验内置环境")
+      turn.direct.progress("校验运行库签名")
       if (turn.source !== "desktop")
         return await runDirect(root, turn.direct, inputs, signal, check, deliver)
       const pending: { name: string; item: Material }[] = []

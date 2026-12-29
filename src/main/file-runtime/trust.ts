@@ -2,9 +2,10 @@ import { createHash } from "node:crypto"
 import { chmod, lstat, mkdir, mkdtemp, open, realpath, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
-import { runtimeFailure } from "./failure"
+import { RuntimeFailure, runtimeFailure } from "./failure"
 
 type Catalog = Record<string, string>
+type DirectoryIndex = { names: string[]; stamps: Map<string, string> }
 type Runtime = { generation: string; root: string; python: string; extra?: string }
 const catalogs = new WeakMap<Runtime, { files: Catalog; extra?: Catalog; deferred: boolean }>()
 
@@ -24,7 +25,6 @@ function check(ok: unknown): asserts ok {
 
 // Reuse bounded buffers across the thousands of small files. Copy bytes only:
 // platform copy helpers can propagate ACLs or alternate streams from the source.
-const buffersForBatch = () => Array.from({ length: 12 }, () => Buffer.allocUnsafe(64 * 1024))
 async function chunks(
   path: string,
   buffer: Buffer,
@@ -52,21 +52,39 @@ async function inventory(
   root: string,
   files: Catalog,
   base: boolean,
-  pack: "B" | "C" = base ? "B" : "C"
+  pack: "B" | "C" = base ? "B" : "C",
+  index?: DirectoryIndex
 ) {
   try {
-    return await listFiles(root, files, base)
+    return await listFiles(root, files, base, index)
   } catch (error) {
     throw runtimeFailure("inventory", error, pack)
   }
 }
 
-async function listFiles(root: string, files: Catalog, base: boolean) {
-  check((await lstat(root)).isDirectory())
+async function listFiles(root: string, files: Catalog, base: boolean, index?: DirectoryIndex) {
+  // Reuse the flat file list only when *all* directory identities and change
+  // times are stable. A parent stamp alone cannot detect a nested addition.
+  const stableBefore = BigInt(Date.now() - 1000) * 1_000_000n
+  if (index?.names.length) {
+    let changed = false
+    await parallelFiles([...index.stamps.keys()], async (dir) => {
+      const stamp = await fingerprint(dir, stableBefore, true)
+      if (!stamp || index.stamps.get(dir) !== stamp) changed = true
+    })
+    if (!changed) return index.names
+    index.names = []
+    index.stamps.clear()
+  }
+  if (!index) check((await lstat(root)).isDirectory())
   const names: string[] = []
   const pending = [""]
   async function walk(prefix: string) {
-    const entries = await readdir(join(root, prefix), { withFileTypes: true })
+    // Avoid a trailing separator: lstat must inspect the directory itself,
+    // including on platforms that otherwise follow a final symlink.
+    const dir = join(root, prefix.slice(0, -1))
+    if (index) index.stamps.set(dir, (await fingerprint(dir, stableBefore, true)) ?? "")
+    const entries = await readdir(dir, { withFileTypes: true })
     for (const entry of entries) {
       const name = prefix + entry.name
       if (base && name === "extra") continue
@@ -85,16 +103,20 @@ async function listFiles(root: string, files: Catalog, base: boolean) {
     for (const item of batch) if (item.status === "rejected") throw item.reason
   }
   check(names.length === Object.keys(files).length)
+  if (index) index.names = names
   return names
 }
 
 // No batch barriers: a large DLL should not stall the remaining workers.
 async function parallelFiles(
   names: string[],
-  visit: (name: string, buffer: Buffer) => Promise<void>
+  visit: (name: string, buffer: () => Buffer) => Promise<void>
 ) {
   let next = 0
-  const workers = buffersForBatch().map(async (buffer) => {
+  const workers = Array.from({ length: Math.min(12, names.length) }, async () => {
+    // Metadata-only checks never need a copy/hash buffer.
+    let bytes: Buffer | undefined
+    const buffer = () => (bytes ??= Buffer.allocUnsafe(64 * 1024))
     try {
       while (next < names.length) await visit(names[next++], buffer)
     } catch (error) {
@@ -106,9 +128,9 @@ async function parallelFiles(
   for (const item of results) if (item.status === "rejected") throw item.reason
 }
 
-async function fingerprint(path: string, stableBefore: bigint) {
+async function fingerprint(path: string, stableBefore: bigint, directory = false) {
   const stat = await lstat(path, { bigint: true })
-  check(stat.isFile() && stat.nlink === 1n)
+  check(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)
   // Two writes within a filesystem clock tick can share ctime even when mtime
   // is restored. Hash recent or future-dated files again on the next checkout.
   if (stat.ctimeNs <= 0n || stat.ctimeNs >= stableBefore) return
@@ -123,18 +145,19 @@ export async function verify(
   base = false,
   mode: "full" | "snapshot" = "full",
   stamps?: Map<string, string>,
-  pack: "B" | "C" = base ? "B" : "C"
+  pack: "B" | "C" = base ? "B" : "C",
+  index?: DirectoryIndex
 ) {
-  const names = await inventory(root, files, base, pack)
+  const names = await inventory(root, files, base, pack, index)
   if (mode === "snapshot") return
   const stableBefore = BigInt(Date.now() - 1000) * 1_000_000n
   await parallelFiles(names, async (name, buffer) => {
     const path = join(root, name)
-    const stamp = stamps && await fingerprint(path, stableBefore)
+    const stamp = stamps && (await fingerprint(path, stableBefore))
     if (stamp && stamps?.get(path) === stamp) return
     stamps?.delete(path)
     const hash = createHash("sha256")
-    await chunks(path, buffer, (chunk) => {
+    await chunks(path, buffer(), (chunk) => {
       hash.update(chunk)
     })
     check(hash.digest("hex") === files[name])
@@ -181,7 +204,7 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       try {
         await chunks(
           from,
-          buffer,
+          buffer(),
           (bytes) => {
             signal.throwIfAborted()
             return out.writeFile(bytes)
@@ -220,12 +243,15 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       readSid: windows?.readSid,
       generation: runtime.generation
     })
+    const baseIndex: DirectoryIndex = { names: [], stamps: new Map() }
+    const extraIndex: DirectoryIndex = { names: [], stamps: new Map() }
     const authenticate = async () => {
-      await verify(root, files, false, "full", stamps, "B")
-      if (extra && catalog.extra) await verify(extra, catalog.extra, false, "full", stamps)
+      await verify(root, files, false, "full", stamps, "B", baseIndex)
+      if (extra && catalog.extra)
+        await verify(extra, catalog.extra, false, "full", stamps, "C", extraIndex)
     }
     await authenticate()
-    return { sealed, dispose, authenticate, source: runtime.root }
+    return { sealed, dispose, authenticate }
   } catch (error) {
     await dispose()
     throw error
@@ -234,89 +260,143 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
 
 type Snapshot = Awaited<ReturnType<typeof prepareSnapshot>>
 
-// One idle B and one idle B+C per application. A checkout is exclusive:
-// one job must not evict a tree still in use by another.
+// One read-only tree per tier. Concurrent callers join preparation or the
+// current integrity pass, never another job's execution or writable files.
+class SharedSnapshot {
+  users = 0
+  readonly controller = new AbortController()
+  snapshot?: Snapshot
+  pending?: Promise<Snapshot>
+
+  constructor(readonly runtime: Runtime) {}
+
+  async authenticate() {
+    try {
+      if (this.snapshot) await this.snapshot.authenticate()
+      else {
+        this.snapshot = await prepareSnapshot(this.runtime, this.controller.signal).catch(
+          (error) => {
+            throw runtimeFailure("copy", error)
+          }
+        )
+      }
+      return this.snapshot
+    } finally {
+      this.pending = undefined
+    }
+  }
+
+  async dispose() {
+    this.controller.abort()
+    await this.pending?.catch(() => {})
+    await this.snapshot?.dispose()
+  }
+}
+
 export class RuntimeCache {
-  private idle = new Map<boolean, Snapshot>()
+  private entries = new Map<boolean, SharedSnapshot>()
   private closed = false
-  take(runtime: Runtime) {
+
+  async run<T>(
+    runtime: Runtime,
+    signal: AbortSignal,
+    action: (sealed: Runtime) => Promise<T>,
+    progress?: (step: string) => void
+  ): Promise<T> {
+    signal.throwIfAborted()
+    check(!this.closed && catalogs.has(runtime))
     const key = !!runtime.extra
-    const snapshot = this.idle.get(key)
-    this.idle.delete(key)
-    return snapshot
+    const current = this.entries.get(key)
+    const stale =
+      current &&
+      (current.runtime.generation !== runtime.generation || current.runtime.root !== runtime.root)
+    if (stale) {
+      this.entries.delete(key)
+      // An active tree is retired by its last user. Never remove a running
+      // interpreter, or let an old lease evict the new generation.
+      if (!current.users) {
+        await current.dispose()
+        return this.run(runtime, signal, action, progress)
+      }
+    }
+    const entry = this.entries.get(key) ?? new SharedSnapshot(runtime)
+    this.entries.set(key, entry)
+    entry.users++
+    const retire = () => {
+      if (this.entries.get(key) === entry) this.entries.delete(key)
+    }
+    // Native sandbox tests also run on Node 20, before Promise.withResolvers.
+    let cancel!: () => void
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason)
+    })
+    signal.addEventListener("abort", cancel, { once: true })
+    try {
+      progress?.(
+        entry.pending ? "等待共享环境就绪" : entry.snapshot ? "复用并检查内置环境" : "准备内置环境"
+      )
+      entry.pending ??= entry.authenticate().catch((error) => {
+        retire()
+        throw error
+      })
+      const snapshot = await Promise.race([entry.pending, cancelled])
+      signal.throwIfAborted()
+      check(!this.closed)
+      return await action(snapshot.sealed)
+    } catch (error) {
+      // A clean cancellation leaves the shared tree usable. A host failure
+      // (including failed job cleanup) retires it even if cancellation raced.
+      if (!signal.aborted || error instanceof RuntimeFailure) retire()
+      throw error
+    } finally {
+      signal.removeEventListener("abort", cancel)
+      if (--entry.users === 0) {
+        // Cancel preparation only if no one else is waiting for it.
+        if (entry.pending) retire()
+        if (this.entries.get(key) !== entry) await entry.dispose()
+      }
+    }
   }
-  async release(snapshot: Snapshot) {
-    const key = !!snapshot.sealed.extra
-    if (this.closed || this.idle.has(key)) await snapshot.dispose()
-    else this.idle.set(key, snapshot)
-  }
+
   async dispose() {
     this.closed = true
-    const snapshots = [...this.idle.values()]
-    this.idle.clear()
-    await Promise.all(snapshots.map((s) => s.dispose()))
+    const entries = [...this.entries.values()]
+    this.entries.clear()
+    for (const entry of entries) entry.controller.abort()
+    await Promise.all(entries.filter((e) => !e.users).map((e) => e.dispose()))
   }
 }
 export const runtimeCache = new RuntimeCache()
 
-// Only the read-only interpreter tree is shared.
-// Files, writable scratch, Python processes and sandbox identities are per launch.
+// Unbound callers own a private cache. Disposing a chat must never close
+// the application cache or affect another chat's in-flight job.
 export class TurnSnapshots {
-  constructor(private readonly cache?: RuntimeCache) {}
-  private cached?: Snapshot
+  private readonly cache: RuntimeCache
   private closed = false
   private busy = false
-  async run<T>(runtime: Runtime, signal: AbortSignal, action: (sealed: Runtime) => Promise<T>) {
-    signal.throwIfAborted()
-    const catalog = catalogs.get(runtime)
-    check(catalog && !this.closed && !this.busy)
+
+  constructor(private readonly shared?: RuntimeCache) {
+    this.cache = shared ?? new RuntimeCache()
+  }
+
+  async run<T>(
+    runtime: Runtime,
+    signal: AbortSignal,
+    action: (sealed: Runtime) => Promise<T>,
+    progress?: (step: string) => void
+  ) {
+    check(!this.closed && !this.busy)
     this.busy = true
     try {
-      if (this.cached && !!this.cached.sealed.extra !== !!runtime.extra) await this.release()
-      this.cached ??= this.cache?.take(runtime)
-      if (
-        this.cached?.sealed.generation !== runtime.generation ||
-        this.cached.source !== runtime.root
-      ) {
-        await this.drop()
-        this.cached = await prepareSnapshot(runtime, signal).catch((error) => {
-          if (signal.aborted) throw error
-          throw runtimeFailure("copy", error)
-        })
-      } else {
-        await this.cached.authenticate()
-      }
-      signal.throwIfAborted()
-      check(!this.closed)
-      return await action(this.cached.sealed)
-    } catch (error) {
-      await this.drop()
-      throw error
+      return await this.cache.run(runtime, signal, action, progress)
     } finally {
-      // Other turns may run while the model is thinking. Return the exclusive
-      // lease after each launch, not after the last model response.
-      try {
-        if (this.closed) await this.drop()
-        else if (this.cache) await this.release()
-      } finally {
-        this.busy = false
-      }
+      this.busy = false
     }
   }
-  private async drop() {
-    const old = this.cached
-    this.cached = undefined
-    await old?.dispose()
-  }
-  private async release() {
-    const old = this.cached
-    this.cached = undefined
-    if (old && this.cache) await this.cache.release(old)
-    else await old?.dispose()
-  }
+
   async dispose() {
     this.closed = true
-    if (!this.busy) await this.release()
+    if (!this.shared) await this.cache.dispose()
   }
 }
 

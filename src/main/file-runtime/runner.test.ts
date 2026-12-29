@@ -239,6 +239,37 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
           await turn.dispose()
         }
         expect(jobs.size).toBe(2)
+        // Even knowing a live sibling's exact path must not grant access.
+        // The host waits for a marker from inside the first LPAC profile.
+        const controller = new AbortController()
+        const held = runFileProgram(runtime, {
+          ...request, outputs: [], source: "import time\nreport('ready')\ntime.sleep(18)"
+        }, controller.signal, new TurnSnapshots(cache)).catch(programErrorCode)
+        try {
+          const parent = resolve(python, "../..")
+          let sibling: string | undefined
+          await vi.waitFor(async () => {
+            const job = (await fsp.readdir(parent)).find(n => n.startsWith("job-"))
+            expect(job).toBeDefined()
+            expect(await fsp.readFile(resolve(parent, job!, "report"), "utf8")).toBe('"ready"')
+            sibling = resolve(parent, job!, "in0.txt")
+          }, { timeout: 12000 })
+          const other = await runFileProgram(runtime, {
+            ...request, outputs: [], source: [
+              "from pathlib import Path",
+              `try: Path(${JSON.stringify(sibling)}).read_bytes()`,
+              "except PermissionError: report('isolated')",
+              "else: raise AssertionError('another job is readable')"
+            ].join("\n")
+          }, signal, new TurnSnapshots(cache))
+          expect(other.report).toBe("isolated")
+          expect(await fsp.readFile(sibling!, "utf8")).toBe("hello")
+        } finally {
+          controller.abort()
+          expect(await held).toBe("cancelled")
+        }
+        expect(await new TurnSnapshots(cache).run(runtime, signal, async copy => copy.python)).toBe(python)
+        expect(await stamp()).toBe(before)
       } finally {
         await first.dispose()
         await next.dispose()

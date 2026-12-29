@@ -197,8 +197,8 @@ export async function resolveRuntime(
 }
 
 // Only successful ABI probes may be shared across manual file tasks. The signed generation is checked at every model
-// boundary. Execution always uses an exclusively leased snapshot, verified against
-// the catalog before starting Python, including after a cache hit.
+// boundary. Concurrent launches share a verified, read-only snapshot and
+// keep their sandbox identities, input and output directories separate.
 export function createRuntimeDiscovery(
   root: string,
   signal: AbortSignal,

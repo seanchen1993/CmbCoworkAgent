@@ -71,7 +71,8 @@ export async function runDirect(
       () => {
         check()
         run.progress(outputs.length ? "处理并检查输出文件" : "处理文件")
-      }
+      },
+      run.progress
     )
   } catch (error) {
     check()
