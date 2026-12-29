@@ -802,6 +802,7 @@ export interface ThreadState {
   subagentInternalLogs: SubagentInternalLogEntry[]
   toolCallStates: Record<string, ToolCallState>
   liveToolPhases?: LiveToolPhases
+  childToolPhases?: ReadonlyMap<string, LiveToolPhases>
   pendingApprovals: HITLRequest[]
   pendingApproval: HITLRequest | null
   approvalQueue: HITLRequest[]
@@ -3340,8 +3341,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     (threadId: string, data: StreamData, options: StreamUpdateOptions = {}) => {
       if (isThreadRetired(threadId)) return
       const previousStreamData = streamDataRef.current[threadId]
-      if (!data.isLoading && threadStatesRef.current[threadId]?.liveToolPhases) {
-        updateThreadState(threadId, () => ({ liveToolPhases: undefined }))
+      const live = threadStatesRef.current[threadId]
+      if (!data.isLoading && (live?.liveToolPhases || live?.childToolPhases)) {
+        updateThreadState(threadId, () => ({ liveToolPhases: undefined, childToolPhases: undefined }))
       }
       const wasLoading = previousStreamData?.isLoading === true
       const accumulator = getOrCreateLiveStreamAccumulator(threadId)
@@ -4614,6 +4616,17 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
           break
         }
+        case "child_tool_phase": {
+          const { invocation, toolPhase, subagentId } = data
+          if (invocation && toolPhase && subagentId) {
+            updateThreadState(threadId, state => {
+              const childToolPhases = new Map(state.childToolPhases)
+              childToolPhases.set(subagentId, recordToolPhase(childToolPhases.get(subagentId), invocation, toolPhase))
+              return { childToolPhases }
+            })
+          }
+          break
+        }
         case "tool_phase": {
           const { invocation, toolPhase } = data
           if (invocation && toolPhase) {
@@ -4624,8 +4637,8 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           break
         }
         case "stream_retry_reset": {
-          if (threadStatesRef.current[threadId]?.liveToolPhases) {
-            updateThreadState(threadId, () => ({ liveToolPhases: undefined }))
+          if (threadStatesRef.current[threadId]?.liveToolPhases || threadStatesRef.current[threadId]?.childToolPhases) {
+            updateThreadState(threadId, () => ({ liveToolPhases: undefined, childToolPhases: undefined }))
           }
           const accumulator = getOrCreateLiveStreamAccumulator(threadId)
           const tail = Array.isArray(data.messages) ? data.messages : []
@@ -4769,6 +4782,10 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
               status: (subagent.status || "running") as Subagent["status"]
             }))
             updateThreadState(threadId, (prev) => ({
+              ...(prev.childToolPhases && {
+                childToolPhases: new Map([...prev.childToolPhases].filter(([id]) =>
+                  incomingSubagents.some(child => child.id === id && child.status === "running")))
+              }),
               ...(data.startedTask && {
                 toolCallStates: {
                   ...prev.toolCallStates,

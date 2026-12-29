@@ -1069,12 +1069,12 @@ const api = {
     },
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: import("../types").IPCStreamEvent) => void
+      callback: (event: import("../types").WorkerFocusEvent) => void
     ): (() => void) => {
       const channel = `agent:coordinator-worker-stream:${threadId}`
       const handler = (
         _: unknown,
-        data: import("../types").IPCStreamEvent
+        data: import("../types").WorkerFocusEvent
       ): void => {
         callback(data)
       }

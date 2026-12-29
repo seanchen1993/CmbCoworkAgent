@@ -1287,7 +1287,7 @@ interface CustomAPI {
     hasCoordinatorWorkerNotifications: (threadId: string) => Promise<boolean>
     onCoordinatorWorkerStream: (
       threadId: string,
-      callback: (event: import("../types").IPCStreamEvent) => void
+      callback: (event: import("../types").WorkerFocusEvent) => void
     ) => () => void
     onCoordinatorWorkerHook: (threadId: string, callback: (envelope: unknown) => void) => () => void
     setCoordinatorWorkerStreamFocus: (

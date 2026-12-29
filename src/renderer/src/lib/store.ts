@@ -1305,6 +1305,7 @@ interface AppState {
 
   // Split view for inspecting a single coordinator worker stream.
   workerFocusView: WorkerFocusView | null
+  workerToolPhases?: import("../../../types").WorkerToolPhaseEvent
   workerFocusMessagesThreadId: string | null
   workerFocusMessages: Message[]
   workerFocusMessagesContentVersion: number
@@ -1552,6 +1553,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   rightPanelWorkRequest: null,
   workerFocusView: null,
   workerFocusMessagesThreadId: null,
+  workerToolPhases: undefined,
   workerFocusMessages: [],
   workerFocusMessagesContentVersion: 0,
   subagentFocusView: null,
@@ -1775,6 +1777,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             mainView: "thread" as const,
             workerFocusView: null,
             workerFocusMessagesThreadId: null,
+            workerToolPhases: undefined,
             workerFocusMessages: [],
             subagentFocusView: null,
             workflowAgentFocusView: null,
@@ -1810,6 +1813,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             mainView: "thread" as const,
             workerFocusView: null,
             workerFocusMessagesThreadId: null,
+            workerToolPhases: undefined,
             workerFocusMessages: [],
             subagentFocusView: null,
             workflowAgentFocusView: null,
@@ -1849,6 +1853,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       mainView: "thread",
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       subagentFocusView: null,
       workflowAgentFocusView: null,
@@ -1943,6 +1948,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? {
               workerFocusView: null,
               workerFocusMessagesThreadId: null,
+              workerToolPhases: undefined,
               workerFocusMessages: []
             }
           : {}),
@@ -2127,6 +2133,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       workerFocusView: view,
       workerFocusMessagesThreadId: view.workerThreadId,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workerFocusMessagesContentVersion: 0,
       subagentFocusView: null,
@@ -2139,6 +2146,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workerFocusMessagesContentVersion: 0
     })
@@ -2149,6 +2157,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       subagentFocusView: view,
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workflowAgentFocusView: null,
       workflowInspectorTabs: null
@@ -2198,6 +2207,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...(sameAgent ? {} : { workflowAgentFocusSnapshot: undefined }),
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null
       }
@@ -2221,6 +2231,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         workflowAgentFocusSnapshot: undefined,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null
       }
@@ -2957,6 +2968,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3012,6 +3024,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3045,6 +3058,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         previousThreadId: prev,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3085,6 +3099,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         previousThreadId: prev,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3164,6 +3179,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         customizeInitialSection: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3183,6 +3199,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         customizeInitialSection: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3202,6 +3219,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3233,6 +3251,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3254,6 +3273,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3275,6 +3295,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3296,6 +3317,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3317,6 +3339,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,

@@ -606,6 +606,7 @@ export function registerWorkflowHandlers(
         interested
       }: { threadId: string; runId: string; agentIndex: number; interested: boolean }
     ): boolean => {
+      if (interested && !canReadThreadHistory(event, threadId)) return false
       // Pass the calling webContents so interest is keyed per-window and self-purges on
       // that window's reload / crash / close (robust to a hard reload that skips the
       // renderer's unmount cleanup).

@@ -292,8 +292,14 @@ export function SubagentStreamPanel({
     [focusedSubagentId, focusedThreadId]
   )
   const workspacePath = useThreadStateSelector(focusedParentThreadId, state => state.workspacePath)
-  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
-    compact, messages: reconciledMessages, threadId: focusedThreadId, scope: focusedSubagentKey, workspacePath, isRunning, isTailWindow,
+  const phases = useThreadStateSelector(focusedParentThreadId, state =>
+    focusedSubagentId ? state.childToolPhases?.get(focusedSubagentId) : undefined)
+  const liveBatch = useMemo(() => phases && !awaitingSummary ? {
+    parentId: phases.parentId,
+    slots: Array.from(phases.slots, ([slot, entry]) => ({ slot, callId: entry.id, phase: entry.phase }))
+  } : undefined, [phases, awaitingSummary])
+  const { compactProjection, compactBubbles, visibleIndexes, visibleMessageLayout, toolCallStates, toolResults } = useAgentStreamPresentation({
+    liveBatch, compact, messages: reconciledMessages, threadId: focusedThreadId, scope: focusedSubagentKey, workspacePath, isRunning, isTailWindow,
     isCompleted: effectiveStatus === "completed",
     transcriptFilePreview: "tool", useRecordedDuration: hiddenMessageCount === 0, nextMessageRole: fullMessages[messageWindow.end]?.role,
     toolResultMessages: resultWindow === messageWindow ? undefined : resultMessages
@@ -648,6 +654,7 @@ export function SubagentStreamPanel({
                       isRunning && messageWindow.end >= fullMessages.length && isLastMessage
                     }
                     showAssistantMeta={showAssistantMetaByIndex[index] ?? true}
+                    toolCallStates={toolCallStates}
                     toolResults={toolResults}
                     threadId={subagentFocusView.threadId}
                     isLoading={isRunning}

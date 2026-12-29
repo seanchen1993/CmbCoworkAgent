@@ -618,6 +618,7 @@ export function ToolCallRenderer({
       }
 
       case "execute": {
+        if (status === "result_unloaded") return null
         // When expanded, output is shown in CommandDisplay - just show status
         // When collapsed, show the output preview
         // Uses the outer `executeOutput` so we only pay safeStringify once

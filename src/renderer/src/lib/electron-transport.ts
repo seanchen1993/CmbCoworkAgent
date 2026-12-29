@@ -1,4 +1,5 @@
-import type { ToolInvocation } from "../../../shared/tool-phase"
+import { agentToolStatus } from "../../../shared/command-result"
+import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
 import type { UseStreamTransport } from "@langchain/langgraph-sdk/react"
 import type { ToolCall, ToolCallChunk } from "@langchain/core/messages"
 import type { StreamPayload, StreamEvent, IPCEvent, IPCStreamEvent } from "../../../types"
@@ -770,6 +771,10 @@ export class ElectronIPCTransport implements UseStreamTransport {
   // Keep only the currently streaming assistant turn for each subagent. The raw
   // text is retained until a tool/completion boundary, while queued live events
   // carry a bounded projection. Completion messages remain lossless.
+  // The first receipt seals activeSubagentAssistants. Its siblings still need
+  // the same transcript row until the next assistant or terminal task result.
+  private childPhaseRows = new Map<string, { source: string; row: string }>()
+  private earlyChildPhases = new Map<string, Map<number, { call: ToolInvocation; phase: ToolPhase }>>()
   private activeSubagentAssistants = new Map<string, ActiveSubagentAssistant>()
   private subagentTerminalAssistantCandidates = new Map<
     string,
@@ -903,6 +908,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
     this.subagentTranscriptToolCallsByMessage.clear()
     this.subagentLogSequence = 0
     this.activeSubagentAssistants.clear()
+    this.childPhaseRows.clear()
+    this.earlyChildPhases.clear()
     this.subagentTerminalAssistantCandidates.clear()
     this.quietCoordinatorToolCallIds.clear()
     this.emittedMessageIds.clear()
@@ -2111,6 +2118,24 @@ export class ElectronIPCTransport implements UseStreamTransport {
           }
           break
         }
+        if (data?.type === "child_tool_phase") {
+          const owner = data.owner
+          const call = data.invocation as ToolInvocation | undefined
+          if (typeof owner !== "string" || !call?.callId || !call.parentId) break
+          const execution = this.currentSubagentExecutionId(owner)
+          // A reused raw task id is insufficient proof of which dispatch emitted this event.
+          if ((this.subagentExecutionIdsByToolCallId.get(owner)?.length ?? 0) > 1 ||
+              (execution && !this.runningSubagentIds.has(execution))) break
+          const bound = execution && this.childPhaseRows.get(execution)
+          if (execution && bound && bound.source === call.parentId) {
+            events.push(this.childPhaseEvent(execution, bound.row, call, data.toolPhase as ToolPhase))
+          } else if (call.slot < 128 && (this.earlyChildPhases.has(owner) || this.earlyChildPhases.size < 64)) {
+            const pending = this.earlyChildPhases.get(owner) ?? new Map()
+            pending.set(call.slot, { call, phase: data.toolPhase as ToolPhase })
+            this.earlyChildPhases.set(owner, pending)
+          }
+          break
+        }
         if (data?.type === "subagent_started" && typeof data.owner === "string") {
           const pending = this.currentSubagentByToolCallId.get(data.owner)
           if (!pending || typeof pending === "string") break
@@ -2147,6 +2172,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
             this.subagentToolOwnerIds.get(call.id)?.delete(owner)
             this.accumulatedToolCalls.delete(this.getAccumulatedToolCallKey(call.id, message.id))
           }
+          this.childPhaseRows.delete(owner)
+          this.earlyChildPhases.delete(data.owner)
           this.sealSubagentAssistant(owner)
           this.subagentTerminalAssistantCandidates.delete(owner)
           const sa = this.activeSubagents.get(owner)
@@ -2272,6 +2299,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
           break
         }
         if (data?.type === "stream_retry_reset") {
+          this.childPhaseRows.clear()
+          this.earlyChildPhases.clear()
           this.mainToolByNamespace.clear()
           const requestedDiscardedMessageIds = Array.isArray(data.discardedMessageIds)
             ? data.discardedMessageIds.filter((id): id is string => typeof id === "string")
@@ -3821,6 +3850,23 @@ export class ElectronIPCTransport implements UseStreamTransport {
             this.sealSubagentAssistant(assistantOwnerKey)
           }
           const assistantState = this.getOrCreateSubagentAssistant(assistantOwnerKey, providerMessageId, row)
+          if (subagentToolCallId && providerMessageId && ownerHint &&
+              this.currentSubagentExecutionId(ownerHint) === subagentToolCallId &&
+              this.subagentExecutionIdsByToolCallId.get(ownerHint)?.length === 1) {
+            const rowId = assistantState.transcriptMessageId
+            if (this.childPhaseRows.get(subagentToolCallId)?.row !== rowId) {
+              this.childPhaseRows.set(subagentToolCallId, { source: providerMessageId, row: rowId })
+            }
+            const pending = this.earlyChildPhases.get(ownerHint)
+            if (pending) {
+              for (const [slot, { call, phase }] of pending) {
+                if (call.parentId !== providerMessageId) continue
+                events.push(this.childPhaseEvent(subagentToolCallId, rowId, call, phase))
+                pending.delete(slot)
+              }
+              if (!pending.size) this.earlyChildPhases.delete(ownerHint)
+            }
+          }
           events.push(
             ...this.processSubagentToolCalls(
               subagentToolCallId,
@@ -4391,6 +4437,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
           if (subagentToolCallId) {
             events.push(...this.createSubagentAssistantLosslessEvents(subagentToolCallId))
             const isError = this.isToolMessageError(kwargs)
+            const status = agentToolStatus(kwargs.name, kwargs.status, kwargs.additional_kwargs)
             events.push({
               event: "custom",
               data: {
@@ -4409,7 +4456,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
                   content: fullResultContent,
                   tool_call_id: kwargs.tool_call_id,
                   name: kwargs.name,
-                  ...(kwargs.status && { status: kwargs.status }),
+                  ...(status && { status }),
                   ...(isError && { is_error: true }),
                   created_at: new Date()
                 }
@@ -6319,6 +6366,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       "provider_source_id" | "provider_occurrence" | "worker_provider_identity"
     >
   ): Message {
+    const status = agentToolStatus(kwargs.name, kwargs.status, kwargs.additional_kwargs)
     const isError = readWorkerToolResultError(
       kwargs.status,
       kwargs.is_error,
@@ -6331,7 +6379,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
       ...providerTuple,
       tool_call_id: kwargs.tool_call_id,
       ...(kwargs.name && { name: kwargs.name }),
-      ...(kwargs.status && { status: kwargs.status }),
+      ...(status && { status }),
       ...(isError !== undefined && { is_error: isError }),
       created_at: new Date()
     }
@@ -8796,6 +8844,14 @@ export class ElectronIPCTransport implements UseStreamTransport {
     return events
   }
 
+  private childPhaseEvent(
+    subagentId: string, parentId: string, { slot, callId }: ToolInvocation, toolPhase: ToolPhase
+  ): StreamEvent {
+    return { event: "custom", data: {
+      type: "child_tool_phase", subagentId, invocation: { parentId, slot, callId }, toolPhase
+    } }
+  }
+
   private sealSubagentAssistant(ownerKey: string): void {
     this.cancelSubagentAssistantSnapshotTimer(ownerKey)
     const active = this.activeSubagentAssistants.get(ownerKey)
@@ -8805,6 +8861,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
   }
 
   private clearActiveSubagentAssistantState(): void {
+    this.childPhaseRows.clear()
+    this.earlyChildPhases.clear()
     for (const timer of this.subagentAssistantSnapshotTimers.values()) clearTimeout(timer)
     this.subagentAssistantSnapshotTimers.clear()
     this.activeSubagentAssistants.clear()
@@ -8983,6 +9041,8 @@ export class ElectronIPCTransport implements UseStreamTransport {
       events.push(...this.createSubagentAssistantLosslessEvents(input.toolCallId))
     }
     if (finalTranscriptEvent) events.push(finalTranscriptEvent)
+    this.childPhaseRows.delete(input.toolCallId)
+    this.earlyChildPhases.delete(subagent?.toolCallId ?? input.toolCallId)
     this.sealSubagentAssistant(input.toolCallId)
     this.subagentTerminalAssistantCandidates.delete(input.toolCallId)
 
