@@ -38,8 +38,11 @@ function verifyApplication(file, digest, sandbox) {
   let hasKey = false,
     hasDigest = false,
     hasSandbox = !sandbox
-  for (const name of asar.listPackage(file)) {
-    const entry = name.replaceAll("\\", "/").replace(/^\//, "")
+  // A negative-only platform matcher can silently include the entire checkout.
+  const entries = asar.listPackage(file).map(name => name.replaceAll("\\", "/").replace(/^\//, ""))
+  const unexpected = entries.find(name => !/^(?:package\.json$|(?:out|node_modules)(?:\/|$))/.test(name))
+  if (unexpected) throw new Error(`Unexpected app.asar entry: ${unexpected}`)
+  for (const entry of entries) {
     if (!entry.startsWith("out/main/") || !entry.endsWith(".js")) continue
     const bytes = asar.extractFile(file, path.normalize(entry))
     hasKey ||= bytes.includes(key)

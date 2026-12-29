@@ -95,14 +95,10 @@
     "dev:mock-task-cards": "node -e \"const { spawnSync } = require('child_process'); process.env.CMB_TASK_CARDS_MOCK = '1'; const result = spawnSync('electron-vite', ['dev'], { stdio: 'inherit', shell: true, env: process.env }); process.exit(result.status ?? 1)\"",
     "build:design-canvas": "npm --prefix apps/design-canvas run build",
     "build": "npm run test:dashboard-es && npm run build:design-canvas && electron-vite build",
-    "clean:win-code-exe": "node -e \"require('fs').rmSync('resources/bin/win32/codex.exe', { force: true })\"",
-    "predist": "npm run clean:win-code-exe",
-    "predist:win": "npm run clean:win-code-exe",
     "prepare:task-commit-git": "node scripts/prepare-task-commit-git.mjs",
     "bundle:file-runtime": "node scripts/file-runtime.cjs --bundle",
     "sign:file-runtime": "node scripts/file-runtime.cjs --sign",
     "prepare:file-runtime": "node scripts/file-runtime.cjs",
-    "predist:mac": "npm run clean:win-code-exe",
     "dist": "npm run bundle:file-runtime && npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
     "dist:win": "npm run bundle:file-runtime -- win32-x64 && npm run build && electron-builder --win",
     "dist:win:local": "npm run bundle:file-runtime -- win32-x64 && node scripts/build-win-local.mjs",
@@ -135,7 +131,11 @@
       "out/",
       "!out/design-canvas/**",
       "node_modules/",
-      "package.json"
+      "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
+      "!node_modules/**/*.d.{ts,cts,mts}",
+      "!node_modules/cytoscape-fcose/demo/**",
+      "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
+      "!node_modules/node-pty/third_party/conpty/**"
     ],
     "asarUnpack": [
       "out/main/pty-host.js",
@@ -146,6 +146,8 @@
       "node_modules/@img/**"
     ],
     "mac": {
+      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(darwin-${arch})/**"],
+      "extraResources": [{ "from": "resources/bin/darwin", "to": "bin/darwin" }],
       "minimumSystemVersion": "12.0",
       "signIgnore": ["/Contents/Resources/file-runtime/"],
       "artifactName": "${productName}-${version}-macos-${arch}.${ext}",
@@ -165,6 +167,10 @@
       ]
     },
     "win": {
+      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(win32-${arch})/**"],
+      "extraResources": [
+        { "from": "resources/bin/win32", "to": "bin/win32", "filter": ["**/*", "!codex.exe*"] }
+      ],
       "target": "nsis",
       "icon": "build/icon.ico"
     },
@@ -185,6 +191,8 @@
       ]
     },
     "linux": {
+      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(linux-${arch})/**"],
+      "extraResources": [{ "from": "resources/bin/linux", "to": "bin/linux" }],
       "icon": "build/icon.png",
       "executableArgs": ["--no-sandbox"],
       "target": [
@@ -207,10 +215,6 @@
         "to": "licenses/Material-Icon-Theme.txt"
       },
       { "from": "resources/licenses/ripgrep", "to": "licenses/ripgrep" },
-      {
-        "from": "resources/bin",
-        "to": "bin"
-      },
       {
         "from": "pets",
         "to": "pets"

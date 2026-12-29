@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import { test } from "node:test"
 import { createHash } from "node:crypto"
+import { gzipSync } from "node:zlib"
 import {
   mkdtempSync,
   mkdirSync,
@@ -132,10 +133,35 @@ test("keeps the Linux binary and adds the compatibility flag to the launcher", a
 
 test("routes a Windows target to the task-commit Git installer", async (t) => {
   const f = fixture(t, "win32")
+  const source = join(f.root, "project")
+  f.context.packager.projectDir = source
+  const original = f.put(join(source, "resources/bin/win32/codex.exe"), "local")
+  f.put(original + ".gz", gzipSync("packaged"))
+  f.put(join(f.root, "resources/bin/win32/rg.exe"))
   f.context.arch = -1
   await assert.rejects(afterPack(f.context), /No MinGit package/)
+  const packaged = join(f.root, "resources/bin/win32/codex.exe")
+  assert.equal(readFileSync(packaged, "utf8"), "packaged")
+  assert.equal(existsSync(packaged + ".gz"), false)
+  assert.equal(readFileSync(original, "utf8"), "local")
+  assert.ok(existsSync(original + ".gz"))
   assert.equal(existsSync(join(f.root, "CMBDevClaw")), false)
   f.checkMode(f.rg, 0o644)
+})
+
+test("aborts a Windows build on a corrupt sandbox archive", async (t) => {
+  const f = fixture(t, "win32")
+  f.put(join(f.root, "resources/bin/win32/codex.exe.gz"), "bad gzip")
+  await assert.rejects(afterPack(f.context), { code: "Z_DATA_ERROR" })
+  assert.equal(existsSync(join(f.root, "resources/bin/win32/codex.exe")), false)
+})
+
+test("does not overwrite a pre-existing sandbox binary in the output", async (t) => {
+  const f = fixture(t, "win32")
+  const existing = f.put(join(f.root, "resources/bin/win32/codex.exe"), "existing")
+  f.put(existing + ".gz", gzipSync("new"))
+  await assert.rejects(afterPack(f.context), { code: "EEXIST" })
+  assert.equal(readFileSync(existing, "utf8"), "existing")
 })
 
 for (const target of ["darwin", "win32", "linux"]) {

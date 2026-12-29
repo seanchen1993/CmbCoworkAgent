@@ -14,7 +14,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync
 } from "node:fs"
@@ -126,7 +125,8 @@ function verifyPackage(load, unpacked) {
   verifyX64(join(sharp, "libvips-42.dll"))
   verifyX64(join(resources, "task-commit-git", "cmd", "git.exe"))
   verifyX64(join(resources, "bin", "win32", "rg.exe"))
-  assert(statSync(join(resources, "bin", "win32", "codex.exe.gz")).size > 0)
+  verifyX64(join(resources, "bin", "win32", "codex.exe"))
+  assert(!existsSync(join(resources, "bin", "win32", "codex.exe.gz")))
   load("./scripts/design-canvas-manifest.cjs").verifyDesignCanvasResources(resources)
   canvasPackage.assertCanvasPluginWorkerUnpacked(resources)
 

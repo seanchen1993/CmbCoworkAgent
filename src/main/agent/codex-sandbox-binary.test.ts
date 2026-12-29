@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { gzipSync } from "node:zlib"
 import { afterEach, describe, expect, it } from "vitest"
-import { ensureCodexExe } from "./codex-sandbox-binary"
+import { ensureCodexExe, resolveCodexExe } from "./codex-sandbox-binary"
 
 const folders: string[] = []
 async function fixture() {
@@ -22,6 +22,24 @@ afterEach(async () => {
   }
 })
 describe("sandbox binary preparation", () => {
+  it("uses the packaged executable without an archive or any extraction", async () => {
+    const f = await fixture()
+    await writeFile(f.executable, "packaged")
+    expect(await resolveCodexExe(f.executable, true)).toBe(f.executable)
+    expect(await readFile(f.executable, "utf8")).toBe("packaged")
+    expect(await readdir(f.directory)).toEqual(["codex.exe"])
+  })
+  it("keeps the installed path when missing and only allows PATH fallback in development", async () => {
+    const f = await fixture()
+    expect(await resolveCodexExe(f.executable, true)).toBe(f.executable)
+    expect(await resolveCodexExe(f.executable, false)).toBeUndefined()
+  })
+  it("supports older gzip-only installs after an ASAR update", async () => {
+    const f = await fixture()
+    await writeFile(f.executable + ".gz", gzipSync("legacy"))
+    expect(await resolveCodexExe(f.executable, true)).toBe(f.executable)
+    expect(await readFile(f.executable, "utf8")).toBe("legacy")
+  })
   it("deduplicates concurrent cold starts and installs complete bytes", async () => {
     const f = await fixture()
     await writeFile(`${f.executable}.gz`, gzipSync("fixture-binary"))
