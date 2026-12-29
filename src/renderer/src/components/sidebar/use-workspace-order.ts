@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { flushSync } from "react-dom"
+import { WORKSPACE_SORT_KEY, readWorkspaceSort } from "./workspace-sort"
 import {
   WORKSPACE_ORDER_KEY,
   commitWorkspaceOrder,
@@ -22,17 +23,24 @@ interface Inputs {
 
 function subscribe(reload: () => void) {
   function onStorage(event: StorageEvent) {
-    if (event.key === null || event.key === WORKSPACE_ORDER_KEY) reload()
+    if (event.key === null || event.key === WORKSPACE_ORDER_KEY || event.key === WORKSPACE_SORT_KEY)
+      reload()
   }
   window.addEventListener("storage", onStorage)
   window.addEventListener(WORKSPACE_ORDER_KEY, reload)
+  window.addEventListener(WORKSPACE_SORT_KEY, reload)
   return () => {
     window.removeEventListener("storage", onStorage)
     window.removeEventListener(WORKSPACE_ORDER_KEY, reload)
+    window.removeEventListener(WORKSPACE_SORT_KEY, reload)
   }
 }
 
 const emptyOrder = () => null
+
+export function useWorkspaceSort() {
+  return useSyncExternalStore(subscribe, readWorkspaceSort)
+}
 
 export function useWorkspaceOrder({ keys, pinned, pinsRaw, enabled, context }: Inputs) {
   const raw = useSyncExternalStore(subscribe, enabled ? readWorkspaceOrder : emptyOrder)

@@ -5,7 +5,9 @@ import type { Thread } from "@/types"
 import { isSidebarChat } from "../../../../shared/chat-sidebar"
 import { sidebarGuard } from "@/lib/chat-sidebar-directory"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { ThreadListItem } from "./ThreadSidebar"
+import { ThreadListItem, ThreadProjectHeader } from "./ThreadSidebar"
+import { SectionHeading } from "./SectionHeading"
+import * as sections from "./sidebar-sections"
 
 const localWork = {
   botId: "bot", botHostId: "local", botWorkId: "work", botAudienceKey: "desktop"
@@ -51,6 +53,46 @@ function markup(options: Partial<Parameters<typeof ThreadListItem>[0]> = {}) {
     onCancelEditing: vi.fn(), onEditingTitleChange: vi.fn(), ...options
   })))
 }
+
+describe("workspace activity", () => {
+  it.each([
+    [true, true, 1],
+    [true, false, 0],
+    [false, true, 0],
+    [false, false, 0]
+  ] as const)("collapsed=%s running=%s shows %d spinner", (isCollapsed, hasRunningThread, count) => {
+    const html = renderToStaticMarkup(h(TooltipProvider, null, h(ThreadProjectHeader, {
+      projectKey: "a", name: "Alpha", defaultName: "Alpha", path: "/a", session: "session",
+      workspaceProject: null, guideEligible: false, hasCustomName: false, threadCount: 3,
+      isManagedInbox: false, isPinned: true, isCollapsed, isHovered: false, hasSelectedThread: false,
+      hasContextReminderThread: false, hasRunningThread, isUnread: true, onProjectEdit: vi.fn(),
+      setHoveredProjectKey: vi.fn(), toggleProject: vi.fn(), toggleProjectPin: vi.fn(),
+      renameProject: vi.fn(), createProjectThread: vi.fn(), openProjectDeleteDialog: vi.fn()
+    })))
+    expect(html.match(/motion-safe:animate-spin/g) ?? []).toHaveLength(count)
+    expect(html.includes('aria-description="有会话正在运行"')).toBe(Boolean(count))
+    expect(html).toContain("bg-status-info")
+    expect(html).toContain(`aria-expanded="${!isCollapsed}"`)
+    expect(html).not.toContain("data-workspace-handle")
+  })
+
+  it("only summarizes activity on the folded section and retains the pending dot", () => {
+    const folded = new Set<string>(["workspaces"])
+    const mock = vi.spyOn(sections, "useCollapsedSections").mockReturnValue(folded)
+    try {
+      const render = (running: boolean) => renderToStaticMarkup(
+        h(SectionHeading, { section: "workspaces", pending: true, running })
+      )
+      expect(render(true)).toContain("有待处理的会话")
+      expect(render(true)).toContain("motion-safe:animate-spin")
+      expect(render(false)).not.toContain("motion-safe:animate-spin")
+      folded.clear()
+      expect(render(true)).not.toContain("motion-safe:animate-spin")
+    } finally {
+      mock.mockRestore()
+    }
+  })
+})
 
 describe("shared row action presentation", () => {
   it("keeps ordinary and project fallback hover icons, without focusable row or compact dropdown", () => {
