@@ -19,6 +19,7 @@ import {
   countUnresolvedWorkflowWorktreesAsync,
   clearAllAgentToolStreams,
   createWorkflowRunStore,
+  createWorkflowRecoveryWorkspaceProbe,
   findUndeliveredTerminalRun,
   findUndeliveredTerminalRunAsync,
   getLegacyWorkflowRunsDir,
@@ -215,6 +216,17 @@ describe("workflow run storage location", () => {
     writeRun(managed, threadId, "wf_def456")
 
     expect(getWorkflowRunsDir(workspace, threadId)).toBe(managed)
+  })
+
+  test("strict pending checks propagate unreadable workflow history and recover after removal", async () => {
+    const threadId = "thread-broken-index"
+    const dir = getManagedWorkflowRunsDir(workspace, threadId)
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, "wf_corrupt123.json")
+    writeFileSync(file, "{not-json", "utf8")
+    await expect(findUndeliveredTerminalRunAsync(workspace, threadId, undefined, true)).rejects.toThrow("读取不完整")
+    rmSync(file)
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId, undefined, true)).toBeNull()
   })
 
   test("a corrupt managed duplicate falls back to the valid legacy run", async () => {
@@ -972,6 +984,30 @@ describe("workflow run storage location", () => {
       mutableFs.readFileSync = originalRead
       syncBuiltinESMExports()
     }
+  })
+
+  test.each(["managed", "legacy"] as const)("recovery checks %s workspace storage once per pass and live lookups observe later files", async location => {
+    const probe = createWorkflowRecoveryWorkspaceProbe()
+    expect(await probe(workspace, "empty")).toBe(false)
+    const dir = location === "managed" ? getManagedWorkflowRunsDir : getLegacyWorkflowRunsDir
+    writeRun(dir(workspace, "other"), "other", "wf_late0001", { notificationDelivered: false })
+    // A new run is handled by its live notification. The ongoing startup
+    // probe never re-scans this workspace for its other historical threads.
+    expect(await probe(workspace, "another")).toBe(false)
+    expect(await findUndeliveredTerminalRunAsync(workspace, "other")).toMatchObject({ runId: "wf_late0001" })
+    expect(await createWorkflowRecoveryWorkspaceProbe()(workspace, "other")).toBe(true)
+  })
+
+  test("checking an unused thread creates no workflow storage and still finds later legacy results", async () => {
+    const threadId = "thread-empty-then-pending"
+    const managed = getManagedWorkflowRunsDir(workspace, threadId)
+    const legacy = getLegacyWorkflowRunsDir(workspace, threadId)
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId)).toBeNull()
+    expect(existsSync(managed)).toBe(false)
+    expect(existsSync(legacy)).toBe(false)
+
+    writeRun(legacy, threadId, "wf_late0001", { notificationDelivered: false })
+    expect(await findUndeliveredTerminalRunAsync(workspace, threadId)).toMatchObject({ runId: "wf_late0001" })
   })
 
   test("async pending lookup point-reads the compact pending set, not delivered history", async () => {

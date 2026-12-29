@@ -1,4 +1,4 @@
-import type { ImCardInteractionKind } from "../../../shared/im-gateway-contract"
+import { IM_CARD_MAX_CONTENT_CHARACTERS, unicodeCharacterLength, type ImCardInteractionKind } from "../../../shared/im-gateway-contract"
 
 /**
  * Builds Zhaohu custom-card component arrays.
@@ -227,12 +227,13 @@ export interface QuestionCardQuestion {
   question: string
   options: ReadonlyArray<{ label: string; description?: string }>
   allowMultiple?: boolean
-  /** True once answered by short code — rendered read-only, never resubmitted. */
+  /** Answers already recorded by short code are only shown on the completed card. */
   answered?: boolean
-  answeredLabel?: string
 }
 
 export interface QuestionCardInput {
+  mentionLabel?: string
+  allowSkip?: boolean
   group?: boolean
   targetLabel: string
   questions: ReadonlyArray<QuestionCardQuestion>
@@ -245,20 +246,8 @@ const LIST_SELECT_CUSTOM_OPTIONS = 1
 /**
  * multiSubmit: 0-单次（默认） 1-不限次数。
  *
- * Unlimited on purpose. The desktop refuses a submit for reasons the client
- * cannot see — a question left blank, the request already answered from the
- * desktop, remote answering switched off — and it says so in a message rather
- * than by replacing the card. Under the default the form is spent by that
- * first attempt, so the one reader who most needs it, the one who missed a
- * question, would be left with a dead form and only the short code.
- *
- * Safe once a submit succeeds, too: the session is gone by then, so a second
- * press is told the request is no longer waiting, and the form has already
- * been replaced by its answered card.
- *
- * 备注写的是「PC客户端支持」。A mobile client that ignores this keeps the form
- * single-use, which is what we have today — the short code stays printed under
- * every card either way.
+ * Allow another attempt on supporting clients (PC), e.g. for an invalid
+ * multi-choice number. A successful submit consumes the pending request.
  */
 const MULTI_SUBMIT_UNLIMITED = 1
 
@@ -295,48 +284,36 @@ function questionTitle(header: string, index: number): string {
   return `问题${ordinal}：${header}`
 }
 
-export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
-  // Number before filtering: answering question 1 by text must not renumber
-  // question 2 or change the feedback key that identifies its answer.
-  const numbered = input.questions.map((question, index) => ({
-    question,
-    title: questionTitle(question.header, index)
-  }))
-  const unanswered = numbered.filter(({ question }) => !question.answered)
-  const components: CardComponent[] = [
-    titleComponent("需要你的选择"),
-    statusComponent("待回答", STATUS_STYLE.orange),
-    kvComponent([{ title: KV_SOURCE_TITLE, value: input.targetLabel }]),
-    textModeHintComponent(input.group)
-  ]
-
-  const answered = numbered.filter(({ question }) => question.answered)
-  if (answered.length > 0) {
-    components.push(
-      kvComponent(
-        answered.map(({ question, title }) => ({
-          title,
-          value: question.answeredLabel ?? "已回答"
-        }))
-      )
-    )
+/** A display label must not displace questions or cause an otherwise valid card to fail. */
+function questionCard(input: { targetLabel: string; mentionLabel?: string }, status: CardComponent, body: CardComponent[]) {
+  const source = { title: KV_SOURCE_TITLE, value: input.targetLabel }
+  const build = (rows: typeof source[]) => [titleComponent("需要你的选择"), status, kvComponent(rows), ...body]
+  if (input.mentionLabel) {
+    const card = build([source, { title: "提醒", value: input.mentionLabel }])
+    if (unicodeCharacterLength(JSON.stringify(card)) <= IM_CARD_MAX_CONTENT_CHARACTERS) return card
   }
+  return build([source])
+}
 
+export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
+  const components: CardComponent[] = [textModeHintComponent(input.group)]
   const controls: CardComponent[] = []
-  for (const { question, title } of unanswered) {
-    // Native form controls have no body-text slot. Keep questions in supported
-    // content components, with matching numbered labels on the single form.
-    // Do not hide the only copy in promptText, which is replaced on selection.
+  for (const [index, question] of input.questions.entries()) {
+    // Keep the original ordinal and feedback key after a partial text reply.
+    if (question.answered) continue
+    // Zhaohu clips control titles to one line and truncates long dropdown entries.
+    // Keep the full question and numbered choices in the card body above the form.
+    const title = questionTitle(question.header, index)
     components.push(
       { type: "content", model: 0, list: [{ type: [1], content: title }] },
       {
         type: "content",
         model: 0,
-        // The client concatenates these rich-text spans. Start each numbered option on a new line.
+        // Rich-text spans are concatenated without implicit line breaks.
         list: [
           { content: question.question },
-          ...question.options.flatMap((option, index) => [
-            { type: [1], content: `\n${index + 1}. ` },
+          ...question.options.flatMap((option, i) => [
+            { type: [1], content: `\n${i + 1}. ` },
             { content: option.description ? `${option.label}（${option.description}）` : option.label }
           ])
         ]
@@ -364,9 +341,9 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
             required: false,
             selectModel: LIST_SELECT_CUSTOM_OPTIONS,
             isMultiple: false,
-            optionArray: question.options.map((option, index) => ({
-              text: `${index + 1}. ${option.label}`,
-              value: String(index)
+            optionArray: question.options.map((option, i) => ({
+              text: `${i + 1}. ${option.label}`,
+              value: String(i)
             }))
           }
     )
@@ -386,6 +363,7 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
   }
 
   if (controls.length > 0) {
+    if (input.allowSkip) components.push(contentComponent(["可按需回答，提交后将跳过未填写的问题。"], 1))
     components.push({
       type: "interactive",
       id: FORM_COMPONENT_ID,
@@ -393,27 +371,24 @@ export function buildQuestionCard(input: QuestionCardInput): CardComponent[] {
       submitStatus: 0,
       multiSubmit: MULTI_SUBMIT_UNLIMITED,
       submitButton: {
-        submitText: "提交",
+        submitText: input.allowSkip ? "提交并继续" : "提交",
         actionLink: cardReceiptActionLink(input.tag)
       }
     })
   }
 
-  return components
+  return questionCard(input, statusComponent("待回答", STATUS_STYLE.orange), components)
 }
 
 export interface AnsweredCardInput {
+  mentionLabel?: string
   targetLabel: string
   answers: ReadonlyArray<{ header: string; answer: string }>
   outcome: string
 }
 
 export function buildAnsweredCard(input: AnsweredCardInput): CardComponent[] {
-  const components: CardComponent[] = [
-    titleComponent("需要你的选择"),
-    statusComponent(input.outcome, STATUS_STYLE.green),
-    kvComponent([{ title: KV_SOURCE_TITLE, value: input.targetLabel }])
-  ]
+  const components: CardComponent[] = []
   if (input.answers.length > 0) {
     components.push(
       kvComponent(
@@ -424,7 +399,7 @@ export function buildAnsweredCard(input: AnsweredCardInput): CardComponent[] {
       )
     )
   }
-  return components
+  return questionCard(input, statusComponent(input.outcome, STATUS_STYLE.green), components)
 }
 
 export interface HarnessDecisionCardContext {

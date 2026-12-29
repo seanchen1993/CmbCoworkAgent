@@ -11,12 +11,16 @@ import {
 } from "@langchain/core/messages"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { MemorySaver } from "@langchain/langgraph"
+import { createAgent, tool } from "langchain"
+import { z } from "zod"
 import {
   STREAM_MESSAGE_CONTENT_MODE_KEY,
   STREAM_MESSAGE_REASONING_MODE_KEY,
   STREAM_TOOL_CALL_ARGS_MODE_KEY
 } from "../../shared/stream-message-wire-mode"
 import { LocalSandbox } from "../agent/local-sandbox"
+import { createManagedTransportAgentRunDelivery } from "../agent/managed-transport-delivery"
+import type { SchedulerRendererEvent } from "../agent/stream-converter"
 import { waitForToolApproval, registerToolConcurrency } from "../agent/tool-admission"
 import { createGradedToolConcurrencyMiddleware, createDeepAgent, getModelInstance, pendingApprovals } from "../agent/runtime"
 import { configureRepetitionGuard } from "../../shared/agent-runtime-limits"
@@ -45,7 +49,7 @@ import {
   queueCurrentRunMessage,
   setCurrentRunMessageQueueOwner
 } from "../agent/current-run-message-queue"
-import { isRetryableApiError } from "../agent/failover"
+import { extractErrorDetail, isRetryableApiError } from "../agent/failover"
 import * as db from "../db"
 import {
   createSerializedValuesMessageAccumulator,
@@ -284,6 +288,69 @@ it("observes independent reads, actual admission order and cancellation without 
     type: "tool_phase", invocation: { parentId: "a", callId: "id-0", slot: 0, checkpointNs: "tools:0" }, toolPhase: "admitting"
   } })
   expect(JSON.stringify(events)).not.toContain("private argument")
+})
+
+it("mirrors only Bot main tool phases and attributes early sibling results before the next values frame", async () => {
+  const events: SchedulerRendererEvent[] = []
+  const channel = "agent:stream:phase-bot"
+  const { window, send, finish } = createManagedTransportAgentRunDelivery({
+    mirror: (_, event) => events.push(event)
+  })
+  let live = true
+  expect(buildDesktopRunHooks(window, channel, () => true, undefined, "normal").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(window, channel, () => true, "feature", "normal").observeTool).toBeUndefined()
+  expect(buildDesktopRunHooks(fakeWindow([]), channel, () => true, undefined, "bot").observeTool).toBeUndefined()
+  const hooks = buildDesktopRunHooks(window, channel, () => live, "phase-bot", "bot")
+  const gate = createGradedToolConcurrencyMiddleware("phase-bot", undefined, hooks)
+  const wrap = gate.wrapToolCall as unknown as (req: object, next: () => Promise<string>) => Promise<string>
+  const calls = ["read_file", "execute", "task"].map((name, index) => ({
+    id: "call-" + index, name, args: { command: "private-value" }
+  }))
+  const parent = new AIMessage({ id: "assistant", content: "", tool_calls: calls })
+  const invoke = (index: number, next: () => Promise<string>) => wrap({
+    state: { messages: [parent] }, toolCall: calls[index],
+    runtime: { configurable: { checkpoint_ns: "tools:step" + index } }
+  }, next)
+  const release = Promise.withResolvers<string>()
+  const running = invoke(0, () => release.promise)
+  const queued = invoke(1, async () => "written")
+  try {
+    await invoke(2, async () => "child")
+    await new Promise(resolve => setImmediate(resolve))
+    expect(events[0].type).toBe("started")
+    expect(events.filter(e => e.type === "custom").map(e => e.data.toolPhase))
+      .toEqual(["admitting", "admitting", "running"])
+    expect(JSON.stringify(events)).not.toContain("private-value")
+    const receive = (ns: string, id: string, owner?: string, index = 0) => send(channel, {
+      type: "stream", mode: "messages", data: [
+        { id: ["ToolMessage"], kwargs: { id, name: calls[index].name, tool_call_id: calls[index].id, content: "private result" } },
+        { langgraph_checkpoint_ns: ns, cmb_subagent_owner_tool_call_id: owner }
+      ]
+    })
+    receive("tools:step0|tools:child", "nested")
+    receive("tools:step0", "owned", "child")
+    receive("tools:other", "unattributed")
+    receive("tools:step0", "early")
+    receive("tools:step0", "repeat")
+    const returned = () => events.filter(e => e.type === "custom" && e.data.toolPhase === "returned")
+    expect(returned()).toEqual([{ type: "custom", data: {
+      type: "tool_phase", toolPhase: "returned",
+      invocation: { parentId: "assistant", callId: "call-0", slot: 0, checkpointNs: "tools:step0" }
+    } }])
+    expect(JSON.stringify(events)).not.toContain("private result")
+    send(channel, { type: "custom", data: { type: "stream_retry_reset" } })
+    receive("tools:step1", "stale", undefined, 1)
+    expect(returned()).toHaveLength(1)
+    expect(events.some(event => event.type === "tool-message")).toBe(false)
+  } finally {
+    release.resolve("read")
+    await Promise.all([running, queued])
+  }
+  const previous = hooks.observeTool!({ parentId: "assistant", callId: "old", slot: 1 })
+  live = false
+  finish?.("phase-bot")
+  previous("resuming")
+  expect(events.at(-1)?.type).toBe("done")
 })
 
 it("observes approval reacquisition only after a competing permit is released", async () => {
@@ -866,6 +933,95 @@ it.each([
 )
 
 describe("retryStreamAfterDisconnect", () => {
+  it.each(["heartbeat", "partial tool"])("resumes a stalled model after a browser result without replaying the tool (%s)", async (idle) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const event = (id: string, delta: object, finish: string | null = null) =>
+      "data: " + JSON.stringify({
+        id, model: "test", object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: finish }]
+      }) + "\n\n"
+    const call = (id: string, args: string) => event(id, {
+      role: "assistant",
+      tool_calls: [{ id, index: 0, type: "function", function: { name: "bot_browser", arguments: args } }]
+    })
+    const headers = { "content-type": "text/event-stream" }
+    const cancel = vi.fn()
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = idle === "heartbeat" ? ": keepalive\n\n" : call("partial", '{"page":')
+        controller.enqueue(new TextEncoder().encode(chunk))
+      },
+      cancel
+    })
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(
+        call("browser", "{}") + event("browser", {}, "tool_calls") + "data: [DONE]\n\n", { headers }
+      ))
+      .mockResolvedValueOnce(new Response(stalled, { headers }))
+      .mockResolvedValueOnce(new Response(
+        event("reply", { role: "assistant", content: "finished" }) + event("reply", {}, "stop") + "data: [DONE]\n\n", { headers }
+      ))
+      .mockRejectedValue(new Error("unexpected model request"))
+    try {
+      const browser = vi.fn(async () => "browser result")
+      const model = getModelInstance({ id: "test", model: "test", baseUrl: "https://example.test/v1", apiKey: "test" })
+      const agent = createAgent({
+        model, checkpointer: new MemorySaver(),
+        tools: [tool(browser, { name: "bot_browser", description: "test browser", schema: z.object({}) })]
+      })
+      const signal = new AbortController().signal
+      const config = {
+        configurable: { thread_id: "idle-stream" }, signal,
+        streamMode: ["messages", "values", "custom"] as Array<"messages" | "values" | "custom">
+      }
+      const completedTools: string[] = []
+      const failed = agent.stream({ messages: [new HumanMessage("test")] }, config)
+        .then(async (stream) => {
+          for await (const [mode, data] of stream) {
+            if (mode === "messages" && data[0] instanceof ToolMessage) {
+              completedTools.push(data[0].tool_call_id)
+            }
+          }
+        })
+        .catch((error: unknown) => error)
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+      await vi.advanceTimersByTimeAsync(60_000)
+      const error = await failed
+      expect(completedTools).toEqual(["browser"])
+      expect(extractErrorDetail(error)).toMatchObject({ code: "network_error", statusLabel: "模型响应超时" })
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(signal.aborted).toBe(false)
+      const sent: unknown[] = []
+      const retry = retryStreamAfterDisconnect(
+        error, 0, fakeWindow(sent), "agent:test", signal, "Mid-stream", "test", () => agent.stream(null, config)
+      )
+      await vi.advanceTimersByTimeAsync(500)
+      const { stream } = await retry
+      expect(stream).toBeDefined()
+      expect(sent.at(-1)).toMatchObject({
+        data: { type: "model_retry", phase: "requesting", reason: "模型响应超时" }
+      })
+      for await (const [mode] of stream!) {
+        if (mode === "messages") expect(sent.at(-1)).toMatchObject({ data: { type: "model_retry_clear" } })
+      }
+      expect(sent.at(-1)).toMatchObject({ data: { type: "model_retry_clear" } })
+      expect(fetch).toHaveBeenCalledTimes(3)
+      expect(browser).toHaveBeenCalledOnce()
+      expect(await agent.getState(config)).toMatchObject({
+        values: {
+          messages: [
+            { content: "test" },
+            { tool_calls: [{ name: "bot_browser", id: "browser" }] },
+            { content: "browser result", tool_call_id: "browser" },
+            { content: "finished" }
+          ]
+        }
+      })
+    } finally {
+      fetch.mockRestore()
+    }
+  })
+
   it("does not classify a wrapped repetition failure as a network failure", async () => {
     const resume = vi.fn()
     const wrapped = new Error("connection closed", { cause: new RepetitionRecoveryError("复读") })

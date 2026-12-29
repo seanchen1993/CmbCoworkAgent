@@ -9,6 +9,7 @@ import { buildSkillUsageMatchFilter } from "./dashboard-skill-usage"
 import { normalizeSkillQueryName } from "../utils/skill-identifiers"
 import { isMissingOrgValue } from "./dashboard-org-fields"
 import { makeDashboardCodeStats, normalizeCodeStatsFromContainer } from "./dashboard-code-stats"
+import { buildSkillUsageWildcardFilter } from "./dashboard-trace-thread-list"
 
 type Row = Record<string, unknown>
 function record(value: unknown): Row {
@@ -43,7 +44,6 @@ function sourceBetween(start: string, end: string): string {
 const usageSource = [
   sourceBetween("function buildNonEmptySapIdFilter(", "function buildUserListSearchFilter("),
   sourceBetween("function timeRangeFilter(", "function escapeWildcard("),
-  sourceBetween("function buildSkillUsageWildcardFilter(", "const SKILL_EVAL_STATS_PAGE_SIZE"),
   sourceBetween("async function fetchSkillUsageSummary(", "async function fetchSkillEvalSummary("),
   sourceBetween("async function fetchSkillUserStats(", "async function fetchUserProfilesBySapIds(")
 ].join("\n")
@@ -56,6 +56,7 @@ function fetchers(esQuery: (index: string, body: Row) => Promise<unknown>): Awar
     awardAccountId,
     invalidAwardSapIds,
     buildSkillUsageMatchFilter,
+    buildSkillUsageWildcardFilter,
     esQuery,
     getEsIndex: (index: string) => index,
     requireDashboardAwardsAccess: () => {},

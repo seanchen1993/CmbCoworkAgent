@@ -1,3 +1,4 @@
+import type { BotWorkReference } from "../../../shared/bots/work-reference"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotMessageMention, BotMessageReply } from "../../../shared/bots/contracts"
 import type { BotWorkConversationResolution } from "../../../shared/bots/conversation"
@@ -25,10 +26,11 @@ import {
   preserveLinkComposerDraft,
   preserveUnlinkComposerDraft,
   restoreBotConversationDraft,
+  referenceBotConversationDraft,
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "./bot-conversation-draft"
-import { botThreadDraftKey, FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
+import { botThreadDraftKey, clearBotWorkDrafts, FILE_JOB_DRAFT_PREFIX, projectBotDraftId } from "./bot-draft-storage"
 import { ComposerFileJobs, holdsFileJob, matchesDraftJob } from "./composer-file-jobs"
 import { imageComposerSource } from "./image-outbox"
 import { InlineComposerSession } from "./inline-composer-session"
@@ -62,6 +64,7 @@ const fixture = () => {
     draftBotMentions: undefined as BotMessageMention[] | undefined,
     draftAttachments: [] as FileAttachment[],
     draftMentionedWorkspaceFiles: [] as MentionedWorkspaceFile[],
+    draftBotWorkReference: null as BotWorkReference | null,
     draftBotReplyTo: null as BotMessageReply | null,
     draftSkill: null as ThreadDraftSkill | null,
     draftBuiltinBrowser: false,
@@ -75,6 +78,8 @@ const fixture = () => {
   }
   const actions = {
     setDraftBotInput: (draftInput: string, draftBotMentions: BotMessageMention[]) => publish({ draftInput, draftBotMentions }),
+    setDraftBotWorkReference: (draftBotWorkReference: BotWorkReference | null, contents?: Partial<typeof state>) =>
+      publish({ ...contents, draftBotWorkReference }),
     setDraftBotReplyTo: (draftBotReplyTo: BotMessageReply | null) => publish({ draftBotReplyTo }),
     setDraftInput: (draftInput: string, _cursor?: unknown, attachments?: FileAttachment[], draftInline?: import("./inline-composer").InlineDraft) =>
       publish({ draftInput, draftInline, ...(attachments ? { draftAttachments: attachments } : {}) }),
@@ -1423,4 +1428,87 @@ it("persists a selected identity with its draft, but rejects damaged identity/te
   expect(restoreBotConversationDraft(broken.context, "local", "a", "thread")).toBeTruthy()
   expect(broken.state().draftInput).toBe("")
   unbind()
+})
+
+it("keeps a task selection across navigation and removes only the selection on cancel", () => {
+  const first = fixture()
+  const ref = { botId: "b", workId: "w", parentThreadId: "parent", threadId: "task", title: "原检查" }
+  const leave = bindBotConversationDraft(first.context, "local", "b", "parent", vi.fn())
+  first.actions.setDraftBotWorkReference(ref)
+  leave()
+  const next = fixture()
+  const stop = bindBotConversationDraft(next.context, "local", "b", "parent", vi.fn())
+  expect(next.state().draftBotWorkReference).toEqual(ref)
+  next.actions.setDraftInput("检查遗漏")
+  next.actions.setDraftBotWorkReference(null)
+  stop()
+  const restored = loadBotConversationDraft("local", "b")
+  expect(restored.draft?.workReference).toBeUndefined()
+  expect(restored.draft?.text).toBe("检查遗漏")
+})
+
+it("parks text, files, mentions and skill atomically when switching quoted work in the parent", () => {
+  const a = { botId: "b", workId: "a", parentThreadId: "parent", threadId: "ta", title: "同名任务" }
+  const b = { ...a, workId: "b", threadId: "tb" }
+  const first = fixture()
+  const leave = bindBotConversationDraft(first.context, "local", "b", "parent", vi.fn())
+  const mentions = [{ start: 0, end: 2, botId: "other", label: "乙" }]
+  first.actions.setDraftBotInput("@乙 继续核对", mentions)
+  first.actions.setDraftAttachments([file])
+  first.actions.setDraftSkill(skill)
+  expect(referenceBotConversationDraft(first.context, "local", a)).toBeNull()
+  expect(first.state().draftSkill).toBe(skill)
+  const changes: unknown[] = []
+  first.listeners.add(() => changes.push(first.state()))
+  expect(referenceBotConversationDraft(first.context, "local", b)).toBeNull()
+  expect(changes).toHaveLength(1)
+  expect(first.state()).toMatchObject({ draftBotWorkReference: b, draftInput: "", draftAttachments: [],
+    draftSkill: null, draftBotMentions: undefined, draftBotReplyTo: null, draftMentionedWorkspaceFiles: [] })
+  first.actions.setDraftInput("B 的补充")
+  leave()
+  const cold = fixture()
+  expect(referenceBotConversationDraft(cold.context, "local", { ...a, title: "改名后" })).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "@乙 继续核对", draftBotMentions: mentions, draftAttachments: [file],
+    draftSkill: { ...skillIdentity, restored: true }, draftBotWorkReference: { title: "改名后" } })
+  expect(referenceBotConversationDraft(cold.context, "local", b)).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "B 的补充", draftAttachments: [], draftSkill: null })
+  clearBotWorkDrafts("local", "b", a.workId)
+  expect(referenceBotConversationDraft(cold.context, "local", a)).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "", draftAttachments: [] })
+  expect(referenceBotConversationDraft(cold.context, "local", b)).toBeNull()
+  expect(cold.state().draftInput).toBe("B 的补充")
+})
+
+it("parks project references under their project thread without touching the same Bot's private drafts", () => {
+  const a = { botId: "b", workId: "a", parentThreadId: "p", threadId: "ta", title: "A" }
+  const b = { ...a, workId: "b", threadId: "tb", title: "B" }
+  const personal = fixture()
+  personal.actions.setDraftInput("个人草稿")
+  saveBotConversationDraft(personal.context, "local", "b", "personal")
+  const project = fixture()
+  const key = projectBotDraftId("p")
+  const leave = bindBotConversationDraft(project.context, "local", "b", "p", vi.fn(), key)
+  expect(referenceBotConversationDraft(project.context, "local", a, "p")).toBeNull()
+  expect(project.state().draftInput).toBe("")
+  project.actions.setDraftInput("项目草稿 A")
+  expect(referenceBotConversationDraft(project.context, "local", b, "p")).toBeNull()
+  project.actions.setDraftInput("项目草稿 B")
+  leave()
+  pruneBotConversationDrafts("local", ["b"])
+  expect(loadBotConversationDraft("local", "b", key).draft).toMatchObject({ text: "项目草稿 B", workReference: b })
+  const cold = fixture()
+  expect(referenceBotConversationDraft(cold.context, "local", a, "another")).toContain("所属项目")
+  expect(referenceBotConversationDraft(cold.context, "local", a, "p")).toBeNull()
+  expect(cold.state()).toMatchObject({ draftInput: "项目草稿 A", draftBotWorkReference: a })
+  expect(loadBotConversationDraft("local", "b").draft).toMatchObject({ text: "个人草稿" })
+})
+
+it("does not clear the editor if parking a reference fails", () => {
+  const current = fixture()
+  const a = { botId: "b", workId: "a", parentThreadId: "parent", threadId: "ta", title: "任务 A" }
+  current.actions.setDraftInput("不能丢失")
+  expect(referenceBotConversationDraft(current.context, "local", a)).toBeNull()
+  vi.mocked(localStorage.setItem).mockImplementationOnce(() => { throw new Error("quota") })
+  expect(referenceBotConversationDraft(current.context, "local", { ...a, workId: "b" })).toContain("草稿")
+  expect(current.state()).toMatchObject({ draftInput: "不能丢失", draftBotWorkReference: a })
 })

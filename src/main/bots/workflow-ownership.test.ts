@@ -369,6 +369,7 @@ it("preserves workflow ownership and the stop fence across Store reconstruction"
   store.settle(root.id, "completed", null, "waiting")
   const recovered = new BotStore(db)
   expect(recovered.stoppableCollaborationThreads()).toContain(a.threadId)
+  expect(recovered.workflowThreadIds()).toEqual([run.threadId])
   expect(recovered.workflowReferences()).toEqual([
     expect.objectContaining({ ...run, sourceTaskId: peer.id, suppressed: false })
   ])
@@ -377,7 +378,9 @@ it("preserves workflow ownership and the stop fence across Store reconstruction"
   expect(again.workflowReference(b.threadId, run.runId, run.startedAt)?.suppressed).toBe(true)
   expect(again.getTask(root.id).state).toBe("cancelled")
   expect(() => again.beginDeletion(b.id, b.version)).toThrow("后台任务")
+  expect(again.workflowThreadIds()).toEqual([run.threadId])
   again.retireWorkflow(run)
+  expect(again.workflowThreadIds()).toEqual([])
   expect(again.workflowReferences()).toEqual([])
 })
 

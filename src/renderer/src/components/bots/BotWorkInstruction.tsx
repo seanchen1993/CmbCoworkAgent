@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronUp } from "lucide-react"
+import type { BotDefinition } from "../../../../shared/bots/contracts"
+import { BotAvatar } from "./BotAvatar"
 
-// Match ordinary user messages, including the existing chat-search expansion contract.
-const COLLAPSED_HEIGHT = 260
+// Two 22px lines. Chat search expands the same container before jumping to a hit.
+const COLLAPSED_HEIGHT = 44
 
-export function BotWorkInstruction({ label, text }: { label: string; text: string }): React.JSX.Element {
+export function BotWorkInstruction({ bot, label, text }: { bot?: BotDefinition; label: string; text: string }): React.JSX.Element {
   const contentRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const [overflow, setOverflow] = useState(false)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const content = contentRef.current
     if (!content) return
-    const measure = (): void => setOverflow(content.scrollHeight > COLLAPSED_HEIGHT + 8)
+    const measure = (): void => setOverflow(content.scrollHeight > COLLAPSED_HEIGHT + 1)
     measure()
     if (typeof ResizeObserver === "undefined") return
     const observer = new ResizeObserver(measure)
@@ -22,31 +24,28 @@ export function BotWorkInstruction({ label, text }: { label: string; text: strin
 
   return (
     <section className="bot-work-instruction" aria-label="Bot 交办说明">
-      <div className="bot-work-instruction-label">{label}</div>
-      <div
-        ref={contentRef}
-        data-chat-search-user-content-collapse-threshold={COLLAPSED_HEIGHT}
-        className="bot-work-instruction-text"
-        style={overflow && !expanded ? {
-          maxHeight: COLLAPSED_HEIGHT,
-          overflow: "hidden",
-          maskImage: "linear-gradient(to bottom, black 60%, transparent)"
-        } : undefined}
-      >
-        {text}
+      <div className="bot-work-instruction-label" title={label}>
+        {bot && <BotAvatar shape={bot.shape} color={bot.color} size={17} animated={false} />}
+        <span>{bot?.name || label}</span>
       </div>
-      {overflow && (
-        <button
-          type="button"
-          data-chat-search-expand-user-content
-          aria-expanded={expanded}
-          onClick={() => setExpanded((value) => !value)}
-          className="mt-1.5 inline-flex items-center gap-1 text-xs text-muted-foreground/80 hover:text-foreground"
-        >
-          {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-          {expanded ? "收起" : "显示更多"}
-        </button>
-      )}
+      <div className="bot-work-instruction-bubble">
+        <div ref={contentRef}
+          data-chat-search-user-content-collapse-threshold={COLLAPSED_HEIGHT}
+          className="bot-work-instruction-text"
+          style={overflow && !expanded ? {
+            maxHeight: COLLAPSED_HEIGHT, overflow: "hidden", display: "-webkit-box",
+            WebkitBoxOrient: "vertical", WebkitLineClamp: 2
+          } : undefined}>
+          {text}
+        </div>
+        {overflow && (
+          <button type="button" data-chat-search-expand-user-content aria-expanded={expanded}
+            onClick={() => setExpanded(value => !value)}>
+            {expanded ? "收起" : "展开"}
+            {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+        )}
+      </div>
     </section>
   )
 }

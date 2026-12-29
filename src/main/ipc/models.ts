@@ -5,7 +5,6 @@ import { readDesignConversation, withDesignSessionMutationLock, getDesignApprova
   recordDesignPushResult } from "../services/design/conversation-execution"
 import { designReviewIncludes, requireDesignCommitReview, readDesignCommitReviewReceipt,
   recordDesignCommitReviewReceipt } from "../services/design/commit-review"
-import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import { registerFileJobs } from "../file-jobs"
 import { invalidateSidebarSession } from "../services/sidebar-session"
 import {
@@ -36,6 +35,7 @@ import { execFile, spawn } from "child_process"
 import { promisify } from "util"
 import { getWindowsSandboxMode, readGlobalWorkspacePathProvenance, writeGlobalWorkspaceBinding } from "../storage"
 import { workflowRunManager } from "../agent/workflow/run-manager"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
 import { isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
@@ -140,6 +140,7 @@ import {
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
 import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
+import { botWorkGitRoots, setBotWorkGitListener, verifyBotWorkGitRead } from "../services/bot-work-git-repositories"
 import { readCurrentTaskCommitBinding, readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import {
@@ -2614,16 +2615,20 @@ async function getGitPanelRepositories(
   context: GitPanelContext
 ): Promise<GitPanelRepository[]> {
   if (!context.workspacePath) return []
-  const [workspaceRepos, binding] = await Promise.all([
+  // Bot work is ineligible for manual task bindings. The worker projects only
+  // the routing hint here. The recorder still checks the host and thread owner.
+  const isBotWork = typeof context.metadata.botWorkId === "string"
+  const [workspaceRepos, binding, observed] = await Promise.all([
     context.isGitRepo ? getContextGitRepositories(context) : [],
-    readTaskCommitBinding(threadId)
+    isBotWork ? null : readTaskCommitBinding(threadId),
+    isBotWork ? botWorkGitRoots(threadId, context.workspacePath) : []
   ])
   const repositories = workspaceRepos.map(({ repoPath }): GitPanelRepository => ({
     path: repoPath,
     branch: null,
     source: "workspace"
   }))
-  if (binding && !path.relative(binding.workspacePath, context.workspacePath)) {
+  if (observed.length || (binding && !path.relative(binding.workspacePath, context.workspacePath))) {
     // Binding paths are canonical. Keep the workspace spelling and its read scope
     // when the same checkout was also selected through a directory alias.
     const registered = new Set(
@@ -2633,16 +2638,18 @@ async function getGitPanelRepositories(
         )
       )
     )
-    for (const scope of binding.repositoryPaths) {
+    for (const scope of binding?.repositoryPaths ?? observed) {
       const key = getCacheKeyForPath(scope)
       if (!registered.has(key)) {
-        repositories.push({ path: scope, source: "authorized", branch: null })
+        repositories.push({ path: scope, source: binding ? "authorized" : "bot-work", branch: null })
         registered.add(key)
       }
     }
   }
   await runWithConcurrency(repositories, GIT_PANEL_MULTI_REPO_SCAN_CONCURRENCY, async (repo) => {
     try {
+      // Probe the selected preview lazily. A multi-repo edit should not fan out Git commands.
+      if (repo.source === "bot-work") return
       repo.branch = (await readCurrentBranch(repo.path, true)) ?? "HEAD（分离）"
     } catch {
       // A checkout can disappear mid-scan. Keep its path and the other branches usable.
@@ -2688,6 +2695,26 @@ export async function withAuthorizedGitPanelRead<T>(
   const { context, worktreePath, binding } = await resolveAuthorizedGitPanelScope(threadId, requestedPath)
   const result = await read(context, worktreePath, binding.version, binding.cardNumber)
   assertPanelBinding(threadId, binding.version)
+  return result
+}
+
+// External Bot checkouts are discoverable only by a trusted desktop panel. Never
+// feed the observed roots to commit, history, reveal, pull, push or reject handlers.
+async function withGitPanelPreview<T>(
+  threadId: string,
+  options: GitPanelOperationOptions,
+  read: (scope: GitPanelContext, repository: string, version?: string, card?: string) => Promise<T>
+): Promise<T> {
+  const root = options.worktreePath
+  if (!options.botWorkRepository) return withAuthorizedGitPanelRead(threadId, root, read)
+  if (!root || !path.isAbsolute(root)) throw new Error("请选择任务修改的仓库")
+  const identity = verifyBotWorkGitRead(threadId, root)
+  const context: GitPanelContext = {
+    workspacePath: root, metadata: {}, repositories: [], isGitRepo: true,
+    isWorktree: await detectIsWorktreePath(root), worktreeBaseCommit: null, worktreeBranch: null
+  }
+  const result = await read(context, root)
+  if (verifyBotWorkGitRead(threadId, root) !== identity) throw new Error("任务仓库已变化，请刷新后查看")
   return result
 }
 
@@ -2744,7 +2771,7 @@ export async function resolveAuthorizedGitPanelWrite(
   options: GitPanelOperationOptions,
   trusted: boolean
 ) {
-  if (!trusted || options.panelRepository !== true) {
+  if (!trusted || options.botWorkRepository || options.panelRepository !== true) {
     throw new Error("请在桌面任务窗口操作授权仓库")
   }
   const { context, worktreePath, binding } = await resolveAuthorizedGitPanelScope(threadId, options.worktreePath)
@@ -4830,6 +4857,11 @@ export function registerModelHandlers(
 ): void {
   registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
   registerFileJobs(ipcMain, getMainWindow)
+  setBotWorkGitListener((threadId, changed) => {
+    const window = getMainWindow()
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+      window.webContents.send("workspace:bot-work-git-changed", threadId, changed)
+  })
   const workspaceScanCleanupOwners = new Set<number>()
   type DesignWorkspaceDecision =
     | { canceled: true }
@@ -6462,8 +6494,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version, card) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version, card) =>
                 readPanelSnapshot(repository, version, options, async () => ({
                   ...await buildGitPanelMetaState(threadId, scope, {
                     ...options, worktreePath: repository, refreshHead: true
@@ -6537,8 +6569,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version) =>
                 readPanelSnapshot(repository, version, options, () => buildGitPanelDiffState(threadId, scope, {
                   ...options,
                   worktreePath: repository,
@@ -6606,8 +6638,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version) =>
                 readPanelSnapshot(repository, version, options,
                   () => readScopedGitPanelFileDiff(threadId, scope.isWorktree, repository, filePath))
             )
@@ -6846,8 +6878,14 @@ export function registerModelHandlers(
       }
     ) => {
       if (options?.knowledgeBaseId !== undefined) {
+        if (options.agentInitiated || options.approvalRequestId !== undefined || options.designReviewId !== undefined ||
+            options.commitBindingVersion || options.commitPreviewRevision) {
+          return { success: false, error: "请通过对应任务的提交预览确认操作" }
+        }
         return commitKnowledgeGitFiles(options.knowledgeBaseId, message, filePaths)
       }
+      if (options?.designReviewId && options.approvalRequestId !== undefined)
+        return { success: false, error: "请通过对应的提交预览确认操作" }
       const commit = async () => {
       const designReview = options?.designReviewId && trustedTaskRenderer(event)
         ? requireDesignCommitReview(options.designReviewId, threadId, event.sender.id) : null
@@ -6860,6 +6898,12 @@ export function registerModelHandlers(
         if (!filePaths?.length || !filePaths.every((file) => designReviewIncludes(designReview, designReview.worktreePath, file)))
           return { success: false, error: "只能提交设计预览选中的文件" }
       }
+      // Design reviews have a separate, sender-bound approval and receipt.
+      const requiresClaim = options?.agentInitiated && !designReview
+      const claim = requiresClaim
+        ? approvalDecisionBroker.claimGitCommit(threadId, options.approvalRequestId ?? "")
+        : null
+      if (requiresClaim && !claim) return { success: false, error: "这次提交请求已关闭或正在处理。" }
       const manualSelection = !designReview && options?.manualCommitSelection === true
       const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
@@ -7001,6 +7045,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "已选文件的提交范围已变化，请刷新后重新选择" }
         }
+        if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
         const adoptionCaptureTimeMs = Date.now()
         let branch: string | null
         let commitSha: string
@@ -7017,7 +7062,8 @@ export function registerModelHandlers(
                 () => true,
                 () => false
               ),
-            canPublish: () => readCurrentTaskCommitBinding(threadId)?.version === version,
+            canPublish: () => (!claim || claim.isCurrent()) &&
+              readCurrentTaskCommitBinding(designReview ? { kind: "design", id: threadId } : threadId)?.version === version,
             onPrepared: async (candidate) => {
               if (candidate.parent !== preview.parent || candidate.branch !== preview.branch) {
                 throw new Error("预览的提交分支已变化，请刷新后重试")
@@ -7109,6 +7155,7 @@ export function registerModelHandlers(
           warning = result.warning
         } else {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
+          if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
           await stageFilesForCommit(worktreePath, filesToCommit)
           if (Array.isArray(filePaths) && filePaths.length > 0) {
             await runGitWithLiteralPathspecs(worktreePath, ["commit", "-m", message], filesToCommit)
@@ -7119,6 +7166,7 @@ export function registerModelHandlers(
             await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")
           ).trim()
         }
+        claim?.complete(message)
         if (designReview && commitSha) {
           recordDesignCommitReviewReceipt(designReview, { commitSha, commitMessage: message, warning })
           return { success: true, commitSha, warning }
@@ -7168,6 +7216,7 @@ export function registerModelHandlers(
         )
         return { success: false, error: e instanceof Error ? e.message : "提交失败" }
       } finally {
+        claim?.release()
         releaseWrite?.()
         preparation.dispose()
       }

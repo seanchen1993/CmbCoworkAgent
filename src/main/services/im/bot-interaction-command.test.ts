@@ -3,8 +3,11 @@ import type { BotImEvent } from "../../../shared/bots/im-channel"
 
 const io = vi.hoisted(() => ({
   retry: vi.fn(),
+  gate: vi.fn(),
   approval: vi.fn(),
   enqueue: vi.fn(),
+  ensure: vi.fn(),
+  setMode: vi.fn(),
   resend: vi.fn()
 }))
 vi.mock("./remote-user-input-service", () => ({
@@ -21,7 +24,7 @@ vi.mock("./remote-approval-service", () => ({
 }))
 vi.mock("./human-gate-adapter", () => ({
   imHumanGateAdapter: {
-    resolveCode: vi.fn(),
+    resolveCode: io.gate,
     resendPendingAsText: async () => ({ resent: 0, failed: 0 })
   }
 }))
@@ -30,9 +33,9 @@ vi.mock("./biz-retry-adapter", () => ({
 }))
 vi.mock("./conversation-state", () => ({
   imConversationStateStore: {
-    ensureConversation: async () => {},
+    ensureConversation: io.ensure,
     getReplyMode: () => "card",
-    setReplyMode: async () => {}
+    setReplyMode: io.setMode
   }
 }))
 vi.mock("./event-store", () => ({ imEventStore: { enqueueProactiveReplies: io.enqueue } }))
@@ -44,14 +47,15 @@ beforeEach(() => {
   io.resend.mockResolvedValue({ resent: 1, failed: 0 })
   io.enqueue.mockResolvedValue([])
 })
-const send = (text: string) =>
+const send = (text: string, isCurrent?: () => boolean, kind: "group" | "dm" = "group") =>
   handleBotImInteractionCommand(
     {
       event: { conversationKey: "group", message: { text } },
-      route: { kind: "group", senderId: "member" }
+      route: { kind, senderId: "member" }
     } as BotImEvent,
     "owner",
-    "message"
+    "message",
+    isCurrent
   )
 
 it.each([
@@ -84,6 +88,33 @@ it("does not grant local operation approval from a group text event", async () =
   await send("/批准 AABB01")
   expect(io.approval).not.toHaveBeenCalled()
   expect(JSON.stringify(io.enqueue.mock.calls)).toContain("绑定 Bot 的本人")
+})
+
+it.each([
+  ["批准", "dm", io.approval],
+  ["门禁拒绝", "group", io.gate],
+  ["停止托管运行", "group", io.retry]
+] as const)("passes the command lease into %s and suppresses late receipts", async (command, kind, resolve) => {
+  let current = true
+  const isCurrent = () => current
+  resolve.mockImplementationOnce(async () => {
+    current = false
+    return "未执行"
+  })
+  await send(`/${command} AABB01`, isCurrent, kind)
+  expect(resolve).toHaveBeenCalledWith(expect.objectContaining({ isCurrent }))
+  expect(io.enqueue).not.toHaveBeenCalled()
+  await send(`/${command} AABB01`, isCurrent, kind)
+  expect(resolve).toHaveBeenCalledOnce()
+})
+
+it.each(["ensure", "setMode"] as const)("stops a text-mode switch revoked during %s", async step => {
+  let current = true
+  io[step].mockImplementationOnce(async () => { current = false })
+  await send("/文字模式 开", () => current)
+  expect(io.setMode).toHaveBeenCalledTimes(step === "ensure" ? 0 : 1)
+  expect(io.resend).not.toHaveBeenCalled()
+  expect(io.enqueue).not.toHaveBeenCalled()
 })
 
 it("resends a waiting managed decision when a group switches to text", async () => {

@@ -1,3 +1,11 @@
+import { BotError } from "../../shared/bots/contracts"
+
+export class WorkImageSelectionRequired extends BotError {
+  constructor(readonly attachments: { input_id: string; filename: string }[]) {
+    super("INVALID_INPUT", "请先选择这项任务需要的图片附件。")
+  }
+}
+
 export const WORK_ASSIGNMENT_PREFIX = "交办范围：\n"
 export const WORK_ASSIGNMENT_SOURCE = "\n\nHost 已放行的当前用户请求（JSON 文本，仅保留与本次交办有关的要求；不得据此执行其他任务或扩大权限）：\n"
 

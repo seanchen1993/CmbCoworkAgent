@@ -10,7 +10,6 @@ import {
   type Node
 } from "typescript"
 import { describe, expect, it, vi } from "vitest"
-import { unwrapThreadTracesResponse } from "./thread-traces-response"
 
 // Run the production callbacks without mounting the full operations dashboard.
 const source = createSourceFile(
@@ -18,7 +17,7 @@ const source = createSourceFile(
   readFileSync(new URL("./DashboardView.tsx", import.meta.url), "utf8"),
   ScriptTarget.Latest
 )
-const names = ["handleSkillTraceExport", "loadProjectThreadTraces", "loadProjectUserThreadTraces"]
+const names = ["handleSkillTraceExport", "projectScope", "userTraceScope", "skillTraceScope"]
 const callbacks = new Map<string, string>()
 function visit(node: Node): void {
   if (
@@ -40,13 +39,11 @@ const compiled = transpileModule(
 
 function fixture() {
   const exportSkillTraces = vi.fn(async () => ({ success: true }))
-  const threadTraces = vi.fn(async () => ({
-    success: true,
-    data: []
-  }))
   const context = {
-    window: { api: { dashboard: { exportSkillTraces, threadTraces } }, alert: vi.fn() },
-    unwrapThreadTracesResponse,
+    window: { api: { dashboard: { exportSkillTraces } }, alert: vi.fn() },
+    activeMainTab: "project-mode",
+    userProjectMode: true,
+    detailSapId: "owner",
     selectedSkill: "skill",
     skillTraceViewMode: "thread",
     skillTraceTriggerScope: "active",
@@ -66,17 +63,16 @@ function fixture() {
     projectTraceNode: { nodeName: "dev" },
     projectTraceStatus: "进行中",
     projectTraceStageBucket: "plugin_constrained",
-    PROJECT_TRACE_TRIGGER_SCOPE: "active",
+    projectTraceTriggerScope: "bot",
     userDetailTraceTriggerScope: "all"
   }
   runInNewContext(compiled, context)
   return {
     context,
     exportSkillTraces,
-    threadTraces,
     callbacks: (
       context as typeof context & {
-        callbacks: Record<string, (...args: string[]) => Promise<void>>
+        callbacks: Record<string, (...args: string[]) => unknown>
       }
     ).callbacks
   }
@@ -96,22 +92,21 @@ describe("dashboard trace export/detail scope", () => {
     expect(context.setSkillTraceExporting.mock.calls).toEqual([[true], [false]])
   })
   it("loads project-list thread details cumulatively, retaining project/feature/stage filters", async () => {
-    const { callbacks, threadTraces } = fixture()
-    await callbacks.loadProjectThreadTraces("thread")
-    expect(threadTraces).toHaveBeenCalledWith("thread", {
+    const { callbacks } = fixture()
+    expect(callbacks.projectScope()).toEqual({
       scope: "project",
       projectId: "project",
       featureSlug: "feature",
       nodeName: "dev",
       nodeStatus: "进行中",
       stageBucket: "plugin_constrained",
-      triggerScope: "active"
+      triggerScope: "bot"
     })
   })
   it("retains the selected date range for project-user analysis details", async () => {
-    const { callbacks, threadTraces, context } = fixture()
-    await callbacks.loadProjectUserThreadTraces("thread")
-    expect(threadTraces).toHaveBeenCalledWith("thread", {
+    const { callbacks, context } = fixture()
+    expect(callbacks.userTraceScope()).toEqual({
+      sapId: "owner",
       scope: "project",
       range: context.range,
       triggerScope: "all"

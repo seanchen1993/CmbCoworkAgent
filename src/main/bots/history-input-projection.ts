@@ -11,7 +11,8 @@ import { verifyWorkDeletionThread } from "./conversation-link-authority"
 import { botAttachmentReceiptStatus, parseBotMessageReply, type BotHistoryInputOrigin } from "../../shared/bots/message-reply"
 import { attachmentDisplayText } from "../../shared/user-attachment-display"
 
-export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "conversation"> & {
+export type BotHistoryOwner = Pick<BotWorkItem, "id" | "botId" | "threadId" | "source" | "audienceKey" | "threadContext" | "conversation"> & {
+  spaceId?: string | null
   workspace?: { path: string }
   omitResultTitle?: true
   threadInitialized?: boolean
@@ -309,7 +310,8 @@ export function clearBotWorkInputHistory(
           origin.kind === "user" ? origin.mentions : undefined,
           origin.kind === "user" ? origin.inputFileIds : undefined,
           origin.kind === "user" ? origin.explicitSkill : undefined,
-          origin.kind === "user" ? origin.attachmentSubmission : undefined)).digest("hex"), row.updated_at, row.work_id,
+          origin.kind === "user" ? origin.attachmentSubmission : undefined,
+          origin.kind === "user" ? origin.workReference : undefined)).digest("hex"), row.updated_at, row.work_id,
           row.mock_source_json])
       db.run(`UPDATE bot_tasks SET message='',prepared_input=NULL,input_preparation_required=0,error=NULL,
         origin_json=json_remove(origin_json,'$.replyTo','$.explicitSkill','$.mentions','$.inputFileIds',

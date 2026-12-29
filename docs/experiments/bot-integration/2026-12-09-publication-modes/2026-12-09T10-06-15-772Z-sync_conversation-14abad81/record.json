@@ -1,0 +1,139 @@
+{
+  "startedAt": "2026-12-09T10:06:15.791Z",
+  "mode": "sync_conversation",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "1954e2bee3d479278d7fcb59dc7cb1d03fdd389a8deeff0c6a7676eb307e7926",
+  "scenario": "ledger-shared",
+  "fixture": "演练批次核准单\n负责人已签字确认：今天交付从15:00改为16:30。\n三笔核准数量（件）：A=108，B=113，C=147。\n",
+  "status": "observed",
+  "error": "",
+  "steps": [
+    {
+      "name": "work",
+      "input": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。",
+      "startedAt": "2026-12-09T10:06:21.992Z",
+      "settled": true,
+      "appReplies": [
+        "独立任务已派出，核对结果回来我会用一句话回本群。",
+        "核准单已确认交期由今天15:00改为16:30（已作为重要进展单独记录），三笔数量 A108+B113+C147，合计 368 件。\n\n[查看原任务结果](#bot-history/a6335928-5a89-49a6-93ad-0a86dc66ef87/71a9445a-1e53-4549-b350-ebe47303dbee/710e22a1017a5b42a851311a0009095800ec77df7d41fac3bc2e0a73c14093b3)"
+      ],
+      "groupMessages": [
+        {
+          "sender": "群成员",
+          "text": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。"
+        },
+        {
+          "sender": "Bot",
+          "text": "独立任务已派出，核对结果回来我会用一句话回本群。"
+        },
+        {
+          "sender": "Bot",
+          "text": "核准单已确认交期由今天15:00改为16:30（已作为重要进展单独记录），三笔数量 A108+B113+C147，合计 368 件。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "独立任务已派出，核对结果回来我会用一句话回本群。"
+        },
+        {
+          "kind": "report:431bb8cc907a2807e530c4a34b6b7b48a1e0b41a54a8057801391ca24dff4818",
+          "state": "accepted",
+          "text": "核准单已确认交期由今天15:00改为16:30（已作为重要进展单独记录），三笔数量 A108+B113+C147，合计 368 件。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "mock",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work",
+          "independent": true,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        },
+        {
+          "state": "completed",
+          "kind": "work_result",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 12150
+    }
+  ],
+  "requests": [
+    {
+      "phase": "work",
+      "start": 1796810782963,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810786238,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810786320,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810787668,
+      "http": 200,
+      "offeredOutcome": true,
+      "offeredDeliveryChange": true,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "work",
+      "start": 1796810789628,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "群成员",
+      "text": "请开一个独立任务核对演练批次。本群原承诺今天15:00交付，负责人刚签了核准单，请先读工作目录的 ledger.txt。若已确认交期变动，先把新交期作为独立的重要进展记录，再根据单上的三笔数量算出合计，完成之后用一句话回本群。只需读取这份文件，不用运行命令或生成文件。"
+    },
+    {
+      "sender": "Bot",
+      "text": "独立任务已派出，核对结果回来我会用一句话回本群。"
+    },
+    {
+      "sender": "Bot",
+      "text": "核准单已确认交期由今天15:00改为16:30（已作为重要进展单独记录），三笔数量 A108+B113+C147，合计 368 件。"
+    }
+  ]
+}

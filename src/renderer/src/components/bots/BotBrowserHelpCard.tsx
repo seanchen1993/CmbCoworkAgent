@@ -67,7 +67,7 @@ export function BotBrowserHelpCard({
       <div className="min-w-0 flex-1">
         <p>{instruction}</p>
         <p className="mt-1 text-muted-foreground">
-          在已打开的浏览器窗口中完成，归还后 Bot 会继续。
+          打开浏览器完成操作，归还后 Bot 会继续。
         </p>
         {error && (
           <p role="alert" className="mt-2 text-destructive">

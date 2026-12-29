@@ -39,12 +39,20 @@ export interface McpInvocationResult {
 }
 
 export interface McpCapabilityService {
+  /** Per-consumer access can change independently of the shared provider catalog. */
+  scopeKey?(): string
   listTools(): Promise<McpCapabilityTool[]>
   getSnapshot?(): Promise<{ fingerprint: string; tools: McpCapabilityTool[] }>
   getTool(idOrAlias: string): Promise<McpCapabilityTool | null>
-  invoke(idOrAlias: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpInvocationResult>
+  invoke(idOrAlias: string, args: Record<string, unknown>, signal?: AbortSignal, options?: McpInvocationOptions): Promise<McpInvocationResult>
   invalidate(reason?: string): Promise<void>
   close(): Promise<void>
+}
+
+export interface McpInvocationOptions {
+  requireBrowserTarget?: true
+  /** Recheck after connecting, and before each transport retry. */
+  beforeCall?(tool: McpCapabilityTool): void
 }
 
 export interface McpCapabilityAliasMaps {

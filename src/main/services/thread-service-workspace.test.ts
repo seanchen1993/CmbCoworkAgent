@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   stage: vi.fn(),
   context: vi.fn(),
   initialModel: vi.fn(),
+  storedDefault: vi.fn(() => "custom:default"),
   create: vi.fn((threadId: string, metadata: Record<string, unknown>) => ({
     thread_id: threadId,
     metadata: JSON.stringify(metadata),
@@ -25,7 +26,11 @@ vi.mock("electron-store", () => ({
 }))
 vi.mock("./workspace-validation", () => ({ validateWorkspaceDirectory: mocks.validate }))
 vi.mock("../db", () => ({ createThread: mocks.create, getRendererReadableThreadWorkspacePaths: mocks.approvedThreads }))
-vi.mock("../storage", () => ({ getOpenworkDir: () => "/unused", readGlobalWorkspacePathProvenance: mocks.approvedGlobal }))
+vi.mock("../storage", () => ({
+  getOpenworkDir: () => "/unused",
+  getStoredDefaultModelId: mocks.storedDefault,
+  readGlobalWorkspacePathProvenance: mocks.approvedGlobal
+}))
 vi.mock("../ipc/models", () => ({ getDefaultModel: () => null }))
 vi.mock("../models/registry", () => ({ getSelectableModelConfigOrDefault: mocks.initialModel }))
 vi.mock("../ipc/recent-workspace", () => ({ resolveRecentWorkspacePath: async () => mocks.recentPath }))
@@ -143,23 +148,50 @@ describe("new thread workspace policy", () => {
 
   it("starts a new desktop conversation with the available Maodou preference", async () => {
     mocks.initialModel.mockReturnValue({ ref: MAODOU_PRO_MODEL_REF })
-    const thread = await createThreadService(undefined, { preferMaodou: true })
+    const thread = await createThreadService(undefined, { modelPriority: "maodou" })
     expect(mocks.initialModel).toHaveBeenCalledExactlyOnceWith(MAODOU_PRO_MODEL_REF)
     expect(thread.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF, preferMaodou: true })
   })
 
   it("only marks the thread when Maodou was selected automatically", async () => {
     mocks.initialModel.mockReturnValue({ ref: "custom:default" })
-    const fallback = await createThreadService(undefined, { preferMaodou: true })
+    const fallback = await createThreadService(undefined, { modelPriority: "maodou" })
     expect(fallback.metadata).toMatchObject({ model: "custom:default" })
     expect(fallback.metadata).not.toHaveProperty("preferMaodou")
 
     const explicit = await createThreadService(
       { model: MAODOU_PRO_MODEL_REF, preferMaodou: true },
-      { preferMaodou: true }
+      { modelPriority: "maodou" }
     )
     expect(explicit.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF })
     expect(explicit.metadata).not.toHaveProperty("preferMaodou")
     expect(mocks.initialModel).toHaveBeenCalledOnce()
+  })
+
+  it.each(["custom:default", MAODOU_PRO_MODEL_REF, "builtin:maodou-ultra"])(
+    "keeps the saved default %s on the normal routing path", async ref => {
+      mocks.storedDefault.mockReturnValueOnce(ref)
+      mocks.initialModel.mockReturnValue({ ref })
+      const thread = await createThreadService(undefined, { modelPriority: "default" })
+      expect(mocks.initialModel).toHaveBeenCalledExactlyOnceWith(ref)
+      expect(thread.metadata?.model).toBe(ref)
+      expect(thread.metadata).not.toHaveProperty("preferMaodou")
+    }
+  )
+
+  it("applies changes only to new desktop conversations without an explicit selection", async () => {
+    mocks.initialModel.mockImplementation((ref: string) => ({ ref }))
+    const first = await createThreadService(undefined, { modelPriority: "maodou" })
+    const second = await createThreadService(undefined, { modelPriority: "default" })
+    const explicit = await createThreadService(
+      { model: "custom:manual", preferMaodou: true }, { modelPriority: "default" }
+    )
+    await createThreadService()
+    expect(first.metadata).toMatchObject({ model: MAODOU_PRO_MODEL_REF, preferMaodou: true })
+    expect(second.metadata?.model).toBe("custom:default")
+    expect(explicit.metadata?.model).toBe("custom:manual")
+    expect(explicit.metadata).not.toHaveProperty("preferMaodou")
+    expect(mocks.initialModel).toHaveBeenCalledTimes(2)
+    expect(mocks.storedDefault).toHaveBeenCalledOnce()
   })
 })

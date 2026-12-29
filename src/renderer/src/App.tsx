@@ -1,3 +1,7 @@
+import {
+  DEFAULT_BOT_VIEW, botMainConversationSelection, boardWorkConversation, restoreBoardReturn, useBotViewStore, type HarnessBoardReturn
+} from "@/components/bots/view-store"
+import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
 import { setFullSideView, useBtwChat, useDesktopBtwViewport } from "./lib/btw-chat"
 import { ProjectAgentWorkspaceHost } from "@/components/dashboard/ProjectAgentWorkspaceHost"
@@ -46,7 +50,7 @@ import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
 import { useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
 import { activateDesignMode, closeDraftResourcePanel } from "@/components/requirement/useProductModeController"
 import { hasOpenModalDialog } from "@/lib/modal-dialog"
-const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
+const BotsHubView = lazy(() => import("@/components/task-board/BotsHubView").then(m => ({ default: m.BotsHubView })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
 )
@@ -85,6 +89,7 @@ import { ElectronIPCTransport } from "@/lib/electron-transport"
 import { getThemeDefinition } from "@/lib/theme-registry"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { initMMJ, updateMMJUserInfo } from "../js/mmjUtils"
+import { useZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
 import { AttachmentConfirmationDialog } from "@/components/chat/AttachmentConfirmationDialog"
 import { toast, Toaster } from "sonner"
 import { useShallow } from "zustand/react/shallow"
@@ -245,6 +250,23 @@ function AnimatedThreadSidebar({
   )
 }
 
+const ZhaohuGroupDialog = lazy(() => import("@/components/bots/ZhaohuGroupDialog"))
+
+function ZhaohuGroupDialogHost() {
+  const request = useZhaohuGroupRequest(state => state.pending)
+  if (!request) return null
+  return (
+    <Suspense fallback={null}>
+      <ZhaohuGroupDialog key={request.id} client={window.api.bots} request={request} onOpen={(botId, conversationId) => {
+        const hostId = window.api.bots.hostId
+        const views = useBotViewStore.getState()
+        views.update(hostId, { ...botMainConversationSelection(views.hosts[hostId], botId, conversationId), showArchived: false })
+        useAppStore.getState().setMainView("bots")
+      }} />
+    </Suspense>
+  )
+}
+
 function App(): React.JSX.Element {
   const themePreference = useSyncExternalStore(
     subscribeThemePreference,
@@ -349,12 +371,33 @@ function App(): React.JSX.Element {
   const [isLoading, setIsLoading] = useState(true)
   const [leftWidth, setLeftWidth] = useState(LEFT_DEFAULT)
   const [workerSplitLeftPercent, setWorkerSplitLeftPercent] = useState(50)
+  const [harnessBoardEntry, setHarnessBoardEntry] = useState<HarnessBoardReturn>()
+  const clearHarnessBoardEntry = useCallback(() => setHarnessBoardEntry(undefined), [])
+  const openHarnessBoardEntry = useCallback((entry: HarnessBoardReturn) => {
+    setHarnessBoardEntry(entry)
+    useAppStore.getState().setMainView("harness")
+  }, [])
+  const openHarnessBoardWork = useCallback((work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn,
+    destination: Parameters<OpenWorkThread>[1]) => {
+    const hostId = window.api.bots.hostId
+    const store = useBotViewStore.getState()
+    store.update(hostId, boardWorkConversation(work, destination, store.hosts[hostId] ?? DEFAULT_BOT_VIEW, target))
+    useAppStore.getState().setMainView("bots")
+  }, [])
   const [harnessSessionThreadId, setHarnessSessionThreadId] = useState<string | null>(null)
   // Version and local-IP metadata belong to the application lifetime, not to a
   // ChatContainer. Keeping these listeners here avoids repeating IPC requests
   // and user-info refreshes every time a thread surface remounts.
   useEffect(() => {
     const { ipcRenderer } = window.electron
+    const removeBoardListener = ipcRenderer.on("bots:board:open", (hostId, workId) => {
+      if (hostId !== window.api.bots.hostId || typeof workId !== "string" || !workId) return
+      useBotViewStore.getState().update(window.api.bots.hostId, {
+        ...restoreBoardReturn(null), boardScope: "all", boardProjectId: null,
+        boardProjectTab: "tasks", selectedBoardWorkId: workId
+      })
+      useAppStore.getState().setMainView("bots")
+    })
     const removeVersionListener = ipcRenderer.on("version", (version: unknown) => {
       if (typeof version !== "string" || !version) return
       localStorage.setItem("version", version)
@@ -379,6 +422,7 @@ function App(): React.JSX.Element {
     ])
 
     return () => {
+      if (typeof removeBoardListener === "function") removeBoardListener()
       if (typeof removeVersionListener === "function") removeVersionListener()
       if (typeof removeIpListener === "function") removeIpListener()
     }
@@ -715,8 +759,12 @@ function App(): React.JSX.Element {
   // Set platform-specific titlebar insets and track zoom
   useLayoutEffect(() => {
     const platform = window.electron?.process?.platform
+    const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
 
     const updateInsets = (zoom: number): void => {
+      // Only the macOS window controls overlap the top of the web content.
+      const topInset = platform === "darwin" ? Math.ceil(TRAFFIC_LIGHT_BOTTOM_SCREEN / zoom) : 0
+      document.documentElement.style.setProperty("--titlebar-inset-top", `${topInset}px`)
       if (platform === "darwin") {
         const TRAFFIC_LIGHT_X = 16
         const TRAFFIC_LIGHT_WIDTH = 70
@@ -739,7 +787,6 @@ function App(): React.JSX.Element {
       if (detectedZoom > 0.5 && detectedZoom < 3) {
         setZoomLevel(detectedZoom)
 
-        const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
         const TITLEBAR_HEIGHT_CSS = 36
         const titlebarScreenHeight = TITLEBAR_HEIGHT_CSS * detectedZoom
         const extraPaddingScreen = Math.max(0, TRAFFIC_LIGHT_BOTTOM_SCREEN - titlebarScreenHeight)
@@ -1380,7 +1427,8 @@ function App(): React.JSX.Element {
                 )}
 
                 {renderedMainView === "bots" ? (
-                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsWorkspace /></Suspense>
+                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsHubView onReturnToHarness={openHarnessBoardEntry}
+                    onOpenWorkbench={() => useAppStore.getState().setMainView("thread")} /></Suspense>
                 ) : renderedMainView === "kanban" ? (
                   <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
                     <Suspense
@@ -1596,6 +1644,9 @@ function App(): React.JSX.Element {
                   >
                     <HarnessBoardView
                       onActiveSessionThreadChange={handleHarnessActiveSessionThreadChange}
+                      initialBoardEntry={harnessBoardEntry}
+                      onBoardEntryHandled={clearHarnessBoardEntry}
+                      onOpenBoardWork={openHarnessBoardWork}
                     />
                     <PageEntryGuide
                       active={!showCustomizeView}
@@ -1747,6 +1798,7 @@ function App(): React.JSX.Element {
         accountRevision={accountRevision}
         enabled={dashboardAllowed === true}
       />
+      <ZhaohuGroupDialogHost />
       <AttachmentConfirmationDialog />
       <Toaster position="top-center" richColors duration={2200} theme={toastTheme} />
     </ThreadProvider>

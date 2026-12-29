@@ -157,14 +157,19 @@ function questionReceipt(call: ToolCall, result: Message) {
     const answers = record(receipt.answers)
     const questions = call.args?.questions
     if (!answers || !Array.isArray(questions)) return
+    let skipped = 0
     const submitted = status === "submitted" ? questions.flatMap(item => {
       const question = record(item)
       if (typeof question?.id !== "string" || typeof question.question !== "string") return []
       const answer = record(answers[question.id])
+      if (answer?.questionId === question.id && answer.type === "skipped") {
+        skipped++
+        return []
+      }
       const text = answer?.questionId === question.id ? selectedAnswer(answer, question.options) : ""
       return text.trim() ? [{ question: question.question, answer: text }] : []
     }) : []
-    if (status === "submitted" && (!submitted.length || submitted.length !== questions.length)) return
+    if (status === "submitted" && (!submitted.length || submitted.length + skipped !== questions.length)) return
     return { status, answers: submitted }
   } catch {
     return

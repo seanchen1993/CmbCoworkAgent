@@ -12,7 +12,7 @@ import { prepareGitPanelWrite } from "../services/git-worktree-write-gate"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import * as recovery from "../services/git-push-recovery"
 import * as gitProcess from "../services/git-graph-process"
-import { ApprovalDecisionBroker } from "../agent/approval-decision-broker"
+import { ApprovalDecisionBroker, approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ApprovalRequest } from "../types"
 import { resolveGitOperationPath } from "../services/git-repository-discovery"
 
@@ -102,6 +102,21 @@ beforeEach(() => {
   writeFileSync(path.join(target, "same.txt"), "target modified\n")
 })
 afterAll(() => rmSync(container, { recursive: true, force: true }))
+
+function openCommitApproval(id: string, cwd = target) {
+  approvalDecisionBroker.register({
+    threadId: "task",
+    runtimeThreadId: "task",
+    request: {
+      id, operation: "git_commit", cwd, safety_level: "needs_approval",
+      tool_call: { id, name: "execute", args: {} },
+      allowed_decisions: ["approve", "reject"], allowed_approval_types: ["approve", "reject"]
+    },
+    resolve: vi.fn()
+  })
+  onTestFinished(() => approvalDecisionBroker.unregister(id))
+  return { agentInitiated: true, approvalRequestId: id }
+}
 
 describe("Git panel task repository reads", { timeout: 30_000 }, () => {
   const event = { sender: Object.assign(new EventEmitter(), { id: 77 }) } as unknown as IpcMainInvokeEvent
@@ -365,10 +380,11 @@ describe("Git panel task repository reads", { timeout: 30_000 }, () => {
     onTestFinished(() => selector.mockRestore())
     mock.projection.mockResolvedValue({ metadata: { workspacePath: repo } })
     mock.thread.mockReturnValue({ metadata: JSON.stringify({ workspacePath: repo }), created_at: 1 })
+    const approval = openCommitApproval("oversized-selection", repo)
     const commit = () => invoke("commitWorktree", {
       message: "C-1 #comment feat:large selection #CMBDevClaw",
       filePaths: paths,
-      options: { worktreePath: repo, agentInitiated: true }
+      options: { worktreePath: repo, ...approval }
     })
     const gitDir = path.join(repo, ".git")
     const leftovers = () => readdirSync(gitDir).filter(name =>
@@ -1559,7 +1575,7 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
       filePaths: ["same.txt"],
       options: {
         ...options,
-        agentInitiated: true,
+        ...openCommitApproval("reviewed-commit"),
         commitPreviewRevision: preview.commitPreviewRevision
       }
     }
@@ -1578,8 +1594,10 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
     expect(await commit()).toMatchObject({ success: false })
     writeFileSync(path.join(target, "unrelated.txt"), "pre-staged\n")
     git(target, "add", "unrelated.txt")
-    expect(await commit()).toMatchObject({ success: true })
+    const result = await commit()
     const sha = git(target, "rev-parse", "HEAD")
+    expect(result).toMatchObject({ success: true, commitSha: sha })
+    expect(approvalDecisionBroker.get("reviewed-commit")).toBeNull()
     expect(sha).not.toBe(original)
     expect(git(target, "show", "--pretty=format:", "--name-only", sha)).toBe("same.txt")
     expect(git(target, "diff", "--cached", "--name-only")).toBe("unrelated.txt")
@@ -1617,11 +1635,11 @@ describe("task-bound commit review", { timeout: 30_000 }, () => {
       filePaths: ["same.txt"],
       options: {
         ...options,
-        agentInitiated: true,
+        ...openCommitApproval("hook-rejected-commit"),
         commitPreviewRevision: preview.commitPreviewRevision
       }
     })
-    expect(result.success).toBe(false)
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("pre-commit") })
     expect(git(target, "write-tree")).toBe(stagedTree)
     expect(git(target, "rev-parse", "HEAD")).toBe(original)
   })

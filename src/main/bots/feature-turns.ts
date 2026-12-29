@@ -1,26 +1,27 @@
+import type { stopFeatureTarget } from "./feature-control"
 import type { FeatureOwner } from "./feature-store"
 
 /** A linked thread may later be run by the desktop. Only the particular Bot submission owns this signal. */
 export class BotFeatureTurns {
+  // Cardless stops have no durable operation. Keep their original target and result for this task only.
+  readonly stops = new Map<string, Map<string, { input: string; result: ReturnType<typeof stopFeatureTarget> }>>()
   private readonly turns = new Map<
     string,
     {
       followId: string
       botId: string
-      bindingId?: string
       operationId: string
       phase: "running" | "question" | "approval"
       controller: AbortController
     }
   >()
 
-  begin(owner: FeatureOwner, threadId: string, operationId: string, bindingId?: string) {
+  begin(owner: FeatureOwner, threadId: string, operationId: string) {
     if (this.turns.has(threadId)) throw new Error("此项目会话仍在执行上一轮交办")
     const controller = new AbortController()
     const entry = {
       followId: owner.id,
       botId: owner.botId,
-      bindingId,
       operationId,
       controller,
       phase: "running" as const
@@ -63,10 +64,9 @@ export class BotFeatureTurns {
     turn.controller.abort()
     return true
   }
-  cancel(botId?: string, bindingId?: string) {
+  cancel(botId?: string) {
     for (const turn of this.turns.values())
-      if ((!botId || turn.botId === botId) && (!bindingId || turn.bindingId === bindingId))
-        turn.controller.abort()
+      if (!botId || turn.botId === botId) turn.controller.abort()
   }
   cancelFollow(followId: string) {
     for (const turn of this.turns.values())

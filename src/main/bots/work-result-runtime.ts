@@ -1,6 +1,5 @@
 import { coordinatorTranscriptContentToText } from "../../shared/internal-notification-turn"
 import { BotError, type BotDefinition, type BotTask } from "../../shared/bots/contracts"
-import { botWorkAttachmentHref, botWorkHistoryHref, botWorkHref } from "../../shared/bots/work-history"
 import { getThreadMessagesByIds } from "../db"
 import { readThreadMessagesPageInWorker } from "../thread-message-hydration/client"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
@@ -11,7 +10,7 @@ import { verifiedWorkResultThread } from "./work-result-thread"
 import { botHistoryMessageBody } from "./work-history"
 import { announceBotResultMessage, persistBotResultMessage, completeBotResultMessage } from "./work-result-publication"
 import { botSnapshotSourceRoot } from "./attachment-storage"
-import { botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultMoreAttachmentsLabel, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
+import { BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT, botPublicationLease, RetryableBotWorkPublicationError, normalWorkResultSummary, hasWorkCommandOutput, workResultFooter, workResultServiceReadAllowance, type BotWorkResultCommandReference, type BotWorkResultAttachmentReference } from "./work-result-settlement"
 import { isBinaryExtension } from "../ipc/plugin-file-gates"
 
 const MAX_RESULT_TEXT_RECORDS = 3
@@ -151,6 +150,23 @@ export function createWorkResultEvidenceAccess(
           }
         }
       }
+      const memberRoots = new Map<string, string>()
+      for (const delivery of context.combinedFiles ?? []) {
+        const owner = delivery.owner
+        try {
+          let root = memberRoots.get(owner.workId)
+          if (!root) {
+            const member = host.getWork(bot.id, owner.workId)
+            const current = verifiedWorkResultThread(member)
+            if (member.threadId !== owner.threadId || current.incarnation !== owner.incarnation) continue
+            root = current.workspacePath
+            memberRoots.set(owner.workId, root)
+          }
+          snapshots.push({ kind: "snapshot", ...delivery, root: botSnapshotSourceRoot(delivery.file, root) })
+        } catch {
+          // A removed or rebound sibling can no longer supply evidence.
+        }
+      }
       for (const command of context.commands) {
         if (!command.result.output && command.result.exitCode == null) continue
         commandReferences.set(referenceKey(command.sourceTaskId, command.id), {
@@ -281,6 +297,15 @@ export function createWorkResultEvidenceAccess(
     })
     return includeWorkResultAnswers(latest, previous)
   }
+  const fileChoices = [
+    ...(original.defaultAttachments ?? []).map((ref, i) => ({
+      workId: original.work.id, name: original.retainedFiles.names[i], evidenceId: reader.snapshotId(ref)
+    })),
+    ...(original.combinedFiles ?? []).slice(0, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT).map(item => ({
+      workId: item.owner.workId, name: item.file.name, evidenceId: reader.snapshotId(item),
+      task: original.combinedResults?.find(member => member.workId === item.owner.workId)?.title
+    }))
+  ]
   const selection: { attachments?: BotWorkResultAttachmentReference[] } = {}
   // One small formal output gives an explicitly requested second reviewer first-hand
   // evidence without a catalogue round trip. Other files stay available through the tools.
@@ -304,7 +329,7 @@ export function createWorkResultEvidenceAccess(
   }
   // Historical ready services are not automatically dependencies of this report.
   const serviceIds = new Set<string>()
-  return { current, reader, commandReferences, inspectedCommands, serviceIds, selection, referenceKey, readProcess, readIndependentFile }
+  return { current, reader, fileChoices, commandReferences, inspectedCommands, serviceIds, selection, referenceKey, readProcess, readIndependentFile }
 }
 
 export async function publishWorkResult(
@@ -322,24 +347,33 @@ export async function publishWorkResult(
   try {
     const pending = host.workResultPublication(task.id)
     if (!pending) throw new BotError("CONFLICT", "原结果交付身份已变化。")
+    if (task.origin.groupReplySource && !host.groupReplyAllowed(task)) {
+      const original = host.getWork(bot.id, pending.workId)
+      if (original.threadId !== pending.workThreadId || verifiedWorkResultThread(original).incarnation !== pending.incarnation)
+        throw new BotError("CONFLICT", "原任务会话已变化，无法保存成果。")
+      // The saved packet stays on its original work. The parent chat may now serve a different group.
+      host.acknowledgeWorkResultPublication(task.id)
+      return
+    }
     written = getThreadMessagesByIds(task.threadId, [pending.responseMessageId ?? task.requestId])[0] ?? null
     // A normal reply exists before publication. Refresh dependencies only while
     // it still contains the original text, never after links have been committed.
     const unfinished = pending.responseMessageId && written?.role === "assistant" &&
       coordinatorTranscriptContentToText(written.content).trim() === (pending.responseText ?? pending.summary)
-    publication = (!written || unfinished ? host.workResultPublication(task.id, true) : pending) ?? pending
+    const current = !written || unfinished ? host.workResultPublication(task.id, true) : pending
+    if (!current) return // Withdrawn while checking the destination. Never fall back to a stale packet.
+    publication = current
     work = host.getWork(bot.id, publication.workId)
     identity = verifiedWorkResultThread(work)
-    if ((work.source ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
+    if ((work.spaceId || work.source || work.threadContext?.groupScopeId ? work.parentThreadId !== task.threadId : bot.threadId !== task.threadId) ||
+        (work.spaceId && host.projectConfigForThread(task.threadId, bot.id)?.spaceId !== work.spaceId) ||
         work.threadId !== publication.workThreadId || identity.incarnation !== publication.incarnation)
       throw new BotError("CONFLICT", "原任务会话已变化，无法交付。")
   } catch (error) {
     if (signal.aborted || error instanceof BotError) throw error
     throw new RetryableBotWorkPublicationError({ cause: error })
   }
-  const historyHref = (messageId: string) =>
-    botWorkHistoryHref({ workId: work.id, messageId, incarnation: identity.incarnation })
-  const links = publication.attachments.map((item) => {
+  for (const item of publication.attachments) {
     const owner = item.owner
     if (owner) {
       const sibling = host.getWork(bot.id, owner.workId)
@@ -347,31 +381,12 @@ export async function publishWorkResult(
           sibling.audienceKey !== work.audienceKey || verifiedWorkResultThread(sibling).incarnation !== owner.incarnation)
         throw new BotError("CONFLICT", "关联成果的原会话已变化。")
     }
-    const name = item.file.name
-      .replace(/\p{Cc}/gu, " ")
-      .replace(/([\\[\]])/g, "\\$1")
-      .slice(0, 160)
-    const messageId = item.assistantMessageId ?? item.finalMessageId
-    if (!messageId) return `- [${name}](${botWorkHref(owner?.workId ?? work.id)})`
-    const href = publication.attachmentLinkVersion === 1 && item.assistantMessageId
-      ? botWorkAttachmentHref({ workId: owner?.workId ?? work.id, messageId: item.assistantMessageId,
-          incarnation: owner?.incarnation ?? identity.incarnation, callId: item.callId, fileIndex: item.fileIndex })
-      : botWorkHistoryHref({ workId: owner?.workId ?? work.id, messageId, incarnation: owner?.incarnation ?? identity.incarnation })
-    return `- [${name}](${href})`
-  })
-  const more = publication.moreAttachments
-  const moreHref = more?.messageId ? historyHref(more.messageId) :
-    publication.finalMessageId ? historyHref(publication.finalMessageId) : botWorkHref(work.id)
+  }
   const summary = publication.responseMessageId ? normalWorkResultSummary(publication.summary, work.id, publication) : publication.summary
-  const suffix = [
-    ...(links.length ? [links.join("\n")] : []),
-    ...(more ? [`[${workResultMoreAttachmentsLabel(more.count)}，点击查看](${moreHref})`] : []),
-    ...(publication.finalMessageId
-      ? [`[查看原任务结果](${historyHref(publication.finalMessageId)})`]
-      : [])
-  ].join("\n\n")
+  const suffix = workResultFooter(publication)
   const withLinks = (text: string) => [text, ...(suffix ? [suffix] : [])].join("\n\n")
   const content = withLinks(summary)
+  let boardNotified = false
   try {
     prepareMainThread()
     if (publication.responseMessageId) {
@@ -381,7 +396,7 @@ export async function publishWorkResult(
     } else {
       persistBotResultMessage(task.threadId, publication.id, content, task.createdAt, written)
     }
-    if (!host.acknowledgeWorkResultPublication(task.id)) return
+    if (!host.acknowledgeWorkResultPublication(task.id, () => { boardNotified = true })) return
   } catch (error) {
     if (signal.aborted || error instanceof BotError) throw error
     throw new RetryableBotWorkPublicationError({ cause: error })
@@ -390,6 +405,7 @@ export async function publishWorkResult(
   const ready = publication.kind === "ready"
   const reported = publication.kind === "reported"
   await announceBotResultMessage({
+    notify: !boardNotified,
     threadId: task.threadId,
     id: publication.responseMessageId ?? publication.id,
     content,

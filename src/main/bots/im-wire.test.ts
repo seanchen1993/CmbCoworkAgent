@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { snapshotBotDeliveryFile } from "./file-copy"
-import { afterEach, expect, it } from "vitest"
+import { afterEach, expect, it, vi } from "vitest"
 import { WebSocketServer, type WebSocket } from "ws"
 import { DatabaseSync } from "node:sqlite"
 import { ImGatewayWsClient } from "../services/im/gateway-ws-client"
@@ -11,6 +11,14 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
 import type { BotImBinding } from "../../shared/bots/im-channel"
+import { groupCreationReason } from "../../shared/bots/im-create-group"
+
+it("only accepts known group creation diagnostics from the gateway", () => {
+  expect(groupCreationReason("GROUP_CREATOR_NAME_MISSING")).toBe("GROUP_CREATOR_NAME_MISSING")
+  for (const value of [undefined, "", "FUTURE_CODE", "__proto__", "constructor", { reason: "raw" }]) {
+    expect(groupCreationReason(value)).toBe("GROUP_CREATE_NOT_NEGOTIATED")
+  }
+})
 
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => {
@@ -49,6 +57,7 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     legacy = 0,
     socket: WebSocket | undefined,
     offerBot = true
+  const quitMessages: unknown[] = []
   const errors: unknown[] = [],
     replies: Record<string, any>[] = [],
     acks: Record<string, any>[] = []
@@ -100,6 +109,9 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
         body = frame.payload
       if (frame.type === "HELLO") {
         expect(body.protocolExtensions).toContain("bot-channel-v1")
+        expect(body.protocolExtensions).toContain("bot-group-mentions-v1")
+        expect(body.protocolExtensions).toContain("bot-group-create-v1")
+        expect(body.protocolExtensions).toContain("bot-group-create-diagnostics-v1")
         send(
           peer,
           "WELCOME",
@@ -108,7 +120,8 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
             principalId: "owner",
             serverTime: new Date().toISOString(),
             heartbeatIntervalSeconds: 60,
-            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1"] } : {})
+            ...(offerBot && kind === "dm" ? { groupCreationUnavailableReason: "GROUP_CREATOR_IDENTITY_MISMATCH" } : {}),
+            ...(offerBot ? { protocolExtensions: ["bot-channel-v1", "bot-cards-v1", "bot-files-v1", ...(kind === "dm" ? ["bot-quit-v1"] : ["bot-group-mentions-v1", "bot-group-create-v1"])] } : {})
           },
           frame.commandId
         )
@@ -122,6 +135,13 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
           },
           frame.commandId
         )
+      else if (frame.type === "BOT_GROUP_MEMBER_SEARCH") {
+        expect(body).toEqual({ schemaVersion: 1, bindingId: binding.id, expectedVersion: 1, keyword: "小林", offset: 20 })
+        send(peer, "BOT_GROUP_MEMBER_SEARCH_RESULT", {schemaVersion: 1, hasMore: false,
+          members: [{ memberRef: "a".repeat(64), name: "林一", nickname: "小林", role: "member" }] }, frame.commandId)
+      }
+      else if (frame.type === "BOT_BINDING_COMMAND" && body.action === "app_quit")
+        quitMessages.push(body.targets)
       else if (frame.type === "BOT_BINDING_COMMAND")
         send(
           peer,
@@ -203,6 +223,18 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
   client.start()
   await wait(() => client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(true)
+  expect(client.supportsGroupCreation()).toBe(kind === "group")
+  expect(client.groupCreationUnavailableReason()).toBe(kind === "group" ? undefined : "GROUP_CREATOR_IDENTITY_MISMATCH")
+  if (kind === "dm") {
+    const denial = await service.createGroup({ operationId: "unavailable", expectedScope: "test",
+      botId: bot.id, groupName: "测试群", members: [], selection: {mode:"independent"} })
+    expect(denial).toMatchObject({status:"failed", unavailableReason:"GROUP_CREATOR_IDENTITY_MISMATCH",
+      message:expect.stringContaining("账号不一致")})
+    await expect(client.botBindingCommand({action: "create", kind: "group", botId: bot.id,
+      label: bot.name, provision: true})).rejects.toMatchObject({reasonCode: "BOT_GROUP_CREATE_DISABLED"})
+    await expect(client.botBindingCommand({action: "create_group", bindingId: binding.id,
+      groupName: "群聊", expectedVersion: 1, members: []})).rejects.toMatchObject({reasonCode: "BOT_GROUP_CREATE_DISABLED"})
+  }
   await service.create(bot.id, kind, "create")
   const event = {
     schemaVersion: 1,
@@ -262,22 +294,53 @@ it.each(["group", "dm"] as const)("routes %s through WebSocket", async (kind) =>
     expect(runs).toBe(2)
     expect(errors).toEqual([])
     unsubscribe()
+    const page = await service.searchGroupMembers(before.id, "小林", 20)
+    expect(page.members).toEqual([{ memberRef: "a".repeat(64), name: "林一", nickname: "小林", role: "member" }])
+    host.sendImConversation(bot.id, before.id, "address-member", "请帮忙核对", "group", [], undefined, undefined, [page.members[0].memberRef])
+    await wait(() => replies.length === 4 && fileDeliveries === 3)
+    expect(replies[2].message.mentionMemberRefs).toEqual(["a".repeat(64)])
+    expect(replies[3].message.mentionMemberRefs).toBeUndefined()
+    const refs = [page.members[0].memberRef]
+    expect(await service.sendSpaceNotification(before.id, "user-input-request:one:0", "请确认", () => true, refs)).toBe(true)
+    expect(replies.slice(4).map(r => r.message)).toEqual([{ type: "text", content: "请确认", mentionMemberRefs: refs }])
+    expect(await service.sendSpaceNotification(before.id, "user-input-request:cancel:0", "已取消", () => false, refs)).toBe(false)
+    expect(replies).toHaveLength(5)
   }
   if (kind === "dm") {
+    await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
     host.send({ botId: bot.id, requestId: "app-input", message: "App 主对话" })
-    await wait(() => replies.length === 2)
-    await wait(() => fileDeliveries === 2)
+    await wait(() => replies.length === 2 && fileDeliveries === 2)
     expect(runs).toBe(2)
-    expect(replies[1].conversationKey).toBe(binding.conversationKey)
-    expect(replies[1].deliveryId).not.toBe(replies[0].deliveryId)
+    expect(replies.map(reply => reply.message.content)).toEqual([
+      "已收到群内交办",
+      "已收到群内交办"
+    ])
+    expect(replies.every(reply => reply.conversationKey === binding.conversationKey)).toBe(true)
+    expect(replies.every(reply => !reply.message.mentionMemberRefs)).toBe(true)
+    expect(new Set(replies.map(reply => reply.deliveryId)).size).toBe(2)
     expect(legacy).toBe(0)
     expect(errors).toEqual([])
+  }
+  const targets = [{ id: binding.id, version: binding.version, running: 0 }]
+  const snapshotAtQuit = vi.fn(() => targets)
+  client.announceAppQuit(snapshotAtQuit)
+  client.announceAppQuit(snapshotAtQuit)
+  if (kind === "dm") {
+    await wait(() => quitMessages.length > 0)
+    expect(quitMessages).toEqual([targets])
+    expect(snapshotAtQuit).toHaveBeenCalledTimes(1)
+  } else {
+    expect(snapshotAtQuit).not.toHaveBeenCalled()
   }
   // Downgrading to an old gateway clears the capability; the legacy route still works.
   offerBot = false
   client.reconnect()
   await wait(() => client.isAuthenticated() && !client.supportsBotChannel())
   expect(client.supportsBotCards()).toBe(false)
+  expect(client.supportsGroupMentions()).toBe(false)
+  expect(client.supportsGroupCreation()).toBe(false)
+  expect(client.groupCreationUnavailableReason()).toBe("GROUP_CREATE_NOT_NEGOTIATED")
+  await expect(client.searchGroupMembers(binding.id, 1, "", 0)).rejects.toThrow("未启用")
   expect(client.supportsBotFiles()).toBe(false)
   await expect(client.botFileCommand({ action: "abort", uploadId: "old" })).rejects.toThrow("升级网关")
   await expect(client.botBindingCommand({ action: "list", botId: bot.id })).rejects.toThrow()

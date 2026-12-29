@@ -1,4 +1,4 @@
-import { isLocalBotWork } from "../../shared/bots/work"
+import { isLocalBotWork, type BotWorkItem } from "../../shared/bots/work"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotConversationToolSource } from "../../shared/bots/thread-history"
 import { getThreadCore } from "../db"
@@ -164,5 +164,102 @@ export function removeBotWork(
     },
     assertLive,
     source
+  )
+}
+
+function tryGetThreadCore(threadId: string) {
+  try {
+    return getThreadCore(threadId)
+  } catch (error) {
+    if (error instanceof Error && /Database not initialized/i.test(error.message)) return null
+    throw error
+  }
+}
+
+export function deleteBoardBotWork(
+  host: LocalBotHost,
+  work: BotWorkItem,
+  deleteThread?: (threadId: string) => Promise<void>
+): Promise<BotWorkDeletionReceipt> {
+  const saved = host.workDeletionRecord(work.botId, work.id)
+  if (saved?.phase === "deleted") {
+    return Promise.resolve({
+      botId: work.botId,
+      workId: work.id,
+      state: "deleted",
+      ...(saved.incarnation ? { deletedThreadId: saved.threadId } : {})
+    })
+  }
+  const row = work.threadInitialized || work.conversation ? tryGetThreadCore(work.threadId) : null
+  if (row && !deleteThread) throw new BotError("CONFLICT", "会话清理服务尚未就绪")
+  const target: BotWorkDeletionTarget = saved
+    ? { ...saved, title: work.title }
+    : {
+        botId: work.botId,
+        workId: work.id,
+        threadId: work.threadId,
+        version: work.version,
+        audienceKey: work.audienceKey,
+        incarnation: row ? captureThreadIncarnation(row) : null,
+        title: work.title
+      }
+  if (row) {
+    if (!target.incarnation || !matchesThreadIncarnation(row, target.incarnation))
+      throw new BotError("CONFLICT", "原会话已变化，请重新确认。")
+    verifyWorkDeletionThread(work, row, threadMetadata(row))
+  }
+  return host.removeWork(
+    target,
+    async (readWork, ready) => {
+      const { threadId, incarnation } = target
+      const authorize = (
+        id: string,
+        currentRow: ThreadIncarnationRow,
+        metadata: Record<string, unknown>
+      ) => {
+        const currentWork = readWork()
+        if (
+          id !== threadId ||
+          currentWork.threadId !== threadId ||
+          !incarnation ||
+          !matchesThreadIncarnation(currentRow, incarnation)
+        )
+          throw new BotError("CONFLICT", "原会话身份已变化，已停止删除。")
+        verifyWorkDeletionThread(currentWork, currentRow, metadata)
+      }
+      const currentRow = work.threadInitialized || work.conversation ? tryGetThreadCore(threadId) : null
+      if (!currentRow) {
+        ready()
+        if (!incarnation) {
+          await withThreadRunMutationLock(threadId, async () => {
+            if (tryGetThreadCore(threadId))
+              throw new BotError("CONFLICT", "原会话在删除前已变化，请先核对状态。")
+            await removeUninitializedWorkInputPins(readWork())
+          })
+        }
+        return incarnation ? threadId : undefined
+      }
+      if (!deleteThread) throw new BotError("CONFLICT", "会话清理服务尚未就绪")
+      const metadata = threadMetadata(currentRow)
+      authorize(threadId, currentRow, metadata)
+      const currentWork = readWork()
+      if (
+        currentWork.conversation?.origin === "existing" &&
+        (metadata.botLocalConversation === true || currentWork.conversation.state === "detaching")
+      ) {
+        const { unlinkWorkForSingleDeletion } = await import("./conversation-link-service")
+        await unlinkWorkForSingleDeletion(host, currentWork, readWork, () => {})
+      }
+      ready()
+      try {
+        await withBotThreadDeletionCheck(authorize, () => deleteThread(threadId))
+      } catch (error) {
+        if (tryGetThreadCore(threadId)) throw error
+      }
+      if (tryGetThreadCore(threadId))
+        throw new BotError("CONFLICT", "原会话删除结果未确认，请核对后重试。")
+      return threadId
+    },
+    () => {}
   )
 }

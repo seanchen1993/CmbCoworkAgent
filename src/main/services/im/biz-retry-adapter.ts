@@ -235,6 +235,7 @@ export class ImBizRetryAdapter {
     message?: string
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }): Promise<string> {
     const resolved = this.codes.resolve(input)
     if ("message" in resolved) return resolved.message
@@ -244,7 +245,8 @@ export class ImBizRetryAdapter {
       choice: input.choice,
       message: input.message,
       principalId: entry.principalId,
-      conversationKey: entry.conversationKey
+      conversationKey: entry.conversationKey,
+      isCurrent: input.isCurrent
     })
     this.codes.settle(code, result.applied)
     return result.message
@@ -267,6 +269,7 @@ export class ImBizRetryAdapter {
     message?: string
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }) {
     const bot = this.botRoutes.get(input.notificationId)
     const isCurrent = () => {
@@ -280,7 +283,8 @@ export class ImBizRetryAdapter {
         !!route &&
         (!bot || route === bot) &&
         route.principalId === input.principalId &&
-        route.conversationKey === input.conversationKey
+        route.conversationKey === input.conversationKey &&
+        input.isCurrent?.() !== false
       )
     }
     if (!isCurrent())

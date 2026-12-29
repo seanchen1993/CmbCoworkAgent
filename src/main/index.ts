@@ -35,7 +35,7 @@ const browserNativeMessagingHostLaunch = isBrowserNativeMessagingHostLaunch()
 const browserCdpPort = configureBrowserCdpEndpoint(app.commandLine)
 if (browserCdpPort !== null) {
   console.info(
-    `${MAIN_BROWSER_LOG_PREFIX} Browser CDP endpoint enabled on http://127.0.0.1:${browserCdpPort}.`
+    `${MAIN_BROWSER_LOG_PREFIX} Workbench browser automation configured on loopback port ${browserCdpPort}.`
   )
 }
 
@@ -80,6 +80,10 @@ import {
 import { setAppAttentionHandler } from "./app-attention-events"
 import { APP_ATTENTION_CHANNEL, isRendererAppAttentionPayload } from "../shared/app-attention"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL } from "../shared/startup-view"
+import {
+  NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL,
+  NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL
+} from "../shared/new-thread-model-priority"
 import {
   MODEL_RETRY_SETTINGS_GET_CHANNEL,
   MODEL_RETRY_SETTINGS_SET_CHANNEL
@@ -383,7 +387,7 @@ import { closeSkillPluginCatalogWorker } from "./skill-plugin-catalog/client"
 import { registerMcpHandlers } from "./ipc/mcp"
 import { registerScheduledTaskHandlers } from "./ipc/scheduled-tasks"
 import { registerBotHandlers } from "./ipc/bots"
-import { hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
+import { currentLocalBotHost, hasActiveBotRuns, stopLocalBotHost } from "./bots/local-service"
 import { registerHeartbeatHandlers } from "./ipc/heartbeat"
 import { registerMemoryHandlers } from "./ipc/memory"
 import { closeMemoryCatalogWorker } from "./memory-catalog/client"
@@ -502,6 +506,7 @@ import { startBuiltinModelAvailabilityRefresh, stopBuiltinModelAvailabilityRefre
 import { markFullBackupCleanupReady, runStartupSelfCheck } from "./updater/rollback"
 import {
   getGitChangeNoticeEnabled,
+  getNewThreadModelPriority,
   getOpenworkDir,
   getStartupView,
   getStoredAgentGraphRecursionLimit,
@@ -517,6 +522,7 @@ import {
   getWindowCloseBehavior,
   isKeepAwakeEnabled,
   setGitChangeNoticeEnabled,
+  setNewThreadModelPriority,
   setStartupView,
   setStoredAgentGraphRecursionLimit,
   setStoredAgentToolStrategy,
@@ -1232,7 +1238,9 @@ if (browserNativeMessagingHostLaunch) {
     // index. Prefers the backend event service (VITE_API_TRACE_BASE_URL) and
     // falls back to writing ES directly (VITE_ES_NODES); no-ops when neither is
     // configured.
-    if (harnessConfigAvailable) startHarnessStatusReporter()
+    if (harnessConfigAvailable) {
+      startHarnessStatusReporter(ids => currentLocalBotHost()?.telemetry.projectBindings(ids))
+    }
 
     // Initialize database
     await initializeDatabase()
@@ -1419,6 +1427,20 @@ if (browserNativeMessagingHostLaunch) {
         throw new Error("Startup settings are only available to the main window")
       }
       return setStartupView(view)
+    })
+
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL, (event) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return getNewThreadModelPriority()
+    })
+
+    ipcMain.handle(NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL, (event, value: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender.id !== mainWindow.webContents.id) {
+        throw new Error("New thread settings are only available to the main window")
+      }
+      return setNewThreadModelPriority(value)
     })
 
     ipcMain.handle(GIT_CHANGE_NOTICE_GET_CHANNEL, (event) => {
@@ -1798,6 +1820,10 @@ if (browserNativeMessagingHostLaunch) {
     if (harnessConfigAvailable) {
       managedRunScheduler.initialize({
         async start(schedule) {
+          if (schedule.botOperationId) {
+            const { startScheduledBotFeature } = await import("./bots/feature-command")
+            return startScheduledBotFeature(schedule)
+          }
           const window = mainWindow
           if (!window || window.isDestroyed()) {
             throw new Error("没有可用的应用主窗口，无法开始托管")
@@ -1813,7 +1839,14 @@ if (browserNativeMessagingHostLaunch) {
             delivery: createBrowserWindowAgentRunDelivery(window)
           })
         },
-        changed(event) {
+        changed(event, startedRun) {
+          const { schedule } = event
+          // Once a run exists its terminal event owns the notification.
+          if (!startedRun && schedule?.botOperationId && (schedule.status === "missed" || schedule.status === "failed")) {
+            void import("./bots/feature-service")
+              .then(({ publishFeatureScheduleFailure }) => publishFeatureScheduleFailure(schedule))
+              .catch(error => console.warn("[BotFeatures] 托管预约通知失败", error))
+          }
           for (const window of BrowserWindow.getAllWindows()) {
             if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
               window.webContents.send("harnessBoard:managedRunScheduleChanged", event)
@@ -1904,6 +1937,7 @@ if (browserNativeMessagingHostLaunch) {
       event.preventDefault()
       return
     }
+    builtinRobotManager.announceAppQuit()
     if (!activeSessions && !activeTasks && !pendingTraceReports) {
       sessionEndDone = true
       setAppQuitting(true)

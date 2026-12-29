@@ -32,6 +32,12 @@ export default async function verifyOwnedAutomation(service, engine, fixtureUrl,
       await fs.mkdir(workspace(scope), { recursive: true })
       await fs.writeFile(path.join(workspace(scope), "input.txt"), scope)
       const before = new Set(engine.context.pages())
+      if (scope.startsWith("work-")) {
+        const empty = await act(scope, { action: "observe" })
+        assert.equal(empty.pageId, null)
+        assert.deepEqual(empty.pages, [])
+        assert.deepEqual(new Set(engine.context.pages()), before)
+      }
       const opened = await act(scope, { action: "navigate", newTab: true, url: fixtureUrl })
       const page = (
         await Promise.all(

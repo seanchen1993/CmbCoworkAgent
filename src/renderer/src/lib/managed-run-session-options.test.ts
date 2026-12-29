@@ -76,7 +76,7 @@ describe("managed run session options", () => {
     )
     expect(options.map((option) => option.disabledReason)).toEqual(["会话不可用", "缺少工作区"])
   })
-  it("defaults to the last managed session only if it is still available", () => {
+  it("selects only an explicit or unambiguous available session", () => {
     const options = buildManagedRunSessionOptions(
       [session("previous"), session("other")],
       new Map([
@@ -86,6 +86,9 @@ describe("managed run session options", () => {
       {},
       {}
     )
+    expect(getManagedRunInitialSession(options)).toBeUndefined()
+    expect(getManagedRunInitialSession(options.slice(0, 1))?.threadId).toBe("previous")
+    expect(getManagedRunInitialSession(options.slice(0, 1), "deleted")).toBeUndefined()
     expect(getManagedRunInitialSession(options, "previous")?.threadId).toBe("previous")
     expect(getManagedRunInitialSession(options, "deleted")).toBeUndefined()
     expect(

@@ -37,6 +37,7 @@ import type {
 import { formatHarnessStageName } from "../../shared/harness-stage-bucket"
 import { parseHookTimestamp } from "../../shared/hook-time"
 import { buildEvent } from "./event-reporter"
+import type { ProjectBotBinding } from "../bots/telemetry-store"
 
 /** Poll cadence: report project status every 20 minutes. */
 const POLL_INTERVAL_MS = 20 * 60 * 1000
@@ -56,6 +57,20 @@ const WRITE_TIMEOUT_MS = 10_000
 const ARCHIVED_REPORT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 
 let started = false
+type BindingReader = (ids: readonly string[]) => Map<string, ProjectBotBinding> | undefined
+let bindingReader: BindingReader | undefined
+const pendingWrites = new Map<string, Promise<"reported" | "skipped">>()
+const pollingBatches = new Set<Map<string, ProjectBotBinding>>()
+
+function readBindings(ids: readonly string[]) {
+  try {
+    return bindingReader?.(ids)
+  } catch (error) {
+    // A Bot storage failure is unknown, not evidence that the project was unbound.
+    console.warn("[HarnessStatusReporter] Cannot read project Bot bindings:", error)
+    return undefined
+  }
+}
 
 // ─────────────────────────────────────────────────────────
 // ES config (same env contract as dashboard.ts / code-adoption-push-updater.ts)
@@ -154,7 +169,8 @@ function toFeatureSnapshot(feature: HarnessFeatureSummary): Record<string, unkno
 
 async function buildProjectDoc(
   project: HarnessProjectListItem,
-  detail: HarnessProjectDetailViewModel | undefined
+  detail: HarnessProjectDetailViewModel | undefined,
+  binding: ProjectBotBinding | undefined
 ): Promise<{ docId: string; doc: Record<string, unknown> }> {
   const features = (detail?.runs ?? []).map(toFeatureSnapshot)
   const docId = projectDocId(project.projectId)
@@ -173,6 +189,7 @@ async function buildProjectDoc(
   // every other event doc in the index.
   const doc = buildEvent("harness.project.snapshot", "harness", {
     projectId: project.projectId,
+    ...binding,
     name: project.name,
     description: project.description,
     projectCode: project.projectCode,
@@ -232,9 +249,16 @@ async function buildProjectDoc(
 // ─────────────────────────────────────────────────────────
 
 // The relay uses the same atomic replacement. Never copy a flag from a prior GET.
-const replaceProjectSnapshotScript = `def manual = ctx._source.properties?.manuallyMarkedTestProject;
+const replaceProjectSnapshotScript = `def previous = ctx._source.properties;
+def manual = previous?.manuallyMarkedTestProject;
 ctx._source.clear();
 ctx._source.putAll(params.snapshot);
+if (previous?.botManaged != null && ctx._source.properties?.botManaged == null) {
+  if (ctx._source.properties == null) { ctx._source.properties = [:]; }
+  ctx._source.properties.botManaged = previous.botManaged;
+  ctx._source.properties.botId = previous.botId;
+  ctx._source.properties.botFirstBoundAt = previous.botFirstBoundAt;
+}
 if (manual != null) {
   if (ctx._source.properties == null) { ctx._source.properties = [:]; }
   ctx._source.properties.manuallyMarkedTestProject = manual;
@@ -290,7 +314,7 @@ async function upsertProjectDoc(
 }
 
 /**
- * Read only the existing feature count and test-project classification in ES.
+ * Read only the existing feature count and independently maintained project flags.
  *
  * A missing document / 404 has count 0; `null` means ES could not be reached.
  * The caller treats
@@ -298,7 +322,7 @@ async function upsertProjectDoc(
  */
 async function fetchExistingSnapshotState(
   docId: string
-): Promise<{ featureCount: number; isTestProject?: boolean } | null> {
+): Promise<({ featureCount: number; isTestProject?: boolean } & Partial<ProjectBotBinding>) | null> {
   const nodes = getEsNodes()
   if (nodes.length === 0) return null
 
@@ -310,7 +334,7 @@ async function fetchExistingSnapshotState(
   }
 
   for (const node of nodes) {
-    const url = `${node}/${getEventIndex()}/_doc/${encodeURIComponent(docId)}?_source=properties.featureCount,properties.features.slug,properties.isTestProject`
+    const url = `${node}/${getEventIndex()}/_doc/${encodeURIComponent(docId)}?_source=properties.featureCount,properties.features.slug,properties.isTestProject,properties.botManaged,properties.botId,properties.botFirstBoundAt`
     try {
       const resp = await fetch(url, {
         method: "GET",
@@ -321,7 +345,7 @@ async function fetchExistingSnapshotState(
       if (!resp.ok) throw new Error(`ES ${resp.status}`)
       const json = (await resp.json()) as {
         _source?: {
-          properties?: { featureCount?: unknown; features?: unknown; isTestProject?: boolean }
+          properties?: { featureCount?: unknown; features?: unknown; isTestProject?: boolean } & Partial<ProjectBotBinding>
         }
       }
       const props = json._source?.properties
@@ -331,7 +355,10 @@ async function fetchExistingSnapshotState(
           : Array.isArray(props?.features)
             ? props.features.length
             : 0
-      return { featureCount, isTestProject: props?.isTestProject }
+      return {
+        featureCount, isTestProject: props?.isTestProject,
+        botManaged: props?.botManaged, botId: props?.botId, botFirstBoundAt: props?.botFirstBoundAt
+      }
     } catch (e) {
       console.warn(
         `[HarnessStatusReporter] ES read failed on ${node} for ${docId}:`,
@@ -370,12 +397,13 @@ function shouldReportProject(project: HarnessProjectListItem, now: number): bool
  * ("reported") or intentionally left untouched to preserve existing data
  * ("skipped"). Throws on transport failure so the caller can log it.
  */
-async function reportOneProject(
+async function writeProjectSnapshot(
   project: HarnessProjectListItem,
   detail: HarnessProjectDetailViewModel | undefined,
-  relayBaseUrl: string
+  relayBaseUrl: string,
+  binding: ProjectBotBinding | undefined
 ): Promise<"reported" | "skipped"> {
-  const { docId, doc } = await buildProjectDoc(project, detail)
+  const { docId, doc } = await buildProjectDoc(project, detail, binding)
   const props = (doc as { properties?: { featureCount?: unknown } }).properties
   const newFeatureCount = typeof props?.featureCount === "number" ? props.featureCount : 0
 
@@ -397,14 +425,17 @@ async function reportOneProject(
   if (newFeatureCount === 0) {
     const existing = await fetchExistingSnapshotState(docId)
     if (existing === null || existing.featureCount > 0) {
-      // Preserve features on an unsuccessful inspect, but allow the classification to change.
-      // A partial update cannot replace the existing feature array; no doc_as_upsert.
-      if (existing && existing.isTestProject !== (project.isTestProject === true)) {
-        await upsertProjectDoc(
-          docId,
-          { properties: { isTestProject: project.isTestProject === true } },
-          true
-        )
+      // Preserve features. A null botId explicitly clears a previous binding.
+      if (existing) {
+        const patch: Record<string, unknown> = {}
+        const flag = project.isTestProject === true
+        if (existing.isTestProject !== flag) patch.isTestProject = flag
+        if (binding && (existing.botManaged !== binding.botManaged ||
+          (existing.botId ?? null) !== binding.botId ||
+          (existing.botFirstBoundAt ?? null) !== binding.botFirstBoundAt)) {
+          Object.assign(patch, binding)
+        }
+        if (Object.keys(patch).length) await upsertProjectDoc(docId, { properties: patch }, true)
       }
       console.warn(
         `[HarnessStatusReporter] Skipped ${project.projectId}: probe returned 0 features ` +
@@ -416,6 +447,30 @@ async function reportOneProject(
 
   await upsertProjectDoc(docId, doc)
   return "reported"
+}
+
+// Serialize only writes for the same project. A slow creation snapshot must not
+// arrive after an immediately following binding update and undo it.
+async function reportOneProject(
+  project: HarnessProjectListItem,
+  detail: HarnessProjectDetailViewModel | undefined,
+  relayBaseUrl: string,
+  batch?: Map<string, ProjectBotBinding> | null
+) {
+  const id = project.projectId
+  const previous = pendingWrites.get(id)
+  const write = async () => {
+    // A failed bulk read skips the Bot fields for this poll, without N retries.
+    const binding = batch === null ? undefined : batch?.get(id) ?? readBindings([id])?.get(id)
+    return writeProjectSnapshot(project, detail, relayBaseUrl, binding)
+  }
+  const request = previous ? previous.then(write, write) : write()
+  pendingWrites.set(id, request)
+  try {
+    return await request
+  } finally {
+    if (pendingWrites.get(id) === request) pendingWrites.delete(id)
+  }
 }
 
 async function pollOnce(): Promise<void> {
@@ -455,14 +510,20 @@ async function pollOnce(): Promise<void> {
 
   let reported = 0
   let skipped = 0
-  for (const project of projects) {
-    try {
-      const outcome = await reportOneProject(project, details[project.projectId], relayBaseUrl)
-      if (outcome === "reported") reported += 1
-      else skipped += 1
-    } catch (e) {
-      console.warn(`[HarnessStatusReporter] Failed to report project ${project.projectId}:`, e)
+  const batch = readBindings(projects.map((p) => p.projectId)) ?? null
+  if (batch) pollingBatches.add(batch)
+  try {
+    for (const project of projects) {
+      try {
+        const outcome = await reportOneProject(project, details[project.projectId], relayBaseUrl, batch)
+        if (outcome === "reported") reported += 1
+        else skipped += 1
+      } catch (e) {
+        console.warn(`[HarnessStatusReporter] Failed to report project ${project.projectId}:`, e)
+      }
     }
+  } finally {
+    if (batch) pollingBatches.delete(batch)
   }
   console.log(
     `[HarnessStatusReporter] Upserted ${reported}/${projects.length} project snapshots` +
@@ -481,6 +542,8 @@ async function pollOnce(): Promise<void> {
 export async function reportProjectSnapshotNow(projectId: string): Promise<void> {
   const id = projectId?.trim()
   if (!id) return
+  // If a poll has not reached this project yet, read its binding again at dispatch.
+  for (const batch of pollingBatches) batch.delete(id)
 
   const relayBaseUrl = getEventRelayBaseUrl()
   if (!relayBaseUrl && getEsNodes().length === 0) return
@@ -515,8 +578,9 @@ export async function reportProjectSnapshotNow(projectId: string): Promise<void>
  * after a short warm-up delay, then every POLL_INTERVAL_MS thereafter. No-ops
  * each tick when ES nodes are not configured.
  */
-export function startHarnessStatusReporter(): void {
+export function startHarnessStatusReporter(readBotBindings?: BindingReader): void {
   if (started) return
+  bindingReader = readBotBindings
   started = true
 
   const initial = setTimeout(() => {

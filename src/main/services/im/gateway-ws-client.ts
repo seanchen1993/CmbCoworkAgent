@@ -1,3 +1,8 @@
+import {
+  BOT_GROUP_CREATE_EXTENSION, BOT_GROUP_CREATE_DIAGNOSTICS, groupCreationReason,
+  type GroupCreationUnavailableReason
+} from "../../../shared/bots/im-create-group"
+import { BOT_GROUP_MENTIONS_EXTENSION, IM_GROUP_MENTIONS_UNAVAILABLE, readGroupMemberPage, type BotImGroupMemberPage } from "../../../shared/bots/im-mentions"
 import { ImDeliveryOrder, nextImDeliveryOrder } from "./delivery-order"
 import { BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION, type BotImFileCommand, type BotImFileResult } from "../../../shared/bots/im-file"
 import {
@@ -47,7 +52,11 @@ const PERMANENT_REPLY_REASON_CODES = new Set([
   "REPLY_IDEMPOTENCY_CONFLICT",
   "SEGMENT_INVALID",
   "OUTBOX_INCOMPLETE",
-  "PLATFORM_PERMANENT_FAILURE"
+  "PLATFORM_PERMANENT_FAILURE",
+  "GROUP_MEMBER_NOT_FOUND",
+  "BOT_GROUP_MENTIONS_DISABLED",
+  "BINDING_REVOKED",
+  "BOT_GROUP_ROUTE_INVALID"
 ])
 
 interface GatewayEnvelope {
@@ -191,10 +200,15 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   private syncCommandId: string | null = null
   /** Set by this connection's WELCOME only; every new connection starts at text. */
   private markdownReplies = false
+  private quitNotice = false
   private botChannel = false
   private botCards = false
   private parallelBotFiles = false
   private botFileReceipts = false
+  private groupMentions = false
+  private groupCreation = false
+  private groupCreateReason?: GroupCreationUnavailableReason
+  private readonly memberCommands = new Map<string, PendingCommand<BotImGroupMemberPage>>()
   private botFiles = false
   private readonly fileCommands = new Map<string, PendingCommand<BotImFileResult>>()
   private readonly botCommands = new Map<
@@ -254,6 +268,31 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
 
   supportsBotFiles(): boolean { return this.supportsBotChannel() && this.botFiles }
 
+  supportsGroupCreation(): boolean { return this.supportsBotChannel() && this.groupCreation }
+  groupCreationUnavailableReason(): GroupCreationUnavailableReason | undefined {
+    return this.isAuthenticated() ? this.groupCreateReason : undefined
+  }
+  supportsGroupMentions(): boolean { return this.supportsBotChannel() && this.groupMentions }
+
+  async searchGroupMembers(bindingId: string, expectedVersion: number, keyword: string, offset: number): Promise<BotImGroupMemberPage> {
+    if (!this.supportsGroupMentions()) throw new Error(IM_GROUP_MENTIONS_UNAVAILABLE)
+    const commandId = randomUUID()
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.memberCommands.delete(commandId)
+        reject(new Error("查询群成员超时，请稍后重试。"))
+      }, COMMAND_TIMEOUT_MS)
+      this.memberCommands.set(commandId, { resolve, reject, timer })
+      try {
+        this.sendCommand("BOT_GROUP_MEMBER_SEARCH", { schemaVersion: 1, bindingId, expectedVersion, keyword, offset }, commandId)
+      } catch (error) {
+        clearTimeout(timer)
+        this.memberCommands.delete(commandId)
+        reject(error)
+      }
+    })
+  }
+
   botFileCommand(request: BotImFileCommand): Promise<BotImFileResult> {
     if (!this.supportsBotFiles()) return Promise.reject(new ImGatewayCommandError("当前网关不支持发送附件，请升级网关", { permanent: true }))
     const commandId = randomUUID()
@@ -272,6 +311,21 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     })
   }
 
+  isReconnectBlocked(): boolean {
+    return this.reconnectBlocked
+  }
+
+  supportsWorkRestart(): boolean {
+    return this.supportsBotChannel() && this.quitNotice
+  }
+
+  announceAppQuit(bindings: () => { id: string; version: number; running: number }[]): void {
+    if (!this.quitNotice || !this.supportsBotChannel()) return
+    this.quitNotice = false
+    const targets = bindings()
+    if (targets.length) this.sendCommand("BOT_BINDING_COMMAND", { action: "app_quit", targets })
+  }
+
   supportsBotChannel(): boolean {
     return this.isAuthenticated() && this.botChannel
   }
@@ -286,14 +340,22 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           reasonCode: "BOT_CHANNEL_UNAVAILABLE"
         })
       )
+    if ((request.action === "create_group" || (request.action === "create" && request.provision)) &&
+        !this.supportsGroupCreation()) {
+      return Promise.reject(new ImGatewayCommandError("当前网关不支持创建招乎群，请使用绑定指令。", {
+        reasonCode: "BOT_GROUP_CREATE_DISABLED"
+      }))
+    }
     if (this.botCommands.has(commandId)) return Promise.reject(new Error("该绑定操作正在处理中"))
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.botCommands.delete(commandId)
         reject(
-          new ImGatewayCommandError("绑定操作结果尚未确认，请刷新后重试", { resultUnknown: true })
+          request.action === "create_group"
+            ? new ImGatewayCommandError("创建招乎群超时", { reasonCode: "GROUP_CREATE_TIMEOUT", resultUnknown: true })
+            : new ImGatewayCommandError("绑定操作结果尚未确认，请刷新后重试", { resultUnknown: true })
         )
-      }, COMMAND_TIMEOUT_MS)
+      }, request.action === "create_group" ? 30_000 : COMMAND_TIMEOUT_MS)
       this.botCommands.set(commandId, { resolve, reject, timer, request })
       try {
         this.sendCommand(
@@ -337,6 +399,9 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.markdownReplies = false
     this.botChannel = false
     this.botCards = false
+    this.groupMentions = false
+    this.groupCreation = false
+    this.groupCreateReason = undefined
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -382,6 +447,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
    * tempt a caller into treating a cosmetic failure as a fatal one.
    */
   sendCard(card: RemoteImCardSendV1, switchCardOrder?: number): Promise<ImCardSubmissionResult> {
+    if (card.mentionMemberRefs && !this.supportsGroupMentions())
+      return Promise.resolve({ state: "rejected", reasonCode: "BOT_GROUP_MENTIONS_DISABLED" })
     return this.submitCard(
       "CARD_SEND",
       card.interactionId,
@@ -605,6 +672,11 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   }
 
   submitReply(reply: RemoteImReplyV1): Promise<ImReplySubmissionResult> {
+    if ((reply.message.mentionMemberRefs || reply.message.mentionOriginEventId) && !this.supportsGroupMentions()) {
+      return Promise.reject(new ImGatewayCommandError(IM_GROUP_MENTIONS_UNAVAILABLE, {
+        permanent: true, reasonCode: "BOT_GROUP_MENTIONS_DISABLED"
+      }))
+    }
     const principalId = this.status.principalId
     if (
       !reply.eventId &&
@@ -691,6 +763,9 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.markdownReplies = false
     this.botChannel = false
     this.botCards = false
+    this.groupMentions = false
+    this.groupCreation = false
+    this.groupCreateReason = undefined
     this.botFiles = false
     this.parallelBotFiles = false
     this.botFileReceipts = false
@@ -771,7 +846,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         protocolExtensions: [
           DEFAULT_ROUTE_SYNC_EXTENSION,
           IM_MARKDOWN_REPLY_EXTENSION,
-          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
+          ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, BOT_GROUP_CREATE_EXTENSION, BOT_GROUP_CREATE_DIAGNOSTICS, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
         ]
       })
     })
@@ -898,7 +973,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
             "principalId",
             "serverTime",
             "heartbeatIntervalSeconds",
-            "protocolExtensions"
+            "protocolExtensions",
+            "groupCreationUnavailableReason"
           ],
           "WELCOME payload"
         )
@@ -930,6 +1006,14 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           Array.isArray(extensions) &&
           extensions.includes(BOT_IM_EXTENSION)
         )
+        this.groupCreation = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_CREATE_EXTENSION)
+        this.groupCreateReason = this.options.onBotEvent && !this.groupCreation
+          ? groupCreationReason(payload.groupCreationUnavailableReason) : undefined
+        if (this.options.onBotEvent) {
+          console.log(`[IM] Bot capabilities: sessionId=${sessionId}, botChannel=${this.botChannel}, groupCreateNegotiated=${this.groupCreation}, groupCreateReason=${this.groupCreateReason ?? "OK"}`)
+        }
+        this.groupMentions = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_MENTIONS_EXTENSION)
+        this.quitNotice = this.botChannel && Array.isArray(extensions) && extensions.includes("bot-quit-v1")
         this.parallelBotFiles = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_PARALLEL_EXTENSION)
         this.botFileReceipts = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_RECEIPTS_EXTENSION)
         this.botFiles = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_EXTENSION)
@@ -960,6 +1044,18 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         this.startHeartbeat(heartbeatIntervalSeconds)
         this.scheduleAuthenticationRefresh()
         this.syncCommandId = this.sendEnvelope("SYNC_REQUEST", {})
+        return
+      }
+      case "BOT_GROUP_MEMBER_SEARCH_RESULT": {
+        const pending = commandId ? this.memberCommands.get(commandId) : undefined
+        if (!pending || !commandId) return
+        clearTimeout(pending.timer)
+        this.memberCommands.delete(commandId)
+        try {
+          pending.resolve(readGroupMemberPage(payload))
+        } catch (error) {
+          pending.reject(error as Error)
+        }
         return
       }
       case "BOT_FILE_RESULT": {
@@ -1288,6 +1384,18 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         lastError: "统一机器人网关尚未配置机器人 OpenID；配置完成后请手动重连。"
       })
       this.socket?.close(4002, "robot OpenID is not configured")
+      return
+    }
+    const memberPending = commandId ? this.memberCommands.get(commandId) : undefined
+    if (memberPending && commandId) {
+      clearTimeout(memberPending.timer)
+      this.memberCommands.delete(commandId)
+      const messages: Record<string, string> = {
+        BINDING_REVOKED: "群绑定已变化，请重新打开群聊。",
+        BOT_GROUP_MENTIONS_DISABLED: IM_GROUP_MENTIONS_UNAVAILABLE,
+        GROUP_MEMBERS_UNAVAILABLE: "暂时无法查询招乎群成员，请稍后重试或检查网关权限。"
+      }
+      memberPending.reject(new ImGatewayCommandError(messages[reasonCode] ?? "查询招乎群成员失败，请稍后重试。", { reasonCode }))
       return
     }
     const filePending = commandId ? this.fileCommands.get(commandId) : undefined
@@ -1624,6 +1732,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
       ...this.replyCommands.values(),
       ...this.cardCommands.values(),
       ...this.botCommands.values(),
+      ...this.memberCommands.values(),
       ...this.fileCommands.values()
     ]) {
       clearTimeout(pending.timer)
@@ -1634,6 +1743,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.replyCommands.clear()
     this.replyCommandByIdempotencyKey.clear()
     this.botCommands.clear()
+    this.memberCommands.clear()
     this.fileCommands.clear()
     this.cardCommands.clear()
     this.cardCommandByInteraction.clear()

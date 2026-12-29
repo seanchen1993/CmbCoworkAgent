@@ -11,7 +11,7 @@ export function nextImDeliveryOrder(): number {
 }
 
 // The odd position after a multipart reply belongs to its optional session-switch card.
-type DurableSource = "bot" | "reply" | "switch"
+type DurableSource = "bot" | "reply" | "switch" | "notification"
 type Source = DurableSource | "card"
 interface Waiter {
   source: Source
@@ -54,7 +54,7 @@ export class ImDeliveryOrder {
       return
     }
     try {
-      for (const source of ["bot", "reply", "switch"] as const) {
+      for (const source of ["bot", "reply", "switch", "notification"] as const) {
         if (source === first.source) continue
         const prior = this.head(source, key)
         if (prior !== null && prior < first.order) {

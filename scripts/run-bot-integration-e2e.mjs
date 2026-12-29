@@ -37,17 +37,20 @@ try {
   await writeFile(
     configPath,
     `
-import config from "./electron.vite.config"
+import projectConfig from "./electron.vite.config"
 const out = ${JSON.stringify(out)}
-export default Object.fromEntries(["main","preload","renderer"].map((name) => [
-  name, {
-    ...config[name],
-    envDir: ${JSON.stringify(envDir)},
-    envPrefix: "BOT_TEST_BUILD_UNUSED_",
-    cacheDir: out + "/cache/" + name,
-    build: { ...config[name]?.build, outDir: out + "/" + name, emptyOutDir: true }
-  }
-]))
+export default async (env) => {
+  const config = await (typeof projectConfig === "function" ? projectConfig(env) : projectConfig)
+  return Object.fromEntries(["main","preload","renderer"].map((name) => [
+    name, {
+      ...config[name],
+      envDir: ${JSON.stringify(envDir)},
+      envPrefix: "BOT_TEST_BUILD_UNUSED_",
+      cacheDir: out + "/cache/" + name,
+      build: { ...config[name]?.build, outDir: out + "/" + name, emptyOutDir: true }
+    }
+  ]))
+}
 `
   )
   await run(
@@ -66,12 +69,11 @@ export default Object.fromEntries(["main","preload","renderer"].map((name) => [
   )
   console.log("Isolated Bot test build:", out)
   if (process.argv.includes("--handoff") && !process.argv.includes("--build-only")) {
-    await run(["--import", "tsx", "tests/bots-private-group-app.spec.ts"], {
-      BOT_TEST_APP_OUT: out
-    })
+    for (const test of ["bots-private-group-app.spec.ts", "bots-work-questions-app.spec.ts"])
+      await run(["--import", "tsx", `tests/${test}`], { BOT_TEST_APP_OUT: out })
   } else if (process.argv.includes("--browser")) {
     await run(["--import", "tsx", "tests/bot-native-browser-host.spec.ts"], {
-      BOT_TEST_APP_OUT: out
+      BOT_TEST_APP_OUT: out, BOT_TEST_BACKGROUND: process.env.BOT_TEST_BACKGROUND ?? "0"
     })
     await run(["--import", "tsx", "tests/bots-browser-preview-browser.spec.ts"])
     await run(["--import", "tsx", "tests/bots-browser-panel-browser.spec.ts"])

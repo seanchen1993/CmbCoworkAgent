@@ -1,6 +1,32 @@
+import { MODEL_STREAM_IDLE_TIMEOUT_MS } from "../../shared/model-retry-settings"
+import { MODEL_STREAM_IDLE_TIMEOUT } from "../models/model-fetch-error"
+import { extractReasoningFromRecord } from "./interleaved-thinking-completions"
 import { repetitionStream } from "./model-repetition-stream"
 
 const MAX_EVENT_CHARS = 64 * 1024
+
+function hasText(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0
+}
+
+function hasFunctionOutput(call?: { name?: string; arguments?: string }): boolean {
+  return hasText(call?.name) || hasText(call?.arguments)
+}
+
+// Only complete events carrying model output extend the deadline. Providers
+// may send comments, role-only deltas and usage counters indefinitely.
+function hasModelOutput(delta?: Record<string, unknown>): boolean {
+  if (!delta) return false
+  const { content, tool_calls, function_call } = delta
+  return (
+    hasText(content) ||
+    (Array.isArray(content) && content.some((part) => hasText(part?.text))) ||
+    hasText(extractReasoningFromRecord(delta)) ||
+    (Array.isArray(tool_calls) &&
+      tool_calls.some((call) => hasText(call?.id) || hasFunctionOutput(call?.function))) ||
+    (!!function_call && typeof function_call === "object" && hasFunctionOutput(function_call))
+  )
+}
 
 export interface ModelResponseDiagnostic {
   model: string
@@ -18,6 +44,7 @@ export interface ModelResponseDiagnostic {
   errorEvents: number
   doneEvents: number
   uninspectedEvents: number
+  idleTimeout?: "first_output" | "between_outputs"
 }
 
 /** Report protocol structure only, without prompts, tool arguments or response text. */
@@ -76,6 +103,12 @@ export function withModelResponseDiagnostics(
     let oversized = false
     let prefix = ""
     let previousWasCR = false
+    let idleTimer: NodeJS.Timeout | undefined
+    let receivedOutput = false
+    const clearIdleTimer = (): void => {
+      clearTimeout(idleTimer)
+      idleTimer = undefined
+    }
     const finishEvent = (): void => {
       // A named event without data reaches the SDK as invalid JSON.
       if (named && !event) observer?.end()
@@ -95,6 +128,10 @@ export function withModelResponseDiagnostics(
             const parsed = JSON.parse(event)
             observer?.networkEvent(parsed)
             const choice = parsed?.choices?.[0]
+            if (idleTimer && !diagnostic.doneEvents && hasModelOutput(choice?.delta)) {
+              receivedOutput = true
+              idleTimer.refresh()
+            }
             if (choice?.delta) diagnostic.deltaEvents += 1
             if (choice?.message) diagnostic.messageEvents += 1
             if (parsed?.error) diagnostic.errorEvents += 1
@@ -158,22 +195,45 @@ export function withModelResponseDiagnostics(
     // Attach before reading. The cancellation transform can already hold the
     // next block while the SDK is processing this one. Scan each block once.
     const upstream = observer?.attachDiagnostics?.(response.body, inspect)
-    const body = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          if (!upstream) inspect(chunk)
-          controller.enqueue(chunk)
-        },
-        flush() {
+    const signal = init?.signal
+    const pipe = new TransformStream<Uint8Array, Uint8Array>({
+      start(controller) {
+        if (!/^text\/event-stream\b/i.test(diagnostic.contentType ?? "")) return
+        idleTimer = setTimeout(() => {
+          clearIdleTimer()
+          if (signal?.aborted) return
           observer?.end()
-          consume(decoder.decode())
-          if (line) consumeLine()
-          if (event || oversized) finishEvent()
+          // The SDK drains the HTTP body even after [DONE]. A missing EOF
+          // should not cause a completed answer to be generated again.
+          if (diagnostic.doneEvents) {
+            controller.terminate()
+          } else {
+            diagnostic.idleTimeout = receivedOutput ? "between_outputs" : "first_output"
+            controller.error(
+              Object.assign(new Error("模型响应超时"), { code: MODEL_STREAM_IDLE_TIMEOUT })
+            )
+          }
           safeReport()
-        }
-      })
-    )
-    return new Response(body, {
+        }, MODEL_STREAM_IDLE_TIMEOUT_MS)
+        idleTimer.unref()
+      },
+      transform(chunk, controller) {
+        if (!upstream) inspect(chunk)
+        controller.enqueue(chunk)
+      },
+      flush() {
+        clearIdleTimer()
+        observer?.end()
+        consume(decoder.decode())
+        if (line) consumeLine()
+        if (event || oversized) finishEvent()
+        safeReport()
+      }
+    })
+    // Erroring the transform cancels the HTTP reader, without aborting the
+    // parent turn. Also disarm on disconnect or downstream cancellation.
+    void response.body.pipeTo(pipe.writable).then(clearIdleTimer, clearIdleTimer)
+    return new Response(pipe.readable, {
       status: response.status,
       statusText: response.statusText,
       headers: response.headers

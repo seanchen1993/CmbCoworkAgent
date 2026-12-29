@@ -134,7 +134,8 @@ export function ManagedRunStartDialog({
   previousThreadId,
   defaultWorkspacePath,
   defaultUserMessage,
-  featureImManagementAvailable,
+  botSettings,
+  featureImManagementAvailable = false,
   featureImUnavailableReason,
   updatingManagedRun,
   onClose,
@@ -144,30 +145,30 @@ export function ManagedRunStartDialog({
   previousThreadId?: string
   defaultWorkspacePath: string
   defaultUserMessage: string
-  featureImManagementAvailable: boolean
-  featureImUnavailableReason: string | null
+  botSettings?: { model: ManagedRunModelSelection; threadId?: string | null; error?: string }
+  featureImManagementAvailable?: boolean
+  featureImUnavailableReason?: string | null
   updatingManagedRun: boolean
   onClose: () => void
   onConfirm: (input: ManagedRunStartDialogInput) => Promise<boolean>
 }): React.JSX.Element {
-  const [modelSelection, setModelSelection] = useState<ManagedRunModelSelection>("default")
+  const [modelSelection, setModelSelection] = useState<ManagedRunModelSelection>(botSettings?.model ?? "default")
   const [scheduled, setScheduled] = useState(false)
   const [scheduledAt, setScheduledAt] = useState(() => nextManagedRunScheduleTime())
-  const hasMoreSessions = useAppStore((state) => state.threadDirectoryHasMore)
+  const hasMoreSessions = useAppStore((state) => !botSettings && state.threadDirectoryHasMore)
   const loadingMoreSessions = useAppStore((state) => state.threadDirectoryLoadingMore)
   const loadMoreSessions = useAppStore((state) => state.loadMoreThreads)
-  const initialSession = getManagedRunInitialSession(sessions, previousThreadId)
   const sessionModeId = useId()
   const imSwitchId = useId()
-  const [useNewSession, setUseNewSession] = useState(true)
+  const [useNewSession, setUseNewSession] = useState(
+    () => botSettings?.threadId === null || (!botSettings?.threadId && sessions.every((session) => session.disabledReason))
+  )
   const [sessionListOpen, setSessionListOpen] = useState(false)
   const [previewThreadId, setPreviewThreadId] = useState<string | null>(null)
   const [dialogPortalContainer, setDialogPortalContainer] = useState<HTMLDivElement | null>(null)
   const useExistingSession = !useNewSession
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
-    initialSession?.threadId ??
-      sessions.find((session) => !session.disabledReason)?.threadId ??
-      null
+    () => getManagedRunInitialSession(sessions, botSettings?.threadId ?? undefined)?.threadId ?? null
   )
   const [managedRunWorkspacePath, setManagedRunWorkspacePath] = useState(defaultWorkspacePath)
   const [managedRunUserMessage, setManagedRunUserMessage] = useState(defaultUserMessage)
@@ -405,7 +406,7 @@ export function ManagedRunStartDialog({
             onTimeChange={setScheduledAt}
             disabled={updatingManagedRun}
           />
-          <div className="flex min-h-9 items-center justify-between gap-4 border-t border-border/60 pt-4">
+          {!botSettings && <div className="flex min-h-9 items-center justify-between gap-4 border-t border-border/60 pt-4">
             <label
               htmlFor={imSwitchId}
               className="cursor-pointer whitespace-nowrap text-sm font-medium"
@@ -437,18 +438,19 @@ export function ManagedRunStartDialog({
                 </TooltipContent>
               </Tooltip>
             </TooltipProvider>
-          </div>
+          </div>}
           <label className="grid gap-2 border-t border-border/60 pt-4 text-sm font-medium">
-            启动会话的初始用户消息
+            {botSettings ? "补充要求（可选）" : "启动会话的初始用户消息"}
             <textarea
               value={managedRunUserMessage}
               onChange={(event) => setManagedRunUserMessage(event.target.value)}
-              placeholder="留空则使用当前步骤的默认用户消息"
+              placeholder={botSettings ? "追加到当前阶段的默认指令之后" : "留空则使用当前步骤的默认用户消息"}
               rows={3}
               disabled={updatingManagedRun}
               className="w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm font-normal shadow-sm outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
             />
           </label>
+          {botSettings?.error && <p role="alert" className="text-sm text-destructive">{botSettings.error}</p>}
         </div>
         <DialogFooter>
           <Button type="button" variant="outline" onClick={onClose} disabled={updatingManagedRun}>

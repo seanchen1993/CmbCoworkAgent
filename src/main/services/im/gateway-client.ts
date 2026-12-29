@@ -60,6 +60,7 @@ export interface ImGatewayClientPort {
    * Absent or false means text only — every gateway released before markdown
    * refuses any other reply type outright.
    */
+  supportsGroupMentions?(): boolean
   supportsMarkdownReplies?(): boolean
 }
 

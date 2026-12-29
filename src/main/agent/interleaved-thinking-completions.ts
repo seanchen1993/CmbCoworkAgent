@@ -44,7 +44,7 @@ function extractReasoningText(reasoning: unknown): string {
   return ""
 }
 
-function extractReasoningFromRecord(record: Record<string, unknown>): string {
+export function extractReasoningFromRecord(record: Record<string, unknown>): string {
   const additionalKwargs = asRecord(record.additional_kwargs)
   return extractReasoningText(
     record.reasoning ??

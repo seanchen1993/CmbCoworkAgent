@@ -10,6 +10,7 @@ import {
   clearAgentToolStream,
   countUnresolvedWorkflowWorktreesAsync,
   createWorkflowRunStore,
+  createWorkflowRecoveryWorkspaceProbe,
   findUndeliveredTerminalRun,
   findUndeliveredTerminalRunAsync,
   getWorkflowRunsDir,
@@ -705,6 +706,19 @@ class WorkflowRunManager {
     return this.active.has(threadId)
   }
 
+  /** A forced Bot Host restart can recover while another run is live or its
+   * final receipt exists only in memory after a failed disk write. */
+  createStartupRecoveryProbe() {
+    const workspaceMayHaveRuns = createWorkflowRecoveryWorkspaceProbe()
+    return async (workspacePath: string, threadId: string): Promise<boolean> => {
+      if (this.active.has(threadId)) return true
+      for (const run of this.flushFailedRuns.values()) {
+        if (run.threadId === threadId) return true
+      }
+      return workspaceMayHaveRuns(workspacePath, threadId)
+    }
+  }
+
   hasActiveRuns(): boolean {
     return this.active.size > 0
   }
@@ -946,11 +960,14 @@ class WorkflowRunManager {
    * callers that cannot await. */
   async isBusyForThreadAsync(
     threadId: string,
-    workspacePath: string | undefined
+    workspacePath: string | undefined,
+    strict = false
   ): Promise<boolean> {
     if (this.isActive(threadId)) return true
     if (!workspacePath) return this.isActive(threadId)
-    const pending = await this.hasDeliverablePendingNotificationAsync(workspacePath, threadId)
+    const pending = strict
+      ? await this.hasDeliverablePendingNotificationExceptAsync(workspacePath, threadId, undefined, true)
+      : await this.hasDeliverablePendingNotificationAsync(workspacePath, threadId)
     return pending || this.isActive(threadId)
   }
 
@@ -1094,7 +1111,8 @@ class WorkflowRunManager {
   async hasDeliverablePendingNotificationExceptAsync(
     workspacePath: string,
     threadId: string,
-    except: { runId: string; startedAt: string } | undefined
+    except: { runId: string; startedAt: string } | undefined,
+    strict = false
   ): Promise<boolean> {
     const isCurrentDelivery = (runId: string, startedAt: string): boolean =>
       except !== undefined && runId === except.runId && startedAt === except.startedAt
@@ -1114,7 +1132,8 @@ class WorkflowRunManager {
       (await findUndeliveredTerminalRunAsync(
         workspacePath,
         threadId,
-        (run) => !isCurrentDelivery(run.runId, run.startedAt) && deliverableByRunId(run.runId)
+        (run) => !isCurrentDelivery(run.runId, run.startedAt) && deliverableByRunId(run.runId),
+        strict
       )) !== null
     )
   }

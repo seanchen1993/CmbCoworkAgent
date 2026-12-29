@@ -45,8 +45,7 @@ describe("BrowserService device viewport lifecycle", () => {
             getURL: () => "",
             getTitle: () => "",
             isLoading: () => false,
-            canGoBack: () => false,
-            canGoForward: () => false
+            navigationHistory: { canGoBack: () => false, canGoForward: () => false }
           },
           getVisible: () => true
         },

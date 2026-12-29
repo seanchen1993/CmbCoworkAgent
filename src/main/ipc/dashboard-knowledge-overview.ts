@@ -9,6 +9,7 @@ import type {
   KnowledgeSection
 } from "../../shared/dashboard-knowledge-overview"
 import {
+  KNOWLEDGE_API_TIMEOUT_MS,
   normalizeKnowledgeOrgId,
   normalizeRoomName
 } from "../../shared/dashboard-knowledge-overview"
@@ -100,7 +101,7 @@ async function requestKnowledgeSection(
 ): Promise<unknown> {
   if (signal?.aborted) throw new DashboardRequestCancelledError()
   if (!baseUrl) throw new Error("未配置知识沉淀接口地址（VITE_KNOWLEDGE_OVERVIEW_BASE_URL）")
-  const timeout = AbortSignal.timeout(10_000)
+  const timeout = AbortSignal.timeout(KNOWLEDGE_API_TIMEOUT_MS)
   try {
     const response = await request(`${baseUrl.replace(/\/+$/, "")}/knowledge/${path}`, {
       method: "POST",

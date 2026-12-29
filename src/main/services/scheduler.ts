@@ -38,6 +38,7 @@ import { executeImInboxScheduledTask } from "./im/inbox-scheduler"
 import { createStreamDataSerializer } from "../ipc/stream-data-serialization"
 import { ScheduledTranscript } from "./scheduled-transcript"
 import { getAgentGraphRecursionLimit } from "../../shared/agent-runtime-limits"
+import { IDLE_ULTRA_MODEL_ID } from "../../shared/model-catalog"
 import { clearTrustedToolFilePreviewSourcesForThread } from "./trusted-tool-file-preview"
 
 const TICK_INTERVAL_MS = 60_000
@@ -297,15 +298,21 @@ async function executeTask(taskId: string): Promise<void> {
 
     broadcastToChannel(channel, { type: "started" })
 
-    const globalRoutingMode = getGlobalRoutingMode()
+    // An inherited Ultra id records the creating conversation, not a model pin.
+    const ultra = task.modelId === `builtin:${IDLE_ULTRA_MODEL_ID}`
+    const routingMode = ultra && task.modelSource === "user" ? "pinned" : getGlobalRoutingMode()
+    const requestedModelId = ultra && routingMode === "auto" ? undefined : task.modelId || undefined
     routingResult = await resolveModel({
       taskSource: schedulerSource,
       message: task.prompt,
       threadId,
-      requestedModelId: task.modelId || undefined,
-      routingMode: globalRoutingMode
-    }).catch(() => null)
-    const effectiveModelId = routingResult?.resolvedModelId ?? task.modelId ?? undefined
+      requestedModelId,
+      routingMode
+    }).catch((error) => {
+      if (ultra && routingMode === "pinned") throw error
+      return null
+    })
+    const effectiveModelId = routingResult?.resolvedModelId ?? requestedModelId
 
     // Persist routing decision for thread continuity
     if (routingResult) rememberRoutingDecision(threadId, routingResult)

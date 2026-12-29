@@ -58,6 +58,45 @@ async function fixture(history?: BotRunPort["workHistory"]) {
 }
 
 describe("Bot observes its task through real Host transitions and input registry", () => {
+  it("coalesces status changes without starting a main turn until the next user request", async () => {
+    const f = await fixture()
+    f.controls.get(f.source.id)!.resolve({ state: "completed", result: "收到" })
+    await vi.waitFor(() => expect(f.store.getTask(f.source.id).state).toBe("completed"))
+    const control = f.controls.get(f.created.task.id)!
+    const startingTasks = f.store.recentTasks().map(t => t.id).sort()
+    f.runtimeStatus.mockClear()
+    for (let i = 0; i < 20; i++) {
+      control.waiting(true)
+      control.waiting(false)
+    }
+    await new Promise(resolve => setImmediate(resolve))
+    expect(f.store.recentTasks().map(t => t.id).sort()).toEqual(startingTasks)
+    expect(f.controls.size).toBe(2)
+    expect(f.runtimeStatus).not.toHaveBeenCalled()
+    const next = f.host.send({ botId: f.bot.id, requestId: "again", message: "进展如何" })
+    await vi.waitFor(() => expect(f.controls.has(next.id)).toBe(true))
+    expect(f.host.workStatusContext(next.id).items).toMatchObject([
+      { workId: f.created.work.id, execution: { phase: "running", waitingFor: [] } }
+    ])
+    expect(f.runtimeStatus).toHaveBeenCalledOnce()
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("publishes the settled directory row after releasing the work thread", async () => {
+    const f = await fixture()
+    const phases: string[] = []
+    const unsubscribe = f.host.subscribe(event => {
+      if (!event.workChanges?.some(change => change.workIds.includes(f.created.work.id))) return
+      const row = f.host.listWorks(f.bot.id).items.find(work => work.id === f.created.work.id)
+      if (row?.executionState === "completed") phases.push(row.execution.phase)
+    })
+    try {
+      f.controls.get(f.created.task.id)!.resolve({ state: "completed", result: "已核对" })
+      await vi.waitFor(() => expect(phases).toContain("idle"))
+      expect(phases).not.toContain("running")
+    } finally { unsubscribe() }
+  })
+
   it("sees request_user_input, resumes after answering, and does not mistake a finished reply for running", async () => {
     const f = await fixture()
     const control = f.controls.get(f.created.task.id)!
@@ -133,51 +172,47 @@ describe("Bot observes its task through real Host transitions and input registry
   })
 })
 
-it("lists ordinary and Feature tasks together, scopes search and cursors, and separates business completion from a turn", async () => {
+it("keeps Feature cards out of project work discovery before paging and recall", async () => {
   const f = await fixture()
-  const scope = { botId: f.bot.id, audience: "desktop" }
-  const follow = (scope: { botId: string; audience: string }, n: number) =>
-    f.store.features.follow(scope, {
-      projectId: "project",
-      slug: "export-" + n,
-      projectName: "客户服务",
-      title: "PRD " + n
-    })
-  const owner = follow(scope, 0)
-  for (let i = 1; i <= 22; i++) follow(scope, i)
-  const foreign = follow({ ...scope, audience: "im:other" }, 100)
-  const first = f.host.taskDirectory(f.source.id, undefined, "PRD")
-  const next = f.host.taskDirectory(f.source.id, first.nextCursor!, "PRD")
-  const items = [...first.items, ...next.items]
-  expect(new Set(items.map((t) => t.id)).size).toBe(24)
-  expect(items).toContainEqual(
-    expect.objectContaining({ id: f.created.work.id, kind: "conversation" })
-  )
-  expect(items).toContainEqual(
-    expect.objectContaining({ id: owner.id, kind: "feature", phase: "following" })
-  )
-  expect(items.map((t) => t.id)).not.toContain(foreign.id)
-  expect(next.nextCursor).toBeNull()
-  expect(() => f.host.taskDirectory(f.source.id, first.nextCursor!, "other")).toThrow("游标")
-  expect(() => f.host.changeFeatureState(scope, foreign.id, "complete", 1)).toThrow()
-  const op = f.store.features.begin(owner, f.source.id, "run", "session", {}).receipt
-  f.store.features.active(op.id, "native-thread")
-  expect(() => f.host.changeFeatureState(scope, owner.id, "complete", 1)).toThrow("仍在执行")
-  f.store.features.finish(op.id)
-  f.host.changeFeatureState(scope, owner.id, "complete", 1)
-  f.host.changeFeatureState(scope, owner.id, "complete", 1)
-  expect(f.host.featureTasks(scope, { query: "export-0" })[0].task).toMatchObject({
-    phase: "completed",
-    version: 2
+  f.host.cancel(f.source.id)
+  for (const projectId of ["project", "foreign"]) {
+    f.store.setProjectConfig(projectId, f.bot.id)
+    f.store.ensureProjectMainThread(projectId, () => {})
+  }
+  const draft = (projectId: string, n: number, featureSlug?: string) => f.store.insertBoardDraft({
+    projectId, title: `PRD ${n}`, goal: "核对 PRD", requestKey: `${projectId}-${n}`, featureSlug
   })
-  expect(() => f.store.features.begin(owner, f.source.id, "new", "continue", {})).toThrow(
-    "已确认完成"
-  )
-  expect(() => f.host.changeFeatureState(scope, owner.id, "reopen", 1)).toThrow("状态已变化")
-  f.host.changeFeatureState(scope, owner.id, "reopen", 2)
-  expect(f.host.featureTasks(scope, { query: "export-0" })[0].task).toMatchObject({
-    phase: "replied",
-    state: "active",
-    version: 3
+  const general = draft("project", 1)
+  const feature = draft("project", 0, "export")
+  const foreign = draft("foreign", 2, "foreign")
+  const mainThread = f.store.requireProjectConfig("project").mainThreadId!
+  const turn = f.store.enqueue({ botId: f.bot.id, requestId: "work-directory", message: "查找 PRD" },
+    { kind: "user" }, undefined, mainThread)
+  await vi.waitFor(() => expect(f.store.getTask(turn.id).state).toBe("running"))
+  const result = f.host.taskDirectory(turn.id, undefined, "PRD")
+  expect(result.items.map(item => item.id)).toEqual([general.id])
+  const audience = f.store.getWork(f.bot.id, general.id).audienceKey
+  expect(f.store.listWorks(f.bot.id, undefined, "PRD", audience, 1, "model")).toMatchObject({
+    items: [{ id: general.id }], nextCursor: null
   })
+  expect(f.store.namedWorksForModel(f.bot.id, audience, [feature.title, general.title, foreign.title]).items)
+    .toMatchObject([{ workId: general.id }])
+  expect(f.host.workStatusContext(turn.id).items).toMatchObject([{ workId: general.id }])
+  expect(f.store.getBoardWork(feature.id)).toMatchObject({ projectId: "project", featureSlug: "export" })
+})
+
+it("includes boardStatus and blockedReason in model work status snapshots", async () => {
+  const f = await fixture()
+  const initial = f.host.workStatusContext(f.source.id).items[0]
+  expect(initial).toMatchObject({ workId: f.created.work.id, boardStatus: "in_progress" })
+  expect(initial).not.toHaveProperty("blockedReason")
+  expect((await f.read()).work).toMatchObject({ boardStatus: "in_progress" })
+
+  const current = f.store.getBoardWork(f.created.work.id)
+  f.store.transitionBoardStatusWithCas(current.id, current.boardEpoch, "in_progress", "blocked", {
+    actor: "bot", blocked: { kind: "business", reason: "等待业务审批", sinceAt: 2000 }
+  })
+  const blocked = f.host.workStatusContext(f.source.id).items[0]
+  expect(blocked).toMatchObject({ workId: f.created.work.id, boardStatus: "blocked", blockedReason: "等待业务审批" })
+  expect((await f.read()).work).toMatchObject({ boardStatus: "blocked", blockedReason: "等待业务审批" })
 })

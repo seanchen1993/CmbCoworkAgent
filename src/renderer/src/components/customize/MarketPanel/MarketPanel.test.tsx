@@ -4,9 +4,11 @@ import { resolve } from "node:path"
 import { APPLICATION_MARKET_TABS, MARKET_PANEL_TABS, isApplicationMarketTab, isMarketPanelTab } from "../../../../../shared/market-navigation"
 const marketPanelSource = readFileSync(resolve(process.cwd(), "src/renderer/src/components/customize/MarketPanel/MarketPanel.tsx"), "utf8")
 describe("MarketPanel navigation", () => {
-  it("places design after plugins and keeps resource guards separate", () => {
-    expect(MARKET_PANEL_TABS).toEqual(["skill", "orgSkill", "mcp", "plugin", "design"])
+  it("keeps Bot templates and design resources separate from application tabs", () => {
+    expect(MARKET_PANEL_TABS).toEqual(["skill", "orgSkill", "mcp", "plugin", "bot", "design"])
     expect(APPLICATION_MARKET_TABS).toEqual(["skill", "orgSkill", "mcp", "plugin"])
+    expect(isMarketPanelTab("bot")).toBe(true)
+    expect(isApplicationMarketTab("bot")).toBe(false)
     expect(isMarketPanelTab("design")).toBe(true)
     expect(isApplicationMarketTab("design")).toBe(false)
   })
@@ -29,9 +31,10 @@ describe("MarketPanel navigation", () => {
     expect(marketPanelSource.slice(designIndex)).toContain("data-[state=inactive]:hidden")
   })
 
-  it("renders the five tabs in the approved order and never dereferences an absent intro", () => {
+  it("renders the Bot tab when available in the merged order and never dereferences an absent intro", () => {
     const values = [...marketPanelSource.matchAll(/<TabsTrigger\s+value="([^"]+)"/g)].map((match) => match[1])
-    expect(values).toEqual(["skill", "mcp", "plugin", "design"])
+    expect(values).toEqual(["skill", "mcp", "plugin", "bot", "design"])
+    expect(marketPanelSource).toContain("window.api.bots?.templates && (")
     expect(marketPanelSource).toContain("<OrgSkillMarketTabTrigger />")
     expect(marketPanelSource).toContain("<Layers className=\"size-3 mr-1.5\" />")
     expect(marketPanelSource).toContain("{activeTabIntro.title}")

@@ -1,6 +1,8 @@
 import { randomUUID } from "crypto"
+import { canSkipBlankQuestions } from "../../shared/user-input-options"
 import { BrowserWindow } from "electron"
 import type { UserInputQuestion, UserInputRequest, UserInputResponse } from "../types"
+import { getLocalThreadRunLease } from "../agent/thread-run-lease"
 import { emitAppAttention } from "../app-attention-events"
 
 interface AutoResolvedUserInputResponse {
@@ -14,6 +16,7 @@ type UserInputResult = UserInputResponse | AutoResolvedUserInputResponse
 
 interface PendingUserInput {
   originalGroupSenderOnly?: boolean
+  acceptResponse?: (response: UserInputResponse) => boolean
   request: UserInputRequest
   resolve: (response: UserInputResult) => void
   reject: (error: Error) => void
@@ -31,6 +34,8 @@ type RemovedUserInputListener = (
 ) => void
 
 interface RequestUserInputParams {
+  /** Host-generated identity shared with the interaction wait and its delivery receipt. */
+  requestId?: string
   originalGroupSenderOnly?: boolean
   threadId: string
   /** A local conversation-management choice may only be shown and answered in the desktop App. */
@@ -54,6 +59,7 @@ interface RequestUserInputParams {
 
 const pendingUserInputs = new Map<string, PendingUserInput>()
 const pendingUserInputThreads = new Map<string, string>()
+const desktopUserInputListeners = new Set<(threadId: string) => void>()
 const pendingUserInputListeners = new Set<PendingUserInputListener>()
 const removedUserInputListeners = new Set<RemovedUserInputListener>()
 const USER_INPUT_ACK_TIMEOUT_MS = 5_000
@@ -114,6 +120,22 @@ export function summarizePendingUserInputForRuntimeThread(threadId: string): { c
     }
   }
   return { count, questions }
+}
+
+/** Invalidates desktop views after registry changes, including local-only choices. */
+export function subscribeDesktopUserInputChanges(listener: (threadId: string) => void): () => void {
+  desktopUserInputListeners.add(listener)
+  return () => desktopUserInputListeners.delete(listener)
+}
+
+function notifyDesktopUserInputChanged(threadId: string): void {
+  for (const listener of desktopUserInputListeners) {
+    try {
+      listener(threadId)
+    } catch (error) {
+      console.warn("[UserInput] Desktop listener failed:", error)
+    }
+  }
 }
 
 export function subscribePendingUserInput(listener: PendingUserInputListener): () => void {
@@ -180,6 +202,7 @@ function cleanupPending(requestId: string): PendingUserInput | undefined {
     threadId: pending.request.threadId,
     key: `user-input:${requestId}`
   })
+  notifyDesktopUserInputChanged(pending.request.threadId)
   for (const listener of removedUserInputListeners) {
     try {
       listener(requestId, pending.request.threadId, pending.request)
@@ -223,8 +246,11 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
     )
   }
 
+  const lease = getLocalThreadRunLease(threadId)
   const request: UserInputRequest = {
-    requestId: randomUUID(),
+    requestId: params.requestId ?? randomUUID(),
+    ...(lease?.owner === "bot" ? { botTaskId: lease.runId } : {}),
+    ...(params.originalGroupSenderOnly ? { originalGroupSenderOnly: true as const } : {}),
     threadId,
     ...(params.kind ? { kind: params.kind } : {}),
     ...(params.designBinding ? { designBinding: params.designBinding } : {}),
@@ -326,6 +352,7 @@ export function requestUserInput(params: RequestUserInputParams): Promise<UserIn
       reject(new UserInputRequestRejectedError("no_renderer_window", "User input could not be delivered."))
       return
     }
+    notifyDesktopUserInputChanged(threadId)
     if (request.kind === "bot_conversation_action") return
     for (const listener of pendingUserInputListeners) {
       try {
@@ -345,6 +372,17 @@ export function acknowledgeUserInputRequest(requestId: string, threadId: string)
     delete pending.ackTimeout
   }
   return true
+}
+
+/** The owning Bot host commits a durable answer before the live promise is resolved. */
+export function bindWorkUserInputResponse(
+  requestId: string, accept: (response: UserInputResponse) => boolean
+): void {
+  const entry = pendingUserInputs.get(requestId)
+  if (!entry) return
+  if (entry.ackTimeout) clearTimeout(entry.ackTimeout)
+  if (entry.autoResolutionTimeout) clearTimeout(entry.autoResolutionTimeout)
+  entry.acceptResponse = accept
 }
 
 export function rebindDesignUserInputRequest(
@@ -395,6 +433,8 @@ function submitUserInputResponseInternal(
   if (validation.code) return { accepted: false, code: validation.code }
   const pending = validation.entry
   if (!pending) return { accepted: false, code: "expired" }
+  // Persist a Bot answer only after validation and before consuming its live request.
+  if (pending.acceptResponse && !pending.acceptResponse(response)) return { accepted: false, code: "expired" }
   const cleaned = cleanupPending(response.requestId)
   if (!cleaned) return { accepted: false, code: "expired" }
   if (options.notifyRenderer) {
@@ -436,7 +476,7 @@ function validMultipleChoiceResponse(
   if (response.ignored) return Object.keys(answers).length === 0 ? undefined : "invalid_answers"
   const requiresCompleteAnswers = request.kind === "design_skill_question" || request.questions.some((q) => q.allowMultiple)
   // Legacy single-choice Chat callers are intentionally permissive for compatibility.
-  if (!requiresCompleteAnswers && !Object.values(answers).some((answer) => record(answer) && answer.type === "options"))
+  if (!requiresCompleteAnswers && !Object.values(answers).some((answer) => record(answer) && (answer.type === "options" || answer.type === "skipped")))
     return undefined
   if (Object.keys(answers).length !== request.questions.length) return "incomplete_answers"
   const questionIds = new Set(request.questions.map((question) => question.id))
@@ -445,6 +485,10 @@ function validMultipleChoiceResponse(
     const answer = answers[question.id]
     if (answer === undefined) return "incomplete_answers"
     if (!record(answer) || answer.questionId !== question.id) return "invalid_answers"
+    if (answer.type === "skipped") {
+      if (!canSkipBlankQuestions(request)) return "invalid_answers"
+      continue
+    }
     if (answer.type === "other") {
       if (typeof answer.text !== "string" || !answer.text.trim()) return "invalid_answers"
       continue

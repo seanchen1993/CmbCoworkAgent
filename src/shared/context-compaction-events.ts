@@ -1,5 +1,43 @@
 export const CONTEXT_COMPACTION_EVENT_TYPE = "context_compaction"
 
+/** A space commits the slash selection. Keep the command in the stored draft
+ * so switching threads cannot turn optional instructions into a chat message. */
+export const COMPACT_COMMAND_PREFIX = "/compact "
+
+export function compactDraftText(input: string): string | null {
+  return input.slice(0, COMPACT_COMMAND_PREFIX.length).toLowerCase() === COMPACT_COMMAND_PREFIX
+    ? input.slice(COMPACT_COMMAND_PREFIX.length)
+    : null
+}
+
+/** null means ordinary text. An empty string requests the default handoff. */
+export function parseCompactCommand(input: string): string | null {
+  const trimmed = input.trim()
+  return /^\/compact(?:\s|$)/i.test(trimmed) ? trimmed.slice("/compact".length).trim() : null
+}
+
+export interface ManualCompactionRequest {
+  threadId: string
+  requestId: string
+  botWorkId?: string
+  modelId: string
+  instructions: string
+  /** Display anchor only. Never part of the model request or the summary. */
+  afterMessageId?: string
+}
+
+export function isCompactionAnchor(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= 512 && !id.includes("\0")
+}
+
+/** Bound the display history stored in thread metadata, even for long-lived tasks. */
+export function compactionAnchors(value: unknown, ...additional: string[]): string[] {
+  const ids = Array.isArray(value) ? value : []
+  return [...new Set([...ids, ...additional].filter(isCompactionAnchor))].slice(-128)
+}
+
+export type ManualCompactionResult = "completed" | "empty" | "cancelled"
+
 /**
  * LangGraph's messages stream ignores model runs carrying this tag. Keeping the
  * summarizer out of the regular message stream prevents its private handoff
@@ -14,6 +52,7 @@ export type ContextCompactionPhase = "started" | "completed" | "failed"
 
 export interface ContextCompactionLifecycleEvent {
   id: string
+  manualThreadId?: string
   phase: ContextCompactionPhase
   startedAt: number
   finishedAt?: number
