@@ -20,6 +20,8 @@ describe("macOS Seatbelt policy", () => {
     const args = macosSandboxArgs(runtime, "/private/job", ["in0.txt"], ["out0.txt"], false)
     const policy = args.at(-1)!
     expect(policy).toContain("(deny default)")
+    expect(policy).toContain('(allow file-read* (literal "/"))')
+    expect(policy).not.toContain('(subpath "/")')
     expect(policy).not.toMatch(/allow default|process-fork|network|mach-lookup|file-write\*/)
     expect(policy).not.toContain("/private/")
     expect(args).toContain("P0=" + runtime.root)
@@ -139,6 +141,8 @@ it.skipIf(process.platform !== "darwin" || process.env.CMB_TEST_FILE_SANDBOX !==
       "import os, socket, sys, tempfile",
       "from filekit import report",
       "for attempt in [lambda: open(" + JSON.stringify(workspaceFile) + "),",
+      "                lambda: os.listdir('/Users'),",
+      "                lambda: open('/etc/hosts'),",
       "                lambda: socket.socket().bind(('127.0.0.1',0)),",
       "                lambda: os.posix_spawn(sys.executable,[sys.executable,'-V'],{}),",
       "                lambda: os.posix_spawn('/bin/sh',['sh','-c','true'],{})]:",
