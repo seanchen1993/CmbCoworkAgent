@@ -22,7 +22,7 @@ for (const [target, platform, arch] of [
   ["mac", "darwin", "arm64"],
   ["linux", "linux", "x64"]
 ]) {
-  test(`packages only ${platform}-${arch} tools and keeps native runtime files`, () => {
+  test(`checks the resource layout for ${platform}-${arch} tools and keeps native runtime files`, () => {
     const config = doMergeConfigs([structuredClone(packageJson.build)])
     const options = config[target]
     const expand = (value) => expandMacro(value, arch, {})
@@ -65,8 +65,9 @@ for (const [target, platform, arch] of [
     }).filter((entry) => entry.from.startsWith(resolve(root, "resources/bin")))
     assert.equal(matchers.length, 1)
     const [bin] = matchers
-    assert.equal(bin.from, resolve(root, "resources/bin", platform))
-    assert.equal(bin.to, resolve(destination, "bin", platform))
+    const folder = target === "mac" ? "" : platform
+    assert.equal(bin.from, resolve(root, "resources/bin", folder))
+    assert.equal(bin.to, resolve(destination, "bin", folder))
     if (bin.isEmpty()) bin.prependPattern("**/*") // Default applied by copyFiles.
     const copies = (name) => bin.createFilter()(resolve(bin.from, name), file)
     if (target === "win") {
@@ -80,6 +81,12 @@ for (const [target, platform, arch] of [
         "background-job-controller-powershell-bootstrap.ps1"
       ])
         assert.ok(copies(name), name)
+    } else if (target === "mac") {
+      // macOS keeps its original resource tree, without local development artifacts.
+      for (const name of ["darwin/rg", "linux/rg", "win32/rg.exe", "win32/codex.exe.gz"])
+        assert.ok(copies(name), name)
+      assert.equal(copies("win32/codex.exe"), false)
+      assert.equal(copies("win32/codex.exe.local.tmp"), false)
     } else assert.ok(copies("rg"))
 
     const filter = getNodeModuleFileMatcher(root, destination, expand, options, info).createFilter()
@@ -91,7 +98,7 @@ for (const [target, platform, arch] of [
       "node-pty/build/Release/pty.iobj",
       "node-pty/third_party/conpty/v1/win10-x64/conpty.dll"
     ])
-      assert.equal(includes(name), false, name)
+      assert.equal(includes(name), target === "mac", name)
     for (const name of [
       "dep/index.js",
       "dep/LICENSE",
@@ -107,7 +114,7 @@ for (const [target, platform, arch] of [
       for (const name of ["pty.node", "spawn-helper", "conpty/OpenConsole.exe"])
         assert.equal(
           includes(`node-pty/prebuilds/${abi}/${name}`),
-          abi === `${platform}-${arch}`,
+          target === "mac" || abi === `${platform}-${arch}`,
           abi
         )
     }

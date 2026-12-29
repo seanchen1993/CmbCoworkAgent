@@ -130,12 +130,7 @@
     "files": [
       "out/",
       "!out/design-canvas/**",
-      "node_modules/",
-      "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
-      "!node_modules/**/*.d.{ts,cts,mts}",
-      "!node_modules/cytoscape-fcose/demo/**",
-      "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
-      "!node_modules/node-pty/third_party/conpty/**"
+      "node_modules/"
     ],
     "asarUnpack": [
       "out/main/pty-host.js",
@@ -146,8 +141,9 @@
       "node_modules/@img/**"
     ],
     "mac": {
-      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(darwin-${arch})/**"],
-      "extraResources": [{ "from": "resources/bin/darwin", "to": "bin/darwin" }],
+      "extraResources": [
+        { "from": "resources/bin", "to": "bin", "filter": ["**/*", "!win32/codex.exe", "!win32/codex.exe.*.tmp"] }
+      ],
       "minimumSystemVersion": "12.0",
       "signIgnore": ["/Contents/Resources/file-runtime/"],
       "artifactName": "${productName}-${version}-macos-${arch}.${ext}",
@@ -167,7 +163,15 @@
       ]
     },
     "win": {
-      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(win32-${arch})/**"],
+      "files": [
+        "package.json",
+        "!node_modules/node-pty/prebuilds/!(win32-${arch})/**",
+        "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
+        "!node_modules/**/*.d.{ts,cts,mts}",
+        "!node_modules/cytoscape-fcose/demo/**",
+        "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
+        "!node_modules/node-pty/third_party/conpty/**"
+      ],
       "extraResources": [
         { "from": "resources/bin/win32", "to": "bin/win32", "filter": ["**/*", "!codex.exe*"] }
       ],
@@ -191,7 +195,15 @@
       ]
     },
     "linux": {
-      "files": ["package.json", "!node_modules/node-pty/prebuilds/!(linux-${arch})/**"],
+      "files": [
+        "package.json",
+        "!node_modules/node-pty/prebuilds/!(linux-${arch})/**",
+        "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
+        "!node_modules/**/*.d.{ts,cts,mts}",
+        "!node_modules/cytoscape-fcose/demo/**",
+        "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
+        "!node_modules/node-pty/third_party/conpty/**"
+      ],
       "extraResources": [{ "from": "resources/bin/linux", "to": "bin/linux" }],
       "icon": "build/icon.png",
       "executableArgs": ["--no-sandbox"],

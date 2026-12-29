@@ -659,7 +659,7 @@ function describeToolError(error: unknown): string {
   }
 }
 
-import { resolveCodexExe } from "./codex-sandbox-binary"
+import { ensureCodexExe, resolveCodexExe } from "./codex-sandbox-binary"
 
 async function pathExists(filePath: string): Promise<boolean> {
   try {
@@ -6310,10 +6310,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   console.log(`[Runtime] ripgrep bin: ${rgBin}, available: ${rgAvailable}, platform: ${process.platform}`)
 
   // Codex Windows sandbox (unelevated): reuse rgDir which already points to resources/bin/win32
-  const codexExePath =
-    process.platform === "win32"
-      ? await resolveCodexExe(join(rgDir, "codex.exe"), app.isPackaged)
-      : undefined
+  const codexExePath = join(rgDir, "codex.exe")
+  if (process.platform === "win32") await ensureCodexExe(codexExePath)
+  const codexExists = process.platform === "win32" && (await pathExists(codexExePath))
   // Worktrees follow the user's normal sandbox setting. The independent checkout,
   // file root and Git guard remain active when it is "none"; a configured Codex
   // sandbox adds defense in depth but is not required to use worktree isolation.
@@ -6321,7 +6320,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // Main and task-agent prompts must see the resolved shell, not a cold-cache cmd fallback.
   await LocalSandbox.ensureShellReady(windowsSandbox)
   console.log(
-    `[Runtime] codex.exe: ${codexExePath}, sandboxMode: ${windowsSandbox}`
+    `[Runtime] codex.exe: ${codexExePath}, exists: ${codexExists}, sandboxMode: ${windowsSandbox}`
   )
 
   const baseHooks = hookScope.disabled ? [] : getEnabledHooks(workspacePath)
@@ -6362,7 +6361,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         : 60_000,
     maxOutputBytes,
     windowsSandbox,
-    codexExePath,
+    codexExePath: process.platform === "win32"
+      ? resolveCodexExe(codexExePath, app.isPackaged, codexExists)
+      : undefined,
     hookResolver: resolveHooksForContext,
     hookScope,
     onHookResult,

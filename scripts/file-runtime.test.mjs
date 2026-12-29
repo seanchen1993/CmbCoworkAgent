@@ -97,7 +97,12 @@ test("B pins C separately and rejects wrong platform, altered or extra files", a
   fs.writeFileSync(join(app, ".env"), "fixture")
   const contaminated = join(root, "contaminated.asar")
   await createPackage(app, contaminated)
-  assert.throws(() => afterSign.verifyApplication(contaminated, release.fileRuntimeSha256, pin), /Unexpected app\.asar entry/)
+  for (const platform of ["win32", "linux"]) {
+    assert.throws(
+      () => afterSign.verifyApplication(contaminated, release.fileRuntimeSha256, pin, platform),
+      /Unexpected app\.asar entry/
+    )
+  }
   assert.equal(fs.readFileSync(join(dest, "python"), "utf8"), "fixture")
   assert.throws(() => runtime.verifyRuntime(root, dest, "other", true), /target/)
   fs.writeFileSync(join(dest, "unlisted"), "")

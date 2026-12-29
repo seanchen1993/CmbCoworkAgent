@@ -6,11 +6,9 @@ import { createGunzip } from "node:zlib"
 
 const pending = new Map<string, Promise<void>>()
 
-export async function resolveCodexExe(exePath: string, packaged: boolean): Promise<string | undefined> {
-  await ensureCodexExe(exePath) // Also supports ASAR-only upgrades from gzip-based installs.
-  // A missing installed binary must never redirect sandbox execution to PATH.
-  if (packaged) return exePath
-  return (await stat(exePath).catch(() => null)) ? exePath : undefined
+// Never redirect sandbox execution to PATH when the installed binary is missing.
+export function resolveCodexExe(exePath: string, packaged: boolean, exists: boolean) {
+  return packaged || exists ? exePath : undefined
 }
 
 /** App-owned resource only. Share extraction between concurrent model turns. */
