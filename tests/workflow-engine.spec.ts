@@ -62,6 +62,7 @@ import {
   isWorkflowNotificationPrompt
 } from "../src/renderer/src/lib/message-display-helpers.ts"
 import {
+  getWorkflowMaxConcurrency,
   WORKFLOW_TOOL_RESULT_MAX_CHARS,
   WORKFLOW_RESULT_MAX_CHARS,
   WORKFLOW_RESULT_SIDECAR_MAX_BYTES,
@@ -3555,6 +3556,49 @@ return "script-done"`,
   )
 }
 
+async function testAbortDuringGlobalWait(workspace: string): Promise<void> {
+  const capacity = getWorkflowMaxConcurrency()
+  let started = 0
+  const full = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const holder = createHarness(workspace).run(
+    `export const meta = { name: "holder", description: "test" }
+return await parallel(Array.from({length: ${capacity}}, (_, i) => () => agent("hold" + i)))`,
+    async () => {
+      if (++started === capacity) full.resolve()
+      await release.promise
+      return { text: "done", outputTokens: 1 }
+    },
+    { maxConcurrency: capacity }
+  )
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Workflow failed to cancel queued agent")), 5000)
+  })
+  try {
+    await Promise.race([full.promise, deadline])
+    const controller = new AbortController()
+    const queued = createHarness(workspace).run(
+      `export const meta = { name: "queued", description: "test" }
+return await agent("queued")`,
+      async () => {
+        started++
+        return { text: "unexpected", outputTokens: 1 }
+      },
+      { signal: controller.signal }
+    )
+    await new Promise(resolve => setTimeout(resolve, 100))
+    controller.abort()
+    const result = await Promise.race([queued, deadline])
+    assert(result.status === "aborted", `aborted while queued, got ${result.status}`)
+  } finally {
+    clearTimeout(timer)
+    release.resolve()
+    await holder
+  }
+  assert(started === capacity, "aborted queued agent never starts")
+}
+
 async function testConcurrencyNeverExceedsLimit(workspace: string): Promise<void> {
   const harness = createHarness(workspace)
   let active = 0
@@ -5260,6 +5304,7 @@ async function main(): Promise<void> {
     await testAbortDoesNotFreezeCatchAllRetryLoop(workspace)
     await testSchemaPreflight(workspace)
     await testDateFullPrototypeAndConstructorGuard(workspace)
+    await testAbortDuringGlobalWait(workspace)
     await testConcurrencyNeverExceedsLimit(workspace)
     await testFireAndForgetNoUnhandledRejection(workspace)
     await testRunawayFireAndForgetTerminates(workspace)
@@ -5273,6 +5318,7 @@ async function main(): Promise<void> {
     await testResumeReloadsWorktreesAfterApproval(workspace)
     await testResumeUsesFlushFailedSnapshotJournal(workspace)
     await testReturnedManagedScriptPathCanBeEditedAndRelaunched(workspace)
+    await testConcurrentWorkflowApproval(workspace)
     await testCancelledForegroundCannotLaunchWorkflow(workspace)
     await testWorkspaceIntegrationLeaseGuards(workspace)
     await testSandboxEscapeBlocked(workspace)
@@ -5341,7 +5387,7 @@ async function main(): Promise<void> {
     await testSiblingChildWorkflowsCanRunInParallel(workspace)
     await testLogArgBoxedInVm(workspace)
     await testAgentOptsBoxedAfterAwait(workspace)
-    console.log("PASS workflow-engine (97 tests)")
+    console.log("PASS workflow-engine (99 tests)")
   } finally {
     if (PREVIOUS_WORKFLOW_DATA_ROOT === undefined) delete process.env.CMB_COWORK_AGENT_HOME
     else process.env.CMB_COWORK_AGENT_HOME = PREVIOUS_WORKFLOW_DATA_ROOT
@@ -5353,6 +5399,49 @@ async function main(): Promise<void> {
     rmSync(workspace, { recursive: true, force: true })
     rmSync(TEST_WORKFLOW_DATA_ROOT, { recursive: true, force: true })
   }
+}
+
+async function testConcurrentWorkflowApproval(workspace: string): Promise<void> {
+  const entered = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<void>()
+  let approvals = 0
+  const makeTool = (threadId: string) => createWorkflowTool({
+    threadId,
+    workspacePath: workspace,
+    approvalStore: new ApprovalStore(),
+    readYoloMode: () => false,
+    requestApproval: async () => {
+      if (++approvals === 1) {
+        entered.resolve()
+        await answer.promise
+      }
+      return { type: "reject", tool_call_id: "concurrent" }
+    },
+    subagentDeps: {
+      createRuntime: async () => { throw new Error("Unexpected launch") },
+      cleanupThread: async () => undefined,
+      isResumableStreamFailure: () => false
+    }
+  })
+  const script = "export const meta = { name: 'pending', description: 'test' }; return 1;"
+  const first = makeTool("pending").invoke({ script })
+  await Promise.race([entered.promise, first.then(() => { throw new Error("Approval missing") })])
+  try {
+    let rejected = false
+    try {
+      await makeTool("pending").invoke({ resumeFromRunId: "wf_0123456789ab", script })
+    } catch (error) {
+      rejected = String(error).includes("already pending")
+    }
+    assert(rejected && approvals === 1, "same-thread resume must stop before loading old state")
+    await makeTool("peer").invoke({ script })
+    assert(approvals === 2, "other threads can still launch")
+  } finally {
+    answer.resolve()
+    await first
+  }
+  await makeTool("pending").invoke({ script })
+  assert(approvals === 3, "rejection releases the launch reservation")
 }
 
 async function testCancelledForegroundCannotLaunchWorkflow(workspace: string): Promise<void> {

@@ -2,7 +2,7 @@
 
 在现有内网 Java 同步任务中，复用 DAAS 接口 `PUBLIC_FEATURE_PROJECT_RELATION` 的请求和分页结果，将特性在各实施组的当前记录批量写入新索引 `devclaw_feature_impl_info`。
 
-现有 `devclaw_project_info` 继续保存项目事实。旧版客户端仍读取 `devclaw_feature_info`，Java 继续按原口径写入该索引。两个现有索引的文档 ID、字段、项目关联计算和清理规则沿用现有实现。
+`devclaw_project_info` 保存项目事实，`devclaw_feature_impl_info` 保存实施记录。两者都写入 `receiveFeatureTime`，项目索引按项目取全部关联实施记录中最早的有效值，实施索引逐行保留原值。现有 `approvedDate` 继续按原有规则写入。`devclaw_feature_info` 继续服务旧版客户端。
 
 ## 1. 一条文档代表什么
 
@@ -10,7 +10,7 @@
 
 - 同一特性、同一实施组关联多个项目时，每个项目一条文档。例如 `P2612-0795:Z990880:T26DEMO01` 和 `P2612-0795:Z990880:T26DEMO02` 是两条文档，工作台和进度统计分别计数。
 - 同一特性、同一实施组最多有一条有效的待立项记录。待立项的 `prjCode` 写为 `null`，ID 的第三段留空，例如 `P2612-0795:Z990880:`。同组本轮同时返回空编号行和有编号行时，两类记录都保留。
-- 看板按特性审批通过日期筛选。审批已通过、项目编号为空的记录计入「待立项」。审批日期为空的记录不属于近三个月刷新范围。
+- 看板按实施组收到特性的时间筛选，项目编号为空的入选记录计入「待立项」。持续待立项的耗时从收到特性算到本次统计时间。接收时间为空的记录不进入看板所选周期。
 - 有项目编号时，照原值保存。即使项目目前不在项目索引中，也保留这条特性实施记录，下游可以识别为「项目数据缺失」。
 
 ## 2. 字段与索引 mapping
@@ -20,7 +20,8 @@
 | `featureCode` | keyword | DAAS 特性编号，必填 |
 | `featureName` | keyword | DAAS 特性名称，用于明细展示 |
 | `type` | keyword | DAAS 特性类型，用于筛选和汇总，保留「业务类」「技术类特性」等原值 |
-| `approvedDate` | date | DAAS 特性审批通过时间，用于周期筛选，允许为空 |
+| `approvedDate` | date | DAAS 特性审批通过时间，沿用原有取数和刷新规则，允许为空 |
+| `receiveFeatureTime` | date | DAAS 当前实施关系行的接收时间，用于看板筛选和等待立项耗时，允许为空 |
 | `featureExecuteTeam` | keyword | DAAS 特性执行团队 |
 | `featureExecuteRoom` | keyword | DAAS 特性实施室 |
 | `featureDevGroupCode` | keyword | DAAS 实施组编号，必填，用于文档 ID 和分组 |
@@ -47,6 +48,10 @@ PUT /devclaw_feature_impl_info
       "featureName": { "type": "keyword" },
       "type": { "type": "keyword" },
       "approvedDate": {
+        "type": "date",
+        "format": "yyyy-MM-dd HH:mm:ss||epoch_millis"
+      },
+      "receiveFeatureTime": {
         "type": "date",
         "format": "yyyy-MM-dd HH:mm:ss||epoch_millis"
       },
@@ -81,6 +86,7 @@ GET /devclaw_feature_impl_info/_mapping
   "featureName": "示例特性",
   "type": "业务类",
   "approvedDate": "2026-12-02 09:30:00",
+  "receiveFeatureTime": "2026-12-02 14:00:00",
   "featureExecuteTeam": "示例开发团队",
   "featureExecuteRoom": "示例开发室",
   "featureDevGroupCode": "Z990880",
@@ -100,6 +106,8 @@ GET /devclaw_feature_impl_info/_mapping
 新索引单独校验、删除、写入和记录结果。共用取数失败时沿用原任务的失败处理。新索引单独失败时，现有项目和特性同步继续按原有流程处理。
 
 DAAS 的 `start` 和 `end` 按特性审批通过日期筛选，接口以分页形式返回所选范围内的全量当前实施记录，包括待立项记录。新索引每轮以北京时间固定近三个月的审批日期为刷新范围。**范围内以本轮 DAAS 全量结果为准，早于范围起点的记录保留。** 特性审批日期早于范围起点后，日常同步视为不再更新。
+
+看板周期按接收时间筛选。核对接收周期覆盖时，应包含审批在刷新窗口外、接收在目标周期内的记录。历史回填按实际审批窗口补齐关系数据，清理范围与本轮 DAAS 完整取数的审批日期范围一致。对于需要回填的项目，使用项目的完整关联记录重算最早接收时间。
 
 ### 每轮处理步骤
 
@@ -131,6 +139,8 @@ DAAS 的 `start` 和 `end` 按特性审批通过日期筛选，接口以分页�
 | 两个组都未立项，下一轮其中一组获得项目编号 | 刷新后立项组有项目文档，另一组仍有待立项文档 |
 | 同一特性、同一组原有空编号记录，本轮返回两个项目 | 先删除窗口内旧记录，再写入两个项目文档。刷新后该组只剩两条项目文档 |
 | 审批中且 `approvedDate` 为空 | 该记录不属于本轮刷新范围 |
+| 同一特性分配给多组，接收时间不同 | 按实施记录分别写入，各组按自己的接收时间进入看板周期 |
+| 审批和接收发生在不同月份 | 按 `receiveFeatureTime` 命中接收月份，`approvedDate` 仍保留原审批时间 |
 | 上游出现相同组合 ID 的完全相同行或冲突行 | 相同行合并，冲突行记录差异并中止本轮新索引写入 |
 | 项目编号在项目索引中查不到 | 特性实施文档仍保留项目编号 |
 | 索引已有三个月以前的数据 | 本轮刷新范围外的历史文档全部保留 |

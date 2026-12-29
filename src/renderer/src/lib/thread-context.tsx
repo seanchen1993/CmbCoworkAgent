@@ -1,3 +1,6 @@
+import { recordToolPhase, type LiveToolPhases } from "./live-tool-phases"
+import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
+import { reportSlowUpdate, reportWindowFault } from "./window-health"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
 import { queuedDraftPreparationLock, submitInFlightLockStore, subscribeSubmitInFlightRelease } from "./submit-in-flight-lock"
@@ -798,6 +801,7 @@ export interface ThreadState {
   subagentToolCallCount: number
   subagentInternalLogs: SubagentInternalLogEntry[]
   toolCallStates: Record<string, ToolCallState>
+  liveToolPhases?: LiveToolPhases
   pendingApprovals: HITLRequest[]
   pendingApproval: HITLRequest | null
   approvalQueue: HITLRequest[]
@@ -1726,6 +1730,8 @@ const ThreadContext = createContext<ThreadContextValue | null>(null)
 
 // Custom event types from the stream
 interface CustomEventData {
+  invocation?: ToolInvocation
+  toolPhase?: ToolPhase
   startedTask?: { id: string; parent: string }
   runId?: string
   userMessageId?: string
@@ -2449,9 +2455,14 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         const workspacePath = threadStatesRef.current[threadId]?.workspacePath
         return workspacePath ? [{ threadId, workspacePath }] : []
       })
-      void refreshWorkspaceFilesFromChangeBatch(event, candidates).catch((error) => {
-        console.error("[ThreadContext] Failed to refresh changed workspace files:", error)
-      })
+      const started = performance.now()
+      void refreshWorkspaceFilesFromChangeBatch(event, candidates)
+        .then(() => {
+          if (event.changeType === "file") reportSlowUpdate(started, event.update?.kind)
+        })
+        .catch((error) => {
+          reportWindowFault("workspace-refresh", error)
+        })
     })
 
     return () => {
@@ -3329,6 +3340,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     (threadId: string, data: StreamData, options: StreamUpdateOptions = {}) => {
       if (isThreadRetired(threadId)) return
       const previousStreamData = streamDataRef.current[threadId]
+      if (!data.isLoading && threadStatesRef.current[threadId]?.liveToolPhases) {
+        updateThreadState(threadId, () => ({ liveToolPhases: undefined }))
+      }
       const wasLoading = previousStreamData?.isLoading === true
       const accumulator = getOrCreateLiveStreamAccumulator(threadId)
       if (data.isLoading && !wasLoading) {
@@ -4387,6 +4401,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
 
       const commitLocalAlias = (): void => {
+        const batch = threadStatesRef.current[threadId]?.liveToolPhases
+        if (aliasRole === "assistant" && batch && batch.parentId === resolvedFromId) {
+          updateThreadState(threadId, () => ({
+            liveToolPhases: { ...batch, parentId: resolvedToId }
+          }))
+        }
         const accumulator = liveStreamAccumulatorsRef.current[threadId]
         if (accumulator) {
           accumulator.messages = replaceLiveStreamMessageId(
@@ -4594,7 +4614,19 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           }
           break
         }
+        case "tool_phase": {
+          const { invocation, toolPhase } = data
+          if (invocation && toolPhase) {
+            updateThreadState(threadId, state => ({
+              liveToolPhases: recordToolPhase(state.liveToolPhases, invocation, toolPhase)
+            }))
+          }
+          break
+        }
         case "stream_retry_reset": {
+          if (threadStatesRef.current[threadId]?.liveToolPhases) {
+            updateThreadState(threadId, () => ({ liveToolPhases: undefined }))
+          }
           const accumulator = getOrCreateLiveStreamAccumulator(threadId)
           const tail = Array.isArray(data.messages) ? data.messages : []
           const guide = accumulator.committedGuide

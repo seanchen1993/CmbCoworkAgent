@@ -2,17 +2,25 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "fs/promises"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { syncKnowledgeRepository, validateKnowledgeRepositorySource } from "./knowledge-repository"
+import {
+  KnowledgeCheckoutInvalidError,
+  KnowledgeLoginError,
+  syncKnowledgeRepository,
+  validateKnowledgeRepositorySource,
+  withKnowledgeLogin
+} from "./knowledge-repository"
 
-const { runGit, resolvePrivateGitExecutable } = vi.hoisted(() => ({
+const { runGit, resolvePrivateGitExecutable, runGitProcessTree } = vi.hoisted(() => ({
   runGit: vi.fn(),
-  resolvePrivateGitExecutable: vi.fn()
+  resolvePrivateGitExecutable: vi.fn(),
+  runGitProcessTree: vi.fn()
 }))
 vi.mock("child_process", async () => {
   const { promisify } = await import("util")
   return { execFile: Object.assign(() => undefined, { [promisify.custom]: runGit }) }
 })
 vi.mock("./git-push-executable", () => ({ resolvePrivateGitExecutable }))
+vi.mock("./git-graph-process", () => ({ runGitProcessTree }))
 
 const url = "https://example.com/knowledge.git"
 const sshUrl = "git@example.com:knowledge.git"
@@ -23,7 +31,7 @@ let httpsFailure: Error | undefined
 let sshFailure: Error | undefined
 let httpsProbeFailure: Error | undefined
 let sshProbeFailure: Error | undefined
-let probeExistingCheckout = false
+let checkoutOrigin = url
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "knowledge-fallback-"))
@@ -36,9 +44,10 @@ beforeEach(async () => {
   sshFailure = undefined
   httpsProbeFailure = undefined
   sshProbeFailure = undefined
-  probeExistingCheckout = false
+  checkoutOrigin = url
   resolvePrivateGitExecutable.mockReset()
   resolvePrivateGitExecutable.mockResolvedValue("/usr/bin/git")
+  runGitProcessTree.mockReset()
   runGit.mockReset()
   runGit.mockImplementation(async (_file, args: string[], options: { cwd: string }) => {
     if (args.includes("ls-remote")) {
@@ -46,12 +55,13 @@ beforeEach(async () => {
       if (args.includes(sshUrl) && sshProbeFailure) throw sshProbeFailure
       return { stdout: `${commit}\trefs/heads/${source.ref}\n`, stderr: "" }
     }
-    if (args.includes("--show-toplevel") && probeExistingCheckout) {
+    if (args.includes("--show-toplevel")) {
       return { stdout: `${options.cwd}\n`, stderr: "" }
     }
-    if (probeExistingCheckout && args.includes("get-url")) return { stdout: url, stderr: "" }
-    if (probeExistingCheckout && args.includes("symbolic-ref"))
-      return { stdout: source.ref, stderr: "" }
+    if (args.includes("get-url")) return { stdout: checkoutOrigin, stderr: "" }
+    if (args.includes("@{upstream}")) return { stdout: `refs/remotes/origin/${source.ref}` }
+    if (args.includes("rev-list")) return { stdout: "0" }
+    if (args.includes("--show-current")) return { stdout: source.ref, stderr: "" }
     if (args.includes("clone")) {
       const checkout = args[args.length - 1]
       // Model a failed clone leaving partial files behind.
@@ -70,6 +80,63 @@ afterEach(async () => {
   vi.unstubAllEnvs()
   await rm(root, { recursive: true, force: true })
 })
+
+it("handles preflight timeout and address rewrites before opening a login window", async () => {
+  const login = {
+    mode: "system" as const,
+    repoUrl: url,
+    webContentsId: 17,
+    signal: new AbortController().signal
+  }
+  const attempt = () =>
+    withKnowledgeLogin(login, "main", (prepare) => prepare(join(root, "checkout")))
+  runGit.mockRejectedValueOnce(Object.assign(new Error("sensitive details"), { killed: true }))
+  await expect(attempt()).rejects.toThrow("知识库登录超时")
+  runGit.mockResolvedValueOnce({ stdout: "https://other.test/secret" })
+  await expect(attempt()).rejects.toThrow("本机 Git 重写了仓库地址")
+  runGit.mockRejectedValueOnce(new Error("sensitive details"))
+  await expect(attempt()).rejects.toBeInstanceOf(KnowledgeLoginError)
+})
+
+it.each([true, false])(
+  "reports missing reusable credentials after successful login (%s)",
+  async (missing) => {
+    runGit.mockResolvedValueOnce({ stdout: url })
+    runGitProcessTree.mockImplementationOnce(async (args: string[]) => {
+      await mkdir(args.at(-1)!)
+      return ""
+    })
+    if (missing) {
+      runGitProcessTree.mockRejectedValueOnce(
+        new Error("could not read Username: terminal prompts disabled")
+      )
+    } else {
+      runGitProcessTree.mockResolvedValueOnce("")
+    }
+
+    const login = {
+      mode: "system" as const,
+      repoUrl: url,
+      webContentsId: 17,
+      signal: new AbortController().signal
+    }
+    const checkout = join(root, "checkout")
+    await expect(
+      withKnowledgeLogin(login, "main", (prepare) => prepare(checkout))
+    ).resolves.toMatchObject({
+      credentialsNotSaved: missing
+    })
+    expect(runGitProcessTree).toHaveBeenCalledTimes(2)
+    expect(runGitProcessTree).toHaveBeenNthCalledWith(
+      2,
+      ["-C", join(root, "knowledge"), "credential", "fill"],
+      expect.objectContaining({
+        consume: expect.any(Function),
+        env: expect.objectContaining({ GCM_INTERACTIVE: "never", GIT_TERMINAL_PROMPT: "0" })
+      })
+    )
+  }
+)
 
 it("cancels a hanging branch validation after ten seconds without cancelling the next validation", async () => {
   vi.useFakeTimers()
@@ -164,6 +231,96 @@ it("enables long paths for every knowledge Git command on Windows", async () => 
   }
 })
 
+it.each(["retry", "partial", "blocked", "rollback failed", "edited", "overwritten"])(
+  "handles interrupted Windows write updates: %s",
+  async (scenario) => {
+    const write = { ...source, role: "write" as const }
+    await syncKnowledgeRepository(write)
+    const fallback = runGit.getMockImplementation()!
+    const target = "b".repeat(40)
+    let attempts = 0
+    let rolledBack = false
+    const failure = Object.assign(new Error("busy"), {
+      code: 1,
+      stderr:
+        scenario === "overwritten"
+          ? "Your local changes would be overwritten by merge"
+          : "error: unable to unlink old '规范.md': Permission denied"
+    })
+    runGit.mockClear().mockImplementation(async (file, args: string[], options) => {
+      if (args.includes("ls-remote")) return { stdout: `${target}\trefs/heads/${source.ref}` }
+      if (args.includes("fetch") && args.includes(sshUrl)) throw new Error("SSH failed")
+      if (args.includes("FETCH_HEAD^{commit}")) return { stdout: target }
+      if (args.includes("merge")) {
+        attempts++
+        if (attempts === 1 || scenario === "blocked") throw failure
+      }
+      if (args.includes("reset")) {
+        expect(args.slice(-2)).toEqual(["--hard", commit])
+        if (scenario === "rollback failed") throw new Error("locked")
+        rolledBack = true
+      }
+      if (attempts && !rolledBack && !["retry", "blocked"].includes(scenario)) {
+        if (args.includes("status")) return { stdout: " M A.md" }
+        if (
+          args.includes("diff") &&
+          !args.includes("--cached") &&
+          (args.includes(commit) || scenario === "edited")
+        ) {
+          return { stdout: "A.md\0" }
+        }
+      }
+      if (attempts > 1 && scenario === "retry" && args.includes("HEAD^{commit}"))
+        return { stdout: target }
+      return fallback(file, args, options)
+    })
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!
+    Object.defineProperty(process, "platform", { value: "win32" })
+    try {
+      const result = syncKnowledgeRepository(write)
+      if (scenario === "retry") await expect(result).resolves.toMatchObject({ commit: target })
+      else if (scenario === "rollback failed")
+        await expect(result).rejects.toBeInstanceOf(KnowledgeCheckoutInvalidError)
+      else if (scenario === "edited" || scenario === "overwritten")
+        await expect(result).rejects.toThrow("查看变更")
+      else await expect(result).rejects.toBe(failure)
+    } finally {
+      Object.defineProperty(process, "platform", platform)
+    }
+    expect(attempts).toBe(scenario === "retry" ? 2 : scenario === "blocked" ? 4 : 1)
+    expect(rolledBack).toBe(scenario === "partial")
+    const fetches = runGit.mock.calls.filter(([, args]) => args.includes("fetch"))
+    expect(fetches).toHaveLength(2)
+    expect(fetches[1][1]).toContain(url)
+    expect(fetches[1][1]).toContain(`refs/heads/${source.ref}`)
+    const operations = runGit.mock.calls.flatMap(([, args]) => args)
+    expect(operations).not.toContain("clone")
+    expect(operations.includes("update-ref")).toBe(scenario === "retry")
+    expect(operations.includes("reset")).toBe(["partial", "rollback failed"].includes(scenario))
+  }
+)
+
+it.each([
+  { code: "EACCES" },
+  { code: "ETIMEDOUT", killed: true, stderr: "fatal: not a git repository" },
+  { code: 128, stderr: "fatal: unable to read tree: Permission denied" },
+  { code: 128, stderr: "fatal: Authentication failed" },
+  { code: 128, stderr: "fatal: unexpected failure" }
+])("never rebuilds read for a transient or unrecognized Git failure: %j", async (details) => {
+  await syncKnowledgeRepository(source)
+  const failure = Object.assign(new Error("failure"), details)
+  const fallback = runGit.getMockImplementation()!
+  runGit.mockClear().mockImplementation(async (file, args: string[], options) => {
+    if (args.includes("status")) throw failure
+    return fallback(file, args, options)
+  })
+  await expect(syncKnowledgeRepository(source)).rejects.toBe(failure)
+  const operations = runGit.mock.calls.flatMap(([, args]) => args)
+  expect(operations).not.toContain("clone")
+  expect(operations).not.toContain("reset")
+  expect(operations).not.toContain("clean")
+})
+
 it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", async (reason) => {
   const previous = await syncKnowledgeRepository({
     role: "read" as const,
@@ -172,6 +329,7 @@ it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", 
     ref: source.ref
   })
   runGit.mockClear()
+  checkoutOrigin = "https://example.com/previous.git"
   sshFailure = new Error(reason)
   const result = await syncKnowledgeRepository(source)
   const clones = runGit.mock.calls.filter((call) => call[1].includes("clone"))
@@ -193,6 +351,7 @@ it.each(["connection failed", "timed out"])("falls back to HTTPS after SSH %s", 
 
 it("preserves the checkout and reports the HTTPS failure first when both clones fail", async () => {
   const previous = await syncKnowledgeRepository(source)
+  checkoutOrigin = "https://example.com/previous.git"
   httpsFailure = Object.assign(new Error("https failed"), {
     code: null,
     killed: true,
@@ -219,7 +378,6 @@ it("preserves the checkout and reports the HTTPS failure first when both clones 
 
 it("falls back to HTTPS when an SSH remote check fails", async () => {
   const previous = await syncKnowledgeRepository(source)
-  probeExistingCheckout = true
   sshProbeFailure = new Error("remote check timed out")
   runGit.mockClear()
   const result = await syncKnowledgeRepository(source)
@@ -239,7 +397,6 @@ it("falls back to HTTPS when an SSH remote check fails", async () => {
 
 it("preserves the checkout when both remote checks fail", async () => {
   const previous = await syncKnowledgeRepository(source)
-  probeExistingCheckout = true
   httpsProbeFailure = new Error("https remote check failed")
   sshProbeFailure = new Error("ssh remote check failed")
   runGit.mockClear()
@@ -253,7 +410,6 @@ it("preserves the checkout when both remote checks fail", async () => {
 
 it("does not fall back or clone after an aborted remote check", async () => {
   const previous = await syncKnowledgeRepository(source)
-  probeExistingCheckout = true
   const cancelled = Object.assign(new Error("cancelled"), { name: "AbortError" })
   sshProbeFailure = cancelled
   runGit.mockClear()
@@ -285,10 +441,10 @@ it("uses only the configured remote when the SSH address is missing or identical
 
 it("queries an existing checkout over SSH without prompting or trying HTTPS on success", async () => {
   vi.stubEnv("GCM_INTERACTIVE", "always")
+  vi.stubEnv("GCM_MODAL_PROMPT", "true")
   vi.stubEnv("GIT_ASKPASS", "custom-askpass")
   vi.stubEnv("SSH_ASKPASS", "custom-ssh-askpass")
   await syncKnowledgeRepository(source)
-  probeExistingCheckout = true
   runGit.mockClear()
 
   await expect(syncKnowledgeRepository(source)).resolves.toMatchObject({ updated: false })
@@ -299,6 +455,10 @@ it("queries an existing checkout over SSH without prompting or trying HTTPS on s
   expect(probes[0][2].env.GIT_SSH_COMMAND).toBeUndefined()
   expect(probes[0][2].env).toMatchObject({
     GCM_INTERACTIVE: "never",
+    GCM_GUI_PROMPT: "0",
+    GCM_MODAL_PROMPT: "false",
+    GIT_CONFIG_KEY_0: "credential.interactive",
+    GIT_CONFIG_VALUE_0: "false",
     GIT_ASKPASS: "",
     GIT_TERMINAL_PROMPT: "0",
     SSH_ASKPASS: "",

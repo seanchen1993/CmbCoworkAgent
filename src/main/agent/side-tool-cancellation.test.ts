@@ -17,6 +17,7 @@ import {
   wrapRuntimeToolErrors
 } from "./runtime"
 import { createToolHookMiddleware } from "./tool-hooks"
+import { ToolQueueBusy } from "./tool-admission"
 
 const paths: string[] = []
 
@@ -61,6 +62,44 @@ function toolRequest(id: string, name: string) {
 }
 
 describe("side conversation tool hooks", () => {
+  it("reports a workflow resume timeout as one failure through both runtime wrappers", async () => {
+    const workflow = tool(async () => { throw new ToolQueueBusy("resume") }, {
+      name: "workflow", description: "Test workflow", schema: z.object({})
+    })
+    wrapRuntimeToolErrors([workflow])
+    const plan = new AIMessage({
+      content: "",
+      tool_calls: [{ id: "workflow-resume-failed", type: "tool_call", name: "workflow", args: {} }],
+      response_metadata: { finish_reason: "tool_calls" }
+    })
+    let first = true
+    class ReplayModel extends BaseChatModel {
+      _llmType() { return "workflow-resume-test" }
+      bindTools() { return this }
+      async _generate() {
+        const message = first ? plan : new AIMessage("done")
+        first = false
+        return { generations: [{ text: "", message }] }
+      }
+    }
+    const failure = vi.fn()
+    const agent = createDeepAgent({
+      model: new ReplayModel({}),
+      tools: [workflow],
+      mainTodosEnabled: false,
+      mainFilesystemEnabled: false,
+      mainSubagentsEnabled: false,
+      includeGeneralPurposeSubagent: false,
+      onToolFailureSignal: failure
+    })
+    const result = await agent.invoke({ messages: [new HumanMessage("run workflow")] }, { recursionLimit: 32 })
+    expect(result.messages.filter(ToolMessage.isInstance)).toMatchObject([{
+      status: "error", tool_call_id: "workflow-resume-failed",
+      content: expect.stringContaining("未能恢复执行")
+    }])
+    expect(failure).toHaveBeenCalledOnce()
+  })
+
   it("propagates a WPS read cancellation through the tool wrapper and skips PostToolUse", async () => {
     const controller = new AbortController()
     const entered = Promise.withResolvers<void>()

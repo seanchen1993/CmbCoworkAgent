@@ -2022,7 +2022,7 @@ export function createLocalBotRunPort(
                                       ),
                                 async (upload) => {
                                   const { withToolFileWriteLock } = await import("../agent/runtime")
-                                  return withToolFileWriteLock(toolConcurrencyQueueId, upload)
+                                  return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
                                 },
                                 browserHelpChanged,
                                 ...(ownWorkDelivery ? [retainedUpload] as const : [])
@@ -2082,7 +2082,7 @@ export function createLocalBotRunPort(
                             botGroupBrowserScope(botTaskGroupId(task)!, bot.id),
                             async (upload) => {
                               const { withToolFileWriteLock } = await import("../agent/runtime")
-                              return withToolFileWriteLock(toolConcurrencyQueueId, upload)
+                              return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
                             },
                             browserHelpChanged
                           ),
@@ -2125,7 +2125,7 @@ export function createLocalBotRunPort(
                             work ? botWorkBrowserScope(work.id, bot.id) : bot.id,
                             async (upload) => {
                               const { withToolFileWriteLock } = await import("../agent/runtime")
-                              return withToolFileWriteLock(toolConcurrencyQueueId, upload)
+                              return withToolFileWriteLock(toolConcurrencyQueueId, upload, signal)
                             },
                             browserHelpChanged,
                             retainedUpload

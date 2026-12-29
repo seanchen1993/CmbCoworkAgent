@@ -511,6 +511,8 @@ export type ToolCallStatus =
   | "rejected"
 
 export interface ToolCallState {
+  /** Renderer-only live phase, never stored on the raw-ID state. */
+  phase?: import("../../shared/tool-phase").ToolPhase
   id: string
   taskParentId?: string
   taskReturned?: boolean

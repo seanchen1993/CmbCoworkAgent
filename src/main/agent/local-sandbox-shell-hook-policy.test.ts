@@ -122,6 +122,12 @@ describe("shell monitor hook policy", () => {
           () => expect(sandbox.getTaskOutput(task.taskId)?.partialOutput).toContain("process-ready"),
           { timeout: 10_000 }
         )
+        const peer = new LocalSandbox({rootDir: root, runId: "another-session", windowsSandbox: "none"})
+        const script = path.join(root, "running.cjs")
+        expect(await peer.read(script)).toContain("process-ready")
+        expect(await peer.grepRaw("process-ready", script)).toHaveLength(1)
+        await expect(withWorkspaceExecution(root, "write", async () => {}))
+          .rejects.toMatchObject({stage: "background"})
         const results = await Promise.race([
           Promise.all([
             monitor.invoke({ ...input, block: false }),

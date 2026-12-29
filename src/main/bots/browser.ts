@@ -136,10 +136,10 @@ export class BotBrowserService {
     }
     return generation
   }
-  private withScopeLock<T>(botId: string, operation: () => Promise<T>): Promise<T> {
+  private withScopeLock<T>(botId: string, operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     // Include scopes whose first page is still being created in deletion barriers.
     this.scopeGeneration(botId)
-    return this.lock.withKey(`scope:${botId}`, operation)
+    return this.lock.withKey(`scope:${botId}`, operation, signal)
   }
   private stopping = false
   private readonly returned = new Set<() => void>()
@@ -365,10 +365,15 @@ export class BotBrowserService {
     }
   }
 
-  private async page(botId: string, pageId?: string, newTab = false): Promise<OwnedPage> {
+  private async page(
+    botId: string,
+    pageId?: string,
+    newTab = false,
+    signal?: AbortSignal
+  ): Promise<OwnedPage> {
     // Creation stays serialized: native page events use the single `creating` promise
     // to distinguish a Bot-created target from a manually opened human tab.
-    return this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab))
+    return this.lock.withKey("pages", () => this.resolvePage(botId, pageId, newTab), signal)
   }
 
   private async resolvePage(botId: string, pageId?: string, newTab = false): Promise<OwnedPage> {
@@ -588,7 +593,7 @@ export class BotBrowserService {
         this.check(signal, this.scopeGeneration(botId), botId)
         if (this.isRetired(botId)) throw new BotError("NOT_FOUND", "Bot 或群聊已删除")
         const pages = helpTargetClosed
-          ? await this.lock.withKey("browser", () => this.pageList(botId))
+          ? await this.lock.withKey("browser", () => this.pageList(botId), signal)
           : []
         this.check(signal, this.scopeGeneration(botId), botId)
         return JSON.stringify({
@@ -637,7 +642,7 @@ export class BotBrowserService {
       const url = action.action === "navigate" ? new URL(action.url ?? "") : undefined
       if (url && (!["http:", "https:"].includes(url.protocol) || url.username || url.password))
         throw new BotError("INVALID_INPUT", "仅支持无内嵌凭据的 HTTP／HTTPS 地址")
-      const entry = await this.page(botId, action.pageId, action.newTab),
+      const entry = await this.page(botId, action.pageId, action.newTab, signal),
         page = entry.page
       this.check(signal, generation, botId)
       const abort = () => {
@@ -886,7 +891,7 @@ export class BotBrowserService {
             .catch(() => {})
         else signal.removeEventListener("abort", abort)
       }
-    })
+    }, signal)
   }
 
   private inAudience(audience: string, owner: string): boolean {

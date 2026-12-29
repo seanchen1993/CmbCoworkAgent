@@ -6,6 +6,7 @@ import {
   type ImageInputLimitsForm
 } from "@/lib/image-input-limits-form"
 import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
+import { DecisionModelForm } from "./DecisionModelForm"
 import { useState, useEffect } from "react"
 import { Eye, EyeOff, Info, Loader2, Lock, Plus, RotateCcw, Trash2, Zap } from "lucide-react"
 import {
@@ -17,6 +18,7 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
@@ -29,6 +31,7 @@ import {
 
 interface CustomModelDialogProps {
   open: boolean
+  initialDecisionTab?: boolean
   selectedModelId?: string
   onModelSaved?: (modelId: string) => void
   onOpenChange: (open: boolean) => void
@@ -321,8 +324,54 @@ function getTopKError(value: string, limits: TokenLimits): string | null {
   return null
 }
 
+function ModelTabs({
+  initialDecisionTab,
+  title,
+  description,
+  busy,
+  close,
+  children
+}: {
+  initialDecisionTab: boolean
+  title: string
+  description: string
+  busy: boolean
+  close: () => void
+  children: React.ReactNode
+}): React.JSX.Element {
+  const [tab, setTab] = useState(initialDecisionTab ? "decision" : "chat")
+  return (
+    <DialogContent className="sm:max-w-[760px] max-h-[85vh] flex flex-col gap-3 p-4">
+      <DialogHeader className="space-y-1">
+        <DialogTitle>{tab === "decision" ? "编辑决策模型" : title}</DialogTitle>
+        <DialogDescription>
+          {tab === "decision" ? "最多启用一个决策模型，设置从下一轮任务生效。" : description}
+        </DialogDescription>
+      </DialogHeader>
+      <Tabs className="contents" value={tab} onValueChange={setTab}>
+        <TabsList className="w-fit" aria-label="模型类型">
+          <TabsTrigger value="chat">对话模型</TabsTrigger>
+          <TabsTrigger value="decision" disabled={busy}>
+            决策模型
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent
+          value="decision"
+          className="mt-0 flex min-h-0 flex-1 data-[state=inactive]:hidden"
+        >
+          <DecisionModelForm close={close} />
+        </TabsContent>
+        <TabsContent value="chat" className="mt-0 flex min-h-0 flex-1 data-[state=inactive]:hidden">
+          {children}
+        </TabsContent>
+      </Tabs>
+    </DialogContent>
+  )
+}
+
 export function CustomModelDialog({
   open,
+  initialDecisionTab = false,
   selectedModelId,
   onModelSaved,
   onOpenChange,
@@ -715,20 +764,20 @@ export function CustomModelDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[760px] max-h-[85vh] flex flex-col gap-3 p-4">
-        <DialogHeader className="space-y-1">
-          <DialogTitle>
-            {config.source === "builtin" ? "编辑内置模型参数" : "编辑模型配置"}
-          </DialogTitle>
-          <DialogDescription>
-            {config.source === "builtin"
-              ? config.lockedFields?.includes("maxTokens")
-                ? `${managedFields}和 ${Number(config.maxTokensInput) / 1_000}k 上下文窗口由系统管理。`
-                : `${managedFields}由系统管理。可调整上下文、采样、思考和路由参数。`
-              : "配置兼容 OpenAI 接口格式的模型服务。"}
-          </DialogDescription>
-        </DialogHeader>
-
+      <ModelTabs
+        key={String(open)}
+        initialDecisionTab={initialDecisionTab}
+        busy={saving || deleting || testing}
+        close={() => onOpenChange(false)}
+        title={config.source === "builtin" ? "编辑内置模型参数" : "编辑模型配置"}
+        description={
+          config.source === "builtin"
+            ? config.lockedFields?.includes("maxTokens")
+              ? `${managedFields}和 ${Number(config.maxTokensInput) / 1_000}k 上下文窗口由系统管理。`
+              : `${managedFields}由系统管理。可调整上下文、采样、思考和路由参数。`
+            : "配置兼容 OpenAI 接口格式的模型服务。"
+        }
+      >
         <div className="min-h-0 flex-1 grid grid-cols-[220px_1fr] gap-4">
           <div className="rounded-md border border-border p-2">
             <div className="mb-1.5 flex items-center justify-between">
@@ -1386,7 +1435,7 @@ export function CustomModelDialog({
             </div>
           </div>
         </div>
-      </DialogContent>
+      </ModelTabs>
     </Dialog>
   )
 }

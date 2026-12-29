@@ -2,6 +2,20 @@ import { PROJECT_METRIC_TEAM } from "../../shared/project-metrics"
 
 export const PROJECT_METRIC_MOCK_ROOMS = ["测试 1 部", "开发二部", "平台三部"]
 
+const MOCK_FEATURE_TYPES = [
+  "业务类",
+  "报表类",
+  "数据应用类",
+  "指标类",
+  "入湖类",
+  "模型算法类",
+  "技术类",
+  "技术类特性",
+  "非开发类",
+  "专项类",
+  "" // 缺失类型在看板中显示为「未分类」。
+]
+
 export const PROJECT_METRIC_MOCK_FEATURES = [
   ["BU135598-F16114", "客户接触事件查询", "2026-10-09 17:29:27"],
   ["BU135598-F16127", "客户标签检索", "2026-10-08 10:00:00"],
@@ -15,7 +29,12 @@ export const PROJECT_METRIC_MOCK_FEATURES = [
   ["BU135598-F16206", "名单导入校验", "2026-10-13 14:00:00"],
   ["BU135598-F16207", "接口访问审计", "2026-10-15 09:00:00"],
   ["BU135598-F16208", "任务进度通知", "2026-10-15 15:00:00"]
-].map(([featureCode, featureName, approvedDate]) => ({ featureCode, featureName, approvedDate }))
+].map(([featureCode, featureName, receiveFeatureTime], index) => ({
+  featureCode,
+  featureName,
+  receiveFeatureTime,
+  type: MOCK_FEATURE_TYPES[index % MOCK_FEATURE_TYPES.length]
+}))
 
 const featureCodes = (...indices: number[]): string[] =>
   indices.map((index) => PROJECT_METRIC_MOCK_FEATURES[index - 1].featureCode)
@@ -175,10 +194,11 @@ export const PROJECT_METRIC_MOCK_PROJECTS = [
   groupName: `示例开发组${room + 1}`,
   pm: `示例负责人${room + 1}/MOCK000${room + 1}`,
   phaseStatus: project.firstOnlineDate.startsWith("2026-10") ? "结项完成" : "开发中",
-  approvedDate: project.featureCodes
+  receiveFeatureTime: project.featureCodes
     .map(
       (code) =>
-        PROJECT_METRIC_MOCK_FEATURES.find((feature) => feature.featureCode === code)!.approvedDate
+        PROJECT_METRIC_MOCK_FEATURES.find((feature) => feature.featureCode === code)!
+          .receiveFeatureTime
     )
     .sort()[0],
   kenanIssueCount: index % 3,

@@ -1,4 +1,6 @@
 import { tool } from "langchain"
+import { userInputTools } from "../tool-admission"
+import { AsyncKeyedLock } from "../../ipc/async-keyed-lock"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { requestUserInput, UserInputRequestRejectedError } from "../../services/user-input"
@@ -118,6 +120,20 @@ interface RequestUserInputToolContext {
   designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
+// The renderer has one pending question per thread. Queue only the trusted
+// prompt, without holding a runtime tool permit or starting its answer timer.
+const questions = new AsyncKeyedLock()
+
+function queueQuestion(
+  context: RequestUserInputToolContext,
+  caller: AbortSignal | undefined,
+  ask: (signal?: AbortSignal) => Promise<string>
+): Promise<string> {
+  const owner = context.abortSignal
+  const signal = owner && caller ? AbortSignal.any([owner, caller]) : owner ?? caller
+  return questions.withKey(context.threadId, () => ask(signal), signal)
+}
+
 export function createRequestUserInputTool(context: RequestUserInputToolContext) {
   const allowAutoResolution = context.requestUserInputConfig?.allowAutoResolution !== false
   const baseSchema = context.enableBotQuestionOptions ? botQuestionsSchema : questionsSchema
@@ -125,8 +141,8 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
   ).superRefine(validateQuestionIds)
 
-  return tool(
-    async (input) => {
+  const question = tool(
+    (input, config) => queueQuestion(context, config?.signal, async signal => {
       const waitId = randomUUID()
       let waitStarted = false
       try {
@@ -158,11 +174,11 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             type: autoResolutionType,
             message: userMessage
           },
-          abortSignal: context.abortSignal,
+          abortSignal: signal,
           allowDeferredRenderer: context.allowDeferredRenderer,
           designBinding: context.designBinding
         })
-        if (!context.abortSignal?.aborted) {
+        if (!signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",
@@ -231,7 +247,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         // cleanup deliberately does not call onWaitEnd: the owning transport is
         // already terminalizing the event and must not transition it back to
         // executing.
-        if (waitStarted && !context.abortSignal?.aborted) {
+        if (waitStarted && !signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",
@@ -239,7 +255,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           })
         }
       }
-    },
+    }),
     {
       name: "request_user_input",
       description: `${
@@ -250,4 +266,6 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
       schema
     }
   )
+  userInputTools.add(question)
+  return question
 }

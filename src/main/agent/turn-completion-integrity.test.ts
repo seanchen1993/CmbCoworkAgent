@@ -1,5 +1,7 @@
+import { mockDecisionTurn, choiceAnswer } from "../decision/test-fixtures"
+import { recentDecisions } from "../decision/policy"
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
-import { beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   isVisibleTranscriptMessage,
   isWorkflowPlumbingTranscriptContent
@@ -728,5 +730,157 @@ describe("gate state lifecycle", () => {
 
     clearTurnCompletionGateState(THREAD, RUN)
     expect(readTurnCompletionGateReport(THREAD, RUN)).toBeNull()
+  })
+})
+
+describe("semantic turn completion", () => {
+  beforeEach(() => {
+    mockDecisionTurn()
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  const promise = "接下来我将检查测试目录："
+  const reply = (text: string) => ({
+    messages: toolResultThen(aiMessage(text, { finish_reason: "stop" }))
+  })
+  function review(choice = "premature_stop", confidence = 0.85, probability = 0.7) {
+    const send = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        model: "flash",
+        answers: [
+          choiceAnswer("stop_intent", choice, confidence, [
+            "completed",
+            "premature_stop",
+            "waiting_user",
+            "blocked"
+          ]),
+          { name: "unfulfilled_action_promise", type: "predicate", probability }
+        ]
+      })
+    )
+    vi.stubGlobal("fetch", send)
+    return send
+  }
+
+  it("asks both questions once and waits for a tool call before intervening again", async () => {
+    const send = review()
+    const onRecovery = vi.fn()
+    const result = await runGate(reply(promise), { onRecovery, todoGateEnabled: false })
+    expect(jumpedToModel(result)).toBe(true)
+    expect(injectedHumanText(result)).toContain("禁止重复执行")
+    expect(isVisibleTranscriptMessage("user", injectedHumanText(result))).toBe(false)
+    expect(onRecovery).toHaveBeenCalledOnce()
+    const body = JSON.parse(String(send.mock.calls[0][1]?.body))
+    expect(body.input[0].content[0].data).toMatchObject({
+      request: "看一下这个文件",
+      reply: promise
+    })
+    expect(body.input[0].content[0].data.tools).toMatchObject([{ name: "read_file" }])
+    expect(body.questions).toMatchObject([
+      { name: "stop_intent", type: "choice" },
+      { name: "unfulfilled_action_promise", type: "predicate" }
+    ])
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    await runGate({ messages: toolResultThen(aiMessage("")).slice(0, 2) })
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+
+  it("limits semantic recoveries to two across tool calls until the turn settles", async () => {
+    const send = review()
+    const onRecovery = vi.fn()
+    const toolCall = { messages: toolResultThen(aiMessage("")).slice(0, 2) }
+    for (const attempt of [1, 2]) {
+      expect(jumpedToModel(await runGate(reply(promise), { onRecovery }))).toBe(true)
+      expect(onRecovery.mock.calls.at(-1)?.[0]).toMatchObject({ attempt, maxAttempts: 2 })
+      expect(await runGate(toolCall)).toBeUndefined()
+    }
+    expect(await runGate(reply(promise), { onRecovery })).toBeUndefined()
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(onRecovery).toHaveBeenCalledTimes(2)
+
+    expect(jumpedToModel(await runGate(reply(promise), { onRecovery }))).toBe(true)
+    expect(onRecovery.mock.calls.at(-1)?.[0]).toMatchObject({ attempt: 1 })
+  })
+
+  it.each([
+    ["completed", "测试目录有两个文件。", 1, 1],
+    ["waiting_user", "请确认是否授权。", 1, 1],
+    ["blocked", "没有访问权限，无法继续。", 1, 1],
+    ["premature_stop", promise, 0.84, 1],
+    ["premature_stop", promise, 1, 0.69]
+  ] as const)("allows %s for %s", async (choice, text, confidence, probability) => {
+    const send = review(choice, confidence, probability)
+    expect(await runGate(reply(text))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("checks for an early stop independently of output review", async () => {
+    const send = review()
+    const turn = mockDecisionTurn()
+    turn.features.turnCompletion = false
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+    turn.features.streamReview = false
+    turn.features.turnCompletion = true
+    expect(jumpedToModel(await runGate(reply(promise)))).toBe(true)
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("skips disabled checks and observes without intervening in shadow mode", async () => {
+    const send = review()
+    mockDecisionTurn("off")
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).not.toHaveBeenCalled()
+    mockDecisionTurn("shadow")
+    expect(await runGate(reply(promise))).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("settles before a shadow review returns and only records its late verdict", async () => {
+    mockDecisionTurn("shadow")
+    const send = review()
+    const pending = Promise.withResolvers<void>()
+    const respond = send.getMockImplementation()!
+    send.mockImplementationOnce(async (...args) => {
+      await pending.promise
+      return respond(...args)
+    })
+    const onRecovery = vi.fn()
+    const gate = runGate(reply(promise), { onRecovery })
+    const first = await Promise.race([
+      gate,
+      new Promise((resolve) => setImmediate(() => resolve("waiting")))
+    ])
+    pending.resolve()
+    await gate
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(first).toBeUndefined()
+    expect(send).toHaveBeenCalledOnce()
+    expect(onRecovery).not.toHaveBeenCalled()
+    expect(recentDecisions().at(-1)).toMatchObject({
+      policyId: "turn_completion",
+      mode: "shadow",
+      verdict: "premature_stop",
+      enforced: false
+    })
+  })
+
+  it("allows a final reply on timeout", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, { signal }: RequestInit) =>
+        new Promise((_, reject) => signal?.addEventListener("abort", reject))
+    )
+    const pending = runGate(reply(promise))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await pending).toBeUndefined()
   })
 })

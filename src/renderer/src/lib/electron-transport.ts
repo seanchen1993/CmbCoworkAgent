@@ -1,3 +1,4 @@
+import type { ToolInvocation } from "../../../shared/tool-phase"
 import type { UseStreamTransport } from "@langchain/langgraph-sdk/react"
 import type { ToolCall, ToolCallChunk } from "@langchain/core/messages"
 import type { StreamPayload, StreamEvent, IPCEvent, IPCStreamEvent } from "../../../types"
@@ -844,6 +845,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
   // Message identity boundaries depend on whether a tool call was observed, not
   // whether its args are non-empty. Zero-argument tools are valid and stay here.
   private observedMainToolCallIdsByMessageId: Map<string, Set<string>> = new Map()
+  // A task and ordinary calls can be siblings. Their root tools nodes each
+  // have a different checkpoint namespace, even when provider IDs collide.
+  private readonly mainToolByNamespace = new Map<string, string>()
 
   setFallbackIndexBaselines(baselines: StreamFallbackIndexBaselines): void {
     this.fallbackIndexBaselines = baselines
@@ -923,6 +927,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
     this.completedToolCallsByName.clear()
     this.completedToolCallsByMessageId.clear()
     this.observedMainToolCallIdsByMessageId.clear()
+    this.mainToolByNamespace.clear()
     const threadId = payload.config?.configurable?.thread_id
     const modelId = payload.config?.configurable?.model_id as string | undefined
     const agentMode = payload.config?.configurable?.agent_mode as TransportAgentMode | undefined
@@ -2094,6 +2099,18 @@ export class ElectronIPCTransport implements UseStreamTransport {
       // Custom events (e.g. routing_result) sent directly from main process
       case "custom": {
         const data = event.data
+        if (data?.type === "tool_phase") {
+          const call = data.invocation as ToolInvocation | undefined
+          if (typeof call?.parentId === "string") {
+            if (call.checkpointNs && call.callId) {
+              this.mainToolByNamespace.set(call.checkpointNs, call.callId)
+            }
+            events.push({ event: "custom", data: {
+              ...data, invocation: { ...call, parentId: this.resolveMainAssistantMessageIdAlias(call.parentId) }
+            } })
+          }
+          break
+        }
         if (data?.type === "subagent_started" && typeof data.owner === "string") {
           const pending = this.currentSubagentByToolCallId.get(data.owner)
           if (!pending || typeof pending === "string") break
@@ -2255,6 +2272,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
           break
         }
         if (data?.type === "stream_retry_reset") {
+          this.mainToolByNamespace.clear()
           const requestedDiscardedMessageIds = Array.isArray(data.discardedMessageIds)
             ? data.discardedMessageIds.filter((id): id is string => typeof id === "string")
             : []
@@ -3729,6 +3747,9 @@ export class ElectronIPCTransport implements UseStreamTransport {
         !!this.currentSubagentOwnerHint ||
         !!checkpointExecutionId ||
         (this.isSubagentNamespace(checkpointNs) && (knownInnerOwners?.size ?? 0) > 0)
+      const mainToolResult = isToolMessage && !ownerHint && !checkpointExecutionId &&
+        !!checkpointNs && this.mainToolByNamespace.get(checkpointNs) === kwargs.tool_call_id
+      if (mainToolResult) this.mainToolByNamespace.delete(checkpointNs)
       const isKnownParentTaskResult =
         isToolMessage &&
         typeof kwargs.tool_call_id === "string" &&
@@ -3756,7 +3777,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
               )
             )
           : undefined
-      const taskResultExecutionId = hasExplicitSubagentToolContext
+      const taskResultExecutionId = mainToolResult || hasExplicitSubagentToolContext
         ? undefined
         : ((mappedTaskResultExecutionId && this.activeSubagents.has(mappedTaskResultExecutionId)
             ? mappedTaskResultExecutionId
@@ -3771,7 +3792,7 @@ export class ElectronIPCTransport implements UseStreamTransport {
         !!kwargs.tool_call_id &&
         this.subagentToolOwnerIds.has(kwargs.tool_call_id)
       const isFromSubagent =
-        !isTaskResultMessage && !isKnownParentTaskResult &&
+        !mainToolResult && !isTaskResultMessage && !isKnownParentTaskResult &&
         (!!this.currentSubagentOwnerHint ||
           (this.isSubagentNamespace(checkpointNs) &&
             (this.hasRunningSubagent() || isKnownSubagentToolCall)))
@@ -4285,13 +4306,6 @@ export class ElectronIPCTransport implements UseStreamTransport {
           // `response_metadata.token_usage`, or `response_metadata.usage`.
           const usageMetadata = getUsageMetadata(kwargs)
           if (usageMetadata) {
-            console.log("[ElectronTransport] Found usage_metadata:", {
-              input_tokens: usageMetadata.input_tokens,
-              output_tokens: usageMetadata.output_tokens,
-              total_tokens: usageMetadata.total_tokens,
-              has_cache_details: !!usageMetadata.input_token_details
-            })
-
             const tokenUsageEvent = createTokenUsageEvent(usageMetadata)
             if (tokenUsageEvent) events.push(tokenUsageEvent)
           }
@@ -4749,12 +4763,6 @@ export class ElectronIPCTransport implements UseStreamTransport {
           // included in values snapshots, not on streaming message chunks.
           const usageMetadata = getUsageMetadata(kwargs)
           if (usageMetadata) {
-            console.log("[ElectronTransport] Found usage_metadata in values:", {
-              input_tokens: usageMetadata.input_tokens,
-              output_tokens: usageMetadata.output_tokens,
-              total_tokens: usageMetadata.total_tokens,
-              has_cache_details: !!usageMetadata.input_token_details
-            })
             const tokenUsageEvent = createTokenUsageEvent(usageMetadata)
             if (tokenUsageEvent) events.push(tokenUsageEvent)
           }

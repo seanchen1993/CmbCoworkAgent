@@ -10,10 +10,16 @@ import type {
   KnowledgeWorkspaceState,
   KnowledgeWorkspaceSyncResult
 } from "../../shared/knowledge-base-types"
-import { resolve } from "node:path"
-import { rm } from "node:fs/promises"
+import { knowledgeCredentialTarget, knowledgeLoginUrl } from "../../shared/knowledge-base-types"
+import { join, resolve } from "node:path"
+import { readdir, realpath, rm } from "node:fs/promises"
+import { isGitWorktreeWriting } from "./git-worktree-write-gate"
 import { stripVTControlCharacters } from "node:util"
-import { formatKnowledgeSyncError, isGitMissingError } from "./knowledge-sync-error"
+import {
+  formatKnowledgeSyncError,
+  isGitMissingError,
+  knowledgeAuthIssue
+} from "./knowledge-sync-error"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
 import { getLocalThreadRunLeases } from "../agent/thread-run-lease"
 import { getThreadCore } from "../db"
@@ -22,17 +28,25 @@ import {
   KNOWLEDGE_WORKSPACE_ROLES,
   isValidKnowledgeDirectory,
   knowledgeDirectory,
+  knowledgeRootDirectory,
   mergeCloudKnowledgeState,
   parseCloudKnowledgeItems,
   readKnowledgeState,
   writeKnowledgeState
 } from "./knowledge-base-state"
 import {
+  type KnowledgeCheckout,
+  type KnowledgeLoginRequest,
+  isAborted,
+  KnowledgeCheckoutInvalidError,
+  KnowledgeLoginError,
+  withKnowledgeLogin,
   KnowledgeRepositoryFallbackError,
   KnowledgeRepositoryLocalChangesError,
   knowledgeWorkspaceHasChanges,
   syncKnowledgeRepository,
-  validateKnowledgeRepositorySource
+  validateKnowledgeRepositorySource,
+  verifyKnowledgeCheckout
 } from "./knowledge-repository"
 
 const BACKGROUND_REFRESH_DELAY_MS = 30 * 60 * 1_000
@@ -261,7 +275,9 @@ async function updateWorkspace(idKey: string, workspace: KnowledgeWorkspaceState
 
 async function syncWorkspace(
   item: KnowledgeBaseStateItem,
-  role: KnowledgeWorkspaceRole
+  role: KnowledgeWorkspaceRole,
+  prepareCheckout?: KnowledgeCheckout,
+  signal?: AbortSignal
 ): Promise<KnowledgeWorkspaceSyncResult> {
   const path = knowledgeDirectory(item.idKey, role)
   if (role === "write" && isKnowledgeDirectoryInUse(path)) {
@@ -269,12 +285,25 @@ async function syncWorkspace(
   }
   syncingRole = role
   try {
-    const result = await syncKnowledgeRepository({
+    const source = {
       idKey: item.idKey,
       role,
       url: item.repoUrl,
       sshUrl: item.sshUrl ?? undefined,
       ref: item.gitRef
+    }
+    const gitDir = role === "write" ? await realpath(join(path, ".git")).catch(() => null) : null
+    const beforeApply = (): void => {
+      if (role !== "write") return
+      if (isKnowledgeDirectoryInUse(path) || (gitDir && isGitWorktreeWriting(gitDir))) {
+        throw new KnowledgeRepositoryLocalChangesError("沉淀工作区正在使用，已暂停更新")
+      }
+    }
+    beforeApply()
+    const result = await syncKnowledgeRepository(source, {
+      prepareCheckout,
+      signal,
+      beforeApply
     })
     await updateWorkspace(item.idKey, { role, status: "success", lastError: null })
     return {
@@ -283,8 +312,23 @@ async function syncWorkspace(
       message: result.updated ? "更新成功" : "已是最新"
     }
   } catch (error) {
-    const blocked = error instanceof KnowledgeRepositoryLocalChangesError
-    let message = blocked ? error.message : formatKnowledgeSyncError(error)
+    if (prepareCheckout && isAborted(error, signal)) throw error
+    const invalid = error instanceof KnowledgeCheckoutInvalidError
+    const blocked =
+      role === "write" && (invalid || error instanceof KnowledgeRepositoryLocalChangesError)
+    let message = invalid
+      ? role === "read"
+        ? "读取副本更新未完成，请稍后重试。"
+        : "更新未完成，已暂停更新。请在「查看变更」中检查本地文件。"
+      : error instanceof KnowledgeRepositoryLocalChangesError ||
+          error instanceof KnowledgeLoginError
+        ? error.message
+        : formatKnowledgeSyncError(error)
+    let authIssue = knowledgeAuthIssue(message)
+    if (authIssue && !knowledgeLoginUrl(item.repoUrl)) {
+      authIssue = undefined
+      message = "当前仓库地址不支持交互登录，请联系维护人员配置不含用户名和密码的 HTTPS 地址。"
+    }
     if (error instanceof KnowledgeRepositoryFallbackError) {
       const sshMessage = formatKnowledgeSyncError(error.sshError)
       const fallback = item.repoUrl.toLowerCase().startsWith("https://") ? "HTTPS" : "备用地址"
@@ -293,15 +337,17 @@ async function syncWorkspace(
           ? `SSH 和 ${fallback}：${message}`
           : `SSH：${sshMessage} ${fallback}：${message}`
     }
-    if (!blocked) {
+    if (!blocked || invalid) {
+      const failure =
+        error instanceof KnowledgeCheckoutInvalidError && error.cause ? error.cause : error
       const sshFailure =
         error instanceof KnowledgeRepositoryFallbackError
           ? `\nSSH 失败：${errorMessage(error.sshError, item)}`
           : ""
       console.warn(
-        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(error, item)}${sshFailure}`,
+        `[knowledge_manage] ${item.idKey}/${role} 同步失败：${errorMessage(failure, item)}${sshFailure}`,
         {
-          git: gitFailureDetails(error),
+          git: gitFailureDetails(failure),
           sshGit:
             error instanceof KnowledgeRepositoryFallbackError
               ? gitFailureDetails(error.sshError)
@@ -312,9 +358,10 @@ async function syncWorkspace(
     await updateWorkspace(item.idKey, {
       role,
       status: blocked ? "blocked" : "failed",
-      lastError: message
+      lastError: message,
+      authIssue
     })
-    return { role, status: blocked ? "paused" : "failed", message }
+    return { role, status: blocked ? "paused" : "failed", message, authIssue }
   } finally {
     if (role === "write") {
       previewRevisions.set(item.idKey, (previewRevisions.get(item.idKey) ?? 0) + 1)
@@ -323,12 +370,36 @@ async function syncWorkspace(
   }
 }
 
-async function syncStateItem(item: KnowledgeBaseStateItem): Promise<KnowledgeBaseSyncResult> {
+async function syncStateItem(
+  item: KnowledgeBaseStateItem,
+  prepareCheckout?: KnowledgeCheckout,
+  signal?: AbortSignal
+): Promise<KnowledgeBaseSyncResult> {
   const workspaces: KnowledgeWorkspaceSyncResult[] = []
-  for (const role of KNOWLEDGE_WORKSPACE_ROLES) workspaces.push(await syncWorkspace(item, role))
+  try {
+    for (const role of KNOWLEDGE_WORKSPACE_ROLES) {
+      signal?.throwIfAborted()
+      workspaces.push(await syncWorkspace(item, role, prepareCheckout, signal))
+    }
+  } catch (error) {
+    if (!prepareCheckout || !isAborted(error, signal)) throw error
+    return { idKey: item.idKey, status: "cancelled", message: "已取消知识库登录", workspaces }
+  }
   const succeeded = workspaces.filter(
     (entry) => entry.status === "downloaded" || entry.status === "up_to_date"
   )
+  // A busy workspace was skipped. A successful sync of its sibling supersedes
+  // the old credential error, but does not mean the skipped checkout is current.
+  if (succeeded.length === 1) {
+    const paused = workspaces.find((workspace) => workspace.status === "paused")
+    if (paused && item.workspaces.some((w) => w.role === paused.role && w.authIssue)) {
+      await updateWorkspace(item.idKey, {
+        role: paused.role,
+        status: "blocked",
+        lastError: paused.message
+      })
+    }
+  }
   if (succeeded.length === 2) {
     const state = await readKnowledgeState()
     const current = state?.knowledgeBases.find((entry) => entry.idKey === item.idKey)
@@ -406,6 +477,64 @@ export async function listKnowledgeBases(): Promise<KnowledgeBaseListResult> {
   return listFromState(await readKnowledgeState())
 }
 
+function hasSuccessfulSync(result: KnowledgeBaseSyncResult): boolean {
+  return result.workspaces.some(
+    (workspace) => workspace.status === "up_to_date" || workspace.status === "downloaded"
+  )
+}
+
+// The old staging directories do not identify which library their backup belongs to.
+async function canDiscardBackups(state: KnowledgeBaseState): Promise<boolean> {
+  for (const item of state.knowledgeBases) {
+    if (item.visibility !== "visible") continue
+    for (const role of KNOWLEDGE_WORKSPACE_ROLES) {
+      try {
+        await verifyKnowledgeCheckout(knowledgeDirectory(item.idKey, role))
+      } catch {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+async function cleanOldCheckouts(state: KnowledgeBaseState): Promise<void> {
+  const root = knowledgeRootDirectory()
+  const repositories = new Set(state.knowledgeBases.map((item) => item.idKey.toLowerCase()))
+  const entries = await readdir(root, { withFileTypes: true }).catch((error) => {
+    if (error.code !== "ENOENT") console.warn("[knowledge_manage] 临时目录读取失败")
+    return []
+  })
+  let discardBackups: boolean | undefined
+  for (const entry of entries) {
+    if (
+      !entry.isDirectory() ||
+      !/^\.(sync|login)-[a-zA-Z0-9]{6}$/.test(entry.name) ||
+      repositories.has(entry.name.toLowerCase())
+    )
+      continue
+    const path = join(root, entry.name)
+    try {
+      const children = await readdir(path, { withFileTypes: true })
+      if (
+        children.some(
+          (child) => !child.isDirectory() || !["checkout", "previous"].includes(child.name)
+        )
+      ) {
+        continue
+      }
+      if (children.some((child) => child.name === "previous")) {
+        if (!entry.name.startsWith(".sync-")) continue
+        discardBackups ??= await canDiscardBackups(state)
+        if (!discardBackups) continue
+      }
+      await rm(path, { recursive: true, force: true })
+    } catch {
+      console.warn("[knowledge_manage] 临时目录清理失败", entry.name)
+    }
+  }
+}
+
 export async function refreshKnowledgeBases(): Promise<KnowledgeBaseListResult> {
   if (refreshing || syncingId || deletingId) return listKnowledgeBases()
   refreshing = true
@@ -427,22 +556,28 @@ export async function refreshKnowledgeBases(): Promise<KnowledgeBaseListResult> 
       queryError = errorMessage(error)
       console.warn(`[knowledge_manage] ${queryError}，保留本地配置`)
     }
+    let succeeded = false
     for (const item of state?.knowledgeBases ?? []) {
       if (item.visibility !== "visible" || skippedIds.has(item.idKey)) continue
       syncingId = item.idKey
       try {
-        await syncStateItem(item)
+        const result = await syncStateItem(item)
+        succeeded ||= hasSuccessfulSync(result)
       } finally {
         syncingId = null
       }
     }
+    if (succeeded && state) await cleanOldCheckouts(state)
   } finally {
     refreshing = false
   }
   return listKnowledgeBases()
 }
 
-export async function syncKnowledgeBase(idKey: string): Promise<KnowledgeBaseSyncResult> {
+export async function syncKnowledgeBase(
+  idKey: string,
+  login?: KnowledgeLoginRequest
+): Promise<KnowledgeBaseSyncResult> {
   const normalizedId = typeof idKey === "string" ? idKey.trim() : ""
   if (!normalizedId) throw new Error("知识库 idKey 不能为空")
   if (deletingId) throw new Error("正在删除知识库，请稍后重试")
@@ -451,9 +586,21 @@ export async function syncKnowledgeBase(idKey: string): Promise<KnowledgeBaseSyn
   try {
     const state = await readKnowledgeState()
     const item = state?.knowledgeBases.find((entry) => entry.idKey === normalizedId)
-    if (!item) throw new Error("知识库配置不存在")
+    if (!state || !item) throw new Error("知识库配置不存在")
     if (item.visibility !== "visible") throw new Error("该知识库当前不可见，不能同步")
-    return await syncStateItem(item)
+    if (login && (item.repoUrl !== login.repoUrl || !knowledgeCredentialTarget(item))) {
+      throw new Error("知识库登录目标或状态已变化，请刷新后重试")
+    }
+    const { result, credentialsNotSaved } = login
+      ? await withKnowledgeLogin(login, item.gitRef, (prepare) =>
+          syncStateItem(item, prepare, login.signal)
+        )
+      : { result: await syncStateItem(item), credentialsNotSaved: false }
+    if (hasSuccessfulSync(result)) {
+      if (credentialsNotSaved) result.credentialsNotSaved = true
+      await cleanOldCheckouts(state)
+    }
+    return result
   } finally {
     syncingId = null
   }
@@ -478,6 +625,7 @@ export async function deleteKnowledgeBase(idKey: string): Promise<void> {
     state.knowledgeBases = state.knowledgeBases.filter((item) => item.idKey !== idKey)
     await writeKnowledgeState(state)
     previewRevisions.delete(idKey)
+    await cleanOldCheckouts(state)
   } finally {
     deletingId = null
   }
@@ -575,8 +723,6 @@ async function assertSelectableKnowledgeBase(
   if (
     !item ||
     item.visibility !== "visible" ||
-    (knowledgeType === 1 &&
-      item.workspaces.find((entry) => entry.role === "read")?.status !== "success") ||
     !(await isValidKnowledgeDirectory(item.idKey, "read"))
   ) {
     throw new Error("所选知识库当前不可用，请刷新知识库列表后重试")

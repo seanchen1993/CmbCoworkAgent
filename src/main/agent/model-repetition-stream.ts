@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import { randomUUID } from "node:crypto"
 import type { OpenAIClient } from "@langchain/openai"
-import { isCompressible, RepetitionDetector } from "./repetition-detector"
+import type { RepetitionFrame } from "./repetition-detector"
+import { StreamHealthGuard, type DetectorKind, type StreamChecks } from "./stream-health-guard"
 
 type Chunk = OpenAIClient.Chat.Completions.ChatCompletionChunk
 type Stream = AsyncIterable<Chunk> & { controller?: AbortController }
@@ -21,6 +23,7 @@ export interface Draft {
 }
 
 interface StreamOptions {
+  checks: StreamChecks
   signal: AbortSignal
   channels?: ReadonlySet<string>
   batch: boolean
@@ -40,7 +43,13 @@ export class ModelRepetitionStream {
     body: ReadableStream<Uint8Array>,
     inspect: (chunk: Uint8Array) => void
   ) => boolean
-  private detector?: RepetitionDetector
+  reason: DetectorKind = "repetition"
+  readonly streamId = randomUUID()
+  actionSource: "local_rule" | "model" = "local_rule"
+  private detector?: StreamHealthGuard
+  private toolId?: string
+  private controller?: AbortController
+  private discardError?: unknown
   private networkEvents = 0
   private sdkEvents = 0
   private drainThrough?: number
@@ -49,7 +58,13 @@ export class ModelRepetitionStream {
   constructor(readonly options: StreamOptions) {
     const { channels, signal } = options
     if (channels) {
-      this.detector = new RepetitionDetector(channels, (window) => isCompressible(window, signal))
+      this.detector = new StreamHealthGuard(
+        options.checks,
+        channels,
+        signal,
+        this.confirm,
+        this.streamId
+      )
     }
   }
 
@@ -77,10 +92,17 @@ export class ModelRepetitionStream {
       // Never discard a second tool that the SDK hasn't consumed yet.
       if (this.drainThrough !== undefined) {
         const delta = chunk.choices[0].delta
-        this.detector.observeTools(delta.tool_calls)
-        if (delta.function_call || this.detector.stopped) this.end()
+        if (delta.function_call || this.multipleTools(delta.tool_calls)) this.end()
       }
     }
+  }
+
+  private multipleTools(calls: RepetitionFrame["tool_calls"]): boolean {
+    if (!calls?.length) return false
+    const { index, id } = calls[0]
+    if (calls.length > 1 || index !== 0 || (id && this.toolId && id !== this.toolId)) return true
+    this.toolId ??= id
+    return false
   }
 
   private recordUsage(usage: NonNullable<Chunk["usage"]>): void {
@@ -100,7 +122,9 @@ export class ModelRepetitionStream {
 
   end = (): void => {
     this.attachDiagnostics = undefined
+    this.detector?.close()
     this.detector = undefined
+    this.controller = undefined
   }
 
   private active = (): boolean =>
@@ -127,22 +151,22 @@ export class ModelRepetitionStream {
           if (
             this.sdkEvents > this.networkEvents ||
             d.function_call ||
+            this.multipleTools(d.tool_calls) ||
             (this.draft.messageId && id && this.draft.messageId !== id) ||
             (d.content != null && typeof d.content !== "string")
           )
             this.end()
           this.draft.messageId ??= id
+          if (this.drainThrough !== undefined && this.options.checks[this.reason]?.aborted)
+            this.drainThrough = undefined
+          if (this.drainThrough !== undefined) return
           const pending = this.detector?.observe(
             { text: d.content ?? "", reasoning, tool_calls: d.tool_calls },
             this.active
           )
-          // File and mixed batches still need finish, usage and task metadata.
-          if (this.detector?.stopped) this.end()
           // Attach the rejection handler before the consumer sees the
           // chunk. It may stop reading while native deflate is in flight.
-          return pending?.catch(() => {
-            this.end()
-          })
+          return pending instanceof Promise ? pending.catch(() => this.end()) : pending
         }
       } catch {
         // A malformed observation must not become a retry.
@@ -152,22 +176,51 @@ export class ModelRepetitionStream {
     return
   }
 
-  async *monitor(stream: Stream, reasoningText: (delta: Record<string, unknown>) => string) {
-    for await (const chunk of stream) {
-      const pending = this.observe(chunk, reasoningText)
-      // This is still a revocable draft. Overlap its delivery with the one
-      // native check. Tools only run after the model invocation returns.
-      yield chunk
-      // Drain what was already buffered at the hit. Chasing a moving network
-      // cursor would let a continuously backlogged stream repeat until EOF.
-      if (pending && (await pending)) this.drainThrough = this.networkEvents
-      if (this.drainThrough === undefined || this.sdkEvents < this.drainThrough || !this.active()) continue
-      if (this.options.discard()) {
-        // The SDK keeps the abort reason. A default AbortError retains this run via its stack.
-        const reason = "Discarded repetitive model output"
-        stream.controller?.abort(reason)
-        throw new Error(reason)
-      }
+  // A verdict can arrive while the SDK is waiting for its next chunk.
+  // Freeze the network cursor once, then drain only the already buffered events.
+  private confirm = (reason: DetectorKind, source: "model" | "local_rule" = "local_rule"): void => {
+    if (!this.active() || this.drainThrough !== undefined || this.options.checks[reason]?.aborted) return
+    this.reason = reason
+    this.actionSource = source
+    this.drainThrough = this.networkEvents
+    this.tryDiscard()
+  }
+
+  private tryDiscard(): void {
+    if (
+      this.drainThrough === undefined ||
+      this.sdkEvents < this.drainThrough ||
+      this.draft.discarded ||
+      !this.active() ||
+      this.options.checks[this.reason]?.aborted
+    )
+      return
+    try {
+      if (!this.options.discard()) return
+    } catch (error) {
+      // A rollback failure must escape even when the SDK swallows a local abort.
+      this.discardError = error
     }
+    this.controller?.abort("Discarded model output")
+  }
+
+  async *monitor(stream: Stream, reasoningText: (delta: Record<string, unknown>) => string) {
+    this.controller = stream.controller
+    try {
+      for await (const chunk of stream) {
+        const pending = this.observe(chunk, reasoningText)
+        yield chunk
+        const hit = pending instanceof Promise ? await pending : pending
+        if (hit) this.confirm(hit)
+        else this.tryDiscard()
+        if (this.draft.discarded) break
+      }
+    } catch (error) {
+      throw this.discardError ?? error
+    } finally {
+      this.end()
+    }
+    if (this.discardError) throw this.discardError
+    if (this.draft.discarded) throw new Error("Discarded model output")
   }
 }

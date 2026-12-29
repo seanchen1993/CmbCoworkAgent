@@ -19,10 +19,10 @@ type DateBasisSelectProps =
     }
 
 export function ProjectMetricDateBasisSelect(props: DateBasisSelectProps): React.JSX.Element {
-  const value = props.featureTracking ? "featureApproved" : props.value
+  const value = props.featureTracking ? "featureReceived" : props.value
   const help =
-    value === "featureApproved"
-      ? "特性审批通过时间落在所选周期内。"
+    value === "featureReceived"
+      ? "实施组收到特性的时间落在所选周期内。"
       : value === "created"
         ? "项目立项日期落在所选周期内。"
         : "开发完成日期落在所选周期内。开发完成日期定义：首次 ST 发起日期；没有 ST、但有 UAT 流程时，取首次 UAT 发起日期。"
@@ -52,11 +52,11 @@ export function ProjectMetricDateBasisSelect(props: DateBasisSelectProps): React
           aria-label={props.featureTracking ? "特性日期口径" : "项目日期口径"}
           className={props.featureTracking ? "w-48" : "w-40"}
         >
-          <SelectValue>{props.featureTracking ? "按特性审批通过时间" : undefined}</SelectValue>
+          <SelectValue>{props.featureTracking ? "按收到特性的时间" : undefined}</SelectValue>
         </EfficiencySelectTrigger>
         <EfficiencySelectContent>
           {props.featureTracking ? (
-            <EfficiencySelectItem value="featureApproved">按特性审批通过时间</EfficiencySelectItem>
+            <EfficiencySelectItem value="featureReceived">按收到特性的时间</EfficiencySelectItem>
           ) : (
             <>
               <EfficiencySelectItem value="developmentCompleted">开发完成日期</EfficiencySelectItem>

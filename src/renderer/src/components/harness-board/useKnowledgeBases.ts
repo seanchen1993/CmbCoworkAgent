@@ -10,10 +10,12 @@ export function useKnowledgeBases(
 ): {
   result: KnowledgeBaseListResult | null
   loading: boolean
+  loadFailed: boolean
   load: (refresh?: boolean) => Promise<void>
 } {
   const [result, setResult] = useState<KnowledgeBaseListResult | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const mounted = useRef(true)
   const latestRequest = useRef(0)
 
@@ -32,12 +34,16 @@ export function useKnowledgeBases(
         const next = refresh
           ? await window.api.harnessBoard.refreshKnowledgeBases()
           : await window.api.harnessBoard.listKnowledgeBases()
-        if (mounted.current && request === latestRequest.current) setResult(next)
+        if (mounted.current && request === latestRequest.current) {
+          setResult(next)
+          setLoadFailed(false)
+        }
         if (mounted.current && refresh) {
           if (next.queryError) toast.warning(next.queryError)
           else toast.success("知识库更新检查完成，请查看各知识库状态")
         }
       } catch (error) {
+        if (mounted.current && request === latestRequest.current) setLoadFailed(true)
         if (mounted.current && !silent) toast.error(formatError(error))
       } finally {
         if (mounted.current && !silent) setLoading(false)
@@ -62,5 +68,5 @@ export function useKnowledgeBases(
     }
   }, [active, read])
 
-  return { result, loading, load: read }
+  return { result, loading, loadFailed, load: read }
 }

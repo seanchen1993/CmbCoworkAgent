@@ -1,7 +1,6 @@
 import { createRoot } from "react-dom/client"
 import { toast } from "sonner"
-import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { GitCredentialDialog } from "@/components/panels/GitCredentialDialog"
 import type { GitPanelPushOptions } from "../../../shared/git-panel-repository"
 import type { GitPushOutcome, GitPushRequest } from "../../../shared/git-push-recovery"
 
@@ -46,35 +45,10 @@ function chooseRecoveryMode(
     const abort = (): void => close()
     signal.addEventListener("abort", abort, { once: true })
     root.render(
-      <Dialog
-        open
-        onOpenChange={(open) => {
-          if (!open) close()
-        }}
-      >
-        <DialogContent>
-          <DialogTitle>恢复 Git 推送</DialogTitle>
-          <DialogDescription className="break-all">
-            {context.label} · {failure.error || "远端推送需要处理"}
-            <span className="block">本地提交已保留。</span>
-          </DialogDescription>
-          <Button onClick={() => close("system")}>使用系统登录并重试推送</Button>
-          <Button variant="outline" onClick={() => close("terminal")}>
-            在交互终端推送
-          </Button>
-          <details>
-            <summary className="cursor-pointer text-xs text-muted-foreground">
-              HTTPS 密码或访问令牌
-            </summary>
-            <Button variant="ghost" onClick={() => close("terminal-basic")}>
-              本次跳过凭证助手，在终端输入
-            </Button>
-          </details>
-          <Button variant="ghost" onClick={() => close()}>
-            取消本次推送
-          </Button>
-        </DialogContent>
-      </Dialog>
+      <GitCredentialDialog operation="push" onClose={close}>
+        {context.label} · {failure.error || "远端推送需要处理"}
+        <span className="block">本地提交已保留。</span>
+      </GitCredentialDialog>
     )
   })
 }

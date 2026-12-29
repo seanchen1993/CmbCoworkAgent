@@ -1,4 +1,5 @@
 import type {
+  ProjectMetricComparisonMode,
   ProjectMetricIssueCategoryCount,
   ProjectMetricSummaryGroup
 } from "../../../../../shared/project-metrics"
@@ -9,17 +10,16 @@ export const PROJECT_METRIC_TOOLTIP_CLASS =
 export function ProjectMetricIssueBreakdown({
   groups
 }: {
-  groups: ProjectMetricSummaryGroup[]
+  groups: ProjectMetricSummaryGroup<ProjectMetricComparisonMode>[]
 }): React.JSX.Element {
   const categoryTotals = new Map<string, number>()
-  for (const group of groups) {
+  const allProjects = groups.find((group) => group.developmentMode === "all")
+  for (const group of allProjects ? [allProjects] : groups) {
     for (const item of group.kenanIssueCategories) {
       categoryTotals.set(item.category, (categoryTotals.get(item.category) ?? 0) + item.count)
     }
   }
-  const categories = Array.from(
-    new Set(groups.flatMap((group) => group.kenanIssueCategories.map((item) => item.category)))
-  ).sort(
+  const categories = [...categoryTotals.keys()].sort(
     (left, right) =>
       (categoryTotals.get(right) ?? 0) - (categoryTotals.get(left) ?? 0) ||
       left.localeCompare(right, "zh-CN")
@@ -42,7 +42,11 @@ export function ProjectMetricIssueBreakdown({
                 key={group.developmentMode}
                 className="whitespace-nowrap pb-2 pl-3 text-right font-medium"
               >
-                {group.developmentMode === "devclaw" ? "CMBDevClaw" : "非 CMBDevClaw"}
+                {group.developmentMode === "all"
+                  ? "全部项目"
+                  : group.developmentMode === "devclaw"
+                    ? "CMBDevClaw"
+                    : "非 CMBDevClaw"}
               </th>
             ))}
           </tr>

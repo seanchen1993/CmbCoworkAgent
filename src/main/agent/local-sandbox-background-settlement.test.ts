@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream"
 import { EventEmitter } from "node:events"
 import type { ChildProcess } from "node:child_process"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -16,6 +17,35 @@ import { LocalSandbox } from "./local-sandbox"
 import { ShellTaskMonitor } from "./shell-task-monitor"
 import { claimLocalThreadRunLease, releaseLocalThreadRunLease } from "./thread-run-lease"
 describe("background result publication scope", () => {
+  it("retains the Windows launch timeout if the status pipe breaks before S", async () => {
+    vi.useFakeTimers()
+    const request = new PassThrough()
+    const status = new PassThrough()
+    const proc = Object.assign(createFakeChildProcess(), {
+      stdio: [null, null, null, request, status]
+    })
+    spawnMock.mockReturnValueOnce(proc)
+    const control = LocalSandbox as unknown as {
+      spawnWindowsHandoffProcess: (...args: unknown[]) => ChildProcess
+      shellProcessTimeout: (...args: unknown[]) => NodeJS.Timeout
+    }
+    const timeout = vi.fn()
+    const handoff = { promoted: new AbortController().signal, onSpawn: vi.fn() }
+    try {
+      const child = control.spawnWindowsHandoffProcess("cmd", "", { windowsHide: true }, handoff)
+      control.shellProcessTimeout(child, handoff, 1000, timeout)
+      status.emit("error", new Error("pipe lost"))
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(timeout).toHaveBeenCalledOnce()
+      expect(handoff.onSpawn).not.toHaveBeenCalled()
+    } finally {
+      proc.emit("exit")
+      request.destroy()
+      status.destroy()
+      vi.useRealTimers()
+    }
+  })
+
   it("cancels exact host-owned command IDs without touching another command in the same peer thread", async () => {
     const tasks = (LocalSandbox as unknown as { backgroundTasks: Map<string, any> })
         .backgroundTasks,
@@ -765,13 +795,13 @@ describe("LocalSandbox background-task settlement", () => {
             signal: undefined,
             cwd: string,
             options: {
-              handoff: { onSpawn: () => undefined; isPromoted: () => boolean }
+              handoff: { onSpawn: () => undefined; promoted: AbortSignal }
               waitForProcessTree: boolean
             }
           ) => Promise<{ exitCode: number }>
         }
       ).executeOnce("echo example", "/bin/bash", false, 1_000, undefined, root, {
-        handoff: { onSpawn: () => undefined, isPromoted: () => promoted },
+        handoff: { onSpawn: () => undefined, promoted: promoted ? AbortSignal.abort() : new AbortController().signal },
         waitForProcessTree: true
       })
 

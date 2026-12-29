@@ -13,25 +13,29 @@ import {
 } from "./git-push-errors"
 import { resolvePrivateGitExecutable } from "./git-push-executable"
 
-const terminalPage = `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+const terminalPage = (
+  title: string,
+  cancelLabel: string
+) => `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'">
-<title>Git 推送认证</title><style>
+<title>${title}</title><style>
 body{margin:24px;font:14px system-ui,sans-serif;color:#18202a;background:#fff}
 h1{font-size:20px;margin:0}p{color:#485461}
 pre{background:#172029;color:#edf4fa;padding:12px;overflow:auto;height:130px;white-space:pre-wrap;overflow-wrap:anywhere}
 form{display:flex;align-items:center;gap:8px}input,button{font:inherit;padding:7px}
 input{flex:1;min-width:0}button{cursor:pointer}
-</style><h1>Git 推送认证</h1><p>按终端提示输入用户名、密码或令牌，按 Enter 发送。</p>
+</style><h1>${title}</h1><p>按终端提示输入用户名、密码或令牌，按 Enter 发送。</p>
 <pre role="log" aria-label="Git 终端输出"></pre>
 <form autocomplete="off"><input aria-label="终端输入" type="password" maxlength="16384" spellcheck="false" autocomplete="off">
-<button type="submit">发送</button><button type="button" id="cancel">取消推送</button></form></html>`
+<button type="submit">发送</button><button type="button" id="cancel">${cancelLabel}</button></form></html>`
 
 interface PrivateGitTerminalOptions {
   cwd: string
   env: NodeJS.ProcessEnv
   signal: AbortSignal
-  owner: string
-  operationId: string
+  owner?: string
+  operationId?: string
+  cloneFailure?: (output: string) => Error
   webContentsId?: number
 }
 
@@ -52,14 +56,17 @@ export async function runPrivateGitTerminal(
   options: PrivateGitTerminalOptions,
   candidateDestination?: string
 ): Promise<boolean | void> {
-  const { signal, webContentsId } = options
+  const { signal, webContentsId, cloneFailure } = options
+  const title = cloneFailure ? "知识库 Git 认证" : "Git 推送认证"
+  const cancelLabel = cloneFailure ? "取消更新" : "取消推送"
+  const closedMessage = cloneFailure ? "发起更新的窗口已关闭" : "发起推送的窗口已关闭"
   signal.throwIfAborted()
   const sender = webContentsId && webContents.fromId(webContentsId)
   const parent = sender && BrowserWindow.fromWebContents(sender)
-  if (!parent || parent.isDestroyed()) throw new Error("发起推送的窗口已关闭")
+  if (!parent || parent.isDestroyed()) throw new Error(closedMessage)
   const executable = await resolvePrivateGitExecutable(options.cwd)
   signal.throwIfAborted()
-  if (parent.isDestroyed() || sender.isDestroyed()) throw new Error("发起推送的窗口已关闭")
+  if (parent.isDestroyed() || sender.isDestroyed()) throw new Error(closedMessage)
   const dialog = new BrowserWindow({
     parent,
     width: 640,
@@ -68,7 +75,7 @@ export async function runPrivateGitTerminal(
     minHeight: 320,
     show: false,
     autoHideMenuBar: true,
-    title: "Git 推送认证",
+    title,
     webPreferences: {
       preload: join(__dirname, "git-push-terminal-preload.js"),
       sandbox: true,
@@ -117,7 +124,7 @@ export async function runPrivateGitTerminal(
       if (cancelled || settled) return
       cancelled = true
       if (!host) {
-        finish(new DOMException("用户取消推送", "AbortError"))
+        finish(new DOMException("用户" + cancelLabel, "AbortError"))
         return
       }
       const child = host
@@ -165,8 +172,9 @@ export async function runPrivateGitTerminal(
         if (host?.connected) host.send({ answer: value }, () => {})
       }
     })
+    const html = terminalPage(title, cancelLabel)
     void dialog
-      .loadURL("data:text/html;charset=utf-8," + encodeURIComponent(terminalPage))
+      .loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html))
       .then(() => {
         if (settled || cancelled) return
         dialog.show()
@@ -213,8 +221,9 @@ export async function runPrivateGitTerminal(
           page.send("git-push:output", gitTerminalText(message.output))
         })
         host.once("close", (code) => {
-          if (cancelled) finish(new DOMException("用户取消推送", "AbortError"))
+          if (cancelled) finish(new DOMException("用户" + cancelLabel, "AbortError"))
           else if (code === 0 && finished) finish()
+          else if (cloneFailure) finish(cloneFailure(gitTerminalText(tail)))
           else if (!porcelainKind && lfsHookError)
             finish(new Error("git version >= 1.8.2 is required for git lfs"))
           else

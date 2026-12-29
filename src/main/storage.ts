@@ -53,8 +53,14 @@ import { readdir, rm, mkdir, readFile, writeFile } from "fs/promises"
 import {
   isAgentGraphRecursionLimit,
   isAgentToolStrategy,
+  getAutomaticReviewSignal,
+  getReviewFeatureSignals,
+  invalidateAutomaticReviews,
+  isDecisionFeatures,
   normalizeAgentToolStrategy,
+  normalizeDecisionFeatures,
   type AgentToolStrategy,
+  type DecisionFeatures,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
   normalizeAgentGraphRecursionLimit,
@@ -113,6 +119,17 @@ import {
   readPluginManifest
 } from "./plugins/manifest"
 import type { BrowserCdpConfig } from "../shared/browser-types"
+import type { DecisionConnection, DecisionTurn } from "./decision/config"
+import {
+  BUILTIN_DECISION_ID,
+  BUILTIN_DECISION_MODEL,
+  DECISION_TIMEOUT_DEFAULT,
+  DECISION_TIMEOUT_MIN,
+  DECISION_TIMEOUT_MAX,
+  type DecisionCatalog,
+  type DecisionModel,
+  type DecisionModelDraft
+} from "../shared/decision-model"
 import { getBundledBuiltinModelApiKey } from "./models/builtin-credential"
 import {
   calculateMaxCompatibleOutputTokens,
@@ -2010,6 +2027,141 @@ function assertValidBaseUrl(value: string): string {
   return normalized
 }
 
+type StoredDecisionCatalog = {
+  models: DecisionModel[]
+  activeId: string | null
+  builtinTimeoutMs?: number
+}
+
+// Both desktop environments use the same UAT deployment. Keep its credentials
+// out of user settings, the renderer catalog and the custom model key store.
+function builtinDecision(timeoutMs = DECISION_TIMEOUT_DEFAULT) {
+  const baseUrl = import.meta.env.MAIN_VITE_DECISION_MODEL_UAT_BASE_URL?.trim().replace(/\/+$/, "")
+  const apiKey = import.meta.env.MAIN_VITE_DECISION_MODEL_UAT_API_KEY?.trim()
+  if (!baseUrl || !apiKey) return
+  return {
+    config: {
+      id: BUILTIN_DECISION_ID,
+      name: `[内置]${BUILTIN_DECISION_MODEL}`,
+      model: BUILTIN_DECISION_MODEL,
+      baseUrl,
+      timeoutMs
+    },
+    apiKey
+  }
+}
+
+const decisionKey = (id: string) => "DECISION_API_KEY__" + id
+
+function readDecisionCatalog(): StoredDecisionCatalog {
+  return getSettingsStore().get("decisionModels", {
+    models: [],
+    activeId: null
+  }) as StoredDecisionCatalog
+}
+
+export function getDecisionCatalog(): DecisionCatalog {
+  const { models, activeId, builtinTimeoutMs } = readDecisionCatalog()
+  const env = parseEnvFile()
+  const items = models.map((model) => ({ ...model, hasApiKey: !!env[decisionKey(model.id)] }))
+  const builtin = builtinDecision(builtinTimeoutMs)
+  if (builtin) items.unshift({ ...builtin.config, hasApiKey: true })
+  return { activeId: items.some((item) => item.id === activeId) ? activeId : null, models: items }
+}
+
+export function getActiveDecisionTurn(): DecisionTurn | undefined {
+  try {
+    const { models, activeId, builtinTimeoutMs } = readDecisionCatalog()
+    if (!activeId) return
+    const builtin = activeId === BUILTIN_DECISION_ID ? builtinDecision(builtinTimeoutMs) : undefined
+    const selected = builtin?.config ?? models.find((item) => item.id === activeId)
+    if (!selected) return
+    const apiKey = builtin?.apiKey ?? parseEnvFile()[decisionKey(selected.id)]
+    if (!apiKey) return
+    return {
+      features: getStoredDecisionFeatures(),
+      connection: { ...selected, apiKey },
+      shadow: process.env.CMB_DECISION_SHADOW === "1",
+      featureSignals: getReviewFeatureSignals(),
+      reviewSignal: getAutomaticReviewSignal()
+    }
+  } catch {
+    console.warn("[Decision] Cannot load the selected model")
+    return undefined
+  }
+}
+
+export function resolveDecisionConnection(input: DecisionModelDraft): DecisionConnection {
+  const baseUrl = assertValidBaseUrl(input.baseUrl).replace(/\/+$/, "")
+  const model = input.model.trim()
+  if (!model) throw new Error("模型名称不能为空")
+  const timeoutMs = input.timeoutMs
+  if (
+    !Number.isInteger(timeoutMs) ||
+    timeoutMs < DECISION_TIMEOUT_MIN ||
+    timeoutMs > DECISION_TIMEOUT_MAX
+  )
+    throw new Error("请求超时必须为 200 到 10000 毫秒的整数")
+  if (input.id === BUILTIN_DECISION_ID) {
+    const builtin = builtinDecision(timeoutMs)
+    if (!builtin) throw new Error("内置决策模型未配置")
+    if (
+      input.name !== builtin.config.name ||
+      model !== builtin.config.model ||
+      baseUrl !== builtin.config.baseUrl ||
+      input.apiKey
+    ) {
+      throw new Error("内置决策模型仅支持修改请求超时和启用状态")
+    }
+    return { baseUrl, model, timeoutMs, apiKey: builtin.apiKey }
+  }
+  const saved = readDecisionCatalog().models.find((item) => item.id === input.id)
+  if (input.id && !saved) throw new Error("找不到该决策模型")
+  // A saved credential is scoped to the original service address.
+  const apiKey =
+    input.apiKey?.trim() || (saved?.baseUrl === baseUrl && parseEnvFile()[decisionKey(saved.id)])
+  if (!apiKey || /[\r\n]/.test(apiKey)) throw new Error("请输入此服务的 API 密钥")
+  return { baseUrl, model, timeoutMs, apiKey }
+}
+
+export function saveDecisionModel(input: DecisionModelDraft): DecisionCatalog {
+  const { apiKey, ...connection } = resolveDecisionConnection(input)
+  const name = input.name.trim()
+  if (!name || typeof input.active !== "boolean") throw new Error("请填写完整的模型配置")
+  const catalog = readDecisionCatalog()
+  const { models, activeId } = catalog
+  const id = input.id || uuid()
+  if (id === BUILTIN_DECISION_ID) {
+    catalog.builtinTimeoutMs = connection.timeoutMs
+  } else {
+    if (models.some((m) => m.name === name && m.id !== id)) throw new Error("显示名称已存在")
+    const item = { id, name, ...connection }
+    if (input.apiKey?.trim()) writeEnvFile({ ...parseEnvFile(), [decisionKey(id)]: apiKey })
+    catalog.models = input.id ? models.map((m) => (m.id === id ? item : m)) : [...models, item]
+  }
+  catalog.activeId = input.active ? id : activeId === id ? null : activeId
+  getSettingsStore().set("decisionModels", catalog)
+  if (input.active || activeId === id) invalidateAutomaticReviews()
+  return getDecisionCatalog()
+}
+
+export function removeDecisionModel(id: string): DecisionCatalog {
+  if (id === BUILTIN_DECISION_ID) throw new Error("内置决策模型不可删除")
+  const catalog = readDecisionCatalog()
+  const { models, activeId } = catalog
+  if (!models.some((item) => item.id === id)) throw new Error("找不到该决策模型")
+  getSettingsStore().set("decisionModels", {
+    ...catalog,
+    models: models.filter((m) => m.id !== id),
+    activeId: activeId === id ? null : activeId
+  })
+  const env = { ...parseEnvFile() }
+  if (activeId === id) invalidateAutomaticReviews()
+  delete env[decisionKey(id)]
+  writeEnvFile(env)
+  return getDecisionCatalog()
+}
+
 export function getCustomModelConfig(): CustomModelConfig | null {
   const configs = getCustomModelConfigs()
   return configs[0] ?? null
@@ -2202,6 +2354,7 @@ export function setStartupView(view: unknown): StartupView {
 const AGENT_GRAPH_RECURSION_LIMIT_KEY = "agentGraphRecursionLimit"
 
 const AGENT_TOOL_STRATEGY_KEY = "agentToolStrategy"
+const DECISION_FEATURES_KEY = "decisionFeatures"
 
 /** Hand-editable in the existing application-data settings.json; read for each Bot run. */
 export function getStoredBotContextBudget(): number {
@@ -2215,6 +2368,36 @@ export function getStoredBotContextBudget(): number {
     console.warn("[Storage] Failed to read Bot context budget from settings.json; using 500000.")
     return normalizeBotContextBudget(undefined)
   }
+}
+
+export function getStoredDecisionFeatures(): DecisionFeatures {
+  try {
+    return normalizeDecisionFeatures(getSettingsStore().get(DECISION_FEATURES_KEY))
+  } catch (error) {
+    console.warn("[Storage] Failed to load decision features; using disabled defaults:", error)
+    return normalizeDecisionFeatures(undefined)
+  }
+}
+
+export function setStoredDecisionFeatures(value: unknown): DecisionFeatures {
+  if (!isDecisionFeatures(value)) throw new Error("Invalid decision features")
+  getSettingsStore().set(DECISION_FEATURES_KEY, value)
+  return value
+}
+
+export function getStoredGarbledGuard(): boolean {
+  try {
+    return getSettingsStore().get("garbledGuardEnabled") === true
+  } catch (error) {
+    console.warn("[Storage] Failed to load garbled guard setting:", error)
+    return false
+  }
+}
+
+export function setStoredGarbledGuard(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new Error("Invalid garbled guard setting")
+  getSettingsStore().set("garbledGuardEnabled", value)
+  return value
 }
 
 export function getStoredRepetitionGuard(): boolean {
@@ -5016,6 +5199,7 @@ export function getUntrustedWorkspaceCommandHooks(workspacePath: string): Untrus
 
 function resolveWorkspaceHookType(raw: Record<string, unknown>): HookConfig["type"] | null {
   if (raw.type === "prompt" || raw.type === "command" || raw.type === "http") return raw.type
+  if (raw.type !== undefined) return null
   if (typeof raw.url === "string") return "http"
   if (typeof raw.prompt === "string") return "prompt"
   if (typeof raw.command === "string") return "command"

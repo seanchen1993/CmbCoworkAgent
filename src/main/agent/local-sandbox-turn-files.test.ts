@@ -25,6 +25,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { registerTurnFileHandlers } from "../ipc/turn-files"
 import { MARKET_CONTENT_MARKER } from "../services/market-content"
+import * as marketContent from "../services/market-content"
 import {
   createFileObserver,
   fallbackIncompleteTurns,
@@ -442,7 +443,8 @@ it("does not take history fingerprints for an allowed edit outside the workspace
   try {
     expect((await tools.edit(target, "before", "after")).error).toBeUndefined()
     expect(await readFile(target, "utf8")).toBe("after\n")
-    expect(statOptions).toEqual([undefined])
+    // Read version and pre-truncate verification only. No extra history sampling.
+    expect(statOptions).toEqual([{ bigint: true }, { bigint: true }])
     expect(waitForTurnCaptures("main", [turn])).toBeUndefined()
   } finally {
     open.mockRestore()
@@ -780,7 +782,8 @@ it("strips oversized snapshots and keeps later edits in the same turn blocked", 
       expect((await tools.edit("shrunk.txt", oversized, "small")).error).toBeUndefined()
       expect(descriptorStats).toHaveBeenCalledTimes(1)
       expect((await tools.edit("grown.txt", "small", oversized)).error).toBeUndefined()
-      expect(grownWriteStat).not.toHaveBeenCalled()
+      // Even without a history snapshot, truncate requires one version check.
+      expect(grownWriteStat).toHaveBeenCalledOnce()
     } finally {
       openShrunk.mockRestore()
     }
@@ -1157,7 +1160,7 @@ it("does no capture work for a read-only round", async () => {
   ).toBeUndefined()
 })
 
-it.for(["native", "win32"])("only rechecks market protection for recorded mutations (%s)", async (platform, { onTestFinished }) => {
+it.for(["native", "win32"])("checks market protection asynchronously under lock and once more for history (%s)", async (platform, { onTestFinished }) => {
   const original = Object.getOwnPropertyDescriptor(process, "platform")!
   onTestFinished(() => { Object.defineProperty(process, "platform", original) })
   if (platform === "win32") Object.defineProperty(process, "platform", { ...original, value: "win32" })
@@ -1165,13 +1168,14 @@ it.for(["native", "win32"])("only rechecks market protection for recorded mutati
   const withoutHistory = new LocalSandbox({ rootDir: folder, windowsSandbox: "none" })
   const marker = path.join(folder, MARKET_CONTENT_MARKER)
   const countProbes = () => vi.mocked(existsSync).mock.calls.filter(([file]) => file === marker).length
+  const countAsync = () => vi.mocked(access).mock.calls.filter(([file]) => file === marker).length
 
   vi.mocked(existsSync).mockClear()
   vi.mocked(access).mockClear()
   expect((await withoutHistory.write("baseline.txt", "baseline")).error).toBeUndefined()
   const baselineWrite = countProbes()
   expect(baselineWrite).toBeGreaterThan(0)
-  expect(vi.mocked(access).mock.calls.filter(([file]) => file === marker)).toHaveLength(0)
+  expect(countAsync()).toBe(1) // creation under lock
 
   vi.mocked(existsSync).mockClear()
   vi.mocked(access).mockClear()
@@ -1179,20 +1183,20 @@ it.for(["native", "win32"])("only rechecks market protection for recorded mutati
   // Windows rechecks both lexical and physical paths just before exclusive creation.
   expect(countProbes()).toBe(baselineWrite + (process.platform === "win32" ? 2 : 0))
   await waitForTurnCaptures("main", ["market-probes-" + platform])
-  expect(vi.mocked(access).mock.calls.filter(([file]) => file === marker)).toHaveLength(1)
+  expect(countAsync()).toBe(2)
 
   vi.mocked(existsSync).mockClear()
   vi.mocked(access).mockClear()
   expect((await withoutHistory.edit("baseline.txt", "baseline", "updated")).error).toBeUndefined()
   const baselineEdit = countProbes()
-  expect(vi.mocked(access).mock.calls.filter(([file]) => file === marker)).toHaveLength(0)
+  expect(countAsync()).toBe(2) // before reading and before writing
 
   vi.mocked(existsSync).mockClear()
   vi.mocked(access).mockClear()
   expect((await tools.edit("with-history.txt", "recorded", "updated")).error).toBeUndefined()
   expect(countProbes()).toBe(baselineEdit)
   await waitForTurnCaptures("main", ["market-probes-" + platform])
-  expect(vi.mocked(access).mock.calls.filter(([file]) => file === marker)).toHaveLength(1)
+  expect(countAsync()).toBe(3)
   expect(row("main", "market-probes-" + platform, "with-history.txt")).toMatchObject({
     original: null,
     result: new Uint8Array(Buffer.from("updated"))
@@ -1215,7 +1219,9 @@ it.each(["present", "unreadable"])("does not store file bytes when market protec
   const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
   if (markerState === "unreadable") {
     vi.mocked(access).mockImplementation(async (target, mode) => {
-      if (target === marker) throw Object.assign(new Error("volume unavailable"), { code: "EIO" })
+      if (target === marker && existsSync(marker)) {
+        throw Object.assign(new Error("volume unavailable"), { code: "EIO" })
+      }
       return actual.access(target, mode)
     })
   }
@@ -2136,16 +2142,16 @@ it.runIf(hasSpareFilesystemThreads)(
     const plain = new LocalSandbox({ rootDir: folder, runId: "no-summary", windowsSandbox: "none" })
     const fifo = path.join(root, "post-write-marker-stall")
     execFileSync("mkfifo", [fifo])
-    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises")
-    const marker = path.join(folder, MARKET_CONTENT_MARKER)
     const entered = vi.fn()
-    vi.mocked(access).mockImplementation(async (file, mode) => {
-      if (file === marker) {
+    // Stall the history worker's recheck, not the write permission check.
+    const check = marketContent.hasMarketContentMarker
+    const stalled = vi.spyOn(marketContent, "hasMarketContentMarker").mockImplementation(async (dir) => {
+      if (dir === folder) {
         entered()
-        const blocked = await actual.open(fifo, "r")
+        const blocked = await fs.open(fifo, "r")
         await blocked.close()
       }
-      return actual.access(file, mode)
+      return check(dir)
     })
     const metadata = sqlite.prepare("UPDATE threads SET metadata=? WHERE thread_id='side'")
     metadata.run(JSON.stringify({ workspacePath: otherFolder }))
@@ -2194,7 +2200,7 @@ it.runIf(hasSpareFilesystemThreads)(
       expect(await readFile(otherFile, "utf8")).toBe("original\n")
     } finally {
       metadata.run("{}")
-      vi.mocked(access).mockImplementation(actual.access)
+      stalled.mockRestore()
       await releaseBlockedFilesystem(fifo)
       await writes
       await Promise.all([waitForTurnCaptures("main", [turn]), waitForTurnCaptures("side", [otherTurn])])

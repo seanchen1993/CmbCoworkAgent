@@ -10,6 +10,10 @@ export function gitWorktreeWriteKey(gitDir: string): string {
   return process.platform === "win32" ? gitDir.toLowerCase() : gitDir
 }
 
+export function isGitWorktreeWriting(gitDir: string): boolean {
+  return activeWrites.has(gitWorktreeWriteKey(gitDir))
+}
+
 export function normalizeGitDirPath(gitDir: string, workingDir: string): string {
   if (process.platform === "win32") {
     const posixDriveMatch = gitDir.match(/^\/([a-zA-Z])\/(.*)$/)
