@@ -78,7 +78,8 @@ import { DESIGN_MARKET_DOWNLOAD_PROGRESS, type DesignMarketApi } from "../shared
 import type {
   CanvasPluginPermission,
   CanvasPluginRecord,
-  CanvasPluginStateEvent
+  CanvasPluginStateEvent,
+  CanvasPluginViewState
 } from "../shared/design-canvas-plugin"
 // Keep the main preload entry self-contained. This avoids a shared Rollup
 // chunk that sandboxed Electron preloads cannot resolve at runtime.
@@ -112,6 +113,13 @@ const CANVAS_PLUGIN_IPC_CHANNELS = {
   crashReport: "canvas-plugin:crash-report",
   openManager: "canvas-plugin:open-manager",
   modalVisibility: "canvas-plugin:modal-visibility",
+  registerSurfaceHost: "canvas-plugin:register-surface-host",
+  listViews: "canvas-plugin:list-views",
+  setSurfaceBounds: "canvas-plugin:set-surface-bounds",
+  setSurfaceVisibility: "canvas-plugin:set-surface-visibility",
+  setViewVisibility: "canvas-plugin:set-view-visibility",
+  disposeForCanvas: "canvas-plugin:dispose-for-canvas",
+  viewState: "canvas-plugin:view-state",
   openView: "canvas-plugin:open-view",
   closeView: "canvas-plugin:close-view",
   networkFetch: "canvas-plugin:network-fetch"
@@ -3608,9 +3616,20 @@ const api = {
     storageDelete: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id, key }) as Promise<void>,
     storageClear: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageClear, id) as Promise<void>,
     storageKeys: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, id) as Promise<string[]>,
-    openView: (id: string, bounds?: Electron.Rectangle) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, bounds }) as Promise<{ ok: boolean }>,
+    openView: (id: string, options: { bounds?: Electron.Rectangle; html?: string; width?: number; height?: number; visible?: boolean } = {}) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, ...options }) as Promise<{ ok: boolean }>,
     closeView: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.closeView, id) as Promise<{ ok: boolean }>,
     setModalVisibility: (visible: boolean) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
+    registerSurfaceHost: (registered = true, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.registerSurfaceHost, registered, hostId) as Promise<{ ok: boolean }>,
+    listViews: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.listViews) as Promise<CanvasPluginViewState[]>,
+    setSurfaceBounds: (pluginId: string, bounds: Electron.Rectangle, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setSurfaceBounds, { id: pluginId, bounds, hostId }) as Promise<{ ok: boolean }>,
+    setSurfaceVisibility: (visible: boolean, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setSurfaceVisibility, visible, hostId) as Promise<{ ok: boolean }>,
+    setViewVisibility: (pluginId: string, visible: boolean) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setViewVisibility, { id: pluginId, visible }) as Promise<{ ok: boolean }>,
+    disposeForCanvas: (hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.disposeForCanvas, hostId) as Promise<{ ok: boolean }>,
+    onViewState: (callback: (event: CanvasPluginViewState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginViewState) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.viewState, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.viewState, handler)
+    },
     onState: (callback: (event: CanvasPluginStateEvent) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginStateEvent) => callback(payload)
       ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)

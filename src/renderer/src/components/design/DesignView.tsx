@@ -123,6 +123,7 @@ import {
   RightTabBtn,
   TweaksBtn
 } from "./DesignControls"
+import { useDesignCanvasCreateAction, type DesignCanvasCreateScope } from "./DesignCanvasCreateContext"
 import { CommentDraftInput, CommentPin } from "./DesignComments"
 import { DesignAnnotationHistory } from "./DesignAnnotationHistory"
 import {
@@ -1170,6 +1171,7 @@ export function DesignView({
   const group = directory.groups.find((item) => item.id === groupId)
   const isDraft = !!draft
   const { update: updateDraft, ensureDraftSession } = useDesignDraft(draft)
+  const { register: registerCanvasCreate } = useDesignCanvasCreateAction()
   const creating = useDesignWorkspaceController((state) => state.creating)
   const [tabStates, setTabStates] = useState<Record<string, TabState>>(() =>
     currentSessionId
@@ -1200,6 +1202,9 @@ export function DesignView({
   const [canvasBusy, setCanvasBusy] = useState(false)
   const canvasCreation = useRef<string | null>(null)
   const groupCanvasRequest = useRef<{ key: string; id: string } | undefined>(undefined)
+  const standaloneCanvasRequest = useRef<{ key: string; id: string } | undefined>(undefined)
+  const canvasCreateRef = useRef<(scope: DesignCanvasCreateScope) => Promise<void>>(async () => undefined)
+  const canvasCreateRegistration = useRef<ReturnType<typeof registerCanvasCreate> | null>(null)
   const [defaultModelId, setDefaultModelId] = useState("")
   const [pixsoStage, setPixsoStage] = useState<CanvasPixsoImportStage | null>(null)
   const [pixsoProgress, setPixsoProgress] = useState<string | null>(null)
@@ -3214,7 +3219,7 @@ export function DesignView({
     return guardDesignNavigation(() => showDesignSession(id), isCurrent)
   }, [])
 
-  const createOfflineCanvas = async () => {
+  const createOfflineCanvas = async (scope: DesignCanvasCreateScope) => {
     if (
       attachmentLoadingRef.current ||
       pendingSendRef.current ||
@@ -3225,17 +3230,40 @@ export function DesignView({
       localImportRef.current
     )
       return
-    if (groupId && !group) {
+    const scopedWorkspaceParentPath = scope === "standalone" ? undefined : workspaceParentPath
+    const scopedCreationOptions =
+      scope === "standalone"
+        ? {
+            groupId: undefined,
+            designSystemId: undefined,
+            preferredModelId: getLastModelId() ?? undefined,
+            initialSettings: undefined
+          }
+        : {
+            ...creationOptions,
+            groupId:
+              scope === "group"
+                ? group?.id ?? undefined
+                : draft?.groupId ?? undefined
+          }
+    const scopedGroupId = scopedCreationOptions.groupId ?? null
+    if (scopedGroupId && !group) {
       showToast("原分组已删除，请重新选择归属")
       return
     }
     const release = beginDesignCreation(false)
     if (!release) return
-    const key = JSON.stringify([workspaceParentPath, creationOptions])
-    const last = draft?.canvasRequest ?? groupCanvasRequest.current
+    const key = JSON.stringify([scope, scopedWorkspaceParentPath, scopedCreationOptions])
+    const last =
+      scope === "draft"
+        ? draft?.canvasRequest
+        : scope === "group"
+          ? groupCanvasRequest.current
+          : standaloneCanvasRequest.current
     const requestId = last?.key === key ? last.id : crypto.randomUUID()
-    if (draft) draft.canvasRequest = { key, id: requestId }
-    else groupCanvasRequest.current = { key, id: requestId }
+    if (scope === "draft" && draft) draft.canvasRequest = { key, id: requestId }
+    else if (scope === "group") groupCanvasRequest.current = { key, id: requestId }
+    else standaloneCanvasRequest.current = { key, id: requestId }
     const epoch = sessionEpochRef.current
     const navigation = useDesignWorkspaceController.getState().epoch
     canvasCreation.current = requestId
@@ -3248,16 +3276,21 @@ export function DesignView({
     try {
       if (!(await saveWorkspace()) || !isCurrent()) return
       const snapshot = await window.api.design.canvas.create({
-        ...creationOptions,
-        workspaceParentPath,
+        ...scopedCreationOptions,
+        workspaceParentPath: scopedWorkspaceParentPath,
         requestId
       })
       created = true
       getDesignSessionClient().ingest(snapshot)
-      if (draft) draft.canvasRequest = undefined
-      groupCanvasRequest.current = undefined
+      if (scope === "draft" && draft) draft.canvasRequest = undefined
+      else if (scope === "group") groupCanvasRequest.current = undefined
+      else standaloneCanvasRequest.current = undefined
       if (isCurrent())
-        showDesignSession(snapshot.id, "draw", draft && hasDraftContent(draft) ? draft : undefined)
+        showDesignSession(
+          snapshot.id,
+          "draw",
+          scope === "draft" && draft && hasDraftContent(draft) ? draft : undefined
+        )
     } catch (error) {
       if (isCurrent()) showToast(created ? "画布已创建，可从左侧设计列表打开" : String(error))
     } finally {
@@ -3266,6 +3299,7 @@ export function DesignView({
       setCanvasBusy(false)
     }
   }
+  canvasCreateRef.current = createOfflineCanvas
 
   const stageOfflineFig = async () => {
     if (
@@ -6275,6 +6309,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const isBlocked =
     isGenerating || Boolean(ts.pendingUserInputs?.length || ts.pendingUserInput) || questionsInConversation || Boolean(gateCheckpoint) || isConfirmingBrief || (isDraft && creating)
   const firstTurn = needsDesignBrief(ts)
+  const outputModeDisabled =
+    !firstTurn ||
+    isConfirmingBrief ||
+    sessionOpening ||
+    isGenerating ||
+    Boolean(ts.html.trim()) ||
+    Boolean(ts.draftPreview) ||
+    ts.brief?.status === "confirmed"
   const unsuccessfulBrief =
     ts.brief?.status === "pending" &&
     ["error", "cancelled", "interrupted"].includes(ts.generationState)
@@ -6300,6 +6342,37 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     sessionOpening ||
     browserImport.busy ||
     Boolean(conversionProgress)
+  const canvasCreateDisabled = Boolean(
+    canvasBusy ||
+      creating ||
+      attachmentLoading ||
+      pendingSendRef.current ||
+      browserImport.active() ||
+      browserImport.busy ||
+      canvasCreation.current ||
+      figJobRef.current ||
+      pixsoImportRef.current ||
+      localImportRef.current ||
+      conversionRef.current ||
+      workspaceLoading ||
+      sessionOpening ||
+      directory.selection
+  )
+  useEffect(() => {
+    const registration = registerCanvasCreate({
+      create: (scope) => canvasCreateRef.current(scope),
+      busy: canvasBusy,
+      disabled: canvasCreateDisabled
+    })
+    canvasCreateRegistration.current = registration
+    return () => {
+      registration.unregister()
+      if (canvasCreateRegistration.current === registration) canvasCreateRegistration.current = null
+    }
+  }, [registerCanvasCreate])
+  useEffect(() => {
+    canvasCreateRegistration.current?.update({ busy: canvasBusy, disabled: canvasCreateDisabled })
+  }, [canvasBusy, canvasCreateDisabled])
   const canEditDesignSystem = isVectorCanvas || canChangeDesignSystem(ts)
   const openSessionDesignSystem = () => {
     if (canEditDesignSystem && actionBusy) return
@@ -7216,7 +7289,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           group={group}
           directory={directory}
           systems={designSystems}
-          onCanvas={() => void createOfflineCanvas()}
+          onCanvas={() => void createOfflineCanvas("group")}
           busy={creating || canvasBusy}
         />
       </>
@@ -7226,8 +7299,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
     web: () => void openWebpageImport(),
     html: () => void handleImportHtmlFile(isDraft ? "draft" : "session"),
     fig: () => void stageOfflineFig(),
-    pixso: () => openPixsoImport(isDraft ? "draft" : "session"),
-    canvas: () => void createOfflineCanvas()
+    pixso: () => openPixsoImport(isDraft ? "draft" : "session")
   }
   const preserved =
     entryIntent === "draw" && target.kind === "session" ? target.preserved : undefined
@@ -7752,7 +7824,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
           disabled={isBlocked}
         />
         <div style={S.inputToolbar}>
-          <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+          <div style={{ display: "flex", minWidth: 0, flexWrap: "wrap", gap: 4, alignItems: "center" }}>
             <DesignAttachmentMenu
               mode={ts.outputMode}
               onImportFig={isDraft ? imports.fig : undefined}
@@ -7797,6 +7869,15 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
                 setModelDialogOpen(true)
               }}
             />
+            {!isVectorCanvas && (
+              <DesignOutputSelector
+                mode={ts.outputMode ?? "html"}
+                onChange={changeOutputMode}
+                vectorConstraint={vectorConstraint}
+                disabled={isDraft ? actionBusy : outputModeDisabled}
+                compact
+              />
+            )}
             {currentSessionId && (
               <DesignConversationSettings
                 key={currentSessionId}
@@ -8320,13 +8401,9 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         {draft ? (
           <DesignDraftWorkspace
             state={ts}
-            onMode={changeOutputMode}
-            disabled={actionBusy}
             actions={
               <DesignStartActions
                 mode={ts.outputMode}
-                onCreateCanvas={imports.canvas}
-                canvasBusy={canvasBusy}
                 onImportFig={imports.fig}
                 onImportPixso={imports.pixso}
                 disabled={actionBusy}
@@ -8355,16 +8432,6 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
               busy={goalControlPending}
               onControl={(command) => void handleGoalPanelControl(command)}
             />
-            {!isVectorCanvas && firstTurn && (
-              <div className="px-4 py-2">
-                <DesignOutputSelector
-                  mode={ts.outputMode ?? "html"}
-                  onChange={changeOutputMode}
-                  vectorConstraint={vectorConstraint}
-                  disabled={isConfirmingBrief || sessionOpening}
-                />
-              </div>
-            )}
             {/* Chat Body */}
             <div
               className="design-conversation-body"

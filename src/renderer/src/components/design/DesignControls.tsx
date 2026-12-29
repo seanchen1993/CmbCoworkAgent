@@ -8,7 +8,7 @@ import {
   Globe,
   Key,
   LayoutTemplate,
-  PenLine, PenTool, Figma, Archive,
+  PenLine, Figma, Archive,
   Plus
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -20,15 +20,17 @@ export function DesignOutputSelector({
   mode,
   onChange,
   vectorConstraint,
-  disabled
+  disabled,
+  compact = false
 }: {
   mode: DesignOutputMode
   onChange: (mode: DesignOutputMode) => void
   vectorConstraint?: string | null
   disabled?: boolean
+  compact?: boolean
 }) {
   return (
-    <div role="group" aria-label="输出格式" className="flex flex-wrap items-center gap-2 text-xs">
+    <div role="group" aria-label="输出格式" className={`flex min-w-0 flex-wrap items-center ${compact ? "gap-1" : "gap-2"} text-xs`}>
       <span className="text-muted-foreground">输出格式</span>
       {(["html", "vector"] as const).map((value) => (
         <button
@@ -36,13 +38,21 @@ export function DesignOutputSelector({
           type="button"
           aria-pressed={mode === value}
           disabled={disabled || (value === "vector" && Boolean(vectorConstraint))}
-          className="rounded-md border border-border px-3 py-1.5 aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50"
+          className={`rounded-md border border-border ${compact ? "min-h-7 px-2 py-1" : "px-3 py-1.5"} aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50`}
           onClick={() => onChange(value)}
         >
           {value === "html" ? "HTML" : "矢量图"}
         </button>
       ))}
-      {vectorConstraint && <span className="text-muted-foreground">{vectorConstraint}</span>}
+      {vectorConstraint && (
+        <span
+          className={`min-w-0 text-muted-foreground ${compact ? "max-w-40 truncate" : ""}`}
+          title={vectorConstraint}
+          aria-label={vectorConstraint}
+        >
+          {vectorConstraint}
+        </span>
+      )}
     </div>
   )
 }
@@ -60,12 +70,10 @@ export function EmptyState({ mode = "html" }: { mode?: DesignOutputMode }) {
 }
 
 export function DesignStartActions({
-  mode = "html", onCreateCanvas, canvasBusy, onImportFig, onImportPixso, disabled,
+  mode = "html", onImportFig, onImportPixso, disabled,
   onSelectTemplate, templateSelected, templateDisabled, onAttachCode, onImportUrl, onImportHtml
 }: {
   mode?: DesignOutputMode
-  onCreateCanvas: () => void
-  canvasBusy?: boolean
   onImportFig: () => void
   onImportPixso: () => void
   disabled?: boolean
@@ -77,14 +85,9 @@ export function DesignStartActions({
   onImportHtml: () => void
 }) {
   const vector = mode === "vector"
-  const busy = disabled || canvasBusy
+  const busy = disabled
   return (
     <div role="group" aria-label="设计开始方式" className="design-start-actions">
-      <button type="button" className="design-start-action" disabled={busy} onClick={onCreateCanvas}
-        style={{ color: "var(--primary)", borderColor: "var(--primary)", background: "color-mix(in srgb, var(--primary) 8%, transparent)" }}
-        title="直接打开矢量画板绘制，无需提示词">
-        <PenTool size={14} />{canvasBusy ? "正在打开画布…" : "新建空白画布"}
-      </button>
       <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
       <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
       {!vector && <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}

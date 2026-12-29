@@ -137,9 +137,9 @@ async function verifyCanvas(page: Page): Promise<void> {
   await page.goto(origin)
   const output = page.getByRole("group", { name: "输出格式" })
   const actions = page.getByRole("group", { name: "设计开始方式" })
-  const blank = actions.getByRole("button", { name: "新建空白画布" })
   const workspace = page.getByTestId("design-workspace")
   const sidebar = page.getByRole("complementary", { name: "设计侧栏" })
+  const blank = sidebar.getByRole("button", { name: "新建空白画布", exact: true })
   const doubleClickBlank = async (): Promise<void> => {
     await page.evaluate(() => {
       Reflect.get(window, "workspaceCalls").pause = true

@@ -16,7 +16,7 @@ import {
   type DesignUiPatch
 } from "../../../shared/design-ui-patch"
 import { createHash, randomUUID } from "node:crypto"
-import type { DesignAnnotationHistoryEntry } from "../../../renderer/src/components/design/types"
+import type { DesignAnnotationHistoryEntry, DesignQuestionRound } from "../../../renderer/src/components/design/types"
 import {
   designCreationKey,
   initialDesignSettings,
@@ -1456,20 +1456,14 @@ export class DesignRunManager {
     if ((next.activeRunId && !replaced) || this.settlingCanvas.has(next.id))
       throw new Error("当前设计仍在运行，请先停止或等待完成")
     if (transition?.brief) next.state.brief = transition.brief
+    let questionRound: DesignQuestionRound | undefined
     if (confirmation) {
       if (next.state.brief) next.state.brief.status = "confirmed"
-      const userMessage = next.state.messages.find(
-        ({ id, role }) => role === "user" && (!next.state.brief || id === next.state.brief.id)
-      )
-      if (userMessage) {
-        userMessage.tags = next.state.questions
-          .flatMap(({ id }) => {
-            const value = next.state.answers[id]
-            return value?.length
-              ? [Array.isArray(value) ? value.slice(0, 2).join("、") : value]
-              : []
-          })
-          .slice(0, 4)
+      questionRound = {
+        id: next.state.brief?.id ?? confirmation.expectedBriefId ?? confirmation.requestId,
+        questions: clone(next.state.questions),
+        answers: clone(next.state.answers),
+        skipped: confirmation.skip === true
       }
     }
     if (transition?.canvasCommit) {
@@ -1501,11 +1495,49 @@ export class DesignRunManager {
       throw new Error("请先确认需求或选择跳过澄清")
     if (request.kind === "answer") request = { ...request, clearComposerOnStart: false }
     if (request.kind !== "answer") request = this.injectReadOnlyContext(request, next)
-    if (replaced) {
-      const last = next.state.messages.at(-1)
-      if (last) {
-        last.isStreaming = false
-        last.content = "已跳过剩余问题。"
+    const anchorIndex = next.state.brief?.id
+      ? next.state.messages.findIndex(
+          (message) => message.role === "user" && message.id === next.state.brief?.id
+        )
+      : -1
+    const messagesAfterAnchor = () =>
+      anchorIndex >= 0 ? next.state.messages.slice(anchorIndex + 1) : next.state.messages
+    const findQuestionRoundMessage = () => {
+      const afterAnchor = messagesAfterAnchor()
+      if (replaced) {
+        for (let index = afterAnchor.length - 1; index >= 0; index--) {
+          const message = afterAnchor[index]
+          if (message.isStreaming && message.role === "assistant") return message
+        }
+      }
+      for (let index = afterAnchor.length - 1; index >= 0; index--) {
+        const message = afterAnchor[index]
+        if (message.role === "questions-prompt" && !message.questionRound) return message
+      }
+      for (let index = next.state.messages.length - 1; index >= 0; index--) {
+        const message = next.state.messages[index]
+        if (message.role === "questions-prompt" && !message.questionRound) return message
+      }
+      return undefined
+    }
+    if (questionRound) {
+      const prompt = findQuestionRoundMessage()
+      const userMessage = anchorIndex >= 0 ? next.state.messages[anchorIndex] : undefined
+      const owner = prompt ?? userMessage
+      if (owner) {
+        if (replaced && owner.role === "assistant") {
+          owner.role = "questions-prompt"
+          owner.isStreaming = false
+          owner.content = "已跳过剩余问题。"
+        } else if (replaced && owner.role === "questions-prompt") {
+          owner.isStreaming = false
+          owner.content = "已跳过剩余问题。"
+        }
+        owner.questionRound = questionRound
+        if (owner.role === "questions-prompt") {
+          owner.isStreaming = false
+          owner.content ||= questionRound.skipped ? "已跳过剩余问题。" : "请补充相关问题 →"
+        }
       }
     }
     let recoveredDraft: DesignDraftPreview | null = null
