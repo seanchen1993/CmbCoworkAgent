@@ -2852,7 +2852,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
                   bot={selected}
                   work={selectedWork}
                   workDirectory={works}
-                  channelHint={!activeWorkId && channels ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
+                  channelHint={!activeWorkId && channels?.label ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
                   workRevision={snapshot?.revision ?? 0}
                   onConfigureModel={() => openBotEditor(selected)}
                   onOpenWork={openWork}

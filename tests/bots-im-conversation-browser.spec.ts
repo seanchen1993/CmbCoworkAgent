@@ -266,7 +266,7 @@ async function main() {
               else if (a.path === "./BotMessageFilePreview")
                 contents = `export const BotMessageFilePreview=()=>null;`
               else if (a.path === "./BotConversation")
-                contents = `export const BotConversation=({work})=><div className="bot-conversation-content" data-testid="private-conversation"><span>{work?.id==='work-a'?'任务对话：演示准备清单':'私人主对话'}</span></div>;`
+                contents = `export const BotConversation=({work,channelHint})=><div className="bot-conversation-content" data-testid="private-conversation" data-reach={channelHint?.label}><span>{work?.id==='work-a'?'任务对话：演示准备清单':'私人主对话'}</span></div>;`
               else
                 contents = [
                   "BotSkillSelect", "BotUnlinkDialog", "BotWorkPreview",
@@ -955,6 +955,7 @@ async function main() {
     const channels = page.getByRole("dialog", { name: "消息渠道" })
     await channels.getByText(/独立招乎群 2/).first().waitFor()
     await channels.getByText("接收 Bot 回复、任务进展和交付文件", { exact: true }).waitFor()
+    assert.equal(await page.getByTestId("private-conversation").getAttribute("data-reach"), null)
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").bindingListReads), before)
     await channels.screenshot({ path: join(artifacts, "bot-message-channels.png"), animations: "disabled" })
     const selectedGroup = channels.locator(".bot-channel-row").filter({ hasText: "产品协作群" })

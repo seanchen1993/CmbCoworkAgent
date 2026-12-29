@@ -170,7 +170,7 @@ export function ProjectBotConversation({
           <BotConversationHeader bot={bot} hostId={client.hostId} open={open} triggerRef={trigger}
             actionsContainer={projectActionsContainer} projectTitle={title} onToggle={() => setOpen(!open)} />
           <BotConversation bot={bot} projectConversation={project} client={client}
-            channelHint={channels && { label: channels.label, compact: channels.compact, onOpen: openChannels }}
+            channelHint={channels?.label ? { label: channels.label, compact: channels.compact, onOpen: openChannels } : undefined}
             workRevision={snapshot.revision} bots={snapshot.bots} groups={snapshot.groups}
             imGroups={snapshot.imConversations} onOpenBot={onOpenBot} onOpenGroup={onOpenGroup}
             projectGroup={projectGroup} projectGroupBound={!!group} tasks={mainTasks} schedules={schedules}
