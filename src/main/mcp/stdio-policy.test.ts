@@ -1,7 +1,12 @@
-import { rmSync, writeFileSync } from "node:fs"
+import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, expect, it, vi } from "vitest"
-import { buildMcpImportOperations, parseMcpImportConfig } from "./config-import"
+import { resolveStdioLifecycle, stdioLifecycleLabel, sameStdioTarget } from "./connector-kind"
+import {
+  buildMcpImportOperations,
+  parseMcpImportConfig,
+  previewMcpImportConfig
+} from "./config-import"
 import { buildProviderAliases } from "./aliasing"
 import {
   getMcpConnectors,
@@ -44,7 +49,9 @@ it("preserves explicit plugin policies only for stdio and ignores unknown polici
     JSON.stringify({
       mcpServers: {
         local: { command: "unused", stdioLifecycle: "on-demand" },
-        wrong: { command: "unused", stdioLifecycle: true },
+        wrong: { command: "unused", stdioLifecycle: true, stdioReconnectSafe: "true" },
+        stateless: { command: "unused", stdioReconnectSafe: true },
+        automatic: { command: "unused", stdioLifecycle: "auto", stdioReconnectSafe: true },
         remote: { url: "https://example.com", stdioLifecycle: "idle-5m" }
       }
     })
@@ -52,6 +59,9 @@ it("preserves explicit plugin policies only for stdio and ignores unknown polici
   const parsed = parseMcpJsonFile(path)!
   expect(parsed.local.stdioLifecycle).toBe("on-demand")
   expect(parsed.wrong.stdioLifecycle).toBeUndefined()
+  expect(resolveStdioLifecycle(parsed.wrong)).toBe("on-demand")
+  expect(resolveStdioLifecycle(parsed.stateless)).toBe("idle-10m")
+  expect(resolveStdioLifecycle(parsed.automatic)).toBeUndefined()
   expect(parsed.remote.stdioLifecycle).toBeUndefined()
 })
 
@@ -117,6 +127,7 @@ it.each([
     enabled: true,
     kind: "stdio" as const,
     command: "node",
+    stdioLifecycle: "auto" as const,
     aliasSlot: assigned ? index + 1 : undefined
   }))
   function aliases() {
@@ -125,7 +136,7 @@ it.each([
         providerKey: c.id,
         providerDisplayName: c.name,
         aliasSlot: c.aliasSlot,
-        onDemand: Boolean(c.stdioLifecycle)
+        onDemand: Boolean(resolveStdioLifecycle(c))
       }))
     )
   }
@@ -170,7 +181,7 @@ it("keeps qualified non-Latin IDs after a batch import and a lower-sorting addit
         providerKey: c.id,
         providerDisplayName: c.name,
         aliasSlot: c.aliasSlot,
-        onDemand: Boolean(c.stdioLifecycle)
+        onDemand: Boolean(resolveStdioLifecycle(c))
       }))
     )
   }
@@ -195,5 +206,90 @@ it("keeps qualified non-Latin IDs after a batch import and a lower-sorting addit
     for (const [id, alias] of before) expect(aliases().get(id)).toBe(alias)
   } finally {
     writeFileSync(getMcpConnectorsPath(), JSON.stringify(previous))
+  }
+})
+
+it("applies defaults to old records without rewriting them, and persists explicit auto", () => {
+  const previous = getMcpConnectors()
+  const rows = [
+    { id: "local", name: "Chrome DevTools", command: "node", lazyLoad: true },
+    { id: "other", name: "other", command: "node", stdioReconnectSafe: "true" },
+    { id: "remote", name: "remote", url: "https://example.com", stdioReconnectSafe: true },
+    { id: "managed", name: "In-App-Browser", command: "node", stdioReconnectSafe: true },
+    { id: "safe", name: "safe", command: "node", stdioReconnectSafe: true }
+  ]
+  try {
+    writeFileSync(getMcpConnectorsPath(), JSON.stringify(rows))
+    const records = getMcpConnectors()
+    expect(records.map(resolveStdioLifecycle)).toEqual([
+      "on-demand",
+      "on-demand",
+      undefined,
+      undefined,
+      "idle-10m"
+    ])
+    expect(records.map(stdioLifecycleLabel)).toEqual([
+      "默认 · 按需启动，连接保持到退出",
+      "默认 · 按需启动，连接保持到退出",
+      undefined,
+      undefined,
+      "默认 · 按需启动，空闲 10 分钟释放"
+    ])
+    expect(readFileSync(getMcpConnectorsPath(), "utf8")).toBe(JSON.stringify(rows))
+    for (const policy of ["auto", "on-demand", "idle-5m", undefined] as const) {
+      upsertMcpConnector({ ...records[4], stdioLifecycle: policy })
+      setMcpConnectorEnabled("safe", false)
+      setMcpConnectorEnabled("safe", true)
+      const saved = getMcpConnectors()[4]
+      expect(saved.stdioLifecycle).toBe(policy)
+      expect(resolveStdioLifecycle(saved)).toBe(
+        policy === "auto" ? undefined : (policy ?? "idle-10m")
+      )
+    }
+  } finally {
+    writeFileSync(getMcpConnectorsPath(), JSON.stringify(previous))
+  }
+})
+
+it("keeps explicit choices on identical JSON updates, never transfers safety across targets", () => {
+  const saved = {
+    id: "a",
+    name: "A",
+    command: "node",
+    args: ["a"],
+    env: { X: "a" },
+    stdioLifecycle: "auto" as const,
+    lazyLoad: true,
+    stdioReconnectSafe: true,
+    enabled: true,
+    createdAt: "",
+    updatedAt: ""
+  }
+  const update = (extra: Record<string, unknown>) => {
+    const rawJson = JSON.stringify({
+      mcpServers: { A: { command: "node", args: ["a"], env: { X: "a" }, ...extra } }
+    })
+    const [preview] = previewMcpImportConfig({ rawJson }, [saved]).connectors
+    const [op] = buildMcpImportOperations({
+      parsed: parseMcpImportConfig({ rawJson }).connectors,
+      existingConnectors: [saved],
+      conflictStrategy: "update"
+    })
+    if (op.action !== "update") throw Error("Expected update")
+    expect(preview.updateLifecycle ?? preview.stdioLifecycle).toBe(op.connector.stdioLifecycle)
+    return op.connector
+  }
+  expect(update({}).stdioLifecycle).toBe("auto")
+  expect(update({}).lazyLoad).toBe(true)
+  expect(update({ lazyLoad: false }).lazyLoad).toBe(false)
+  expect(update({ stdioLifecycle: "on-demand" }).stdioLifecycle).toBe("on-demand")
+  for (const change of [{ command: "other" }, { args: ["b"] }, { env: { X: "b" } }]) {
+    const next = update(change)
+    expect(sameStdioTarget(saved, next)).toBe(false)
+    expect(resolveStdioLifecycle(next)).toBe("on-demand")
+    expect(resolveStdioLifecycle(update({ ...change, stdioReconnectSafe: true }))).toBe("idle-10m")
+    expect(resolveStdioLifecycle(update({ ...change, stdioReconnectSafe: "true" }))).toBe(
+      "on-demand"
+    )
   }
 })

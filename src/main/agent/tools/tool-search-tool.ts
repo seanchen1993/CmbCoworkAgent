@@ -343,7 +343,16 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
     async (input, config) => {
       const caller = String(input.caller ?? "invoke_deferred_tool")
       const isCodeExecCaller = options.codeExecRouteEnabled && caller === "code_exec"
-      const allMcpTools = await service.listTools()
+      let allMcpTools = await service.listTools()
+      const query = input.query.trim()
+      if (
+        /^mcp__\w+$/.test(query) &&
+        !allMcpTools.some((tool) => tool.toolId === query) &&
+        service.deferredProviders?.().some((p) => matchesProviderToolId(p.providerAlias, query))
+      ) {
+        // Match the same scoped, qualified IDs as inspect and saved scripts.
+        if (await service.getTool(query, config?.signal)) allMcpTools = await service.listTools()
+      }
       const provider = service
         .deferredProviders?.()
         .find(
@@ -725,10 +734,25 @@ export function createInvokeDeferredTool(
         }
 
         if (!hasProjectionOptions(projectionOptions)) {
+          // Previously direct tools can return screenshots alongside text.
+          // Keep native content blocks instead of dropping or stringifying media.
+          if (
+            resolvedTool.directOnDemand &&
+            result.contentBlocks?.some(
+              (block) =>
+                block && typeof block === "object" && "type" in block && block.type !== "text"
+            )
+          )
+            return result.contentBlocks
           return JSON.stringify(
             {
               ok: true,
-              data: getUsefulMcpResultData(result)
+              data: getUsefulMcpResultData(result),
+              // Hook and fallback notices are appended to the original text.
+              // A structured payload must not hide them after migration.
+              ...(resolvedTool.directOnDemand &&
+                result.structuredContent !== undefined &&
+                result.text && { text: result.text })
             },
             null,
             2

@@ -34,7 +34,13 @@ vi.mock("../storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../storage")>()),
   getMcpConnectors: () => [],
   getEnabledMcpConnectors: () => [
-    { id: "connector", name: providers.connector, kind: "stdio", command: "unused" }
+    {
+      id: "connector",
+      name: providers.connector,
+      kind: "stdio",
+      stdioLifecycle: "auto",
+      command: "unused"
+    }
   ],
   getPlugins: () => providers.plugin
     ? [{ id: "plugin", path: "/plugin", enabled: true, mcpServerCount: 1 }]
@@ -42,6 +48,7 @@ vi.mock("../storage", async (importOriginal) => ({
   getUserInfo: () => null,
   parseMcpJsonFile: () => ({
     [providers.plugin]: {
+      stdioLifecycle: "auto",
       command: "unused",
       scope: "plugin-installed",
       fallback: { enabled: true, safeToRetry: true }

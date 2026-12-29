@@ -470,7 +470,13 @@ import type {
   McpInvocationResult
 } from "../mcp/capability-types"
 import { hasMcpRun, holdMcpRun } from "../mcp/run-activity"
-import { buildAliasMaps, buildScopedToolAliases } from "../mcp/aliasing"
+import {
+  buildAliasMaps,
+  buildScopedToolAliases,
+  isMcpToolBlocked,
+  primaryMcpToolId
+} from "../mcp/aliasing"
+import { createWorkerMcpTools } from "../mcp/worker-tools"
 import {
   closeGlobalMcpCapabilityService,
   getGlobalMcpCapabilityService
@@ -616,6 +622,9 @@ export { createGradedToolConcurrencyMiddleware }
 export const MANAGED_EXECUTE_TIMEOUT_MS = 20 * 60 * 1000
 const SHELL_BACKGROUND_AFTER_MS = 60_000
 const shellMonitorDeniedContext = new AsyncLocalStorage<boolean>()
+// Registry subagents share the parent capability service. Inner MCP IDs must
+// still obey the calling role's denylist when a tool is invoked via a bridge.
+const agentMcpDenials = new AsyncLocalStorage<ReadonlySet<string>>()
 
 const BACKGROUND_EXEC_MANAGED_GUIDANCE = `
 ### 长时间命令执行
@@ -1671,6 +1680,7 @@ export function createScopedMcpCapabilityService(
     key: string
     tools: McpCapabilityTool[]
     maps: ReturnType<typeof buildAliasMaps>
+    roleDenials?: ReadonlySet<string>
   } | null = null
   let baseRevision: number | undefined
   let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[] } | null = null
@@ -1678,6 +1688,9 @@ export function createScopedMcpCapabilityService(
   const deferredProviders = () =>
     (service.deferredProviders?.() ?? []).filter(
       (provider) =>
+        // Before lifecycle settings, plugin-active meant a lazy first call
+        // could activate the plugin, even if it had no skills.
+        provider.directOnDemand ||
         !provider.activePluginId ||
         hookScope.activePluginIds.has(provider.activePluginId.toLowerCase())
     )
@@ -1709,6 +1722,8 @@ export function createScopedMcpCapabilityService(
       return { fingerprint: baseSnapshotCache.fingerprint, tools: [...baseSnapshotCache.tools] }
     }
 
+    // Never stamp an old snapshot with a revision published while it was in flight.
+    const revision = service.catalogRevision?.()
     let snapshot: { fingerprint: string; tools: McpCapabilityTool[] }
     if (service.getSnapshot) {
       snapshot = await waitForAbort(service.getSnapshot(), signal)
@@ -1722,10 +1737,14 @@ export function createScopedMcpCapabilityService(
         tools
       }
     }
-    baseRevision = service.catalogRevision?.()
+    baseRevision = revision
     baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
     return { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
   }
+
+  const mcpBlocked = (tool: Parameters<typeof isMcpToolBlocked>[0]) =>
+    isMcpToolBlocked(tool, baseContext.blockedTools) ||
+    isMcpToolBlocked(tool, agentMcpDenials.getStore())
 
   const getScopedToolSnapshot = async (
     signal = baseContext.abortSignal
@@ -1736,19 +1755,14 @@ export function createScopedMcpCapabilityService(
     const baseSnapshot = await getBaseToolSnapshot(signal)
     signal?.throwIfAborted()
     const cacheKey = `${baseSnapshot.fingerprint}\u001e${getActivePluginKey()}`
-    if (scopedSnapshotCache?.key === cacheKey) {
+    const roleDenials = agentMcpDenials.getStore()
+    if (scopedSnapshotCache?.key === cacheKey && scopedSnapshotCache.roleDenials === roleDenials) {
       return { tools: [...scopedSnapshotCache.tools], maps: scopedSnapshotCache.maps }
     }
 
     const allowed = new Set(deferredProviders().map((provider) => provider.providerKey))
     const tools = baseSnapshot.tools
-      .filter(
-        (tool) =>
-          !tool.onDemand ||
-          (allowed.has(tool.providerKey) &&
-            !baseContext.blockedTools?.has(tool.toolId) &&
-            !baseContext.blockedTools?.has(tool.capabilityId))
-      )
+      .filter((tool) => !tool.onDemand || (allowed.has(tool.providerKey) && !mcpBlocked(tool)))
       .map((tool) => {
         const pluginId = extractPluginIdFromProviderKey(tool.providerKey)
         const isInactiveScopedPlugin =
@@ -1765,7 +1779,7 @@ export function createScopedMcpCapabilityService(
       !service.deferredProviders?.().length
     )
     const maps = buildAliasMaps(scopedTools)
-    scopedSnapshotCache = { key: cacheKey, tools: scopedTools, maps }
+    scopedSnapshotCache = { key: cacheKey, tools: scopedTools, maps, roleDenials }
     return { tools: [...scopedTools], maps }
   }
 
@@ -1780,6 +1794,8 @@ export function createScopedMcpCapabilityService(
       maps.capabilityById.get(idOrAlias) ??
       maps.toolIds.get(idOrAlias) ??
       maps.canonicalToolIds.get(idOrAlias)
+    if (baseContext.blockedTools?.has(idOrAlias) || agentMcpDenials.getStore()?.has(idOrAlias))
+      return null
     const found = lookup((await getScopedToolSnapshot(signal)).maps)
     signal?.throwIfAborted()
     if (found) return found
@@ -1817,10 +1833,10 @@ export function createScopedMcpCapabilityService(
     return stableSchemaStringify(left ?? {}) === stableSchemaStringify(right ?? {})
   }
 
-  const findFallbackTool = (
+  const findFallbackTool = async (
     tool: McpCapabilityTool,
-    tools: McpCapabilityTool[]
-  ): McpCapabilityTool | null => {
+    signal?: AbortSignal
+  ): Promise<McpCapabilityTool | null> => {
     if (
       !tool.fallback?.enabled ||
       tool.fallback.safeToRetry !== true ||
@@ -1829,15 +1845,40 @@ export function createScopedMcpCapabilityService(
       return null
     }
     const strict = (tool.fallback.match ?? "toolNameAndSchema") === "toolNameAndSchema"
-    return (
-      tools.find(
-        (candidate) =>
-          candidate.sourceKind === "connector" &&
-          !candidate.onDemand &&
-          candidate.toolName === tool.toolName &&
-          schemasCompatible(tool.inputSchema, candidate.inputSchema, strict)
-      ) ?? null
+    const tools = (await getScopedToolSnapshot(signal)).tools
+    const matches = (candidate: McpCapabilityTool) =>
+      candidate.sourceKind === "connector" &&
+      !mcpBlocked(candidate) &&
+      candidate.toolName === tool.toolName &&
+      schemasCompatible(tool.inputSchema, candidate.inputSchema, strict)
+    const ready = tools.find((candidate) => !candidate.onDemand && matches(candidate))
+    if (ready) return ready
+    // Never fan out to unrelated cold processes after a transport error.
+    // Resolve only an unambiguous global target, then check the actual schema.
+    const eligible = deferredProviders().filter((p) => p.implicitConnector)
+    const named = eligible.filter((p) => p.providerDisplayName === tool.providerDisplayName)
+    const candidates = named.length ? named : eligible
+    if (candidates.length !== 1) return null
+    const target = candidates[0]
+    if (
+      mcpBlocked({
+        toolName: tool.toolName,
+        toolId: primaryMcpToolId(target.providerAlias, tool.toolName),
+        capabilityId: "connector:" + target.providerKey + ":" + tool.toolName
+      })
     )
+      return null
+    if (!tools.some((t) => t.providerKey === target.providerKey)) {
+      try {
+        await discoverProvider(target.providerKey, signal)
+      } catch {
+        signal?.throwIfAborted()
+        return null
+      }
+    }
+    const refreshed = (await getScopedToolSnapshot(signal)).tools
+    if (!deferredProviders().includes(target)) return null
+    return refreshed.find((t) => t.providerKey === target.providerKey && matches(t)) ?? null
   }
 
   const shouldFallbackMcpError = isRetryableMcpTransportError
@@ -1948,12 +1989,19 @@ export function createScopedMcpCapabilityService(
       const tool = await resolveScopedTool(idOrAlias, signal)
       signal?.throwIfAborted()
       if (!tool) {
-        if (service.deferredProviders?.().length) {
+        if (
+          service.deferredProviders?.().length ||
+          baseContext.blockedTools?.has(idOrAlias) ||
+          agentMcpDenials.getStore()?.has(idOrAlias)
+        ) {
           throw new Error("MCP tool is unavailable in this scope")
         }
         return invokeTool(idOrAlias, args)
       }
       const snapshot = await getScopedToolSnapshot(signal)
+      const owner = tool.onDemand
+        ? deferredProviders().find((p) => p.providerKey === tool.providerKey)
+        : undefined
       const pluginId = extractPluginIdFromProviderKey(tool.providerKey)
 
       const hookContext: HookContext = {
@@ -2006,6 +2054,18 @@ export function createScopedMcpCapabilityService(
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
       if (tool.onDemand) {
+        const current = (await getScopedToolSnapshot(signal)).maps.capabilityById.get(
+          tool.capabilityId
+        )
+        if (
+          !owner ||
+          !deferredProviders().includes(owner) ||
+          !current ||
+          current.toolId !== tool.toolId ||
+          !schemasCompatible(current.inputSchema, tool.inputSchema, true)
+        ) {
+          throw new Error("MCP tool changed or unavailable in this scope")
+        }
         service.trackThread?.(tool.providerKey, baseContext.threadId, isMcpThreadBusy)
       }
 
@@ -2041,9 +2101,12 @@ export function createScopedMcpCapabilityService(
           } catch (error) {
             signal?.throwIfAborted()
             const fallbackTool = shouldFallbackMcpError(error)
-              ? findFallbackTool(tool, snapshot.tools)
+              ? await findFallbackTool(tool, signal)
               : null
             if (!fallbackTool) throw error
+            if (fallbackTool.onDemand) {
+              service.trackThread?.(fallbackTool.providerKey, baseContext.threadId, isMcpThreadBusy)
+            }
             const result = await invokeTool(fallbackTool.capabilityId, effectiveArgs)
             return appendFallbackNotice(result, tool, fallbackTool)
           }
@@ -2390,7 +2453,9 @@ export function createAgentToolGuardMiddleware(
         // call — concurrent write-capable sibling subagents are unaffected.
         return readOnlyShellExecutionContext.run(true, runExecute)
       }
-      return handler(request)
+      return disallowedTools.length
+        ? agentMcpDenials.run(blocked, () => handler(request))
+        : handler(request)
     }
   })
 }
@@ -2775,7 +2840,10 @@ export function wrapRuntimeToolErrors(tools: RuntimeTool[], abortSignal?: AbortS
           if (
             error instanceof ToolQueueBusy ||
             isWorkflowStructuredOutputFatalError(error) ||
-            (method === "invoke" && (isHookHaltError(error) || isFailureFuseHaltError(error)))
+            // LangChain invoke delegates to func. Neither layer may turn a
+            // stop decision into a successful text result.
+            isHookHaltError(error) ||
+            isFailureFuseHaltError(error)
           )
             throw error
           const message = error instanceof Error ? error.message : String(error)
@@ -3587,6 +3655,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     ].filter((name): name is string => Boolean(name))
   )
   const readOnlySubagentNames = new Set<string>()
+  const taskDefaultTools = filterTaskSubagentTools(subagentDefaultTools ?? tools)
   const registrySubagents = (
     registrySubagentSpecs as Array<{
       name: string
@@ -3594,6 +3663,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       systemPrompt: string
       disallowedTools?: string[]
       shellAccess?: AgentShellAccess
+      workerMcpTools?: DynamicStructuredTool[]
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       model?: any
     }>
@@ -3627,6 +3697,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       return {
         name: spec.name,
         description: appendRegistrySubagentAccessDescription(spec.description, disallowed, shell),
+        ...(spec.workerMcpTools?.length && {
+          tools: [...taskDefaultTools, ...spec.workerMcpTools]
+        }),
         // Preserve the existing non-project restricted-role behavior. In project
         // mode the caller opts every task subagent into the same resolved context
         // snapshot as the main agent, without another AGENTS.md read.
@@ -3648,7 +3721,6 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   // common exit so general-purpose, registry, and custom string-prompt agents
   // receive the same guidance exactly once. Opaque Runnable agents own their
   // prompt assembly and cannot be safely rewritten here.
-  const taskDefaultTools = filterTaskSubagentTools(subagentDefaultTools ?? tools)
   const availableSubagents = unresolvedSubagents.map((subagent) => {
     if (
       Runnable.isRunnable(subagent) ||
@@ -6805,6 +6877,7 @@ The workspace root is: ${fileRoot}`
     console.log("[Runtime] Memory disabled for this session")
   }
 
+  const blockedMcpTools = new Set([...runtimeBlockedToolNames, ...(blockedFilesystemTools ?? [])])
   const capabilityService = createScopedMcpCapabilityService(
     options.capabilityService ??
       (disableMcpTools
@@ -6823,7 +6896,7 @@ The workspace root is: ${fileRoot}`
     onHookResult,
     onFailureFuseNotice,
     {
-      blockedTools: runtimeBlockedToolNames,
+      blockedTools: blockedMcpTools,
       getChangedFiles,
       workspacePath,
       threadId,
@@ -7203,7 +7276,30 @@ The workspace root is: ${fileRoot}`
     )
   }
 
+  // These workers lose the deferred bridge at different layers. Apply each
+  // role's inner-tool denials before creating its provider-bound MCP tools.
+  const workerMcp = (denied: ReadonlySet<string>) =>
+    disableMcpTools
+      ? []
+      : createWorkerMcpTools(
+          capabilityService,
+          denied,
+          options.allowedToolNames,
+          hookScope.activePluginIds
+        )
+  const directMcpTools = workerMcp(blockedMcpTools)
+  const registryWithMcp = registrySubagentSpecs.map((spec) => ({
+    ...spec,
+    workerMcpTools: workerMcp(
+      new Set([
+        ...blockedMcpTools,
+        ...registryAgentBlockedTools(spec.disallowedTools ?? [], spec.shellAccess ?? "full")
+      ])
+    )
+  }))
   const toolHookExclusions = new Set<string>([
+    ...directMcpTools.map((tool) => tool.name),
+    ...registryWithMcp.flatMap((spec) => spec.workerMcpTools.map((tool) => tool.name)),
     "ls",
     "read_file",
     "write_file",
@@ -7270,7 +7366,7 @@ The workspace root is: ${fileRoot}`
   ]
 
   const finalTools = filterCoordinatorWorkerFinalTools(
-    [...mcpTools, ...memoryTools, ...extraTools, ...toolSearchTools],
+    [...mcpTools, ...directMcpTools, ...memoryTools, ...extraTools, ...toolSearchTools],
     options.filesystemAccess
   ).filter((tool) => {
     const name = (tool as { name?: string }).name
@@ -8208,6 +8304,16 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         : WORKFLOW_MODE_SYSTEM_PROMPT
     }
   }
+  if (
+    !isCoordinatorMode &&
+    hasSearchTool &&
+    hasInspectTool &&
+    hasInvokeDeferredTool &&
+    capabilityService.deferredProviders?.().length
+  ) {
+    systemPrompt +=
+      "\n\nOn-demand MCP servers may have no tool IDs yet. Use the exact provider query in search_tool to list one server, then inspect and invoke the selected tool."
+  }
   if (userInfoPrompt) systemPrompt += "\n\n" + userInfoPrompt
   console.log("[Runtime] System prompt summary:", {
     chars: systemPrompt.length,
@@ -8267,6 +8373,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       ]
     : finalTools
   const workerTools = finalTools.filter((runtimeTool) => {
+    if (directMcpTools.some((tool) => tool === runtimeTool)) return false
     const name = (runtimeTool as { name?: string }).name
     return name !== "workflow" && name !== "decision_check"
   })
@@ -8377,7 +8484,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         ? "posix"
         : "cmd",
     autoBackgroundHandoff,
-    registrySubagentSpecs,
+    registrySubagentSpecs: registryWithMcp,
     // The runtime's commands execute via the sandbox; on Windows with a sandbox
     // that's PowerShell. Pass that to the read-only execute gate so PS read-only
     // cmdlets aren't false-blocked (matches the shellKind LocalSandbox uses for

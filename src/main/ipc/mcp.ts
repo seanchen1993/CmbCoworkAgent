@@ -83,6 +83,7 @@ function toMcpConnectorUpsert(config: McpConnectorConfig): McpConnectorUpsert {
     enabled: config.enabled,
     advanced: config.advanced,
     stdioLifecycle: config.stdioLifecycle,
+    stdioReconnectSafe: config.stdioReconnectSafe,
     lazyLoad: config.lazyLoad
   }
 }

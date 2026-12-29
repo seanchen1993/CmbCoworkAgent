@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { ChevronDown, ChevronRight, FileJson, Plug } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -21,6 +21,8 @@ import {
   isManagedBrowserConnector,
   parseStdioLifecycle,
   resolveMcpConnectorKind,
+  sameStdioTarget,
+  stdioLifecycleLabel,
   stdioLifecycleLabels
 } from "../../../../main/mcp/connector-kind"
 
@@ -57,7 +59,26 @@ export function AddMcpConnectorDialog(props: {
   )
   const [policy, setPolicy] = useState(editConnector?.stdioLifecycle)
   const isManagedBrowser = isManagedBrowserConnector(name)
-  const onDemand = kind === "stdio" && !isManagedBrowser && Boolean(policy)
+  const onDemand = kind === "stdio" && !isManagedBrowser && policy !== "auto"
+  const args = useMemo(
+    () =>
+      argsText
+        .split(/\r?\n/)
+        .map((arg) => arg.trim())
+        .filter(Boolean),
+    [argsText]
+  )
+  const envObj = useMemo(() => {
+    const env: Record<string, string> = {}
+    for (const [k, v] of envVars) {
+      if (k.trim()) env[k.trim()] = v.trim()
+    }
+    return env
+  }, [envVars])
+  const reconnectSafe =
+    !isManagedBrowser &&
+    editConnector?.stdioReconnectSafe === true &&
+    sameStdioTarget(editConnector, { kind, command: command.trim(), args, env: envObj })
   const [lazyLoad, setLazyLoad] = useState(editConnector?.lazyLoad ?? false)
   const [mode, setMode] = useState<"manual" | "json">("manual")
   const [jsonText, setJsonText] = useState("")
@@ -212,10 +233,6 @@ export function AddMcpConnectorDialog(props: {
     for (const [k, v] of headers) {
       if (k.trim()) headersObj[k.trim()] = v.trim()
     }
-    const envObj: Record<string, string> = {}
-    for (const [k, v] of envVars) {
-      if (k.trim()) envObj[k.trim()] = v.trim()
-    }
     const advanced: McpConnectorUpsert["advanced"] = {}
     if (Object.keys(headersObj).length > 0) advanced.headers = headersObj
     if (transport) advanced.transport = transport as "sse" | "streamable-http"
@@ -226,10 +243,6 @@ export function AddMcpConnectorDialog(props: {
         delayMs: Math.max(100, parseInt(reconnectDelayMs, 10) || 1000)
       }
     }
-    const args = argsText
-      .split(/\r?\n/)
-      .map((arg) => arg.trim())
-      .filter(Boolean)
 
     return {
       config:
@@ -237,7 +250,8 @@ export function AddMcpConnectorDialog(props: {
           ? {
               name: trimmedName,
               kind: "stdio",
-              stdioLifecycle: onDemand ? policy : undefined,
+              stdioLifecycle: isManagedBrowser ? undefined : policy,
+              stdioReconnectSafe: reconnectSafe || undefined,
               command: trimmedCommand,
               args,
               env: Object.keys(envObj).length > 0 ? envObj : undefined,
@@ -258,15 +272,16 @@ export function AddMcpConnectorDialog(props: {
     kind,
     url,
     command,
-    argsText,
     headers,
-    envVars,
     transport,
     reconnectEnabled,
     reconnectMaxAttempts,
     reconnectDelayMs,
     lazyLoad,
-    onDemand,
+    isManagedBrowser,
+    args,
+    envObj,
+    reconnectSafe,
     policy,
     editConnector
   ])
@@ -680,7 +695,9 @@ export function AddMcpConnectorDialog(props: {
                     value={policy ?? ""}
                     onChange={(event) => setPolicy(parseStdioLifecycle(event.target.value))}
                   >
-                    <option value="">自动启动（兼容原配置）</option>
+                    <option value="">
+                      {stdioLifecycleLabel({ kind: "stdio", stdioReconnectSafe: reconnectSafe })}
+                    </option>
                     {Object.entries(stdioLifecycleLabels).map(([key, label]) => (
                       <option key={key} value={key}>
                         {label}
@@ -689,7 +706,7 @@ export function AddMcpConnectorDialog(props: {
                   </select>
                   <p className="text-xs text-muted-foreground">
                     {onDemand
-                      ? "通过 search_tool 选择此服务后才启动。仅可安全重连的服务适合空闲释放。需要保留浏览器页面或会话状态时，请选择保持连接。"
+                      ? "首次查询此服务的工具或调用时启动。默认仅对已声明可安全重连的服务启用空闲释放。需要保留浏览器页面或会话时，请选择保持连接。"
                       : "首次获取工具目录时启动。需要减少空闲进程时可改为按需启动。"}
                   </p>
                 </div>
@@ -807,16 +824,15 @@ export function AddMcpConnectorDialog(props: {
                           {(connector.hasHeaders ||
                             connector.hasEnv ||
                             connector.lazyLoad ||
-                            connector.stdioLifecycle) && (
+                            stdioLifecycleLabel(connector)) && (
                             <p className="mt-1 text-[11px] text-muted-foreground">
                               {[
                                 connector.hasHeaders ? "包含 headers" : "",
                                 connector.hasEnv ? "包含 env" : "",
-                                connector.stdioLifecycle
-                                  ? stdioLifecycleLabels[connector.stdioLifecycle]
-                                  : connector.lazyLoad
-                                    ? "懒加载"
-                                    : ""
+                                (conflictStrategy === "update" && connector.updateLifecycle
+                                  ? stdioLifecycleLabels[connector.updateLifecycle]
+                                  : stdioLifecycleLabel(connector)) ??
+                                  (connector.lazyLoad ? "懒加载" : "")
                               ]
                                 .filter(Boolean)
                                 .join(" · ")}

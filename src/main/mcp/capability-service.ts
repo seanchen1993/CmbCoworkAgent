@@ -24,7 +24,7 @@ import {
 import { OnDemandStdio } from "./on-demand-stdio"
 import {
   matchesProviderToolId,
-  parseStdioLifecycle,
+  resolveStdioLifecycle,
   resolveMcpConnectorKind,
   type StdioLifecycle
 } from "./connector-kind"
@@ -53,6 +53,8 @@ interface CapabilitySource {
   aliasSlot?: number
   pluginVersion?: string
   pluginUpdatedAt?: string
+  implicitConnector?: boolean
+  directOnDemand?: boolean
   policy?: StdioLifecycle
   serverConfig: Record<string, unknown>
 }
@@ -86,11 +88,10 @@ function toPluginSources(): CapabilitySource[] {
     if (!servers) continue
 
     for (const [serverName, serverConfig] of Object.entries(servers)) {
-      const policy = serverConfig.command
-        ? parseStdioLifecycle(serverConfig.stdioLifecycle)
-        : undefined
+      const policy = serverConfig.command ? resolveStdioLifecycle(serverConfig) : undefined
       sources.push({
         policy,
+        directOnDemand: Boolean(policy && !serverConfig.stdioLifecycle),
         kind: "plugin",
         pluginVersion: plugin.version,
         // A same-version reinstall can replace the executable in place.
@@ -159,9 +160,7 @@ function toConnectorSources(): CapabilitySource[] {
   return getEnabledMcpConnectors().map((connector) => {
     const isStdio = resolveMcpConnectorKind(connector) === "stdio"
     // The built-in browser requires its eager schemas for target selection.
-    const policy = isStdio
-      ? parseStdioLifecycle(connector.stdioLifecycle, connector.name)
-      : undefined
+    const policy = resolveStdioLifecycle(connector)
 
     return {
       kind: "connector" as const,
@@ -169,6 +168,8 @@ function toConnectorSources(): CapabilitySource[] {
       aliasSlot: connector.aliasSlot,
       providerDisplayName: connector.name || connector.id,
       policy,
+      implicitConnector: Boolean(policy && !connector.stdioLifecycle),
+      directOnDemand: Boolean(policy && !connector.stdioLifecycle && !connector.lazyLoad),
       visibility: policy || connector.lazyLoad ? "lazy" : "eager",
       priority: 100,
       scope: "global" as const,
@@ -203,6 +204,8 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         providerKey: source.providerKey,
         providerDisplayName: source.providerDisplayName,
         policy: source.policy,
+        directOnDemand: source.directOnDemand,
+        implicitConnector: source.implicitConnector,
         aliasSlot: source.aliasSlot,
         pluginVersion: source.pluginVersion,
         pluginUpdatedAt: source.pluginUpdatedAt,
@@ -535,6 +538,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
             ? this.schemaCache.get(rawTool.outputSchema as Record<string, unknown>)
             : undefined,
         ...(source.policy && { onDemand: true }),
+        ...(source.directOnDemand && { directOnDemand: true }),
         visibility: source.visibility,
         sourceKind: source.kind,
         scope: source.scope,
@@ -606,11 +610,11 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       const reserved = getMcpConnectors()
         .filter((c) => !c.enabled)
         .map((c) => ({
-          unlisted: !c.stdioLifecycle && !c.aliasSlot,
+          unlisted: (!c.stdioLifecycle || c.stdioLifecycle === "auto") && !c.aliasSlot,
           providerKey: c.id,
           providerDisplayName: c.name || c.id,
           aliasSlot: c.aliasSlot,
-          onDemand: Boolean(c.stdioLifecycle)
+          onDemand: Boolean(resolveStdioLifecycle(c))
         }))
       cache.aliases = buildProviderAliases([
         ...reserved,
@@ -627,11 +631,14 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
           providerKey,
           providerDisplayName,
           providerAlias: cache.aliases.get(providerKey)!,
+          ...(source.directOnDemand && { directOnDemand: true }),
+          ...(source.implicitConnector && { implicitConnector: true }),
           activePluginId: source.scope === "plugin-active" ? source.pluginId : undefined
         }
         const retained = this.providers.get(providerKey)
         if (retained) {
-          retained.descriptor = descriptor
+          if (retained.descriptor.providerAlias !== descriptor.providerAlias)
+            retained.descriptor = descriptor
           cache.providers.set(providerKey, retained)
           continue
         }
@@ -681,7 +688,8 @@ export function getGlobalMcpCapabilityService(): McpCapabilityService {
 /** Saved-script previews run outside a turn and have no active plugin scope. */
 export function getPreviewMcpCapabilityService(): McpCapabilityService {
   const base = getGlobalMcpCapabilityService()
-  const allowed = (tool: McpCapabilityTool) => !tool.onDemand || tool.scope !== "plugin-active"
+  const allowed = (tool: McpCapabilityTool) =>
+    !tool.onDemand || tool.directOnDemand || tool.scope !== "plugin-active"
   return {
     listTools: async () => (await base.listTools()).filter(allowed),
     getTool: async (id) => {
@@ -693,7 +701,10 @@ export function getPreviewMcpCapabilityService(): McpCapabilityService {
       if (!tool) {
         const provider = base
           .deferredProviders?.()
-          .find((p) => !p.activePluginId && matchesProviderToolId(p.providerAlias, id))
+          .find(
+            (p) =>
+              (!p.activePluginId || p.directOnDemand) && matchesProviderToolId(p.providerAlias, id)
+          )
         if (provider && base.discoverProvider) {
           await base.discoverProvider(provider.providerKey, signal)
           tool = await base.getTool(id)

@@ -9,6 +9,7 @@ import type {
 } from "./capability-types"
 
 export interface McpCapabilitySeed {
+  directOnDemand?: boolean
   onDemand?: boolean
   capabilityId: string
   providerKey: string
@@ -131,7 +132,7 @@ export function buildProviderAliases(seeds: ProviderName[]): Map<string, string>
   // mcp__method can mean either a scoped short name or a non-Latin
   // provider's canonical ID. Only keep it if cold discovery is unambiguous.
   const listed = providers.filter((p) => !p.unlisted)
-  const qualify = listed.length > 1 && listed.some((p) => p.onDemand)
+  const qualify = providers.length > 1 && providers.some((p) => p.onDemand)
   // A legacy service may have been offline when the old IDs were assigned.
   // If there is no observed slot at opt-in, a collision among unslotted
   // providers cannot be resolved by sorting: that could retarget saved calls.
@@ -215,6 +216,7 @@ export function buildCapabilityAliases(
 
       resolved.set(seed.capabilityId, {
         ...(seed.onDemand && { onDemand: true }),
+        ...(seed.directOnDemand && { directOnDemand: true }),
         capabilityId: seed.capabilityId,
         toolId,
         canonicalToolId: toolId,
@@ -256,6 +258,24 @@ export function buildAliasMaps(tools: McpCapabilityTool[]): McpCapabilityAliasMa
   }
 
   return maps
+}
+
+export function primaryMcpToolId(providerAlias: string, toolName: string): string {
+  return toMcpToolId(providerAlias, toSnakeCase(toolName, "tool"))
+}
+
+export function isMcpToolBlocked(
+  tool: Pick<McpCapabilityTool, "toolName" | "toolId" | "capabilityId" | "canonicalToolId">,
+  blocked?: ReadonlySet<string>
+): boolean {
+  if (!blocked?.size) return false
+  const short = primaryMcpToolId("", tool.toolName)
+  return (
+    blocked.has(tool.toolId) ||
+    blocked.has(tool.capabilityId) ||
+    blocked.has(short) ||
+    blocked.has(tool.canonicalToolId ?? tool.toolId)
+  )
 }
 
 export function buildScopedToolAliases(

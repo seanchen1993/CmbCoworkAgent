@@ -52,7 +52,7 @@ type RuntimePolicy = Pick<
   additionalTools?: NamedTool[]
 }
 
-function createDesignToolHarness() {
+function createDesignToolHarness(directMcpTools: NamedTool[] = []) {
   // Exercise the production catalog and inheritance policy without starting a model or loading Electron.
   function section(startMarker: string, endMarker: string) {
     const start = runtimeSource.indexOf(startMarker)
@@ -66,7 +66,7 @@ function createDesignToolHarness() {
     section("  const finalTools =", "  const hasNamedTool ="),
     section("  const workerTools =", "  const coordinatorSubagents:"),
     "const subagentDefaultTools = workerTools, tools = finalTools",
-    section("  const taskDefaultTools =", "  const availableSubagents =")
+    section("  const taskDefaultTools =", "  const registrySubagents =")
   ].join("\n")
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -78,6 +78,7 @@ function createDesignToolHarness() {
     "blockedToolNamesForAccess",
     "filterCoordinatorWorkerFinalTools",
     "filterTaskSubagentTools",
+    "directMcpTools",
     `return (options) => {
       const extraTools = [], mcpTools = [], memoryTools = [], toolSearchTools = []
       const sideConversationSignal = undefined
@@ -91,7 +92,8 @@ function createDesignToolHarness() {
     DESIGN_CAPABILITY_TOOL_NAMES,
     blockedToolNamesForAccess,
     filterCoordinatorWorkerFinalTools,
-    filterTaskSubagentTools
+    filterTaskSubagentTools,
+    directMcpTools
   ) as (options: RuntimePolicy) => {
     finalTools: NamedTool[]
     taskDefaultTools: NamedTool[]
@@ -99,6 +101,18 @@ function createDesignToolHarness() {
   }
   return { build, createTools }
 }
+
+it("keeps role-bound MCP tools out of the inherited task catalog", () => {
+  const direct = { name: "mcp_server_files" }
+  const shared = { name: "fixture_tool" }
+  const { build } = createDesignToolHarness([direct])
+  const parent = build({ additionalTools: [shared] })
+  expect(parent.finalTools).toEqual([direct, shared])
+  expect(parent.taskDefaultTools).toEqual([shared])
+  const restricted = build({ additionalTools: [shared], allowedToolNames: [shared.name] })
+  expect(restricted.finalTools).toEqual([shared])
+  expect(restricted.taskDefaultTools).toEqual([shared])
+})
 
 describe("design capability runtime policy", () => {
   it("inherits all seven design tools when the host grant has no additional tool restrictions", () => {

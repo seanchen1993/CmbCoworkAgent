@@ -1,3 +1,8 @@
+import { createWorkerMcpTools } from "./worker-tools"
+import {
+  blockedToolNamesForAccess,
+  registryAgentBlockedTools
+} from "../agent/coordinator-worker-access"
 import { createCodeExecTool } from "../agent/tools/code-exec-tool"
 import { CodeExecBridge } from "../code-exec/bridge"
 import { CodeExecEngine } from "../code-exec/engine"
@@ -8,7 +13,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { withMcpRun, hasMcpRun, holdMcpRun } from "./run-activity"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { setTimeout as delay } from "node:timers/promises"
-import { createScopedMcpCapabilityService, pinCheckpointer } from "../agent/runtime"
+import {
+  createAgentToolGuardMiddleware,
+  createScopedMcpCapabilityService,
+  pinCheckpointer,
+  wrapRuntimeToolErrors
+} from "../agent/runtime"
+import { HookHaltError } from "../hooks/halt"
+import { FailureFuseHaltError } from "../agent/failure-fuse"
 import { createToolSearchTools } from "../agent/tools/tool-search-tool"
 import { createHookScope } from "../hooks/scope"
 import { createBotMcpScope } from "../bots/mcp-scope"
@@ -19,7 +31,7 @@ import {
   closeGlobalMcpCapabilityService
 } from "./capability-service"
 import type { McpConnectorConfig, PluginMcpServerConfig } from "../types"
-import type { StdioLifecycle } from "./connector-kind"
+import type { StdioLifecycleSetting } from "./connector-kind"
 import { parseMcpImportConfig } from "./config-import"
 
 const settings = vi.hoisted(() => ({
@@ -70,13 +82,25 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   })
   if(method === "tools/call") {
     if(params.arguments.crash) process.exit(3)
+    if(process.env.FAIL) {
+      console.log(JSON.stringify({jsonrpc:"2.0",id,error:{code:-32000,message:"ECONNRESET"}}))
+      return
+    }
+    if(params.arguments.mixed) {
+      reply({content:[{type:"text",text:"summary"}],structuredContent:{rows:[2,3],other:"hidden"}})
+      return
+    }
+    if(params.arguments.media) {
+      reply({content:[{type:"text",text:"preview"},{type:"image",data:"aW1hZ2U=",mimeType:"image/png"}]})
+      return
+    }
     const text = process.env.LABEL+":"+process.pid+":"+ ++calls
     setTimeout(() => reply({content:[{type:"text",text}]}),params.arguments.delay||0)
   }
 })
 `
 
-function add(id: string, policy: StdioLifecycle | undefined, name = id) {
+function add(id: string, policy: StdioLifecycleSetting | undefined, name = id) {
   const source: McpConnectorConfig = {
     id,
     name,
@@ -150,9 +174,11 @@ describe("stdio lifecycle", () => {
 
   it.each([
     ["idle-5m", 5],
-    ["idle-10m", 10]
+    ["idle-10m", 10],
+    [undefined, 10]
   ] as const)("retains metadata and reopens after %s", async (policy, mins) => {
-    add("test", policy)
+    const source = add("test", policy)
+    if (!policy) source.stdioReconnectSafe = true
     const service = scope()
     await service.listTools()
     const start = vi.spyOn(StdioClientTransport.prototype, "start")
@@ -183,9 +209,332 @@ describe("stdio lifecycle", () => {
     }
   })
 
-  it("keeps legacy eager/lazy connectors available and preserves their IDs", async () => {
-    add("old", undefined, "Test")
+  it("upgrades missing policies without starting processes for chat, then resolves one exact ID", async () => {
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    const browser = add("browser", undefined, "Chrome DevTools")
+    delete browser.kind
+    add("other", undefined).lazyLoad = true
+    settings.plugin = {
+      command: process.execPath,
+      args: ["-e", server],
+      stdioLifecycle: "on-demand"
+    }
+    const service = scope()
+    const [search, inspect, invoke] = (await createToolSearchTools(
+      service,
+      { workspacePath: "." },
+      { savedToolsEnabled: false }
+    )) as { invoke(input: unknown): Promise<string> }[]
+    expect(await service.listTools()).toEqual([])
+    const generic = await search.invoke({ query: "ordinary file analysis" })
+    expect(generic).toContain("provider:chromeDevTools")
+    expect(generic).not.toContain("indexer")
+    expect(await service.getTool("mcp__indexer__first")).toBeNull()
+    expect(start).not.toHaveBeenCalled()
+    const id = "mcp__chromeDevTools__first"
+    expect(await search.invoke({ query: id })).toContain(id)
+    expect(await inspect.invoke({ tool_ids: [id] })).toContain(id)
+    const result = await invoke.invoke({ tool_id: id, tool_args: {} })
+    expect(result).toContain("browser:")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const before = await service.invoke(id, {})
+    vi.advanceTimersByTime(60 * 60_000)
+    expect((await scope().invoke(id, {})).text.split(":")[1]).toBe(before.text.split(":")[1])
+    expect(start).toHaveBeenCalledTimes(1)
+    const hooks = createHookScope({ disabled: false })
+    hooks.activatePlugin("files")
+    expect(
+      await scope(getGlobalMcpCapabilityService(), hooks).getTool("mcp__indexer__first")
+    ).toBeTruthy()
+    expect(start).toHaveBeenCalledTimes(2)
+    expect(await service.getTool("mcp__indexer__first")).toBeNull()
+  })
+
+  it("keeps direct-only access in constrained and registry workers without opening a script route", async () => {
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    const source = add("direct", undefined)
+    add("other", undefined)
     add("lazy", undefined).lazyLoad = true
+    add("explicit", "on-demand")
+    settings.plugin = { command: process.execPath, args: ["-e", server] }
+    const service = scope()
+    await service.listTools()
+    const denied = "mcp__direct__first"
+    const allowed = "mcp__direct__second"
+    expect(createWorkerMcpTools(service, new Set())).toEqual([])
+    expect(createWorkerMcpTools(service, new Set(), ["read_file"])).toEqual([])
+    expect(start).not.toHaveBeenCalled()
+    for (const blocked of [
+      blockedToolNamesForAccess({ workload: "read_only" }),
+      blockedToolNamesForAccess({ workload: "verify" }),
+      blockedToolNamesForAccess({ ownedFiles: ["f"] }),
+      registryAgentBlockedTools([], "none"),
+      registryAgentBlockedTools([], "read_only")
+    ]) {
+      blocked.add(denied)
+      const workers = createWorkerMcpTools(service, blocked)
+      expect(workers).toHaveLength(2)
+      const direct = workers.find((t) => t.name.startsWith("mcp_server_direct_"))!
+      for (const id of [denied, "mcp__other__first", "saved_script", "connector:direct:second"]) {
+        await expect(direct.invoke({ tool_id: id })).rejects.toThrow()
+      }
+      const list = await direct.invoke({})
+      expect(list).toContain(allowed)
+      expect(list).not.toContain(denied)
+      expect(await direct.invoke({ tool_id: allowed, tool_args: {} })).toContain("direct:")
+    }
+    const [exact] = createWorkerMcpTools(service, new Set(), [allowed])
+    expect(exact.name).toBe(allowed)
+    expect(await exact.invoke({})).toContain("direct:")
+    const blocked = registryAgentBlockedTools(["mcp__first", "connector:direct:second"], "none")
+    const direct = createWorkerMcpTools(service, blocked)[0]
+    expect(await direct.invoke({})).toBe("[]")
+    await expect(direct.invoke({ tool_id: allowed })).rejects.toThrow()
+    expect(start).toHaveBeenCalledTimes(1)
+    add("unrelated", undefined)
+    await getGlobalMcpCapabilityService().invalidate("mcp:create")
+    expect(await exact.invoke({})).toContain("direct:")
+    expect(start).toHaveBeenCalledTimes(1)
+    settings.sources.pop()
+    source.lazyLoad = true
+    await getGlobalMcpCapabilityService().invalidate("mcp:update")
+    await expect(exact.invoke({})).rejects.toThrow()
+    await service.listTools()
+    expect(createWorkerMcpTools(service, blocked)).toHaveLength(1)
+    expect(start).toHaveBeenCalledTimes(1)
+  })
+
+  it("never exposes Bot browser or lazy-only reader methods to restricted workers", async () => {
+    add("browser", undefined, "Chrome DevTools")
+    add("fetch", undefined, "Web Fetch")
+    const base = getGlobalMcpCapabilityService()
+    const denied = registryAgentBlockedTools([], "none")
+    const communication = scope(createBotMcpScope(base, "communication"))
+    await communication.listTools()
+    expect(createWorkerMcpTools(communication, denied)).toEqual([])
+    const execution = scope(createBotMcpScope(base, "execution"))
+    await execution.listTools()
+    const workers = createWorkerMcpTools(execution, denied)
+    expect(workers).toHaveLength(1)
+    expect(await workers[0].invoke({})).toBe("[]")
+    await expect(workers[0].invoke({ tool_id: "mcp__webFetch__first" })).rejects.toThrow()
+  })
+
+  it("rejects a legacy short ID that could belong to a now unavailable provider", async () => {
+    add("disabled", undefined, "English").enabled = false
+    add("local", undefined, "文档")
+    const service = scope()
+    expect(await service.getTool("mcp__first")).toBeNull()
+    expect((await service.invoke("mcp___local__first", {})).text).toContain("local:")
+  })
+
+  it("keeps native image blocks alongside text through the default deferred route", async () => {
+    add("screen", undefined)
+    const service = scope()
+    const [, , invoke] = (await createToolSearchTools(
+      service,
+      { workspacePath: "." },
+      { savedToolsEnabled: false }
+    )) as { invoke(input: unknown): Promise<unknown> }[]
+    const result = await invoke.invoke({
+      type: "tool_call",
+      id: "call",
+      name: "invoke_deferred_tool",
+      args: { tool_id: "mcp__screen__first", tool_args: { media: true } }
+    })
+    expect(result).toMatchObject({
+      content: [
+        { type: "text", text: "preview" },
+        { type: "image", source_type: "base64", mime_type: "image/png", data: "aW1hZ2U=" }
+      ]
+    })
+  })
+
+  it("applies a registry agent's own denials through the shared bridge without affecting siblings", async () => {
+    const id = "mcp__direct__first"
+    add("direct", undefined)
+    const service = scope()
+    const guard = createAgentToolGuardMiddleware([id], "full")
+    const guarded = guard.wrapToolCall as unknown as (
+      request: unknown,
+      next: () => Promise<unknown>
+    ) => Promise<unknown>
+    const request = { toolCall: { name: "invoke_deferred_tool", id: "t", args: { tool_id: id } } }
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    await expect(guarded(request, () => service.invoke(id, {}))).rejects.toThrow("unavailable")
+    expect(start).not.toHaveBeenCalled()
+    const first = await service.invoke(id, {})
+    await Promise.all([
+      expect(guarded(request, () => service.invoke(first.capabilityId, {}))).rejects.toThrow(
+        "unavailable"
+      ),
+      expect(service.invoke(id, {})).resolves.toMatchObject({ capabilityId: first.capabilityId })
+    ])
+    expect((await service.listTools()).length).toBe(2)
+  })
+
+  it("retains the original summary and fallback notice with structured data unless projected", async () => {
+    add("backup", undefined)
+    settings.plugin = {
+      command: process.execPath,
+      args: ["-e", server],
+      env: { FAIL: "1" },
+      scope: "plugin-installed",
+      fallback: { enabled: true, safeToRetry: true, to: "global" }
+    }
+    const bridge = (await createToolSearchTools(
+      scope(),
+      { workspacePath: "." },
+      { savedToolsEnabled: false }
+    )) as { name: string; invoke(input: unknown): Promise<string> }[]
+    wrapRuntimeToolErrors(bridge)
+    const input = { tool_id: "mcp__indexer__first", tool_args: { mixed: true } }
+    const raw = JSON.parse(await bridge[2].invoke(input))
+    expect(raw.data).toEqual({ rows: [2, 3], other: "hidden" })
+    expect(raw.text).toContain("summary")
+    expect(raw.text).toContain("[MCP fallback]")
+    expect(raw.text).toContain("mcp__backup__first")
+    const projected = JSON.parse(await bridge[2].invoke({ ...input, required_fields: ["rows"] }))
+    expect(projected.data).toEqual({ rows: [2, 3] })
+    expect(projected).not.toHaveProperty("text")
+  })
+
+  it.each(["single", "unsafe", "multiple", "blocked", "explicit"])(
+    "handles %s cold global fallback without broad startup",
+    async (mode) => {
+      const start = vi.spyOn(StdioClientTransport.prototype, "start")
+      add("backup", mode === "explicit" ? "on-demand" : undefined)
+      if (mode === "multiple") add("unrelated", undefined)
+      settings.plugin = {
+        command: process.execPath,
+        args: ["-e", server],
+        env: { FAIL: "1" },
+        scope: "plugin-installed",
+        fallback: { enabled: true, safeToRetry: mode !== "unsafe", to: "global" }
+      }
+      const service = createScopedMcpCapabilityService(
+        getGlobalMcpCapabilityService(),
+        createHookScope({ disabled: true }),
+        () => [],
+        undefined,
+        undefined,
+        {
+          workspacePath: ".",
+          threadId: "t",
+          blockedTools: new Set(mode === "blocked" ? ["mcp__backup__first"] : [])
+        }
+      )
+      await service.listTools()
+      expect(start).not.toHaveBeenCalled()
+      const result = service.invoke("mcp__indexer__first", {})
+      if (mode === "single") {
+        expect((await result).fallbackCapabilityId).toBe("connector:backup:first")
+      } else {
+        await expect(result).rejects.toThrow("ECONNRESET")
+      }
+      expect(start).toHaveBeenCalledTimes(mode === "single" ? 2 : 1)
+    }
+  )
+
+  it.each([undefined, "plugin-active"] as const)(
+    "keeps MCP-only plugin discovery, activation and previews for %s",
+    async (pluginScope) => {
+      const start = vi.spyOn(StdioClientTransport.prototype, "start")
+      settings.plugin = {
+        command: process.execPath,
+        args: ["-e", server],
+        env: { LABEL: "plugin" },
+        scope: pluginScope
+      }
+      const hooks = createHookScope({ disabled: false })
+      const service = scope(getGlobalMcpCapabilityService(), hooks)
+      const bridge = (await createToolSearchTools(
+        service,
+        { workspacePath: "." },
+        { savedToolsEnabled: false }
+      )) as { name: string; invoke(input: unknown): Promise<string> }[]
+      wrapRuntimeToolErrors(bridge)
+      const [search, inspect, invoke] = bridge
+      const id = "mcp__indexer__first"
+      const workers = () =>
+        createWorkerMcpTools(
+          service,
+          registryAgentBlockedTools([], "none"),
+          undefined,
+          hooks.activePluginIds
+        )
+      expect(await search.invoke({ query: "ordinary" })).toContain("provider:indexer")
+      expect(workers()).toEqual([])
+      expect(start).not.toHaveBeenCalled()
+      expect(await search.invoke({ query: "provider:indexer" })).toContain(id)
+      expect(await inspect.invoke({ tool_ids: [id] })).toContain(id)
+      expect(hooks.activePluginIds.size).toBe(0)
+      expect(workers()).toEqual([])
+      expect(await invoke.invoke({ tool_id: id, tool_args: {} })).toContain("plugin:")
+      expect(hooks.activePluginIds.has("files")).toBe(true)
+      const [direct] = workers()
+      expect(await direct.invoke({ tool_id: id })).toContain("plugin:")
+      hooks.pruneActivations({
+        keepPluginId: () => false,
+        keepSkillName: () => false,
+        keepSkillPath: () => false
+      })
+      await expect(direct.invoke({ tool_id: id })).rejects.toThrow("unavailable")
+      expect(start).toHaveBeenCalledTimes(1)
+      await closeGlobalMcpCapabilityService()
+      expect((await getPreviewMcpCapabilityService().invoke(id, {})).text).toContain("plugin:")
+      expect(start).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it("propagates hook and failure fuse halts through both runtime wrapper layers", async () => {
+    add("direct", undefined)
+    const service = scope()
+    const bridge = (await createToolSearchTools(
+      service,
+      { workspacePath: "." },
+      { savedToolsEnabled: false }
+    )) as { name: string; invoke(input: unknown): Promise<unknown> }[]
+    wrapRuntimeToolErrors(bridge)
+    const toolId = "mcp__direct__first"
+    for (const error of [
+      new HookHaltError({
+        hookEvent: "PreToolUse",
+        result: {
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          blocked: true,
+          continue: false,
+          stopReason: "stop"
+        },
+        fallbackReason: "stop"
+      }),
+      new FailureFuseHaltError({
+        action: "halt",
+        fingerprint: "test",
+        count: 3,
+        threshold: 3,
+        reason: "stop",
+        toolName: toolId,
+        lastError: "boom"
+      })
+    ]) {
+      vi.spyOn(service, "invoke").mockRejectedValueOnce(error)
+      await expect(
+        bridge[2].invoke({
+          type: "tool_call",
+          name: "invoke_deferred_tool",
+          id: "t",
+          args: { tool_id: toolId, tool_args: {} }
+        })
+      ).rejects.toBe(error)
+    }
+  })
+
+  it("keeps legacy eager/lazy connectors available and preserves their IDs", async () => {
+    add("old", "auto", "Test")
+    add("lazy", "auto").lazyLoad = true
     add("z", "on-demand", "Test")
     const service = scope()
     const before = await service.listTools()
@@ -420,11 +769,11 @@ describe("stdio lifecycle", () => {
   it.each(["disabled", "empty"])(
     "does not give a historical %s provider a slot for an unrelated policy",
     async (state) => {
-      const hidden = add("a", undefined, "Cloud Files")
+      const hidden = add("a", "auto", "Cloud Files")
       if (state === "disabled") hidden.enabled = false
       else hidden.env!.EMPTY = "1"
-      add("b", undefined, "cloud-files")
-      add("c", undefined, "CloudFiles")
+      add("b", "auto", "cloud-files")
+      add("c", "auto", "CloudFiles")
       const global = getGlobalMcpCapabilityService()
       const service = scope(global)
       const preview = getPreviewMcpCapabilityService()
@@ -445,11 +794,11 @@ describe("stdio lifecycle", () => {
   it.each(["disabled", "empty"])(
     "keeps live slots when the %s legacy service itself opts in",
     async (state) => {
-      const a = add("a", undefined, "Cloud Files")
+      const a = add("a", "auto", "Cloud Files")
       if (state === "disabled") a.enabled = false
       else a.env!.EMPTY = "1"
-      add("b", undefined, "cloud-files")
-      add("c", undefined, "CloudFiles")
+      add("b", "auto", "cloud-files")
+      add("c", "auto", "CloudFiles")
       const service = scope()
       const id = "mcp__cloudFiles_2__first"
       expect((await service.invoke(id, {})).text).toMatch(/^c:/)
@@ -468,8 +817,8 @@ describe("stdio lifecycle", () => {
 
   it("rejects ambiguous historical IDs if no live catalog existed at opt-in", async () => {
     add("a", "on-demand", "Cloud Files").env!.EMPTY = "1"
-    add("b", undefined, "cloud-files")
-    add("c", undefined, "CloudFiles")
+    add("b", "auto", "cloud-files")
+    add("c", "auto", "CloudFiles")
     expect(getObservedMcpSlot("a")).toBeUndefined()
     const service = scope()
     for (const caller of [service, getPreviewMcpCapabilityService()]) {
@@ -484,8 +833,8 @@ describe("stdio lifecycle", () => {
   it.each(["disabled", "empty"])(
     "accounts for an %s legacy sibling before resolving a cold ID",
     async (state) => {
-      const a = add("a", undefined, "Cloud Files")
-      const b = add("b", undefined, "cloud-files")
+      const a = add("a", "auto", "Cloud Files")
+      const b = add("b", "auto", "cloud-files")
       b.env!.EMPTY = "1"
       const id = "mcp__cloudFiles__first"
       expect((await getPreviewMcpCapabilityService().invoke(id, {})).text).toMatch(/^a:/)
@@ -530,7 +879,7 @@ describe("stdio lifecycle", () => {
   })
 
   it("keeps a legacy canonical ID when a colliding cold provider sorts first", async () => {
-    add("z", undefined, "Test")
+    add("z", "auto", "Test")
     const global = getGlobalMcpCapabilityService()
     const service = scope(global)
     const id = "mcp__test__first"
@@ -647,8 +996,8 @@ describe("stdio lifecycle", () => {
   })
 
   it.each(["duplicate", "single non-Latin"])("preserves qualified IDs for %s", async (mode) => {
-    const first = add("a", undefined, mode === "duplicate" ? "Chrome DevTools" : "文档")
-    if (mode === "duplicate") add("b", undefined, "chrome-dev-tools").lazyLoad = true
+    const first = add("a", "auto", mode === "duplicate" ? "Chrome DevTools" : "文档")
+    if (mode === "duplicate") add("b", "auto", "chrome-dev-tools").lazyLoad = true
     const global = getGlobalMcpCapabilityService()
     const service = scope(global)
     const old = await global.listTools()
@@ -667,9 +1016,9 @@ describe("stdio lifecycle", () => {
   it.each(["中文", "Cloud", "three"])(
     "does not retarget scoped short calls after switching %s",
     async (mode) => {
-      const a = add("a", undefined, "English")
-      const b = add("b", undefined, mode)
-      if (mode === "three") add("c", undefined, "third")
+      const a = add("a", "auto", "English")
+      const b = add("b", "auto", mode)
+      if (mode === "three") add("c", "auto", "third")
       const global = getGlobalMcpCapabilityService()
       const service = scope(global)
       const old = (await service.listTools()).find((t) => t.toolId === "mcp__first")!
@@ -743,7 +1092,7 @@ describe("stdio lifecycle", () => {
   })
 
   it("reserves an assigned connector ID through empty, disabled and restored manifests", async () => {
-    const connector = add("c", undefined, "Indexer")
+    const connector = add("c", "auto", "Indexer")
     connector.aliasSlot = 1
     settings.plugin = {
       command: process.execPath,
@@ -773,8 +1122,8 @@ describe("stdio lifecycle", () => {
   })
 
   it("does not interpret shared unqualified IDs as an observed numeric slot", async () => {
-    add("b", undefined, "文档")
-    add("c", undefined, "索引")
+    add("b", "auto", "文档")
+    add("c", "auto", "索引")
     await scope().listTools()
     expect(getObservedMcpSlot("b")).toBeNull()
     expect(getObservedMcpSlot("c")).toBeNull()
@@ -783,7 +1132,7 @@ describe("stdio lifecycle", () => {
   it("keeps disabled aliases reserved and avoids collisions with a literal Provider", async () => {
     const first = add("a", "on-demand", "文档")
     add("b", "on-demand", "索引")
-    add("c", undefined, "Provider")
+    add("c", "auto", "Provider")
     const global = getGlobalMcpCapabilityService()
     const service = scope(global)
     const literal = "mcp__provider__first"

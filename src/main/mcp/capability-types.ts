@@ -10,6 +10,10 @@ export interface McpFallbackPolicy {
 }
 
 export interface McpDeferredProvider {
+  /** Eligible for an explicitly authorized plugin fallback before migration. */
+  implicitConnector?: boolean
+  /** Implicit policy on a server previously exposed directly to workers. */
+  directOnDemand?: boolean
   providerKey: string
   providerDisplayName: string
   providerAlias: string
@@ -17,6 +21,7 @@ export interface McpDeferredProvider {
 }
 
 export interface McpCapabilityTool {
+  directOnDemand?: boolean
   onDemand?: boolean
   capabilityId: string
   toolId: string

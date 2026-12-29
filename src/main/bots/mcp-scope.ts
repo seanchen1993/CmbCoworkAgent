@@ -38,6 +38,7 @@ export function createBotMcpScope(
       return null
     if (!isWebPageReader(tool)) return tool
     if (role === "communication") return null
+    if (tool.directOnDemand) return { ...tool, directOnDemand: false }
     return tool.visibility === "lazy" ? tool : { ...tool, visibility: "lazy" }
   }
   const catalog = (tools: McpCapabilityTool[]) =>

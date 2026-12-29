@@ -1,4 +1,4 @@
-import { parseStdioLifecycle } from "./connector-kind"
+import { isManagedBrowserConnector, parseStdioLifecycle, sameStdioTarget } from "./connector-kind"
 import type {
   McpConnectorConfig,
   McpConnectorUpsert,
@@ -201,11 +201,15 @@ function normalizeConnector(
         name,
         kind: "stdio",
         stdioLifecycle: parseStdioLifecycle(entry.stdioLifecycle, name),
+        ...(entry.stdioReconnectSafe === true &&
+          !isManagedBrowserConnector(name) && {
+            stdioReconnectSafe: true
+          }),
         command,
         args,
         env: hasEnv ? env : undefined,
         enabled: autoEnable,
-        lazyLoad: typeof entry.lazyLoad === "boolean" ? entry.lazyLoad : false
+        lazyLoad: typeof entry.lazyLoad === "boolean" ? entry.lazyLoad : undefined
       }
     }
   }
@@ -276,7 +280,8 @@ function findExistingByName(
   name: string
 ): McpConnectorConfig | undefined {
   const key = nameKey(name)
-  return connectors.find((connector) => nameKey(connector.name) === key)
+  // Match the same existing ID that the update operation will replace.
+  return [...connectors].reverse().find((connector) => nameKey(connector.name) === key)
 }
 
 function makeUniqueName(baseName: string, reserved: Set<string>): string {
@@ -287,6 +292,17 @@ function makeUniqueName(baseName: string, reserved: Set<string>): string {
     if (!reserved.has(nameKey(candidate))) return candidate
   }
   return `${trimmedBase} ${Date.now()}`
+}
+
+function retainedPolicy(connector: McpConnectorUpsert, existing?: McpConnectorConfig) {
+  if (
+    existing?.stdioLifecycle &&
+    !connector.stdioLifecycle &&
+    sameStdioTarget(connector, existing)
+  ) {
+    return existing.stdioLifecycle
+  }
+  return undefined
 }
 
 export function previewMcpImportConfig(
@@ -312,6 +328,8 @@ export function previewMcpImportConfig(
       hasEnv: item.hasEnv,
       enabled: item.connector.enabled ?? true,
       stdioLifecycle: item.connector.stdioLifecycle,
+      updateLifecycle: !duplicate ? retainedPolicy(item.connector, existing) : undefined,
+      stdioReconnectSafe: item.connector.stdioReconnectSafe,
       lazyLoad: item.connector.lazyLoad ?? false,
       conflict: existing ? "existing" : duplicate ? "duplicate" : undefined,
       existingId: existing?.id
@@ -353,7 +371,15 @@ export function buildMcpImportOperations(params: {
         operations.push({
           action: "update",
           originalName: item.connector.name,
-          connector: { ...item.connector, id: existing.id }
+          connector: {
+            ...item.connector,
+            id: existing.id,
+            lazyLoad:
+              item.connector.lazyLoad ??
+              (sameStdioTarget(item.connector, existing) ? existing.lazyLoad : false),
+            stdioLifecycle:
+              item.connector.stdioLifecycle ?? retainedPolicy(item.connector, existing)
+          }
         })
         updatedExistingIds.add(existing.id)
         reserved.add(key)

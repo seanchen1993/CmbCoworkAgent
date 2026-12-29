@@ -70,7 +70,11 @@ import {
 import { app } from "electron"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
 import { mcpProviderAliasBase, nextProviderAliasSlot } from "./mcp/aliasing"
-import { parseStdioLifecycle, resolveMcpConnectorKind } from "./mcp/connector-kind"
+import {
+  isManagedBrowserConnector,
+  parseStdioLifecycle,
+  resolveMcpConnectorKind
+} from "./mcp/connector-kind"
 import type {
   PluginHookMetadata,
   PluginMetadata,
@@ -2999,6 +3003,9 @@ function normalizeMcpConnector(value: unknown): import("./types").McpConnectorCo
 
   if (kind === "stdio" && hasCommand) {
     connector.stdioLifecycle = parseStdioLifecycle(entry.stdioLifecycle, connector.name)
+    if (entry.stdioReconnectSafe === true && !isManagedBrowserConnector(connector.name)) {
+      connector.stdioReconnectSafe = true
+    }
     connector.command = String(entry.command).trim()
     connector.args =
       Array.isArray(entry.args) && entry.args.every((arg): arg is string => typeof arg === "string")
@@ -3062,13 +3069,20 @@ export function upsertMcpConnector(
     next.advanced = config.advanced
   } else {
     next.stdioLifecycle = parseStdioLifecycle(config.stdioLifecycle, next.name)
+    if (config.stdioReconnectSafe === true && !isManagedBrowserConnector(next.name)) {
+      next.stdioReconnectSafe = true
+    }
     next.command = config.command?.trim()
     next.args = config.args ?? []
     next.env = config.env
   }
   // A disabled or empty legacy connector had no position in the old
   // catalog. Append it on opt-in instead of inserting it ahead of live IDs.
-  const optingIn = next.stdioLifecycle && !existing?.stdioLifecycle && !existing?.aliasSlot
+  const optingIn =
+    next.stdioLifecycle &&
+    next.stdioLifecycle !== "auto" &&
+    (!existing?.stdioLifecycle || existing.stdioLifecycle === "auto") &&
+    !existing?.aliasSlot
   const unlisted = optingIn && (!existing?.enabled || observedSlot === null)
   if (
     existing &&
@@ -3854,6 +3868,7 @@ export function parseMcpJsonFile(filePath: string): Record<string, PluginMcpServ
         validated.command = entry.command
         const policy = parseStdioLifecycle(entry.stdioLifecycle)
         if (policy) validated.stdioLifecycle = policy
+        if (entry.stdioReconnectSafe === true) validated.stdioReconnectSafe = true
       }
       if (
         Array.isArray(entry.args) &&

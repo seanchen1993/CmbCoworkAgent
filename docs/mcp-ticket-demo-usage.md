@@ -1,6 +1,6 @@
 # 工单列表 MCP 裁剪测试示例
 
-这个示例用于验证“懒加载 MCP + 大结果裁剪”是否真的生效。
+这个示例用于验证按需启动的 MCP 能否裁剪大结果。
 
 ## 1. 示例文件
 
@@ -53,10 +53,10 @@ OK: demo MCP is ready for app testing.
 启动命令：node
 命令参数：
 <你的仓库目录>\examples\mcp-ticket-demo-server.mjs
-懒加载：勾选
+服务启动与释放：保留默认的按需启动
 ```
 
-保存后点击“测试连接”，预期看到：
+如果选择自动启动，请另行开启懒加载。保存后点击“测试连接”，确认列表中出现以下工具。
 
 ```text
 ticket_list
@@ -71,9 +71,10 @@ ticket_detail
 
 预期工具调用过程：
 
-1. Agent 先调用 `inspect_tool(caller="invoke_deferred_tool")` 查看 `ticket_list` 的 schema。
-2. Agent 再调用 `invoke_deferred_tool` 执行 `ticket_list`。
-3. `invoke_deferred_tool` 参数里应出现类似：
+1. 首次查询时，Agent 通过 `search_tool` 描述中的服务查询找到工单工具。
+2. Agent 调用 `inspect_tool(caller="invoke_deferred_tool")` 查看 `ticket_list` 的 schema。
+3. Agent 再调用 `invoke_deferred_tool` 执行 `ticket_list`。
+4. `invoke_deferred_tool` 参数里应出现类似：
 
 ```json
 {

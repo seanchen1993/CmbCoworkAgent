@@ -4,7 +4,11 @@ import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import type { McpConnectorConfig } from "@/types"
-import { resolveMcpConnectorKind, stdioLifecycleLabels } from "../../../../main/mcp/connector-kind"
+import {
+  resolveMcpConnectorKind,
+  stdioLifecycleLabel,
+  resolveStdioLifecycle
+} from "../../../../main/mcp/connector-kind"
 
 function getConnectorSummary(connector: McpConnectorConfig): string {
   if (resolveMcpConnectorKind(connector) === "stdio") {
@@ -23,9 +27,9 @@ function ProjectionGuide(props: { lazyLoad?: boolean; compact?: boolean }): Reac
   const statusLabel =
     typeof lazyLoad === "boolean"
       ? lazyLoad
-        ? "懒加载已开启"
+        ? "已支持按需裁剪"
         : "开启懒加载后可用"
-      : "配合懒加载使用"
+      : "配合按需启动或懒加载使用"
 
   return (
     <div
@@ -71,7 +75,7 @@ function ProjectionGuide(props: { lazyLoad?: boolean; compact?: boolean }): Reac
           <span className="font-mono text-foreground/70">Local stdio command</span>：启动命令填{" "}
           <span className="font-mono text-foreground/70">node</span>，命令参数填当前 checkout 下的{" "}
           <span className="font-mono text-foreground/70">{PROJECTION_DEMO_MCP_PATH}</span>
-          ，并勾选懒加载。完整步骤见{" "}
+          ，保留默认的按需启动即可。选用自动启动时，请开启懒加载。完整步骤见{" "}
           <span className="font-mono text-foreground/70">{PROJECTION_DEMO_DOC_PATH}</span>。
         </p>
       </div>
@@ -222,6 +226,8 @@ export function MCPConnectorDetail(props: {
     )
   }
 
+  const onDemand = Boolean(resolveStdioLifecycle(connector))
+  const lifecycleLabel = stdioLifecycleLabel(connector)
   return (
     <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
       <div className="p-4 border-b border-border flex items-start justify-between gap-3">
@@ -319,18 +325,15 @@ export function MCPConnectorDetail(props: {
       <div className="px-4 py-3 border-b border-border">
         <div className="flex items-center justify-between">
           <div className="space-y-0.5">
-            <p className="text-sm font-medium">
-              {connector.stdioLifecycle ? "服务启动与释放" : "懒加载"}
-            </p>
+            <p className="text-sm font-medium">{lifecycleLabel ? "服务启动与释放" : "懒加载"}</p>
             <p className="text-xs text-muted-foreground">
-              {connector.stdioLifecycle
-                ? stdioLifecycleLabels[connector.stdioLifecycle]
-                : connector.lazyLoad
+              {lifecycleLabel ??
+                (connector.lazyLoad
                   ? "工具通过 search_tool 搜索后按需加载"
-                  : "所有工具直接加载到上下文中"}
+                  : "所有工具直接加载到上下文中")}
             </p>
           </div>
-          {!connector.stdioLifecycle && (
+          {!onDemand && (
             <Button
               variant={connector.lazyLoad ? "default" : "outline"}
               size="sm"
@@ -338,14 +341,14 @@ export function MCPConnectorDetail(props: {
               onClick={() => onToggleLazyLoad(connector.id, !connector.lazyLoad)}
             >
               <Database className="size-3" />
-              {connector.lazyLoad ? "已开启" : "已关闭"}
+              {connector.lazyLoad ? "懒加载已开启" : "懒加载已关闭"}
             </Button>
           )}
         </div>
       </div>
 
       <div className="px-4 py-3 border-b border-border">
-        <ProjectionGuide lazyLoad={!!connector.stdioLifecycle || connector.lazyLoad} compact />
+        <ProjectionGuide lazyLoad={onDemand || connector.lazyLoad} compact />
       </div>
 
       <div className="px-4 py-3 border-b border-border">
