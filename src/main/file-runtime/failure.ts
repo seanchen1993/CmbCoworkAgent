@@ -7,7 +7,7 @@ const stages = {
   launcher: "文件沙箱程序缺失或校验失败，请完整解压或重新安装",
   start: "无法启动文件沙箱，请检查系统执行策略和 .NET Framework",
   linuxStart: "内置 Linux 沙箱启动失败，请检查安装包完整性及临时目录执行权限",
-  linuxNamespace: "系统不允许创建 Linux 隔离环境，请检查用户命名空间及系统安全策略",
+  linuxNamespace: "系统不允许创建 Linux 隔离环境，请检查用户命名空间和 AppArmor 等系统安全策略",
   linuxMount: "Linux 沙箱挂载失败，请检查系统挂载策略和临时空间",
   linuxLibrary: "Linux 沙箱依赖加载失败，请检查安装包及系统运行库兼容性",
   linuxIsolation: "Linux 沙箱初始化失败，请检查系统资源限制及 seccomp 支持",
@@ -26,7 +26,8 @@ const stages = {
 export function linuxStartupFailure(stderr: string, code: number | null, spawnError?: string) {
   if (spawnError) return new RuntimeFailure("linuxStart", spawnError)
   if (code === 70) return new RuntimeFailure("linuxIsolation")
-  if (/namespace|[ug]id[ _]map|setgroups|userns/i.test(stderr)) return new RuntimeFailure("linuxNamespace")
+  if (/namespace|[ug]id[ _]map|setgroups|userns|loopback:|capset failed/i.test(stderr))
+    return new RuntimeFailure("linuxNamespace")
   if (/mount|bind source|pivot_root|newroot|old root|make \/ slave/i.test(stderr)) return new RuntimeFailure("linuxMount")
   if (/shared librar|GLIBC_|libcap\.so|libseccomp\.so/i.test(stderr))
     return new RuntimeFailure("linuxLibrary")

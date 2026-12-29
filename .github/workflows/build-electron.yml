@@ -587,10 +587,20 @@ jobs:
         run: npm run bundle:file-runtime
 
       - name: Verify isolated Python and on-demand libraries
+        if: runner.os != 'Linux'
         env:
           CMB_TEST_FILE_SANDBOX: "1"
           CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
         run: node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
+      - name: Verify isolated Python and on-demand libraries (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: |
+          bash scripts/test-linux-file-sandbox.sh resources/file-runtime/stage/file-sandbox \
+            node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
 
       - name: Build
         run: npm run build
@@ -694,7 +704,8 @@ jobs:
             test "$(printf '%s\n2.28\n' "${max#GLIBC_}" | sort -V | tail -n1)" = "2.28"
           done
           export CHAT_ATTACHMENT_PACKAGED_EXECUTABLE="$app/cmbdevclaw"
-          xvfb-run -a node tests/support/file-program-flow.mjs --yolo --xlsx --http --twice
+          bash scripts/test-linux-file-sandbox.sh "$sandbox" \
+            xvfb-run -a node tests/support/file-program-flow.mjs --yolo --xlsx --http --twice
 
       - name: Package (Other platforms)
         if: matrix.platform != 'linux'

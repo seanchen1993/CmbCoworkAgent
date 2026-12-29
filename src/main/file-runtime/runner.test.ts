@@ -32,6 +32,8 @@ const signal = new AbortController().signal
 
 it.each([
   ["bwrap: Creating new namespace failed", 1, "命名空间"],
+  ["bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted", 1, "AppArmor"],
+  ["bwrap: capset failed: Operation not permitted", 1, "命名空间"],
   ["bwrap: setting up uid map", 1, "命名空间"],
   ["bwrap: setting up gid map", 1, "命名空间"],
   ["bwrap: error writing to setgroups", 1, "命名空间"],

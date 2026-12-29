@@ -6,6 +6,8 @@ macOS arm64 的依赖按 macOS 12 选择。为兼容该系统，pypdfium2 单独
 
 Linux x64 的 wheel 选择上限为 manylinux 2.28。DEB 和免安装版都内置 bubblewrap 0.13.1、libcap 2.78 和 libseccomp 2.6.2。系统需要 glibc 2.28 及以上、libstdc++6、zlib1g、可执行的临时目录和可用的非特权用户命名空间。运行时沿用附件按需读取开关 `CMB_ATTACHMENT_ON_DEMAND=1`。
 
+部分系统还会通过 AppArmor 限制内置程序创建隔离环境。客户端尊重系统策略，遇到限制会停止本轮文件执行。GitHub 托管的 Linux 测试机先用内置程序探测，必要时仅为测试私有目录中的沙箱启动器临时配置用户命名空间，测试退出时卸载。客户端不安装该规则。
+
 `linux-x64.zip` 只在 Linux 制备时解包。归档中的 `notices` 目录按组件包含 conda-forge Linux x86_64 包地址、SHA-256、选取的文件名、许可、构建配方及对应源码。升级时按各组件的 `ORIGIN.txt` 核对输入，将实际二进制文件按记录的目标名存放，保留 bwrap 的相对库搜索路径。更新来源和许可后重新打包，在 `scripts/file-sandbox-linux.cjs` 更新整个归档的 SHA-256。运行库签名覆盖所有文件。执行前校验独立副本，仅赋予启动器和解释器执行权限。系统沙箱版本不参与选择。
 
 ## Windows 文件沙箱
