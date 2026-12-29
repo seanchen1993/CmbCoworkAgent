@@ -210,6 +210,7 @@ import { notifyIfBackground, stripThink } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
 import { trackEvent } from "../services/event-reporter"
+import { STREAM_HEALTH_EVENT } from "../../shared/stream-health-metrics"
 import { clearAdoptionContext } from "../services/adoption-tracker"
 import { hasPendingUserInputForThread } from "../services/user-input"
 import {
@@ -9824,7 +9825,12 @@ export function registerAgentHandlers(
                 checks.log = new StreamHealthLog(
                   { threadId, runId: runToken },
                   reviewMode(checks.decision, "streamReview"),
-                  turnStartedAt
+                  turnStartedAt,
+                  (counts) =>
+                    trackEvent(STREAM_HEALTH_EVENT, "agent", {
+                      traceId: runtimeTraceContext.traceId,
+                      ...counts
+                    })
                 )
                 turnState.repetition = new RepetitionTurn(channels, checks)
               }

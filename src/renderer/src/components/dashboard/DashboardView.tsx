@@ -4633,7 +4633,14 @@ function DashboardContent({
                     organizations={selectedOrgLv1List}
                     refreshKey={botRefreshKey}
                   />
-                  <AdvancedFeaturesPanel data={advancedFeatures} loading={loading} />
+                  <AdvancedFeaturesPanel
+                    key={JSON.stringify([range, selectedOrgLv1List, selectedGroups])}
+                    data={advancedFeatures}
+                    loading={loading}
+                    range={range}
+                    organizations={selectedOrgLv1List}
+                    selectedGroups={selectedGroups}
+                  />
                 </div>
               </section>
 

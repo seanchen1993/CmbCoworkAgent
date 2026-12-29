@@ -131,6 +131,14 @@ import {
   type DashboardThreadSkill
 } from "../../shared/dashboard-thread-skills"
 import { fetchThreadSkillUsage } from "./dashboard-thread-skills"
+import {
+  STREAM_HEALTH_COUNT_KEYS,
+  STREAM_HEALTH_EVENT,
+  type StreamHealthCounts,
+  type StreamHealthCursor,
+  type StreamHealthMetric,
+  type StreamHealthPage
+} from "../../shared/stream-health-metrics"
 /**
  * Dashboard IPC Handlers
  *
@@ -6858,6 +6866,7 @@ interface AdvFeatureItem {
   label: string
   count: number
   tone: AdvFeatureTone
+  metric?: StreamHealthMetric
 }
 
 interface AdvFeatureCard {
@@ -6867,6 +6876,7 @@ interface AdvFeatureCard {
   valueLabel: string
   hint: string
   items: AdvFeatureItem[]
+  metric?: StreamHealthMetric
 }
 
 interface AdvancedFeaturesResult {
@@ -6875,6 +6885,7 @@ interface AdvancedFeaturesResult {
 }
 
 interface AdvFeatureMetrics {
+  streamHealth: StreamHealthCounts
   hbActionable: number
   hbSilent: number
   hbError: number
@@ -6918,6 +6929,7 @@ function assembleAdvancedFeatureCards(
   const imInbound = m.imCompleted + m.imCancelled + m.imError
   const imOutbound = m.imReplied + m.imPushed + m.imCards
   const progTotal = m.codeExec + m.savedTool
+  const health = m.streamHealth
 
   return {
     source,
@@ -7023,6 +7035,50 @@ function assembleAdvancedFeatureCards(
           { label: "调用次数", count: m.inAppBrowserCalls, tone: "neutral" },
           { label: "用户数", count: m.inAppBrowserUsers, tone: "neutral" }
         ]
+      },
+      {
+        key: "repetition",
+        label: "死循环检测",
+        metric: "repetitionHits",
+        value: health.repetitionHits,
+        valueLabel: "检测命中",
+        hint: "",
+        items: [
+          {
+            label: "自动重试",
+            metric: "repetitionRetries",
+            count: health.repetitionRetries,
+            tone: "warn"
+          }
+        ]
+      },
+      {
+        key: "garbled",
+        label: "乱码检测",
+        metric: "garbledHits",
+        value: health.garbledHits,
+        valueLabel: "检测命中",
+        hint: "",
+        items: [
+          {
+            label: "自动重试",
+            metric: "garbledRetries",
+            count: health.garbledRetries,
+            tone: "warn"
+          }
+        ]
+      },
+      {
+        key: "streamReview",
+        label: "决策模型复核",
+        metric: "modelReviews",
+        value: health.modelAllows + health.modelAborts,
+        valueLabel: "复核次数",
+        hint: "",
+        items: [
+          { label: "通过", metric: "modelAllows", count: health.modelAllows, tone: "good" },
+          { label: "拒绝", metric: "modelAborts", count: health.modelAborts, tone: "bad" }
+        ]
       }
     ]
   }
@@ -7033,9 +7089,13 @@ async function fetchAdvancedFeatures(
   _granularity: Granularity,
   opts?: OrgFilterOptions
 ): Promise<AdvancedFeaturesResult> {
-  requireDashboardAccess()
+  const access = requireDashboardAccess()
   const orgFilterClause = buildDashboardOrgFilter(opts)
   const orgFilter = orgFilterClause ? [orgFilterClause] : []
+  const streamHealthFilters: Record<string, unknown>[] = [
+    { term: { eventName: STREAM_HEALTH_EVENT } }
+  ]
+  appendOptionalFilter(streamHealthFilters, buildTraceAccessFilter(access))
 
   const eventBody = {
     size: 0,
@@ -7043,6 +7103,12 @@ async function fetchAdvancedFeatures(
       bool: { filter: [timeRangeFilter("eventTime", range), ...orgFilter] }
     },
     aggs: {
+      stream_health: {
+        filter: { bool: { filter: streamHealthFilters } },
+        aggs: Object.fromEntries(
+          STREAM_HEALTH_COUNT_KEYS.map((key) => [key, { sum: { field: `properties.${key}` } }])
+        )
+      },
       heartbeat: {
         filter: { term: { eventName: "heartbeat.run.completed" } },
         aggs: { by_outcome: { terms: { field: "properties.outcome", size: 10 } } }
@@ -7151,6 +7217,154 @@ async function fetchAdvancedFeatures(
   )
 }
 
+const STREAM_HEALTH_PAGE_SIZE = 20
+const MOCK_STREAM_HEALTH_COUNTS: StreamHealthCounts[] = [
+  {
+    repetitionHits: 3,
+    garbledHits: 0,
+    repetitionRetries: 2,
+    garbledRetries: 0,
+    modelAllows: 1,
+    modelAborts: 2
+  },
+  {
+    repetitionHits: 0,
+    garbledHits: 2,
+    repetitionRetries: 0,
+    garbledRetries: 1,
+    modelAllows: 1,
+    modelAborts: 1
+  },
+  {
+    repetitionHits: 1,
+    garbledHits: 1,
+    repetitionRetries: 0,
+    garbledRetries: 0,
+    modelAllows: 2,
+    modelAborts: 0
+  }
+]
+
+function makeMockStreamHealthTrace(range: TimeRange, index: number): DashboardTraceDetail {
+  return makeMockDashboardTraceDetail(makeMockAgentTrace("流式异常检测", range, index), index)
+}
+
+async function fetchStreamHealthPage(
+  metric: StreamHealthMetric,
+  range: TimeRange,
+  scope?: DashboardOrgScope,
+  cursor?: StreamHealthCursor
+): Promise<StreamHealthPage> {
+  const access = requireDashboardAccess()
+  const keys =
+    metric === "modelReviews"
+      ? (["modelAllows", "modelAborts"] as const)
+      : STREAM_HEALTH_COUNT_KEYS.filter((key) => key === metric)
+  if (keys.length === 0) throw new Error("无效的统计指标")
+  if (
+    cursor &&
+    (!Array.isArray(cursor) ||
+      cursor.length !== 2 ||
+      !Number.isFinite(cursor[0]) ||
+      typeof cursor[1] !== "string")
+  ) {
+    throw new Error("无效的分页位置")
+  }
+
+  if (import.meta.env.DEV) {
+    const rows = MOCK_STREAM_HEALTH_COUNTS.flatMap((counts, index) => {
+      const count = keys.reduce((total, key) => total + counts[key], 0)
+      if (!count) return []
+      const trace = makeMockStreamHealthTrace(range, index)
+      return [
+        { traceId: trace.traceId, eventTime: trace.startedAt, userName: trace.userName ?? "", count }
+      ]
+    })
+    return { rows }
+  }
+
+  const filters: Record<string, unknown>[] = [
+    { term: { eventName: STREAM_HEALTH_EVENT } },
+    timeRangeFilter("eventTime", range),
+    {
+      bool: {
+        should: keys.map((key) => ({ range: { [`properties.${key}`]: { gt: 0 } } })),
+        minimum_should_match: 1
+      }
+    }
+  ]
+  appendOptionalFilter(filters, buildDashboardOrgFilter(scope))
+  appendOptionalFilter(filters, buildTraceAccessFilter(access))
+  const raw = (await esQuery(
+    getEsIndex("event"),
+    {
+      size: STREAM_HEALTH_PAGE_SIZE + 1,
+      track_total_hits: false,
+      query: { bool: { filter: filters } },
+      sort: [{ eventTime: "desc" }, { eventId: "desc" }],
+      _source: [
+        "eventTime",
+        "userName",
+        "properties.traceId",
+        ...keys.map((key) => `properties.${key}`)
+      ],
+      ...(cursor ? { search_after: cursor } : {})
+    },
+    { outputByteLimit: DASHBOARD_HOME_QUERY_OUTPUT_BYTE_LIMIT }
+  )) as EsSearchResponse
+  const hits = raw.hits?.hits ?? []
+  const last = hits[STREAM_HEALTH_PAGE_SIZE - 1]?.sort
+  const nextCursor: StreamHealthCursor | undefined =
+    hits.length > STREAM_HEALTH_PAGE_SIZE &&
+    typeof last?.[0] === "number" &&
+    typeof last[1] === "string"
+      ? [last[0], last[1]]
+      : undefined
+  return {
+    rows: hits.slice(0, STREAM_HEALTH_PAGE_SIZE).map((hit) => {
+      const source = asRecord(hit._source)
+      const properties = asRecord(source.properties)
+      return {
+        traceId: asString(properties.traceId),
+        eventTime: asString(source.eventTime),
+        userName: asString(source.userName),
+        count: keys.reduce((total, key) => total + asNumber(properties[key]), 0)
+      }
+    }),
+    nextCursor
+  }
+}
+
+async function fetchStreamHealthTrace(
+  traceId: string,
+  range: TimeRange,
+  scope?: DashboardOrgScope
+): Promise<DashboardTraceDetail[]> {
+  const access = requireDashboardAccess()
+  if (typeof traceId !== "string" || !traceId || traceId.length > 256) return []
+  if (import.meta.env.DEV) {
+    return MOCK_STREAM_HEALTH_COUNTS.map((_, index) => makeMockStreamHealthTrace(range, index)).filter(
+      (trace) => trace.traceId === traceId
+    )
+  }
+  const filters: Record<string, unknown>[] = [
+    {
+      bool: {
+        should: [{ term: { traceId } }, { term: { "traceId.keyword": traceId } }],
+        minimum_should_match: 1
+      }
+    }
+  ]
+  appendOptionalFilter(filters, buildDashboardOrgFilter(scope))
+  appendOptionalFilter(filters, buildTraceAccessFilter(access))
+  const raw = (await esQuery(getEsIndex("trace"), {
+    size: 1,
+    query: { bool: { filter: filters } },
+    _source: dashboardTraceSourceIncludes()
+  })) as EsSearchResponse
+  return (raw.hits?.hits ?? []).map((hit) => normalizeTraceDetail(hit))
+}
+
 function makeMockAdvancedFeatures(range: TimeRange): AdvancedFeaturesResult {
   const days = Math.max(
     1,
@@ -7161,6 +7375,20 @@ function makeMockAdvancedFeatures(range: TimeRange): AdvancedFeaturesResult {
   const k = (perDay: number): number => Math.round(perDay * days)
 
   const metrics: AdvFeatureMetrics = {
+    streamHealth: MOCK_STREAM_HEALTH_COUNTS.reduce(
+      (counts, entry) => {
+        for (const key of STREAM_HEALTH_COUNT_KEYS) counts[key] += entry[key]
+        return counts
+      },
+      {
+        repetitionHits: 0,
+        garbledHits: 0,
+        repetitionRetries: 0,
+        garbledRetries: 0,
+        modelAllows: 0,
+        modelAborts: 0
+      }
+    ),
     hbActionable: k(6),
     hbSilent: k(30),
     hbError: k(1),
@@ -18674,6 +18902,38 @@ export function registerDashboardHandlers(
         return { success: true, data: await fetchAdvancedFeatures(range, granularity, opts) }
       } catch (e) {
         logDashboardRequestError("advancedFeatures", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:streamHealthPage",
+    async (
+      _,
+      metric: StreamHealthMetric,
+      range: TimeRange,
+      scope?: DashboardOrgScope,
+      cursor?: StreamHealthCursor
+    ) => {
+      try {
+        return { success: true, data: await fetchStreamHealthPage(metric, range, scope, cursor) }
+      } catch (e) {
+        logDashboardRequestError("streamHealthPage", e)
+        return { success: false, error: e instanceof Error ? e.message : String(e) }
+      }
+    }
+  )
+
+  registerLatestDashboardHandler(
+    _ipcMain,
+    "dashboard:streamHealthTrace",
+    async (_, traceId: string, range: TimeRange, scope?: DashboardOrgScope) => {
+      try {
+        return { success: true, data: await fetchStreamHealthTrace(traceId, range, scope) }
+      } catch (e) {
+        logDashboardRequestError("streamHealthTrace", e)
         return { success: false, error: e instanceof Error ? e.message : String(e) }
       }
     }
