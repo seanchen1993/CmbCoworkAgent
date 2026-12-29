@@ -865,6 +865,7 @@ export function createLocalBotRunPort(
       let reviewOwned = false
       let reviewInputVersion = 0
       let interactionWaits = 0
+      let singleToolWait = false
       let shouldYield: (() => boolean) | undefined
       let yielded = false
       let reminded = false
@@ -919,6 +920,7 @@ export function createLocalBotRunPort(
       return {
         approvalRequestIds,
         hasPendingWorkCommit,
+        canHoldImWait: () => singleToolWait && interactionWaits === 1,
         notificationTerminal: () => runtimeCancelled ? { outcome: "error", code: "cancelled" } : terminal,
         skipIntroductionQuestion(stillPending) {
           if (!isIntroduction || supplementalMessages.size || !stillPending()) return false
@@ -1315,7 +1317,9 @@ export function createLocalBotRunPort(
                   current.binding.version !== imBinding.binding.version
                 )
                   return false
-                if (task.mockSource) host.mockExecution(task)
+                if (task.mockSource) {
+                  try { host.mockExecution(task) } catch { return false }
+                }
                 return true
               }
             }
@@ -2543,6 +2547,9 @@ export function createLocalBotRunPort(
                 },
                 allowDeferredUserInputRenderer: true,
                 interactionWaitHooks: {
+                  ...(task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal ? {
+                    onBotWaitBatch: (single: boolean) => { singleToolWait = single }
+                  } : {}),
                   ...(groupMentionTools.length ? {
                     addressGroupQuestion: (threadId: string, requestId: string, refs: string[]) => {
                       signal.throwIfAborted()
@@ -2576,7 +2583,10 @@ export function createLocalBotRunPort(
                     if (event.kind === "approval" && event.threadId === task.threadId) approvalRequestIds.add(event.id)
                     waiting(true)
                   },
-                  onWaitEnd: (event) => {
+                  onWaitEnd: async (event) => {
+                    // Even a local approval must not release a tool against the previous grant.
+                    if (task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal)
+                      await host.waitForImWorkPermission(task.id, signal)
                     if (event.kind === "approval") approvalRequestIds.delete(event.id)
                     if (canQueueGroupInput)
                       host.closeGroupInteraction(task.id, event.id)

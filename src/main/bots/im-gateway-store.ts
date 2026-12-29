@@ -672,10 +672,37 @@ export class BotImGatewayStore {
   }
 
   pendingTasks(eventId: string): string[] {
+    return this.pendingEventTasks(eventId).map(task => task.id)
+  }
+
+  pendingEventTasks(eventId: string) {
     return this.rows(
-      "SELECT id FROM bot_tasks WHERE json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.eventId')=? AND state IN ('queued','running','waiting_user') AND NOT EXISTS(SELECT 1 FROM bot_im_local_execution l WHERE l.task_id=bot_tasks.id) ORDER BY created_at LIMIT 40",
+      `SELECT id,state,work_id FROM bot_tasks WHERE json_extract(mock_source_json,'$.transport')='im'
+       AND json_extract(mock_source_json,'$.eventId')=? AND state IN ('queued','running','waiting_user')
+       AND NOT EXISTS(SELECT 1 FROM bot_im_local_execution l WHERE l.task_id=bot_tasks.id) ORDER BY created_at`,
       [eventId]
-    ).map((row) => String(row.id))
+    ).map(row => ({ id: String(row.id), state: String(row.state), workId: row.work_id }))
+  }
+
+  /** A resumed IM wait owns only this exact physical task. Never reactivate its old ingress lease. */
+  authorizeWaitingWork(id: string, event: StoredBotImEvent): boolean {
+    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution SELECT t.id FROM bot_tasks t
+      JOIN bot_im_bindings b ON b.id=json_extract(t.mock_source_json,'$.bindingId') AND b.bot_id=t.bot_id
+      JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
+      WHERE t.id=? AND b.id=? AND b.online=1 AND b.revoked=0 AND b.grant_version=?
+        AND json_extract(t.mock_source_json,'$.grantVersion')=b.grant_version
+        AND json_extract(t.mock_source_json,'$.eventId')=? AND t.state IN ('queued','waiting_user')
+        AND w.detached=0 AND w.deleting=0 AND w.dispatch_stopped=0 AND w.state='active'
+        AND w.board_epoch=t.claimed_board_epoch`, [id, event.bindingId, event.payload.route.version, event.id])
+    return this.db.getRowsModified() > 0
+  }
+
+  pendingWaitingWork(id: string): boolean {
+    return !!this.rows("SELECT 1 FROM bot_tasks WHERE id=? AND state IN ('queued','running','waiting_user')", [id]).length
+  }
+
+  releaseWaitingWork(id: string): void {
+    this.db.run("DELETE FROM bot_im_local_execution WHERE task_id=?", [id])
   }
   settledTaskOutcome(eventId: string): "completed" | "failed" | "unknown" {
     const row = this.rows(

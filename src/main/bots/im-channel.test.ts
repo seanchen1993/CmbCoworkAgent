@@ -317,6 +317,218 @@ describe("IM permit concurrency", () => {
     return { wait, resume }
   }
 
+  async function waitingWork() {
+    let workId = "", taskId = "", followId = ""
+    const answers: string[] = []
+    const remote = new ImRemoteUserInputService({
+      getSettings: () => ({ enabled: true }) as never, getThread: () => null,
+      conversations: { getReplyMode: () => "text" } as never
+    })
+    cleanups.push(async () => remote.dispose())
+    const f = fixture(async (task, host, signal, waiting) => {
+      if (!task.workId) {
+        f.store.recordPreparedInput(task.id, task.message)
+        const source = { taskId: task.id, callId: "work", key: "work" }
+        if (!workId) {
+          workId = (await host.createWork({
+            botId: task.botId, operationId: "audit", title: "核对", goal: "核对"
+          }, source)).work.id
+        } else followId = host.sendWork(source, workId, "补充说明").id
+        return { state: "completed", result: "收到" }
+      }
+      if (task.origin.kind !== "work" || task.origin.dispatch !== "create") {
+        answers.push("follow")
+        return { state: "completed", result: "已补充" }
+      }
+      taskId = task.id
+      const threadId = task.threadId
+      claimLocalThreadRunLease({ threadId, owner: "bot", runId: task.id })
+      const release = botInteractionRoutes.register({
+        threadId, kind: "group", realm: "realm", principalId: "owner", conversationKey: group.conversationKey!,
+        prefix: "核对", workId, durableBindingId: task.mockSource!.bindingId,
+        isCurrent: () => !signal.aborted && host.groupReplyAllowed(task),
+        sendAppApprovalNotice: () => false,
+        sendQuestionText: async (id, text) => host.sendGroupInteraction(task.id, id, text)
+      })
+      try {
+        waiting(true)
+        const response = await requestUserInput({ threadId, requestId: task.id, allowDeferredRenderer: true,
+          questions: ["one", "two"].map(id => ({
+            id, header: "确认", question: "继续吗？", options: [{ label: "继续", description: "继续" }]
+          })), abortSignal: signal })
+        await host.waitForImWorkPermission(task.id, signal)
+        waiting(false)
+        host.mockExecution(task)
+        answers.push(...Object.keys(response.answers))
+        return { state: "completed", result: "已核对" }
+      } finally {
+        release()
+        releaseLocalThreadRunLease(threadId, "bot", task.id)
+      }
+    }, undefined, () => true, undefined, undefined, 2, undefined, undefined, {
+      pendingUserInput: task => getPendingUserInputForThread(task.threadId),
+      subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges, bindWorkUserInputResponse
+    })
+    const service = f.service as unknown as { pump(): Promise<void>; syncBindings(): Promise<void>; timer: ReturnType<typeof setInterval> }
+    clearInterval(service.timer)
+    Object.assign(f.client, { supportsWorkRestart: () => true })
+    Object.assign(f.steering, { canHoldImWait: () => true })
+    const group = await f.binding()
+    f.client.acquireBotPermit.mockResolvedValueOnce({ ...grant(), expiresAt: new Date(Date.now() + 50_000).toISOString() })
+    await f.service.receive(f.event(group, "original", "请核对"))
+    const question = () => workId ? f.store.getPendingWorkUserInput(workId) : undefined
+    await eventually(() => Boolean(question()?.imProgress))
+    const respond = (code: string) => remote.resolveAnswer({
+      principalId: "owner", botSenderId: "other", conversationKey: group.conversationKey!, argument: code + " 1"
+    })
+    const follow = async () => {
+      await f.service.receive(f.event(group, "follow", "请转交补充说明"))
+      await eventually(() => Boolean(followId))
+      return followId
+    }
+    return { ...f, group, workId, taskId, answers, serviceLoop: service, respond, question, follow }
+  }
+
+  it.each(["disconnect", "timeout"] as const)("preserves a group question and a queued Bot follow-up across %s", async loss => {
+    const f = await waitingWork()
+    const first = f.question()!
+    expect(await f.respond(first.imProgress!.code)).toContain("已记录第 1 题")
+    const second = f.question()!.imProgress!.code
+    const follow = await f.follow()
+    if (loss === "timeout")
+      f.client.renewBotPermit.mockResolvedValueOnce({ status: "denied", reasonCode: "DESKTOP_OFFLINE" })
+    await f.serviceLoop.pump()
+    await f.serviceLoop.pump()
+    expect(f.client.sendAcknowledgement.mock.calls.filter(([ack]) => ack.type === "waiting_desktop"))
+      .toEqual([[{ type: "waiting_desktop", eventId: "original", leaseId: "lease" }]])
+    if (loss === "disconnect") f.service.disconnected()
+    expect(f.store.getTask(f.taskId).state).toBe("waiting_user")
+    expect(f.store.getTask(follow).state).toBe("queued")
+    expect(f.question()?.requestId).toBe(first.requestId)
+    expect(() => f.host.mockExecution(f.store.getTask(f.taskId))).toThrow()
+    await f.serviceLoop.syncBindings()
+    expect(f.client.botBindingCommand.mock.calls.map(([command]) => command).filter(c => c.action === "resume_work"))
+      .toHaveLength(loss === "disconnect" ? 2 : 1)
+    f.service.disconnected()
+    await f.serviceLoop.syncBindings()
+    expect(f.question()?.imProgress?.code).toBe(second)
+    expect(await f.respond(second)).toContain("已从招乎提交回答")
+    await eventually(() => f.store.getTask(follow).state === "completed")
+    expect(await f.respond(second)).not.toContain("已从招乎提交回答")
+    expect(f.answers).toEqual(["one", "two", "follow"])
+    expect(f.errors).toEqual([])
+  })
+
+  it.each(["revoked", "superseded", "denied", "wrong-group", "legacy"] as const)("fences group wait on %s", async mode => {
+    const f = await waitingWork()
+    if (mode === "superseded") Object.assign(f.client, { isReconnectBlocked: () => true })
+    if (mode === "legacy") Object.assign(f.client, { supportsWorkRestart: () => false })
+    f.service.disconnected()
+    if (mode === "revoked") await f.service.leaseRevoked("original")
+    if (mode === "denied" || mode === "wrong-group") {
+      const command = f.client.botBindingCommand.getMockImplementation()!
+      f.client.botBindingCommand.mockImplementation(async (input, key) => {
+        if (input.action !== "resume_work") return command(input, key)
+        if (mode === "wrong-group") return { ...f.group, conversationKey: "another-room" }
+        throw new ImGatewayCommandError("denied", { reasonCode: "WORK_RESUME_DENIED" })
+      })
+    }
+    await f.serviceLoop.syncBindings()
+    await eventually(() => f.store.getTask(f.taskId).state !== "waiting_user")
+    if (mode === "legacy") {
+      expect(f.question()?.taskId).toBe(f.taskId)
+      expect(f.question()?.imProgress).toBeUndefined()
+      expect(f.answers).toEqual([])
+      f.host.boardAnswerQuestion(f.workId, f.taskId, {
+        requestId: f.question()!.requestId,
+        answers: {
+          one: { questionId: "one", type: "other", text: "继续" },
+          two: { questionId: "two", type: "other", text: "确认" }
+        }
+      })
+      await eventually(() => f.answers.length === 1)
+      expect(f.question()).toBeUndefined()
+      expect(f.calls.filter(t => t.origin.kind === "work" && t.origin.resumedUserInput)).toHaveLength(1)
+    } else {
+      expect(f.store.getTask(f.taskId).state).toBe("cancelled")
+      expect(f.answers).toEqual([])
+    }
+    expect(f.errors).toEqual([])
+  })
+
+  it("does not accept a stale grant during a second outage or run a cancelled question", async () => {
+    const f = await waitingWork()
+    const gate = pause()
+    const command = f.client.botBindingCommand.getMockImplementation()!
+    let renewing = false
+    f.client.botBindingCommand.mockImplementation(async (input, key) => {
+      if (input.action === "resume_work") { renewing = true; await gate.wait }
+      return command(input, key)
+    })
+    f.service.disconnected()
+    const restore = f.serviceLoop.syncBindings()
+    await eventually(() => renewing)
+    f.service.disconnected()
+    gate.resume()
+    await restore
+    expect(f.question()?.taskId).toBe(f.taskId)
+    expect(() => f.host.mockExecution(f.store.getTask(f.taskId))).toThrow()
+    f.host.cancel(f.taskId)
+    await eventually(() => f.store.getTask(f.taskId).state === "cancelled")
+    await f.serviceLoop.syncBindings()
+    expect(f.answers).toEqual([])
+    expect(f.errors).toEqual([])
+  })
+
+  it("does not send a wait acknowledgement while a sibling is executing", async () => {
+    const f = await waitingWork()
+    const original = f.store.getTask(f.taskId)
+    const tasks = f.host.imGateway.pendingEventTasks.bind(f.host.imGateway)
+    const read = vi.spyOn(f.host.imGateway, "pendingEventTasks")
+    read.mockImplementationOnce(id => [...tasks(id), { id: "sibling", state: "running", workId: original.workId }])
+    await f.serviceLoop.pump()
+    expect(f.client.sendAcknowledgement.mock.calls.some(([ack]) => ack.type === "waiting_desktop")).toBe(false)
+    read.mockRestore()
+    expect(f.errors).toEqual([])
+  })
+
+  it.each([true, false])("rechecks the event before releasing a pending local approval, allowed=%s", async allowed => {
+    const decision = pause(), actions: string[] = []
+    let current!: BotTask
+    const f = fixture(async (task, host, signal, waiting) => {
+      if (!task.workId) {
+        f.store.recordPreparedInput(task.id, task.message)
+        await host.createWork({ botId: task.botId, operationId: "new", title: "操作", goal: "核对" },
+          { taskId: task.id, key: "start", callId: "start" })
+        return { state: "completed", result: "已交办" }
+      }
+      current = task
+      waiting(true)
+      await decision.wait
+      await host.waitForImWorkPermission(task.id, signal)
+      host.mockExecution(task)
+      waiting(false)
+      actions.push("approved")
+      return { state: "completed", result: "完成" }
+    })
+    Object.assign(f.steering, { approvalRequestIds: new Set(["approval"]), canHoldImWait: () => true })
+    Object.assign(f.client, { supportsWorkRestart: () => true })
+    const group = await f.binding()
+    const service = f.service as unknown as { syncBindings(): Promise<void>; timer: ReturnType<typeof setInterval> }
+    clearInterval(service.timer)
+    await f.service.receive(f.event(group, "approval"))
+    await eventually(() => Boolean(current))
+    f.service.disconnected()
+    decision.resume()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(actions).toEqual([])
+    if (!allowed) await f.service.leaseRevoked("approval")
+    await service.syncBindings()
+    await eventually(() => f.store.getTask(current.id).state === (allowed ? "completed" : "cancelled"))
+    expect(actions).toEqual(allowed ? ["approved"] : [])
+    expect(f.errors).toEqual([])
+  })
+
   it("keeps an unrequested permit retryable across disconnect during group activation", async () => {
     const gate = pause()
     let activating = false

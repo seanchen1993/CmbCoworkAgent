@@ -311,6 +311,10 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     })
   }
 
+  isReconnectBlocked(): boolean {
+    return this.reconnectBlocked
+  }
+
   supportsWorkRestart(): boolean {
     return this.supportsBotChannel() && this.quitNotice
   }

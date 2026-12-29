@@ -1,4 +1,4 @@
-import { GROUP_MEMBER_FRESHNESS_MS } from "./im-gateway-store"
+import { GROUP_MEMBER_FRESHNESS_MS, type StoredBotImEvent } from "./im-gateway-store"
 import { botConnectorIds } from "./connector-policy"
 import { privateAppGroupTargets } from "../../shared/bots/message-mentions"
 import { IM_GROUP_MENTIONS_UNAVAILABLE, validMentionRefs } from "../../shared/bots/im-mentions"
@@ -170,6 +170,7 @@ export interface BotRunLease {
   /** Approval IDs produced by this physical run's existing wait hook. */
   approvalRequestIds?: ReadonlySet<string>
   hasPendingWorkCommit?(): boolean
+  canHoldImWait?(): boolean
   /** Reuse the active runtime's user-prompt pipeline; inbox remains queued until injection. */
   steer?(task: BotTask, beforeInject: () => boolean, stillAllowed?: () => boolean): Promise<boolean | { rejected: true }>
   /** Move past an obsolete group question without answering it or cancelling detached work. */
@@ -365,6 +366,8 @@ export class LocalBotHost {
       launchedCommands: Set<string>
       preparingSteers: Set<string>
       steeringReady: boolean
+      imWait?: { promise: Promise<void>; resume: () => void }
+      keepDesktopQuestion?: boolean
       browserHelp?: import("./browser").BotBrowserHelp
       workReviewCommitted?: true
       acceptedSubmissions?: Map<string, BotWorkAcceptance>
@@ -1653,6 +1656,8 @@ export class LocalBotHost {
   }
   private answerWorkInteraction(context: ReturnType<LocalBotHost["workInteraction"]>, response: UserInputResponse, groupId?: string) {
     const task = context?.task
+    if (task && this.active.get(task.id)?.imWait)
+      throw new BotError("CONFLICT", "问题已保留，请等招乎连接恢复后再提交回答。")
     const request = task && this.runtime.pendingUserInput?.(task)
     if (!task || !canAnswerWorkRequest(request, task, groupId) || request.requestId !== response.requestId ||
         !this.runtime.answerUserInput?.(response))
@@ -2458,8 +2463,9 @@ export class LocalBotHost {
     const work = this.store.boardSettlementWork(input.workId, route.binding.botId)
     if (work?.spaceId && !this.store.spaceImTargets(work.spaceId, work.botId).some(item => item.id === route.id))
       return "该问题所属的项目群连接已变化，请回到桌面任务看板处理。"
+    if (this.active.get(input.taskId)?.imWait) return "问题已保留，招乎连接恢复后请再提交回答。"
     if (this.active.has(input.taskId)) return "该问题已失效，请在桌面任务看板中继续处理。"
-    return "应用已重启，该卡片已失效，请在桌面任务看板中继续处理。"
+    return "原提问已失效，请在桌面任务看板中查看当前问题。"
   }
   registerImBinding(realm: string, principal: string, binding: BotImBinding) {
     this.requireRunning()
@@ -2483,6 +2489,60 @@ export class LocalBotHost {
     this.changed()
     this.wake()
   }
+  /** A lost transport may suspend the exact group question/approval and its queued follow-ups. */
+  pauseImWorkWait(id: string, event: StoredBotImEvent): boolean {
+    const task = this.store.getTask(id)
+    const source = task.mockSource
+    if (!task.workId || task.spaceId || task.injectedInto || source?.transport !== "im" || source.personal ||
+        event.payload.route.kind !== "group" || source.eventId !== event.id || source.bindingId !== event.bindingId ||
+        task.botId !== event.payload.route.botId || source.grantVersion !== event.payload.route.version ||
+        !(task.origin.kind === "work" || isImWorkReply(task))) return false
+    const run = this.active.get(id)
+    const question = this.store.getPendingWorkUserInput(task.workId)
+    if (task.state === "queued") {
+      return (isImWorkReply(task) || task.origin.kind === "work" && task.origin.dispatch === "follow_up") &&
+        question?.bindingId === event.bindingId
+    }
+    if (!run || run.controller.signal.aborted || task.state !== "waiting_user" ||
+        run.launchedCommands.size || run.steered.size || run.browserHelp) return false
+    if (run.imWait) return true
+    if (!run.lease.canHoldImWait?.()) return false
+    const matching = question?.taskId === id && question.bindingId === event.bindingId &&
+      question.requestId === this.runtime.pendingUserInput?.(task)?.requestId
+    if (!matching && !run.lease.approvalRequestIds?.size) return false
+    const { promise, resolve } = Promise.withResolvers<void>()
+    run.imWait = { promise, resume: resolve }
+    this.changed()
+    return true
+  }
+
+  async waitForImWorkPermission(taskId: string, signal: AbortSignal): Promise<void> {
+    let wait
+    while ((wait = this.active.get(taskId)?.imWait)) await waitForAbort(wait.promise, signal)
+    signal.throwIfAborted()
+  }
+
+  finishImWorkWait(id: string, event: StoredBotImEvent, decision: "resume" | "desktop" | "deny"): boolean {
+    const task = this.store.getTask(id)
+    const run = this.active.get(id)
+    if (task.state !== "queued" && !(run?.imWait && !run.controller.signal.aborted)) return false
+    if (decision === "resume" && this.imGateway.authorizeWaitingWork(id, event)) {
+      if (run?.imWait) {
+        const wait = run.imWait
+        run.imWait = undefined
+        wait.resume()
+      }
+      this.changed()
+      this.wake()
+      return true
+    }
+    if (decision === "desktop" && run?.imWait && task.workId &&
+        this.store.getPendingWorkUserInput(task.workId)?.taskId === id)
+      run.keepDesktopQuestion = true
+    this.cancel(id)
+    return false
+  }
+
   finishImWorkRestart(taskId: string, binding: string, version: number, granted: boolean): void {
     this.requireRunning()
     if (granted) {
@@ -3549,6 +3609,7 @@ export class LocalBotHost {
         bindingId: route?.durableBindingId ?? nativeBindingId,
         payload: question })) {
         this.runtime.bindWorkUserInputResponse?.(question.requestId, response => {
+          if (this.active.get(asking.task.id)?.imWait) return false
           const accepted = this.store.resolveLiveWorkUserInput(response)
           if (accepted) this.changed()
           return accepted
@@ -3566,7 +3627,7 @@ export class LocalBotHost {
           blocked: { kind, requestId: question?.requestId,
             reason: question ? question.questions[0]?.question.slice(0, 500) || "等待你的回答" : browser!.instruction, sinceAt: now }
         })
-    } else if (work.boardStatus !== "in_progress")
+    } else if (work.boardStatus !== "in_progress" && !this.active.get(task.id)?.keepDesktopQuestion)
       this.store.transitionBoardStatusWithCas(workId, work.boardEpoch, work.boardStatus, "in_progress")
   }
   changeWorkControl(input: BotWorkControlInput): BotWorkItem {
@@ -5690,8 +5751,10 @@ export class LocalBotHost {
         await nextTurn
         nextTurn = this.settlementYield()
       }
-      const parked = this.stopping && controller.signal.aborted && task.workId &&
-        this.store.requeueRestartableWork(task.id)
+      const parked = controller.signal.aborted && task.workId && (
+        (this.stopping && this.store.requeueRestartableWork(task.id)) ||
+        (this.active.get(task.id)?.keepDesktopQuestion && this.store.parkDesktopQuestion(task.workId, task.id))
+      )
       if (controller.signal.aborted) {
         deferredCheckpoint = undefined
         state = this.stopping ? "interrupted" : "cancelled"

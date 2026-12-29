@@ -48,6 +48,7 @@ export type BotImGatewayClient = Pick<
       | "supportsGroupMentions"
       | "searchGroupMembers"
       | "supportsWorkRestart"
+      | "isReconnectBlocked"
       | "supportsBotFiles"
       | "supportsParallelBotFiles"
       | "supportsBotFileReceipts"
@@ -70,6 +71,10 @@ const MAX_RENEWALS = 4
 export class BotImChannelService {
   private timer?: ReturnType<typeof setInterval>
   private readonly renewing = new Set<string>()
+  private readonly waitingAcks = new Map<string, string>()
+  // Keep ownership of the exact task, not the entire thread. A subsequent disconnect
+  // must fence a recovered task again, including a follow-up which started meanwhile.
+  private readonly workWaits = new Map<string, { event: StoredBotImEvent; authorized: boolean }>()
   private readonly acknowledging = new Map<string, Promise<void>>()
   private readonly admitting = new Set<string>()
   private readonly controls = new Set<string>()
@@ -1254,21 +1259,23 @@ export class BotImChannelService {
       throw error
     }
   }
-  private cancel(event: StoredBotImEvent): void {
+  private cancel(event: StoredBotImEvent, transient = false): void {
     const host = this.getHost()
     if (!host.imGateway.settle(event, "unknown", undefined, 0)) return
     this.admitting.delete(event.id)
     this.controls.delete(event.id)
-    for (let batch = 0; batch < 16; batch++) {
-      const tasks = host.imGateway.pendingTasks(event.id)
-      for (const task of tasks) {
-        try {
-          host.cancel(task)
-        } catch (error) {
-          this.reportError(error)
+    this.waitingAcks.delete(event.id)
+    for (const id of host.imGateway.pendingTasks(event.id)) {
+      try {
+        if (transient && host.pauseImWorkWait(id, event)) {
+          this.workWaits.set(id, { event, authorized: false })
+          this.groupsToSync.add(event.payload.route.botId)
+          continue
         }
+      } catch (error) {
+        this.reportError(error)
       }
-      if (tasks.length < 40) break
+      try { host.cancel(id) } catch (error) { this.reportError(error) }
     }
   }
   private ackTerminal(event: StoredBotImEvent): Promise<void> {
@@ -1308,6 +1315,7 @@ export class BotImChannelService {
     }
     const event = this.getHost().imGateway.event(id)
     if (!event) return pending
+    this.fenceWorkWaits(false, id)
     this.cancel(event)
     return true
   }
@@ -1326,7 +1334,7 @@ export class BotImChannelService {
   private expirePermits(): void {
     if (this.stopped || !this.client.supportsBotChannel()) return
     // Independent from slow network requests: an expired grant must stop local execution on time.
-    for (const event of this.getHost().imGateway.active(undefined, Date.now())) this.cancel(event)
+    for (const event of this.getHost().imGateway.active(undefined, Date.now())) this.cancel(event, true)
   }
   private async syncBindings(): Promise<void> {
     const now = Date.now(),
@@ -1348,21 +1356,15 @@ export class BotImChannelService {
       for (const id of botIds) this.groupsToSync.delete(id)
       if (periodic) this.nextSync = now + 30000
       this.nextGroupSync = now + 5000
-      await this.sync(botIds)
       const principal = this.identity(), epoch = this.epoch, host = this.getHost()
+      await this.sync(botIds)
+      if (!this.currentSession(epoch, principal)) return
+      await this.restoreWorkWaits(epoch, principal)
+      if (!this.currentSession(epoch, principal)) return
       for (const row of host.imGateway.pendingWorkRestarts(this.realm, principal)) {
-        let granted = false
-        if (this.client.supportsWorkRestart?.()) {
-          try {
-            const binding = await this.client.botBindingCommand({ action: "resume_work", bindingId: row.bindingId,
-              expectedVersion: row.version, eventId: row.eventId })
-            granted = !("items" in binding) && binding.state === "active" && binding.id === row.bindingId && binding.version === row.version
-          } catch (error) {
-            if (!["WORK_RESUME_DENIED", "BINDING_NOT_FOUND"].includes((error as { reasonCode?: string })?.reasonCode ?? "")) throw error
-          }
-        }
-        if (this.stopped || this.epoch !== epoch || this.identity() !== principal) return
-        host.finishImWorkRestart(row.taskId, row.localBinding, row.version, granted)
+        const granted = await this.resumeGrant(row.localBinding, row.eventId, row.version, principal)
+        if (!this.currentSession(epoch, principal)) return
+        host.finishImWorkRestart(row.taskId, row.localBinding, row.version, granted === "resume")
       }
     } catch (error) {
       this.reportError(error)
@@ -1370,6 +1372,76 @@ export class BotImChannelService {
       this.syncing = false
     }
   }
+  private fenceWorkWaits(transient: boolean, eventId?: string): void {
+    const host = this.getHost()
+    for (const [id, entry] of this.workWaits) {
+      if (eventId && entry.event.id !== eventId) continue
+      if (entry.authorized) host.imGateway.releaseWaitingWork(id)
+      if (!host.imGateway.pendingWaitingWork(id)) {
+        this.workWaits.delete(id)
+      } else if (transient && host.pauseImWorkWait(id, entry.event)) {
+        entry.authorized = false
+      } else {
+        this.workWaits.delete(id)
+        host.cancel(id)
+      }
+    }
+  }
+
+  /** A resume receipt is bound to the original principal, event, Bot, conversation and grant version. */
+  private async resumeGrant(localId: string, eventId: string, version: number, principal: string): Promise<"resume" | "desktop" | "deny"> {
+    const route = this.getHost().imGateway.binding(localId)
+    if (!route || route.realm !== this.realm || route.principal !== principal ||
+        route.binding.state !== "active" || route.binding.version !== version) return "deny"
+    if (!this.client.supportsWorkRestart?.()) return "desktop"
+    const original = route.binding
+    try {
+      const grant = await this.client.botBindingCommand({ action: "resume_work", bindingId: original.id,
+        expectedVersion: version, eventId })
+      return !("items" in grant) && grant.state === "active" && grant.id === original.id &&
+        grant.version === version && grant.kind === original.kind && grant.botId === original.botId &&
+        grant.conversationKey === original.conversationKey ? "resume" : "deny"
+    } catch (error) {
+      if (["WORK_RESUME_DENIED", "BINDING_NOT_FOUND", "BINDING_REVOKED"].includes(
+        (error as { reasonCode?: string })?.reasonCode ?? "")) return "deny"
+      throw error
+    }
+  }
+
+  private async restoreWorkWaits(epoch: number, principal: string): Promise<void> {
+    const host = this.getHost()
+    // One request per original event, even when the parent opened multiple tasks.
+    const groups = new Map<StoredBotImEvent, string[]>()
+    for (const [id, entry] of this.workWaits) {
+      if (entry.authorized) continue
+      if (!host.imGateway.pendingWaitingWork(id)) {
+        this.workWaits.delete(id)
+        continue
+      }
+      const tasks = groups.get(entry.event) ?? []
+      tasks.push(id)
+      groups.set(entry.event, tasks)
+    }
+    await Promise.all(Array.from(groups, async ([event, tasks]) => {
+      const { route, event: wire } = event.payload
+      try {
+        const decision = wire.principalId === principal
+          ? await this.resumeGrant(event.bindingId, wire.eventId, route.version, principal) : "deny"
+        if (!this.currentSession(epoch, principal)) return
+        for (const id of tasks) {
+          const entry = this.workWaits.get(id)
+          if (entry?.event !== event || entry.authorized) continue
+          if (host.finishImWorkWait(id, event, decision)) entry.authorized = true
+          else this.workWaits.delete(id)
+        }
+      } catch (error) {
+        if (!this.currentSession(epoch, principal)) return
+        this.reportError(error)
+        this.groupsToSync.add(route.botId)
+      }
+    }))
+  }
+
   private async renew(event: StoredBotImEvent, epoch: number, principal: string): Promise<void> {
     const gateway = this.getHost().imGateway
     try {
@@ -1381,13 +1453,15 @@ export class BotImChannelService {
       const expiry = Date.parse(permit.expiresAt ?? ""), now = Date.now()
       if (permit.status !== "granted" || permit.leaseId !== event.leaseId || event.expiresAt <= now ||
           !Number.isFinite(expiry) || expiry <= now || !gateway.authorized(event, true)) {
-        this.cancel(event)
+        const recoverable = permit.reasonCode === "DESKTOP_OFFLINE" || permit.reasonCode === "LEASE_EXPIRED" ||
+          (permit.status === "granted" && permit.leaseId === event.leaseId && event.expiresAt <= now)
+        this.cancel(event, recoverable)
         return
       }
       gateway.settle(event, "active", undefined, expiry)
     } catch (error) {
       if (epoch !== this.epoch) return
-      this.cancel(event)
+      this.cancel(event, !(error instanceof ImGatewayCommandError && error.permanent))
       this.reportError(error)
     } finally {
       if (epoch === this.epoch) this.renewing.delete(event.id)
@@ -1400,11 +1474,32 @@ export class BotImChannelService {
     try {
       const gateway = this.getHost().imGateway, principal = this.identity()
       const due: StoredBotImEvent[] = []
+      for (const id of this.workWaits.keys())
+        if (!gateway.pendingWaitingWork(id)) this.workWaits.delete(id)
       for (const event of gateway.active({ realm: this.realm, principal })) {
-        if (event.expiresAt <= Date.now() || !gateway.authorized(event, true)) this.cancel(event)
-        else if (event.taskId && !gateway.pendingTasks(event.id).length)
+        if (event.expiresAt <= Date.now() || !gateway.authorized(event, true)) {
+          this.cancel(event, event.expiresAt <= Date.now())
+          continue
+        }
+        const tasks = event.taskId ? gateway.pendingEventTasks(event.id) : undefined
+        if (tasks && !tasks.length) {
+          this.waitingAcks.delete(event.id)
           gateway.settle(event, gateway.settledTaskOutcome(event.id))
-        else if (event.expiresAt - Date.now() < 60_000 && !this.renewing.has(event.id)) due.push(event)
+          continue
+        }
+        // The ACK belongs to a whole event, not a single tool. Keep renewing while online.
+        if (tasks?.every(t => t.workId && t.state === "waiting_user") &&
+            this.waitingAcks.get(event.id) !== event.leaseId) {
+          this.waitingAcks.set(event.id, event.leaseId)
+          void this.client.sendAcknowledgement({ type: "waiting_desktop", eventId: event.payload.event.eventId,
+            leaseId: event.leaseId }).catch(error => {
+            if (this.currentSession(epoch, principal)) {
+              this.waitingAcks.delete(event.id)
+              this.reportError(error)
+            }
+          })
+        }
+        if (event.expiresAt - Date.now() < 60_000 && !this.renewing.has(event.id)) due.push(event)
       }
       // Workers take the next earliest expiry immediately. Slots and single-flight ownership span timer ticks.
       const next = async () => {
@@ -1414,7 +1509,7 @@ export class BotImChannelService {
           const current = gateway.event(event.id)
           if (current?.state !== "active" || event.leaseId !== current.leaseId || event.expiresAt !== current.expiresAt) continue
           if (current.expiresAt <= Date.now() || !gateway.authorized(current, true)) {
-            this.cancel(current)
+            this.cancel(current, current.expiresAt <= Date.now())
             continue
           }
           this.renewing.add(event.id)
@@ -1783,7 +1878,12 @@ export class BotImChannelService {
       const event = host.imGateway.event(id)
       if (event?.state === "received") this.cancel(event)
     }
-    if (!this.quitting) for (const event of host.imGateway.active()) this.cancel(event)
+    this.waitingAcks.clear()
+    if (!this.quitting) {
+      const transient = !this.stopped && !this.client.isReconnectBlocked?.()
+      this.fenceWorkWaits(transient)
+      for (const event of host.imGateway.active()) this.cancel(event, transient)
+    }
   }
   stop(): void {
     this.stopped = true

@@ -1012,6 +1012,7 @@ function createGradedToolConcurrencyMiddleware(
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     botTaskRunId,
+    onBotWaitBatch,
     workflowThreadId = queueId,
     observeTool,
     observeChildTool,
@@ -1021,6 +1022,7 @@ function createGradedToolConcurrencyMiddleware(
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
     botTaskRunId?: string
+    onBotWaitBatch?: RuntimeInteractionWaitHooks["onBotWaitBatch"]
     workflowThreadId?: string
     observeTool?: ObserveTool
     observeChildTool?: ObserveChildTool
@@ -1055,6 +1057,10 @@ function createGradedToolConcurrencyMiddleware(
       const toolCall = request.toolCall as
         | { id?: string; name?: string; args?: unknown }
         | undefined
+      if (onBotWaitBatch) {
+        const parent = request.state?.messages?.at(-1)
+        onBotWaitBatch(!!parent && AIMessage.isInstance(parent) && parent.tool_calls?.length === 1)
+      }
       // A workflow may start or yield for approval while this call is queued.
       // Reject both before waiting and before invoking any downstream hooks.
       const duplicate = () => {
@@ -2882,6 +2888,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
     botTaskRunId,
+    onBotWaitBatch,
     observeTool: observeToolPhase,
     observeChildTool,
     observeAgentTool,
@@ -2935,6 +2942,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     chatImageMessageScope?: ChatImageMessageScope
     chatImageBudget?: ChatImageBudgetOptions
     onBotDispatchFeedback?: BotDispatchFeedbackHandler
+    onBotWaitBatch?: RuntimeInteractionWaitHooks["onBotWaitBatch"]
     openingReplyReminder?: boolean
     botResultReport?: boolean
   botResultReview?: boolean
@@ -3471,6 +3479,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     shellMonitors,
     {
       userInputWithoutToolLock, botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId,
+      onBotWaitBatch,
       observeTool: observeToolPhase, observeAgentTool
     }
   )
@@ -5861,6 +5870,8 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** Only a lone root tool can safely stay suspended through a group connection loss. */
+  onBotWaitBatch?(single: boolean): void
   /** A Bot question can be addressed independently of its thread's ordinary replies. */
   addressGroupQuestion?(threadId: string, requestId: string, memberRefs: string[]): () => void
   /** Only original group work may offer its owner a verified deadline before it waits. */
@@ -8447,6 +8458,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
     botTaskRunId: options.botTaskRunId,
+    onBotWaitBatch: options.botTaskRunId ? options.interactionWaitHooks?.onBotWaitBatch : undefined,
     observeTool: options.observeTool,
     observeChildTool: options.observeChildTool,
     observeAgentTool: options.observeAgentTool,

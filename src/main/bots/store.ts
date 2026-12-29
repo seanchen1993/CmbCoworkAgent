@@ -2908,6 +2908,16 @@ export class BotStore {
     })
   }
 
+  parkDesktopQuestion(workId: string, taskId: string): boolean {
+    return this.transaction(() => {
+      const input = this.getPendingWorkUserInput(workId)
+      if (input?.taskId !== taskId || this.getTask(taskId).state !== "waiting_user") return false
+      this.db.run("UPDATE bot_work_user_inputs SET im_progress_json=NULL WHERE request_id=?", [input.requestId])
+      this.transition(taskId, "interrupted", "招乎未能恢复执行权限，请在桌面任务详情中继续回答。")
+      return true
+    })
+  }
+
   resolveLiveWorkUserInput(response: UserInputResponse): boolean {
     return this.transaction(() => {
       const input = this.getWorkUserInputByRequestId(response.requestId)

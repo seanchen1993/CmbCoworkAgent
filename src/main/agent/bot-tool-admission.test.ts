@@ -41,6 +41,26 @@ function scheduleRun(ids: string[], save: (id: string, value: number) => Promise
   return agent.invoke({ messages: [new HumanMessage("test")] })
 }
 
+it.each([1, 2])("distinguishes a lone wait from a batch of %i calls before starting a tool", async size => {
+  const seen: boolean[] = []
+  let single: boolean | undefined
+  const name = "request_user_input"
+  const model = new ScheduleModel(Array.from({ length: size }, (_, i) => ({ id: "ask-" + i, name, args: {} })))
+  const agent = createAgent({
+    model,
+    tools: [tool(async () => {
+      expect(single).toBeDefined()
+      seen.push(single!)
+      return "ok"
+    }, { name, description: "question", schema: z.object({}) })],
+    middleware: [createGradedToolConcurrencyMiddleware("group-wait", undefined, {
+      userInputWithoutToolLock: true, onBotWaitBatch: value => { single = value }
+    })]
+  })
+  await agent.invoke({ messages: [new HumanMessage("test")] })
+  expect(seen).toEqual(Array.from({ length: size }, () => size === 1))
+})
+
 it("dispatches through the registered LangChain instance while ordered effects only exclude the same target", async () => {
   const hold = Promise.withResolvers<void>()
   const entered = Promise.withResolvers<void>()
