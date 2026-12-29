@@ -1,6 +1,7 @@
 /** Product-mode business facts. Counts are derived from these events, not emitted separately. */
 export const PRODUCT_EVENTS = {
   created: "product.requirement.created",
+  nameUpdated: "product.requirement.name_updated",
   deleted: "product.requirement.deleted",
   prd: "product.prd.generated",
   published: "product.requirement.published",
@@ -11,6 +12,13 @@ export const PRODUCT_EVENTS = {
   developmentLinked: "product.development.linked",
   developmentUnlinked: "product.development.unlinked"
 } as const
+
+export type ProductCreationEntry = "draft" | "local"
+
+export function normalizeProductRequirementName(value: unknown): string | null {
+  const name = typeof value === "string" ? value.trim() : ""
+  return name && name !== "新需求草稿" && !/^Thread \d+$/i.test(name) ? name : null
+}
 
 export interface ProductEventFact {
   eventName: string
@@ -25,6 +33,7 @@ export interface ProductEventFact {
     requirementId?: string
     requirementName?: string
     requirementOrigin?: string
+    creationEntry?: string
     prototypeId?: string
     entrySurface?: string
     systemId?: string
@@ -35,6 +44,8 @@ export type ProductRankingMetric = "created" | "prd" | "published"
 
 export interface ProductOperationCounts {
   created: number
+  draftCreated: number
+  prdCreated: number
   prd: number
   published: number
   prototypes: number
@@ -48,6 +59,8 @@ const compareUserIds = new Intl.Collator("zh-CN", { numeric: true }).compare
 
 const emptyOperationCounts = (): ProductOperationCounts => ({
   created: 0,
+  draftCreated: 0,
+  prdCreated: 0,
   prd: 0,
   published: 0,
   prototypes: 0,
@@ -69,8 +82,14 @@ export interface ProductRequirementDetail {
 }
 
 export interface LocalProductRequirementDetail extends ProductRequirementDetail {
+  creationEntry: ProductCreationEntry | null
   prd: boolean
   published: boolean
+}
+
+function readCreationEntry(event?: ProductEventFact): ProductCreationEntry | null {
+  const entry = event?.properties?.creationEntry
+  return entry === "draft" || entry === "local" ? entry : null
 }
 
 function isSpaceProductRequirement(event: ProductEventFact): boolean {
@@ -97,6 +116,7 @@ function productEventOrg(event: ProductEventFact): string | null {
 type TimedFact = { event: ProductEventFact; at: number }
 
 type RequirementActivity = {
+  creationEntry?: ProductCreationEntry
   prd: boolean
   published: boolean
   designed: boolean
@@ -104,6 +124,10 @@ type RequirementActivity = {
   prototypes?: Set<string>
   snapshot?: TimedFact
   name?: { value: string; at: number }
+}
+
+function creationEntryOf(row?: RequirementActivity): ProductCreationEntry {
+  return readCreationEntry(row?.snapshot?.event) ?? row?.creationEntry ?? "local"
 }
 
 function eventIdentity(fact?: TimedFact): Pick<ProductRequirementDetail, "time" | "user" | "org"> {
@@ -168,7 +192,15 @@ export function fillProductRequirementCreations(
     const fact = byId.get(row.id)
     if (fact) {
       const name = fact.event.properties.requirementName?.trim() || null
-      filled.push({ row: { ...row, ...eventIdentity(fact), name }, at: fact.at })
+      filled.push({
+        row: {
+          ...row,
+          ...eventIdentity(fact),
+          name: row.name ?? name,
+          creationEntry: readCreationEntry(fact.event) ?? row.creationEntry
+        },
+        at: fact.at
+      })
     } else {
       missing.push(row)
     }
@@ -178,17 +210,29 @@ export function fillProductRequirementCreations(
   return [...known, ...filled.map(({ row }) => row), ...missing]
 }
 
+/** Name facts never establish a creation snapshot or increment any metric. */
+export function fillProductRequirementNames(
+  rows: LocalProductRequirementDetail[],
+  events: ProductEventFact[]
+): LocalProductRequirementDetail[] {
+  const latest = new Map<string, { name: string; at: number }>()
+  for (const event of events) {
+    if (event.eventName !== PRODUCT_EVENTS.nameUpdated || isSpaceProductRequirement(event)) continue
+    const id = event.properties?.requirementId?.trim()
+    const name = normalizeProductRequirementName(event.properties?.requirementName)
+    const at = Date.parse(event.eventTime)
+    if (!id || !name || !Number.isFinite(at)) continue
+    if (at >= (latest.get(id)?.at ?? -Infinity)) latest.set(id, { name, at })
+  }
+  return latest.size ? rows.map(row => {
+    const fact = latest.get(row.id)
+    return fact && fact.name !== row.name ? { ...row, name: fact.name } : row
+  }) : rows
+}
+
 export interface ProductOperationsData {
-  totals: {
-    created: number
-    prd: number
-    published: number
-    prototypes: number
+  totals: ProductOperationCounts & {
     prototypeRequirements: number
-    localDesign: number
-    spaceDesign: number
-    localDevelopment: number
-    spaceDevelopment: number
     prdOfCreated: number | null
     publishedOfPrd: number | null
     localDesignOfPrd: number | null
@@ -204,7 +248,9 @@ export interface ProductOperationsData {
   spaceRequirementDetails: ProductRequirementDetail[]
 }
 
-function operationMetric(event: ProductEventFact): keyof ProductOperationCounts | null {
+type ProductEventMetric = Exclude<keyof ProductOperationCounts, "draftCreated" | "prdCreated">
+
+function operationMetric(event: ProductEventFact): ProductEventMetric | null {
   switch (event.eventName) {
     case PRODUCT_EVENTS.created:
       return "created"
@@ -232,7 +278,7 @@ export function aggregateProductOperations(
   const fromMs = Date.parse(range.from)
   const toMs = Date.parse(range.to)
   const inRange = (at: number): boolean => at >= fromMs && at <= toMs
-  const totals: Record<keyof ProductOperationCounts, Set<string>> = {
+  const totals: Record<ProductEventMetric, Set<string>> = {
     created: new Set(),
     prd: new Set(),
     published: new Set(),
@@ -272,6 +318,7 @@ export function aggregateProductOperations(
     detail[metric] += 1
   }
   const localRequirements = new Map<string, RequirementActivity>()
+  const nameFacts: ProductEventFact[] = []
   const spaceRequirements = new Map<string, RequirementActivity>()
   const firstPrd = new Map<string, number>()
   const firstCreated = new Map<string, number>()
@@ -282,6 +329,10 @@ export function aggregateProductOperations(
     const id = event.properties?.requirementId?.trim()
     if (!id) continue
     const at = Date.parse(event.eventTime)
+    if (event.eventName === PRODUCT_EVENTS.nameUpdated) {
+      nameFacts.push(event)
+      continue
+    }
     if (event.eventName === PRODUCT_EVENTS.created && !firstCreated.has(id))
       firstCreated.set(id, at)
     if (event.eventName === PRODUCT_EVENTS.prd && !firstPrd.has(id)) firstPrd.set(id, at)
@@ -334,6 +385,7 @@ export function aggregateProductOperations(
           row = { prd: false, published: false, designed: false, developed: false }
           activity.set(id, row)
         }
+        if (!inSpace) row.creationEntry ??= readCreationEntry(event) ?? undefined
         row.prd ||= key === "prd"
         row.published ||= key === "published"
         row.designed ||= key === "localDesign" || key === "spaceDesign"
@@ -378,6 +430,24 @@ export function aggregateProductOperations(
       }
     }
   }
+  // Split existing creation sets using the authoritative creation entry. This adds no new event requests or ID sets.
+  const splitCreated = (
+    ids?: Set<string>
+  ): Pick<ProductOperationCounts, "draftCreated" | "prdCreated"> => {
+    let draftCreated = 0
+    let prdCreated = 0
+    if (ids)
+      for (const id of ids) {
+        const entry = creationEntryOf(localRequirements.get(id))
+        if (entry === "draft") draftCreated++
+        else prdCreated++
+      }
+    return { draftCreated, prdCreated }
+  }
+  for (const [org, row] of orgDetails)
+    Object.assign(row, splitCreated(orgMetricIds.get(org + "\u0000created")))
+  for (const [id, row] of userDetails)
+    Object.assign(row, splitCreated(userMetricIds.get(id + "\u0000created")))
   const cohort = [...firstCreated.keys()].filter((id) => inRange(firstCreated.get(id)!))
   const prdCohort = [...firstPrd.keys()].filter((id) => inRange(firstPrd.get(id)!))
   const ratio = (numerator: number, denominator: number): number | null =>
@@ -401,6 +471,7 @@ export function aggregateProductOperations(
   return {
     totals: {
       created: totals.created.size,
+      ...splitCreated(totals.created),
       prd: totals.prd.size,
       published: totals.published.size,
       prototypes: totals.prototypes.size,
@@ -423,11 +494,12 @@ export function aggregateProductOperations(
         prdCohort.length
       )
     },
-    localRequirementDetails: requirementRows(localRequirements, (row, { prd, published }) => ({
+    localRequirementDetails: fillProductRequirementNames(requirementRows(localRequirements, (row, activity) => ({
       ...row,
-      prd,
-      published
-    })),
+      prd: activity.prd,
+      published: activity.published,
+      creationEntry: creationEntryOf(activity)
+    })), nameFacts),
     spaceRequirementDetails: requirementRows(spaceRequirements, (row) => row),
     users: rankedUsers.created,
     usersByMetric: rankedUsers,

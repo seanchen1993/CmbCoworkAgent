@@ -359,7 +359,7 @@ export function useDesignDirectEdit(options: Options) {
     },
     [flushStyles]
   )
-  const flush = useCallback(async () => {
+  const flush = useCallback(async (scope: "edits" | "all" = "all") => {
     if (latest.current.crossOriginBridge && latest.current.active) {
       await bridgeFlush.flush((requestId) =>
         postToBridge({ type: "__design_editor_action", action: "flush", requestId })
@@ -368,7 +368,11 @@ export function useDesignDirectEdit(options: Options) {
       for (const editor of controllers.current.values()) await editor.flush()
     }
     await flushStyles()
-    if (latest.current.id) await getDesignSessionClient().flush(latest.current.id)
+    const id = latest.current.id
+    if (id) {
+      const client = getDesignSessionClient()
+      await (scope === "edits" ? client.flushEdits(id) : client.flush(id))
+    }
   }, [bridgeFlush, flushStyles, postToBridge])
   useEffect(
     () => () => {

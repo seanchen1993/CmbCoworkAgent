@@ -11,6 +11,7 @@ export interface SidebarCursor {
   id: string
 }
 export interface SidebarQuery {
+  mode?: "product"
   sort: SidebarSort
   before?: SidebarCursor
   ids?: string[]
@@ -75,6 +76,11 @@ export function isSidebarChat(id: string, metadata: Record<string, unknown>) {
   return isRegularChatThread(row) && (!metadata.botId || isLocalWorkConversation(row))
 }
 
+export function isProductSidebarChat(id: string, metadata: Record<string, unknown>) {
+  return typeof metadata.requirementId === "string" && Boolean(metadata.requirementId.trim()) &&
+    metadata.productDraftInit !== true && isSidebarChat(id, { ...metadata, requirementId: undefined })
+}
+
 const encoder = new TextEncoder()
 
 /** SQLite BINARY on UTF-8 databases. JS relational comparison uses UTF-16. */
@@ -116,6 +122,8 @@ export function changePinOrder(
 
 export const SIDEBAR_EXACT_FIELDS = [
   "cmb_thread_incarnation",
+  "productDraftInit",
+  "requirementId",
   "workspacePath",
   "botId",
   "botHostId",

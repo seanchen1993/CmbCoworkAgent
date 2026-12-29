@@ -35,6 +35,7 @@ import {
 import { getDesignSessionClient } from "../session-client"
 import { isSameGitWorkspacePath, normalizeGitWorkspacePathKey } from "../../../../../shared/workspace-path"
 import { DesignScopePicker } from "./DesignScopePicker"
+import { DesignSkillPicker } from "./DesignSkillPicker"
 
 export function DesignCodegenDialog({
   sessionId,
@@ -368,23 +369,12 @@ export function DesignCodegenDialog({
             {loadingMore ? "正在加载会话…" : "加载更多会话"}
           </Button>
         )}
-        <label className="space-y-2 text-sm">
-          <span className="font-medium">技能（可选）</span>
-          <select
-            className="w-full rounded-md border border-input bg-background px-2 py-1.5"
-            value={skillPath}
-            disabled={busy || committed}
-            onChange={(event) => setSkillPath(event.target.value)}
-          >
-            <option value="">不指定技能</option>
-            {skillPath && !selectedSkill && <option value={skillPath}>所选技能已不可用</option>}
-            {skills.map((skill) => (
-              <option key={skill.path} value={skill.path}>
-                {skill.name} · {skill.pluginName || "本地"}
-              </option>
-            ))}
-          </select>
-        </label>
+        <DesignSkillPicker
+          skills={skills}
+          value={skillPath}
+          disabled={busy || committed}
+          onChange={setSkillPath}
+        />
         {catalogError && (
           <p role="status" className="text-sm text-muted-foreground">
             暂时无法读取技能目录。可先附加快照，在会话中选择技能。

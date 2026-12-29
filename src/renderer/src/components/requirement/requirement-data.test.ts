@@ -3,10 +3,25 @@ import {
   deleteOwnedRequirementDesignSessions,
   fromPersistedRequirement,
   getRequirementSourceDocumentFiles,
-  normalizeRequirementSpaceManifest
+  getRequirementPrototypeStatus,
+  normalizeRequirementSpaceManifest,
+  sortRequirementsByTime,
+  sortRequirementsByUpdatedAt,
+  type RequirementRecord
 } from "./requirement-data"
 
 describe("design-backed requirement details", () => {
+  it("derives prototype status from the manifest or an existing directory-only design association", () => {
+    const draft = { prdManifest: normalizeRequirementSpaceManifest({ prd: { status: "generated" } }) }
+    expect(getRequirementPrototypeStatus(draft)).toEqual({ hasPrototype: false, hasPrototypeDesignSession: false })
+    expect(getRequirementPrototypeStatus(draft, { ds: { htmlId: "ds" } }))
+      .toEqual({ hasPrototype: false, hasPrototypeDesignSession: true })
+    expect(getRequirementPrototypeStatus(draft, { ds: { htmlId: "ds", htmlFile: "/prototype.html" } }))
+      .toEqual({ hasPrototype: true, hasPrototypeDesignSession: true })
+    const existing = { prdManifest: normalizeRequirementSpaceManifest({ functions: [{ fr: "FR1", htmlId: "other", htmlFile: "/old.html" }] }) }
+    expect(getRequirementPrototypeStatus(existing)).toEqual({ hasPrototype: true, hasPrototypeDesignSession: true })
+  })
+
   it("hides the design material tree with either separator without hiding ordinary uploads", () => {
     const paths = [
       "/source/design",
@@ -72,5 +87,23 @@ describe("design-backed requirement details", () => {
     expect(deleteSession).not.toHaveBeenCalled()
     await deleteOwnedRequirementDesignSessions({}, ["forward"], deleteSession)
     expect(deleteSession).toHaveBeenCalledExactlyOnceWith("forward")
+  })
+})
+
+
+describe("requirement table time sorting", () => {
+  it("sorts the full list by exact creation or update time, leaving missing dates last", () => {
+    const rows = [
+      { id: "a", createdAt: "2026/12/24 09:00:00", updatedAt: "2026/12/25 08:00:00" },
+      { id: "b", createdAt: "2026/12/24 10:00:00", updatedAt: "2026/12/24 09:00:00" },
+      { id: "c", createdAt: "", updatedAt: "" },
+      { id: "d", createdAt: "2026/12/24 10:00:00", updatedAt: "2026/12/24 10:00:00" }
+    ] as RequirementRecord[]
+    const ids = (items: RequirementRecord[]) => items.map((item) => item.id)
+    expect(ids(sortRequirementsByUpdatedAt(rows))).toEqual(["a", "d", "b", "c"])
+    expect(ids(sortRequirementsByTime(rows, "updatedAt", "asc"))).toEqual(["b", "d", "a", "c"])
+    expect(ids(sortRequirementsByTime(rows, "createdAt", "desc"))).toEqual(["b", "d", "a", "c"])
+    expect(ids(sortRequirementsByTime(rows, "createdAt", "asc"))).toEqual(["a", "b", "d", "c"])
+    expect(ids(rows)).toEqual(["a", "b", "c", "d"])
   })
 })

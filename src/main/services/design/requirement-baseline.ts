@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
-import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source.ts"
 
 export const REQUIREMENT_BASELINES_DIR = "requirement-baselines"
 const MAX_BUNDLE_BYTES = 256 * 1024 * 1024

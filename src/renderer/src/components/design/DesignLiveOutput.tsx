@@ -17,6 +17,8 @@ const labels: Record<LiveOutput["phase"], string> = {
 const canvasToolPreparationLabels: Record<string, string> = {
   canvas_batch_edit: "正在准备批量编辑",
   canvas_plan_sections: "正在规划区块",
+  canvas_plan_views: "正在规划视图",
+  canvas_plan_layout: "正在规划画板布局",
   canvas_apply_variables: "正在准备变量操作"
 }
 
@@ -37,7 +39,7 @@ export function DesignLiveOutput({ output, questionCount }: { output: LiveOutput
   const toolName = output.toolName
   const toolLabel = toolName === "edit_file" ? "修改文件" : toolName && (getChineseLabel(toolName) ?? toolName)
   const toolProgress = output.canvasToolProgress
-  const phaseLabel = isQuestions && output.phase === "model" ? "正在生成问题" : labels[output.phase]
+  const phaseLabel = output.activityLabel ?? (isQuestions && output.phase === "model" ? "正在生成问题" : labels[output.phase])
   const heading = toolProgress?.stage === "generating"
     ? canvasToolPreparationLabels[toolName ?? ""] ?? `正在准备工具参数${toolLabel ? ` · ${toolLabel}` : ""}`
     : `${phaseLabel}${toolLabel ? ` · ${toolLabel}` : ""}`

@@ -374,7 +374,7 @@ export class DesignMarketService {
   private requireActor(actor: DesignMarketActor | null | undefined): DesignMarketActor {
     const normalizedId = normalizeMarketAccountId(actor?.userId)
     if (!actor || !normalizedId) {
-      throw new MarketServiceError(401, "UNAUTHORIZED", "请先登录后再访问设计市场")
+      throw new MarketServiceError(401, "UNAUTHORIZED", "请先登录后再访问设计资源")
     }
     return {
       ...actor,

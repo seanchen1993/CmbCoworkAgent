@@ -4,6 +4,7 @@ import {
 } from "./db/file-job-receipts"
 import { recoverPendingChatAssets } from "./chat-images"
 import type { FileJobTicket } from "../shared/file-jobs"
+import { releaseDesignAttachment } from "./services/design/design-attachment-store"
 
 const active = new Set<string>()
 const rollingBack = new Map<string, Promise<void>>()
@@ -26,7 +27,14 @@ async function rollbackFileJob(token: string, recoverBot?: RecoverBotJob) {
     [token])[0]?.values[0]
   if (!row) return
   const job: PendingFileJob = { token, scope: JSON.parse(String(row[0])), owner: JSON.parse(String(row[1])) }
-  if (job.scope.kind === "thread") await recoverPendingChatAssets(job.owner, JSON.parse(String(row[2])))
+  const assets = (JSON.parse(String(row[2])) as unknown[]).filter((id): id is string => typeof id === "string")
+  if (job.scope.kind === "thread") await recoverPendingChatAssets(job.owner, assets)
+  else if (job.scope.kind === "design" || job.scope.kind === "design-draft") {
+    const scope = job.scope.kind === "design"
+      ? { kind: "design" as const, id: job.scope.designSessionId }
+      : { kind: "design-draft" as const, id: job.scope.draftId }
+    await Promise.all(assets.map(id => releaseDesignAttachment(scope, id)))
+  }
   else if (row[3]) {
     const rollback = recoverBot ?? (await import("./bots/file-job-recovery")).recoverUnacceptedBotFileJob
     await rollback(job)

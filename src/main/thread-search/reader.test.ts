@@ -679,6 +679,8 @@ describe("isolated thread search read path", () => {
     const work = { botId: "bot", botHostId: "local", botWorkId: "work" }
     const rows = [
       { id: "ordinary", metadata: {} },
+      { id: "active-draft", metadata: { productDraftInit: true } },
+      { id: "linked-requirement", metadata: { productDraftInit: false, requirementId: "req-1" } },
       { id: "private", metadata: { botId: "bot" } },
       { id: "group", metadata: { ...work, botAudienceKey: "desktop", botGroupId: "group" } },
       { id: "desktop-work", metadata: { ...work, botAudienceKey: "desktop" } },

@@ -8,3 +8,4 @@ export {
   DESIGN_CANVAS_SCHEME
 } from "./design-canvas"
 export type * from "./design-canvas"
+export type * from "./design-canvas-prototype"

@@ -74,7 +74,7 @@ function toActionError<T>(error: unknown): DesignMarketActionResult<T> {
   return {
     success: false,
     code: isOffline ? "OFFLINE" : "VALIDATION",
-    error: isOffline ? "设计市场服务暂不可用，请检查网络后重试" : message
+    error: isOffline ? "设计资源服务暂不可用，请检查网络后重试" : message
   }
 }
 
@@ -166,10 +166,10 @@ export function registerDesignMarketHandlers(deps: {
       } catch (error) {
         const reason =
           error instanceof MarketServiceError && error.code === "UNAUTHORIZED"
-            ? "未检测到登录账号，请先登录后浏览和下载设计市场资产。"
+            ? "未检测到登录账号，请先登录后浏览和下载设计资源资产。"
             : error instanceof Error
               ? error.message
-              : "无法连接设计市场"
+              : "无法连接设计资源"
         return {
           actor,
           online: false,

@@ -49,6 +49,11 @@ describe("workspace thread selection", () => {
     expect(isRegularChatThread(requirement)).toBe(false)
     expect(findFirstChatThread([requirement, chat])).toBe(chat)
     expect(findFirstChatThread([requirement])).toBeNull()
+    const provisional = thread("provisional", { productDraftInit: true, workspacePath: null })
+    expect(isRegularChatThread(provisional)).toBe(false)
+    expect(findFirstChatThread([provisional, requirement, chat])).toBe(chat)
+    expect(findFirstChatThread([provisional])).toBeNull()
+    expect(isRegularChatThread(thread("regular", { productDraftInit: false }))).toBe(true)
   })
 })
 

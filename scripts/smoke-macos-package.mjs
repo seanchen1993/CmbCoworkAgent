@@ -9,6 +9,7 @@ import { join, resolve } from "node:path"
 import process from "node:process"
 import asar from "@electron/asar"
 import canvasManifest from "./design-canvas-manifest.cjs"
+import canvasPackage from "./design-canvas-package.cjs"
 import macBundle from "./verify-macos-bundle.cjs"
 
 const marker = "CMB_MACOS_PTY_OK"
@@ -403,6 +404,8 @@ async function main() {
   console.log("PASS macOS 12.0 bundle, ARM64 Mach-O minimums, library paths and permissions")
 
   const archive = join(resources, "app.asar")
+  canvasPackage.assertCanvasPluginWorkerUnpacked(resources)
+  canvasPackage.assertCanvasAsarEntries(archive, asar)
   const entries = new Set(asar.listPackage(archive).map((entry) => entry.replace(/^\//, "")))
   for (const entry of [
     "out/main/index.js",
@@ -419,6 +422,7 @@ async function main() {
   }
   const canvas = canvasManifest.verifyDesignCanvasResources(resources)
   assert.ok(canvas.has("export-codegen.html"))
+  assert.ok(canvas.has("interactive-preview.html"))
   console.log("PASS packaged ASAR entries, skills, design resources and pets")
 
   const isolated = await mkdtemp(join(tmpdir(), "cmb-macos-package-"))

@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
 import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
+import { createDesignVectorPreviewVitePlugin } from "./scripts/design-vector-preview-runtime-plugin"
 // import {app} from "electron"
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
@@ -125,6 +126,7 @@ export default defineConfig(({ command }) => ({
           "browser-native-host": "src/main/browser/chrome/browser-native-host-entry.ts",
           "pty-host": "src/main/pty-host.ts",
           "code-exec-helper": "src/main/code-exec/helper-entry.ts",
+          "design-canvas-plugin-worker": "src/main/services/design/canvas/plugin-worker-entry.ts",
           "requirement-design-worker": "src/main/services/design/requirement-worker.ts",
           ...(process.env.CMB_BOTS_E2E === "1" ? { "bots-browser-e2e": "tests/support/bots-browser-e2e-entry.ts" } : {}),
           ...(process.env.CMB_BOT_APP_E2E === "1" ? { "bots-app-e2e": "tests/support/bots-app-e2e-entry.ts" } : {})
@@ -146,7 +148,9 @@ export default defineConfig(({ command }) => ({
           index: "src/preload/index.ts",
           "design-canvas": "src/preload/design-canvas.ts",
           "design-canvas-import": "src/preload/design-canvas-import.ts",
-          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts"
+          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts",
+          "design-canvas-preview": "src/preload/design-canvas-preview.ts",
+          "design-canvas-plugin-ui": "src/preload/design-canvas-plugin-ui.ts"
         },
         formats: ["cjs"]
       }
@@ -171,7 +175,7 @@ export default defineConfig(({ command }) => ({
         "@renderer": resolve("src/renderer/src")
       }
     },
-    plugins: [optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
+    plugins: [optionalMmjModule(), createDesignVectorPreviewVitePlugin(), virtuosoResizeAnchor(), react(), tailwindcss()],
     server: {
       host: "127.0.0.1",
       fs: {

@@ -1,8 +1,10 @@
 import { createHmac, randomBytes, randomUUID } from "node:crypto"
+import { mapCanvasSceneLayers } from "../../../shared/design-canvas-scene"
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { parse } from "parse5"
 import type { DesignSessionSnapshot } from "../../../shared/managed-design-session"
+import type { DesignGroupRoute } from "../../../shared/design-group-route"
 import type { CanvasDocument, CanvasSourceKind, SerializedCanvasScene } from "../../../shared/design-canvas"
 import type {
   DesignPageSelector, DesignRequirementOrigin, DesignRequirementPageSummary,
@@ -184,6 +186,7 @@ export type RequirementComparison = Awaited<ReturnType<typeof computeRequirement
 
 type Dependencies = {
   getSession(id: string): DesignSessionSnapshot
+  getSessionRoute?: (id: string) => DesignGroupRoute | null | undefined
   available(id: string): void
   readCanvas(id: string): Promise<{
     document: CanvasDocument; file: string; assetRoot: string; legacyBaseline?: CanvasDocument; preview?: Uint8Array
@@ -329,6 +332,13 @@ function scenePages(document: CanvasDocument): Array<{ id: string; name: string 
   return (field?.entries ?? []).filter(([, node]) => node.type === "CANVAS").map(([id, node]) => ({ id, name: node.name || id }))
 }
 
+function assertCanvasImageTransport(document: Pick<CanvasDocument, "scene" | "assets">) {
+  const images = document.scene.graph.images as { $canvasType?: string; entries?: unknown }
+  if (images?.$canvasType === "map" && Array.isArray(images.entries) && images.entries.length &&
+      Object.keys(document.assets).length)
+    throw new Error("Mixed scene image transports")
+}
+
 function originError(error: unknown): DesignRequirementSourceErrorCode {
   if (error instanceof RequirementDesignSourceError) return error.code
   if (error instanceof RequirementDiffLimit || (error instanceof Error && error.name === "TimeoutError")) return "OVER_BUDGET"
@@ -363,6 +373,15 @@ export function createRequirementDesignReader(deps: Dependencies) {
     return JSON.stringify([snapshot.workspacePath, snapshot.workspaceRevision, snapshot.state.artifactPath,
       snapshot.state.artifactPackage?.version, snapshot.state.artifactRevision, snapshot.state.tweaks?.revision,
       snapshot.state.canvas?.revision, snapshot.state.requirementOrigin])
+  }
+
+  function routeMetadata(sessionId: string, snapshot: DesignSessionSnapshot) {
+    const route = deps.getSessionRoute?.(sessionId) ?? snapshot.route
+    if (!route) return {}
+    return {
+      pageRole: route.pageRole,
+      displayLabel: route.routePath
+    }
   }
 
   type ReadOptions = { snapshotToken?: string; signal?: AbortSignal; previewOnly?: boolean }
@@ -464,6 +483,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
     } else {
       if (!state.canvas || !snapshot.workspacePath) throw new RequirementDesignSourceError("MISSING", "画布页面不存在")
       const canvas = await deps.readCanvas(selector.sessionId)
+      assertCanvasImageTransport(canvas.document)
       if (canvas.document.revision !== state.canvas.revision) throw new RequirementDesignSourceError("STALE_SNAPSHOT", "画布修订已更新")
       const page = scenePages(canvas.document).find(item => item.id === selector.pageId)
       if (!page) throw new RequirementDesignSourceError("MISSING", "画布页面不存在")
@@ -474,8 +494,23 @@ export function createRequirementDesignReader(deps: Dependencies) {
         if (ref?.kind === "canvas" && ref.id !== "revision-0") {
           const bundle = await readRequirementBaseline(path.join(await realpath(snapshot.workspacePath), ".cmb-design", snapshot.id), ref, signal)
             .catch(() => { throw new RequirementDesignSourceError("BASELINE_MISSING", "无法验证转换前的画布基线") })
-          const scene = JSON.parse((await readExact(bundle.root, bundle.entryPath, REQUIREMENT_DESIGN_LIMITS.inputBytes)).toString()) as SerializedCanvasScene
-          baseline = { scene, pageId: scene.pageId }
+          const raw = JSON.parse((await readExact(bundle.root, bundle.entryPath, REQUIREMENT_DESIGN_LIMITS.inputBytes)).toString()) as
+            | SerializedCanvasScene
+            | { scene: SerializedCanvasScene; assets?: CanvasDocument["assets"] }
+          const document = "scene" in raw
+            ? { scene: raw.scene, assets: raw.assets ?? {} }
+            : { scene: raw, assets: {} }
+          assertCanvasImageTransport(document)
+          const verifiedAssets = new Set<string>()
+          for (const ref of Object.values(document.assets)) {
+            const file = `assets/${ref.sha256}.${ref.ext}`
+            if (verifiedAssets.has(file)) continue
+            verifiedAssets.add(file)
+            const bytes = await readExact(bundle.root, file, REQUIREMENT_DESIGN_LIMITS.inputBytes)
+            if (bytes.length !== ref.bytes || designSourceDigest(bytes).slice(7) !== ref.sha256)
+              throw new RequirementDesignSourceError("BASELINE_MISSING", "画布基线资源校验失败")
+          }
+          baseline = { scene: mapCanvasSceneLayers(document.scene, "restore"), assets: document.assets, pageId: document.scene.pageId }
         } else {
           const original = canvas.legacyBaseline
           if (!original) throw new RequirementDesignSourceError("BASELINE_MISSING", "缺少可验证的导入画布修订 0")
@@ -515,7 +550,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
     ])).digest("hex")
     if (options.snapshotToken !== undefined && options.snapshotToken !== snapshotToken)
       throw new RequirementDesignSourceError("STALE_SNAPSHOT", "设计页面已改变，请重新检查")
-    const summary: DesignRequirementPageSummary = { selector, pageKey, title, generationScope: origin.generationScope,
+    const summary: DesignRequirementPageSummary = { selector, pageKey, title, ...routeMetadata(selector.sessionId, snapshot), generationScope: origin.generationScope,
       state: diagnostics.length && origin.generationScope === "delta" ? "incomplete" : baselineHash && !changes.length ? "unchanged" : "ready",
       snapshotToken, ...(baselineHash && { changeCount: changes.length }),
       diagnostics: [...diagnostics, ...(origin.diagnostics ?? [])] }
@@ -544,6 +579,7 @@ export function createRequirementDesignReader(deps: Dependencies) {
       for (const selected of selectors) {
         try { pages.push((await read(selected)).summary) } catch (error) {
           pages.push({ selector: selected, pageKey: requirementDesignPageKey(selected), title: session.meta.title,
+            ...routeMetadata(sessionId, session),
             generationScope: classifyRequirementOrigin(session)?.generationScope,
             state: stateForError(originError(error)),
             diagnostics: [error instanceof Error ? error.message : String(error)] })

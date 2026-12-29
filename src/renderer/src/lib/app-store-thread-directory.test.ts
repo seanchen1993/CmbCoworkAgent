@@ -45,7 +45,6 @@ function resetRoute(): void {
     currentThreadId: null,
     previousThreadId: null,
     mainView: "thread",
-    showDesignView: false,
     showHarnessBoardView: false,
     showKanbanView: false,
     showCustomizeView: false,
@@ -299,13 +298,11 @@ describe("app store thread-directory loading", () => {
       mainView: "thread",
       currentThreadId: selected.thread_id,
       previousThreadId: null,
-      showDesignView: false
     })
 
     useAppStore.getState().setMainView("design")
     expect(useAppStore.getState()).toMatchObject({
       mainView: "design",
-      showDesignView: true,
       currentThreadId: null,
       previousThreadId: selected.thread_id
     })
@@ -313,14 +310,12 @@ describe("app store thread-directory loading", () => {
     useAppStore.getState().setMainView("bots")
     expect(useAppStore.getState()).toMatchObject({
       mainView: "bots",
-      showDesignView: false,
       previousThreadId: selected.thread_id
     })
 
     useAppStore.getState().setMainView("thread")
     expect(useAppStore.getState()).toMatchObject({
       mainView: "thread",
-      showDesignView: false,
       currentThreadId: selected.thread_id,
       previousThreadId: null
     })

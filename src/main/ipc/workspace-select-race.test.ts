@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -78,6 +78,7 @@ const mocks = vi.hoisted(() => {
     startWatching,
     isWorkspacePinnedForThread,
     designService: vi.fn<() => Pick<DesignCapabilityService, "workspaceTransition" | "commitWorkspaceTransition"> | undefined>(),
+    capturePreviewPath: vi.fn<(owner: number, id: string) => string | undefined>(),
     onDirectoryGrantPrepared,
     mutateLatestThreadMetadata,
     defaultMutateLatestThreadMetadata,
@@ -246,7 +247,8 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
       } as never,
       () => mocks.mainWindow as never,
       undefined,
-      mocks.designService
+      mocks.designService,
+      mocks.capturePreviewPath
     )
   })
 
@@ -265,6 +267,7 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
     mocks.threads.clear()
     mocks.showOpenDialog.mockReset()
     mocks.designService.mockReset()
+    mocks.capturePreviewPath.mockReset()
     mocks.startWatching.mockReset()
     mocks.startWatching.mockImplementation(async () => "started" as const)
     mocks.isWorkspacePinnedForThread.mockReset()
@@ -279,6 +282,69 @@ describe("workspace:select races and file:reauthorize-path IPC", () => {
   })
 
   const makeValidEvent = () => ({ sender: mocks.sender, senderFrame: mocks.mainFrame })
+
+  it.each(["default", "custom"])("previews only the active %s design capture's frames and assets", async (kind) => {
+    const id = "ds_" + "a".repeat(32)
+    const parent = kind === "default" ? join(".cmbcoworkagent", "design-workspaces") : "custom-designs"
+    const dir = join(realpathSync(tempHome), parent, id, ".cmb-design", id + "_design-main")
+    const entry = join(dir, "index.html")
+    const frame = join(dir, "frames", "f_1.html")
+    const revision = join(dir, "frames", "f_2-" + "b".repeat(64) + ".html")
+    const image = join(dir, "assets", "c".repeat(24) + ".png")
+    const jpeg = join(dir, "assets", "e".repeat(24) + ".jpeg")
+    const font = join(dir, "assets", "f".repeat(24) + ".woff2")
+    const css = join(dir, "assets", "d".repeat(24) + ".css")
+    mkdirSync(join(dir, "frames"), { recursive: true })
+    mkdirSync(join(dir, "assets"))
+    writeFileSync(entry, "root")
+    writeFileSync(frame, "<h1>child</h1>")
+    writeFileSync(revision, Buffer.alloc(5 * 1024 * 1024 + 1, 65))
+    writeFileSync(image, "image")
+    writeFileSync(jpeg, "jpeg")
+    writeFileSync(font, "font")
+    writeFileSync(css, "h1{color:red}")
+    const text = (file: string) => mocks.handlers.get("file:read-text")!(makeValidEvent(), file)
+    const data = (file: string) => mocks.handlers.get("file:read-data-url")!(makeValidEvent(), file)
+    expect(await text(frame)).toMatchObject({ success: false })
+    mocks.capturePreviewPath.mockImplementation((owner, session) =>
+      owner === mocks.sender.id && session === id ? entry : undefined)
+    expect(await text(frame)).toMatchObject({ success: true, content: "<h1>child</h1>" })
+    expect(await text(revision)).toMatchObject({ success: true })
+    expect(await text(css)).toMatchObject({ success: true, content: "h1{color:red}" })
+    expect(await data(image)).toMatchObject({ success: true, dataUrl: "data:image/png;base64,aW1hZ2U=" })
+    expect(await data(jpeg)).toMatchObject({ success: true, dataUrl: "data:image/jpeg;base64,anBlZw==" })
+    expect(await data(font)).toMatchObject({ success: true, dataUrl: "data:font/woff2;base64,Zm9udA==" })
+    expect(await text(entry)).toMatchObject({ success: false })
+    const other = join(dir, "frames", "other.html")
+    writeFileSync(other, "not a captured frame")
+    expect(await text(other)).toMatchObject({ success: false })
+    const link = join(dir, "frames", "f_3.html")
+    if (process.platform !== "win32") {
+      symlinkSync(other, link)
+      expect(await text(link)).toMatchObject({ success: false })
+    }
+    const hardLink = join(dir, "frames", "f_4.html")
+    linkSync(other, hardLink)
+    expect(await text(hardLink)).toMatchObject({ success: false, errorCode: "ACCESS_DENIED" })
+    const missing = await text(join(dir, "frames", "f_5.html"))
+    expect(missing).toMatchObject({ success: false })
+    expect(missing).not.toHaveProperty("errorCode")
+    writeFileSync(frame, Buffer.alloc(15 * 1024 * 1024 + 1))
+    expect(await text(frame)).toMatchObject({ success: false, errorCode: "TOO_LARGE" })
+    const sharedRoot = join(realpathSync(tempHome), parent)
+    mocks.threads.set("thread-overlap", {
+      thread_id: "thread-overlap", created_at: 1,
+      metadata: JSON.stringify({
+        workspacePath: sharedRoot,
+        workspacePathProvenance: { path: sharedRoot, canonicalPath: sharedRoot }
+      })
+    })
+    mocks.capturePreviewPath.mockReturnValue(undefined)
+    expect(await text(frame)).toMatchObject({ success: false, errorCode: "ACCESS_DENIED" })
+    mocks.capturePreviewPath.mockReturnValueOnce(entry).mockReturnValue(undefined)
+    expect(await text(css)).toMatchObject({ success: false })
+    expect(await data(image)).toMatchObject({ success: false })
+  })
 
   it("preserves design file and selection limits while accepting a larger chat selection", async () => {
     const file = join(realpathSync(tempHome), "large.md")

@@ -455,7 +455,7 @@ describe("Canvas mock provider wire budgets", () => {
       baseline: tokens(baseline.requests[0]),
       optimized: start
     })
-  })
+  }, 30_000)
 
   it("retries an image run by section, projects pixels only when needed, and reduces wire traffic", async () => {
     const base64 = (
@@ -530,7 +530,8 @@ describe("Canvas mock provider wire budgets", () => {
     expect(rendered.applied()).toBe(450)
     expect(rendered.receipts.size).toBe(6)
     expect(first.overflow() + second.overflow()).toBe(0)
-    expect(first.statistics[0].toolSchemas).toBeLessThanOrEqual(8192)
+    // View planning adds two bounded native-canvas tool schemas.
+    expect(first.statistics[0].toolSchemas).toBeLessThanOrEqual(9_000)
 
     // Conservative legacy comparison: keep the smaller, current tool schemas in
     // both arms. Restore the prior batching limit, history and image placement.

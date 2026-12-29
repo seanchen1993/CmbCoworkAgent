@@ -11,6 +11,8 @@ import {
 } from "@/components/ui/dropdown-menu"
 
 interface DesignAttachmentMenuProps {
+  mode?: "html" | "vector"
+  onImportFig?: () => void
   attachmentLoading: boolean
   onCanvasImages?: () => void
   importDisabled: boolean
@@ -18,7 +20,6 @@ interface DesignAttachmentMenuProps {
   onAssociateTemplate?: () => void
   templateDisabled?: boolean
   onPageAssets: () => void
-  onReferenceImage: () => void
   pageAssetsDisabled: boolean
   onUploadFile: () => void
   onImportPrototypeZip: () => void
@@ -45,6 +46,7 @@ const buttonStyle: CSSProperties = {
 }
 
 export function DesignAttachmentMenu({
+  mode = "html", onImportFig,
   attachmentLoading,
   onCanvasImages,
   importDisabled,
@@ -53,7 +55,6 @@ export function DesignAttachmentMenu({
   templateDisabled,
   onUploadFile,
   onPageAssets,
-  onReferenceImage,
   pageAssetsDisabled,
   onImportPrototypeZip,
   onImportUrl,
@@ -69,19 +70,19 @@ export function DesignAttachmentMenu({
   return (
     <div
       role="group"
-      aria-label="上传文件与更多选择"
+      aria-label="附件与更多选择"
       style={{ display: "inline-flex", alignItems: "center" }}
     >
       <button
         type="button"
-        aria-label="上传文件"
-        title="附加文档，单次最多选 3 个文件"
+        aria-label="添加附件"
+        title="添加文档、图片或粘贴内容"
         disabled={attachmentLoading}
         onClick={onUploadFile}
         style={{ ...buttonStyle, opacity: attachmentLoading ? 0.5 : 1 }}
       >
         {attachmentLoading ? "⏳" : <Paperclip size={15} />}
-        上传文件
+        添加附件
       </button>
       <DropdownMenu modal={false} open={nativeMenuOpen} onOpenChange={setNativeMenuOpen}>
         <DropdownMenuTrigger asChild>
@@ -119,7 +120,7 @@ export function DesignAttachmentMenu({
             >
               画布图片（供 AI 插入）
             </DropdownMenuItem>
-          ) : (
+          ) : mode === "html" && (
             <>
               <DropdownMenuItem
                 disabled={pageAssetsDisabled || attachmentLoading}
@@ -134,16 +135,10 @@ export function DesignAttachmentMenu({
               )}
             </>
           )}
-          <DropdownMenuItem
-            disabled={attachmentLoading}
-            onSelect={selectAfterClose(onReferenceImage)}
-          >
-            参考截图（视觉参考）
-          </DropdownMenuItem>
           {!onCanvasImages && (
             <>
               <DropdownMenuSeparator />
-              {onAssociateTemplate && (
+              {mode === "html" && onAssociateTemplate && (
                 <>
                   <DropdownMenuItem disabled={templateDisabled} onSelect={onAssociateTemplate}>
                     <span aria-hidden="true">▣</span>关联页面模板
@@ -151,6 +146,9 @@ export function DesignAttachmentMenu({
                   <DropdownMenuSeparator />
                 </>
               )}
+              {onImportFig && <DropdownMenuItem disabled={importDisabled} onSelect={selectAfterClose(onImportFig)}>
+                导入 Figma .fig
+              </DropdownMenuItem>}
               <DropdownMenuItem
                 disabled={importDisabled}
                 onSelect={selectAfterClose(onImportPrototypeZip)}
@@ -172,9 +170,9 @@ export function DesignAttachmentMenu({
                   >
                     <span aria-hidden="true">📄</span>导入 HTML / ZIP
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={onAttachCode}>
+                  {mode === "html" && <DropdownMenuItem onSelect={onAttachCode}>
                     <span aria-hidden="true">🗂️</span>关联代码
-                  </DropdownMenuItem>
+                  </DropdownMenuItem>}
                 </>
               )}
             </>

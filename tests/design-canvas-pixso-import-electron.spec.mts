@@ -1,6 +1,8 @@
+import { buildDesignPreload, designElectronEnv } from "./support/design-electron"
 import assert from "node:assert/strict"
+import { createHash, randomBytes } from "node:crypto"
 import { createRequire } from "node:module"
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import AdmZip from "adm-zip"
@@ -37,12 +39,33 @@ interface PixsoDecodeReport {
 
 declare global {
   var pixsoHarness: {
+    groupId: string
     window: BrowserWindow
     controller: DesignCanvasController
     host: DesignCanvasEditorHost
     select: (file: string) => void
     decode: (file: string, includePreview: boolean) => Promise<PixsoDecodeReport>
+    readRevision: (id: string, revision: number) => Promise<string>
   }
+}
+
+function findCanvasToolbarVNode(value: unknown, seen = new Set<object>()): { props?: { adapter?: { editor?: unknown } } } | undefined {
+  if (!value || typeof value !== "object" || seen.has(value)) return undefined
+  seen.add(value)
+  const candidate = value as { props?: { adapter?: { editor?: unknown } }; children?: unknown; component?: unknown; subTree?: unknown }
+  if (candidate.props?.adapter?.editor) return candidate
+  for (const child of [candidate.children, candidate.component, candidate.subTree]) {
+    if (Array.isArray(child)) {
+      for (const nested of child) {
+        const found = findCanvasToolbarVNode(nested, seen)
+        if (found) return found
+      }
+    } else {
+      const found = findCanvasToolbarVNode(child, seen)
+      if (found) return found
+    }
+  }
+  return undefined
 }
 
 const require = createRequire(import.meta.url)
@@ -58,6 +81,7 @@ const plain = join(workspace, "纯 JSON.json")
 const strokedText = join(workspace, "描边文字.json")
 const zipPath = join(workspace, "Pixso 画板.zip")
 const imageZipPath = join(workspace, "Pixso 含图画板.zip")
+const largeImageZipPath = join(workspace, "Pixso 大画板含图.zip")
 const embeddedHash = "69b5845008d42c4e738bf8c86a42567401c2c8ae"
 const embeddedPng = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
@@ -129,8 +153,49 @@ try {
   )
   imageArchive.addFile(`导出/images/${embeddedHash}.png`, embeddedPng)
   imageArchive.writeZip(imageZipPath)
+  // Keep this fixture above the old decimal-array failure point while staying
+  // within the per-image and total Pixso image budgets.
+  const largeImages = await Promise.all(
+    [0, 1, 2].map(async () => {
+      const raw = randomBytes(1152 * 1024 * 3)
+      const data = await sharp(raw, { raw: { width: 1152, height: 1024, channels: 3 } })
+        .png({ compressionLevel: 0 })
+        .toBuffer()
+      return {
+        hash: createHash("sha1").update(data).digest("hex"),
+        data
+      }
+    })
+  )
+  const largeChildren = Array.from({ length: 10_000 }, (_, index) => ({
+    id: `large-node-${index}`,
+    type: "RECTANGLE",
+    name: `Large node ${index} ${"x".repeat(480)}`,
+    x: (index % 100) * 20,
+    y: Math.floor(index / 100) * 20,
+    width: 16,
+    height: 16,
+    fills: index < largeImages.length
+      ? [{ type: "IMAGE", scaleMode: "FILL", imageHash: largeImages[index].hash }]
+      : [{ type: "SOLID", color: { r: 0.2, g: 0.4, b: 0.8 } }]
+  }))
+  const largeJson = JSON.stringify([
+    {
+      id: "large-artboard",
+      type: "FRAME",
+      name: "Large Pixso artboard",
+      width: 2_000,
+      height: 5_000,
+      children: largeChildren
+    }
+  ])
+  const largeArchive = new AdmZip()
+  largeArchive.addFile("导出/design.json", Buffer.from(largeJson))
+  for (const image of largeImages)
+    largeArchive.addFile(`导出/images/${image.hash}.png`, image.data)
+  largeArchive.writeZip(largeImageZipPath)
   await writeFile(html, "<!doctype html><title>Pixso canvas test</title>")
-  await writeFile(preload, await readFile(join(out, "preload/index.js")))
+  await buildDesignPreload(preload)
   await build({
     platform: "node",
     target: "node22",
@@ -144,6 +209,8 @@ try {
       contents: `
       const { app, BrowserWindow, dialog, protocol } = require("electron");
       const { DatabaseSync } = require("node:sqlite");
+      const { readFile } = require("node:fs/promises");
+      const { join: pathJoin } = require("node:path");
       const sharp = require("sharp");
       const { NativeSqliteAdapter } = require("./src/main/db/native-sqlite-adapter");
       const { DesignSessionStore } = require("./src/main/services/design/session-store");
@@ -160,6 +227,7 @@ try {
         const store = new DesignSessionStore(new NativeSqliteAdapter(new DatabaseSync(${JSON.stringify(join(workspace, "design.sqlite"))})));
         const manager = new DesignRunManager(store, {execute:async()=>{},abort:()=>{},finalize:x=>x,publish:()=>{}});
         const documents = new CanvasDocumentService(store, manager);
+        const groupId = (store.listGroups()[0] ?? manager.createGroup({ title: "导入工作台" })).id;
         const host = new DesignCanvasEditorHost({resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas.js"))}});
         const window = new BrowserWindow({width:1100,height:730,show:false,webPreferences:{sandbox:true,preload:${JSON.stringify(preload)}}});
         let filePath;
@@ -168,7 +236,13 @@ try {
           return filePath ? {canceled:false,filePaths:[filePath]} : {canceled:true,filePaths:[]};
         };
         const decoderOptions = {resourcesDir:${JSON.stringify(out)},preloadPath:${JSON.stringify(join(out, "preload/design-canvas-import.js"))}};
-        const controller = registerDesignCanvasHandlers({documents,host,decoderOptions,
+        const controller = registerDesignCanvasHandlers({
+          withGroupCreation: async (id, work) => {
+            if (id != null && !store.getGroup(id)) throw new Error("分组不存在");
+            return work();
+          },
+          readSessionGroup: id => manager.get(id).meta.groupId ?? null,
+          documents,host,decoderOptions,
           workspace:() => ${JSON.stringify(workspace)},canOpen:(id)=>id === window.webContents.id});
         async function decode(file, includePreview) {
           const start = performance.now();
@@ -213,15 +287,18 @@ try {
             app.off("web-contents-created", observeDecoder);
           }
         }
-        globalThis.pixsoHarness = {window,controller,host,select:file=>{filePath=file},decode};
+        const readRevision = async (id, revision) => readFile(
+          pathJoin(${JSON.stringify(workspace)}, ".cmb-design", id, "revisions", revision + ".json"),
+          "utf8"
+        );
+        globalThis.pixsoHarness = { groupId,window,controller,host,select:file=>{filePath=file},decode,readRevision};
         await window.loadFile(${JSON.stringify(html)});
       }).catch(error=>{console.error(error);app.exit(1)});
     `
     }
   })
   async function boot(): Promise<void> {
-    const env = { ...process.env }
-    delete env.ELECTRON_RUN_AS_NODE
+    const env = designElectronEnv()
     const noSandbox = env.CMB_DESIGN_CANVAS_TEST_NO_SANDBOX === "1"
     app = await _electron.launch({
       executablePath: require("electron") as string,
@@ -240,8 +317,12 @@ try {
       operation,
       input
     ] as const)
-  const select = (file: string): Promise<void> =>
-    app!.evaluate((_electron, input) => globalThis.pixsoHarness.select(input), file)
+  const select = async (file: string): Promise<void> => {
+    await app!.evaluate(async (_electron, input) => {
+      await Promise.resolve(globalThis.pixsoHarness.select(input))
+      return true
+    }, file)
+  }
   const decode = (file: string, includePreview = false): Promise<PixsoDecodeReport> =>
     app!.evaluate((_electron, [path, preview]) => globalThis.pixsoHarness.decode(path, preview), [
       file,
@@ -344,13 +425,23 @@ try {
     )
   }
 
-  const command = { mode: "new", jobId: stage.jobId, commandId: "create" }
+  const groupId = await app!.evaluate(() => globalThis.pixsoHarness.groupId)
+  const command = {
+    mode: "new",
+    jobId: stage.jobId,
+    commandId: "create",
+    groupId,
+    initialSettings: { memoryEnabled: true, outputStyle: "concise" }
+  }
   const created = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
     "commitPixsoImport",
     command
   )
   assert.equal(created.status, "created")
   assert.deepEqual(await invoke("commitPixsoImport", command), created)
+  assert.equal(created.session.meta.groupId, groupId)
+  assert.equal(created.session.settings?.outputStyle, "concise")
+  await assert.rejects(invoke("commitPixsoImport", { ...command, groupId: undefined }))
   const id = created.session.id
   assert.equal(created.session.state.canvas?.source, "pixso_zip")
   let lease = await attach(id)
@@ -385,18 +476,18 @@ try {
     "committed"
   )
   await revisionState(1)
+  const editVectorScript = `(() => {
+    const findCanvasToolbarVNode = ${findCanvasToolbarVNode.toString()};
+    const toolbar = findCanvasToolbarVNode(document.querySelector("#app")._vnode.component.subTree);
+    if (!toolbar?.props?.adapter?.editor) throw new Error("Canvas toolbar VNode not found");
+    const editor = toolbar.props.adapter.editor;
+    editor.enterNodeEditMode(${JSON.stringify(layer("轮廓").id)});
+    editor.nodeEditSetHandle(0, "tangentStart", { x: 8, y: -5 });
+    editor.exitNodeEditMode(true);
+  })()`
   await app!.evaluate(
-    (_electron, vectorId) =>
-      globalThis.pixsoHarness.host.webContents!.executeJavaScript(
-        `(() => {
-      const toolbar = document.querySelector("#app")._vnode.component.subTree.children[0];
-      const editor = toolbar.props.adapter.editor;
-      editor.enterNodeEditMode(${JSON.stringify(vectorId)});
-      editor.nodeEditSetHandle(0, "tangentStart", { x: 8, y: -5 });
-      editor.exitNodeEditMode(true);
-    })()`
-      ),
-    layer("轮廓").id
+    (_electron, script) => globalThis.pixsoHarness.host.webContents!.executeJavaScript(script),
+    editVectorScript
   )
   await revisionState(2)
   await app!.close()
@@ -492,12 +583,20 @@ try {
   ).find(([, node]) => node.name === "如何科学规划养老 1")?.[1]
   assert.equal(reopenedRect?.fills?.[0]?.type, "IMAGE")
   assert.equal(reopenedRect?.fills?.[0]?.imageHash, embeddedHash)
-  const imageEntries = exportedImageScene.graph.images.entries as Array<
-    [string, { entries: number[] }]
-  >
-  assert.equal(imageEntries.length, 1)
-  assert.equal(imageEntries[0][0], embeddedHash)
-  assert.deepEqual(imageEntries[0][1].entries, Array.from(embeddedPng))
+  const imageEntries = exportedImageScene.graph.images.entries as Array<unknown>
+  assert.deepEqual(imageEntries, [])
+  const persistedImageRevision = JSON.parse(
+    await app!.evaluate((_electron, [sessionId, revision]) =>
+      globalThis.pixsoHarness.readRevision(sessionId, revision),
+      [imageCanvas.session.id, 0] as const
+    )
+  )
+  assert.deepEqual(persistedImageRevision.scene.graph.images.entries, [])
+  assert.equal(persistedImageRevision.assets[embeddedHash].bytes, embeddedPng.length)
+  assert.equal(
+    JSON.stringify(persistedImageRevision).includes('"$canvasType":"bytes"'),
+    false
+  )
 
   await select(imageZipPath)
   const insertImageStage = await invoke<CanvasPixsoImportStage>("stagePixsoImport", {
@@ -524,8 +623,95 @@ try {
   assert.ok(insertedRect)
   await assertImageDraws(insertedRect.id)
 
+  await select(largeImageZipPath)
+  const largeStage = await invoke<CanvasPixsoImportStage>("stagePixsoImport", {
+    mode: "new",
+    requestId: "large-bundle"
+  })
+  const largeCanvas = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
+    "commitPixsoImport",
+    { mode: "new", jobId: largeStage.jobId, commandId: "large-bundle" }
+  )
+  assert.equal(largeCanvas.status, "created")
+  const largeLease = await attach(largeCanvas.session.id)
+  const largeInitial = await revisionState(0)
+  const largeExport = await app!.evaluate(async () => {
+    const exported = await globalThis.pixsoHarness.host.command({ type: "export_scene_json" })
+    if (!("json" in exported)) throw new Error("Missing large Pixso scene")
+    return exported.json
+  })
+  assert.ok(Buffer.byteLength(largeExport) > 10 * 1024 * 1024)
+  const largeNode = largeInitial.nodes.find((node) => node.name.startsWith("Large node 0"))
+  assert.ok(largeNode)
+  const largeBatch: CanvasBatchRequest = {
+    protocol: DESIGN_CANVAS_PROTOCOL,
+    commandId: "large-edit",
+    baseRevision: 0,
+    operations: [{ type: "update_node", nodeId: largeNode.id, properties: { name: "Large node edited" } }]
+  }
+  assert.equal(
+    await app!.evaluate(
+      async (_electron, [target, edits]) =>
+        (await globalThis.pixsoHarness.controller.applyBatch(
+          globalThis.pixsoHarness.window,
+          target,
+          edits
+        )).status,
+      [largeLease, largeBatch] as const
+    ),
+    "committed"
+  )
+  await revisionState(1)
+  await invoke("history", { ...largeLease, action: "undo", commandId: "large-undo", baseRevision: 1 })
+  await revisionState(2)
+  await invoke("history", { ...largeLease, action: "redo", commandId: "large-redo", baseRevision: 2 })
+  await revisionState(3)
+  const assertLargeRevision = async (revision: number): Promise<void> => {
+    const document = JSON.parse(
+      await app!.evaluate((_electron, [sessionId, targetRevision]) =>
+        globalThis.pixsoHarness.readRevision(sessionId, targetRevision),
+        [largeCanvas.session.id, revision] as const
+      )
+    )
+    assert.deepEqual(document.scene.graph.images.entries, [])
+    assert.equal(Object.keys(document.assets).length, 3)
+    assert.equal(JSON.stringify(document).includes('"$canvasType":"bytes"'), false)
+  }
+  await assertLargeRevision(0)
+  await assertLargeRevision(1)
+  await assertLargeRevision(2)
+  await assertLargeRevision(3)
+
+  const largeInsertTarget = await attach(imageCanvas.session.id)
+  await select(largeImageZipPath)
+  const largeInsertStage = await invoke<CanvasPixsoImportStage>("stagePixsoImport", {
+    ...largeInsertTarget,
+    mode: "insert",
+    requestId: "large-insert"
+  })
+  const largeInsert = await invoke<CanvasDomCommitResult<DesignSessionSnapshot>>(
+    "commitPixsoImport",
+    {
+      ...largeInsertTarget,
+      mode: "insert",
+      jobId: largeInsertStage.jobId,
+      commandId: "large-insert",
+      baseRevision: 1
+    }
+  )
+  assert.equal(largeInsert.status, "inserted")
+  const insertedLargeRevision = JSON.parse(
+    await app!.evaluate((_electron, [sessionId, targetRevision]) =>
+      globalThis.pixsoHarness.readRevision(sessionId, targetRevision),
+      [imageCanvas.session.id, 2] as const
+    )
+  )
+  assert.deepEqual(insertedLargeRevision.scene.graph.images.entries, [])
+  assert.equal(Object.keys(insertedLargeRevision.assets).length, 4)
+  assert.equal(JSON.stringify(insertedLargeRevision).includes('"$canvasType":"bytes"'), false)
+
   console.log(
-    "Electron Pixso ZIP, embedded images, standalone JSON, editing, restart, revision conflict and undo/redo passed"
+    "Electron Pixso ZIP, binary images, large import, editing, restart, insert and undo/redo passed"
   )
 } finally {
   await app?.close().catch(() => undefined)

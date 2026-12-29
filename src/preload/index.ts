@@ -1,23 +1,48 @@
 import type { DecisionModelApi } from "../shared/decision-model"
 import type {
-  DesignRequirementPageRequest, DesignRequirementPageResult,
-  DesignRequirementBaselineRecoveryRequest, DesignRequirementBaselineRecoveryResult
+  DesignRequirementPageRequest,
+  DesignRequirementPageResult,
+  DesignRequirementBaselineRecoveryRequest,
+  DesignRequirementBaselineRecoveryResult
 } from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
 import { createFileJobsBridge } from "./file-jobs"
-import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type {
+  SidebarGuard,
+  SidebarIdentity,
+  SidebarQuery,
+  SidebarWrite,
+  SidebarPreferences
+} from "../shared/chat-sidebar"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
 import { CANVAS_API } from "../shared/design-canvas-app-ipc"
 import type { DesignCanvasApi } from "../shared/design-canvas"
-import type { DesignImportPageAssetsRequest, DesignImportPageAssetsResult } from "../shared/design-assets"
-import type { GitPanelFileDiffSummary, GitPanelFileSummary } from "../shared/git-panel-change-metadata"
-import type { GitPanelCommitOptions, GitPanelCommitResult, ManualCommitFiles, ManualCommitScope } from "../shared/git-panel-repository"
+import type {
+  DesignImportPageAssetsRequest,
+  DesignImportPageAssetsResult
+} from "../shared/design-assets"
+import type {
+  GitPanelFileDiffSummary,
+  GitPanelFileSummary
+} from "../shared/git-panel-change-metadata"
+import type {
+  GitPanelCommitOptions,
+  GitPanelCommitResult,
+  ManualCommitFiles,
+  ManualCommitScope
+} from "../shared/git-panel-repository"
 import type { ChatProject, ChatProjectChange, UserGenerationSplit } from "../shared/chat-project"
 import type { GitPushOutcome } from "../shared/git-push-recovery"
 import type { BtwRequest, BtwSkillRequestClosed } from "../shared/btw-chat"
-import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRejectOptions, GitPanelRepository, GitPanelSnapshot } from "../shared/git-panel-repository"
+import type {
+  GitPanelOperationOptions,
+  GitPanelPushOptions,
+  GitPanelRejectOptions,
+  GitPanelRepository,
+  GitPanelSnapshot
+} from "../shared/git-panel-repository"
 import type { GitGraphPage } from "../shared/git-graph"
 import type { TaskCommitBindingApi } from "../shared/task-commit-binding"
 import type {
@@ -30,29 +55,83 @@ import type {
   GitCurrentBranchResult
 } from "../shared/git-branches"
 import type { DesignUrlImportApi } from "../shared/design-url-import"
-import type { DesignSessionApi, DesignSessionChange, DesignSessionSnapshot } from "../shared/managed-design-session"
+import type {
+  DesignGroupApi,
+  DesignSessionApi,
+  DesignSessionChange,
+  DesignSessionSnapshot
+} from "../shared/managed-design-session"
+import type { DesignGateCheckpoint, DesignGateStage, DesignGateAnswer } from "../shared/design-gates"
 import type {
   DesignArtifactPackageRef,
   DesignAssetPreviewTicket,
   DesignPreviewVariationId,
+  DesignPackageBatchCommitParams,
+  DesignPackageBatchResult,
+  DesignPackageImportProgress,
   DesignPackageCommitParams,
   DesignPackageStageRequest,
   DesignPackageStageResult
 } from "../shared/design-package"
 import type { DesignTemplateApi, DesignTemplateInfo } from "../shared/design-template"
-import {
-  DESIGN_MARKET_DOWNLOAD_PROGRESS,
-  type DesignMarketApi
-} from "../shared/design-market"
+import { DESIGN_MARKET_DOWNLOAD_PROGRESS, type DesignMarketApi } from "../shared/design-market"
+import type {
+  CanvasPluginPermission,
+  CanvasPluginRecord,
+  CanvasPluginStateEvent
+} from "../shared/design-canvas-plugin"
+// Keep the main preload entry self-contained. This avoids a shared Rollup
+// chunk that sandboxed Electron preloads cannot resolve at runtime.
+const CANVAS_PLUGIN_IPC_CHANNELS = {
+  list: "canvas-plugin:list",
+  get: "canvas-plugin:get",
+  inspectZip: "canvas-plugin:inspect-zip",
+  installZip: "canvas-plugin:install-zip",
+  pickZip: "canvas-plugin:pick-zip",
+  pickDevDir: "canvas-plugin:pick-dev-dir",
+  linkDev: "canvas-plugin:link-dev",
+  unlinkDev: "canvas-plugin:unlink-dev",
+  setEnabled: "canvas-plugin:set-enabled",
+  start: "canvas-plugin:start",
+  stop: "canvas-plugin:stop",
+  restart: "canvas-plugin:restart",
+  rollback: "canvas-plugin:rollback",
+  permissions: "canvas-plugin:get-permissions",
+  grantPermission: "canvas-plugin:grant-permission",
+  revokePermission: "canvas-plugin:revoke-permission",
+  domains: "canvas-plugin:set-network-domains",
+  logs: "canvas-plugin:get-logs",
+  uninstall: "canvas-plugin:uninstall",
+  storageGet: "canvas-plugin:client-storage-get",
+  storageSet: "canvas-plugin:client-storage-set",
+  storageDelete: "canvas-plugin:client-storage-delete",
+  storageClear: "canvas-plugin:client-storage-clear",
+  storageKeys: "canvas-plugin:client-storage-keys",
+  state: "canvas-plugin:state",
+  crash: "canvas-plugin:crash",
+  crashReport: "canvas-plugin:crash-report",
+  openManager: "canvas-plugin:open-manager",
+  modalVisibility: "canvas-plugin:modal-visibility",
+  openView: "canvas-plugin:open-view",
+  closeView: "canvas-plugin:close-view",
+  networkFetch: "canvas-plugin:network-fetch"
+} as const
 import {
   DESIGN_SYSTEM_EXTRACTION_PROGRESS,
   type DesignSystemLibraryApi,
   type DesignSystemInfo
 } from "../shared/design-system"
-import { MARKET_SKILL_CATALOG_CHANGED, type MarketSkillCatalogPage } from "../shared/market-skill-catalog"
+import {
+  MARKET_SKILL_CATALOG_CHANGED,
+  type MarketSkillCatalogPage
+} from "../shared/market-skill-catalog"
 import { localBotsApi } from "./bots"
 import { createBotWorkStreamPreview } from "./bot-work-stream-preview"
-import { PROJECT_AGENT_RUN_CHANNEL, type ProjectAgentRunListener, type ProjectAgentRunEvent } from "../shared/project-agent-run"
+import {
+  PROJECT_AGENT_RUN_CHANNEL,
+  type ProjectAgentRunListener,
+  type ProjectAgentRunEvent
+} from "../shared/project-agent-run"
 import type { ProjectReportApi } from "../shared/project-analysis-report"
 import type {
   ProjectOperationsPeriodInput,
@@ -86,7 +165,13 @@ import type {
   ManagedRunScheduleIdentity,
   ManagedRunScheduleChange
 } from "../shared/managed-run-schedule"
-import type { ThreadSearchOpenRequest, ThreadSearchPage, ThreadSearchStartRequest, ThreadSearchSummary, ThreadSearchWindow } from "../shared/thread-search-types"
+import type {
+  ThreadSearchOpenRequest,
+  ThreadSearchPage,
+  ThreadSearchStartRequest,
+  ThreadSearchSummary,
+  ThreadSearchWindow
+} from "../shared/thread-search-types"
 import type {
   KnowledgeAccumulationData,
   KnowledgeOrgItem,
@@ -224,8 +309,12 @@ import type {
   AttachmentGrantParseRequest,
   ParsedInlineImage,
   SelectedImageGrantParseRequest,
-  WorkspaceChatImageRequest, ChatImageOwnerRequest, ChatImageStatusRequest, ChatImageSubmissionStatus,
-  DraftAttachmentImage, DraftChatImageRequest
+  WorkspaceChatImageRequest,
+  ChatImageOwnerRequest,
+  ChatImageStatusRequest,
+  ChatImageSubmissionStatus,
+  DraftAttachmentImage,
+  DraftChatImageRequest
 } from "../shared/file-attachment"
 import type { ParsedAttachment } from "../main/file-parser"
 import type { SkillPreviewGrantRequest, SkillPreviewGrantResult } from "../shared/skill-preview"
@@ -768,8 +857,11 @@ const api = {
           coordinatorInternalNotification,
           userMessageId,
           chatImages,
-          ...(attachmentDelivery ? { attachmentDelivery, attachmentInputs } : attachmentInputs?.partsV2
-            ? { attachmentPresentationV2: attachmentInputs } : {}),
+          ...(attachmentDelivery
+            ? { attachmentDelivery, attachmentInputs }
+            : attachmentInputs?.partsV2
+              ? { attachmentPresentationV2: attachmentInputs }
+              : {}),
           ...(legacyFrozenImageReplay === true ? { legacyFrozenImageReplay } : {}),
           ...(referencedDesignSnapshotIds?.length ? { referencedDesignSnapshotIds } : {})
         })
@@ -857,9 +949,14 @@ const api = {
         }
       }>
     },
-    cancel: (threadId: string, options?: { cancelWorkers?: boolean; reportForeground?: boolean }): Promise<boolean | void> => {
+    cancel: (
+      threadId: string,
+      options?: { cancelWorkers?: boolean; reportForeground?: boolean }
+    ): Promise<boolean | void> => {
       if (options?.cancelWorkers) {
-        return ipcRenderer.invoke("agent:cancel", { threadId, cancelWorkers: true }).then(() => undefined)
+        return ipcRenderer
+          .invoke("agent:cancel", { threadId, cancelWorkers: true })
+          .then(() => undefined)
       }
       const cancelledAt = Date.now()
       cancelledAgentAttentionThreads.set(threadId, cancelledAt)
@@ -872,7 +969,8 @@ const api = {
         .invoke("agent:cancel", { threadId, ...options })
         .then((result: boolean | { cancelled: boolean; foregroundCancelled: boolean }) => {
           const details = result && typeof result === "object" ? result : undefined
-          if (!(details?.cancelled ?? (result === true))) cancelledAgentAttentionThreads.delete(threadId)
+          if (!(details?.cancelled ?? result === true))
+            cancelledAgentAttentionThreads.delete(threadId)
           return options?.reportForeground ? Boolean(details?.foregroundCancelled) : undefined
         })
         .catch((error) => {
@@ -1045,8 +1143,18 @@ const api = {
         limit: options?.limit
       }) as Promise<{ runs: unknown[]; nextCursor: string | null }>
     },
-    archivedCards: (threadId: string, runIds: string[], attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>, afterOverview?: boolean) =>
-      ipcRenderer.invoke("workflow:archived-cards", { threadId, runIds, attempts, afterOverview }) as Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>,
+    archivedCards: (
+      threadId: string,
+      runIds: string[],
+      attempts?: Record<string, import("../shared/workflow-card").WorkflowCardAttempt>,
+      afterOverview?: boolean
+    ) =>
+      ipcRenderer.invoke("workflow:archived-cards", {
+        threadId,
+        runIds,
+        attempts,
+        afterOverview
+      }) as Promise<import("../shared/workflow-card").ArchivedWorkflowCard[]>,
     getRun: (threadId: string, runId: string): Promise<unknown | null> => {
       return ipcRenderer.invoke("workflow:get-run", { threadId, runId }) as Promise<unknown | null>
     },
@@ -1146,10 +1254,10 @@ const api = {
         ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.inspect, { threadId, snapshotIds }),
       renewDesignAttachment: (threadId, snapshotId) =>
         ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.renew, { threadId, snapshotId }),
-      listDesignAttachments: threadId => ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.list, threadId),
+      listDesignAttachments: (threadId) => ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.list, threadId),
       revokeDesignAttachment: (threadId, snapshotId) =>
         ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.revoke, { threadId, snapshotId }),
-      onDesignAttachmentsChanged: callback => {
+      onDesignAttachmentsChanged: (callback) => {
         const receive = (_event: Electron.IpcRendererEvent, threadId: string) => callback(threadId)
         ipcRenderer.on(DESIGN_ATTACHMENT_IPC.changed, receive)
         return () => ipcRenderer.removeListener(DESIGN_ATTACHMENT_IPC.changed, receive)
@@ -1160,25 +1268,38 @@ const api = {
       ipcRenderer.on("threads:chatProjectChanged", listener)
       return () => ipcRenderer.removeListener("threads:chatProjectChanged", listener)
     },
-    workspaceProjects: (): Promise<Record<string, ChatProject>> => ipcRenderer.invoke("threads:workspaceProjects"),
-    setWorkspaceProject: (path: string, project: ChatProject | null, guard?: SidebarGuard): Promise<void> =>
-      ipcRenderer.invoke("threads:setWorkspaceProject", path, project, guard),
-    setChatProject: (id: string, project: ChatProject | null, guard?: SidebarGuard): Promise<void> =>
-      ipcRenderer.invoke("threads:setChatProject", id, project, guard),
+    workspaceProjects: (): Promise<Record<string, ChatProject>> =>
+      ipcRenderer.invoke("threads:workspaceProjects"),
+    setWorkspaceProject: (
+      path: string,
+      project: ChatProject | null,
+      guard?: SidebarGuard
+    ): Promise<void> => ipcRenderer.invoke("threads:setWorkspaceProject", path, project, guard),
+    setChatProject: (
+      id: string,
+      project: ChatProject | null,
+      guard?: SidebarGuard
+    ): Promise<void> => ipcRenderer.invoke("threads:setChatProject", id, project, guard),
     searchEnabled: process.env.CMB_DISABLE_THREAD_SEARCH !== "1",
-    searchStart: (request: ThreadSearchStartRequest): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-start", request),
-    searchContinue: (cursor: string): Promise<ThreadSearchPage> => ipcRenderer.invoke("threads:search-continue", cursor),
+    searchStart: (request: ThreadSearchStartRequest): Promise<ThreadSearchPage> =>
+      ipcRenderer.invoke("threads:search-start", request),
+    searchContinue: (cursor: string): Promise<ThreadSearchPage> =>
+      ipcRenderer.invoke("threads:search-continue", cursor),
     searchCancel: (id?: string): Promise<void> => ipcRenderer.invoke("threads:search-cancel", id),
-    searchCancelNavigation: (navigationTicketId: string): Promise<void> => ipcRenderer.invoke("threads:search-cancel-navigation", navigationTicketId),
-    searchSummary: (request: ThreadSearchOpenRequest): Promise<ThreadSearchSummary | null> => ipcRenderer.invoke("threads:search-summary", request),
-    searchConfirmRoute: (request: ThreadSearchOpenRequest): Promise<boolean> => ipcRenderer.invoke("threads:search-confirm-route", request),
+    searchCancelNavigation: (navigationTicketId: string): Promise<void> =>
+      ipcRenderer.invoke("threads:search-cancel-navigation", navigationTicketId),
+    searchSummary: (request: ThreadSearchOpenRequest): Promise<ThreadSearchSummary | null> =>
+      ipcRenderer.invoke("threads:search-summary", request),
+    searchConfirmRoute: (request: ThreadSearchOpenRequest): Promise<boolean> =>
+      ipcRenderer.invoke("threads:search-confirm-route", request),
     onSearchProjectCatalogChanged: (callback: (sessionId: string) => void): (() => void) => {
       const channel = "threads:search-project-catalog-changed"
       const listener = (_event: Electron.IpcRendererEvent, sessionId: string) => callback(sessionId)
       ipcRenderer.on(channel, listener)
       return () => ipcRenderer.removeListener(channel, listener)
     },
-    searchTargetWindow: (request: ThreadSearchOpenRequest): Promise<ThreadSearchWindow> => ipcRenderer.invoke("threads:search-target-window", request),
+    searchTargetWindow: (request: ThreadSearchOpenRequest): Promise<ThreadSearchWindow> =>
+      ipcRenderer.invoke("threads:search-target-window", request),
     list: async (): Promise<Thread[]> => {
       const threads: Thread[] = []
       let beforeUpdatedAt: number | undefined
@@ -1201,7 +1322,9 @@ const api = {
     onSidebarInvalidated: (callback: () => void) => {
       const listener = () => callback()
       ipcRenderer.on("threads:sidebar-invalidated", listener)
-      return () => { ipcRenderer.removeListener("threads:sidebar-invalidated", listener) }
+      return () => {
+        ipcRenderer.removeListener("threads:sidebar-invalidated", listener)
+      }
     },
     sidebarPreferences: (includeLastChat?: boolean, includeRecent?: boolean): Promise<SidebarPreferences> =>
       ipcRenderer.invoke("threads:sidebar-preferences", includeLastChat, includeRecent),
@@ -1223,13 +1346,20 @@ const api = {
     ): Promise<Thread | null> => {
       return ipcRenderer.invoke("threads:get", threadId, options)
     },
-    create: (metadata?: Record<string, unknown>, newWorkspaceProject?: ChatProject, guard?: SidebarGuard): Promise<Thread> => {
+    create: (
+      metadata?: Record<string, unknown>,
+      newWorkspaceProject?: ChatProject,
+      guard?: SidebarGuard
+    ): Promise<Thread> => {
       return ipcRenderer.invoke("threads:create", metadata, newWorkspaceProject, guard)
     },
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
     },
-    listForkableCheckpoints: (threadId: string, guard?: SidebarGuard): Promise<ForkableCheckpoint[]> => {
+    listForkableCheckpoints: (
+      threadId: string,
+      guard?: SidebarGuard
+    ): Promise<ForkableCheckpoint[]> => {
       return ipcRenderer.invoke("threads:list-forkable-checkpoints", threadId, guard)
     },
     resolveForkCheckpointForMessage: (
@@ -1319,7 +1449,8 @@ const api = {
       return ipcRenderer.invoke("threads:exportSession", target.threadId, target)
     },
     exportSession: (
-      threadId: string, guard?: SidebarGuard
+      threadId: string,
+      guard?: SidebarGuard
     ): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> => {
       return ipcRenderer.invoke("threads:exportSession", threadId, undefined, guard)
     },
@@ -1773,33 +1904,52 @@ const api = {
     }
   },
   turnFiles: {
-    setCompactEditCapture: (enabled) => ipcRenderer.invoke("turnFiles:setCompactEditCapture", enabled),
+    setCompactEditCapture: (enabled) =>
+      ipcRenderer.invoke("turnFiles:setCompactEditCapture", enabled),
     onRecovered: (callback) => {
       const handler = () => callback()
       ipcRenderer.on("turnFiles:recovered", handler)
-      return () => { ipcRenderer.removeListener("turnFiles:recovered", handler) }
+      return () => {
+        ipcRenderer.removeListener("turnFiles:recovered", handler)
+      }
     },
     summaries: (thread, messageIds, leadingMessageId) =>
       ipcRenderer.invoke("turnFiles:summaries", thread, messageIds, leadingMessageId),
     reviewForTool: (thread, messageId, toolCallId, includeEditPatch) =>
-      ipcRenderer.invoke("turnFiles:reviewForTool", thread, messageId, toolCallId, includeEditPatch),
-    compactWriteTargets: (thread, calls) => ipcRenderer.invoke("turnFiles:compactWriteTargets", thread, calls),
-    files: (thread, turn) => ipcRenderer.invoke("turnFiles:files",thread,turn),
+      ipcRenderer.invoke(
+        "turnFiles:reviewForTool",
+        thread,
+        messageId,
+        toolCallId,
+        includeEditPatch
+      ),
+    compactWriteTargets: (thread, calls) =>
+      ipcRenderer.invoke("turnFiles:compactWriteTargets", thread, calls),
+    files: (thread, turn) => ipcRenderer.invoke("turnFiles:files", thread, turn),
     fileAction: (thread, request) => ipcRenderer.invoke("turnFiles:fileAction", thread, request),
-    workspaceStatus: (thread, paths, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
-    workspaceChanges: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "changes", request),
-    workspaceStatusPathSpellings: (thread, paths) => ipcRenderer.invoke("turnFiles:workspaceStatusPathSpellings", thread, paths),
-    workspaceLfsStatus: (thread, request) => ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "lfs", request),
-    cancelStatusFilter: (thread, request) => ipcRenderer.invoke("turnFiles:cancelStatusFilter", thread, request),
-    patch: (thread, turn, id) => ipcRenderer.invoke("turnFiles:patch",thread,turn,id),
-    preview: (thread, turn) => ipcRenderer.invoke("turnFiles:preview",thread,turn),
-    rewind: (thread, turn) => ipcRenderer.invoke("turnFiles:rewind",thread,turn)
+    workspaceStatus: (thread, paths, request) =>
+      ipcRenderer.invoke("turnFiles:workspaceStatus", thread, paths, request),
+    workspaceChanges: (thread, request) =>
+      ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "changes", request),
+    workspaceStatusPathSpellings: (thread, paths) =>
+      ipcRenderer.invoke("turnFiles:workspaceStatusPathSpellings", thread, paths),
+    workspaceLfsStatus: (thread, request) =>
+      ipcRenderer.invoke("turnFiles:workspaceStatus", thread, "lfs", request),
+    cancelStatusFilter: (thread, request) =>
+      ipcRenderer.invoke("turnFiles:cancelStatusFilter", thread, request),
+    patch: (thread, turn, id) => ipcRenderer.invoke("turnFiles:patch", thread, turn, id),
+    preview: (thread, turn) => ipcRenderer.invoke("turnFiles:preview", thread, turn),
+    rewind: (thread, turn) => ipcRenderer.invoke("turnFiles:rewind", thread, turn)
   } satisfies import("../shared/turn-file-changes").TurnFilesApi,
   workspace: {
     get: (threadId?: string): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:get", threadId)
     },
-    set: (threadId: string | undefined, path: string | null, designAttachmentPolicy?: "revoke"): Promise<string | null> => {
+    set: (
+      threadId: string | undefined,
+      path: string | null,
+      designAttachmentPolicy?: "revoke"
+    ): Promise<string | null> => {
       return ipcRenderer.invoke("workspace:set", { threadId, path, designAttachmentPolicy })
     },
     select: (threadId?: string): Promise<string | null> => {
@@ -2009,7 +2159,10 @@ const api = {
     },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
-    getManualCommitFiles: (threadId: string, options: ManualCommitScope): Promise<ManualCommitFiles> =>
+    getManualCommitFiles: (
+      threadId: string,
+      options: ManualCommitScope
+    ): Promise<ManualCommitFiles> =>
       ipcRenderer.invoke("workspace:getManualCommitFiles", { threadId, options }),
     getGitPanelMeta: (
       threadId: string,
@@ -2018,22 +2171,8 @@ const api = {
         refreshHead?: boolean
         includePushability?: boolean
       }
-    ): Promise<GitPanelSnapshot & {
-      success: boolean
-      isWorktree: boolean
-      isGitRepo?: boolean
-      taskId: string
-      changedFilesTotal?: number
-      hasPendingDiff: boolean
-      hasPushableCommit: boolean
-      panelCardNumber?: string
-      pendingCommits?: Array<{ hash: string; message: string; date: string }>
-      trackedFiles?: string[]
-      repositoryRoots?: string[]
-      worktreeBranch?: string | null
-      error?: string
-    }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<GitPanelSnapshot & {
+    ): Promise<
+      GitPanelSnapshot & {
         success: boolean
         isWorktree: boolean
         isGitRepo?: boolean
@@ -2047,7 +2186,25 @@ const api = {
         repositoryRoots?: string[]
         worktreeBranch?: string | null
         error?: string
-      }>
+      }
+    > => {
+      return ipcRenderer.invoke("workspace:getGitPanelMeta", { threadId, options }) as Promise<
+        GitPanelSnapshot & {
+          success: boolean
+          isWorktree: boolean
+          isGitRepo?: boolean
+          taskId: string
+          changedFilesTotal?: number
+          hasPendingDiff: boolean
+          hasPushableCommit: boolean
+          panelCardNumber?: string
+          pendingCommits?: Array<{ hash: string; message: string; date: string }>
+          trackedFiles?: string[]
+          repositoryRoots?: string[]
+          worktreeBranch?: string | null
+          error?: string
+        }
+      >
     },
     getGitPanelDiffs: (
       threadId: string,
@@ -2059,25 +2216,8 @@ const api = {
         commitBindingVersion?: string
         includeCommitTarget?: boolean
       }
-    ): Promise<GitPanelSnapshot & {
-      commitPreviewRevision?: string
-      unavailableFileCount?: number
-      commitPreviewTarget?: { root: string; scope: string; branch: string }
-      success: boolean
-      isWorktree: boolean
-      isGitRepo?: boolean
-      taskId: string
-      files: Array<GitPanelFileDiffSummary>
-      changedFiles?: string[]
-      changedFilesTotal?: number
-      omittedFileCount?: number
-      skippedDirs?: string[]
-      totals: { additions: number; deletions: number; fileCount: number }
-      hasPendingDiff: boolean
-      suggestedCommitMessage?: string
-      error?: string
-    }> => {
-      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<GitPanelSnapshot & {
+    ): Promise<
+      GitPanelSnapshot & {
         commitPreviewRevision?: string
         unavailableFileCount?: number
         commitPreviewTarget?: { root: string; scope: string; branch: string }
@@ -2094,7 +2234,28 @@ const api = {
         hasPendingDiff: boolean
         suggestedCommitMessage?: string
         error?: string
-      }>
+      }
+    > => {
+      return ipcRenderer.invoke("workspace:getGitPanelDiffs", { threadId, options }) as Promise<
+        GitPanelSnapshot & {
+          commitPreviewRevision?: string
+          unavailableFileCount?: number
+          commitPreviewTarget?: { root: string; scope: string; branch: string }
+          success: boolean
+          isWorktree: boolean
+          isGitRepo?: boolean
+          taskId: string
+          files: Array<GitPanelFileDiffSummary>
+          changedFiles?: string[]
+          changedFilesTotal?: number
+          omittedFileCount?: number
+          skippedDirs?: string[]
+          totals: { additions: number; deletions: number; fileCount: number }
+          hasPendingDiff: boolean
+          suggestedCommitMessage?: string
+          error?: string
+        }
+      >
     },
     getGitPanelFileDiff: (
       threadId: string,
@@ -2251,7 +2412,7 @@ const api = {
         branch
       }) as Promise<{
         success: boolean
-      canceled?: true
+        canceled?: true
         path?: string
         branch?: string
         baseBranch?: string
@@ -2275,22 +2436,26 @@ const api = {
     pushWorktree: (
       threadId: string,
       options?: GitPanelPushOptions
-    ): Promise<GitPushOutcome & {
-      autoCommitted?: boolean
-      steps?: Array<{
-        step: "pull" | "commit" | "push" | "verify" | "final"
-        status: "ok" | "failed" | "skipped"
-        detail: string
-      }>
-    }> => {
-      return ipcRenderer.invoke("workspace:pushWorktree", { threadId, options }) as Promise<GitPushOutcome & {
+    ): Promise<
+      GitPushOutcome & {
         autoCommitted?: boolean
         steps?: Array<{
           step: "pull" | "commit" | "push" | "verify" | "final"
           status: "ok" | "failed" | "skipped"
           detail: string
         }>
-      }>
+      }
+    > => {
+      return ipcRenderer.invoke("workspace:pushWorktree", { threadId, options }) as Promise<
+        GitPushOutcome & {
+          autoCommitted?: boolean
+          steps?: Array<{
+            step: "pull" | "commit" | "push" | "verify" | "final"
+            status: "ok" | "failed" | "skipped"
+            detail: string
+          }>
+        }
+      >
     },
     cancelPushWorktree: (threadId: string, operationId: string): Promise<void> =>
       ipcRenderer.invoke("workspace:cancelPushWorktree", { threadId, operationId }),
@@ -2398,19 +2563,28 @@ const api = {
     ...createFileJobsBridge(),
     readDraftChatImage: (request: DraftChatImageRequest): Promise<string> =>
       ipcRenderer.invoke("workspace:readDraftChatImage", request),
-    previewMessageDocument: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").SentDocumentQuery) =>
-      ipcRenderer.invoke("workspace:previewMessageDocument", request, query),
-    previewMessageFigures: (request: ChatImageStatusRequest, query: import("../shared/attachment-preview").PreviewQuery) =>
-      ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
-    preflightAttachmentDelivery: (request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest) =>
-      ipcRenderer.invoke("workspace:preflightAttachmentDelivery", request),
-    previewDraftFigures: (request: Omit<DraftChatImageRequest, "imageId">, query: import("../shared/attachment-preview").PreviewPixels) =>
-      ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
+    previewMessageDocument: (
+      request: ChatImageStatusRequest,
+      query: import("../shared/attachment-preview").SentDocumentQuery
+    ) => ipcRenderer.invoke("workspace:previewMessageDocument", request, query),
+    previewMessageFigures: (
+      request: ChatImageStatusRequest,
+      query: import("../shared/attachment-preview").PreviewQuery
+    ) => ipcRenderer.invoke("workspace:previewMessageFigures", request, query),
+    preflightAttachmentDelivery: (
+      request: import("../shared/ordinary-attachment-delivery").AttachmentPreflightRequest
+    ) => ipcRenderer.invoke("workspace:preflightAttachmentDelivery", request),
+    previewDraftFigures: (
+      request: Omit<DraftChatImageRequest, "imageId">,
+      query: import("../shared/attachment-preview").PreviewPixels
+    ) => ipcRenderer.invoke("workspace:previewDraftFigures", request, query),
     readMessageChatImages: (request: ChatImageStatusRequest): Promise<DraftAttachmentImage[]> =>
       ipcRenderer.invoke("workspace:readMessageChatImages", request),
     updateImageOwners: (request: ChatImageOwnerRequest): Promise<void> =>
       ipcRenderer.invoke("workspace:updateChatImageOwners", request),
-    chatImageSubmissionStatus: (request: ChatImageStatusRequest): Promise<ChatImageSubmissionStatus> =>
+    chatImageSubmissionStatus: (
+      request: ChatImageStatusRequest
+    ): Promise<ChatImageSubmissionStatus> =>
       ipcRenderer.invoke("workspace:chatImageSubmissionStatus", request),
     inspectMentionAttachment: (request: WorkspaceChatImageRequest, modelId?: string) =>
       ipcRenderer.invoke("workspace:inspectMentionAttachment", request, modelId),
@@ -2425,7 +2599,9 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseSelected", request)
     },
-    parseSelectedDocument: (request: SelectedDocumentGrantParseRequest): Promise<{
+    parseSelectedDocument: (
+      request: SelectedDocumentGrantParseRequest
+    ): Promise<{
       success: boolean
       attachment?: ParsedAttachment
       error?: string
@@ -2448,8 +2624,12 @@ const api = {
     }> => {
       return ipcRenderer.invoke("file:parseBytes", request)
     },
-    select: (scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope): Promise<AttachmentFileSelectionResult> => {
-      return scope && typeof scope === "object" ? ipcRenderer.invoke("file-jobs:select", scope) : ipcRenderer.invoke("file:select", scope)
+    select: (
+      scope?: AttachmentPickerKind | import("../shared/file-jobs").FileJobScope
+    ): Promise<AttachmentFileSelectionResult> => {
+      return scope && typeof scope === "object"
+        ? ipcRenderer.invoke("file-jobs:select", scope)
+        : ipcRenderer.invoke("file:select", scope)
     },
     selectDirectory: (options?: {
       title?: string
@@ -2474,7 +2654,7 @@ const api = {
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }> => ipcRenderer.invoke("file:read-text", filePath),
     readDataUrl: (
       filePath: string
@@ -2490,15 +2670,18 @@ const api = {
   marketSkillShortcut: {
     get: (): Promise<MarketSkillShortcutResult<MarketSkillShortcutBinding>> =>
       ipcRenderer.invoke("marketSkillShortcut:get"),
-    resolve: (selection: MarketSkillShortcutSelection): Promise<
-      MarketSkillShortcutResult<MarketSkillShortcutSkillState<SkillMetadata>>
-    > => ipcRenderer.invoke("marketSkillShortcut:resolve", selection),
-    install: (selection: MarketSkillShortcutSelection): Promise<
-      MarketSkillShortcutResult<MarketSkillShortcutSkillState<SkillMetadata>>
-    > => ipcRenderer.invoke("marketSkillShortcut:install", selection)
+    resolve: (
+      selection: MarketSkillShortcutSelection
+    ): Promise<MarketSkillShortcutResult<MarketSkillShortcutSkillState<SkillMetadata>>> =>
+      ipcRenderer.invoke("marketSkillShortcut:resolve", selection),
+    install: (
+      selection: MarketSkillShortcutSelection
+    ): Promise<MarketSkillShortcutResult<MarketSkillShortcutSkillState<SkillMetadata>>> =>
+      ipcRenderer.invoke("marketSkillShortcut:install", selection)
   },
   skills: {
-    marketCatalog: (): Promise<MarketSkillCatalogPage> => ipcRenderer.invoke("skills:marketCatalog"),
+    marketCatalog: (): Promise<MarketSkillCatalogPage> =>
+      ipcRenderer.invoke("skills:marketCatalog"),
     onMarketCatalogChanged: (callback: () => void): (() => void) => {
       const listener = () => callback()
       ipcRenderer.on(MARKET_SKILL_CATALOG_CHANGED, listener)
@@ -2604,7 +2787,11 @@ const api = {
     upload: (
       buffer: ArrayBuffer,
       fileName: string,
-      options?: { allowNestedNameDuplicates?: boolean; origin?: "market" | "local"; marketplace?: { name: string; id?: string } }
+      options?: {
+        allowNestedNameDuplicates?: boolean
+        origin?: "market" | "local"
+        marketplace?: { name: string; id?: string }
+      }
     ): Promise<{
       success: boolean
       skillName?: string
@@ -2874,7 +3061,11 @@ const api = {
       }
     },
     listenToThreadActivity: (
-      callback: (activity: { threadId: string; type: string; internalNotificationTurn?: boolean }) => void
+      callback: (activity: {
+        threadId: string
+        type: string
+        internalNotificationTurn?: boolean
+      }) => void
     ): (() => void) => {
       const channel = "scheduler:thread-activity"
       const handler = (_: unknown, activity: Parameters<typeof callback>[0]): void => {
@@ -3046,7 +3237,9 @@ const api = {
     onChanged: (callback) => {
       const handler = (_: unknown, threadId: string): void => callback(threadId)
       ipcRenderer.on("taskCommitBinding:changed", handler)
-      return () => { ipcRenderer.removeListener("taskCommitBinding:changed", handler) }
+      return () => {
+        ipcRenderer.removeListener("taskCommitBinding:changed", handler)
+      }
     },
     read: (threadId) => ipcRenderer.invoke("taskCommitBinding:read", threadId),
     open: (threadId) => ipcRenderer.invoke("taskCommitBinding:open", threadId),
@@ -3284,7 +3477,11 @@ const api = {
     }
   },
   plugins: {
-    marketSourceAccess: (type: "skill" | "plugin", name: string, id?: string): Promise<"owner" | "whitelist" | undefined> =>
+    marketSourceAccess: (
+      type: "skill" | "plugin",
+      name: string,
+      id?: string
+    ): Promise<"owner" | "whitelist" | undefined> =>
       ipcRenderer.invoke("plugins:marketSourceAccess", { type, name, id }),
     list: (): Promise<PluginMetadata[]> =>
       ipcRenderer.invoke("plugins:list") as Promise<PluginMetadata[]>,
@@ -3384,6 +3581,51 @@ const api = {
         success: boolean
         error?: string
       }>
+  },
+  designCanvasPlugins: {
+    list: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.list) as Promise<CanvasPluginRecord[]>,
+    get: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.get, id) as Promise<CanvasPluginRecord | null>,
+    inspectZip: (buffer: ArrayBuffer) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.inspectZip, buffer) as Promise<unknown>,
+    pickZip: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.pickZip) as Promise<{ canceled: boolean; fileName?: string; inspection?: unknown; buffer?: ArrayBuffer }>,
+    installZip: (buffer: ArrayBuffer, options: { allowDowngrade?: boolean; grantedPermissions?: CanvasPluginPermission[] } = {}) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.installZip, { buffer, ...options }) as Promise<CanvasPluginRecord>,
+    pickDevDir: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.pickDevDir) as Promise<{ canceled: boolean; rootDir?: string }>,
+    linkDev: (rootDir: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.linkDev, rootDir) as Promise<CanvasPluginRecord>,
+    unlinkDev: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.unlinkDev, id) as Promise<CanvasPluginRecord | null>,
+    setEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setEnabled, { id, enabled }) as Promise<CanvasPluginRecord>,
+    start: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.start, { id, ...context }) as Promise<CanvasPluginRecord>,
+    stop: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.stop, id) as Promise<CanvasPluginRecord | null>,
+    restart: (id: string, context?: { sessionId?: string; editorEpoch?: string; incarnation?: number }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.restart, { id, ...context }) as Promise<CanvasPluginRecord>,
+    permissions: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.permissions, id) as Promise<CanvasPluginPermission[]>,
+    grantPermission: (id: string, permission: CanvasPluginPermission) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.grantPermission, { id, permission }) as Promise<CanvasPluginRecord>,
+    revokePermission: (id: string, permission: CanvasPluginPermission) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.revokePermission, { id, permission }) as Promise<CanvasPluginRecord>,
+    setNetworkDomains: (id: string, domains: string[]) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.domains, { id, domains }) as Promise<CanvasPluginRecord>,
+    networkFetch: (id: string, request: { url: string; method?: string; headers?: Record<string, string>; body?: string | Uint8Array }) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.networkFetch, { id, request }),
+    rollback: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.rollback, id) as Promise<CanvasPluginRecord>,
+    logs: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.logs, id) as Promise<string[]>,
+    uninstall: (id: string, clearStorage = false) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.uninstall, { id, clearStorage }) as Promise<CanvasPluginRecord>,
+    storageGet: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageGet, { id, key }) as Promise<string | null>,
+    storageSet: (id: string, key: string, value: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageSet, { id, key, value }) as Promise<void>,
+    storageDelete: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id, key }) as Promise<void>,
+    storageClear: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageClear, id) as Promise<void>,
+    storageKeys: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, id) as Promise<string[]>,
+    openView: (id: string, bounds?: Electron.Rectangle) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, bounds }) as Promise<{ ok: boolean }>,
+    closeView: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.closeView, id) as Promise<{ ok: boolean }>,
+    setModalVisibility: (visible: boolean) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
+    onState: (callback: (event: CanvasPluginStateEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginStateEvent) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)
+    },
+    onCrash: (callback: (event: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.crash, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.crash, handler)
+    },
+    onOpenManager: (callback: () => void) => {
+      const handler = () => callback()
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.openManager, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.openManager, handler)
+    }
   },
   sandbox: {
     getMode: (): Promise<"none" | "unelevated" | "readonly" | "elevated"> =>
@@ -3511,6 +3753,10 @@ const api = {
     sendResponse: (response: UserInputResponse): void => {
       ipcRenderer.send("userInput:response", response)
     },
+    submitResponse: (response: UserInputResponse): Promise<{ accepted: boolean; code?: string }> =>
+      ipcRenderer.invoke("userInput:submit", response) as Promise<{ accepted: boolean; code?: string }>,
+    rebindDesignRequest: (requestId: string, sessionId: string, runId: string): Promise<UserInputRequest | null> =>
+      ipcRenderer.invoke("userInput:rebindDesignRequest", { requestId, sessionId, runId }) as Promise<UserInputRequest | null>,
     getPending: (threadId: string): Promise<UserInputRequest | null> =>
       ipcRenderer.invoke("userInput:getPending", threadId) as Promise<UserInputRequest | null>,
     onRequest: (threadId: string, callback: (request: UserInputRequest) => void): (() => void) => {
@@ -4092,6 +4338,14 @@ const api = {
       data?: import("../shared/product-mode-operations").ProductOperationsData
       error?: string
     }> => ipcRenderer.invoke("dashboard:productModeOperations", range, opts),
+    designModeOperations: (
+      range: { from: string; to: string },
+      opts?: { upperOrgLv1?: string[] }
+    ): Promise<{
+      success: boolean
+      data?: import("../shared/design-mode-operations").DesignOperationsData
+      error?: string
+    }> => ipcRenderer.invoke("dashboard:designModeOperations", range, opts),
     projectReportWorkspace: (): ReturnType<ProjectReportApi["projectReportWorkspace"]> =>
       ipcRenderer.invoke("dashboard:projectReportWorkspace"),
     projectReportRead: (
@@ -4215,7 +4469,9 @@ const api = {
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeRoomPeople", roomId, opts),
-    knowledgeUserDetails: (opts?: DashboardOrgScope): Promise<{
+    knowledgeUserDetails: (
+      opts?: DashboardOrgScope
+    ): Promise<{
       success: boolean
       data?: KnowledgeUserDetails
       error?: string
@@ -4229,7 +4485,9 @@ const api = {
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeActiveDetails", opts),
-    knowledgeReadDetails: (opts?: DashboardOrgScope): Promise<{
+    knowledgeReadDetails: (
+      opts?: DashboardOrgScope
+    ): Promise<{
       success: boolean
       data?: KnowledgeReadDetails
       error?: string
@@ -4253,7 +4511,9 @@ const api = {
       error?: string
       cancelled?: boolean
     }> => ipcRenderer.invoke("dashboard:knowledgeProjectStats", range, opts),
-    knowledgeRecentConstraintFiles: (opts?: DashboardOrgScope): Promise<{
+    knowledgeRecentConstraintFiles: (
+      opts?: DashboardOrgScope
+    ): Promise<{
       success: boolean
       data?: KnowledgeRecentConstraintFiles
       error?: string
@@ -4505,7 +4765,10 @@ const api = {
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:userList", range, options),
-    userGenerationSplit: (sapId: string, range: { from: string; to: string }): Promise<{ success: boolean; data?: UserGenerationSplit; error?: string }> =>
+    userGenerationSplit: (
+      sapId: string,
+      range: { from: string; to: string }
+    ): Promise<{ success: boolean; data?: UserGenerationSplit; error?: string }> =>
       ipcRenderer.invoke("dashboard:userGenerationSplit", sapId, range),
     userDetail: (
       sapId: string,
@@ -4586,7 +4849,12 @@ const api = {
     userProfiles: (
       sapIds: string[],
       options?: {
-        family?: "dashboard-market" | "project-mode-market" | "awards-market" | "harness-market" | "customize-market"
+        family?:
+          | "dashboard-market"
+          | "project-mode-market"
+          | "awards-market"
+          | "harness-market"
+          | "customize-market"
       }
     ): Promise<{
       success: boolean
@@ -5056,9 +5324,15 @@ const api = {
   },
   design: {
     describeScope: ((attachment) =>
-      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.scope, attachment)) satisfies DesignAttachmentApi["describeScope"],
+      ipcRenderer.invoke(
+        DESIGN_ATTACHMENT_IPC.scope,
+        attachment
+      )) satisfies DesignAttachmentApi["describeScope"],
     attachToThread: ((request) =>
-      ipcRenderer.invoke(DESIGN_ATTACHMENT_IPC.attach, request)) satisfies DesignAttachmentApi["attachToThread"],
+      ipcRenderer.invoke(
+        DESIGN_ATTACHMENT_IPC.attach,
+        request
+      )) satisfies DesignAttachmentApi["attachToThread"],
     canvas: {
       pickImageAssets: (request) => ipcRenderer.invoke(CANVAS_API.pickImageAssets, request),
       placeImage: (request) => ipcRenderer.invoke(CANVAS_API.placeImage, request),
@@ -5068,8 +5342,10 @@ const api = {
       setTheme: (request) => ipcRenderer.invoke(CANVAS_API.setTheme, request),
       refresh: (request) => ipcRenderer.invoke(CANVAS_API.refresh, request),
       flush: (request) => ipcRenderer.invoke(CANVAS_API.flush, request),
+      inspect: (request: { sessionId: string; selection?: string[] }) => ipcRenderer.invoke(CANVAS_API.inspect, request),
       detach: (request) => ipcRenderer.invoke(CANVAS_API.detach, request),
       getPreview: (request) => ipcRenderer.invoke(CANVAS_API.preview, request),
+      getInteractivePreview: (request) => ipcRenderer.invoke(CANVAS_API.interactivePreview, request),
       history: (request) => ipcRenderer.invoke(CANVAS_API.history, request),
       stageImport: (request) => ipcRenderer.invoke(CANVAS_API.stageImport, request),
       commitImport: (request) => ipcRenderer.invoke(CANVAS_API.commitImport, request),
@@ -5081,17 +5357,26 @@ const api = {
       commitDomImport: (request) => ipcRenderer.invoke(CANVAS_API.commitDomImport, request),
       cancelDomImport: (request) => ipcRenderer.invoke(CANVAS_API.cancelDomImport, request),
       onDomImportProgress: (listener) => {
-        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        const receive = (
+          _event: Electron.IpcRendererEvent,
+          progress: Parameters<typeof listener>[0]
+        ) => listener(progress)
         ipcRenderer.on(CANVAS_API.domImportProgress, receive)
         return () => ipcRenderer.removeListener(CANVAS_API.domImportProgress, receive)
       },
       onStatus: (listener) => {
-        const receive = (_event: Electron.IpcRendererEvent, status: Parameters<typeof listener>[0]) => listener(status)
+        const receive = (
+          _event: Electron.IpcRendererEvent,
+          status: Parameters<typeof listener>[0]
+        ) => listener(status)
         ipcRenderer.on(CANVAS_API.status, receive)
         return () => ipcRenderer.removeListener(CANVAS_API.status, receive)
       },
       onJobProgress: (listener) => {
-        const receive = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) => listener(progress)
+        const receive = (
+          _event: Electron.IpcRendererEvent,
+          progress: Parameters<typeof listener>[0]
+        ) => listener(progress)
         ipcRenderer.on(CANVAS_API.jobProgress, receive)
         return () => ipcRenderer.removeListener(CANVAS_API.jobProgress, receive)
       }
@@ -5103,8 +5388,11 @@ const api = {
         designSystemKey
       )) satisfies DesignTemplateApi["importTemplate"],
     updateTemplateAssociation: ((reference, designSystemKey) =>
-      ipcRenderer.invoke("design:update-template-association", reference, designSystemKey)
-    ) satisfies DesignTemplateApi["updateTemplateAssociation"],
+      ipcRenderer.invoke(
+        "design:update-template-association",
+        reference,
+        designSystemKey
+      )) satisfies DesignTemplateApi["updateTemplateAssociation"],
     listImportedTemplates: (() =>
       ipcRenderer.invoke(
         "design:list-imported-templates"
@@ -5149,7 +5437,51 @@ const api = {
       return () => ipcRenderer.removeListener(DESIGN_SYSTEM_EXTRACTION_PROGRESS, listener)
     }) satisfies DesignSystemLibraryApi["onSystemExtractionProgress"],
     sessions: {
-      openCommitReview: (request) => ipcRenderer.invoke("design:session-commit-review-open", request),
+      goalControl: (sessionId, message, options) =>
+        ipcRenderer.invoke("design:session-goal-control", { sessionId, message, ...options }),
+      getGoalState: (sessionId) => ipcRenderer.invoke("design:session-goal-state", sessionId),
+      getGoalEvents: (sessionId, limit) => ipcRenderer.invoke("design:session-goal-events", sessionId, limit),
+      listGroups: () => ipcRenderer.invoke("design:groups-list"),
+      createGroup: (request) => ipcRenderer.invoke("design:group-create", request),
+      renameGroup: (request) => ipcRenderer.invoke("design:group-rename", request),
+      setGroupDefaults: (request) => ipcRenderer.invoke("design:group-defaults-set", request),
+      setGroupPinned: (request) => ipcRenderer.invoke("design:group-pin", request),
+      reorderGroup: (request) => ipcRenderer.invoke("design:group-reorder", request),
+      promoteSessionToGroup: (request) => ipcRenderer.invoke("design:group-promote", request),
+      expandSessionToGroup: (request) => ipcRenderer.invoke("design:session-expand-to-group", request),
+      setSessionGroup: (request) => ipcRenderer.invoke("design:session-group-set", request),
+      reorderSession: (request) => ipcRenderer.invoke("design:session-reorder", request),
+      setSessionPinned: (request) => ipcRenderer.invoke("design:session-pin", request),
+      listGroupRoutes: (groupId) => ipcRenderer.invoke("design:group-routes-list", groupId),
+      getGroupFlowMap: (groupId) => ipcRenderer.invoke("design:group-flow-map", groupId),
+      resolveGroupRoute: (groupId, routePath) =>
+        ipcRenderer.invoke("design:group-route-resolve", { groupId, routePath }),
+      updateSessionRoute: (request) => ipcRenderer.invoke("design:session-route-update", request),
+      exportGroupZip: (request) => ipcRenderer.invoke("design:group-export-zip", request),
+      exportGroupFolder: (request) => ipcRenderer.invoke("design:group-export-folder", request),
+      listGroupDeliverables: (groupId) => ipcRenderer.invoke("design:group-deliverables-list", groupId),
+      startGate: (request) => ipcRenderer.invoke("design:gate-start", request) as Promise<DesignGateCheckpoint>,
+      getGateCheckpoint: (sessionId: string, stage: DesignGateStage) =>
+        ipcRenderer.invoke("design:gate-checkpoint-get", { sessionId, stage }) as Promise<DesignGateCheckpoint | null>,
+      submitGateAnswer: (answer: Omit<DesignGateAnswer, "windowId">) =>
+        ipcRenderer.invoke("design:gate-answer-submit", answer) as Promise<DesignGateCheckpoint>,
+      cancelGate: (request: { sessionId: string; stage: DesignGateStage }) =>
+        ipcRenderer.invoke("design:gate-cancel", request) as Promise<DesignGateCheckpoint>,
+      removeGroup: (request) => ipcRenderer.invoke("design:group-delete", request),
+      onGroupsChanged: (listener) => {
+        const handler = (_event: unknown, change: Parameters<typeof listener>[0]) =>
+          listener(change)
+        ipcRenderer.on("design:groups-changed", handler)
+        return () => ipcRenderer.removeListener("design:groups-changed", handler)
+      },
+      onGroupDeleteProgress: (listener) => {
+        const handler = (_event: unknown, progress: Parameters<typeof listener>[0]) =>
+          listener(progress)
+        ipcRenderer.on("design:group-delete-progress", handler)
+        return () => ipcRenderer.removeListener("design:group-delete-progress", handler)
+      },
+      openCommitReview: (request) =>
+        ipcRenderer.invoke("design:session-commit-review-open", request),
       decideApproval: (request) => ipcRenderer.invoke("design:session-approval-decide", request),
       patchSettings: (request) => ipcRenderer.invoke("design:session-settings-patch", request),
       getSystemPromptPreview: (id) => ipcRenderer.invoke("design:session-prompt-preview", id),
@@ -5164,7 +5496,7 @@ const api = {
       migrate: (seeds) => ipcRenderer.invoke("design:sessions-migrate", seeds),
       list: () => ipcRenderer.invoke("design:sessions-list"),
       create: (seed) => ipcRenderer.invoke("design:session-create", seed),
-      open: (id) => ipcRenderer.invoke("design:session-open", id),
+      open: (id, options) => ipcRenderer.invoke("design:session-open", id, options),
       close: (id) => ipcRenderer.invoke("design:session-close", id),
       patch: (id, patch, meta) => ipcRenderer.invoke("design:session-patch", { id, patch, meta }),
       rename: (request) => ipcRenderer.invoke("design:session-rename", request),
@@ -5174,16 +5506,32 @@ const api = {
       saveBriefAnswer: (answer) => ipcRenderer.invoke("design:session-brief-answer", answer),
       confirmBrief: (command) => ipcRenderer.invoke("design:session-confirm-brief", command),
       stop: (id) => ipcRenderer.invoke("design:session-stop", id),
-      setWorkspace: (id, path) => ipcRenderer.invoke("design:session-workspace", { id, path }),
-      retry: (id, requestId) => ipcRenderer.invoke("design:session-retry", { id, requestId }),
+      setWorkspace: (id, workspaceParentPath, expectedWorkspaceRevision) =>
+        ipcRenderer.invoke("design:session-workspace", {
+          id,
+          workspaceParentPath,
+          expectedWorkspaceRevision
+        }),
+      useRequirementWorkspace: (request) =>
+        ipcRenderer.invoke("design:session-requirement-workspace", request),
+      retry: (id, requestId, expectedWorkspaceRevision) =>
+        ipcRenderer.invoke("design:session-retry", { id, requestId, expectedWorkspaceRevision }),
       delete: (id) => ipcRenderer.invoke("design:session-delete", id),
       markRead: (id, seq) => ipcRenderer.invoke("design:session-read", { id, seq }),
       onChange: (listener) => {
         const handler = (_event: unknown, change: DesignSessionChange) => listener(change)
         ipcRenderer.on("design:sessions-changed", handler)
         return () => ipcRenderer.removeListener("design:sessions-changed", handler)
+      },
+      onCanvasPreviewMode: (listener) => {
+        const handler = (_event: unknown, payload: { sessionId?: unknown; mode?: unknown }) => {
+          if ((payload.mode === "preview" || payload.mode === "editor") && typeof payload.sessionId === "string")
+            listener({ sessionId: payload.sessionId, mode: payload.mode })
+        }
+        ipcRenderer.on("design:canvas-preview-mode", handler)
+        return () => ipcRenderer.removeListener("design:canvas-preview-mode", handler)
       }
-    } satisfies DesignSessionApi,
+    } satisfies DesignSessionApi & DesignGroupApi,
     generate: (
       sessionId: string,
       prompt: string,
@@ -5192,6 +5540,8 @@ const api = {
         token?: string
         html?: string
         error?: string
+        errorCode?: string
+        preserveGate?: boolean
         event?: unknown
         artifactPath?: string
         metadata?: unknown
@@ -5208,6 +5558,8 @@ const api = {
           token?: string
           html?: string
           error?: string
+          errorCode?: string
+          preserveGate?: boolean
           event?: unknown
           artifactPath?: string
           metadata?: unknown
@@ -5215,7 +5567,7 @@ const api = {
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)
@@ -5233,13 +5585,15 @@ const api = {
       tabId: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("design:save-artifact", {
         tabId,
         html,
         workspacePath,
-        metadata
+        metadata,
+        workspaceGuard
       }) as Promise<{
         success: boolean
         filePath?: string
@@ -5249,13 +5603,15 @@ const api = {
       filePath: string,
       html: string,
       workspacePath?: string,
-      metadata?: Record<string, unknown>
+      metadata?: Record<string, unknown>,
+      workspaceGuard?: import("../shared/managed-design-session").DesignWorkspaceGuard
     ): Promise<{ success: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("design:save-artifact-file", {
         filePath,
         html,
         workspacePath,
-        metadata
+        metadata,
+        workspaceGuard
       }) as Promise<{
         success: boolean
         filePath?: string
@@ -5278,7 +5634,11 @@ const api = {
         keep
       )) satisfies DesignUrlImportApi["finishUrlImport"],
     commitUrlImport: ((requestId, commit) =>
-      ipcRenderer.invoke("design:commit-url-import", requestId, commit)) satisfies DesignUrlImportApi["commitUrlImport"],
+      ipcRenderer.invoke(
+        "design:commit-url-import",
+        requestId,
+        commit
+      )) satisfies DesignUrlImportApi["commitUrlImport"],
     prepareUrlImportForEditing: ((requestId, sessionId) =>
       ipcRenderer.invoke(
         "design:prepare-url-import-for-editing",
@@ -5291,8 +5651,10 @@ const api = {
         url
       )) satisfies DesignUrlImportApi["openImportBrowser"],
     controlImportInteractions: ((action) =>
-      ipcRenderer.invoke("design:control-import-interactions", action)
-    ) satisfies DesignUrlImportApi["controlImportInteractions"],
+      ipcRenderer.invoke(
+        "design:control-import-interactions",
+        action
+      )) satisfies DesignUrlImportApi["controlImportInteractions"],
     onUrlImportProgress: ((callback) => {
       const listener = (_event: unknown, progress: Parameters<typeof callback>[0]) =>
         callback(progress)
@@ -5303,6 +5665,15 @@ const api = {
       ipcRenderer.invoke("design:stage-import-package", request),
     cancelImportPackage: (stageId: string): Promise<{ canceled: boolean }> =>
       ipcRenderer.invoke("design:cancel-import-package", { stageId }),
+    commitImportPackageBatch: (
+      params: DesignPackageBatchCommitParams
+    ): Promise<DesignPackageBatchResult> =>
+      ipcRenderer.invoke("design:commit-import-package-batch", params),
+    onImportPackageProgress: (listener: (progress: DesignPackageImportProgress) => void) => {
+      const handler = (_event: unknown, progress: DesignPackageImportProgress) => listener(progress)
+      ipcRenderer.on("design:import-package-progress", handler)
+      return () => ipcRenderer.removeListener("design:import-package-progress", handler)
+    },
     commitImportPackage: (
       params: DesignPackageCommitParams
     ): Promise<{
@@ -5315,28 +5686,42 @@ const api = {
       error?: string
     }> => ipcRenderer.invoke("design:commit-import-package", params),
     importPageAssets: (request: DesignImportPageAssetsRequest) =>
-      ipcRenderer.invoke("design:import-page-assets", request) as Promise<DesignImportPageAssetsResult>,
-    readRequirementDesignPage: (request: DesignRequirementPageRequest): Promise<DesignRequirementPageResult> =>
+      ipcRenderer.invoke(
+        "design:import-page-assets",
+        request
+      ) as Promise<DesignImportPageAssetsResult>,
+    readRequirementDesignPage: (
+      request: DesignRequirementPageRequest
+    ): Promise<DesignRequirementPageResult> =>
       ipcRenderer.invoke("design:read-requirement-design-page", request),
-    recoverRequirementBaseline: (request: DesignRequirementBaselineRecoveryRequest): Promise<DesignRequirementBaselineRecoveryResult> =>
+    recoverRequirementBaseline: (
+      request: DesignRequirementBaselineRecoveryRequest
+    ): Promise<DesignRequirementBaselineRecoveryResult> =>
       ipcRenderer.invoke("design:recover-requirement-baseline", request),
     acquirePreviewUrl: (
       sessionId: string,
       kind: "canvas" | "draft",
       runId?: string,
-      variationId?: DesignPreviewVariationId
+      variationId?: DesignPreviewVariationId,
+      search?: string,
+      hash?: string
     ): Promise<{
       success: boolean
       ticket?: DesignAssetPreviewTicket
       error?: string
-    }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId }),
+      }> => ipcRenderer.invoke("design:acquire-preview-url", { sessionId, kind, runId, variationId, search, hash }),
     releasePreviewUrl: (token: string): Promise<{ released: boolean }> =>
       ipcRenderer.invoke("design:release-preview-url", { token }),
+    transferDraftAttachments: (draftId: string, sessionId: string): Promise<{ success: boolean; error?: string }> =>
+      ipcRenderer.invoke("design:transfer-draft-attachments", { draftId, sessionId }),
+    readAttachmentImage: (sessionId: string, attachmentId: string): Promise<{ base64: string; mimeType: string }> =>
+      ipcRenderer.invoke("design:read-attachment-image", { sessionId, attachmentId }),
     syncContextFiles: (params: {
       workspacePath?: string
+      expectedWorkspaceRevision?: number
       designSessionId?: string
       kind: "attachments" | "code"
-      files: Array<{ filename: string; sourcePath?: string; content?: string }>
+      files: Array<{ filename: string; sourcePath?: string; attachmentId?: string; attachmentScope?: "design" | "design-draft"; content?: string }>
     }): Promise<{
       success: boolean
       dirPath?: string
@@ -5451,7 +5836,8 @@ const api = {
       artifactId?: string,
       sourceArtifactPath?: string,
       designSessionId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ): (() => void) => {
       const channel = `design:stream:${sessionId}`
       const handler = (
@@ -5461,6 +5847,8 @@ const api = {
           token?: string
           html?: string
           error?: string
+          errorCode?: string
+          preserveGate?: boolean
           event?: unknown
           artifactPath?: string
           metadata?: unknown
@@ -5468,7 +5856,7 @@ const api = {
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)
@@ -5488,7 +5876,8 @@ const api = {
         artifactId,
         sourceArtifactPath,
         designSessionId,
-        designSystemId
+        designSystemId,
+        attachmentImageIds
       })
       return () => ipcRenderer.removeListener(channel, handler)
     },
@@ -5500,25 +5889,35 @@ const api = {
         question?: unknown
         questions?: unknown[]
         error?: string
+        errorCode?: string
+        preserveGate?: boolean
       }) => void,
       modelId?: string,
-      designSystemId?: string
+      designSystemId?: string,
+      attachmentImageIds?: string[]
     ): (() => void) => {
       const channel = `design:questions:${sessionId}`
       const handler = (
         _: unknown,
-        data: { type: string; question?: unknown; questions?: unknown[]; error?: string }
+        data: {
+          type: string
+          question?: unknown
+          questions?: unknown[]
+          error?: string
+          errorCode?: string
+          preserveGate?: boolean
+        }
       ): void => {
         onEvent(data)
         if (data.type === "done" || data.type === "error" || data.type === "cancelled") {
-          if (data.type === "error") {
+          if (data.type === "error" && !data.preserveGate && data.errorCode !== "design-gate-pending") {
             ipcRenderer.invoke("design:cancel", sessionId).catch(() => undefined)
           }
           ipcRenderer.removeListener(channel, handler)
         }
       }
       ipcRenderer.on(channel, handler)
-      ipcRenderer.send("design:ask-questions", { sessionId, prompt, modelId, designSystemId })
+      ipcRenderer.send("design:ask-questions", { sessionId, prompt, modelId, designSystemId, attachmentImageIds })
       return () => ipcRenderer.removeListener(channel, handler)
     },
     generateFromImage: (
@@ -5562,7 +5961,10 @@ const api = {
     getActor: (() =>
       ipcRenderer.invoke("design-market:get-actor")) satisfies DesignMarketApi["getActor"],
     listCatalog: ((query) =>
-      ipcRenderer.invoke("design-market:list-catalog", query)) satisfies DesignMarketApi["listCatalog"],
+      ipcRenderer.invoke(
+        "design-market:list-catalog",
+        query
+      )) satisfies DesignMarketApi["listCatalog"],
     getSystemDetail: ((systemId) =>
       ipcRenderer.invoke(
         "design-market:get-system-detail",
@@ -5574,9 +5976,13 @@ const api = {
         templateId
       )) satisfies DesignMarketApi["getTemplateDetail"],
     listMyUploads: (() =>
-      ipcRenderer.invoke("design-market:list-my-uploads")) satisfies DesignMarketApi["listMyUploads"],
+      ipcRenderer.invoke(
+        "design-market:list-my-uploads"
+      )) satisfies DesignMarketApi["listMyUploads"],
     listDownloaded: (() =>
-      ipcRenderer.invoke("design-market:list-downloaded")) satisfies DesignMarketApi["listDownloaded"],
+      ipcRenderer.invoke(
+        "design-market:list-downloaded"
+      )) satisfies DesignMarketApi["listDownloaded"],
     extractPalette: ((markdown) =>
       ipcRenderer.invoke(
         "design-market:extract-palette",
@@ -5766,10 +6172,8 @@ const api = {
         entryPath
       )) satisfies DesignMarketApi["previewDownloadedTemplate"],
     onDownloadProgress: ((callback) => {
-      const listener = (
-        _event: Electron.IpcRendererEvent,
-        event: Parameters<typeof callback>[0]
-      ) => callback(event)
+      const listener = (_event: Electron.IpcRendererEvent, event: Parameters<typeof callback>[0]) =>
+        callback(event)
       ipcRenderer.on(DESIGN_MARKET_DOWNLOAD_PROGRESS, listener)
       return () => ipcRenderer.removeListener(DESIGN_MARKET_DOWNLOAD_PROGRESS, listener)
     }) satisfies DesignMarketApi["onDownloadProgress"]
@@ -5909,7 +6313,12 @@ const api = {
       ipcRenderer.invoke("git:readBranchHead", gitDir),
     cancelBranchHead: (): Promise<void> => ipcRenderer.invoke("git:cancelBranchHead"),
     cancelCommitGraph: (): Promise<void> => ipcRenderer.invoke("git:cancelCommitGraph"),
-    getCommitGraph: (cwd?: string, skip = 0, snapshot?: string, forDialog?: true): Promise<GitGraphPage> =>
+    getCommitGraph: (
+      cwd?: string,
+      skip = 0,
+      snapshot?: string,
+      forDialog?: true
+    ): Promise<GitGraphPage> =>
       ipcRenderer.invoke("git:getCommitGraph", { cwd, skip, snapshot, forDialog }),
     cancelBranchList: (): Promise<void> => ipcRenderer.invoke("git:cancelBranchList"),
     listBranches: (

@@ -117,6 +117,7 @@ interface RequestUserInputToolContext {
   interactionWaitHooks?: RuntimeInteractionWaitHooks
   requestUserInputConfig?: HarnessRequestUserInputConfig
   enableBotQuestionOptions?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
 }
 
 // The renderer has one pending question per thread. Queue only the trusted
@@ -166,6 +167,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         waitStarted = true
         const response = await requestUserInput({
           threadId: context.threadId,
+          kind: context.designBinding ? "design_skill_question" : undefined,
           questions: removeFreeformOptions(input.questions),
           autoResolutionMs,
           autoResolution: {
@@ -173,9 +175,10 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             message: userMessage
           },
           abortSignal: signal,
-          allowDeferredRenderer: context.allowDeferredRenderer
+          allowDeferredRenderer: context.allowDeferredRenderer,
+          designBinding: context.designBinding
         })
-        if (!context.abortSignal?.aborted) {
+        if (!signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",
@@ -244,7 +247,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         // cleanup deliberately does not call onWaitEnd: the owning transport is
         // already terminalizing the event and must not transition it back to
         // executing.
-        if (waitStarted && !context.abortSignal?.aborted) {
+        if (waitStarted && !signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",

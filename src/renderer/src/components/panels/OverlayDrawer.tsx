@@ -192,7 +192,7 @@ export function OverlayDrawer({
         >
           <div className="absolute inset-y-0 left-1 w-px bg-border transition-colors group-hover:bg-border-emphasis group-active:bg-primary/70" />
         </div>}
-        <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/70 px-3">
+        <div className="flex h-10 shrink-0 items-center justify-between border-b border-border/70 bg-white px-3 dark:bg-background-elevated">
           <span className="text-sm font-semibold text-foreground">{title}</span>
           <button
             type="button"

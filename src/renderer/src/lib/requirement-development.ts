@@ -143,7 +143,7 @@ export function removeRequirementDevelopmentAssociation(
     const existing = current.requirements[requirementId]
     if (!existing || Object.keys(existing.developmentThreads).length === 0) return current
     const requirements = { ...current.requirements }
-    if (Object.keys(existing.designSessions).length || existing.remoteFeatureId) {
+    if (Object.keys(existing.designSessions).length || existing.remoteFeatureId || existing.topic !== undefined) {
       requirements[requirementId] = { ...existing, developmentThreads: {} }
     } else delete requirements[requirementId]
     return { ...current, requirements }
@@ -219,6 +219,16 @@ export function findRequirementDevelopmentThreads(
   return threads
     .filter((thread) => getRequirementDevelopmentMetadata(thread)?.requirementId === requirementId)
     .sort((left, right) => right.updated_at.getTime() - left.updated_at.getTime())
+}
+
+export function resolveRequirementDevelopmentThreadId(
+  requirement: Pick<RequirementRecord, "id" | "developmentThreadIds">,
+  developmentThreads: Thread[],
+  storage?: RequirementDevelopmentThreadStorage
+): string | null {
+  return developmentThreads[0]?.thread_id ??
+    requirement.developmentThreadIds.find((threadId) => threadId.trim()) ??
+    findRequirementDevelopmentAssociation(requirement.id, storage)?.threadId ?? null
 }
 
 function absoluteRequirementFilePath(workspacePath: string, filePath: string): string {

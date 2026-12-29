@@ -1,16 +1,31 @@
 import type { DesignRequirementOrigin } from "../../../../shared/requirement-design-source"
-import type { CanvasImageRef, CanvasRunProgress, CanvasSessionMeta, CanvasViewportState } from "../../../../shared/design-canvas"
+import type {
+  CanvasImageRef,
+  CanvasRunProgress,
+  CanvasSessionMeta,
+  CanvasViewportState
+} from "../../../../shared/design-canvas"
 import type { DesignBrief, DesignOutputMode } from "../../../../shared/managed-design-session"
+import type { CanvasPlanningProfile } from "../../../../shared/design-canvas-plan"
 import type { DesignPageAssetRef } from "../../../../shared/design-assets"
-import type { FileAttachment as BaseFileAttachment } from "@/types"
+import type { FileAttachment as BaseFileAttachment, UserInputRequest } from "@/types"
 import type { DesignTemplateReference } from "../../../../shared/design-template"
-import type { DesignDraftPreview, DesignGenerationMetrics } from "../../../../shared/design-progressive"
+import type {
+  DesignDraftPreview,
+  DesignGenerationMetrics
+} from "../../../../shared/design-progressive"
 import type { DesignLiveOutput } from "../../../../shared/design-live-output"
 import type { DesignTweaksState } from "../../../../shared/design-tweaks"
-import type { DesignAppliedPatch, DesignPatchMetrics, DesignPatchStatus } from "../../../../shared/design-patch"
+import type {
+  DesignAppliedPatch,
+  DesignPatchMetrics,
+  DesignPatchStatus
+} from "../../../../shared/design-patch"
 import type { DesignArtifactPackageRef } from "../../../../shared/design-package"
 import type { ModelInputModality } from "../../../../shared/model-catalog"
 import type { ModelRetryInfo } from "../../../../shared/model-retry-settings"
+import type { DesignSkillCapabilities } from "../../../../shared/design-skill-capabilities"
+import type { DesignReadOnlyTurn } from "../../../../shared/managed-design-session"
 
 export type FileAttachment = BaseFileAttachment & {
   /** A captured page kept as a per-message reference, rather than a generated design. */
@@ -27,7 +42,7 @@ export const SINGLE_DESIGN_TAB_LABEL = "Design"
 
 export interface MessageAttachment {
   filename: string
-  kind: "code" | "doc" | "link"
+  kind: "code" | "doc" | "image" | "link"
   meta?: string
 }
 
@@ -42,6 +57,9 @@ export interface Message {
   isStreaming?: boolean
   isIteration?: boolean
   imageUrl?: string
+  imageUrls?: string[]
+  /** IDs are resolved through the owning Design session when the message is rendered. */
+  imageAttachmentIds?: string[]
   executionEvents?: DesignExecutionEvent[]
   errorCode?: string
   modelRetry?: DesignModelRetryState | null
@@ -92,7 +110,7 @@ export interface DesignCreationSelection {
     mode: "select" | "upload" | "none"
     namespaceId: string | null
     pathName: string | null
-    requirement: { code: string; title: string } | null
+    requirement: { code: string; title: string; summary?: string } | null
     implementationDetails: Array<{ title: string; code: string }>
     path: string | null
     attachment?: FileAttachment | null
@@ -258,11 +276,14 @@ export interface SkillInfo {
   mode?: string
   platform?: string | null
   scenario?: string
+  capabilities?: DesignSkillCapabilities
 }
 
 export interface DesignSkillReference {
   name: string
   path: string
+  source?: "skill" | "template"
+  capabilities?: DesignSkillCapabilities
 }
 
 export interface FloatingPanelPosition {
@@ -362,10 +383,12 @@ export interface TabState {
   /** Captured by the main process at the point of import. */
   requirementOrigin?: DesignRequirementOrigin
   outputMode?: DesignOutputMode
+  multiPageMode?: import("../../../../shared/managed-design-session").DesignMultiPageMode
   brief?: DesignBrief
   canvas?: CanvasSessionMeta
   canvasRun?: CanvasRunProgress
   canvasPreferences?: string[]
+  canvasPlanningProfile?: CanvasPlanningProfile
   canvasViewport?: CanvasViewportState
   assetBackedPreview?: boolean
   singleVariant?: boolean
@@ -437,9 +460,17 @@ export interface TabState {
   variationPanelPosition: FloatingPanelPosition | null
   apiHistory: Array<{ role: "user" | "assistant"; content: string }>
   pendingApproval: DesignApprovalRequest | null
+  pendingUserInput?: UserInputRequest | null
+  pendingUserInputs?: UserInputRequest[]
+  readOnlyTurns?: DesignReadOnlyTurn[]
 }
 
+export type { DesignGroupMeta, DesignGroupSummary } from "../../../../shared/managed-design-session"
+
 export interface SessionMeta {
+  groupId?: string | null
+  groupPosition?: number
+  pinned?: boolean
   canvas?: CanvasSessionMeta
   generationState?: GenerationState | "waiting_approval"
   unread?: boolean

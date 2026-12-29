@@ -1,4 +1,5 @@
-import type { CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
+import type { DesignCanvasCreationOptions, CanvasAttachment, CanvasImportPageSummary } from "./design-canvas"
+import { CANVAS_SCENE_BYTES } from "./design-canvas-scene"
 
 const MiB = 1024 * 1024
 export const PIXSO_LIMITS = {
@@ -12,7 +13,7 @@ export const PIXSO_LIMITS = {
   imagePixels: 40_000_000,
   nodes: 50_000,
   depth: 128,
-  scene: 32 * MiB,
+  scene: CANVAS_SCENE_BYTES,
   diagnostics: 150,
   timeout: 60_000
 } as const
@@ -33,12 +34,12 @@ export function pixsoFallbackData(type: string, reason: string) {
 export type CanvasPixsoImportFile = { name: string; bytes: ArrayBuffer }
 
 export type CanvasPixsoImportRequest = { requestId: string; file?: CanvasPixsoImportFile } & (
-  | { mode: "new"; workspacePath?: string }
+  | { mode: "new"; workspacePath?: string; workspaceParentPath?: string }
   | ({ mode: "insert" } & CanvasAttachment)
 )
 
 export type CanvasPixsoImportCommit = { jobId: string; commandId: string } & (
-  | { mode: "new"; designSystemId?: string | null; preferredModelId?: string; title?: string }
+  | ({ mode: "new"; title?: string } & DesignCanvasCreationOptions)
   | ({ mode: "insert"; baseRevision: number; sourcePageId?: string } & CanvasAttachment)
 )
 

@@ -10,6 +10,13 @@ export const DOM_SNAPSHOT_LIMITS = {
 } as const
 
 export interface DomSemanticHints {
+  overlay?: "dialog" | "menu"
+  tooltip?: boolean
+  itemState?: string
+  moduleLabel?: string
+  triggerKey?: string
+  targetKey?: string
+  linkKey?: string
   role?: string
   ariaLabel?: string
   alt?: string
@@ -112,6 +119,9 @@ export interface CanvasDomSnapshot {
   children: DomSnapshotNode[]
   sensitiveRects?: CanvasBounds[]
   customProperties?: DomCssCustomProperty[]
+  alternates?: import("./design-canvas-split").DomSplitState[]
+  splitLimited?: boolean
+  splitSkippedHints?: boolean
 }
 
 export interface DomAsset {

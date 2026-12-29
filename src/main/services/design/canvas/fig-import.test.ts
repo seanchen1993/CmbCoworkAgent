@@ -119,7 +119,7 @@ describe(".fig preflight", () => {
       await expect(importer.commitFigImport(12, { ...command, title: "自定义稿" })).resolves.toBe(snapshot)
       await expect(importer.commitFigImport(12, command)).rejects.toThrow("命令已绑定")
       expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-        title: "自定义稿", source: "fig", scene, preview, diagnostics
+        title: "自定义稿", source: "fig", scene: { json: scene, images: undefined }, preview, diagnostics
       }))
     } finally {
       await rm(root, { force: true, recursive: true })

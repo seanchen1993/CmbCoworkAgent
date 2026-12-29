@@ -1,11 +1,8 @@
-import React, { useEffect, useState, useSyncExternalStore } from "react"
+import { useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
-import {
-  DesignSystemLibraryDialog,
-  type DesignSystemLibraryMode
-} from "../../src/renderer/src/components/design/DesignSystemLibraryDialog"
-import { DesignCreationPage } from "../../src/renderer/src/components/design/DesignCreationPage"
-import { DesignGallery } from "../../src/renderer/src/components/design/DesignGallery"
+import { DesignSystemLibraryDialog } from "../../src/renderer/src/components/design/DesignSystemLibraryDialog"
+import { DesignModeEntryView } from "../../src/renderer/src/components/design/DesignModeEntryView"
+import { installWorkspaceApi } from "./design-workspace-api"
 import { BrowserPageConfirmationBar } from "../../src/renderer/src/components/browser/BrowserPageConfirmationBar"
 import {
   getBrowserPageConfirmation,
@@ -13,24 +10,24 @@ import {
 } from "../../src/renderer/src/lib/browser-page-confirmation"
 import type { DesignSystemInfo } from "../../src/shared/design-system"
 
-function Fixture() {
+const { target } = installWorkspaceApi()
+export function Fixture() {
   const confirmation = useSyncExternalStore(
     subscribeBrowserPageConfirmation,
     getBrowserPageConfirmation
   )
   const [systems, setSystems] = useState<DesignSystemInfo[]>([])
   const [selected, setSelected] = useState<string | null>(null)
-  const [view, setView] = useState<"gallery" | "create">("create")
-  const [library, setLibrary] = useState<{
-    mode: DesignSystemLibraryMode
-    id?: string | null
-  } | null>(null)
-  const refresh = async () => {
+  const [dialogMode, setDialogMode] = useState<"inspect" | "manage">("inspect")
+  const [marketRequested, setMarketRequested] = useState(false)
+  const inspect = async () => {
+    const current = target()
+    if (current.kind !== "draft") throw new Error("Expected a draft")
     setSystems(await window.api.design.listSystems())
+    setSelected(current.draft.state.selectedDesignSystemId)
+    setDialogMode("inspect")
+    setMarketRequested(false)
   }
-  useEffect(() => {
-    void refresh()
-  }, [])
   return (
     <>
       {confirmation && (
@@ -41,48 +38,27 @@ function Fixture() {
           <BrowserPageConfirmationBar loading={false} url="https://example.com" />
         </div>
       )}
-      {view === "create" ? (
-        <DesignCreationPage
-          onBack={() => setView("gallery")}
-          onEnterDesign={() => {}}
-          workspacePath="/workspace"
-          workspaceLoading={false}
-          onSelectWorkspace={() => {}}
-          designSystemGroups={[{ label: "全部", items: systems }]}
-          selectedDesignSystemId={selected}
-          onDesignSystemChange={setSelected}
-          onOpenSystemLibrary={(mode) => setLibrary({ mode, id: selected })}
-          importingSource={null}
-          onImportUrl={() => {}}
-          onImportHtml={() => {}}
-          onImportPrototypeZip={() => {}}
-        />
-      ) : (
-        <DesignGallery
-          sessionIndex={[]}
-          onOpen={() => {}}
-          onNew={() => setView("create")}
-          onDelete={() => {}}
-          workspacePath="/workspace"
-          workspaceLoading={false}
-          onSelectWorkspace={() => {}}
-          onManageSystems={() => setLibrary({ mode: "manage" })}
-        />
-      )}
-      <button type="button" onClick={() => setLibrary({ mode: "inspect", id: selected })}>
+      <button type="button" onClick={() => void inspect()}>
         查看本次规范
       </button>
-      {library && (
-        <DesignSystemLibraryDialog
-          systems={systems}
-          mode={library.mode}
-          initialId={library.id}
-          onChanged={refresh}
-          onSelect={(system) => setSelected(system?.id || null)}
-          onClose={() => setLibrary(null)}
-        />
+      <div className="flex h-[880px]">
+        <DesignModeEntryView />
+      </div>
+      {selected && (
+        <>
+          <DesignSystemLibraryDialog
+            systems={systems}
+            mode={dialogMode}
+            initialId={selected}
+            onChanged={async () => {}}
+            onSelect={() => {}}
+            onBrowseMarket={() => setMarketRequested(true)}
+            onManage={() => setDialogMode("manage")}
+            onClose={() => setSelected(null)}
+          />
+          {marketRequested && <output data-testid="market-requested">浏览设计资源</output>}
+        </>
       )}
-      <output data-testid="selected-system">{selected || "none"}</output>
     </>
   )
 }
