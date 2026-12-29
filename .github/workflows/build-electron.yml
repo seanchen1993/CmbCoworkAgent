@@ -707,7 +707,26 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMBDevClaw-win-unpacked-${{ steps.pkg.outputs.version }}
-          path: dist/win-unpacked/
+          # Only the signed runtime needs dotfiles (e.g. the Word template's _rels/.rels).
+          include-hidden-files: true
+          path: |
+            dist/win-unpacked/
+            !dist/win-unpacked/**/.*
+            dist/win-unpacked/resources/file-runtime/
+          if-no-files-found: error
+
+      - name: Download the Windows portable artifact for verification
+        if: matrix.platform == 'win'
+        uses: actions/download-artifact@v4
+        with:
+          name: CMBDevClaw-win-unpacked-${{ steps.pkg.outputs.version }}
+          path: ${{ runner.temp }}/win-portable-check
+
+      - name: Verify the uploaded Windows runtime and app.asar without restoring missing files
+        if: matrix.platform == 'win'
+        env:
+          APP_OUT_DIR: ${{ runner.temp }}/win-portable-check
+        run: node -e "require('./scripts/after-sign.js').checkRuntime({}, false)"
 
       - name: Package Linux unpacked as tar.gz (preserves file permissions)
         if: matrix.platform == 'linux'
