@@ -4,7 +4,9 @@ Windows x64、Linux x64、macOS arm64 分别在对应平台运行 `npm run bundl
 
 macOS arm64 的依赖按 macOS 12 选择。为兼容该系统，pypdfium2 单独锁定 5.11.0，哈希保存在 `darwin-arm64.txt` 中。Windows 和 Linux 使用 5.13.0。
 
-Linux x64 的 wheel 选择上限为 manylinux 2.28，DEB 声明需要 glibc 2.28 及以上、bubblewrap 0.6.2 及以上和 libseccomp2。运行时沿用附件按需读取开关 `CMB_ATTACHMENT_ON_DEMAND=1`。
+Linux x64 的 wheel 选择上限为 manylinux 2.28。DEB 和免安装版都内置 bubblewrap 0.13.1、libcap 2.78 和 libseccomp 2.6.2。系统需要 glibc 2.28 及以上、libstdc++6、zlib1g、可执行的临时目录和可用的非特权用户命名空间。运行时沿用附件按需读取开关 `CMB_ATTACHMENT_ON_DEMAND=1`。
+
+`linux-x64.zip` 只在 Linux 制备时解包。归档中的 `notices` 目录按组件包含 conda-forge Linux x86_64 包地址、SHA-256、选取的文件名、许可、构建配方及对应源码。升级时按各组件的 `ORIGIN.txt` 核对输入，将实际二进制文件按记录的目标名存放，保留 bwrap 的相对库搜索路径。更新来源和许可后重新打包，在 `scripts/file-sandbox-linux.cjs` 更新整个归档的 SHA-256。运行库签名覆盖所有文件。执行前校验独立副本，仅赋予启动器和解释器执行权限。系统沙箱版本不参与选择。
 
 ## Windows 文件沙箱
 
@@ -22,7 +24,7 @@ Windows x64 在制备运行库时用 .NET Framework 的 C# 编译器生成 `file
 
 按项目要求安装 Node 依赖后直接运行 `npm run dev`。首次启动会下载并校验本机平台的 CPython 和 B、C 依赖，使用临时密钥签名，成功后发布到项目下的 `.dev-runtime/`。开发缓存独立于正式制品，无需本机 Python 或发布密钥。再次启动先验证签名和文件哈希，校验通过后复用。平台、锁文件或制备脚本变化时自动生成新缓存。若校验失败，按报错移走对应缓存目录再启动。
 
-开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。C 在模型请求对应库时按需加载。Linux 还需要下文列出的系统隔离工具。
+开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。C 在模型请求对应库时按需加载。
 
 普通会话、项目、功能会话和 Bot 私聊、群聊共用模型能力判断。接入工具调用接口的可用 HTTP 和 HTTPS 模型默认允许文件编程，返回文字结果，无需单独设置。模型不支持工具调用时，在自定义模型的“文档工具”中选择“不启用”，或在模型目录中声明 `documentTools: "none"`。HTTP 不加密传输，请仅使用可信网络。带账号密码、查询参数或片段的地址仍使用兼容路径，长文档可能需要指定关键词。切换协议不会覆盖显式关闭设置。只读模式或运行环境不可用时，文字工具路径改为按额度发送正文。独立的图片查看能力仍按原权限处理。
 

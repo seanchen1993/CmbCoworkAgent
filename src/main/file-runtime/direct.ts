@@ -33,6 +33,7 @@ export interface DirectRun {
   program: DirectProgram
   snapshots: TurnSnapshots
   progress: (step: string) => void
+  disableForTurn?: () => void
   preview?: (images: string[]) => void
   report: (json: string) => void
   budget: { count: number; bytes: number }
@@ -76,9 +77,11 @@ export async function runDirect(
     )
   } catch (error) {
     check()
-    if (error instanceof RuntimeFailure)
+    if (error instanceof RuntimeFailure) {
+      if (process.platform === "linux" && error.pack !== "C") run.disableForTurn?.()
       return "文件处理失败。" + error.message + "。请停止重试。" +
         (error.pack === "C" ? "若任务无需增强依赖，可改用基础库并设置 enhanced=false。" : "")
+    }
     const code = programErrorCode(error)
     if (code === "runtime_unavailable" && program.enhanced) return enhancedUnavailable
     const hint =

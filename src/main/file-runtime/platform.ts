@@ -29,7 +29,12 @@ export function macosSandboxAvailable(): boolean {
   }
 }
 
-export const bwrap = "/usr/bin/bwrap"
+export const bwrap = "file-sandbox/bin/bwrap"
+export const linuxSandboxFiles = [
+  bwrap,
+  "file-sandbox/lib/libcap.so.2",
+  "file-sandbox/lib/libseccomp.so.2"
+]
 export const libs = "/lib/x86_64-linux-gnu"
 
 export function canRunFileProgram(): boolean {
@@ -39,6 +44,6 @@ export function canRunFileProgram(): boolean {
     process.platform === "linux" &&
     process.arch === "x64" &&
     process.getuid?.() !== 0 &&
-    [bwrap, libs + "/libseccomp.so.2", "/lib64", "/dev/shm"].every(existsSync)
+    [libs, "/lib64", "/dev/shm"].every(existsSync)
   )
 }

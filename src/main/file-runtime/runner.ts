@@ -1,6 +1,6 @@
 import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
-import { runtimeFailure, RuntimeFailure } from "./failure"
+import { linuxStartupFailure, runtimeFailure, RuntimeFailure } from "./failure"
 import { runWindowsProgram } from "./windows"
 import { runMacosProgram } from "./macos"
 import { spawn } from "node:child_process"
@@ -132,6 +132,12 @@ async function launch(
     "--chdir",
     "/tmp"
   ]
+  // On split-/usr systems (e.g. UOS) the ABI libraries are not all in /lib.
+  // Mount just those SONAMEs, never the host's entire /usr tree.
+  for (const soname of ["libstdc++.so.6", "libgcc_s.so.1", "libz.so.1", "libcrypt.so.1"]) {
+    const library = "/usr" + libs + "/" + soname
+    args.push("--ro-bind-try", library, library)
+  }
   if (runtime.extra) args.push("--ro-bind", runtime.extra, "/extra")
   for (const file of ["job", ...inputs]) args.push("--ro-bind", join(dir, file), "/" + file)
   for (const file of outputs) args.push(check ? "--ro-bind" : "--bind", join(dir, file), "/" + file)
@@ -150,9 +156,9 @@ async function launch(
   )
   requireValid(!signal.aborted, "cancelled")
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(bwrap, args, {
+    const child = spawn(join(runtime.root, bwrap), args, {
       cwd: "/",
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "pipe"],
       env: {
         LANG: "C.UTF-8",
         HOME: "/tmp",
@@ -163,17 +169,31 @@ async function launch(
       }
     })
     const stop = () => child.kill("SIGKILL")
-    const timer = setTimeout(stop, 20000)
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      stop()
+    }, 20000)
     signal.addEventListener("abort", stop, { once: true })
-    let failed = false
-    child.on("error", () => {
-      failed = true
+    let ready = false
+    let diagnostic = ""
+    let failed: string | undefined
+    // Only the trusted bootstrap writes the NUL delimiter, before redirecting
+    // stderr to the same null device as stdout and entering the script.
+    child.stderr.on("data", (bytes: Buffer) => {
+      if (bytes.includes(0)) ready = true
+      else if (!ready && diagnostic.length < 2048)
+        diagnostic += bytes.toString("utf8", 0, 2048 - diagnostic.length)
+    })
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      failed = error.code || "spawn"
     })
     child.once("close", (code, killed) => {
       clearTimeout(timer)
       signal.removeEventListener("abort", stop)
       if (signal.aborted) reject(new ProgramFailure("cancelled"))
-      else if (failed || code === 70) reject(new ProgramFailure("runtime_unavailable"))
+      else if (timedOut) reject(ready ? new ProgramFailure("limit_exceeded") : new RuntimeFailure("timeout"))
+      else if (failed || !ready) reject(linuxStartupFailure(diagnostic, code, failed))
       else if (code === 0) resolve()
       else if (check) reject(new ProgramFailure("verification_failed"))
       else if (killed || code === 72) reject(new ProgramFailure("limit_exceeded"))
@@ -235,7 +255,7 @@ export async function reclaimFileJobs(base: string, namespace: string, uid: numb
 }
 
 // Only pre-created regular files are writable outside the private tmpfs.
-// Parent directories never cross the mount boundary. No stdout protocol.
+// Parent directories never cross the mount boundary. Reports stay file-backed.
 export async function runFileProgram(
   runtime: Runtime,
   request: Program,

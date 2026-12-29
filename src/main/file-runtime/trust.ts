@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, mkdtemp, open, realpath, readdir, rm } from "node:
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { RuntimeFailure, runtimeFailure } from "./failure"
+import { bwrap } from "./platform"
 
 type Catalog = Record<string, string>
 type DirectoryIndex = { names: string[]; stamps: Map<string, string> }
@@ -214,7 +215,9 @@ async function prepareSnapshot(runtime: Runtime, signal: AbortSignal) {
       } finally {
         await out.close()
       }
-      await chmod(to, from === runtime.python ? 0o500 : 0o400)
+      const executable = from === runtime.python ||
+        (process.platform === "linux" && root === runtime.root && name === bwrap)
+      await chmod(to, executable ? 0o500 : 0o400)
     })
   }
   const stamps = new Map<string, string>()

@@ -21,7 +21,7 @@ def restrict():
     if sys.platform == "darwin":
         resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
         return
-    lib = c.CDLL("libseccomp.so.2")
+    lib = c.CDLL("/base/file-sandbox/lib/libseccomp.so.2")
     lib.seccomp_init.restype = c.c_void_p
     ctx = c.c_void_p(lib.seccomp_init(0x50001))
     if not ctx:
@@ -232,6 +232,11 @@ if __name__ == "__main__":
         sys.path.append(extra)
     config = json.loads((job_dir / "job").read_bytes())
     outputs = {key: Path(path) for key,path in config["outputs"].items()}
+    if sys.platform == "linux":
+        # End startup diagnostics before any script or output validation runs.
+        import os
+        os.write(2, b"\0")
+        os.dup2(1, 2)
     if sys.argv[1] == "check":
         for path in outputs.values():
             verify(path)

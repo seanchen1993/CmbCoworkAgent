@@ -7,6 +7,7 @@ import { test } from "node:test"
 import runtime from "./file-runtime.cjs"
 import dev from "./dev-file-runtime.cjs"
 import afterSign from "./after-sign.js"
+import linux from "./file-sandbox-linux.cjs"
 import { createPackage } from "@electron/asar"
 
 const target = process.platform + "-" + process.arch
@@ -226,8 +227,31 @@ test("isolates signing, permits temporary keys only for manual codex builds in C
   assert(!fs.readFileSync(join(production.root, "runtime-public.pem"), "utf8").includes("PRIVATE"))
 })
 
-test("DEB retains Electron dependencies and requires the Linux isolation tools", () => {
+test("the Linux payload includes the launcher, its libraries and corresponding notices", t => {
+  const { stage } = fixture(t)
+  fs.mkdirSync(stage)
+  const files = linux.install(stage)
+  assert.deepEqual(files, runtime.inventory(stage))
+  linux.verify(files)
+  const programs = ["bin/bwrap", "lib/libcap.so.2", "lib/libseccomp.so.2"]
+  for (const file of programs) {
+    const name = "file-sandbox/" + file
+    const bytes = fs.readFileSync(join(stage, name))
+    assert.equal(bytes.readUInt32BE(0), 0x7f454c46)
+    assert.equal(bytes.readUInt16LE(18), 62) // EM_X86_64
+    assert.throws(() => linux.verify({ ...files, [name]: "0".repeat(64) }), /pinned/)
+    if (process.platform === "linux")
+      assert.equal(fs.statSync(join(stage, name)).mode & 0o6111, file === "bin/bwrap" ? 0o111 : 0)
+  }
+  assert.ok(files["file-sandbox/notices/bubblewrap/COPYING"])
+  assert.ok(files["file-sandbox/notices/libseccomp/LICENSE"])
+  assert.ok(files["file-sandbox/notices/libcap/License"])
+  assert.throws(() => linux.verify({}), /Rebuild Linux/)
+})
+
+test("DEB retains Electron dependencies without requiring a host sandbox", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)))
+  assert.ok(!pkg.build.deb.depends.some(d => /^(bubblewrap|libseccomp2|libcap2)\b/.test(d)))
   for (const dep of [
     "libgtk-3-0",
     "libnotify4",
@@ -238,9 +262,7 @@ test("DEB retains Electron dependencies and requires the Linux isolation tools",
     "libatspi2.0-0",
     "libuuid1",
     "libsecret-1-0",
-    "libc6 >= 2.28",
-    "bubblewrap >= 0.6.2",
-    "libseccomp2"
+    "libc6 >= 2.28"
   ])
     assert(pkg.build.deb.depends.includes(dep))
 })

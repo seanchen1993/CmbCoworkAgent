@@ -12,6 +12,7 @@ import {
 } from "./runner"
 import { createRuntimeDiscovery, resolveRuntime } from "./environment"
 import { RuntimeCache, TurnSnapshots } from "./trust"
+import { linuxStartupFailure } from "./failure"
 import { resolve } from "node:path"
 
 if (process.env.CMB_TEST_FILE_SANDBOX === "1")
@@ -28,6 +29,24 @@ const input = { as: "left", format: "txt", bytes: Buffer.from("hello") }
 const output = { key: "result", format: "csv" }
 const request = { source: "pass", inputs: [input], outputs: [output] }
 const signal = new AbortController().signal
+
+it.each([
+  ["bwrap: Creating new namespace failed", 1, "命名空间"],
+  ["bwrap: setting up uid map", 1, "命名空间"],
+  ["bwrap: setting up gid map", 1, "命名空间"],
+  ["bwrap: error writing to setgroups", 1, "命名空间"],
+  ["bwrap: Failed to make / slave", 1, "挂载"],
+  ["bwrap: setting up newroot bind", 1, "挂载"],
+  ["bwrap: Failed to make old root rprivate", 1, "挂载"],
+  ["bwrap: pivot_root: Invalid argument", 1, "挂载"],
+  ["error loading libcap.so.2", 127, "依赖"],
+  ["untrusted", 70, "seccomp"],
+  ["bwrap: execvp /base/bin/python3.12: Permission denied", 1, "执行权限"]
+] as const)("redacts Linux startup diagnostics for %s", (raw, code, expected) => {
+  const failure = linuxStartupFailure(raw + " /secret/xlsx PRIVATE", code)
+  expect(failure.message).toContain(expected)
+  expect(failure.message).not.toMatch(/PRIVATE|secret|xlsx|\/base/)
+})
 
 describe("file program boundary", () => {
   it.each([
@@ -137,6 +156,29 @@ it("returns only approved script diagnostics, not exception text or untrusted cl
 })
 // Run on a native release builder with the trusted B stage.
 describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox", () => {
+  it.runIf(process.platform === "linux")(
+    "uses packaged seccomp and a capped tmpfs, retaining Python repair diagnostics",
+    async () => {
+      const execute = (source: string) => runFileProgram(runtime, { ...request, source, outputs: [] }, signal)
+      const { report } = await execute([
+        "import ctypes, openpyxl",
+        "ctypes.CDLL('/base/file-sandbox/lib/libseccomp.so.2')",
+        "import tempfile,errno,os,stat",
+        "assert all(stat.S_ISCHR(os.fstat(fd).st_mode) for fd in (1,2))",
+        "os.write(2, b'bwrap: setting up uid map')",
+        "block=b'x'*(8*1024*1024)",
+        "files=[tempfile.TemporaryFile(buffering=0) for i in range(9)]",
+        "for f in files[:8]: assert f.write(block)==len(block)",
+        "try: files[8].write(b'x')",
+        "except OSError as e: assert e.errno==errno.ENOSPC",
+        "else: raise AssertionError()",
+        "print('capped')"
+      ].join("\n"))
+      expect(report).toBe("capped\n")
+      await expect(execute("import sys\nprint(missing)")).rejects.toThrow("第 2 行 NameError")
+    },
+    120000
+  )
   it.skipIf(process.platform !== "linux")(
     "keeps ioctl blocked while named temporary files remain non-inheritable",
     async () => {

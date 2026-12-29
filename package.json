@@ -190,8 +190,8 @@
         "libuuid1",
         "libsecret-1-0",
         "libc6 >= 2.28",
-        "bubblewrap >= 0.6.2",
-        "libseccomp2"
+        "libstdc++6",
+        "zlib1g"
       ]
     },
     "linux": {

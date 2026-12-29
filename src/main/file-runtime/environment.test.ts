@@ -1,8 +1,8 @@
 import "./windows-fixture"
 import { generateKeyPairSync, sign, createHash } from "node:crypto"
-import { readFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises"
+import { readFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
 
@@ -10,6 +10,7 @@ import { RuntimeCache, TurnSnapshots, verify, withRuntimeSnapshot } from "./trus
 import { RuntimeFailure } from "./failure"
 import { compatibleRuntime, installedRuntimeIntact } from "../updater/update-chain"
 import { runDirect } from "./direct"
+import { bwrap, linuxSandboxFiles } from "./platform"
 const { privateKey, publicKey } = generateKeyPairSync("ed25519")
 const probe = vi.hoisted(() => vi.fn())
 vi.mock("./runner", async (load) => ({
@@ -19,6 +20,7 @@ vi.mock("./runner", async (load) => ({
 const hash = (data: string | Buffer) => createHash("sha256").update(data).digest("hex")
 let dir: string, root: string
 const name = "numpy/__init__.py"
+const helpers = process.platform === "linux" ? linuxSandboxFiles : []
 function fixture() {
   return {
     schema: 2,
@@ -26,7 +28,7 @@ function fixture() {
     id: "b",
     target: process.platform + "-" + process.arch,
     python: "python",
-    files: { python: hash("exe") },
+    files: { python: hash("exe"), ...Object.fromEntries(helpers.map(file => [file, hash(file)])) },
     modules: { docx: "1" },
     c: {
       modules: { numpy: "2" },
@@ -47,6 +49,10 @@ beforeEach(async () => {
   await mkdir(join(root, "extra", "numpy"), { recursive: true })
   await writeFile(join(root, "extra", name), "numpy")
   await writeFile(join(root, "python"), "exe")
+  for (const file of helpers) {
+    await mkdir(dirname(join(root, file)), { recursive: true })
+    await writeFile(join(root, file), file)
+  }
   vi.stubGlobal("__CMB_RUNTIME_PUBLIC_KEY__", publicKey.export({ type: "spki", format: "pem" }))
   probe.mockResolvedValue({ report: { ok: true } })
   await save(fixture())
@@ -61,7 +67,7 @@ it("includes the launcher in update compatibility and installed runtime checks",
   const previous = hash(await readFile(join(root, "manifest.json")))
   const m = fixture()
   const launcher = "file-sandbox/sandbox.exe"
-  await mkdir(join(root, "file-sandbox"))
+  await mkdir(join(root, "file-sandbox"), { recursive: true })
   await writeFile(join(root, launcher), "sandbox")
   await save({ ...m, files: { ...m.files, [launcher]: hash("sandbox") } })
   const current = hash(await readFile(join(root, "manifest.json")))
@@ -78,6 +84,47 @@ it("includes the launcher in update compatibility and installed runtime checks",
   await rm(join(root, launcher))
   expect(await installedRuntimeIntact()).toBe(false)
 }, 30000)
+
+it.runIf(process.platform === "linux")("requires a signed Linux launcher and authenticates its snapshot", async () => {
+  const signal = new AbortController().signal
+  await withRuntimeSnapshot(await resolve(), signal, async copy => {
+    for (const name of linuxSandboxFiles) {
+      const file = join(copy.root, name)
+      expect((await stat(file)).mode & 0o7777).toBe(name === bwrap ? 0o500 : 0o400)
+      expect(await readFile(file, "utf8")).toBe(name)
+    }
+  })
+  const m = fixture()
+  await save({ ...m, files: { python: m.files.python } })
+  await expect(resolveRuntime(root, false, undefined, "launch")).rejects.toThrow("沙箱")
+  await save(m)
+  for (const name of linuxSandboxFiles) {
+    await writeFile(join(root, name), "changed")
+    await expect(resolve()).rejects.toThrow("完整性")
+    await writeFile(join(root, name), name)
+  }
+})
+
+it.runIf(process.platform === "linux")("stops repeated launch failures but permits script repair", async () => {
+  const snapshots = new TurnSnapshots()
+  const disableForTurn = vi.fn()
+  const run = () => runDirect(root, {
+    program: { title: "run", positions: [], source: "pass", enhanced: false },
+    snapshots, progress: vi.fn(), report: vi.fn(), disableForTurn,
+    budget: { count: 0, bytes: 0 }
+  }, [], new AbortController().signal, vi.fn(), vi.fn())
+  try {
+    const { ProgramFailure } = await import("./runner")
+    probe.mockRejectedValueOnce(new ProgramFailure("program_error"))
+    expect(await run()).toContain("program_error")
+    expect(disableForTurn).not.toHaveBeenCalled()
+    probe.mockRejectedValueOnce(new RuntimeFailure("linuxNamespace"))
+    expect(await run()).toContain("停止重试")
+    expect(disableForTurn).toHaveBeenCalledOnce()
+  } finally {
+    await snapshots.dispose()
+  }
+})
 
 it("pins B and rejects undeclared or modified code", async () => {
   vi.stubGlobal("__CMB_RUNTIME_SHA256__", "wrong")
@@ -213,7 +260,7 @@ it("checks each executable snapshot even when the signed manifest is unchanged",
   const large = Buffer.alloc(137576, 13)
   large[132875] = 22
   await writeFile(join(root, "python"), large)
-  await save({ ...fixture(), files: { python: hash(large) } })
+  await save({ ...fixture(), files: { ...fixture().files, python: hash(large) } })
   const runtime = await discover()
   const signal = new AbortController().signal
   await withRuntimeSnapshot(runtime, signal, async (copy) => {

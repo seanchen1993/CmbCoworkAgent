@@ -24,6 +24,7 @@ export type FileTurn = {
   snapshots?: TurnSnapshots
   budget?: { count: number; bytes: number }
   runs?: number
+  unavailable?: boolean
 }
 type Scope = { listed: Set<number> }
 type Binding = {
@@ -120,7 +121,7 @@ export function fileProgramMiddleware(binding: Binding) {
       const id = config?.toolCall?.id
       if (id && batched.delete(id)) return "同一批只能执行一段 Python。请合并成一个脚本再运行。"
       const grant = id && issued.get(id)
-      if (!id || !grant || (turn.runs ?? 0) >= 32) return denied
+      if (!id || !grant || turn.unavailable || (turn.runs ?? 0) >= 32) return denied
       issued.delete(id)
       if (grant.args !== JSON.stringify(args)) return denied
       const signal = AbortSignal.any(
@@ -176,6 +177,7 @@ export function fileProgramMiddleware(binding: Binding) {
           {
             direct: {
               program: args,
+              disableForTurn: () => { turn.unavailable = true },
               preview: previews
                 ? (data) => {
                     images = data
@@ -262,7 +264,7 @@ export function fileProgramMiddleware(binding: Binding) {
       issued.clear()
       batched.clear()
       const available =
-        (turn.runs ?? 0) < 32 && runtimeAvailable() && request.tools.some((t) => t.name === name)
+        !turn.unavailable && (turn.runs ?? 0) < 32 && runtimeAvailable() && request.tools.some((t) => t.name === name)
       // Only live tool receipts can retrieve data. Reserve space for the
       // attachment directory and images, prefer the most recent evidence.
       const messages = [...request.messages]

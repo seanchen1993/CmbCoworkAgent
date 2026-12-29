@@ -126,6 +126,8 @@ function prepare(dir, source, python, extra, options = {}) {
     )
     assert.deepEqual(inventory(stage), files, "Python changed staged files")
     if (process.platform === "win32") files[sandbox.launcher] = sandbox.compile(stage)
+    if (process.platform === "linux")
+      Object.assign(files, require("./file-sandbox-linux.cjs").install(stage))
     const manifest = {
       schema: 2,
       abi: "cp" + lock.python.split(".").slice(0, 2).join(""),
@@ -155,6 +157,8 @@ function prepare(dir, source, python, extra, options = {}) {
 }
 
 function mergedFiles(manifest) {
+  if (manifest.target === "linux-x64")
+    require("./file-sandbox-linux.cjs").verify(manifest.files)
   if (manifest.target === "win32-x64")
     assert.match(manifest.files[sandbox.launcher] ?? "", /^[0-9a-f]{64}$/, "Rebuild Windows runtime with the file sandbox")
   return {

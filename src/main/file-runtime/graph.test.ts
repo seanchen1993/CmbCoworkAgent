@@ -136,6 +136,32 @@ it("issues a single root grant bound to returned arguments, never exposes privat
   expect(approve).toHaveBeenCalledTimes(1)
   expect(execute).toHaveBeenCalledTimes(1)
 })
+it.each(["desktop", "bot"] as const)("removes a broken launcher from this %s turn only", async source => {
+  const { turn, docs, scope } = fixture(source)
+  const middleware = fileProgramMiddleware({
+    turn, docs, scope: () => scope, check: turn.check, approve: vi.fn(), model: { ref: "m" } as never
+  })
+  const op = middleware.tools![0] as { name: string; invoke: (v: unknown) => Promise<unknown> }
+  const ask = async (id: string, enabled: boolean) => {
+    const call = { name: op.name, id, args: { title: "count", positions: [1], source: "pass" }, type: "tool_call" as const }
+    await (middleware.wrapModelCall as (r: unknown, f: (r: { tools: unknown[] }) => Promise<AIMessage>) => Promise<unknown>)(
+      { messages: [], tools: [op] }, async request => {
+        expect(request.tools.includes(op)).toBe(enabled)
+        return new AIMessage({ content: "", tool_calls: [call] })
+      }
+    )
+    return call
+  }
+  execute.mockClear()
+  execute.mockImplementationOnce(async (_w, _r, _valid, task: BoundTask) => {
+    task.direct.disableForTurn?.()
+    return "沙箱启动失败，请停止重试"
+  })
+  await op.invoke(await ask("first", true))
+  await op.invoke(await ask("retry", false))
+  expect(execute).toHaveBeenCalledTimes(1)
+  expect(fixture(source).turn.unavailable).toBeUndefined()
+})
 it("excludes other windows and remote approval without consuming the grant", () => {
   const broker = new ApprovalDecisionBroker()
   const resolve = vi.fn()

@@ -18,6 +18,7 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
   const models = room ? ["image-history", "qa-text"] : ["image-history"]
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>
+      (process.platform === "linux" && (k === "DISPLAY" || k === "XAUTHORITY")) ||
       /^(path|systemroot|windir|comspec|pathext|os|processor_architecture|number_of_processors|programfiles.*)$/i.test(
         k
       )
@@ -56,7 +57,9 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
     const packaged = process.env.CHAT_ATTACHMENT_PACKAGED_EXECUTABLE
     env.HOME = env.USERPROFILE
     env.TMP = env.TEMP
-    env.CMB_E2E_ELECTRON_BIN = createRequire(import.meta.url)("electron")
+    env.CMB_E2E_ELECTRON_BIN = process.platform === "linux" && packaged
+      ? packaged
+      : createRequire(import.meta.url)("electron")
     env.CMB_E2E_DISABLE_GPU = "1"
     env.HTTPS_PROXY = env.HTTP_PROXY = "http://127.0.0.1:9"
     env.NO_PROXY = "localhost,127.0.0.1"

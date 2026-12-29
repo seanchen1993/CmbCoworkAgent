@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { runFileProgram } from "./runner"
 
 import { runtimeFailure, RuntimeFailure } from "./failure"
+import { linuxSandboxFiles } from "./platform"
 import { bindRuntime, verify } from "./trust"
 declare const __CMB_RUNTIME_SHA256__: string
 declare const __CMB_RUNTIME_PUBLIC_KEY__: string
@@ -117,6 +118,8 @@ function parseCatalog(raw: Buffer, generation: string) {
   validateCatalog(m.files, true)
   validateCatalog(m.modules)
   check(typeof m.python === "string" && Object.hasOwn(m.files, m.python))
+  if (process.platform === "linux" && linuxSandboxFiles.some(file => !Object.hasOwn(m.files, file)))
+    throw new RuntimeFailure("launcher", undefined, "B")
   Object.freeze(m.files)
   Object.freeze(m.modules)
   if (m.c) Object.freeze(m.c)
