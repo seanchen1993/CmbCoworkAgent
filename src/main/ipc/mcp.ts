@@ -10,7 +10,7 @@ import {
 } from "../storage"
 import { resolveMcpConnectorKind } from "../mcp/connector-kind"
 import type { McpConnectorConfig, McpConnectorUpsert } from "../types"
-import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
+import { getObservedMcpSlot, invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
 import {
   buildMcpImportOperations,
   parseMcpImportConfig,
@@ -82,6 +82,7 @@ function toMcpConnectorUpsert(config: McpConnectorConfig): McpConnectorUpsert {
     env: config.env,
     enabled: config.enabled,
     advanced: config.advanced,
+    stdioLifecycle: config.stdioLifecycle,
     lazyLoad: config.lazyLoad
   }
 }
@@ -170,7 +171,10 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
 
         try {
           validateMcpConnectorInput(operation.connector)
-          const id = upsertMcpConnector(operation.connector)
+          const id = upsertMcpConnector(
+            operation.connector,
+            operation.action === "update" ? getObservedMcpSlot(operation.connector.id) : undefined
+          )
           changed = true
           if (operation.action === "update") {
             result.updated.push({ id, name: operation.connector.name })
@@ -205,7 +209,7 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
     "mcp:update",
     async (_event, config: McpConnectorUpsert & { id: string }): Promise<{ id: string }> => {
       validateMcpConnectorInput(config)
-      const id = upsertMcpConnector(config)
+      const id = upsertMcpConnector(config, getObservedMcpSlot(config.id))
       await invalidateGlobalMcpCapabilityService("mcp:update")
       return { id }
     }

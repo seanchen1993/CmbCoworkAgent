@@ -43,12 +43,20 @@ export class LocalProcessRunner implements CodeExecRunner {
   constructor(private readonly capabilityService: McpCapabilityService) {}
 
   async run(session: CodeExecSession): Promise<CodeExecResult> {
+    const signal = session.request.signal
     const bridge = new CodeExecBridge(this.capabilityService)
+    const cancel = () => {
+      void bridge.close()
+    }
+    let timeoutId: NodeJS.Timeout | undefined
     const timeoutMs = Math.max(1_000, session.request.timeoutMs ?? DEFAULT_TIMEOUT_MS)
 
     try {
+      signal?.throwIfAborted()
       const helperPath = await resolveHelperEntryPath()
       const bridgePayload = await bridge.start()
+      signal?.throwIfAborted()
+      signal?.addEventListener("abort", cancel, { once: true })
       const helperRequest: CodeExecHelperRequest = {
         ...bridgePayload,
         code: session.request.code,
@@ -56,7 +64,9 @@ export class LocalProcessRunner implements CodeExecRunner {
         timeoutMs
       }
 
+      const payload = JSON.stringify(helperRequest)
       const child = spawn(process.execPath, [helperPath], {
+        signal,
         env: {
           ...process.env,
           ELECTRON_RUN_AS_NODE: "1"
@@ -64,8 +74,6 @@ export class LocalProcessRunner implements CodeExecRunner {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true
       })
-
-      child.stdin.end(JSON.stringify(helperRequest))
 
       let stdout = ""
       let stderr = ""
@@ -78,7 +86,7 @@ export class LocalProcessRunner implements CodeExecRunner {
         stderr += chunk.toString("utf-8")
       })
 
-      const timeoutId = setTimeout(() => {
+      timeoutId = setTimeout(() => {
         timedOut = true
         child.kill("SIGKILL")
       }, timeoutMs + 1_500)
@@ -86,9 +94,15 @@ export class LocalProcessRunner implements CodeExecRunner {
       const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
         child.once("error", reject)
         child.once("close", (code, signal) => resolve({ code, signal }))
+        // Killing the helper can also fail an outstanding pipe write. Handle
+        // that independently of the ChildProcess abort/error event.
+        child.stdin.on("error", (error) => {
+          if (signal?.aborted || timedOut) return
+          child.kill()
+          reject(error)
+        })
+        child.stdin.end(payload)
       })
-
-      clearTimeout(timeoutId)
 
       if (timedOut) {
         return {
@@ -134,6 +148,8 @@ export class LocalProcessRunner implements CodeExecRunner {
         error: message
       }
     } finally {
+      clearTimeout(timeoutId)
+      signal?.removeEventListener("abort", cancel)
       await bridge.close()
     }
   }

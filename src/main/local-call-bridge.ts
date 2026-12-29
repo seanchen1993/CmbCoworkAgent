@@ -3,7 +3,7 @@ import { randomUUID } from "crypto"
 import type { AddressInfo } from "net"
 
 interface LocalService {
-  invoke(name: string, args: Record<string, unknown>): Promise<unknown>
+  invoke(name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>
   listTools?(): Promise<unknown[]>
 }
 
@@ -41,12 +41,14 @@ function isAuthorized(req: IncomingMessage, token: string): boolean {
 
 export class LocalCallBridge {
   private server: Server | null = null
+  private readonly pending = new Set<AbortController>()
   private token = randomUUID()
   private baseUrl = ""
 
   constructor(
     private readonly service: LocalService,
-    private readonly maxRequestBytes = Infinity
+    private readonly maxRequestBytes = Infinity,
+    private readonly cancelOnDisconnect = false
   ) {}
 
   async start(): Promise<{ bridgeUrl: string; token: string }> {
@@ -79,13 +81,33 @@ export class LocalCallBridge {
             return
           }
           const payload = body as BridgeCallRequest
-          const result = await this.service.invoke(payload.idOrAlias, payload.args ?? {})
-          writeJson(res, 200, { result })
+          if (res.destroyed || !this.server?.listening) return
+          if (!this.cancelOnDisconnect) {
+            const result = await this.service.invoke(payload.idOrAlias, payload.args ?? {})
+            writeJson(res, 200, { result })
+            return
+          }
+          const controller = new AbortController()
+          const cancel = () => controller.abort()
+          this.pending.add(controller)
+          res.once("close", cancel)
+          try {
+            const result = await this.service.invoke(
+              payload.idOrAlias,
+              payload.args ?? {},
+              controller.signal
+            )
+            if (!controller.signal.aborted) writeJson(res, 200, { result })
+          } finally {
+            res.off("close", cancel)
+            this.pending.delete(controller)
+          }
           return
         }
 
         writeJson(res, 404, { error: "Not found" })
       } catch (error) {
+        if (res.destroyed) return
         const message = error instanceof Error ? error.message : String(error)
         writeJson(res, 500, { error: message })
       }
@@ -117,6 +139,8 @@ export class LocalCallBridge {
     const server = this.server
     this.server = null
     this.baseUrl = ""
+    for (const controller of this.pending) controller.abort()
+    this.pending.clear()
 
     await new Promise<void>((resolve) => {
       server.close(() => resolve())

@@ -92,6 +92,7 @@ import { LocalSandbox } from "../agent/local-sandbox"
 import { getAgentModeFromMetadata, resolveCoordinatorModeRequest } from "../agent/coordinator-mode"
 import { applyBotSkillSelection } from "./skill-policy"
 import { BOT_TEAM_UNSUPPORTED } from "../../shared/bots/team-policy"
+import { holdMcpRun } from "../mcp/run-activity"
 import { getGlobalMcpCapabilityService } from "../mcp/capability-service"
 import { createBotWorkTools, createBotWorkResultTools } from "./work-tools"
 import { projectSkillWorkInput, retainedInputFileIds, verifyInputFiles } from "./input-files"
@@ -2276,11 +2277,13 @@ export function createLocalBotRunPort(
               }
             ))
           )
+          const releaseMcpRun = holdMcpRun(previewThreadId ?? task.threadId)
           try {
             await handle.completion
           } catch (error) {
             if (!superseded && !yielded) throw error
           } finally {
+            releaseMcpRun()
             interruptModel = undefined
             yieldForegroundCommands = undefined
           }

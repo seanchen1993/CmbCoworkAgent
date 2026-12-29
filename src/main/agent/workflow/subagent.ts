@@ -1,4 +1,5 @@
 import { createAgentToolPhases } from "../agent-tool-phases"
+import { holdMcpRun } from "../../mcp/run-activity"
 import type { AgentToolBatch, ObserveTool } from "../../../shared/tool-phase"
 import { randomUUID } from "crypto"
 import { RepetitionRecoveryError, RepetitionRun, RepetitionTurn, repetitionFailure } from "../repetition-recovery"
@@ -450,6 +451,7 @@ async function runOnce(
     }
   }
 
+  const releaseMcpRun = holdMcpRun(threadId)
   try {
     // agentIndex is deterministic, so after a crash-resume this threadId can
     // collide with a dead run's leftover checkpoint — continuing on that
@@ -722,6 +724,7 @@ async function runOnce(
     }
     throw error
   } finally {
+    releaseMcpRun()
     valuesSnapshotAccumulator.reset()
     if (tracer) {
       const tracerToFinish = tracer

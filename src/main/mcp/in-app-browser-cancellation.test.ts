@@ -32,6 +32,7 @@ vi.mock("@langchain/mcp-adapters", () => ({
 
 vi.mock("../storage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../storage")>()),
+  getMcpConnectors: () => [],
   getEnabledMcpConnectors: () => [
     { id: "connector", name: providers.connector, kind: "stdio", command: "unused" }
   ],

@@ -69,7 +69,8 @@ import {
 } from "../shared/agent-runtime-limits"
 import { app } from "electron"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
-import { resolveMcpConnectorKind } from "./mcp/connector-kind"
+import { mcpProviderAliasBase, nextProviderAliasSlot } from "./mcp/aliasing"
+import { parseStdioLifecycle, resolveMcpConnectorKind } from "./mcp/connector-kind"
 import type {
   PluginHookMetadata,
   PluginMetadata,
@@ -2981,6 +2982,14 @@ function normalizeMcpConnector(value: unknown): import("./types").McpConnectorCo
     updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : new Date().toISOString()
   }
 
+  if (
+    typeof entry.aliasSlot === "number" &&
+    Number.isSafeInteger(entry.aliasSlot) &&
+    entry.aliasSlot > 0
+  ) {
+    connector.aliasSlot = entry.aliasSlot
+  }
+
   if (kind === "remote" && hasUrl) {
     connector.url = String(entry.url).trim()
     if (advanced && Object.values(advanced).some((field) => field !== undefined)) {
@@ -2989,6 +2998,7 @@ function normalizeMcpConnector(value: unknown): import("./types").McpConnectorCo
   }
 
   if (kind === "stdio" && hasCommand) {
+    connector.stdioLifecycle = parseStdioLifecycle(entry.stdioLifecycle, connector.name)
     connector.command = String(entry.command).trim()
     connector.args =
       Array.isArray(entry.args) && entry.args.every((arg): arg is string => typeof arg === "string")
@@ -3029,7 +3039,8 @@ export function getEnabledMcpConnectors(): import("./types").McpConnectorConfig[
 }
 
 export function upsertMcpConnector(
-  config: import("./types").McpConnectorUpsert & { id?: string }
+  config: import("./types").McpConnectorUpsert & { id?: string },
+  observedSlot?: number | null
 ): string {
   getOpenworkDir()
   const items = getMcpConnectors()
@@ -3050,16 +3061,47 @@ export function upsertMcpConnector(
     next.url = config.url?.trim()
     next.advanced = config.advanced
   } else {
+    next.stdioLifecycle = parseStdioLifecycle(config.stdioLifecycle, next.name)
     next.command = config.command?.trim()
     next.args = config.args ?? []
     next.env = config.env
   }
-  const index = items.findIndex((i) => i.id === id)
-  if (index >= 0) {
-    items[index] = next
+  // A disabled or empty legacy connector had no position in the old
+  // catalog. Append it on opt-in instead of inserting it ahead of live IDs.
+  const optingIn = next.stdioLifecycle && !existing?.stdioLifecycle && !existing?.aliasSlot
+  const unlisted = optingIn && (!existing?.enabled || observedSlot === null)
+  if (
+    existing &&
+    !unlisted &&
+    mcpProviderAliasBase(existing.name) === mcpProviderAliasBase(next.name)
+  ) {
+    next.aliasSlot = optingIn ? (observedSlot ?? undefined) : existing.aliasSlot
   } else {
-    items.push(next)
+    // Reserve names only, without connecting to any plugin. Existing profiles
+    // without slots keep their original ordering by provider key.
+    const pluginNames = getPlugins()
+      .filter((plugin) => plugin.mcpServerCount > 0)
+      .flatMap((plugin) => {
+        const servers = parseMcpJsonFile(join(plugin.path, ".mcp.json"))
+        return Object.keys(servers ?? {}).map((name) => ({
+          providerKey: `plugin:${plugin.id}/${name}`,
+          providerDisplayName: name
+        }))
+      })
+    next.aliasSlot = nextProviderAliasSlot(next.name, [
+      ...items
+        .filter((c) => c.id !== id)
+        .map((c) => ({
+          providerKey: c.id,
+          providerDisplayName: c.name || c.id,
+          aliasSlot: c.aliasSlot
+        })),
+      ...pluginNames
+    ])
   }
+  const index = items.findIndex((i) => i.id === id)
+  if (index >= 0) items[index] = next
+  else items.push(next)
   writeFileSync(MCP_CONNECTORS_FILE, JSON.stringify(items, null, 2))
   return id
 }
@@ -3808,7 +3850,11 @@ export function parseMcpJsonFile(filePath: string): Record<string, PluginMcpServ
       if (typeof entry.command !== "string" && typeof entry.url !== "string") continue
       // Validate known fields to prevent unexpected data injection
       const validated: PluginMcpServerConfig = {}
-      if (typeof entry.command === "string") validated.command = entry.command
+      if (typeof entry.command === "string") {
+        validated.command = entry.command
+        const policy = parseStdioLifecycle(entry.stdioLifecycle)
+        if (policy) validated.stdioLifecycle = policy
+      }
       if (
         Array.isArray(entry.args) &&
         entry.args.every((a): a is string => typeof a === "string")

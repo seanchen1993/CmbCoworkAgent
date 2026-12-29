@@ -9,7 +9,15 @@ export interface McpFallbackPolicy {
   safeToRetry?: boolean
 }
 
+export interface McpDeferredProvider {
+  providerKey: string
+  providerDisplayName: string
+  providerAlias: string
+  activePluginId?: string
+}
+
 export interface McpCapabilityTool {
+  onDemand?: boolean
   capabilityId: string
   toolId: string
   canonicalToolId?: string
@@ -39,10 +47,19 @@ export interface McpInvocationResult {
 }
 
 export interface McpCapabilityService {
+  catalogRevision?(): number
+  trackThread?(key: string, threadId: string, busy: (id: string) => boolean): void
+  hasDeferredProviders?(): boolean
+  deferredProviders?(): McpDeferredProvider[]
+  discoverProvider?(providerKey: string, signal?: AbortSignal): Promise<void>
   listTools(): Promise<McpCapabilityTool[]>
   getSnapshot?(): Promise<{ fingerprint: string; tools: McpCapabilityTool[] }>
-  getTool(idOrAlias: string): Promise<McpCapabilityTool | null>
-  invoke(idOrAlias: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<McpInvocationResult>
+  getTool(idOrAlias: string, signal?: AbortSignal): Promise<McpCapabilityTool | null>
+  invoke(
+    idOrAlias: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<McpInvocationResult>
   invalidate(reason?: string): Promise<void>
   close(): Promise<void>
 }

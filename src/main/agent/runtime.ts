@@ -1,4 +1,5 @@
 import type { ConversationSubject } from "../../shared/conversation-subject"
+import { matchesProviderToolId } from "../mcp/connector-kind"
 import {
   attachmentArchiveHistory,
   createChatImageMiddleware,
@@ -468,6 +469,7 @@ import type {
   McpCapabilityTool,
   McpInvocationResult
 } from "../mcp/capability-types"
+import { hasMcpRun, holdMcpRun } from "../mcp/run-activity"
 import { buildAliasMaps, buildScopedToolAliases } from "../mcp/aliasing"
 import {
   closeGlobalMcpCapabilityService,
@@ -1624,6 +1626,10 @@ export function isRetryableMcpTransportError(error: unknown): boolean {
   )
 }
 
+function isMcpThreadBusy(threadId: string): boolean {
+  return hasMcpRun(threadId) || isCheckpointerThreadBusy(threadId) || isCheckpointerPinned(threadId)
+}
+
 export function createScopedMcpCapabilityService(
   service: McpCapabilityService,
   hookScope: HookScopeController,
@@ -1634,6 +1640,7 @@ export function createScopedMcpCapabilityService(
   onHookResult: HookResultCallback | undefined,
   onFailureFuseNotice: FailureFuseNoticeCallback | undefined,
   baseContext: {
+    blockedTools?: ReadonlySet<string>
     getChangedFiles?: () => string[]
     workspacePath: string
     threadId: string
@@ -1665,18 +1672,40 @@ export function createScopedMcpCapabilityService(
     tools: McpCapabilityTool[]
     maps: ReturnType<typeof buildAliasMaps>
   } | null = null
+  let baseRevision: number | undefined
   let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[] } | null = null
+
+  const deferredProviders = () =>
+    (service.deferredProviders?.() ?? []).filter(
+      (provider) =>
+        !provider.activePluginId ||
+        hookScope.activePluginIds.has(provider.activePluginId.toLowerCase())
+    )
+
+  const discoverProvider = async (key: string, signal?: AbortSignal) => {
+    const scope = baseContext.abortSignal
+    const combined = scope && signal ? AbortSignal.any([scope, signal]) : (scope ?? signal)
+    combined?.throwIfAborted()
+    if (!service.discoverProvider || !deferredProviders().some((p) => p.providerKey === key)) {
+      throw new Error("MCP provider is unavailable in this scope")
+    }
+    await service.discoverProvider(key, combined)
+    baseSnapshotCache = null
+    scopedSnapshotCache = null
+  }
 
   const getActivePluginKey = (): string => {
     return [...hookScope.activePluginIds].sort().join("\u001f")
   }
 
-  const getBaseToolSnapshot = async (signal = baseContext.abortSignal): Promise<{
+  const getBaseToolSnapshot = async (
+    signal = baseContext.abortSignal
+  ): Promise<{
     fingerprint: string
     tools: McpCapabilityTool[]
   }> => {
     signal?.throwIfAborted()
-    if (baseSnapshotCache) {
+    if (baseSnapshotCache && baseRevision === service.catalogRevision?.()) {
       return { fingerprint: baseSnapshotCache.fingerprint, tools: [...baseSnapshotCache.tools] }
     }
 
@@ -1693,11 +1722,14 @@ export function createScopedMcpCapabilityService(
         tools
       }
     }
+    baseRevision = service.catalogRevision?.()
     baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
     return { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
   }
 
-  const getScopedToolSnapshot = async (signal = baseContext.abortSignal): Promise<{
+  const getScopedToolSnapshot = async (
+    signal = baseContext.abortSignal
+  ): Promise<{
     tools: McpCapabilityTool[]
     maps: ReturnType<typeof buildAliasMaps>
   }> => {
@@ -1708,29 +1740,60 @@ export function createScopedMcpCapabilityService(
       return { tools: [...scopedSnapshotCache.tools], maps: scopedSnapshotCache.maps }
     }
 
-    const tools = baseSnapshot.tools.map((tool) => {
-      const pluginId = extractPluginIdFromProviderKey(tool.providerKey)
-      const isInactiveScopedPlugin =
-        tool.scope === "plugin-active" &&
-        pluginId &&
-        !hookScope.activePluginIds.has(pluginId.toLowerCase())
-      return isInactiveScopedPlugin ? { ...tool, visibility: "lazy" as const } : tool
-    })
-    const scopedTools = buildScopedToolAliases(tools, getEffectivePriority)
+    const allowed = new Set(deferredProviders().map((provider) => provider.providerKey))
+    const tools = baseSnapshot.tools
+      .filter(
+        (tool) =>
+          !tool.onDemand ||
+          (allowed.has(tool.providerKey) &&
+            !baseContext.blockedTools?.has(tool.toolId) &&
+            !baseContext.blockedTools?.has(tool.capabilityId))
+      )
+      .map((tool) => {
+        const pluginId = extractPluginIdFromProviderKey(tool.providerKey)
+        const isInactiveScopedPlugin =
+          tool.scope === "plugin-active" &&
+          pluginId &&
+          !hookScope.activePluginIds.has(pluginId.toLowerCase())
+        return isInactiveScopedPlugin ? { ...tool, visibility: "lazy" as const } : tool
+      })
+    // Cold providers may own a formerly winning short ID. Do not silently
+    // reassign it to the next eager provider while their catalogs are absent.
+    const scopedTools = buildScopedToolAliases(
+      tools,
+      getEffectivePriority,
+      !service.deferredProviders?.().length
+    )
     const maps = buildAliasMaps(scopedTools)
     scopedSnapshotCache = { key: cacheKey, tools: scopedTools, maps }
     return { tools: [...scopedTools], maps }
   }
 
-  const resolveScopedTool = async (idOrAlias: string): Promise<McpCapabilityTool | null> => {
-    const { maps } = await getScopedToolSnapshot()
-    baseContext.abortSignal?.throwIfAborted()
-    return (
+  const resolveScopedTool = async (idOrAlias: string, callerSignal?: AbortSignal) => {
+    const scope = baseContext.abortSignal
+    const signal =
+      scope && callerSignal && scope !== callerSignal
+        ? AbortSignal.any([scope, callerSignal])
+        : (scope ?? callerSignal)
+    signal?.throwIfAborted()
+    const lookup = (maps: ReturnType<typeof buildAliasMaps>) =>
       maps.capabilityById.get(idOrAlias) ??
       maps.toolIds.get(idOrAlias) ??
-      maps.canonicalToolIds.get(idOrAlias) ??
-      waitForAbort(service.getTool(idOrAlias), baseContext.abortSignal)
+      maps.canonicalToolIds.get(idOrAlias)
+    const found = lookup((await getScopedToolSnapshot(signal)).maps)
+    signal?.throwIfAborted()
+    if (found) return found
+    // A saved script may already refer to a canonical ID after a cold restart.
+    const provider = deferredProviders().find((p) =>
+      matchesProviderToolId(p.providerAlias, idOrAlias)
     )
+    if (provider) {
+      await discoverProvider(provider.providerKey, signal)
+      const resolved = lookup((await getScopedToolSnapshot(signal)).maps)
+      return resolved?.providerKey === provider.providerKey ? resolved : null
+    }
+    const fallback = await waitForAbort(service.getTool(idOrAlias), signal)
+    return fallback?.onDemand ? null : fallback
   }
 
   const stableSchemaStringify = (value: unknown): string => {
@@ -1770,6 +1833,7 @@ export function createScopedMcpCapabilityService(
       tools.find(
         (candidate) =>
           candidate.sourceKind === "connector" &&
+          !candidate.onDemand &&
           candidate.toolName === tool.toolName &&
           schemasCompatible(tool.inputSchema, candidate.inputSchema, strict)
       ) ?? null
@@ -1855,6 +1919,11 @@ export function createScopedMcpCapabilityService(
   }
 
   return {
+    deferredProviders,
+    // An enabled plugin can become active later in the same turn. Reserve the
+    // search bridge, without exposing its tools or starting its process.
+    hasDeferredProviders: () => Boolean(service.deferredProviders?.().length),
+    discoverProvider,
     listTools: async () => (await getScopedToolSnapshot()).tools,
     getSnapshot: async () => {
       const baseSnapshot = await getBaseToolSnapshot()
@@ -1876,16 +1945,16 @@ export function createScopedMcpCapabilityService(
         signal.throwIfAborted()
         return waitForAbort(service.invoke(targetId, input, signal), signal)
       }
+      const tool = await resolveScopedTool(idOrAlias, signal)
+      signal?.throwIfAborted()
+      if (!tool) {
+        if (service.deferredProviders?.().length) {
+          throw new Error("MCP tool is unavailable in this scope")
+        }
+        return invokeTool(idOrAlias, args)
+      }
       const snapshot = await getScopedToolSnapshot(signal)
-      signal?.throwIfAborted()
-      const tool =
-        snapshot.maps.capabilityById.get(idOrAlias) ??
-        snapshot.maps.toolIds.get(idOrAlias) ??
-        snapshot.maps.canonicalToolIds.get(idOrAlias) ??
-        (await waitForAbort(service.getTool(idOrAlias), signal))
-      signal?.throwIfAborted()
-      const pluginId = extractPluginIdFromProviderKey(tool?.providerKey)
-      if (!tool) return invokeTool(idOrAlias, args)
+      const pluginId = extractPluginIdFromProviderKey(tool.providerKey)
 
       const hookContext: HookContext = {
         toolName: tool.toolId,
@@ -1936,6 +2005,9 @@ export function createScopedMcpCapabilityService(
       }
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
+      if (tool.onDemand) {
+        service.trackThread?.(tool.providerKey, baseContext.threadId, isMcpThreadBusy)
+      }
 
       const tabsTool =
         tool.toolName === "browser_tabs"
@@ -6751,6 +6823,7 @@ The workspace root is: ${fileRoot}`
     onHookResult,
     onFailureFuseNotice,
     {
+      blockedTools: runtimeBlockedToolNames,
       getChangedFiles,
       workspacePath,
       threadId,
@@ -6828,7 +6901,9 @@ The workspace root is: ${fileRoot}`
     // Disable ad hoc code_exec authoring in Agent Team and project mode. Saved tools remain
     // available through the deferred-tool bridge when code exec is enabled.
     codeExecRouteEnabled =
-      codeExecEnabled && allMcpTools.length > 0 && runtimePolicy.includeCodeExecRoute
+      codeExecEnabled &&
+      runtimePolicy.includeCodeExecRoute &&
+      (allMcpTools.length > 0 || Boolean(capabilityService.deferredProviders?.().length))
     eagerMcpMetadata = allMcpTools.filter((tool) => tool.visibility === "eager")
     lazyMcpMetadata = allMcpTools.filter((tool) => tool.visibility === "lazy")
     mcpTools = createEagerMcpTools(capabilityService, eagerMcpMetadata, {
@@ -7429,6 +7504,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       workerTurn: workerInput.workerTurn,
       abortSignal: workerInput.abortSignal
     })
+    const releaseMcpRun = holdMcpRun(workerInput.workerThreadId)
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7928,6 +8004,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      releaseMcpRun()
       workerPhases?.close()
       completionRun.close()
       workerRepetition?.finishRun()

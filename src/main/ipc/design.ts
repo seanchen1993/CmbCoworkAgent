@@ -1,4 +1,5 @@
 import { resolveRequirementDesignWorkspace, updateMovedRequirementPrototype } from "./requirements"
+import { withMcpRun } from "../mcp/run-activity"
 import { createRequirementComparisonWorker } from "../services/design/requirement-worker-client"
 import type {
   DesignRequirementBaselineRecoveryRequest,
@@ -9515,7 +9516,7 @@ export function registerDesignHandlers(
           }
         }
 
-        const runDesignAgentOnce = async (
+        const runDesignAgentStream = async (
           messageText: string,
           runtimeThreadId: string,
           validationRepair = false
@@ -9826,6 +9827,15 @@ export function registerDesignHandlers(
             fullText
           }
         }
+
+        const runDesignAgentOnce = (
+          messageText: string,
+          runtimeThreadId: string,
+          validationRepair = false
+        ) =>
+          withMcpRun(runtimeThreadId, () =>
+            runDesignAgentStream(messageText, runtimeThreadId, validationRepair)
+          )
 
         if (shouldResetInitialCheckpoint) {
           await closeCheckpointer(threadId)

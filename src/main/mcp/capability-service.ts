@@ -1,16 +1,36 @@
 import { createHash } from "crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
-import { MultiServerMCPClient } from "@langchain/mcp-adapters"
+import { isDeepStrictEqual } from "node:util"
+import type { StdioServerParameters } from "@modelcontextprotocol/sdk/client/stdio.js"
+import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
 import { shouldSuppressInAppBrowserMcpTool } from "../browser/cdp/in-app-browser-mcp-tools"
 import { buildMcpServerConfig } from "../ipc/mcp"
-import { getEnabledMcpConnectors, getPlugins, getUserInfo, parseMcpJsonFile } from "../storage"
+import {
+  getEnabledMcpConnectors,
+  getMcpConnectors,
+  getPlugins,
+  getUserInfo,
+  parseMcpJsonFile
+} from "../storage"
 import type { PluginMcpServerConfig } from "../types"
 import { waitForAbort } from "../utils/wait-for-abort"
-import { buildAliasMaps, buildCapabilityAliases, type McpCapabilitySeed } from "./aliasing"
-import { resolveMcpConnectorKind } from "./connector-kind"
+import {
+  buildAliasMaps,
+  buildCapabilityAliases,
+  buildProviderAliases,
+  type McpCapabilitySeed
+} from "./aliasing"
+import { OnDemandStdio } from "./on-demand-stdio"
+import {
+  matchesProviderToolId,
+  parseStdioLifecycle,
+  resolveMcpConnectorKind,
+  type StdioLifecycle
+} from "./connector-kind"
 import type {
   McpCapabilityAliasMaps,
+  McpDeferredProvider,
   McpFallbackPolicy,
   McpCapabilityService,
   McpCapabilityTool,
@@ -30,14 +50,29 @@ interface CapabilitySource {
   scope: "global" | "plugin-active" | "plugin-installed"
   pluginId?: string
   fallback?: McpFallbackPolicy
+  aliasSlot?: number
+  pluginVersion?: string
+  pluginUpdatedAt?: string
+  policy?: StdioLifecycle
   serverConfig: Record<string, unknown>
 }
 
 interface CapabilityCache {
   fingerprint: string
-  client: MultiServerMCPClient
+  client?: MultiServerMCPClient
+  providers: Map<string, DeferredEntry>
+  aliases: Map<string, string>
+  seeds: McpCapabilitySeed[]
+  revision: number
   tools: McpCapabilityTool[]
   aliasMaps: McpCapabilityAliasMaps
+}
+
+interface DeferredEntry {
+  fingerprint: string
+  descriptor: McpDeferredProvider
+  connection: OnDemandStdio
+  seeds?: McpCapabilitySeed[]
 }
 
 function toPluginSources(): CapabilitySource[] {
@@ -51,11 +86,18 @@ function toPluginSources(): CapabilitySource[] {
     if (!servers) continue
 
     for (const [serverName, serverConfig] of Object.entries(servers)) {
+      const policy = serverConfig.command
+        ? parseStdioLifecycle(serverConfig.stdioLifecycle)
+        : undefined
       sources.push({
+        policy,
         kind: "plugin",
+        pluginVersion: plugin.version,
+        // A same-version reinstall can replace the executable in place.
+        pluginUpdatedAt: policy ? plugin.updatedAt : undefined,
         providerKey: `plugin:${plugin.id}/${serverName}`,
         providerDisplayName: serverName,
-        visibility: "eager",
+        visibility: policy ? "lazy" : "eager",
         priority: serverConfig.priority ?? 50,
         scope: serverConfig.scope ?? "plugin-active",
         pluginId: plugin.id,
@@ -116,12 +158,18 @@ function toConnectorSources(): CapabilitySource[] {
 
   return getEnabledMcpConnectors().map((connector) => {
     const isStdio = resolveMcpConnectorKind(connector) === "stdio"
+    // The built-in browser requires its eager schemas for target selection.
+    const policy = isStdio
+      ? parseStdioLifecycle(connector.stdioLifecycle, connector.name)
+      : undefined
 
     return {
       kind: "connector" as const,
       providerKey: connector.id,
+      aliasSlot: connector.aliasSlot,
       providerDisplayName: connector.name || connector.id,
-      visibility: connector.lazyLoad ? "lazy" : "eager",
+      policy,
+      visibility: policy || connector.lazyLoad ? "lazy" : "eager",
       priority: 100,
       scope: "global" as const,
       serverConfig: isStdio
@@ -154,6 +202,10 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         kind: source.kind,
         providerKey: source.providerKey,
         providerDisplayName: source.providerDisplayName,
+        policy: source.policy,
+        aliasSlot: source.aliasSlot,
+        pluginVersion: source.pluginVersion,
+        pluginUpdatedAt: source.pluginUpdatedAt,
         visibility: source.visibility,
         priority: source.priority,
         scope: source.scope,
@@ -223,6 +275,14 @@ async function listServerTools(
 
 class ManagedMcpCapabilityService implements McpCapabilityService {
   private cache: CapabilityCache | null = null
+  // Config changes invalidate the catalog. A process belongs to its own
+  // source fingerprint and can outlive changes to unrelated catalog entries.
+  private readonly providers = new Map<string, DeferredEntry>()
+  private readonly retiring = new Set<Promise<void>>()
+  private shutdown?: Promise<void>
+  private generation = 0
+  private revision = 0
+  private closed = false
   private initPromise: Promise<void> | null = null
   private readonly schemaCache = new SchemaCache()
 
@@ -234,9 +294,41 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   async getSnapshot(): Promise<{ fingerprint: string; tools: McpCapabilityTool[] }> {
     await this.ensureInitialized()
     return {
-      fingerprint: this.cache?.fingerprint ?? "",
+      fingerprint: this.cache ? this.cache.fingerprint + ":" + this.cache.revision : "",
       tools: [...(this.cache?.tools ?? [])]
     }
+  }
+
+  // undefined means there has not been a catalog yet. null means this
+  // connector owned no qualified ID (empty manifest or unqualified name).
+  observedSlot(key: string): number | null | undefined {
+    if (!this.cache) return undefined
+    const alias = this.cache.aliases.get(key)
+    if (!alias) return null
+    if (alias.includes("_id_")) return undefined
+    return Number(alias.match(/.+_(\d+)$/)?.[1] ?? 1)
+  }
+
+  catalogRevision(): number {
+    return this.revision
+  }
+
+  trackThread(key: string, threadId: string, busy: (id: string) => boolean): void {
+    this.providers.get(key)?.connection.trackThread(threadId, busy)
+  }
+
+  deferredProviders(): McpDeferredProvider[] {
+    return Array.from(this.cache?.providers.values() ?? [], (entry) => entry.descriptor)
+  }
+
+  async discoverProvider(providerKey: string, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    const expected = this.cache?.providers.get(providerKey)
+    await waitForAbort(this.ensureInitialized(), signal)
+    const entry = this.cache?.providers.get(providerKey)
+    if (expected && entry !== expected) throw new Error("MCP provider changed, refresh the catalog")
+    if (!entry) throw new Error("MCP provider unavailable")
+    if (!entry.seeds?.length) await entry.connection.discover(signal)
   }
 
   async getTool(idOrAlias: string): Promise<McpCapabilityTool | null> {
@@ -259,6 +351,23 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       throw new Error(`MCP tool not found: ${idOrAlias}`)
     }
 
+    const entry = this.cache?.providers.get(tool.providerKey)
+    if (entry) {
+      // Reconnection refreshes the manifest. Never replay a call whose outcome is unknown.
+      const result = await entry.connection.use(async (server) => {
+        const current = entry.seeds?.find((seed) => seed.capabilityId === tool.capabilityId)
+        if (!current || !isDeepStrictEqual(current.inputSchema, tool.inputSchema)) {
+          throw new Error("MCP tool changed during reconnect. Inspect the tool again.")
+        }
+        // Don't let listeners left by the SDK accumulate on a long-lived run signal.
+        const requestSignal = signal ? AbortSignal.any([signal]) : undefined
+        return server.callTool({ name: tool.toolName, arguments: args }, undefined, {
+          signal: requestSignal
+        })
+      }, signal)
+      return this.recordResult(tool, result)
+    }
+
     const client = this.cache?.client
     if (!client) {
       throw new Error("MCP runtime is not initialized")
@@ -278,7 +387,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         const abortRequest = () => requestController.abort(signal.reason)
         signal.addEventListener("abort", abortRequest, { once: true })
         try {
-          return await serverClient.callTool(request, undefined, { signal: requestController.signal })
+          return await serverClient.callTool(request, undefined, {
+            signal: requestController.signal
+          })
         } finally {
           signal.removeEventListener("abort", abortRequest)
         }
@@ -291,6 +402,10 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     )
     signal?.throwIfAborted()
 
+    return this.recordResult(tool, raw)
+  }
+
+  private recordResult(tool: McpCapabilityTool, raw: unknown): McpInvocationResult {
     const result = normalizeMcpInvocationResult(tool.capabilityId, raw)
 
     try {
@@ -307,43 +422,68 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       console.log(`[MCP] invalidate requested: ${reason}`)
     }
 
+    this.generation++
+    this.revision++
+    this.initPromise = null
     const previous = this.cache
     this.cache = null
     this.schemaCache.clear()
-
-    if (previous?.client) {
+    let sources: CapabilitySource[] = []
+    if (!this.closed && this.providers.size) {
       try {
-        await previous.client.close()
-      } catch (error) {
-        console.warn("[MCP] failed to close previous MCP client during invalidation:", error)
+        sources = this.readSources()
+      } catch {
+        // Fail closed when the new authorization/configuration cannot be read.
       }
     }
+    await Promise.all([this.releaseLegacy(previous), this.retireChanged(sources)])
   }
 
-  async close(): Promise<void> {
-    await this.invalidate("close")
+  private async retireChanged(sources: CapabilitySource[]): Promise<void> {
+    const expected = new Map(
+      sources.filter((s) => s.policy).map((s) => [s.providerKey, buildFingerprint([s])])
+    )
+    for (const [key, entry] of this.providers) {
+      if (expected.get(key) === entry.fingerprint) continue
+      this.providers.delete(key)
+      const pending: Promise<void> = entry.connection.close().finally(() => {
+        this.retiring.delete(pending)
+      })
+      this.retiring.add(pending)
+    }
+    // A previous invalidation may already have removed the owner while
+    // its SDK transport is still waiting for EOF or sending SIGTERM.
+    await Promise.all(this.retiring)
+  }
+
+  private async releaseLegacy(cache: CapabilityCache | null): Promise<void> {
+    await cache?.client?.close().catch((error) => console.warn("[MCP] close failed:", error))
+  }
+
+  close(): Promise<void> {
+    this.closed = true
+    return (this.shutdown ??= this.invalidate("close"))
   }
 
   private async ensureInitialized(): Promise<void> {
-    const fingerprint = buildFingerprint(this.readSources())
-    if (this.cache?.fingerprint === fingerprint) {
-      return
-    }
-
-    if (this.initPromise) {
-      await this.initPromise
-      const refreshedFingerprint = buildFingerprint(this.readSources())
-      if (this.cache?.fingerprint === refreshedFingerprint) {
+    while (!this.closed) {
+      const sources = this.readSources()
+      const fingerprint = buildFingerprint(sources)
+      if (this.cache?.fingerprint === fingerprint) return
+      if (this.initPromise) {
+        await this.initPromise
+        continue
+      }
+      const pending = this.rebuild(sources, fingerprint, this.generation)
+      this.initPromise = pending
+      try {
+        await pending
         return
+      } finally {
+        if (this.initPromise === pending) this.initPromise = null
       }
     }
-
-    this.initPromise = this.rebuild()
-    try {
-      await this.initPromise
-    } finally {
-      this.initPromise = null
-    }
+    throw new Error("MCP runtime is closed")
   }
 
   private readSources(): CapabilitySource[] {
@@ -363,111 +503,163 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     return null
   }
 
-  private async rebuild(): Promise<void> {
-    const sources = this.readSources()
-    const fingerprint = buildFingerprint(sources)
+  private collectSeeds(source: CapabilitySource, serverTools: Record<string, unknown>[]) {
+    const seeds: McpCapabilitySeed[] = []
+    for (const rawTool of serverTools) {
+      const toolName = typeof rawTool.name === "string" ? rawTool.name : ""
+      if (!toolName) continue
+      if (
+        shouldSuppressInAppBrowserMcpTool({
+          providerDisplayName: source.providerDisplayName,
+          toolName
+        })
+      ) {
+        continue
+      }
 
-    console.log(
-      "[MCP] capability sources",
-      sources.map((source) => source.providerDisplayName)
+      seeds.push({
+        capabilityId:
+          source.kind === "plugin"
+            ? `${source.providerKey}:${toolName}`
+            : `connector:${source.providerKey}:${toolName}`,
+        providerKey: source.providerKey,
+        providerDisplayName: source.providerDisplayName,
+        toolName,
+        description: typeof rawTool.description === "string" ? rawTool.description : "",
+        inputSchema:
+          rawTool.inputSchema && typeof rawTool.inputSchema === "object"
+            ? this.schemaCache.get(rawTool.inputSchema as Record<string, unknown>)
+            : undefined,
+        outputSchema:
+          rawTool.outputSchema && typeof rawTool.outputSchema === "object"
+            ? this.schemaCache.get(rawTool.outputSchema as Record<string, unknown>)
+            : undefined,
+        ...(source.policy && { onDemand: true }),
+        visibility: source.visibility,
+        sourceKind: source.kind,
+        scope: source.scope,
+        priority: source.priority,
+        pluginId: source.pluginId,
+        fallback: source.fallback
+      })
+    }
+    return seeds
+  }
+
+  private updateCatalog(cache: CapabilityCache): void {
+    const seeds = [
+      ...cache.seeds,
+      ...Array.from(cache.providers.values()).flatMap((p) => p.seeds ?? [])
+    ]
+    cache.tools = buildCapabilityAliases(seeds, cache.aliases).sort(
+      (left, right) =>
+        left.providerDisplayName.localeCompare(right.providerDisplayName) ||
+        left.toolName.localeCompare(right.toolName)
     )
+    cache.aliasMaps = buildAliasMaps(cache.tools)
+    cache.revision = ++this.revision
+  }
 
-    if (sources.length === 0) {
-      await this.invalidate("no_sources")
-      return
+  private async rebuild(sources: CapabilitySource[], fingerprint: string, generation: number) {
+    const legacy = sources.filter((source) => !source.policy)
+    const cache: CapabilityCache = {
+      fingerprint,
+      providers: new Map(),
+      aliases: new Map(),
+      seeds: [],
+      tools: [],
+      revision: 0,
+      aliasMaps: buildAliasMaps([])
     }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const mcpServers: Record<string, any> = {}
-    for (const source of sources) {
-      mcpServers[source.providerKey] = source.serverConfig
-    }
-
-    const client = new MultiServerMCPClient({
-      throwOnLoadError: false,
-      onConnectionError: ({ serverName, error }) => {
-        console.error(`[MCP] failed to connect "${serverName}":`, error)
-      },
-      useStandardContentBlocks: true,
-      mcpServers
-    })
-
     try {
-      await client.initializeConnections()
-      const seeds: McpCapabilitySeed[] = []
+      await this.retireChanged(sources)
+      if (generation !== this.generation) throw new Error("MCP configuration changed")
+      if (legacy.length) {
+        const client = new MultiServerMCPClient({
+          throwOnLoadError: false,
+          onConnectionError: ({ serverName, error }) => {
+            console.error(`[MCP] failed to connect "${serverName}":`, error)
+          },
+          useStandardContentBlocks: true,
+          mcpServers: Object.fromEntries(
+            legacy.map((source) => [source.providerKey, source.serverConfig as Connection])
+          )
+        })
+        cache.client = client
+        await client.initializeConnections()
+        for (const source of legacy) {
+          cache.seeds.push(
+            ...this.collectSeeds(source, await listServerTools(client, source.providerKey))
+          )
+        }
+      }
 
-      for (const source of sources) {
-        const serverTools = await listServerTools(client, source.providerKey)
-        console.log(`[MCP] "${source.providerDisplayName}" returned ${serverTools.length} tools`)
-        for (const rawTool of serverTools) {
-          const toolName = typeof rawTool.name === "string" ? rawTool.name : ""
-          if (!toolName) continue
-          if (
-            shouldSuppressInAppBrowserMcpTool({
-              providerDisplayName: source.providerDisplayName,
-              toolName
-            })
-          ) {
-            continue
-          }
-
-          seeds.push({
-            capabilityId:
-              source.kind === "plugin"
-                ? `${source.providerKey}:${toolName}`
-                : `connector:${source.providerKey}:${toolName}`,
-            providerKey: source.providerKey,
-            providerDisplayName: source.providerDisplayName,
-            toolName,
-            description: typeof rawTool.description === "string" ? rawTool.description : "",
-            inputSchema:
-              rawTool.inputSchema && typeof rawTool.inputSchema === "object"
-                ? this.schemaCache.get(rawTool.inputSchema as Record<string, unknown>)
-                : undefined,
-            outputSchema:
-              rawTool.outputSchema && typeof rawTool.outputSchema === "object"
-                ? this.schemaCache.get(rawTool.outputSchema as Record<string, unknown>)
-                : undefined,
-            visibility: source.visibility,
-            sourceKind: source.kind,
-            scope: source.scope,
-            priority: source.priority,
-            pluginId: source.pluginId,
-            fallback: source.fallback
+      if (generation !== this.generation || fingerprint !== buildFingerprint(this.readSources())) {
+        throw new Error("MCP configuration changed during initialization")
+      }
+      // Reserve aliases before any deferred provider starts. Discovery order must
+      // never decide which server receives a saved tool's calls.
+      const deferred = sources.filter((source) => source.policy)
+      const known = new Set(cache.seeds.map((seed) => seed.providerKey))
+      // Disabling a deferred connector must not retarget its saved calls
+      // to another connector sharing the same normalized name.
+      const reserved = getMcpConnectors()
+        .filter((c) => !c.enabled)
+        .map((c) => ({
+          unlisted: !c.stdioLifecycle && !c.aliasSlot,
+          providerKey: c.id,
+          providerDisplayName: c.name || c.id,
+          aliasSlot: c.aliasSlot,
+          onDemand: Boolean(c.stdioLifecycle)
+        }))
+      cache.aliases = buildProviderAliases([
+        ...reserved,
+        ...sources.map((source) => ({
+          ...source,
+          unlisted: !source.policy && !source.aliasSlot && !known.has(source.providerKey),
+          onDemand: Boolean(source.policy)
+        }))
+      ])
+      for (const source of deferred) {
+        const { providerKey, providerDisplayName, policy, serverConfig } = source
+        if (!policy) continue
+        const descriptor: McpDeferredProvider = {
+          providerKey,
+          providerDisplayName,
+          providerAlias: cache.aliases.get(providerKey)!,
+          activePluginId: source.scope === "plugin-active" ? source.pluginId : undefined
+        }
+        const retained = this.providers.get(providerKey)
+        if (retained) {
+          retained.descriptor = descriptor
+          cache.providers.set(providerKey, retained)
+          continue
+        }
+        const entry: DeferredEntry = {
+          descriptor,
+          fingerprint: buildFingerprint([source]),
+          connection: new OnDemandStdio(serverConfig as StdioServerParameters, policy, (tools) => {
+            const current = this.readSources().find((s) => s.providerKey === providerKey)
+            if (
+              this.providers.get(providerKey) !== entry ||
+              !current ||
+              entry.fingerprint !== buildFingerprint([current])
+            ) {
+              throw new Error("MCP configuration changed during discovery")
+            }
+            entry.seeds = this.collectSeeds(source, tools)
+            if (this.cache?.providers.get(providerKey) === entry) this.updateCatalog(this.cache)
           })
         }
+        this.providers.set(providerKey, entry)
+        cache.providers.set(providerKey, entry)
       }
-
-      const tools = buildCapabilityAliases(seeds).sort((left, right) => {
-        const providerCompare = left.providerDisplayName.localeCompare(right.providerDisplayName)
-        if (providerCompare !== 0) return providerCompare
-        return left.toolName.localeCompare(right.toolName)
-      })
-
+      this.updateCatalog(cache)
       const previous = this.cache
-      this.cache = {
-        fingerprint,
-        client,
-        tools,
-        aliasMaps: buildAliasMaps(tools)
-      }
-
-      if (previous?.client && previous.client !== client) {
-        try {
-          await previous.client.close()
-        } catch (error) {
-          console.warn("[MCP] failed to close previous MCP client:", error)
-        }
-      }
-
-      console.log(`[MCP] capability service ready with ${tools.length} tools`)
+      this.cache = cache
+      await this.releaseLegacy(previous)
     } catch (error) {
-      console.error("[MCP] capability rebuild failed:", error)
-      try {
-        await client.close()
-      } catch {
-        // ignore close failure on a broken client
-      }
+      await this.releaseLegacy(cache)
       throw error
     }
   }
@@ -475,11 +667,47 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
 let globalCapabilityService: ManagedMcpCapabilityService | null = null
 
+export function getObservedMcpSlot(id?: string): number | null | undefined {
+  return id ? globalCapabilityService?.observedSlot(id) : undefined
+}
+
 export function getGlobalMcpCapabilityService(): McpCapabilityService {
   if (!globalCapabilityService) {
     globalCapabilityService = new ManagedMcpCapabilityService()
   }
   return globalCapabilityService
+}
+
+/** Saved-script previews run outside a turn and have no active plugin scope. */
+export function getPreviewMcpCapabilityService(): McpCapabilityService {
+  const base = getGlobalMcpCapabilityService()
+  const allowed = (tool: McpCapabilityTool) => !tool.onDemand || tool.scope !== "plugin-active"
+  return {
+    listTools: async () => (await base.listTools()).filter(allowed),
+    getTool: async (id) => {
+      const tool = await base.getTool(id)
+      return tool && allowed(tool) ? tool : null
+    },
+    invoke: async (id, args, signal) => {
+      let tool = await base.getTool(id)
+      if (!tool) {
+        const provider = base
+          .deferredProviders?.()
+          .find((p) => !p.activePluginId && matchesProviderToolId(p.providerAlias, id))
+        if (provider && base.discoverProvider) {
+          await base.discoverProvider(provider.providerKey, signal)
+          tool = await base.getTool(id)
+          if (tool?.providerKey !== provider.providerKey)
+            throw new Error("MCP preview target unavailable")
+        }
+      }
+      if (!tool || !allowed(tool))
+        throw new Error("MCP plugin not active in preview or tool unavailable")
+      return base.invoke(tool.capabilityId, args, signal)
+    },
+    invalidate: (reason) => base.invalidate(reason),
+    close: async () => {}
+  }
 }
 
 export async function invalidateGlobalMcpCapabilityService(reason?: string): Promise<void> {
@@ -489,6 +717,7 @@ export async function invalidateGlobalMcpCapabilityService(reason?: string): Pro
 
 export async function closeGlobalMcpCapabilityService(): Promise<void> {
   if (!globalCapabilityService) return
-  await globalCapabilityService.close()
-  globalCapabilityService = null
+  const previous = globalCapabilityService
+  await previous.close()
+  if (globalCapabilityService === previous) globalCapabilityService = null
 }

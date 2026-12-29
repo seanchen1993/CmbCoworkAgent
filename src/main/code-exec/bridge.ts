@@ -3,6 +3,6 @@ import type { McpCapabilityService } from "../mcp/capability-types"
 
 export class CodeExecBridge extends LocalCallBridge {
   constructor(capabilityService: McpCapabilityService) {
-    super(capabilityService)
+    super(capabilityService, Infinity, true)
   }
 }

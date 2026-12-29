@@ -5,6 +5,7 @@ export interface CodeExecToolInput {
 }
 
 export interface CodeExecRequest {
+  signal?: AbortSignal
   code: string
   params?: Record<string, unknown>
   timeoutMs?: number

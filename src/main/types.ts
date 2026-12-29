@@ -592,6 +592,9 @@ export interface McpConnectorAdvanced {
 }
 
 export interface McpConnectorConfig {
+  /** Reserved suffix within this normalized name (1 means no suffix). */
+  aliasSlot?: number
+  stdioLifecycle?: import("./mcp/connector-kind").StdioLifecycle
   id: string
   name: string
   kind?: McpConnectorKind
@@ -607,6 +610,7 @@ export interface McpConnectorConfig {
 }
 
 export interface McpConnectorUpsert {
+  stdioLifecycle?: import("./mcp/connector-kind").StdioLifecycle
   name: string
   kind?: McpConnectorKind
   url?: string
@@ -622,6 +626,7 @@ export type McpImportConflict = "existing" | "duplicate"
 export type McpImportConflictStrategy = "update" | "rename" | "skip"
 
 export interface McpImportPreviewConnector {
+  stdioLifecycle?: import("./mcp/connector-kind").StdioLifecycle
   name: string
   sourceName?: string
   kind: McpConnectorKind
@@ -986,6 +991,7 @@ export interface HookCatalogPage {
 }
 
 export interface PluginMcpServerConfig {
+  stdioLifecycle?: import("./mcp/connector-kind").StdioLifecycle
   command?: string
   args?: string[]
   env?: Record<string, string>

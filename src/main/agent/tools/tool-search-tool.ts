@@ -7,6 +7,7 @@
  * - invoke_deferred_tool: Execute a deferred MCP tool or saved tool
  */
 
+import { matchesProviderToolId } from "../../mcp/connector-kind"
 import { tool } from "langchain"
 import { z } from "zod"
 import { CodeExecEngine } from "../../code-exec/engine"
@@ -256,13 +257,28 @@ function findExactSearchMatches(
 
 async function getMissingSavedToolDependencies(
   service: McpCapabilityService,
-  dependencies: string[]
+  dependencies: string[],
+  signal?: AbortSignal
 ): Promise<string[]> {
+  signal?.throwIfAborted()
   if (dependencies.length === 0) return []
 
   const availableTools = await service.listTools()
   const availableToolIds = new Set(availableTools.map((tool) => tool.toolId))
-  return dependencies.filter((dependency) => !availableToolIds.has(dependency))
+  const missing: string[] = []
+  for (const dependency of dependencies) {
+    signal?.throwIfAborted()
+    if (availableToolIds.has(dependency)) continue
+    if (
+      service
+        .deferredProviders?.()
+        .some((p) => matchesProviderToolId(p.providerAlias, dependency)) &&
+      (await service.getTool(dependency, signal))?.toolId === dependency
+    )
+      continue
+    missing.push(dependency)
+  }
+  return missing
 }
 
 function createCallerSchema(allowedCallers: ToolSearchCaller[], description: string) {
@@ -309,6 +325,16 @@ function createInspectCallerSchema(allowedCallers: ToolSearchCaller[]) {
 }
 
 export function createSearchTool(service: McpCapabilityService, options: ToolSearchOptions) {
+  const directory = () =>
+    (service.deferredProviders?.() ?? []).map((p) => ({
+      name: p.providerDisplayName,
+      query: "provider:" + (p.providerAlias || "id-" + p.providerKey)
+    }))
+  const providers = directory()
+  const providerHint = providers.length
+    ? " To list tools for one on-demand server, use its exact query. Servers: " +
+      JSON.stringify(providers)
+    : ""
   const lazyMcpDocCache: SearchDocCacheEntry = { snapshot: "", docs: [] }
   const allMcpDocCache: SearchDocCacheEntry = { snapshot: "", docs: [] }
   const savedToolDocCache: SearchDocCacheEntry = { snapshot: "", docs: [] }
@@ -318,6 +344,34 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
       const caller = String(input.caller ?? "invoke_deferred_tool")
       const isCodeExecCaller = options.codeExecRouteEnabled && caller === "code_exec"
       const allMcpTools = await service.listTools()
+      const provider = service
+        .deferredProviders?.()
+        .find(
+          (p) => input.query.trim() === "provider:" + (p.providerAlias || "id-" + p.providerKey)
+        )
+      if (provider && service.discoverProvider) {
+        await service.discoverProvider(provider.providerKey, config?.signal)
+        const tools = (await service.listTools())
+          .filter(
+            (t) =>
+              t.providerKey === provider.providerKey &&
+              (isCodeExecCaller || t.visibility === "lazy")
+          )
+          .map((t) => ({
+            tool_id: t.toolId,
+            source: "mcp",
+            allow_callers: getMcpToolAllowCallers(t, options),
+            description: (t.description ?? "").slice(0, 200)
+          }))
+        const limit = Math.max(1, Math.min(100, Math.floor(input.max_results ?? 5)))
+        return JSON.stringify({
+          tools: tools.slice(0, limit),
+          ...(tools.length > limit && {
+            total: tools.length,
+            hint: "Search by capability phrase to narrow these newly indexed tools."
+          })
+        })
+      }
       const searchableMcpTools = allMcpTools.filter(
         (tool) => isCodeExecCaller || tool.visibility === "lazy"
       )
@@ -374,6 +428,7 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
 
       return JSON.stringify(
         {
+          ...(directory().length ? { on_demand_servers: directory() } : {}),
           tools: tools.map((tool) => ({
             tool_id: tool.toolId,
             source: tool.source,
@@ -387,9 +442,11 @@ export function createSearchTool(service: McpCapabilityService, options: ToolSea
     },
     {
       name: "search_tool",
-      description: options.codeExecRouteEnabled
-        ? "Search deferred tools by capability phrase or exact tool_id. For caller=invoke_deferred_tool, search only deferred tools. For caller=code_exec, search MCP tools only after you have already decided to author a code_exec script. Returns each tool's source and allow_callers."
-        : "Search deferred tools for invoke_deferred_tool by capability phrase or exact tool_id. Search only deferred tools. Returns each tool's source and allow_callers.",
+      description:
+        (options.codeExecRouteEnabled
+          ? "Search deferred tools by capability phrase or exact tool_id. For caller=invoke_deferred_tool, search only deferred tools. For caller=code_exec, search MCP tools only after you have already decided to author a code_exec script. Returns each tool's source and allow_callers."
+          : "Search deferred tools for invoke_deferred_tool by capability phrase or exact tool_id. Search only deferred tools. Returns each tool's source and allow_callers.") +
+        providerHint,
       schema: createSearchCallerSchema(options)
     }
   )
@@ -402,7 +459,8 @@ export function createInspectTool(service: McpCapabilityService, options: ToolSe
   ]
 
   return tool(
-    async (input) => {
+    async (input, config) => {
+      config?.signal?.throwIfAborted()
       const caller = String(input.caller ?? allowedCallers[0])
       const loadedTools = await Promise.all(
         input.tool_ids.map(async (idOrAlias) => {
@@ -444,7 +502,7 @@ export function createInspectTool(service: McpCapabilityService, options: ToolSe
             }
           }
 
-          const resolved = await service.getTool(idOrAlias)
+          const resolved = await service.getTool(idOrAlias, config?.signal)
           if (!resolved) {
             return {
               tool_id: idOrAlias,
@@ -529,7 +587,8 @@ export function createInvokeDeferredTool(
   const engine = new CodeExecEngine(new LocalProcessRunner(service))
 
   return tool(
-    async (input) => {
+    async (input, config) => {
+      config?.signal?.throwIfAborted()
       const projectionOptions = projectionOptionsFromInput(input)
       const savedTool = getSavedCodeExecTool(input.tool_id, { includeDisabled: true })
       if (savedTool) {
@@ -557,8 +616,10 @@ export function createInvokeDeferredTool(
 
         const missingDependencies = await getMissingSavedToolDependencies(
           service,
-          savedTool.dependencies
+          savedTool.dependencies,
+          config?.signal
         )
+        config?.signal?.throwIfAborted()
         if (missingDependencies.length > 0) {
           const dependencyList = missingDependencies.join(", ")
           return JSON.stringify(
@@ -575,6 +636,7 @@ export function createInvokeDeferredTool(
         }
 
         const result = await engine.execute({
+          signal: config?.signal,
           code: savedTool.code,
           params: input.tool_args ?? {},
           timeoutMs: savedTool.timeoutMs,
@@ -622,7 +684,8 @@ export function createInvokeDeferredTool(
         )
       }
 
-      const resolvedTool = await service.getTool(input.tool_id)
+      const resolvedTool = await service.getTool(input.tool_id, config?.signal)
+      config?.signal?.throwIfAborted()
       if (!resolvedTool) {
         return JSON.stringify(
           {
@@ -646,7 +709,9 @@ export function createInvokeDeferredTool(
       }
 
       try {
-        const result = await service.invoke(input.tool_id, input.tool_args ?? {})
+        const result = resolvedTool.onDemand
+          ? await service.invoke(resolvedTool.capabilityId, input.tool_args ?? {}, config?.signal)
+          : await service.invoke(input.tool_id, input.tool_args ?? {})
 
         if (result.isError) {
           return JSON.stringify(
@@ -713,7 +778,9 @@ export async function createToolSearchTools(
   const savedTools = savedToolsEnabled ? listSavedCodeExecTools() : []
   const lazyTools = tools.filter((tool) => tool.visibility === "lazy")
   const hasMcpTools = tools.length > 0
-  const hasLazyTools = lazyTools.length > 0
+  const hasLazyTools =
+    lazyTools.length > 0 ||
+    (service.hasDeferredProviders?.() ?? Boolean(service.deferredProviders?.().length))
   const hasSavedTools = savedTools.length > 0
   const needsDeferredBridge = hasLazyTools || hasSavedTools
   const shouldInjectInspectTool = needsDeferredBridge || (codeExecRouteEnabled && hasMcpTools)

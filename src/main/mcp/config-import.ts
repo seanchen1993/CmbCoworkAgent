@@ -1,3 +1,4 @@
+import { parseStdioLifecycle } from "./connector-kind"
 import type {
   McpConnectorConfig,
   McpConnectorUpsert,
@@ -199,6 +200,7 @@ function normalizeConnector(
       connector: {
         name,
         kind: "stdio",
+        stdioLifecycle: parseStdioLifecycle(entry.stdioLifecycle, name),
         command,
         args,
         env: hasEnv ? env : undefined,
@@ -309,6 +311,7 @@ export function previewMcpImportConfig(
       hasHeaders: item.hasHeaders,
       hasEnv: item.hasEnv,
       enabled: item.connector.enabled ?? true,
+      stdioLifecycle: item.connector.stdioLifecycle,
       lazyLoad: item.connector.lazyLoad ?? false,
       conflict: existing ? "existing" : duplicate ? "duplicate" : undefined,
       existingId: existing?.id

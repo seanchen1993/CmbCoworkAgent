@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { cn } from "@/lib/utils"
 import type { McpConnectorConfig } from "@/types"
-import { resolveMcpConnectorKind } from "../../../../main/mcp/connector-kind"
+import { resolveMcpConnectorKind, stdioLifecycleLabels } from "../../../../main/mcp/connector-kind"
 
 function getConnectorSummary(connector: McpConnectorConfig): string {
   if (resolveMcpConnectorKind(connector) === "stdio") {
@@ -76,9 +76,7 @@ function ProjectionGuide(props: { lazyLoad?: boolean; compact?: boolean }): Reac
         </p>
       </div>
 
-      <p className="text-[11px] text-muted-foreground">
-        这类提问会被转换成下面这样的裁剪字段：
-      </p>
+      <p className="text-[11px] text-muted-foreground">这类提问会被转换成下面这样的裁剪字段：</p>
       <div className="flex flex-wrap gap-1.5 text-[11px]">
         {["items[].id", "items[].title", "items[].status", "items[].owner"].map((field) => (
           <span
@@ -321,27 +319,33 @@ export function MCPConnectorDetail(props: {
       <div className="px-4 py-3 border-b border-border">
         <div className="flex items-center justify-between">
           <div className="space-y-0.5">
-            <p className="text-sm font-medium">懒加载</p>
+            <p className="text-sm font-medium">
+              {connector.stdioLifecycle ? "服务启动与释放" : "懒加载"}
+            </p>
             <p className="text-xs text-muted-foreground">
-              {connector.lazyLoad
-                ? "工具通过 search_tool 搜索后按需加载"
-                : "所有工具直接加载到上下文中"}
+              {connector.stdioLifecycle
+                ? stdioLifecycleLabels[connector.stdioLifecycle]
+                : connector.lazyLoad
+                  ? "工具通过 search_tool 搜索后按需加载"
+                  : "所有工具直接加载到上下文中"}
             </p>
           </div>
-          <Button
-            variant={connector.lazyLoad ? "default" : "outline"}
-            size="sm"
-            className="h-7 gap-1.5 text-xs"
-            onClick={() => onToggleLazyLoad(connector.id, !connector.lazyLoad)}
-          >
-            <Database className="size-3" />
-            {connector.lazyLoad ? "已开启" : "已关闭"}
-          </Button>
+          {!connector.stdioLifecycle && (
+            <Button
+              variant={connector.lazyLoad ? "default" : "outline"}
+              size="sm"
+              className="h-7 gap-1.5 text-xs"
+              onClick={() => onToggleLazyLoad(connector.id, !connector.lazyLoad)}
+            >
+              <Database className="size-3" />
+              {connector.lazyLoad ? "已开启" : "已关闭"}
+            </Button>
+          )}
         </div>
       </div>
 
       <div className="px-4 py-3 border-b border-border">
-        <ProjectionGuide lazyLoad={connector.lazyLoad} compact />
+        <ProjectionGuide lazyLoad={!!connector.stdioLifecycle || connector.lazyLoad} compact />
       </div>
 
       <div className="px-4 py-3 border-b border-border">

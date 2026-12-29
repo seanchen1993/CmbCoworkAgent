@@ -20,7 +20,7 @@ import {
 import { CodeExecEngine } from "../code-exec/engine"
 import { LocalProcessRunner } from "../code-exec/runner"
 import type { CodeExecResult } from "../code-exec/types"
-import { getGlobalMcpCapabilityService } from "../mcp/capability-service"
+import { getPreviewMcpCapabilityService } from "../mcp/capability-service"
 import { getOpenworkDir, isCodeExecEnabled, setCodeExecEnabled } from "../storage"
 
 const DEFAULT_TIMEOUT_MS = CODE_EXEC_DEFAULT_TIMEOUT_MS
@@ -146,7 +146,7 @@ async function runCodeExecPreview(
   payload: SavedCodeExecPreviewPayload
 ): Promise<SavedCodeExecPreviewResult> {
   const timeoutMs = validatePreviewPayload(payload)
-  const engine = new CodeExecEngine(new LocalProcessRunner(getGlobalMcpCapabilityService()))
+  const engine = new CodeExecEngine(new LocalProcessRunner(getPreviewMcpCapabilityService()))
   const result = await engine.execute({
     code: payload.code,
     params: payload.params ?? {},

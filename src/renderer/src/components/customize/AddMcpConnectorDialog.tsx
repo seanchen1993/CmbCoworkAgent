@@ -17,7 +17,12 @@ import type {
   McpImportConflictStrategy,
   McpImportPreviewResult
 } from "@/types"
-import { resolveMcpConnectorKind } from "../../../../main/mcp/connector-kind"
+import {
+  isManagedBrowserConnector,
+  parseStdioLifecycle,
+  resolveMcpConnectorKind,
+  stdioLifecycleLabels
+} from "../../../../main/mcp/connector-kind"
 
 export function AddMcpConnectorDialog(props: {
   open: boolean
@@ -50,6 +55,9 @@ export function AddMcpConnectorDialog(props: {
   const [reconnectDelayMs, setReconnectDelayMs] = useState(
     String(editConnector?.advanced?.reconnect?.delayMs ?? 1000)
   )
+  const [policy, setPolicy] = useState(editConnector?.stdioLifecycle)
+  const isManagedBrowser = isManagedBrowserConnector(name)
+  const onDemand = kind === "stdio" && !isManagedBrowser && Boolean(policy)
   const [lazyLoad, setLazyLoad] = useState(editConnector?.lazyLoad ?? false)
   const [mode, setMode] = useState<"manual" | "json">("manual")
   const [jsonText, setJsonText] = useState("")
@@ -80,6 +88,7 @@ export function AddMcpConnectorDialog(props: {
       setReconnectEnabled(editConnector.advanced?.reconnect?.enabled ?? false)
       setReconnectMaxAttempts(String(editConnector.advanced?.reconnect?.maxAttempts ?? 3))
       setReconnectDelayMs(String(editConnector.advanced?.reconnect?.delayMs ?? 1000))
+      setPolicy(editConnector.stdioLifecycle)
       setLazyLoad(editConnector.lazyLoad ?? false)
       setMode("manual")
       setJsonText("")
@@ -97,6 +106,7 @@ export function AddMcpConnectorDialog(props: {
       setReconnectEnabled(false)
       setReconnectMaxAttempts("3")
       setReconnectDelayMs("1000")
+      setPolicy(undefined)
       setLazyLoad(false)
       setMode("manual")
       setJsonText("")
@@ -138,6 +148,7 @@ export function AddMcpConnectorDialog(props: {
       setReconnectEnabled(editConnector.advanced?.reconnect?.enabled ?? false)
       setReconnectMaxAttempts(String(editConnector.advanced?.reconnect?.maxAttempts ?? 3))
       setReconnectDelayMs(String(editConnector.advanced?.reconnect?.delayMs ?? 1000))
+      setPolicy(editConnector.stdioLifecycle)
       setLazyLoad(editConnector.lazyLoad ?? false)
       setMode("manual")
       setJsonText("")
@@ -155,6 +166,7 @@ export function AddMcpConnectorDialog(props: {
       setReconnectEnabled(false)
       setReconnectMaxAttempts("3")
       setReconnectDelayMs("1000")
+      setPolicy(undefined)
       setLazyLoad(false)
       setMode("manual")
       setJsonText("")
@@ -225,6 +237,7 @@ export function AddMcpConnectorDialog(props: {
           ? {
               name: trimmedName,
               kind: "stdio",
+              stdioLifecycle: onDemand ? policy : undefined,
               command: trimmedCommand,
               args,
               env: Object.keys(envObj).length > 0 ? envObj : undefined,
@@ -253,6 +266,8 @@ export function AddMcpConnectorDialog(props: {
     reconnectMaxAttempts,
     reconnectDelayMs,
     lazyLoad,
+    onDemand,
+    policy,
     editConnector
   ])
 
@@ -654,25 +669,53 @@ export function AddMcpConnectorDialog(props: {
                 </div>
               )}
 
-              <div>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    id="lazy-load"
-                    checked={lazyLoad}
-                    onChange={(e) => setLazyLoad(e.target.checked)}
-                  />
-                  <label htmlFor="lazy-load" className="text-xs font-medium">
-                    懒加载
+              {kind === "stdio" && !isManagedBrowser && (
+                <div className="space-y-2">
+                  <label htmlFor="mcp-start" className="text-sm font-medium">
+                    服务启动与释放
                   </label>
+                  <select
+                    id="mcp-start"
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                    value={policy ?? ""}
+                    onChange={(event) => setPolicy(parseStdioLifecycle(event.target.value))}
+                  >
+                    <option value="">自动启动（兼容原配置）</option>
+                    {Object.entries(stdioLifecycleLabels).map(([key, label]) => (
+                      <option key={key} value={key}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-muted-foreground">
+                    {onDemand
+                      ? "通过 search_tool 选择此服务后才启动。仅可安全重连的服务适合空闲释放。需要保留浏览器页面或会话状态时，请选择保持连接。"
+                      : "首次获取工具目录时启动。需要减少空闲进程时可改为按需启动。"}
+                  </p>
                 </div>
-                <p className="text-xs text-muted-foreground mt-1">
-                  启用后，工具不会立即加载到上下文中，而是通过 search_tool
-                  搜索后按需加载；大结果工具可配合字段提示只返回
-                  required_fields、max_array_items、max_result_chars
-                  指定的必要内容。适合工具数量较多或返回内容较大的 MCP server。
-                </p>
-              </div>
+              )}
+
+              {!onDemand && (
+                <div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      id="lazy-load"
+                      checked={lazyLoad}
+                      onChange={(e) => setLazyLoad(e.target.checked)}
+                    />
+                    <label htmlFor="lazy-load" className="text-xs font-medium">
+                      懒加载
+                    </label>
+                  </div>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    启用后，工具不会立即加载到上下文中，而是通过 search_tool
+                    搜索后按需加载；大结果工具可配合字段提示只返回
+                    required_fields、max_array_items、max_result_chars
+                    指定的必要内容。适合工具数量较多或返回内容较大的 MCP server。
+                  </p>
+                </div>
+              )}
             </>
           ) : (
             <div className="space-y-3">
@@ -761,12 +804,19 @@ export function AddMcpConnectorDialog(props: {
                                   .join(" ")
                               : connector.url}
                           </p>
-                          {(connector.hasHeaders || connector.hasEnv || connector.lazyLoad) && (
+                          {(connector.hasHeaders ||
+                            connector.hasEnv ||
+                            connector.lazyLoad ||
+                            connector.stdioLifecycle) && (
                             <p className="mt-1 text-[11px] text-muted-foreground">
                               {[
                                 connector.hasHeaders ? "包含 headers" : "",
                                 connector.hasEnv ? "包含 env" : "",
-                                connector.lazyLoad ? "懒加载" : ""
+                                connector.stdioLifecycle
+                                  ? stdioLifecycleLabels[connector.stdioLifecycle]
+                                  : connector.lazyLoad
+                                    ? "懒加载"
+                                    : ""
                               ]
                                 .filter(Boolean)
                                 .join(" · ")}

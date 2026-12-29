@@ -196,19 +196,23 @@ export function createCodeExecTool(context: CodeExecToolContext) {
   const engine = new CodeExecEngine(new LocalProcessRunner(context.capabilityService))
 
   return tool(
-    async (input) => {
+    async (input, config) => {
+      config?.signal?.throwIfAborted()
       const approved = await requestCodeExecApproval(context, input)
+      config?.signal?.throwIfAborted()
       if (!approved) {
         return "Code execution rejected by user."
       }
 
       const result = await engine.execute({
+        signal: config?.signal,
         code: input.code,
         timeoutMs: DEFAULT_TIMEOUT_MS,
         workspacePath: context.workspacePath,
         threadId: context.threadId
       })
 
+      config?.signal?.throwIfAborted()
       if (result.ok) {
         return maybePromoteCodeExecAsTool(context, input, result)
       }
