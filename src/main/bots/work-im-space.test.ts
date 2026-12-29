@@ -148,6 +148,74 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
 }
 
 describe("M4 project Zhaohu channels", () => {
+  it.each(["cancel", "manual", "done"] as const)("checks an addressed work reply after waiting for its delivery lane (%s)", async action => {
+    const memberRef = "a".repeat(64)
+    const f = fixture(async (task, host) => {
+      await host.searchGroupMembers(task.id, undefined, "小王", 0)
+      host.setReplyMentions(task.id, [memberRef])
+      return { state: "completed", result: "请核对本次结果" }
+    })
+    Object.assign(f.client, { supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef, name: "小王", role: "member" }], hasMore: false }) })
+    await f.prepare()
+    const group = await f.bind("alpha", "群甲", "group")
+    f.service.start()
+    const order = new ImDeliveryOrder(() => null)
+    Object.assign(f.client, { deliveryOrder: order })
+    const release = await order.acquire("群甲", "card", nextImDeliveryOrder())
+    const reply = () => f.database.prepare("SELECT state,attempts FROM bot_im_outbox WHERE delivery_kind='mention:reply'").get()
+    try {
+      const work = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start"))
+      await vi.waitFor(() => expect(reply()).toEqual({ state: "sending", attempts: 0 }))
+      expect(f.client.submitReply).not.toHaveBeenCalled()
+      if (action === "cancel") await f.host.cancelWork(op(f.get(work), "cancel"))
+      if (action === "manual") f.host.setGroupPublicationMode(f.bot.id, f.scopeId(group.id), "manual")
+      if (action === "done") f.transition(work, "done")
+    } finally { release() }
+    await vi.waitFor(() => expect(reply()?.state).toBe(action === "cancel" ? "blocked" : "accepted"))
+    const posts = f.client.submitReply.mock.calls.map(([r]) => r.message).filter(message => message.content === "请核对本次结果")
+    expect(posts).toEqual(action === "cancel" ? [] : [
+      { type: "text", content: "请核对本次结果", mentionMemberRefs: [memberRef] }
+    ])
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it.each(["same", "dm question", "replaced", "clear"] as const)(
+    "resumes a project's final reminder only on its original group after an App answer (%s)", async mode => {
+      const f = fixture()
+      f.pauseWork()
+      await f.prepare()
+      const group = await f.bind("alpha", "群甲", "group")
+      const channel = mode === "dm question" ? await f.bind(null, "本人", "dm") : group
+      if (mode === "dm question") await f.host.setSpaceImDmSync("alpha", true)
+      const work = await f.host.startWork(op(await f.draft("alpha", "甲卡"), "start"))
+      const task = f.store.transition(f.store.pendingTasksForThread(work.threadId)[0].id, "running")
+      const memberRef = "a".repeat(64)
+      f.store.im.setReplyMentions(task, [memberRef], ["小王"])
+      if (mode === "clear") f.store.im.setReplyMentions(task, [])
+      f.store.transition(task.id, "waiting_user")
+      const requestId = "ask-work"
+      expect(f.store.recordWorkUserInput({ requestId, workId: work.id, taskId: task.id, expectedBoardEpoch: work.boardEpoch,
+        bindingId: f.scopeId(channel.id), payload: { requestId, threadId: work.threadId, createdAt: "2026-12-02 10:00:00",
+          questions: [{ id: "a", question: "选择哪一份？", header: "核对", options: [] }] }
+      })).toBe(true)
+      if (mode === "replaced") await f.bind("alpha", "新群", "new", group.id)
+      const restored = new BotStore(f.db)
+      restored.recover()
+      restored.answerWorkUserInputAfterRestart(work.id, task.id, { requestId,
+        answers: { a: { questionId: "a", type: "other", text: "第一份" } } })
+      const resumed = restored.pendingTasksForThread(work.threadId)[0]
+      expect(resumed.origin.groupReplySource).toBeUndefined()
+      restored.transition(resumed.id, "running")
+      restored.settle(resumed.id, "completed", null, "正式核对结果")
+      const replies = f.db.exec(`SELECT binding_id,text,json_extract(mention_refs_json,'$.mentionMemberRefs[0]')
+        FROM bot_im_outbox WHERE delivery_kind='mention:reply'`)[0].values
+      expect(replies).toEqual(mode === "replaced" || mode === "clear" ? [] : [
+        [f.scopeId(group.id), "正式核对结果", memberRef]
+      ])
+    }
+  )
+
   it.each(["app", "group", "dm", "replace"] as const)("routes project mentions only to the admitted group (%s)", async mode => {
     const memberRef = "d".repeat(64)
     const f = fixture(async (task, host) => {

@@ -53,7 +53,7 @@ describe("Bot 消息渠道", () => {
     const model = botMessageChannels(bot, { ...channels,
       imConversations: [{ ...projectRoom, publicationMode: "manual" }] }, project)
     expect(model.toGroup).toBe(false)
-    expect(model.label).toBe("本条仅本人")
+    expect(model.label).toBe("仅本人")
     expect(model.group?.mode).toBe("手动汇报")
   })
   it("切换到项目的私聊不会在普通 Bot 主对话中显示", () => {
@@ -70,13 +70,13 @@ describe("Bot 消息渠道", () => {
     expect(model.label).toBe("同步至支付协作群")
     expect(model.dm).toBeUndefined()
     expect(botMessageChannels(shared, { ...channels, imConversations: [{ ...current, publicationMode: "key_updates" }] }).label)
-      .toBe("本条仅本人")
+      .toBe("仅本人")
   })
   it.each([
     [true, true, "同步至支付协作群"],
-    [true, false, "本条仅本人"],
+    [true, false, "仅本人"],
     [false, true, "同步至支付协作群"],
-    [false, false, "本条仅本人"]
+    [false, false, "仅本人"]
   ] as const)("项目对话按当前设置显示发送范围，私聊 %s，群聊 %s", (dm, group, label) => {
     const model = botMessageChannels(bot, { ...channels,
       imConversations: [{ ...projectRoom, publicationMode: group ? "sync_conversation" : "key_updates" }] },

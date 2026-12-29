@@ -9,6 +9,8 @@ import type { LocalBotHost } from "./host"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { WorkInputChanged, WorkUpdateUnavailable } from "./work-update-policy"
+import { groupDeliveryBindingId } from "./zhaohu-group-context"
+import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import type { BotToolReferences } from "./input-images"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
@@ -85,10 +87,11 @@ export function createBotWorkTools(
   const reportStatus = work?.completionPolicy === "auto_on_criteria"
     ? z.enum(["in_progress", "blocked", "in_review", "complete_request"])
     : z.enum(["in_progress", "blocked", "in_review"])
+  const groupBinding = allowWorkOutcome && groupDeliveryBindingId(task)
   const reportFields = {
     summary: z.string().trim().min(1).max(2000),
     evidence: z.string().trim().min(1).max(6000).optional(),
-    ...(!task.spaceId && (task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin?.groupReplySource) ? {
+    ...(groupBinding && botChannelPolicy(getHost().imGateway.publicationMode(groupBinding)).progress ? {
       deliveryChange: deliveryChange.optional().describe("Report a VERIFIED change to this group’s existing commitment to the main Bot. If substantial work or an external wait remains, report it here as soon as verified, before waiting or continuing. Give the changed fact and remainingWork; the main Bot decides whether to notify. If the result is ready or only an immediate calculation remains, include the change in your final result instead. Omit routine progress, speculation and questions already sent.")
     } : {}),
     waitingExternal: z.boolean().optional(),

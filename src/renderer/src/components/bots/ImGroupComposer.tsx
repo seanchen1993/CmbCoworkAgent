@@ -9,17 +9,16 @@ import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
 import { EMPTY_GROUP_DRAFT, groupDraftDestination, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
-import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
+import {
+  configurablePublicationMode,
+  groupPublicationOptions,
+  noGroupPostLabel,
+  publicationModeLabels
+} from "@/lib/bot-group-publication"
 import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
-
-const modeHints: Record<BotGroupPublicationMode, string> = {
-  key_updates: "仅同步重要进展，选中 @ 成员时本条发群",
-  sync_conversation: "App 和招乎私聊的消息、附件及 Bot 回复都发到群",
-  manual: "手动选择发群内容，选中 @ 成员时本条发群"
-}
 
 export function ImGroupComposer({
   client, conversation, intent = "group", botName = "Bot", execution, channelHint, onClearRecipients
@@ -66,7 +65,7 @@ export function ImGroupComposer({
   const destination = groupDraftDestination(draft, intent, directOnce)
   const oneOff = destination === "group" && intent !== "group"
   const audienceLabel = oneOff ? "本条发到「" + conversation.title + "」" :
-    channelHint?.label ?? (destination === "sync" ? "同步到群" : "本条仅本人")
+    channelHint?.label ?? (destination === "sync" ? "同步到群" : noGroupPostLabel)
   const compact = oneOff ? "本条发群" : channelHint?.compact
   const audienceText = compact ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>
@@ -231,14 +230,27 @@ export function ImGroupComposer({
             </div>
             <DropdownMenuSeparator />
           </>}
+          <div className="px-2.5 py-1.5 text-xs font-semibold text-muted-foreground">哪些内容同步到招乎群？</div>
           {mode === "conversation_only" && <div className="px-2.5 py-1.5 text-xs text-muted-foreground">当前为「仅同步对话」，沿用旧设置</div>}
-          {(Object.keys(modeHints) as BotGroupPublicationMode[]).map(value => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
-            <span><strong>{publicationModeLabels[value]}</strong><small>{modeHints[value]}</small></span>
+          {groupPublicationOptions(conversation).map(([value, hint]) => <DropdownMenuItem key={value} onSelect={() => void changeMode(value)}>
+            <span><strong>{publicationModeLabels[value]}</strong><small>{hint}</small></span>
             {value === mode && !oneOff && <Check size={15} aria-label="已选"/>}
           </DropdownMenuItem>)}
-          {intent === "app" && !selection && <><DropdownMenuSeparator/><DropdownMenuItem disabled={!conversation.connected}
-            onSelect={() => { setDirectOnce(!directOnce); input.current?.focus() }}><Send size={15}/><span>{directOnce ? "取消本条发群" : "仅这条发到群"}
-              {search && !directOnce && <small>可 @ 招乎群成员</small>}</span></DropdownMenuItem></>}
+          {intent === "app" && !selection && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                disabled={!conversation.connected}
+                onSelect={() => {
+                  setDirectOnce(!directOnce)
+                  input.current?.focus()
+                }}
+              >
+                <Send size={15} />
+                <span>{directOnce ? "取消本条发群" : "仅这条发到群"}</span>
+              </DropdownMenuItem>
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>}
       <GroupComposerActions execution={execution} hasContent={hasContent} canSend={canSend}

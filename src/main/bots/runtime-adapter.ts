@@ -12,7 +12,7 @@ import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { botImBrowserScope } from "../../shared/bots/im-channel"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { botInteractionRoutes, type BotInteractionRoute } from "../services/im/bot-interaction-route"
-import { mentionScope } from "./zhaohu-group-context"
+import { isOwnerGroupAssignment, mentionScope } from "./zhaohu-group-context"
 import { botAttentionTarget, botWorkTargetAllowed } from "../../shared/bots/channel-policy"
 import type { StoredBotImBinding } from "./im-gateway-store"
 import { botMemoryContext } from "../../shared/bots/memory-scope"
@@ -2142,12 +2142,16 @@ export function createLocalBotRunPort(
               : null
           const projectKnowledgeContext = projectIds.length
             ? "\n需要查阅项目背景或资料时，先用 bot_project_knowledge 的 catalog 查看当前资料库。" : ""
-          const groupMode = canQueueGroupInput && replySource ? host.imGateway.publicationMode(replySource.bindingId) : undefined
-          const groupPublicationHint = groupMode
-            ? !botChannelPolicy(groupMode).progress
-              ? "\nThis group uses manual progress reports. Handle questions and final results in the original group. Do not promise a separate automatic progress update."
-              : writable ? `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.` : ""
-            : ""
+          const groupBinding = canQueueGroupInput ? replySource?.bindingId
+            : isOwnerGroupAssignment(task) ? task.origin.appGroupBindingId : undefined
+          const groupMode = groupBinding ? host.imGateway.publicationMode(groupBinding) : undefined
+          const syncProgress = botChannelPolicy(groupMode).progress
+          let groupPublicationHint = ""
+          if (syncProgress && writable) {
+            groupPublicationHint = `\nWhen a confirmed change affects an existing group commitment and substantial work remains, use ${task.legacyWorkUpdates ? "bot_work_report_outcome" : "bot_work_update"} with deliveryChange before continuing. If the final answer is already within reach, give one final result with the change.`
+          } else if (canQueueGroupInput && groupMode && !botChannelPolicy(groupMode).results) {
+            groupPublicationHint = "\nThis group uses manual progress reports. Handle questions and final results in the original group. Do not promise a separate automatic progress update."
+          }
           // A resumed graph has no fresh input on which to attach command receipts or changed grants.
           const attachEventToInput = communication && !(collaboration && checkpointId)
           const eventContext = groupPublicationHint +
@@ -2557,7 +2561,7 @@ export function createLocalBotRunPort(
                       })
                     }
                   } : {}),
-                  ...(work && groupMode && groupMode !== "manual" && !resultContext ? {
+                  ...(work && canQueueGroupInput && syncProgress && !resultContext ? {
                     beforeGroupQuestion: async (threadId: string, fact: string | null) => {
                       if (threadId === task.threadId && !signal.aborted)
                         await host.beforeGroupQuestion(task.id, fact)

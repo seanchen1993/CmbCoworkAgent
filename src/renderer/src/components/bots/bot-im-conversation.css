@@ -477,6 +477,7 @@
 .bot-im-compose .bot-group-composer-actions { grid-column: 4; }
 .bot-im-audience { display: inline-flex; min-width: 0; max-width: min(40cqw, 260px); align-items: center; gap: 4px; border-radius: 16px; padding: 5px 8px; color: var(--bot-muted); font-size: 12px; white-space: nowrap; }
 .bot-im-audience:is(:hover, [data-state="open"]) { background: var(--bot-hover); color: var(--bot-text); }
+.bot-im-audience-menu { width: min(320px, calc(100vw - 24px)); }
 .bot-im-audience-menu [role="menuitem"] { padding: 7px 10px; }
 .bot-im-audience-menu [role="menuitem"] > span { flex: 1; }
 .bot-im-audience-menu strong, .bot-im-audience-menu small { display: block; }

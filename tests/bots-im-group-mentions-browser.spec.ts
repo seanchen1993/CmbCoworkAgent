@@ -80,8 +80,8 @@ async function main() {
       }}
       function Group({id, intent, version}) {
         const conversation = {id, botId:"bot", bindingVersion:version, connected:true, state:"active",
-          contextMode:"connect_current", threadId:"main", title:"产品协作群",
-          publicationMode:intent === "sync" ? "sync_conversation" : "manual"}
+          contextMode:id==="independent"?"independent":"connect_current", threadId:"main", title:"产品协作群",
+          publicationMode:intent === "sync" ? "sync_conversation" : id==="independent"?"key_updates":"manual"}
         const task = { botId:"bot", state:"running", threadId:"main",
           origin:{kind:"user", appGroupBindingId:id} }
         const { execution } = useImGroupExecution(client, conversation, [task], true, false, () => {})
@@ -206,7 +206,19 @@ async function main() {
       assert.equal(await options.nth(10).isDisabled(),true)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true)
       await page.keyboard.press("Escape")
+      await page.evaluate(() => (window as FixtureWindow).fixture.render("independent", "app"))
+      await page.getByTitle("关键更新").waitFor()
+      await page.getByRole("button", {name:"发群方式"}).click()
+      const modes = page.getByRole("menu")
+      await modes.getByText("哪些内容同步到招乎群？").waitFor()
+      await modes.getByText("自动同步任务结果、交付文件和协作请求").waitFor()
+      await modes.getByText("同步日常对话、任务进展和附件").waitFor()
+      await modes.getByRole("menuitem", { name: "仅这条发到群", exact: true }).waitFor()
+      assert.doesNotMatch(await modes.innerText(), /@|下条恢复/)
+      if (shots) await modes.screenshot({ path: join(shots, "independent-"+width+".png"), animations:"disabled" })
+      await page.keyboard.press("Escape")
       await page.evaluate(() => (window as FixtureWindow).fixture.render("other", "app"))
+      await page.getByTitle("手动汇报 · 产品协作群").waitFor()
       await page.getByText("仅本人").waitFor()
       await stop.waitFor()
       assert.equal(await send.count(), 0)
@@ -239,11 +251,20 @@ async function main() {
       assert.equal(posts[1][8], undefined)
       await text.fill("下一条手动发群")
       await page.getByRole("button", {name:"发群方式"}).click()
+      const menu = page.getByRole("menu")
+      await menu.getByText("同步群内交办的任务结果和交付文件").waitFor()
+      assert.doesNotMatch(await menu.innerText(), /@|下条恢复/)
+      assert(await menu.evaluate(element => element.scrollWidth <= element.clientWidth))
+      if (shots) await menu.screenshot({ path: join(shots, "modes-"+width+".png"), animations:"disabled" })
       await page.getByRole("menuitem", {name:/仅这条发到群/}).click()
       await form.getByTitle("本条发到「产品协作群」").waitFor()
       assert(await stop.isVisible())
       assert(await send.isEnabled())
       if (shots) await form.screenshot({ path: join(shots, "running-once-"+width+".png"), animations:"disabled" })
+      await page.getByRole("button", { name: "发群方式" }).click()
+      await menu.getByRole("menuitem", { name: "取消本条发群", exact: true }).waitFor()
+      assert.doesNotMatch(await menu.innerText(), /@|本条消息不发群/)
+      await page.keyboard.press("Escape")
       await page.evaluate(() => (window as FixtureWindow).fixture.unavailable = true)
       await trigger.click()
       await page.getByText(/当前网关未启用/).waitFor()

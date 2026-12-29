@@ -41,6 +41,7 @@ import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { isWorkQuestion, workUpdateAccess, WorkUpdateUnavailable } from "./work-update-policy"
+import { groupDeliveryBindingId } from "./zhaohu-group-context"
 import { lstat, realpath, rm, stat } from "node:fs/promises"
 import type {
   BotConversationToolsPort,
@@ -3299,7 +3300,8 @@ export class LocalBotHost {
 
   async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
     const task = this.workToolSource(taskId)
-    this.reportBoardOutcome(taskId, outcome)
+    const result = this.reportBoardOutcome(taskId, outcome)
+    if (result.groupNotification) return result
     return this.considerGroupChange(task, change, outcome)
   }
 
@@ -3340,7 +3342,7 @@ export class LocalBotHost {
         const owner = this.store.getBot(this.store.im.continuationOwner(task))
         const decision = async () => {
           const message = await review(owner, change, run.controller.signal, run.lastGroupUpdate)
-          if (message && !run.controller.signal.aborted && !hasQuestion() && this.store.im.groupReplyAllowed(task) &&
+          if (message && !run.controller.signal.aborted && !hasQuestion() &&
               this.store.im.confirmedGroupUpdate(task, { ...change, summary: message })) run.lastGroupUpdate = message
         }
         // Optional publication failure must not stop the originating work or its final report.
@@ -3384,6 +3386,13 @@ export class LocalBotHost {
     return work
   }
 
+  private workRecordReceipt(task: BotTask) {
+    const bindingId = groupDeliveryBindingId(task)
+    return bindingId && this.imGateway.publicationMode(bindingId) === "key_updates"
+      ? { recorded: true, groupNotification: "not_sent" as const }
+      : { recorded: true }
+  }
+
   addBoardComment(taskId: string, input: { requestKey: string; body: string }) {
     const task = this.workToolSource(taskId)
     const work = this.requireWorkUpdateTarget(task)
@@ -3392,7 +3401,7 @@ export class LocalBotHost {
     run.boardComment = true
     this.store.savePendingWorkUpdate(taskId, { boardOutcome: run.boardOutcome, boardComment: true })
     this.changed()
-    return { recorded: true }
+    return this.workRecordReceipt(task)
   }
 
   updateWorkProgress(taskId: string, input: Omit<BotWorkOutcomeReport, "status"> & {
@@ -3409,11 +3418,11 @@ export class LocalBotHost {
         throw new BotError("INVALID_INPUT", "仅答疑时只需提供摘要和可选正文，汇报进展请指定状态")
       return this.addBoardComment(taskId, { requestKey: key, body })
     }
-    if (deliveryChange && (task.spaceId || !(task.mockSource?.transport === "im" && !task.mockSource.personal || task.origin.groupReplySource)))
+    if (deliveryChange && !groupDeliveryBindingId(task))
       throw new BotError("CONFLICT", "本任务不能汇报群交付变化")
     const report = { ...fields, status, ...(status === "in_progress" && fields.waitingOn ? { waitingExternal: true } : {}) }
     const result = this.reportBoardOutcome(taskId, report, { key, body })
-    return deliveryChange ? this.considerGroupChange(task, deliveryChange, report) : result
+    return deliveryChange && !result.groupNotification ? this.considerGroupChange(task, deliveryChange, report) : result
   }
 
   reportBoardOutcome(taskId: string, report: BotWorkOutcomeReport, note?: PendingWorkUpdate["updateNote"]) {
@@ -3440,7 +3449,7 @@ export class LocalBotHost {
     run.boardOutcome = report
     run.updateNote = note
     this.store.savePendingWorkUpdate(taskId, { boardOutcome: report, updateNote: note, boardComment: run.boardComment })
-    return { recorded: true }
+    return this.workRecordReceipt(task)
   }
 
   needsWorkUpdate(taskId: string): boolean {

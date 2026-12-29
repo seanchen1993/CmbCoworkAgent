@@ -1,6 +1,12 @@
 import { useId, useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
-import { configurablePublicationMode, publicationModeLabels } from "@/lib/bot-group-publication"
+import {
+  botMentionHint,
+  configurablePublicationMode,
+  groupMentionHint,
+  groupPublicationOptions,
+  publicationModeLabels
+} from "@/lib/bot-group-publication"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotChannelMode, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 
@@ -104,7 +110,6 @@ export function BotImGroupConnection({
 
 export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
   Pick<Props, "group" | "busy" | "saveMode"> & { mode: BotChannelMode }) {
-  const mainChat = group.contextMode === "connect_current"
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState("")
   const publicationId = useId()
@@ -121,14 +126,7 @@ export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
       {mode === "conversation_only" && <p className="bot-im-connect-hint" role="status">
         当前为「仅同步对话」，沿用旧设置。消息、附件和 Bot 回复会发群，普通任务进展不会自动发群。
       </p>}
-      {([
-        ["key_updates", group.spaceProjectId
-          ? "同步允许发群的普通任务进展，包括受阻、待验收和完成。日常对话不自动发群。"
-          : "群里交办的事，Bot 只报重点，比如有了结果、需要大家确认，或预计完成时间变了。"],
-        ["sync_conversation", mainChat ? "除关键更新外，App 主对话里的新消息、附件和 Bot 回复都会发到本群，群成员可见。"
-          : "除关键更新外，App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会发到本群，群成员可见。"],
-        ["manual", "你来决定哪些进展发到群里。群里交办的事，需要确认时 Bot 会来问，有了结果也会告诉大家。"]
-      ] as const).map(([value, description]) => {
+      {groupPublicationOptions(group).map(([value, description]) => {
         const title = publicationModeLabels[value]
         const descriptionId = `${publicationId}-${value}`
         return <label key={value}>
@@ -137,7 +135,7 @@ export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
           <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
         </label>
       })}
-      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">委托 Bot @ 群成员时，对应的回复或提问会发到本群，所有群成员可见。</p>
+      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{groupMentionHint}{botMentionHint}</p>
       {saveError && <p role="alert">{saveError}</p>}
     </fieldset>
 }

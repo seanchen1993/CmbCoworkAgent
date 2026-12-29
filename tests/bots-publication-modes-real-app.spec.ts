@@ -478,7 +478,7 @@ async function main() {
         const updates = received("group_update:")
         if (delayed) {
           checks.oneActionableQuestion = !!step.answer && received("group_action:user-input").length === 1
-          checks.expectedEarlyUpdate = mode === "manual" ? updates.length === 0 && reviews === 0 :
+          checks.expectedEarlyUpdate = mode !== "sync_conversation" ? updates.length === 0 && reviews === 0 :
             updates.length === 1 && reviews === 1 && /16[:：]30/.test(updates[0].text) &&
             step.beforeAnswer?.some((m: any) => m.sender === "Bot" && m.text === updates[0].text)
         } else checks.mergedIntoFinal = !updates.length && reviews === 0

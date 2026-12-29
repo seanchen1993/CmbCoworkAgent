@@ -2,7 +2,7 @@ import { isMemberRef, MAX_GROUP_MENTIONS, type BotGroupMention } from "../../sha
 import { APP_GROUP_MESSAGE_PREFIX, DM_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
 import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import { botChannelPolicy } from "../../shared/bots/channel-policy"
-import type { BotWorkResultPublication } from "./work-result-settlement"
+import { canAddressWorkResult, type BotWorkResultPublication } from "./work-result-settlement"
 import { botImReplyText } from "../services/im/bot-reply-text"
 import { segmentImMarkdownText } from "../services/im/reply-segmentation"
 import { IM_REPLY_MAX_SEGMENT_CHARACTERS } from "../../shared/im-gateway-contract"
@@ -11,6 +11,7 @@ import { parseBotFileDelivery, sameBotDeliveredFile, type BotDeliveredFile } fro
 import { createHash, randomUUID } from "node:crypto"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { BotStore } from "./store"
+import { isOwnerGroupAssignment } from "./zhaohu-group-context"
 import { BotError, isBotGroupInteraction, type BotTask, type BotTaskState } from "../../shared/bots/contracts"
 import type {
   BotFileDeliveryStatus,
@@ -38,13 +39,28 @@ function validateDeliveryFiles(files: BotDeliveredFile[]) {
     throw new BotError("INVALID_INPUT", "交付附件记录无效")
 }
 
+// Explicit replies do not follow automatic progress preferences. A stopped or
+// removed task still fences a queued reply, including a retry from an older client.
+const workCanDeliver = (alias: string) => `${alias}.detached=0 AND ${alias}.deleting=0
+  AND ${alias}.dispatch_stopped=0 AND ${alias}.board_status!='cancelled'`
+const autoReport = (kind: string) => `(${kind} GLOB 'report:sync:*' OR ${kind} GLOB 'report_file:sync:*')`
+const addressedWorkAllowed = (outbox: string) => `((${outbox}.delivery_kind!='mention:reply' AND NOT ${autoReport(outbox + ".delivery_kind")}) OR ${outbox}.work_id IS NULL
+  OR EXISTS (SELECT 1 FROM bot_work_items w WHERE w.id=${outbox}.work_id AND w.bot_id=${outbox}.bot_id
+    AND ${workCanDeliver("w")}
+    AND (json_extract(w.work_review_json,'$.executionTaskId') IS NOT ${outbox}.source_task_id OR NOT EXISTS (
+      SELECT 1 FROM json_each(w.work_review_json,'$.combined') part
+      LEFT JOIN bot_work_items member ON member.id=json_extract(part.value,'$.workId')
+        AND member.bot_id=w.bot_id AND ${workCanDeliver("member")}
+      WHERE member.id IS NULL))))`
+
 // Old clients recorded a definite platform rejection as blocked. Other blocked and unknown
 // receipts can represent an expired grant or a message the group may already have received.
 const knownGroupTextFailure = `file_delivery_id IS NULL AND files_json IS NULL
   AND (delivery_kind GLOB 'report:*' OR delivery_kind GLOB 'stage:*' OR delivery_kind='final'
     OR ((delivery_kind GLOB 'mention:*' OR delivery_kind='handoff') AND text_retry_json IS NOT NULL
       AND json_extract(mention_refs_json,'$.nativeAt')=1))
-  AND state IN ('failed','blocked') AND reason_code='PLATFORM_PERMANENT_FAILURE'`
+  AND state IN ('failed','blocked') AND reason_code='PLATFORM_PERMANENT_FAILURE'
+  AND ${addressedWorkAllowed("bot_mock_outbox")}`
 const hasRetryableSegments = `(text_retry_json IS NOT NULL OR length(text)<=${IM_REPLY_MAX_SEGMENT_CHARACTERS})`
 const retryableGroupText = `${knownGroupTextFailure} AND ${hasRetryableSegments}`
 
@@ -100,6 +116,7 @@ type MentionTarget = Pick<BotMockSource, "bindingId" | "grantVersion" | "convers
 /** Publication intent comes from the caller. A reply can originate without an IM message. */
 type GroupPacketDestination =
   | { kind: "reply"; source: BotMockSource; receipts?: string[] }
+  | { kind: "sync"; source: MentionTarget }
   | { kind: "share"; source: Pick<BotMockSource, "bindingId" | "conversationId" | "grantVersion">; publicWorkId: string | null }
 
 /** Shared external-audience execution store. The mock and authenticated IM transports use
@@ -931,7 +948,8 @@ export class BotMockChannelStore {
   }
 
   withdrawOptionalPosts(bindingId: string, mode: BotGroupPublicationMode): void {
-    if (mode !== "sync_conversation") {
+    const policy = botChannelPolicy(mode)
+    if (!policy.conversation) {
       this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='app_sync_disabled'
         WHERE binding_id=? AND delivery_kind='app_sync' AND state='pending' AND attempts=0`, [bindingId])
       // A queued reply can already exist when its original App post is withdrawn.
@@ -939,11 +957,13 @@ export class BotMockChannelStore {
         SET state='blocked',reason_code='app_sync_disabled' WHERE binding_id=? AND state='pending' AND attempts=0
         AND publication_parent IS NOT NULL AND EXISTS (SELECT 1 FROM bot_im_outbox parent WHERE parent.id=child.publication_parent
           AND parent.binding_id=child.binding_id AND parent.reason_code='app_sync_disabled')`, [bindingId])
+      // A claimed message is checked again when it reaches the front of its lane.
+      this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='optional_withdrawn'
+        WHERE binding_id=? AND state='pending' AND attempts=0
+          AND ((?=0 AND delivery_kind GLOB 'group_update:*') OR (?=0 AND ${autoReport("delivery_kind")}))`,
+        [bindingId, Number(policy.progress), Number(policy.results)])
     }
-    if (mode !== "manual") return
-    this.run(`UPDATE bot_im_outbox INDEXED BY bot_im_unsent_by_binding SET state='blocked',reason_code='optional_withdrawn'
-      WHERE binding_id=? AND delivery_kind LIKE 'group_update:%' AND state='pending' AND attempts=0`, [bindingId])
-    this.withdrawManualWorkMentions(bindingId)
+    if (mode === "manual") this.withdrawManualWorkMentions(bindingId)
   }
 
   /** Apply the same rule during a mode change and before resuming a previous client.
@@ -1390,14 +1410,13 @@ export class BotMockChannelStore {
       WHERE source_task_id=? AND binding_id=? AND grant_version=? AND state='pending' AND attempts=0
         AND delivery_kind LIKE 'group_update:%'`, [packet.executionTaskId, bindingId, grantVersion])
     receiptIds.push(bodyId)
-    // Previous receipts distinguished drafts only in the host-issued publication id.
-    const interim = packet.deliveryPhase ? packet.deliveryPhase === "interim" :
-      packet.id.startsWith(`work-result-publication-${packet.requestTaskId}-${packet.executionTaskId}-draft-`)
-    const selected = reply && text.trim() && !interim && (packet.kind === "reported" || packet.kind === "ready")
-      ? this.takePublishedReplyMentions(packet, reply) : null
+    const selected = destination.kind !== "share" && text.trim() && canAddressWorkResult(packet)
+      ? this.takePublishedReplyMentions(packet, destination.source) : null
+    const automatic = destination.kind === "sync"
+    const bodyKind = !automatic ? `report:${key}` : selected?.mentionMemberRefs.length ? "mention:reply" : `report:sync:${key}`
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
       (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,mention_refs_json)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, `report:${key}`,
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, [bodyId, ...base, packet.executionTaskId, publicWorkId, text.slice(0,60000), state, queuedAt, bodyKind,
         this.deliveryMention(selected, replyTo && text.trim() ? reply : undefined)])
     for (const item of packet.attachments) {
       const oldFile = `im-file-${createHash("sha256").update(`${item.sourceTaskId}:${item.callId}:${item.fileIndex}`).digest("hex")}`
@@ -1409,8 +1428,14 @@ export class BotMockChannelStore {
       this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox
         (id,bot_id,binding_id,grant_version,conversation_id,reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind,files_json,file_delivery_id,call_key,thread_id)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, [id,...base,item.sourceTaskId,publicWorkId,"",state,queuedAt,
-          `report_file:${identity}`,files,`${id}:file:0`,createHash("sha256").update(item.callId).digest("hex"),item.owner?.threadId ?? packet.workThreadId])
+          automatic ? `report_file:sync:${identity}` : `report_file:${identity}`,files,`${id}:file:0`,createHash("sha256").update(item.callId).digest("hex"),item.owner?.threadId ?? packet.workThreadId])
     }
+    // An explicit share can adopt the same unsubmitted copy. Never re-send an
+    // accepted or uncertain receipt, or a file the user did not select.
+    if (destination.kind === "share") this.run(`UPDATE bot_mock_outbox
+      SET delivery_kind=replace(delivery_kind, ':sync:', ':'),state='pending',reason_code=NULL
+      WHERE id IN (SELECT value FROM json_each(?)) AND ${autoReport("delivery_kind")} AND attempts=0
+        AND (state='pending' OR (state='blocked' AND reason_code='optional_withdrawn'))`, [JSON.stringify(receiptIds)])
     const states = this.rows(`SELECT DISTINCT CASE WHEN ${knownGroupTextFailure} THEN 'failed' ELSE state END AS state
       FROM bot_mock_outbox WHERE id IN (SELECT value FROM json_each(?))`,
       [JSON.stringify(receiptIds)]).map(row => row.state)
@@ -1427,6 +1452,15 @@ export class BotMockChannelStore {
       (state='sent' OR (state='accepted' AND files_json IS NULL AND file_delivery_id IS NULL))`,
       [JSON.stringify(ids)])[0]
     return Number(row.delivered) === new Set(ids).size
+  }
+
+  /** An addressed copy is independent of the original channel's acceptance receipts. */
+  withdrawAddressedWorkReplies(botId: string, workId: string, combinedExecutionId?: string): void {
+    const ids = this.rows(`SELECT id FROM bot_im_outbox WHERE bot_id=? AND work_id=?
+      AND state IN ('pending','sending') AND (delivery_kind='mention:reply' OR ${autoReport("delivery_kind")}
+        OR delivery_kind GLOB 'group_update:*:sync:*')`, [botId, workId]).map(row => String(row.id))
+    if (combinedExecutionId) ids.push(`im-mention-${combinedExecutionId}`)
+    if (ids.length) this.withdrawReportReceipts(botId, ids)
   }
 
   /** Stop queued entries and fence a claimed upload at its next pre-send check.
@@ -1474,17 +1508,22 @@ export class BotMockChannelStore {
   }
 
   groupUpdateTarget(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string }) {
-    const proof = task.mockSource ?? task.origin.groupReplySource
-    if (this.transport !== "im" || !task.workId || task.spaceId || proof?.personal || proof?.transport !== "im" ||
-        !this.groupReplyAllowed(task)) throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
-    const mode = this.owner.imGateway.publicationMode(proof.bindingId)
-    if (!botChannelPolicy(mode).progress ||
-        (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId))) return
-    const key = createHash("sha256").update(JSON.stringify([proof.bindingId,proof.grantVersion,task.workId,
-      proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId,change.kind,change.fact.trim()])).digest("hex")
-    const target = this.deliveryTarget(task, true)
-    if (!target || target.state !== "pending" || this.rows("SELECT 1 FROM bot_mock_outbox WHERE id=?", [`im-update-${key}`]).length) return
-    return { key, target }
+    const automatic = isOwnerGroupAssignment(task)
+    const proof = automatic ? undefined : task.mockSource ?? task.origin.groupReplySource
+    if (this.transport !== "im" || !task.workId || task.spaceId ||
+        (!automatic && (proof?.personal || proof?.transport !== "im" || !this.groupReplyAllowed(task))))
+      throw new BotError("CONFLICT", "这项工作没有有效的原群交办记录。")
+    if (change.kind === "blocker" && this.owner.getPendingWorkUserInput(task.workId)) return
+    const sync = automatic && this.owner.workSyncTarget(task, "progress")
+    const target = sync
+      ? { ...sync, version: sync.grantVersion, messageId: `app-${task.id}`, state: "pending" as const }
+      : proof && botChannelPolicy(this.owner.imGateway.publicationMode(proof.bindingId)).progress
+        ? this.deliveryTarget(task, true) : undefined
+    if (!target || target.state !== "pending") return
+    const key = createHash("sha256").update(JSON.stringify([target.bindingId,target.version,task.workId,
+      proof ? proof.eventId ?? proof.desktopMessageId ?? proof.desktopWorkId : task.id,change.kind,change.fact.trim()])).digest("hex")
+    if (this.rows("SELECT 1 FROM bot_mock_outbox WHERE id=?", [`im-update-${key}`]).length) return
+    return { key, target, automatic }
   }
   confirmedGroupUpdate(task: BotTask, change: { kind: "blocker" | "deadline"; fact: string; summary: string }): boolean {
     const destination = this.groupUpdateTarget(task, change)
@@ -1493,7 +1532,7 @@ export class BotMockChannelStore {
     this.enqueue(`INSERT OR IGNORE INTO bot_mock_outbox(id,bot_id,binding_id,grant_version,conversation_id,
       reply_to_message_id,source_task_id,work_id,text,state,created_at,delivery_kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
       [`im-update-${key}`,this.continuationOwner(task),target.bindingId,target.version,target.conversationId,target.messageId,
-        task.id,task.workId,botImReplyText(change.summary),target.state,this.now(),`group_update:${change.kind}:${key}`])
+        task.id,task.workId,botImReplyText(change.summary),target.state,this.now(),`group_update:${change.kind}:${destination.automatic ? "sync:" : ""}${key}`])
     if (!this.db.getRowsModified()) return false
     this.changed()
     return true
@@ -2140,6 +2179,8 @@ ${help.instruction.slice(0, 500)}
     const kind = String(row.delivery_kind)
     const bindingId = String(row.binding_id)
     if (kind === "app_sync" || kind === "sync_reply") return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).conversation
+    if (kind.startsWith("report_file:sync:") || kind.startsWith("report:sync:"))
+      return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).results
     if (kind.startsWith("group_update:"))
       return botChannelPolicy(this.owner.imGateway.publicationMode(bindingId)).progress
     if (row.channel_kind !== "dm") return true
@@ -2180,12 +2221,13 @@ ${help.instruction.slice(0, 500)}
   mayDeliver(id: string, stage: "start" | "continuation" = "start"): boolean {
     const row = this.rows(
       `SELECT o.state,o.reason_code,b.revoked,b.online,b.grant_version,o.grant_version AS frozen,
-        o.delivery_kind,o.call_key,o.binding_id,o.source_task_id,b.kind AS channel_kind,bot.archived,bot.deleting
+        o.delivery_kind,o.call_key,o.binding_id,o.source_task_id,b.kind AS channel_kind,bot.archived,bot.deleting,
+        ${addressedWorkAllowed("o")} AS work_allowed
         FROM bot_mock_outbox o JOIN bot_mock_bindings b ON b.id=o.binding_id JOIN bots bot ON bot.id=o.bot_id WHERE o.id=?`,
       [id]
     )[0]
     const valid =
-      row && row.reason_code !== "work_withdrawn" && !row.revoked && !row.archived && !row.deleting && row.grant_version === row.frozen
+      row && row.work_allowed && row.reason_code !== "work_withdrawn" && !row.revoked && !row.archived && !row.deleting && row.grant_version === row.frozen
     if (row?.state === "sending" && valid && this.transport === "im" && stage === "start" &&
         !this.optionalDeliveryAllowed(row)) {
       const appPost = row.delivery_kind === "app_sync"

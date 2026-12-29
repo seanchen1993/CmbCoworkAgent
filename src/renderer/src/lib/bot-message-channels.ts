@@ -2,7 +2,7 @@ import type { BotDefinition, BotSnapshot } from "../../../shared/bots/contracts"
 import type { BotImConversation } from "../../../shared/bots/im-channel"
 import type { BotProjectConfig } from "../../../shared/bots/work"
 import { botChannelPolicy, type BotChannelKind } from "../../../shared/bots/channel-policy"
-import { publicationModeLabels } from "./bot-group-publication"
+import { noGroupPostLabel, publicationModeLabels } from "./bot-group-publication"
 
 export interface MessageChannel {
   kind: BotChannelKind
@@ -59,7 +59,7 @@ export function botMessageChannels(
   const unavailable = (linkedMain && !current) || (!!groupLink && toGroup && !current)
   // A DM or a separate group belongs in the channel list, not the send controls.
   const label = unavailable ? "查看消息渠道"
-    : !group ? undefined : toGroup ? "同步至" + group.name : "本条仅本人"
+    : !group ? undefined : toGroup ? "同步至" + group.name : noGroupPostLabel
   const compact = !unavailable && toGroup ? "同步至招乎群" : undefined
   return { dm, group, linkedMain, legacy, independent, summary, label, compact, toGroup, toDm, unavailable,
     attention: project && dm && group ? snapshot.imAttention : undefined }

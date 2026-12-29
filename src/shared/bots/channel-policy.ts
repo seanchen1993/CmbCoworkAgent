@@ -14,7 +14,9 @@ export function botChannelMode(kind: BotChannelKind, saved: unknown): BotChannel
 export function botChannelPolicy(mode?: BotChannelMode) {
   return {
     conversation: mode === "sync_conversation" || mode === "conversation_only",
-    progress: mode === "sync_conversation" || mode === "key_updates"
+    // A final report and its selected files share one publication policy.
+    results: mode === "sync_conversation" || mode === "key_updates",
+    progress: mode === "sync_conversation"
   }
 }
 

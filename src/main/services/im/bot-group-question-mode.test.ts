@@ -282,6 +282,18 @@ it("switches a group task between card and short-code answers through the Bot co
           }
           expect(sendText).not.toHaveBeenCalled()
         }
+        if (mode === "unknown") {
+          await send("/文字模式 开", "group-B")
+          expect(sendText).not.toHaveBeenCalled()
+          sendText.mockResolvedValueOnce(false)
+          expect(await send("/文字模式 开")).toContain("部分提示未能补发")
+          await send("/文字模式 开")
+          await send("/文字模式 开")
+          expect(sendText).toHaveBeenCalledTimes(2)
+          expect(sendText.mock.calls[1]).toEqual([`user-input-request:${id}:0`, expect.stringContaining("/回答")])
+          expect(sendText.mock.calls[0]).toEqual(sendText.mock.calls[1])
+          sendText.mockClear()
+        }
         if (mode === "named") {
           await router.handle(makeReceipt(cards[before], [{ key: "q0", value: "0" }]))
           expect(JSON.stringify(gateway.updateCard.mock.calls)).toContain("@张三 @李四")

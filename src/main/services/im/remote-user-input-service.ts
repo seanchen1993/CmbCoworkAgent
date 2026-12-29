@@ -92,9 +92,9 @@ interface RemoteUserInputSession {
    */
   pendingCardOutcome?: string
   /**
-   * The first-question notice a delivered card stood in for, exactly as built.
+   * The first-question notice a live or unconfirmed card stood in for, exactly as built.
    *
-   * Set only when the card went out and the text did not; /文字模式 sends it
+   * Set only when the card may have gone out and the text did not; /文字模式 sends it
    * and clears it. Stored rather than rebuilt because the outbox rejects a
    * delivery id that comes back with different content. It carries the session's
    * first code, which is why it is never sent once answering has begun.
@@ -572,8 +572,13 @@ export class ImRemoteUserInputService {
       try {
         if (session.route.sendQuestionText) {
           const index = session.route.spaceId ? 0 : session.questionIndex
-          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:${index}`, renderQuestion(session))) resent += 1
-          else failed += 1
+          // A manual text copy neither repeats nor confirms the card's native mentions.
+          if (await session.route.sendQuestionText(`user-input-request:${session.request.requestId}:${index}`, renderQuestion(session))) {
+            resent += 1
+          } else {
+            session.withheldNotice = notice
+            failed += 1
+          }
           continue
         }
         const outbox = await this.dependencies.events.enqueueProactiveReplies(notice)
@@ -746,13 +751,11 @@ export class ImRemoteUserInputService {
       text: renderQuestion(session)
     })
 
-    if (route.addressed && !carded && this.dependencies.cards.interactions.findByRequestRef(request.requestId)) {
-      // A lost acknowledgement may leave a live card. Keep its answer path, don't send another @.
-      session.deliveryUnknown = true
-      return
-    }
-    if (carded) {
-      route.onQuestionDelivered?.(request.requestId)
+    // A missing acknowledgement can still leave a live card. Keep the same
+    // manual short-code fallback without claiming delivery or sending another @.
+    if (carded || (route.addressed && this.dependencies.cards.interactions.findByRequestRef(request.requestId))) {
+      session.deliveryUnknown = !carded
+      if (carded) route.onQuestionDelivered?.(request.requestId)
       // The card carries the question in full, so no notice follows it. The
       // pending check still runs: publishing now happens before it, so a
       // request answered while the card was in flight has to have its card

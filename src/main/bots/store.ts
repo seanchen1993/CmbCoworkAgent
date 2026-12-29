@@ -59,7 +59,7 @@ import {
   restrictBotOriginal
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
-import { groupTurnFacts, mentionScope, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
+import { groupTurnFacts, isOwnerGroupAssignment, mentionScope, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
 import { groupTaskExternalDirectory } from "./paths"
 import { readStageReply } from "./stage-publication"
 import { getThreadCore } from "../db"
@@ -183,6 +183,7 @@ import {
   BOT_WORK_RESULT_REPAIR_LIMIT,
   BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT,
   BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT,
+  canAddressWorkResult,
   requestedWorkFiles,
   BOT_WORK_RESULT_SERVICE_LIMIT,
   BOT_WORK_RESULT_COMMAND_EVIDENCE_BASE,
@@ -1410,7 +1411,8 @@ export class BotStore {
 
   /** Select the accepted author independently of the host's frozen delivery destination. */
   groupTurnContext(task: BotTask): string {
-    if (!zhaohuGroupScope(task)) return ""
+    const scope = zhaohuGroupScope(task)
+    if (!scope) return ""
     // A pending App post may have been withdrawn since admission. A sent post
     // retains its original reply destination even after a publication mode change.
     const replyToGroup = task.mockSource?.personal
@@ -1422,12 +1424,20 @@ export class BotStore {
       [workId, task.botId])[0]
     const original = work && work.source_json ? JSON.parse(String(work.source_json)) as BotMockSource : undefined
     if (origin.kind === "work_result") {
-      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND thread_id=? AND work_id=?",
-        [origin.executionTaskId, task.botId, origin.workThreadId, origin.workId])[0]
+      // An execution can span a mode change. Read actual acknowledgements by
+      // (source_task_id, delivery_kind), scoped to the original group grant.
+      const row = this.rows(`SELECT t.*, (SELECT count(*) FROM bot_im_outbox o
+        WHERE o.source_task_id=t.id AND o.delivery_kind GLOB 'group_update:*'
+          AND o.binding_id=? AND o.grant_version=? AND o.work_id=t.work_id
+          AND o.state IN ('accepted','sent')) AS progress_receipts
+        FROM bot_tasks t WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.work_id=?`,
+        [scope.bindingId, scope.version, origin.executionTaskId, task.botId, origin.workThreadId, origin.workId])[0]
       const execution = row && this.task(row)
-      return groupTurnFacts(task, this.imGateway, replyToGroup, execution && this.replyInstructionSource(execution), original)
+      const groupResult = replyToGroup || !!(execution && this.workSyncTarget(execution))
+      return groupTurnFacts(task, this.imGateway, groupResult, execution && this.replyInstructionSource(execution), original,
+        row && groupResult ? Number(row.progress_receipts) : undefined)
     }
-    return groupTurnFacts(task, this.imGateway, replyToGroup, this.replyInstructionSource(task), original)
+    return groupTurnFacts(task, this.imGateway, replyToGroup || !!this.workSyncTarget(task), this.replyInstructionSource(task), original)
   }
 
   private requireImGroup(botId: string, id: string) {
@@ -1462,9 +1472,7 @@ export class BotStore {
     }
   }
 
-  /** An addressed message is narrower than a group reply grant. It never authorizes
-   * sharing the owner's input, files, history or later updates. */
-  mentionTarget(task: BotTask) {
+  private currentGroupTarget(task: BotTask) {
     const target = mentionScope(task)
     if (!target) return
     const { bindingId, version } = target
@@ -1501,6 +1509,21 @@ export class BotStore {
       if (error instanceof BotError) return
       throw error
     }
+  }
+
+  /** An explicit reminder authorizes only its own reply or question. */
+  mentionTarget(task: BotTask) {
+    return this.currentGroupTarget(task)
+  }
+
+  /** Only a validated assignment in this dedicated conversation may opt into
+   * automatic reports. Do not derive a destination from the Bot's other groups. */
+  workSyncTarget(task: BotTask, stage: "progress" | "results" = "results") {
+    if (!isOwnerGroupAssignment(task)) return
+    const target = this.currentGroupTarget(task)
+    if (!target) return
+    const policy = botChannelPolicy(this.imGateway.publicationMode(target.bindingId))
+    return policy[stage] ? target : undefined
   }
 
   /** Resolve the owner's local working entrance separately from an IM execution permit. */
@@ -1582,7 +1605,7 @@ export class BotStore {
       this.imGateway.setPublicationMode(botId, bindingId, mode)
       if (mode) {
         this.im.withdrawOptionalPosts(bindingId, mode)
-        if (!botChannelPolicy(mode).progress) this.withdrawTaskProgress(bindingId)
+        if (!botChannelPolicy(mode).results) this.withdrawTaskProgress(bindingId)
       }
     })
   }
@@ -2176,8 +2199,8 @@ export class BotStore {
       const previous = botChannelPolicy(botChannelMode("group", row.publication_mode))
       const inherits = row.mode === "connect_current" || (row.space_id && row.publication_mode == null)
       const chat = inherits ? legacy.appChat : previous.conversation
-      const progress = legacy.taskProgress && (previous.progress || (row.mode === "connect_current" && chat))
-      const mode = chat ? progress ? "sync_conversation" : "conversation_only" : progress ? "key_updates" : "manual"
+      const results = legacy.taskProgress && (previous.results || (row.mode === "connect_current" && chat))
+      const mode = chat ? results ? "sync_conversation" : "conversation_only" : results ? "key_updates" : "manual"
       if (row.publication_mode !== mode)
         this.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE id=?", [mode, row.id])
     }
@@ -2226,7 +2249,8 @@ export class BotStore {
     if (work.featureSlug) return this.getImNotificationSettings().featureProgress
     const routes = work.spaceId ? this.spaceImChannels(work.spaceId, work.botId) : []
     const group = routes.find(r => r.channelType === "group")
-    return { group: botChannelPolicy(group?.publicationMode).progress, dm: true }
+    // Project board milestones are separate from conversational work updates.
+    return { group: botChannelPolicy(group?.publicationMode).results, dm: true }
   }
 
   workImRoute(push: WorkImPush): StoredBotImBinding | undefined {
@@ -2930,12 +2954,14 @@ export class BotStore {
           work.blockedInfo?.requestId === input.requestId) ||
           (work.boardStatus === "in_progress" && work.boardEpoch === input.expectedBoardEpoch + 1)))
       throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
-    let groupReply: { paused: BotTask; origin: Pick<BotTaskOrigin, "appGroupBindingId" | "appGroupGrantVersion" | "groupReplySource"> } | undefined
+    let groupOrigin: Pick<BotTaskOrigin, "appGroupBindingId" | "appGroupGrantVersion" | "groupReplySource"> | undefined
     const binding = input.bindingId && !work.spaceId ? this.imGateway.binding(input.bindingId)?.binding : undefined
-    if (input.bindingId && !work.spaceId && (binding?.kind === "group" || work.threadContext?.groupScopeId)) {
-      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
-        [input.taskId, work.botId, work.id, work.threadId])[0]
-      const original = row && this.task(row)
+    const nativeGroup = !work.spaceId && (binding?.kind === "group" || work.threadContext?.groupScopeId)
+    const row = (work.spaceId || (input.bindingId && nativeGroup)) && this.rows(
+      "SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
+      [input.taskId, work.botId, work.id, work.threadId])[0]
+    const original = row ? this.task(row) : undefined
+    if (nativeGroup && input.bindingId) {
       this.restoreNativeGroupWork(work, input.bindingId)
       const context = this.contexts.forBinding(work.botId, input.bindingId)
       const target = original && this.mentionTarget(original)
@@ -2948,9 +2974,9 @@ export class BotStore {
       }
       // Answering a single addressed question cannot convert the private assignment into a group reply.
       const proof = original.mockSource ?? original.origin.groupReplySource
-      groupReply = { paused: original, origin: proof && !proof.personal
+      groupOrigin = proof && !proof.personal
         ? { appGroupBindingId: context.groupScopeId, groupReplySource: proof }
-        : { appGroupBindingId: target.bindingId, appGroupGrantVersion: target.grantVersion } }
+        : { appGroupBindingId: target.bindingId, appGroupGrantVersion: target.grantVersion }
     }
     if (work.boardStatus === "blocked")
       this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", {
@@ -2960,13 +2986,16 @@ export class BotStore {
     const groupRequest = this.rows(`SELECT 1 FROM bot_tasks WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1
       UNION ALL SELECT 1 FROM bot_exchange_archive WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1 LIMIT 1`,
       [input.taskId, input.taskId]).length > 0
-    const held = groupReply && this.groupQuestionDelivery(work.id, groupReply.paused)
+    // Project questions can be answered on a different channel. Only the original
+    // task's still-valid group can receive the final reminder, never the answer route.
+    const paused = original && (groupOrigin || (work.spaceId && this.mentionTarget(original))) ? original : undefined
+    const held = paused && this.groupQuestionDelivery(work.id, paused)
     const resumed = this.enqueue({ botId: work.botId, workId: work.id, requestId, message: "用户已回答重启前的任务提问。" },
-      { kind: "work", sourceTaskId: input.taskId, ...groupReply?.origin,
+      { kind: "work", sourceTaskId: input.taskId, ...groupOrigin,
         ...(held ? { delivery: held.delivery } : {}),
         ...(groupRequest ? { projectGroupRequest: true } : {}),
         resumedUserInput: { requestId: input.requestId, payload: input.request, response: saved } })
-    if (groupReply) this.im.resumeReplyMentions(groupReply.paused, resumed)
+    if (paused) this.im.resumeReplyMentions(paused, resumed)
     if (held?.review) {
       // The answer continues the existing instruction. Keep its author, evidence
       // boundaries and repair budget. Only the physical execution changes.
@@ -7838,7 +7867,11 @@ export class BotStore {
             targetWork.threadContext?.groupScopeId === scope
           const repairing = origin.kind === "work" && origin.dispatch === "repair" &&
             parent.origin.kind === "work_result" && parent.origin.workId === targetWork?.id
-          origin = { ...origin, appGroupBindingId: parent.origin.appGroupBindingId, appGroupGrantVersion: parent.origin.appGroupGrantVersion,
+          const version = parent.origin.appGroupGrantVersion ??
+            (origin.kind === "work" && targetWork?.threadContext?.mode === "independent" &&
+             parent.origin.groupReplySource?.bindingId === parent.origin.appGroupBindingId
+              ? parent.origin.groupReplySource.grantVersion : undefined)
+          origin = { ...origin, appGroupBindingId: parent.origin.appGroupBindingId, appGroupGrantVersion: version,
             groupReplySource: continuing ? this.pendingGroupReply(targetWork) : parent.workId || repairing ? parent.origin.groupReplySource : undefined }
         }
       }
@@ -12566,7 +12599,7 @@ export class BotStore {
         createHash("sha256").update(interimCallId).digest("hex") : result.kind === "interrupted" ? "interrupted" : "final"}`,
       botId: work.botId, workId: work.id, workThreadId: work.threadId, incarnation: review.incarnation,
       requestTaskId: review.requestTaskId, executionTaskId: review.executionTaskId,
-      ...(reply ? { deliveryPhase: interimCallId ? "interim" as const : "final" as const } : {}),
+      deliveryPhase: interimCallId ? "interim" : "final",
       ...(reply && !sources && !interimCallId ? { replyExecutionIds: this.replyExecutions(review) } : {}),
       ...(sources ? { sources } : {}),
       ...(finalMessageId ? { finalMessageId } : {}),
@@ -13160,6 +13193,17 @@ export class BotStore {
   private cancelUnpublishedWorkResults(target: BotWorkItem): void {
     // The App receipt may already exist while the same reply is still queued for IM.
     const review = this.workResultReview(target.id)
+    // A combined reply belongs to its lead. Cancel the shared text only when
+    // this exact submission was one of the sources frozen into that report.
+    let combinedExecutionId: string | undefined
+    if (review?.combinedPublicationId) {
+      const key = review.combinedPublicationId
+      const packet = this.workCommandReceipt<BotWorkResultPublication>("publication:" + key, key)
+      if (packet?.botId === target.botId && packet.sources?.some(source =>
+          source.workId === target.id && source.requestTaskId === review.requestTaskId && source.executionTaskId === review.executionTaskId))
+        combinedExecutionId = packet.executionTaskId
+    }
+    this.im.withdrawAddressedWorkReplies(target.botId, target.id, combinedExecutionId)
     if (review?.phase === "settled") {
       const key = review.combinedPublicationId ?? `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
       const row = this.rows(`SELECT receipt FROM bot_work_commands
@@ -13422,11 +13466,14 @@ export class BotStore {
             threadId: publication.workThreadId,
             callIds: publication.attachments.map(attachment => attachment.callId), previousFiles
           })
-        if ((!destination || destination.personal) && publication.deliveryPhase !== "interim" &&
-            (publication.kind === "reported" || publication.kind === "ready")) {
+        if ((!destination || destination.personal) && canAddressWorkResult(publication)) {
           const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?",
             [publication.executionTaskId, task.botId, publication.workId])[0]
-          if (row) this.im.publishAddressedReply(this.task(row), summary, publication)
+          if (row) {
+            const execution = this.task(row)
+            if (!this.syncOwnerWorkResult(execution, publication))
+              this.im.publishAddressedReply(execution, summary, publication)
+          }
         }
         if ((!destination || destination.personal) && !task.spaceId && !task.origin.appGroupBindingId)
           this.noteActivity("bot", task.botId, summary, true)
@@ -13453,6 +13500,28 @@ export class BotStore {
     if (first && notice && (!notice.receipts || notice.receipts.length === 1 + notice.packet.attachments.length))
       onPublished?.(notice.packet, notice.receipts)
     return first
+  }
+
+  private syncOwnerWorkResult(execution: BotTask, publication: BotWorkResultPublication): boolean {
+    const sync = this.workSyncTarget(execution)
+    if (!sync || publication.groupAudience?.scopeId !== execution.threadContext?.groupScopeId) return false
+    // Unverified fallback notices can contain a worker's raw output.
+    if (publication.kind === "reported" && !publication.responseMessageId &&
+        !this.workCommandReceipt<boolean>(`confirmed:${publication.id}`, publication.id)) return false
+    for (const source of publication.sources ?? []) {
+      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
+        [source.executionTaskId, execution.botId, source.workId, source.workThreadId])[0]
+      const grant = row && this.workSyncTarget(this.task(row))
+      if (!grant || grant.bindingId !== sync.bindingId || grant.grantVersion !== sync.grantVersion)
+        return false
+    }
+    // Use only the reviewed publication, never input files or the worker's file history.
+    if (publication.attachments.length) {
+      const work = this.getWork(execution.botId, publication.workId)
+      for (const item of publication.attachments) this.workResultFileExecution(work, item)
+    }
+    this.im.publishGroupPacket(publication, { kind: "sync", source: sync }, this.groupReportText(publication))
+    return true
   }
 
   private settleWorkReviewExecution(

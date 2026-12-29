@@ -84,12 +84,13 @@ vi.mock("./use-resource-preview-request", () => ({ useResourcePreviewRequest: ()
 vi.mock("../components/tabs/lazy-file-viewer", () => ({ LazyFileViewer: () => null }))
 
 import { BotConversationTools } from "../components/bots/BotConversationTools"
+import { ImMentionLabels } from "../components/bots/ImMentionLabels"
 import { BotHistorySources } from "../components/bots/BotHistorySources"
 import { BotDeliveredFile, BotDeliveredFiles } from "../components/bots/BotDeliveredFile"
 import { BotFileDeliveryPreview, BotMessageFilePreview } from "../components/bots/BotMessageFilePreview"
 import { BotBrowserHelpCard } from "../components/bots/BotBrowserHelpCard"
 import { LazyFileViewer as FileViewer } from "../components/tabs/lazy-file-viewer"
-import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext } from "../components/chat/chat-presentation-context"
+import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext, ChatUserTextPresentationContext } from "../components/chat/chat-presentation-context"
 import { toast } from "sonner"
 
 function find(element: unknown, type: unknown, label?: string): ReactElement<Record<string, any>> | undefined {
@@ -105,6 +106,22 @@ function find(element: unknown, type: unknown, label?: string): ReactElement<Rec
 }
 
 describe("Bot conversation scoped consumers", () => {
+  it("keeps a project's one-off group mention visible after the composer returns to private input", () => {
+    const task = { id: "turn", requestId: "post", state: "completed", botId: "bot", threadId: "project-main",
+      origin: { kind: "user", mentionLabels: ["李明"] } } as BotTask
+    const message = { id: task.requestId, role: "user", content: "请确认" }
+    const render = (projectMainThreadId?: string) => {
+      const tree = BotConversationTools({
+        client: { hostId: "local" } as BotClient, botId: task.botId, conversationThreadId: task.threadId,
+        projectMainThreadId, bots: [], tasks: [task], children: null
+      })
+      const present = find(tree, ChatUserTextPresentationContext.Provider)!.props.value
+      return present(message, message.content)
+    }
+    expect(find(render(task.threadId), ImMentionLabels)?.props.labels).toEqual(["李明"])
+    expect(render()).toBe(message.content)
+  })
+
   it("keeps current live and original archived work deliveries, without reviving copied Fork attachments", () => {
     const tree = BotConversationTools({ client: { hostId: "local" } as BotClient, botId: "bot", desktopWorkId: "current",
       conversationThreadId: "native", tasks: [], bots: [], children: null })

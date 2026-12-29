@@ -146,6 +146,13 @@ export interface BotWorkResultPublication {
 export type BotWorkResultSource = Pick<BotWorkResultPublication,
   "workId" | "workThreadId" | "incarnation" | "requestTaskId" | "executionTaskId" | "finalMessageId" | "replyExecutionIds"> & { title: string }
 
+/** Earlier App receipts identified drafts only in the host-issued publication id. */
+export function canAddressWorkResult(packet: BotWorkResultPublication): boolean {
+  if (packet.kind !== "reported" && packet.kind !== "ready") return false
+  return packet.deliveryPhase ? packet.deliveryPhase === "final" :
+    !packet.id.startsWith(`work-result-publication-${packet.requestTaskId}-${packet.executionTaskId}-draft-`)
+}
+
 export function workResultLinks(packet: Pick<BotWorkResultPublication, "sources" | "finalMessageId" | "workId" | "incarnation">) {
   if (!packet.sources?.length) return packet.finalMessageId
     ? `[查看原任务结果](${botWorkHistoryHref({ workId: packet.workId, messageId: packet.finalMessageId, incarnation: packet.incarnation })})`
