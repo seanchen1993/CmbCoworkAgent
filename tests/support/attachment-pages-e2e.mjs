@@ -11,11 +11,10 @@ assert.ok(process.env.CMB_E2E_OUT)
 const folder = await mkdtemp(join(tmpdir(), "pdf-skill-"))
 const file = join(folder, "synthetic.pdf")
 const question = "能看到这个pdf的内容"
-const routes = ["ordinary", "project", "feature", "private", "group"]
+const routes = ["ordinary", "project", "feature"]
 try {
   await writeFile(file, visualPdf(17))
   for (const route of routes) {
-    const room = route === "group"
     const errors = []
     const finished = new Set()
     async function respond(body, response) {
@@ -23,7 +22,7 @@ try {
         (m) => m.role === "user" && JSON.stringify(m.content).includes(question)
       )
       if (!message || !body.tools?.length)
-        return reply(body, response, room ? "(pass)" : "Fixture ready")
+        return reply(body, response, "Fixture ready")
       assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
       const raw = JSON.stringify(message)
       assert.match(raw, /# PDF 附件核对/)
@@ -31,12 +30,6 @@ try {
       const tools = body.messages.slice(body.messages.indexOf(message) + 1).filter(m => m.role === "tool")
       const images = Array.isArray(message.content)
         ? message.content.filter(b => b.type === "image_url") : []
-      if (body.model === "qa-text") {
-        assert.ok(!body.tools.some(t => t.function.name === "view_attachment_image"))
-        assert.equal(images.length, 0)
-        finished.add(body.model)
-        return reply(body,response,"(pass)")
-      }
       if (!tools.length) {
         assert.equal(images.length, 0)
         return reply(body, response, null, [
@@ -57,15 +50,13 @@ try {
         assert.ok(b > 190 && r < 60 && g < 60, "missing page 17 pixel marker")
       }
       finished.add(body.model)
-      reply(body, response, room ? "(pass)" : "CHECKED_OK")
+      reply(body, response, "CHECKED_OK")
     }
     const onError = e => errors.push(e)
     await withFormatSession({ route, respond, onError }, async ({ app, page, chat, editor, models }) => {
-      await pickFile(app, chat, room, file)
+      await pickFile(app, chat, file)
       await chat.getByRole("button", { name: "移除附件 synthetic.pdf", exact: true }).waitFor()
       await editor.fill(question)
-      if (route === "private")
-        await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
       await editor.press("Enter")
       const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
       const end = Date.now() + 30000

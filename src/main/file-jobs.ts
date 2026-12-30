@@ -27,19 +27,18 @@ import type { DraftDocumentSnapshot, DraftExcerpt, FileJobBudget, FileJobItem, F
 import { attachmentImages, isChatImagePath, attachmentFileLimitError, DEFAULT_ATTACHMENT_TOTAL_CHARS,
   chatDocumentMime,
   MAX_ATTACHMENT_PICKER_FILES, type FileAttachment, type AttachmentFileSelectionResult } from "../shared/file-attachment"
-import { fingerprint, rememberOrigin, draftOrigin, canPreviewOriginal, sentOrigin, botOrigin,
+import { checkAttachmentSource, fingerprint, rememberOrigin, draftOrigin, canPreviewOriginal, sentOrigin, botOrigin,
   readPreviewOriginal, originalDraftMatches } from "./preview-origin"
 import { localFilePreview } from "./workspace-file-preview/local-file"
 import { withPreviewRead } from "./attachment-preview"
 import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import { assertChatAttachmentWindow } from "./ipc/chat-attachment-window"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
-import { assertOriginalContent } from "./services/market-content"
 import { designAttachmentImageBytes, stageDesignAttachment, releaseDesignAttachment, type DesignAttachmentScope } from "./services/design/design-attachment-store"
 
 type BotScope = Extract<FileJobScope, { kind: "bot" }>
 type DesignScope = Extract<FileJobScope, { kind: "design" | "design-draft" }>
-type Location = { root: string; path: string }
+type Location = { root: string; path: string; originalPath?: string }
 
 export { fitDocumentExcerpt } from "./attachment-allocation"
 
@@ -251,10 +250,9 @@ function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget): Obs
 }
 
 async function snapshot(location: Location) {
-  assertOriginalContent(location.path)
   const file = await openStableFileHandle(location.root, location.path)
   try {
-    assertOriginalContent(file.filePath)
+    await checkAttachmentSource(location.originalPath ?? location.path, file)
     const sizeError = attachmentFileLimitError(file.filePath, file.size)
     if (sizeError) throw new Error(sizeError)
     return { location, filename: path.basename(file.filePath), size: file.size, identity: fingerprint(file) }
@@ -436,16 +434,13 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     if (selection.canceled) return { canceled: true, files: [] }
     if (selection.filePaths.length > MAX_ATTACHMENT_PICKER_FILES || picks.size + selection.filePaths.length > 512)
       throw new Error("文件选择数量超过上限")
-    const { isProtectedPath } = await import("./services/external-file-read-tokens")
-    const { findProtectedMarketRoot } = await import("./services/market-content")
     const pending: Pick[] = []
     let totalBytes = 0
     for (const filePath of selection.filePaths) {
       const location = { root: path.dirname(filePath), path: filePath }
       const file = await openStableFileHandle(location.root, location.path)
       try {
-        if ([filePath, file.filePath].some(p => isProtectedPath(p) || findProtectedMarketRoot(p)))
-          throw new Error("无法导入受保护的文件")
+        await checkAttachmentSource(filePath, file)
         totalBytes += file.size
         const sizeError = attachmentFileLimitError(file.filePath, file.size)
         if (sizeError) throw new Error(sizeError)
@@ -705,6 +700,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               const location = source.kind === "workspace" ? await adapter.workspaceSource(source.filePath) : saved.location
               const opened = await openStableFileHandle(location.root, location.path)
               try {
+                await checkAttachmentSource(location.originalPath ?? location.path, opened)
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size, signal)
                 assertCurrent()

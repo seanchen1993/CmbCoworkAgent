@@ -111,7 +111,7 @@ await withFormatSession(
       const chat = page.locator('[data-chat-thread-id="' + threads[id] + '"]')
       const editor = chat.locator("textarea.composer-textarea")
       await editor.waitFor()
-      await pickFile(app, chat, false, join(workspacePath, id + ".xlsx"))
+      await pickFile(app, chat, join(workspacePath, id + ".xlsx"))
       await chat.getByRole("button", { name: "移除附件 " + id + ".xlsx", exact: true }).waitFor()
       await editor.fill("SUM_BOOK_" + id + " 计算流水金额合计")
       await editor.press("Enter")

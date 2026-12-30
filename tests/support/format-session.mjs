@@ -7,16 +7,15 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron } from "playwright"
-import { openBotChats } from "./open-bot-chats.cjs"
 import { newProject } from "./deferred-attachment-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
 const root = resolve(import.meta.dirname, "../..")
 
 export async function withFormatSession({ route, direct = false, defaultTools = false, respond, onError, tls, preparePlugins }, run) {
-  const room = route === "group"
+  if (!["ordinary", "project", "feature", "direct"].includes(route)) throw new Error("Unknown desktop route")
   const profile = await mkdtemp(join(tmpdir(), "matrix-"))
-  const models = room ? ["image-history", "qa-text"] : ["image-history"]
+  const models = ["image-history"]
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([k]) =>
       (process.platform === "linux" && (k === "DISPLAY" || k === "XAUTHORITY")) ||
@@ -156,47 +155,12 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
       },
       { baseUrl: (tls ? "https" : "http") + "://127.0.0.1:" + server.address().port + "/v1", direct, defaultTools, models }
     )
-    if (room || route === "private") {
-      const first = await page.evaluate(async (models) => {
-        const bots = []
-        for (const model of models) {
-          bots.push(
-            await window.api.bots.create({
-              name: "Probe " + model,
-              modelRef: "custom:" + model,
-              instructions: "Review file",
-              color: "#336699",
-              memoryMode: "disabled"
-            })
-          )
-        }
-        if (bots.length > 1)
-          await window.api.bots.saveGroup({ name: "Probe Room", memberIds: bots.map((b) => b.id) })
-        return bots[0].threadId
-      }, models)
-      await page.reload({ waitUntil: "domcontentloaded" })
-      const chats = await openBotChats(page)
-      await chats
-        .getByRole("button", { name: room ? "Probe Room" : "Probe image-history", exact: true })
-        .filter({ visible: true })
-        .first()
-        .click()
-      chat = page.locator(
-        room
-          ? ".bot-group-composer"
-          : '[data-chat-surface="bot"][data-chat-thread-id="' + first + '"]'
-      )
-      editor = chat.getByRole("textbox")
-      await editor.waitFor()
-      if (!room) await chat.getByText("Fixture ready", { exact: true }).first().waitFor()
-    } else {
-      const ctx =
-        route === "ordinary" || route === "direct"
-          ? await setupChatFiles({ app, page, workspacePath: profile }, "Matrix")
-          : await newProject(page, profile, route === "feature")
-      chat = ctx.chat
-      editor = ctx.editor
-    }
+    const ctx =
+      route === "ordinary" || route === "direct"
+        ? await setupChatFiles({ app, page, workspacePath: profile }, "Matrix")
+        : await newProject(page, profile, route === "feature")
+    chat = ctx.chat
+    editor = ctx.editor
   }
 
   try {
@@ -214,19 +178,7 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
 }
 
 // Only for isolated loopback responders that issue fixed fixture programs.
-export async function approveGroupPrograms(app) {
-  await app.evaluate(({dialog}) => {
-    const original = dialog.showMessageBox
-    dialog.showMessageBox = async (win, options) => {
-      if (!options?.message?.startsWith("群聊 Bot ")) return original(win, options)
-      if (!options.detail.includes("整件") || !options.detail.includes("127.0.0.1")) return { response: 0 }
-      globalThis.groupApprovals = (globalThis.groupApprovals || 0) + 1
-      return { response: 1 }
-    }
-  })
-}
-
-export async function pickFile(app, chat, room, path) {
+export async function pickFile(app, chat, path) {
   await app.evaluate(({ dialog }, path) => {
     const original = dialog.showOpenDialog
     dialog.showOpenDialog = async () => {
@@ -235,7 +187,7 @@ export async function pickFile(app, chat, room, path) {
     }
   }, path)
   const start = Date.now()
-  await chat.getByRole("button", { name: room ? "添加群附件" : "添加文件", exact: true }).click()
+  await chat.getByRole("button", { name: "添加文件", exact: true }).click()
   return start
 }
 

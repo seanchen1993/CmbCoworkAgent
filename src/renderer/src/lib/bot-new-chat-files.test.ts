@@ -124,6 +124,29 @@ describe("new Bot chat attachment handoff", () => {
     } finally { vi.unstubAllGlobals() }
   })
 
+  it.each([undefined, "group"])("preserves file identities and clipboard slots before local import for %s", async groupId => {
+    const a = new File(["a"], "a.txt"), b = new File(["b"], "b.txt")
+    const clipboard = { kind: "clipboard" as const, name: "paste.png", size: 1, token: "clip" }
+    const api = {
+      reserveJobs: vi.fn().mockRejectedValue(new Error("无法导入受保护的文件")),
+      activateJob: vi.fn(), runJob: vi.fn()
+    }
+    vi.stubGlobal("window", { api: { file: api } })
+    try {
+      const transfer = new BotDraftFileTransfer()
+      await expect(transfer.retain({ hostId: "local" } as BotClient, "bot", groupId,
+        [a, clipboard, b], [], () => true)).rejects.toThrow("受保护")
+      const [scope, , , originals] = api.reserveJobs.mock.calls[0]
+      expect(scope.groupId).toBe(groupId)
+      expect(originals).toHaveLength(3)
+      expect(originals[0]).toBe(a)
+      expect(originals[1]).toBeNull()
+      expect(originals[2]).toBe(b)
+      expect(api.activateJob).not.toHaveBeenCalled()
+      expect(api.runJob).not.toHaveBeenCalled()
+    } finally { vi.unstubAllGlobals() }
+  })
+
   it("reserves a new chat batch before reading, shows a later file first and cancels a single slow file", async () => {
     let release!: () => void
     const waiting = new Promise<void>(resolve => { release = resolve })

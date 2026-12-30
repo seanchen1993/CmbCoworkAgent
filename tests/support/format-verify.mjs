@@ -12,13 +12,12 @@ const expected = JSON.parse(await readFile(join(root, "expected.json"), "utf8"))
 const files = inputs.filter((arg) => arg !== "--subset")
 assert.ok(files.length)
 const visual = "image-history"
-const plain = "qa-text"
 const supportsImages = /^sample\.(png|jpe?g|webp)$/
 const infoOnly = /\.(odt|odp|ods|bmp|gif|tiff|zip)$|^zero\.txt$/
 const imageOnly = /^(scanned\.pdf|images\.pptx)$/
 const broken = /^broken\./
 
-function verify(name, row, direct, group) {
+function verify(name, row, direct) {
   assert.ok(!row.error, row.error)
   assert.ok(name in expected)
   if (name === ".env") {
@@ -40,48 +39,42 @@ function verify(name, row, direct, group) {
   if (name === "many.pptx") assert.equal(preview.media, 40, "Missing slide images in preview")
   if (name === "hidden.pptx") assert.ok(!preview.snippets.includes(expected[name].mid))
   if (supportsImages.test(name)) assert.ok(row.image)
-  const endpoints = group ? [visual, plain] : [visual]
-  for (const endpoint of endpoints) {
-    const turns = [row.first, row.follow, row.forty].filter(Boolean)
-    assert.ok(turns.every((turn) => turn[endpoint]?.done))
-    const http = turns.flatMap((turn) => turn[endpoint].http)
-    const colors = http.flatMap((h) => h.colors)
-    const snippets = http.flatMap((h) => h.snippets)
-    assert.ok(http.length && http.every((h) => !h.leak), "Hidden text exposed")
-    if (direct) assert.ok(http.every((h) => !h.text && !h.image))
-    if (endpoint === plain) assert.ok(http.every((h) => !h.image && !h.colors.length))
-    if (infoOnly.test(name)) assert.ok(http[0].named && !colors.length && !snippets.length)
-    if (broken.test(name)) assert.ok(!colors.length && !snippets.length)
-    if (endpoint === visual) {
-      const expectedColors =
-        supportsImages.test(name) || (!direct && name === "many.pptx")
-          ? ["blue"]
-          : imageOnly.test(name)
-            ? ["red", "blue"]
-            : []
-      const actualColors = colors.map(([r, g, b]) =>
-        b > 230 && r < 25 && g < 25 ? "blue" : r > 230 && b < 25 && g < 25 ? "red" : "other"
-      )
-      assert.deepEqual(actualColors, expectedColors, "Unexpected image pixels")
-      if (!direct && name === "many.pptx")
-        assert.equal(row.forty[visual].http.at(-1).colors.length, 1)
-    }
-    if (!infoOnly.test(name)) {
-      const markers = direct && cropped ? [] : Object.values(expected[name]).filter(
-        (key) => name !== "hidden.pptx" || key !== expected[name].mid
-      )
-      const found = new Set(snippets.map((value) => value.replace(/^REC_\d{3}\s*/, "")))
-      assert.deepEqual(found, new Set(markers), endpoint + " body markers")
-      if (name.startsWith("long.")) {
-        const last = { "long.pptx": 145, "long.pdf": 143 }[name] ?? 155
-        const { head, mid, tail } = expected[name]
-        const record = (n, key) => "REC_" + String(n).padStart(3, "0") + " " + key
-        assert.ok(snippets.includes(record(1, head)))
-        assert.ok(snippets.includes(record(Math.ceil(last / 2), mid)))
-        assert.ok(snippets.includes(record(last, tail)))
-        if (direct) assert.ok(http.some((h) => h.searched))
-        else assert.ok(row.follow[endpoint].http.at(-1).snippets.includes(record(last, tail)))
-      }
+  const turns = [row.first, row.follow, row.forty].filter(Boolean)
+  assert.ok(turns.every((turn) => turn[visual]?.done))
+  const http = turns.flatMap((turn) => turn[visual].http)
+  const colors = http.flatMap((h) => h.colors)
+  const snippets = http.flatMap((h) => h.snippets)
+  assert.ok(http.length && http.every((h) => !h.leak), "Hidden text exposed")
+  if (direct) assert.ok(http.every((h) => !h.text && !h.image))
+  if (infoOnly.test(name)) assert.ok(http[0].named && !colors.length && !snippets.length)
+  if (broken.test(name)) assert.ok(!colors.length && !snippets.length)
+  const expectedColors =
+    supportsImages.test(name) || (!direct && name === "many.pptx")
+      ? ["blue"]
+      : imageOnly.test(name)
+        ? ["red", "blue"]
+        : []
+  const actualColors = colors.map(([r, g, b]) =>
+    b > 230 && r < 25 && g < 25 ? "blue" : r > 230 && b < 25 && g < 25 ? "red" : "other"
+  )
+  assert.deepEqual(actualColors, expectedColors, "Unexpected image pixels")
+  if (!direct && name === "many.pptx")
+    assert.equal(row.forty[visual].http.at(-1).colors.length, 1)
+  if (!infoOnly.test(name)) {
+    const markers = direct && cropped ? [] : Object.values(expected[name]).filter(
+      (key) => name !== "hidden.pptx" || key !== expected[name].mid
+    )
+    const found = new Set(snippets.map((value) => value.replace(/^REC_\d{3}\s*/, "")))
+    assert.deepEqual(found, new Set(markers), visual + " body markers")
+    if (name.startsWith("long.")) {
+      const last = { "long.pptx": 145, "long.pdf": 143 }[name] ?? 155
+      const { head, mid, tail } = expected[name]
+      const record = (n, key) => "REC_" + String(n).padStart(3, "0") + " " + key
+      assert.ok(snippets.includes(record(1, head)))
+      assert.ok(snippets.includes(record(Math.ceil(last / 2), mid)))
+      assert.ok(snippets.includes(record(last, tail)))
+      if (direct) assert.ok(http.some((h) => h.searched))
+      else assert.ok(row.follow[visual].http.at(-1).snippets.includes(record(last, tail)))
     }
   }
   return row.info
@@ -96,13 +89,14 @@ function verify(name, row, direct, group) {
 for (const file of files) {
   const rows = JSON.parse(await readFile(file, "utf8"))
   const mode = basename(dirname(file)).replace(/-[a-z0-9]{6}$/i, "")
+  assert.doesNotMatch(mode, /(?:^|-)(?:private|group)$/)
   if (!inputs.includes("--subset"))
     assert.deepEqual(Object.keys(rows).sort(), Object.keys(expected).sort())
   assert.ok(Object.keys(rows).length)
   const totals = {}
   for (const [name, row] of Object.entries(rows)) {
     try {
-      const status = verify(name, row, mode.startsWith("direct"), mode.endsWith("group"))
+      const status = verify(name, row, mode.startsWith("direct"))
       totals[status] = (totals[status] ?? 0) + 1
     } catch (e) {
       console.error(mode, name, e.message)

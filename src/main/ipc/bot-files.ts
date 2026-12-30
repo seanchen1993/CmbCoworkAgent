@@ -10,7 +10,8 @@ import { botImageMime, botInputImageCount, storedBotFigureSizes } from "../../sh
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
 import type { CaptureDraftPreview } from "../file-attachment-parser/protocol"
-import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
+import { checkAttachmentSource, fingerprint } from "../preview-origin"
+import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandle } from "../services/stable-file-handle"
 import {
   attachmentFileByteLimit,
   attachmentFileLimitError,
@@ -228,14 +229,14 @@ async function stageSelectedAttachment(input: {
   snapshotReference: boolean
   assertCurrent: () => void
   assertVisualInput?: () => void
-  source: { path: string } | { bytes: ArrayBuffer }
+  source: { path: string; verify: (file: StableFileHandle) => Promise<void> } | { bytes: ArrayBuffer }
 }): Promise<StagedAttachment> {
   const { batch, name, source } = input
   const target = await botImportDestination(batch.staging, name)
   input.assertCurrent()
   const filename = "path" in source ? basename(name) : basename(target.path)
   if ("path" in source) {
-    await copyBotFile(dirname(source.path), source.path, target.path, undefined, attachmentFileByteLimit(filename))
+    await copyBotFile(dirname(source.path), source.path, target.path, undefined, attachmentFileByteLimit(filename), source.verify)
   } else await copyBotFileBytes(target.path, source.bytes)
 
   const signal = new AbortController().signal
@@ -554,9 +555,21 @@ export function registerBotFileHandlers(
       const budgetError = attachmentSourceBudgetError(sizes)
       if (budgetError) throw new BotError("INVALID_INPUT", budgetError)
     }
+    const checks: ((file: StableFileHandle) => Promise<void>)[] = []
     for (const [index, source] of selected.filePaths.entries()) {
       const opened = await openStableFileHandle(dirname(source), source)
-      try { checkSize(index, opened.size) } finally { await opened.handle.close() }
+      try {
+        checkSize(index, opened.size)
+        await checkAttachmentSource(source, opened)
+        const identity = fingerprint(opened)
+        const physical = opened.filePath
+        checks.push(async file => {
+          assertCurrent()
+          if (file.filePath !== physical || fingerprint(file) !== identity)
+            throw new BotError("CONFLICT", "文件已变更，请重新选择")
+          await checkAttachmentSource(source, file)
+        })
+      } finally { await opened.handle.close() }
     }
     let remainingChars = maxChars
     const retain = !work?.source
@@ -569,7 +582,7 @@ export function registerBotFileHandlers(
         for (const [index, source] of selected.filePaths.entries()) {
           if (!work?.source && botImageMime(source, 1)) {
             imageWindow(event)
-            const bytes = await readBotImageSelection(dirname(source), source)
+            const bytes = await readBotImageSelection(dirname(source), source, undefined, checks[index])
             checkSize(index, bytes.byteLength)
             await images.add(index, basename(source), bytes)
             continue
@@ -579,7 +592,7 @@ export function registerBotFileHandlers(
             batch, index, name: source, maxChars: remainingChars, visualOnly: maxChars === 0,
             owner: event.sender.id, group: Boolean(group), retain, snapshotReference: Boolean(im || storageOwner && retain),
             assertCurrent, assertVisualInput: work?.source ? undefined : () => imageWindow(event),
-            source: { path: source }
+            source: { path: source, verify: checks[index] }
           })
           checkSize(index, item.attachment.size)
           staged.push(item)
@@ -634,6 +647,7 @@ export function registerBotFileHandlers(
     assertCanAttachWithoutText(maxChars, [id], true)
     const lease = requireThreadMutationLease(threadId)
     const { bot, workspace, work, validate, storageOwner } = context(hostId, botId, undefined, workId, projectMainThreadId)
+    const verify = (file: StableFileHandle) => checkAttachmentSource(join(workspace, id), file)
     if (inspectOnly === true) return withBotImagePreview(async () => {
       const validateInspection = () => {
         desktopWindow(event)
@@ -645,6 +659,7 @@ export function registerBotFileHandlers(
       const source = await resolveBotWorkspaceFile(workspace, id)
       const opened = await openStableFileHandle(workspace, source)
       try {
+        await verify(opened)
         const size = opened.size
         const filename = basename(id)
         checkChatSource(filename, size)
@@ -691,7 +706,7 @@ export function registerBotFileHandlers(
         if (botImageMime(id, 1)) {
           const images = new BotImageImportBatch()
           try {
-            await images.add(0, basename(id), await readBotImageSelection(workspace, source))
+            await images.add(0, basename(id), await readBotImageSelection(workspace, source, signal, verify))
             return images.commit([], inputs => {
               signal.throwIfAborted()
               imageWindow(event)
@@ -702,7 +717,7 @@ export function registerBotFileHandlers(
         }
         const root = batch.staging
         const snapshot = await snapshotBotDeliveryFile(root, source, signal, workspace,
-          MAX_ATTACHMENT_DOCUMENT_BYTES)
+          MAX_ATTACHMENT_DOCUMENT_BYTES, undefined, verify)
         const path = storageOwner ? join(batch.storage, relative(batch.staging, snapshot.attachmentPath)) : join(workspace, id)
         const opened = await openStableFileHandle(root, snapshot.attachmentPath)
         const bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_DOCUMENT_BYTES, signal)
@@ -897,7 +912,8 @@ export function registerBotFileHandlers(
         assertOwner()
         if (group || scope.threadId !== threadId)
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
-        return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
+        const id = fileId(value)
+        return { root: workspace, path: await resolveBotWorkspaceFile(workspace, id), originalPath: join(workspace, id) }
       },
       async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }

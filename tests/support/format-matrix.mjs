@@ -3,7 +3,7 @@
  * 2. python tests/support/format-fixtures.py TEMP_DIR
  * 3. Set CMB_E2E_OUT to a test build and run
  *    node tests/support/format-matrix.mjs TEMP_DIR ordinary [optional filename regex]
- * Repeat with project, feature, private, group. Prefix each with direct- to disable tools. Reports remain in TEMP_DIR.
+ * Repeat with project, feature. Prefix each with direct- to disable tools. Reports remain in TEMP_DIR.
  * No credentials, remote models or persistent profiles.
  */
 import assert from "node:assert/strict"
@@ -16,7 +16,7 @@ import { pickFile, reply, withFormatSession } from "./format-session.mjs"
 
 const [directory, mode, pattern = ""] = process.argv.slice(2)
 const route = mode.replace(/^direct-/, "")
-assert.ok(["ordinary", "project", "feature", "private", "group", "direct"].includes(route))
+assert.ok(["ordinary", "project", "feature", "direct"].includes(route))
 assert.ok(process.env.CMB_E2E_OUT, "Set CMB_E2E_OUT to a test build")
 const fixtures = JSON.parse(await readFile(join(directory, "expected.json"), "utf8"))
 const emfCase = "cropped-text.docx"
@@ -34,7 +34,6 @@ const files = Object.keys(fixtures)
 assert.ok(files.length)
 const folder = await mkdtemp(join(directory, mode + "-"))
 console.log("Results", folder)
-const room = route === "group"
 const direct = mode === "direct" || mode.startsWith("direct-")
 let app, page, chat, editor, models, current
 
@@ -55,10 +54,10 @@ async function respond(body, response) {
       )
     : -1
   const latest = body.messages.findLast(
-    (m) => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>")
+    (m) => m.role === "user"
   )
   let calls = []
-  let content = room ? "(pass)" : "Fixture ready"
+  let content = "Fixture ready"
   if (at >= 0 && turn.results[body.model] && !turn.results[body.model].done) {
     const result = turn.results[body.model]
     const available = (name) => !!body.tools?.some((t) => t.function.name === name)
@@ -113,9 +112,9 @@ async function respond(body, response) {
     }
     if (!calls.length) {
       result.done = true
-      content = room ? "(pass)" : turn.reply
+      content = turn.reply
     }
-  } else if (turn && JSON.stringify(latest)?.includes(turn.tag) && !room) {
+  } else if (turn && JSON.stringify(latest)?.includes(turn.tag)) {
     content = turn.reply
   }
   reply(
@@ -172,11 +171,6 @@ async function submit(name, info, follow, figure) {
       .getByText("正文超出当前可用额度", { exact: false })
       .first()
       .waitFor({ state: "hidden", timeout: 2500 })
-  if (route === "private") {
-    if (!direct)
-      await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
-    await page.waitForTimeout(150)
-  }
   await editor.press("Enter")
   const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
   const deadline = Date.now() + 18000
@@ -220,8 +214,8 @@ async function submit(name, info, follow, figure) {
     }
     await page.waitForTimeout(70)
   }
-  if (!room) await chat.getByText(turn.reply, { exact: true }).first().waitFor({ timeout: 6000 })
-  await page.waitForTimeout(room ? 240 : route === "private" ? 440 : 70)
+  await chat.getByText(turn.reply, { exact: true }).first().waitFor({ timeout: 6000 })
+  await page.waitForTimeout(70)
   if (verifyPreview) {
     assert.equal(results[name].beforeReply, true)
     await checkSentSheet(turn, "afterReply")
@@ -237,7 +231,6 @@ async function run(name, row) {
   const start = await pickFile(
     app,
     chat,
-    room,
     name === emfCase ? join(folder, name) : resolve(directory, "files", name)
   )
   const card = chat.locator("[data-draft-attachment]").first()

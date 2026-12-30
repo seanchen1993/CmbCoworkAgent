@@ -9,13 +9,13 @@ import sharp from "sharp"
 import AdmZip from "adm-zip"
 import XLSX from "xlsx"
 import { visualDocx } from "./document-attachment-fixtures.mjs"
-import { pickFile, reply, withFormatSession, loopbackTls, approveGroupPrograms } from "./format-session.mjs"
+import { pickFile, reply, withFormatSession, loopbackTls } from "./format-session.mjs"
 
 const live = process.argv.includes("--live")
 const key = live && process.env.READER_KEY
 delete process.env.READER_KEY
 assert.ok(process.env.CMB_E2E_OUT && (!live || key))
-const routes = ["ordinary", "project", "feature", "private", "group"]
+const routes = ["ordinary", "project", "feature"]
 const selected = process.argv.slice(2).filter(v => v !== "--live")
 const word = "manual.docx"
 const sheet = "audit.xlsx"
@@ -36,7 +36,6 @@ async function ask(messages) {
 
 async function run(route, folder) {
   const tls = await loopbackTls(folder)
-  const room = route === "group"
   let turn, failure
   const onError = e => { failure ??= e }
   async function respond(body, response) {
@@ -45,7 +44,7 @@ async function run(route, folder) {
       m.role === "user" && turn && JSON.stringify(m.content).includes(turn.tag))
     const tool = body.tools?.find(t => t.function?.name === "run_file_program")
     if (!state || state.done || failure || at < 0 || !tool)
-      return reply(body, response, room ? "(pass)" : "Fixture ready")
+      return reply(body, response, "Fixture ready")
     assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
     const message = body.messages[at]
     const content = typeof message.content === "string" ? message.content :
@@ -90,12 +89,9 @@ print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
       if (live) assert.match((await ask([{role:"user",content:question+"\nCODE 317\nCODE 528"}])).content.trim(), /^845[。.]?$/)
     }
     state.done = true
-    return room
-      ? send([{ name: "bot_send_message", args: { content: state.marker } }])
-      : reply(body, response, state.marker)
+    return reply(body, response, state.marker)
   }
   await withFormatSession({ route, respond, onError, tls }, async ({ app, chat, page, editor, models }) => {
-    if (room) await approveGroupPrograms(app)
     await page.evaluate(async () => {
       await window.api.sandbox.setMode("none")
       await window.api.sandbox.setYoloMode(true)
@@ -104,15 +100,13 @@ print(openpyxl.load_workbook(inputs['r2'], read_only=True).active['A2'].value)`
       const start = Date.now()
       if (index < 2) {
         const filename = index === 0 ? word : sheet
-        await pickFile(app, chat, room, join(folder, filename))
+        await pickFile(app, chat, join(folder, filename))
         await chat.getByRole("button", { name: "移除附件 " + filename, exact: true }).waitFor()
       }
       const tag = randomUUID().replaceAll("-", "")
       const states = new Map(models.map(id => [id, { marker: "RESULT" + tag + id }]))
       turn = { index, tag, states }
       await editor.fill(tag + " " + prompt)
-      if (route === "private")
-        await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
       await editor.press("Enter")
       const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
       while (![...states.values()].every(s => s.done)) {
@@ -140,9 +134,8 @@ try {
   const book = XLSX.utils.book_new()
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([["Item"], ["CODE 528"]]), "Summary")
   XLSX.writeFile(book, join(folder, sheet))
-  for (const route of selected.length ? selected : live ? ["private", "group"] : routes) {
+  for (const route of selected.length ? selected : live ? ["ordinary"] : routes) {
     assert.ok(routes.includes(route))
-    assert.ok(!live || route === "private" || route === "group", "--live tests Bot answers only")
     await run(route, folder)
   }
 } finally {

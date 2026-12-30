@@ -94,9 +94,12 @@ const ExtractedDocument = memo(function ExtractedDocument({ file, figures, read 
   const pixels = useMemo(() => visibleThumbnailReader(read), [read])
   const { content, filename } = file
   const { parts, unplaced } = draftDocumentParts(file, figures.length)
-  const figure = (index: number) => (
-    <DocumentFigure key={figures[index].id} figure={figures[index]} index={index} read={pixels} />
-  )
+  const figure = (index: number) => {
+    const item = figures[index]
+    return item
+      ? <DocumentFigure key={item.id} figure={item} index={index} read={pixels} />
+      : <span key={"missing-" + index} className="text-muted-foreground">图片不可用</span>
+  }
   const markdown = /\.(?:mdx?|markdown)$/i.test(filename)
   const renderMarkdown = markdown && !figures.length && content.length <= 32768
   const source = !figures.length && !renderMarkdown && getFileType(filename).type === "code"

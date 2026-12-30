@@ -18,6 +18,7 @@ const groupWorkspace = join("/test-data", "bots", "workspaces", "group-g")
 const imWorkspace = join("/test-data", "bots", "workspaces", "mock-im-binding")
 
 const fixture = vi.hoisted(() => ({
+  imageBootGate: vi.fn<() => SharedArrayBuffer | undefined>(),
   sendImageGate: vi.fn<() => SharedArrayBuffer | undefined>(),
   dataRoot: vi.fn(() => "/test-data"),
   retainImageSelection: vi.fn(),
@@ -104,11 +105,20 @@ vi.mock("../chat-image-worker?nodeWorker", () => ({
     const code = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" }).code
     const load = 'require("module").createRequire(' + JSON.stringify(file) + ')'
     const gate = !options.workerData.includeData && fixture.sendImageGate()
+    // The worker must finish loading before cancellation is safe. Stall decode, not the ready handshake.
     const waitForSend = gate
-      ? 'Atomics.wait(new Int32Array(require("node:worker_threads").workerData.gate), 0, 0, 10000);'
+      ? 'require("node:worker_threads").parentPort.once("message", () => { const gate = new Int32Array(require("node:worker_threads").workerData.gate); if (gate.length > 1) Atomics.add(gate, 1, 1); Atomics.wait(gate, 0, 0, 10000) });'
       : ""
-    return new Worker(waitForSend + "(function(require) {" + code + "})(" + load + ")", {
-      ...options, workerData: { ...options.workerData, gate }, eval: true
+    const boot = fixture.imageBootGate()
+    const startup = boot ? `
+      const { parentPort, workerData } = require("node:worker_threads")
+      const flag = new Int32Array(workerData.boot)
+      parentPort.once("message", () => Atomics.store(flag, 2, 1))
+      Atomics.store(flag, 1, 1)
+      Atomics.wait(flag, 0, 0, 5000);
+    ` : ""
+    return new Worker(startup + waitForSend + "(function(require) {" + code + "})(" + load + ")", {
+      ...options, workerData: { ...options.workerData, gate, boot }, eval: true
     })
   }
 }))
@@ -123,7 +133,7 @@ async function pngBytes(): Promise<ArrayBuffer> {
 
 function register(source: "desktop" | "subframe" | "secondary" = "desktop") {
   const frame = {}
-  const sender = { id: 1, mainFrame: frame, isDestroyed: () => false, once: vi.fn() }
+  const sender = { id: 1, mainFrame: frame, isDestroyed: () => false, once: vi.fn(), removeListener: vi.fn() }
   const mainWindow = { webContents: source === "secondary" ? {} : sender, isDestroyed: () => false }
   const handlers = new Map<string, (...args: unknown[]) => unknown>()
   registerBotFileHandlers(
@@ -138,6 +148,8 @@ function register(source: "desktop" | "subframe" | "secondary" = "desktop") {
   return async (operation: string, ...args: unknown[]) =>
     handlers.get(`bots:files:${operation}`)!(event, "local", ...args)
 }
+const picked = { filePath: "/selected/report.md", identity: { inode: 1n }, rootIdentity: { inode: 2n } }
+
 beforeEach(() => {
   vi.resetAllMocks()
   fixture.dataRoot.mockReturnValue("/test-data")
@@ -158,7 +170,7 @@ beforeEach(() => {
   }))
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/report.md"] })
   fixture.save.mockResolvedValue({ canceled: false, filePath: "/saved/report.md" })
-  fixture.stableOpen.mockResolvedValue({ size: 12, handle: { close: fixture.stableClose } })
+  fixture.stableOpen.mockResolvedValue({ ...picked, size: 12, handle: { close: fixture.stableClose } })
   fixture.stableRead.mockResolvedValue(Buffer.from("# synthetic"))
   fixture.snapshot.mockImplementation(async (root, source) => ({ attachmentPath: `${root}/.bot-deliveries/hash/${source.split("/").pop()}`, size: 12 }))
   fixture.stage.mockImplementation((storage, run) => run(storage + "/.staging"))
@@ -325,9 +337,35 @@ it("keeps full photo detail among 255 tiny document figures and learns the legac
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+it("waits for the image module to load before terminating an early cancellation", async () => {
+  const png = await pngBytes()
+  const boot = new Int32Array(new SharedArrayBuffer(12))
+  fixture.imageBootGate.mockReturnValueOnce(boot.buffer)
+  const controller = new AbortController()
+  const terminate = vi.spyOn(Worker.prototype, "terminate")
+  try {
+    const job = decodeChatImage("cancel.png", png.slice(0), undefined, controller.signal)
+    const cancelled = expect(job).rejects.toMatchObject({ name: "AbortError" })
+    await vi.waitFor(() => expect(Atomics.load(boot, 1)).toBe(1), { timeout: 3000 })
+    controller.abort()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(terminate).not.toHaveBeenCalled()
+    Atomics.store(boot, 0, 1)
+    Atomics.notify(boot, 0)
+    await cancelled
+    expect(terminate).toHaveBeenCalledOnce()
+    expect(Atomics.load(boot, 2)).toBe(0)
+    await expect(decodeChatImage("next.png", png)).resolves.toHaveProperty("normalizedBytes")
+  } finally {
+    Atomics.store(boot, 0, 1)
+    Atomics.notify(boot, 0)
+    terminate.mockRestore()
+  }
+})
+
 it("cancels queued and running decodes independently and gives the freed slot to the next image", async () => {
   const png = await pngBytes()
-  const gate = new Int32Array(new SharedArrayBuffer(4))
+  const gate = new Int32Array(new SharedArrayBuffer(8))
   fixture.sendImageGate.mockReturnValue(gate.buffer)
   const running = new AbortController()
   const waiting = new AbortController()
@@ -343,6 +381,7 @@ it("cancels queued and running decodes independently and gives the freed slot to
     waiting.abort()
     await expect(queued).rejects.toMatchObject({ name: "AbortError" })
     expect(original.byteLength).toBe(png.byteLength)
+    await vi.waitFor(() => expect(Atomics.load(gate, 1)).toBe(3), { timeout: 3000 })
     running.abort()
     await expect(jobs[0]).rejects.toMatchObject({ name: "AbortError" })
     await vi.waitFor(() => expect(fixture.sendImageGate).toHaveBeenCalledTimes(4))
@@ -432,6 +471,40 @@ it("normalizes a real PNG above the old 5 MiB limit and retains the private grou
       .toBe(createHash("sha256").update(png).digest("hex"))
     expect(fixture.publishEditable).not.toHaveBeenCalled()
   } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it("rejects protected original and resolved attachment paths before staging the batch", async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-picker-"))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  fixture.dataRoot.mockReturnValue(dir)
+  const market = join(dir, "market")
+  await mkdir(market)
+  await writeFile(join(market, ".cmb-market-content.json"), "{}")
+  const plain = join(dir, "note.md")
+  const invoke = register()
+  for (const protectedFile of [join(dir, ".ssh", "note.md"), join(market, "note.md")]) {
+    for (const [source, filePath] of [[protectedFile, plain], [plain, protectedFile]]) {
+      fixture.open.mockResolvedValueOnce({ canceled: false, filePaths: [source] })
+      fixture.stableOpen.mockResolvedValueOnce({ filePath, size: 12, handle: { close: fixture.stableClose } })
+      await expect(invoke("attach", "a", 1, 500, "g")).rejects.toThrow("无法导入受保护的文件")
+    }
+  }
+  expect(fixture.stableClose).toHaveBeenCalledTimes(4)
+  expect(fixture.copy).not.toHaveBeenCalled()
+  expect(fixture.parse).not.toHaveBeenCalled()
+})
+
+it.each(["photo.png", "report.md"])("checks the handle actually read for a replaced picker file %s", async name => {
+  const { copyBotFile } = await vi.importActual<typeof import("../bots/file-copy")>("../bots/file-copy")
+  fixture.copy.mockImplementation(copyBotFile)
+  const first = { ...picked, filePath: "/selected/" + name, size: 12, handle: { close: fixture.stableClose } }
+  fixture.open.mockResolvedValueOnce({ canceled: false, filePaths: [first.filePath] })
+  fixture.stableOpen.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...first, identity: { inode: 3n } })
+  await expect(register()("attach", "a", 1, 500)).rejects.toThrow("文件已变更")
+  expect(fixture.stableClose).toHaveBeenCalledTimes(2)
+  expect(fixture.stableRead).not.toHaveBeenCalled()
+  expect(fixture.parse).not.toHaveBeenCalled()
+  expect(fixture.retainImageSelection).not.toHaveBeenCalled()
 })
 
 it("keeps picker, mixed group selection and unreferenced original cleanup in their own scopes", async () => {
@@ -1048,7 +1121,7 @@ describe("Bot file IPC group scope", () => {
       "/selected/report.md",
       "/private/a/.staging/shared/copy.md",
       undefined,
-      MAX_ATTACHMENT_DOCUMENT_BYTES
+      MAX_ATTACHMENT_DOCUMENT_BYTES, expect.any(Function)
     )
     expect(fixture.stableOpen).toHaveBeenCalledWith("/private/a/.staging", "/private/a/.staging/.bot-deliveries/hash/copy.md")
     expect(fixture.stableRead).toHaveBeenCalledWith(expect.anything(), MAX_ATTACHMENT_DOCUMENT_BYTES)
@@ -1083,7 +1156,7 @@ describe("Bot file IPC group scope", () => {
     await expect(call("import", "a")).resolves.toEqual(["shared/copy.md"])
     fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/archive.zip"] })
     await expect(call("attach", "a", 1, 500)).resolves.toHaveLength(1)
-    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md", undefined, MAX_ATTACHMENT_DOCUMENT_BYTES)
+    expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/archive.zip", "/private/a/.staging/shared/copy.md", undefined, MAX_ATTACHMENT_DOCUMENT_BYTES, expect.any(Function))
     expect(fixture.parse).toHaveBeenCalledWith(expect.objectContaining({ fileName: "archive.zip", chatFile: true }),
       expect.any(Number), "bot-attachment:1")
   })
@@ -1142,7 +1215,7 @@ describe("Bot file IPC group scope", () => {
       path: "/private/a/.staging/shared/raw.json"
     })
     const bytes = new TextEncoder().encode('{"synthetic":true}').buffer
-    fixture.stableOpen.mockResolvedValueOnce({ size: bytes.byteLength, handle: { close: fixture.stableClose } })
+    fixture.stableOpen.mockResolvedValueOnce({ ...picked, size: bytes.byteLength, handle: { close: fixture.stableClose } })
     const result = (await call(
       "attach-bytes",
       "a",
@@ -1350,7 +1423,7 @@ it.each([
 ] as const)("bounds %s at both picker and drop before staging", async (fileName, limit, message) => {
   const call = register()
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/" + fileName] })
-  fixture.stableOpen.mockResolvedValue({ size: limit + 1, handle: { close: fixture.stableClose } })
+  fixture.stableOpen.mockResolvedValue({ ...picked, size: limit + 1, handle: { close: fixture.stableClose } })
   await expect(call("attach", "a", 1, 96_000)).rejects.toThrow(message)
   await expect(call("attach-bytes", "a", [{ fileName, bytes: new ArrayBuffer(limit + 1) }], 96_000))
     .rejects.toThrow(message)
@@ -1364,12 +1437,12 @@ it.each([
 it("keeps the 50 MiB boundary and permits larger excerpts without changing library import limits", async () => {
   const call = register()
   const size = MAX_ATTACHMENT_DOCUMENT_BYTES
-  fixture.stableOpen.mockResolvedValue({ size, handle: { close: fixture.stableClose } })
+  fixture.stableOpen.mockResolvedValue({ ...picked, size, handle: { close: fixture.stableClose } })
   fixture.parse.mockResolvedValue({ truncated: true, content: "文".repeat(40_000), mimeType: "text/markdown" })
   const [file] = await call("attach", "a", 1, 96_000) as FileAttachment[]
   expect(file.content).toContain("文".repeat(40_000))
   expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md",
-    "/private/a/.staging/shared/copy.md", undefined, size)
+    "/private/a/.staging/shared/copy.md", undefined, size, expect.any(Function))
   await expect(call("attach", "a", 1, 96_001)).rejects.toThrow("预算")
   await call("import", "a")
   expect(fixture.copy).toHaveBeenLastCalledWith("/selected", "/selected/report.md", "/private/a/shared/copy.md")
@@ -1378,10 +1451,10 @@ it("keeps the 50 MiB boundary and permits larger excerpts without changing libra
 it("rolls back a picker batch whose staged size grows beyond 100 MiB", async () => {
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/a.txt", "/selected/b.txt", "/selected/c.txt"] })
   const handle = { close: fixture.stableClose }
-  fixture.stableOpen.mockResolvedValueOnce({ size: 1, handle })
-    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES, handle })
-    .mockResolvedValueOnce({ size: MAX_ATTACHMENT_DOCUMENT_BYTES - 1, handle })
-    .mockResolvedValueOnce({ size: 2, handle })
+  fixture.stableOpen.mockResolvedValueOnce({ ...picked, size: 1, handle })
+    .mockResolvedValueOnce({ ...picked, size: MAX_ATTACHMENT_DOCUMENT_BYTES, handle })
+    .mockResolvedValueOnce({ ...picked, size: MAX_ATTACHMENT_DOCUMENT_BYTES - 1, handle })
+    .mockResolvedValueOnce({ ...picked, size: 2, handle })
   await expect(register()("attach", "a", 3, 96_000)).rejects.toThrow("100 MiB")
   expect(fixture.publishEditable).not.toHaveBeenCalled()
   expect(fixture.publishSnapshot).not.toHaveBeenCalled()
@@ -1400,12 +1473,36 @@ it("rejects aggregate dropped source bytes before decoding, parsing or retaining
 
 it("checks selected source sizes before copying a batch and accepts the expanded attachment picker limit", async () => {
   fixture.open.mockResolvedValue({ canceled: false, filePaths: Array.from({ length: 7 }, (_, i) => `/selected/photo${i}.png`) })
-  fixture.stableOpen.mockResolvedValue({ size: MAX_ATTACHMENT_IMAGE_BYTES, handle: { close: fixture.stableClose } })
+  fixture.stableOpen.mockResolvedValue({ ...picked, size: MAX_ATTACHMENT_IMAGE_BYTES, handle: { close: fixture.stableClose } })
   await expect(register()("attach", "a", MAX_ATTACHMENT_PICKER_FILES, 0)).rejects.toThrow("100 MiB")
   expect(fixture.stableClose).toHaveBeenCalledTimes(6)
   expect(fixture.stableRead).not.toHaveBeenCalled()
   expect(fixture.copy).not.toHaveBeenCalled()
   expect(fixture.retainImageSelection).not.toHaveBeenCalled()
+})
+
+it.each([true, false])("checks protected Bot workspace sources at the actual read (inspect=%s)", async inspect => {
+  const leases = await import("./thread-run-mutation-lock")
+  const acquire = vi.spyOn(leases, "requireThreadMutationLease")
+    .mockReturnValue({ threadId: "private-b" } as import("./thread-run-mutation-lock").ThreadMutationLease)
+  const current = vi.spyOn(leases, "isThreadMutationLeaseCurrent").mockReturnValue(true)
+  const lock = vi.spyOn(leases, "withThreadMutationLeaseLock")
+    .mockImplementation(async (_lease, operation) => operation({} as Parameters<typeof operation>[0]))
+  try {
+    const invoke = register()
+    for (const name of [".ssh/avatar.png", "avatar.png"]) {
+      fixture.stableOpen.mockResolvedValueOnce({ ...picked, size: 12, handle: { close: fixture.stableClose },
+        filePath: name.startsWith(".") ? "/private/b/avatar.png" : "/private/b/.aws/avatar.png" })
+      await expect(invoke("attach-workspace", "b", "private-b", name, 24_000, undefined, inspect))
+        .rejects.toThrow("受保护")
+    }
+    expect(fixture.stableRead).not.toHaveBeenCalled()
+    expect(fixture.parse).not.toHaveBeenCalled()
+  } finally {
+    acquire.mockRestore()
+    current.mockRestore()
+    lock.mockRestore()
+  }
 })
 
 it("refuses an over-budget Bot workspace mention before reading any document bytes", async () => {

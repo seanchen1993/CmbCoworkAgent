@@ -9,6 +9,15 @@ export function fingerprint(file: StableFileHandle) {
   return [file.rootIdentity.device, file.rootIdentity.inode, stat.device, stat.inode, stat.size, stat.modifiedNs, stat.changedNs].join(":")
 }
 
+/** Run on the handle that supplies the bytes, including after a picker preflight. */
+export async function checkAttachmentSource(source: string, opened: StableFileHandle) {
+  const { isProtectedPath } = await import("./services/external-file-read-tokens")
+  const { findProtectedMarketRootAsync } = await import("./services/market-content")
+  if (isProtectedPath(source) || isProtectedPath(opened.filePath) ||
+      await findProtectedMarketRootAsync(source, opened.filePath))
+    throw new Error("无法导入受保护的文件")
+}
+
 type Source = { location: { root: string; path: string }; identity: string }
 // A condition for showing an already authorized projection, never a read grant.
 // The host keeps the location out of drafts, transcripts and model requests.

@@ -8468,8 +8468,8 @@ export class BotStore {
     const tasks = this.rows(
       `SELECT id,state,origin_json,
        CASE WHEN json_extract(origin_json,'$.attachmentDelivery') IS NOT NULL
-         AND json_extract(origin_json,'$.attachmentDeliveryConfirmed') IS NOT 1 THEN ''
-       WHEN json_extract(origin_json,'$.attachmentDelivery.textPlan.selections') IS NOT NULL THEN ''
+         OR json_array_length(origin_json,'$.allowedInputFileIds')>0
+         OR json_array_length(origin_json,'$.inputFileIds')>0 THEN ''
        WHEN json_extract(origin_json,'$.kind') IN ('user','work')
          AND (mock_source_json IS NULL OR (json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.personal')=1))
          AND json_extract(origin_json,'$.allowedInputFileIds') IS NULL THEN ''

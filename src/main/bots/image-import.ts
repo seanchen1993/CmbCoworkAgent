@@ -17,7 +17,7 @@ import type { DraftAttachmentImage, FileAttachment } from "../../shared/file-att
 import { isVisualDocumentPath, attachmentFileByteLimit } from "../../shared/file-attachment"
 import { decodeChatImage, decodePreviewImage } from "../chat-image-decoder"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
-import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
+import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandle } from "../services/stable-file-handle"
 import { botImageMime, type BotInputFile } from "../../shared/bots/input-files"
 import { inputFileSnapshot } from "./input-files"
 
@@ -32,9 +32,11 @@ export async function managedRoot(create: boolean): Promise<string> {
   return root
 }
 
-export async function readBotImageSelection(directory: string, path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+export async function readBotImageSelection(directory: string, path: string, signal?: AbortSignal,
+  verifySource?: (file: StableFileHandle) => Promise<void>): Promise<ArrayBuffer> {
   const opened = await openStableFileHandle(directory, path)
   try {
+    if (verifySource) await verifySource(opened)
     return Uint8Array.from(await readStableFileHandleBounded(opened, attachmentFileByteLimit(path), signal)).buffer
   } finally {
     await opened.handle.close()

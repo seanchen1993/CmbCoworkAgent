@@ -1285,7 +1285,19 @@ it("allocates live deferred @paths on submit while excluding legacy typed excerp
   }
 })
 
-it.each(["ready", "edit", "hidden", "stop", "new-model", "bot", "bot-edit", "bot-composing"])(
+it("keeps a pending Bot draft for manual submission without scheduling a desktop handoff", async () => {
+  const info = vi.fn()
+  const setWaitingForFiles = vi.fn()
+  const draft = bindSideSubmit({
+    surface: "bot", input: "检查", hasPendingFilePayload: true, mayWaitForFiles: false,
+    fileJobs: { hasUnresolved: () => true }, toast: { info }, setWaitingForFiles
+  })
+  expect(await draft.submit({ preventDefault: vi.fn() })).toBeUndefined()
+  expect(info).toHaveBeenCalledWith(expect.stringContaining("请等待读取完成"))
+  expect(setWaitingForFiles).not.toHaveBeenCalled()
+})
+
+it.each(["ready", "edit", "hidden", "stop", "new-model", "switch-to-bot"])(
   "only resubmits the unchanged visible draft after a pending file handoff (%s)", async change => {
     const row = { id: "a", attempt: 1, filename: "report.pdf", state: "reading" as const }
     const setWaitingForFiles = vi.fn()
@@ -1302,10 +1314,10 @@ it.each(["ready", "edit", "hidden", "stop", "new-model", "bot", "bot-edit", "bot
     const attachments = [{ draftJobId: "a", draftJobAttempt: 1 }]
     const bindings = {
       waitingForFiles, setWaitingForFiles, mayWaitForFiles: change !== "hidden", threadId: "t",
-      inputRef: { current: change.startsWith("bot") ? null :
+      inputRef: { current: change === "switch-to-bot" ? null :
         { form: { requestSubmit }, value: change === "edit" ? "新草稿" : "检查" } },
-      botInputRef: { current: { form: { requestSubmit }, composing: change === "bot-composing",
-        value: change === "bot-edit" ? "新草稿" : "检查" } },
+      // A pending desktop submit must not move to the newly visible Bot editor.
+      botInputRef: { current: { form: { requestSubmit }, composing: false, value: "检查" } },
       compositionDraft: { current: null }, input: "检查", attachments,
       threadContext: { getThreadState: () => ({ draftAttachments: attachments }) },
       fileJobs: { controller: { snapshot: () => [{ ...row, state: "ready" }] } },
@@ -1315,7 +1327,7 @@ it.each(["ready", "edit", "hidden", "stop", "new-model", "bot", "bot-edit", "bot
       `return ${findLayoutEffectContaining("waitingForFiles.check")}`)(...Object.values(bindings))
     effect()
     effect()
-    expect(requestSubmit).toHaveBeenCalledTimes(change === "ready" || change === "bot" ? 1 : 0)
+    expect(requestSubmit).toHaveBeenCalledTimes(change === "ready" ? 1 : 0)
     expect(setWaitingForFiles).toHaveBeenLastCalledWith(undefined)
   }
 )

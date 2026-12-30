@@ -1313,6 +1313,7 @@ function GroupComposer({
             const file = row.file
             return <DraftAttachmentCard key={botAttachmentIdentity(file)}
               file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
+              restoreFocus={() => inputRef.current?.focus()}
               onRemove={() => {
                   if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
                   editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })

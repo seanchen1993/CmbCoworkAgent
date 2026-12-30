@@ -263,19 +263,19 @@ book.save(f.output('total'))` : "f.output('total').write_text(json.dumps({'sum':
       await app.evaluate(({ dialog }, path) => {
         dialog.showSaveDialog = async () => ({ canceled: false, filePath: path })
       }, dest)
-      await pickFile(app, chat, false, file)
+      await pickFile(app, chat, file)
       await chat.getByRole("button", { name: "移除附件 " + basename(file), exact: true }).waitFor()
       if (mixed) {
         const picture = join(dir, "independent.png")
         const { default: sharp } = await import("sharp")
         await sharp({create:{width:32,height:32,channels:3,background:"red"}}).png().toFile(picture)
-        await pickFile(app, chat, false, picture)
+        await pickFile(app, chat, picture)
         await chat.getByRole("button", { name: "移除附件 independent.png", exact: true }).waitFor()
       }
       if (directText) {
         const text = join(dir, "short.txt")
         await writeFile(text, "SHORT_TEXT_SAMPLE")
-        await pickFile(app, chat, false, text)
+        await pickFile(app, chat, text)
         await chat.getByRole("button", { name: "移除附件 short.txt", exact: true }).waitFor()
       }
       assert.doesNotMatch(await chat.innerText(), /已跳过隐藏区域|部分文档视觉内容未读取|部分公式没有保存计算结果|正文已截断|仅发送部分正文/)

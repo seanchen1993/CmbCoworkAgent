@@ -1,6 +1,6 @@
 /**
  * Set CMB_E2E_OUT to a test build and QA_EXCEL to the single authorized workbook.
- * node tests/support/table-reader-e2e.mjs [private group] [--live] [--multi]
+ * node tests/support/table-reader-e2e.mjs [ordinary project feature] [--live] [--multi]
  * --multi uses only a generated workbook, no QA_EXCEL needed.
  * Loopback only by default. --live needs READER_KEY in this Node process only.
  * --live checks the final answer from verified counts only. Programs are fixed locally.
@@ -11,12 +11,12 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import XLSX from "xlsx"
 import { basename, resolve } from "node:path"
-import { pickFile, reply, withFormatSession, loopbackTls, approveGroupPrograms } from "./format-session.mjs"
+import { pickFile, reply, withFormatSession, loopbackTls } from "./format-session.mjs"
 
 const live = process.argv.includes("--live")
 const key = live ? process.env.READER_KEY : undefined
 delete process.env.READER_KEY
-const routes = ["private", "group"]
+const routes = ["ordinary", "project", "feature"]
 const multi = process.argv.includes("--multi")
 const selected = process.argv.slice(2).filter((arg) => arg !== "--live" && arg !== "--multi")
 const name = "run_file_program"
@@ -115,7 +115,6 @@ async function summarize(question, call, record) {
 }
 
 async function run(route, file) {
-  const room = route === "group"
   let turn, failure
   const onError = () => {
     failure = true
@@ -123,7 +122,7 @@ async function run(route, file) {
   async function respond(body, response) {
     const state = turn?.recipients.get(body.model)
     const last = body.messages.findLastIndex(
-      (m) => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>")
+      (m) => m.role === "user"
     )
     if (
       !state ||
@@ -133,7 +132,7 @@ async function run(route, file) {
       !body.tools?.some((t) => t.function?.name === name) ||
       !JSON.stringify(body.messages[last].content).includes(turn.prompt)
     ) {
-      return reply(body, response, room ? "(pass)" : "Fixture ready")
+      return reply(body, response, "Fixture ready")
     }
     const records = body.messages.slice(last + 1).filter((m) => m.role === "tool")
     if (!state.call) {
@@ -151,18 +150,15 @@ async function run(route, file) {
     const content = state.marker + " " + answer
     state.done = true
     state.stage = "render"
-    return room
-      ? reply(body, response, null, [{ name: "bot_send_message", args: { content } }])
-      : reply(body, response, content)
+    return reply(body, response, content)
   }
   try {
     await withFormatSession(
       { route, respond, onError, tls: await loopbackTls(dir) },
       async ({ app, page, chat, editor, models }) => {
         assert.ok(await app.evaluate(() => !process.env.READER_KEY && !process.env.QA_EXCEL))
-        if (room) await approveGroupPrograms(app)
         await page.evaluate(() => window.api.sandbox.setMode("none"))
-        await pickFile(app, chat, room, file)
+        await pickFile(app, chat, file)
         const card = chat.getByRole("button", { name: "移除附件 " + basename(file), exact: true })
         await card.waitFor()
         for (const [index, question] of questions.entries()) {
@@ -173,8 +169,6 @@ async function run(route, file) {
           )
           turn = { question, recipients, prompt: tag + " " + question.text + instruction }
           await editor.fill(turn.prompt)
-          if (route === "private")
-            await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
           await editor.press("Enter")
           const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
           const deadline = Date.now() + 180000

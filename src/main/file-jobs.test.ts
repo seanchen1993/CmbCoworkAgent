@@ -1163,6 +1163,19 @@ describe("file job IPC with native selection and workspace adapters", () => {
     await call("cancel", b)
   })
 
+  it("checks sensitive workspace paths and market protection added between reservation and read", async () => {
+    const item = (filePath: string) => ({ attachmentId: crypto.randomUUID(), attempt: 1,
+      source: { kind: "workspace", filePath } })
+    await writeFile(path.join(root, ".env"), "secret")
+    await expect(call("reserve", scope, [item(".env")], initial)).rejects.toThrow("受保护")
+    await writeFile(path.join(root, "note.txt"), "content")
+    const [ticket] = await call("reserve", scope, [item("note.txt")], initial) as unknown[]
+    await call("activate", ticket)
+    await writeFile(path.join(root, ".cmb-market-content.json"), "{}")
+    await expect(call("run", ticket, undefined, 24_000, initial)).rejects.toThrow("受保护")
+    expect(run).not.toHaveBeenCalled()
+  })
+
   it("observes snapshots at IPC arrival and retains newer handoffs during asynchronous file lookup", async () => {
     const filePath = path.join(root, "pending.txt")
     await writeFile(filePath, "content")

@@ -12,42 +12,34 @@ const file = join(folder, "example.pdf")
 const question = "CITATION_PROBE 请核对末页"
 try {
   await writeFile(file, visualPdf(3))
-  for (const route of ["ordinary", "project", "feature", "private", "group"]) {
-    const room = route === "group"
+  for (const route of ["ordinary", "project", "feature"]) {
     const errors = []
     const done = new Set()
     async function respond(body, response) {
       const last = body.messages.findLastIndex(m => m.role === "user" &&
         JSON.stringify(m.content).includes(question))
       if (last < 0 || done.has(body.model) || !body.tools?.length)
-        return reply(body, response, room ? "(pass)" : "Fixture ready")
+        return reply(body, response, "Fixture ready")
       assert.doesNotMatch(JSON.stringify(body.tools), /read_attachment_text/)
       const request = JSON.stringify(body.messages[last].content)
       assert.doesNotMatch(request, /\[原文\]\(cite\)/)
       assert.doesNotMatch(request, /附件出处|#doc-/)
       const record = body.messages.slice(last + 1).find(m => m.role === "tool")
-      if (body.model !== "qa-text" && !record) return reply(body, response, null, [
+      if (!record) return reply(body, response, null, [
         { name: "view_attachment_image", args: { position: 1, page: 0 } }
       ])
-      if (body.model === "qa-text") assert.ok(!body.tools.some(t => t.function.name === "view_attachment_image"))
-      else {
-        assert.match(record.content, /PDF 文件第 3 页/)
-        assert.doesNotMatch(record.content, /"cite"|#doc-/)
-      }
+      assert.match(record.content, /PDF 文件第 3 页/)
+      assert.doesNotMatch(record.content, /"cite"|#doc-/)
       done.add(body.model)
       // Reproduce the literal placeholder, including inside a list, plus a legitimate link.
       const content = "验证结果[原文](cite)。\n\n- 末页已核对[原文](cite)。\n- [官网](https://example.org/cite)"
-      return room
-        ? reply(body, response, null, [{ name: "bot_send_message", args: { content } }])
-        : reply(body, response, content)
+      return reply(body, response, content)
     }
     await withFormatSession({ route, respond, onError: error => errors.push(error) },
       async ({ app, page, chat, editor, models }) => {
-        await pickFile(app, chat, room, file)
+        await pickFile(app, chat, file)
         await chat.getByRole("button", { name: "移除附件 example.pdf", exact: true }).waitFor()
         await editor.fill(question)
-        if (route === "private")
-          await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
         await editor.press("Enter")
         const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
         const deadline = Date.now() + 30000

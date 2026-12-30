@@ -61,7 +61,7 @@ try {
     app, page, chat, editor
   }) => {
     page.on("pageerror", error => errors.push(error))
-    await pickFile(app, chat, false, file)
+    await pickFile(app, chat, file)
     await chat.getByRole("button", { name: "移除附件 data.pdf", exact: true }).waitFor()
     await editor.fill(tag + " 读取 PDF 并生成 JSON")
     await editor.press("Enter")

@@ -28,18 +28,22 @@ Windows x64 在制备运行库时用 .NET Framework 的 C# 编译器生成 `file
 
 开发版和安装版共用桌面启动入口，默认启用 `CMB_ATTACHMENT_ON_DEMAND=1`，无需配置环境变量。若显式设为 0、禁用桌面附件或使用 Windows 只读模式，则文件编程仍不可用。开发和发布共用模型权限、沙箱和审批。C 在模型请求对应库时按需加载。
 
-普通会话、项目、功能会话和 Bot 私聊、群聊共用模型能力判断。接入工具调用接口的可用 HTTP 和 HTTPS 模型默认允许文件编程，返回文字结果，无需单独设置。模型不支持工具调用时，在自定义模型的“文档工具”中选择“不启用”，或在模型目录中声明 `documentTools: "none"`。HTTP 不加密传输，请仅使用可信网络。带账号密码、查询参数或片段的地址仍使用兼容路径，长文档可能需要指定关键词。切换协议不会覆盖显式关闭设置。只读模式或运行环境不可用时，文字工具路径改为按额度发送正文。独立的图片查看能力仍按原权限处理。
+普通会话、项目和功能会话共用模型能力判断。Bot 私聊、群聊及关联任务沿用 UAT 的附件投递方式，不向模型提供桌面文件编程或按需读取工具。
+
+接入工具调用接口的可用 HTTP 和 HTTPS 模型默认允许文件编程，返回文字结果，无需单独设置。模型不支持工具调用时，在自定义模型的“文档工具”中选择“不启用”，或在模型目录中声明 `documentTools: "none"`。HTTP 不加密传输，请仅使用可信网络。带账号密码、查询参数或片段的地址仍使用兼容路径，长文档可能需要指定关键词。切换协议不会覆盖显式关闭设置。只读模式或运行环境不可用时，文字工具路径改为按额度发送正文。独立的图片查看能力仍按原权限处理。
 
 只有支持图片输入且声明工具回图能力的模型才返回工具图片，已验证的官方 DeepSeek V4 Flash 接口沿用原有自动识别。附件选区、只读模式和运行授权限制仍生效。
 
 ### Windows 打包验证
 
-在项目根目录运行以下 PowerShell 命令，使用打包后的应用和本机模拟模型验证附件投递、工具调用及导出。测试使用独立配置目录，不传入按需开关。可对第一条脚本追加 `--project` 或 `--feature`，对第二条追加 `--group` 或 `--mixed`。测试需要可用的 OpenSSL 命令。
+在项目根目录运行以下 PowerShell 命令，使用打包后的应用和本机模拟模型验证附件投递、工具调用及导出。测试使用独立配置目录，不传入按需开关。可对第一条脚本追加 `--project` 或 `--feature`，第二条验证普通会话的混合附件和容量不足重试。后两条单独验证 Bot 的投递、追问和任务交办。测试需要可用的 OpenSSL 命令。
 
 ```powershell
 $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
 node tests/support/file-program-flow.mjs --yolo --xlsx
-node tests/support/bot-program-flow.mjs
+node tests/support/desktop-program-flow.mjs --mixed
+node tests/chat-attachment-e2e.spec.mjs --bot-matrix
+node tests/chat-attachment-e2e.spec.mjs --bot-demand
 ```
 
 ## 开发分支手动构建

@@ -505,7 +505,7 @@ export class BotDraftFileTransfer {
         tickets = await api.reserveJobs(scope, needed.map((file,i) => ({
           attachmentId: states[i].id, attempt: states[i].attempt,
           source: { kind: "bytes", filename: file.name, size: file.size }
-        })), budget())
+        })), budget(), needed.map(file => "kind" in file ? null : file))
       } catch (error) {
         for (const state of states) if (state.phase !== "cancelled") state.phase = "failed"
         for (const finish of completion) finish()

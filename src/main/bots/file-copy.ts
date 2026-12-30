@@ -6,9 +6,11 @@ import { Transform, Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { withFileOperation } from "../agent/file-operation-lock"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
-import { openStableFileHandle } from "../services/stable-file-handle"
+import { openStableFileHandle, type StableFileHandle } from "../services/stable-file-handle"
 import { attachmentFileLimitError } from "../../shared/file-attachment"
 import { normalizeGitWorkspacePathKey } from "../../shared/workspace-path"
+
+type VerifySource = (file: StableFileHandle) => Promise<void>
 
 export const MAX_BOT_IMPORT_FILE_BYTES = 100 * 1024 * 1024
 
@@ -36,11 +38,12 @@ export function copyBotFile(
   source: string,
   destination: string,
   signal?: AbortSignal,
-  maxBytes = MAX_BOT_IMPORT_FILE_BYTES
+  maxBytes = MAX_BOT_IMPORT_FILE_BYTES,
+  verifySource?: VerifySource
 ): Promise<void> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BOT_IMPORT_FILE_BYTES)
     throw new Error("文件导入大小限制无效")
-  return copyStableBotFile(root, source, destination, signal, maxBytes)
+  return copyStableBotFile(root, source, destination, signal, maxBytes, undefined, verifySource)
 }
 
 /** Formal delivery copies and user-selected exports share supported sizes; other imports stay capped. */
@@ -60,12 +63,13 @@ async function copyStableBotFile(
   destination: string,
   signal: AbortSignal | undefined,
   byteLimit: number,
-  receipt?: { digest: string; size: number; beforeCommit(): void }
+  receipt?: { digest: string; size: number; beforeCommit(): void },
+  verifySource?: VerifySource
 ): Promise<void> {
   const temporary = join(dirname(destination), `.${randomUUID()}.part`)
   try {
     const digest = receipt ? createHash("sha256") : undefined
-    const size = await streamBotFileCopy(root, source, temporary, signal, byteLimit, digest)
+    const size = await streamBotFileCopy(root, source, temporary, signal, byteLimit, digest, verifySource)
     if (receipt && (size !== receipt.size || digest?.digest("hex") !== receipt.digest))
       throw new Error("原交付附件的字节已变化。")
     signal?.throwIfAborted()
@@ -82,11 +86,13 @@ async function streamBotFileCopy(
   temporary: string,
   signal: AbortSignal | undefined,
   byteLimit: number,
-  digest?: Hash
+  digest?: Hash,
+  verifySource?: VerifySource
 ): Promise<number> {
   signal?.throwIfAborted()
   const file = await openStableFileHandle(root, source)
   try {
+    if (verifySource) await verifySource(file)
     if (file.size > byteLimit) throw new Error(`单个文件不能超过 ${byteLimit / 1024 / 1024} MiB`)
     let bytes = 0
     const limit = new Transform({
@@ -294,7 +300,8 @@ export async function snapshotBotDeliveryFile(
   signal: AbortSignal,
   sourceWorkspace = workspace,
   byteLimit = Number.MAX_SAFE_INTEGER,
-  expected?: { digest: string; size: number }
+  expected?: { digest: string; size: number },
+  verifySource?: VerifySource
 ): Promise<{ attachmentPath: string; size: number }> {
   signal.throwIfAborted()
   const root = await realpath(workspace)
@@ -340,7 +347,7 @@ export async function snapshotBotDeliveryFile(
       async () => {
         await ensureBotDeliveryDirectory(directory)
         cleanup = true
-        return streamBotFileCopy(sourceWorkspace, source, temporary, signal, byteLimit, digest)
+        return streamBotFileCopy(sourceWorkspace, source, temporary, signal, byteLimit, digest, verifySource)
       },
       signal
     )

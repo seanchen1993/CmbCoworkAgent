@@ -1,4 +1,5 @@
 /** Synthetic fixtures only. Run on the D3 build with --fair-baseline, then --fair-files on D4. */
+import { openBotChats } from "./open-bot-chats.cjs"
 import assert from "node:assert/strict"
 import { writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -433,8 +434,8 @@ async function checkGroup({ page, requests, baseUrl }) {
     return { a: a.id, b: b.id, group: group.id }
   }, wide)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Bots", { exact: true }).first().click()
-  await page.getByRole("button", { name: "D41 group", exact: true }).click()
+  const chats = await openBotChats(page)
+  await chats.getByRole("button", { name: "D41 group", exact: true }).click()
   const group = page.locator(".bot-group-composer")
   const editor = group.getByRole("textbox")
   const question = "D41_GROUP_DELIVERY"
@@ -444,7 +445,9 @@ async function checkGroup({ page, requests, baseUrl }) {
   await group.getByRole("button", { name: "移除附件 short.txt" }).waitFor()
   const notice = group.locator('[data-attachment-preflight][aria-busy="false"]')
   await notice.waitFor({ state: "attached" })
-  assert.doesNotMatch(await notice.innerText(), /仅发送部分正文|部分正文不会随消息发送/)
+  await notice.locator("summary").click()
+  assert.match(await notice.innerText(), /long\.txt — 仅发送部分正文/)
+  assert.match(await notice.innerText(), /short\.txt — 发送全部已提取正文/)
   await editor.press("Enter")
   const big = await waitForCall(requests, question, "d41-wide")
   const little = await waitForCall(requests, question, "image-history")

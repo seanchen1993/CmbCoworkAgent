@@ -614,7 +614,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         const meta = await sharp(Buffer.from(part.image_url.url.split(",")[1], "base64")).metadata()
         return [meta.width, meta.height]
       }))
-      // Composer reads mixed documents on demand; legacy direct API sends all figures.
+      // Desktop reads figures on demand. Bot delivery and direct API include the original sequence.
       assert.deepEqual(dimensions, direct
         ? [[5, 8], [12, 6], ...Array.from({ length: 20 }, (_, i) => i % 2 ? [5, 8] : [12, 6])]
         : [[12, 6]], question)
@@ -687,18 +687,18 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     assert.deepEqual(botImages(lookup()), botImages(original))
     await bot.getByText(answer, { exact: true }).last().waitFor()
     async function verifyBotDocuments(drop, input, row, question) {
-      await submitDocuments(page, drop, input, files, question)
+      await submitDocuments(page, drop, input, files, question, true)
       const reports = row.getByRole("button", { name: "预览文档 " + docName })
       const first = reports.first()
       const second = reports.nth(1)
       await second.waitFor()
       assert.equal(await first.getAttribute("aria-pressed"), "false")
       await second.click()
-      await verifySentBody(page, 20)
+      await verifyBotSentBody(page, 20)
       // Legacy Bot receipts can retain a selection label without a source position map.
       await verifySentFigure(page, docName, 5, undefined, true)
       await first.click()
-      await verifySentBody(page, 1)
+      await verifyBotSentBody(page, 1)
       await verifySentFigure(page, docName, 1, [5, 8], true)
       await closeSentDocument(page)
     }
@@ -721,8 +721,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyBotDocuments(groupComposer, groupComposer.getByRole("textbox"),
       page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupDocs }), groupDocs)
     console.log("Mixed same-name documents, ordered sidebar and full images passed in ordinary, private Bot and group chats")
-    await expectMixedRequest(botDocs)
-    await expectMixedRequest(groupDocs)
+    await expectMixedRequest(botDocs, true)
+    await expectMixedRequest(groupDocs, true)
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
     await verifyMixedProjectMessages(page, workspacePath, files, expectMixedRequest)
     await verifyBotTextDelivery(page, bytes, modelRequests)
@@ -2302,7 +2302,7 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
   }
 }
 
-async function submitDocuments(page, drop, composer, files, question) {
+async function submitDocuments(page, drop, composer, files, question, bot = false) {
   const dataTransfer = await diskTransfer(page, files.map(file => [file.name, file.data]))
   try {
     await drop.dispatchEvent("drop", { dataTransfer })
@@ -2311,9 +2311,9 @@ async function submitDocuments(page, drop, composer, files, question) {
     await documents.nth(1).click()
     const preview = page.getByRole("region", { name: "illustrated-report.docx", exact: true })
     await preview.getByText(/Row 20/).waitFor()
-    await verifyDocumentOrder(preview.locator("article"), 20)
+    await verifyDocumentOrder(preview.locator("article"), 20, bot)
     await preview.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
-    await preview.getByRole("button", { name: /预览图片.* · 第 5 张$/ }).waitFor()
+    await preview.getByRole("button", { name: bot ? /预览图片.*(?:图片|图) 5$/ : /预览图片.* · 第 5 张$/ }).waitFor()
     await page.keyboard.press("Escape")
     await preview.waitFor({ state: "hidden" })
     await typeWithFiles(page, composer, question)
@@ -2327,14 +2327,16 @@ async function submitDocuments(page, drop, composer, files, question) {
   }
 }
 
-async function verifyDocumentOrder(article, count) {
+async function verifyDocumentOrder(article, count, bot = false) {
   const { text, order } = await article.evaluate(el => {
     const copy = el.cloneNode(true)
     for (const figure of copy.querySelectorAll("[data-draft-figure]"))
       figure.replaceWith("[image " + figure.dataset.draftFigure + "]")
     return { text: el.textContent, order: copy.textContent }
   })
-  assert.doesNotMatch(text, /图\s*\d/)
+  if (bot) assert.deepEqual(await article.locator("figcaption").allTextContents(),
+    Array.from({ length: count }, (_, i) => "图 " + (i + 1)))
+  else assert.doesNotMatch(text, /图\s*\d/)
   assert.equal(await article.locator("[data-draft-figure]").count(), count)
   let cursor = 0
   for (let index = 0; index < count; index++) {
@@ -2344,6 +2346,17 @@ async function verifyDocumentOrder(article, count) {
     cursor = image + 1
   }
   if (count === 1) assert.doesNotMatch(text, /Row 2/)
+}
+
+// Bot history displays extracted text and the retained image gallery separately.
+async function verifyBotSentBody(page, count) {
+  const panel = page.locator("[data-sent-document]")
+  await panel.getByText(new RegExp("Row " + count + "\\b")).first().waitFor({ timeout: 15000 })
+  assert.deepEqual((await panel.innerText()).match(/Row \d+/g), Array.from({ length: count }, (_, i) => "Row " + (i + 1)))
+  const figures = panel.locator("[data-draft-figure]")
+  await figures.last().waitFor({ state: "attached" })
+  assert.deepEqual(await figures.evaluateAll(items => items.map(item => Number(item.dataset.draftFigure))),
+    Array.from({ length: count }, (_, i) => i))
 }
 
 async function verifySentBody(page, count) {
