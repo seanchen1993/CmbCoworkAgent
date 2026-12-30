@@ -2109,7 +2109,7 @@ export class LocalBotHost {
   }
   workExchange(taskId: string, workId: string, delegationTaskId: string) {
     const work = this.historyTarget(taskId, workId)
-    const exchange = this.store.exchange(work.botId, delegationTaskId, undefined, work.id)
+    const exchange = this.store.workToolExchange(work.botId, work.id, delegationTaskId)
     return {
       taskId: exchange.taskId, recipient: exchange.recipient.name,
       turnState: exchange.state,
