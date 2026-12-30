@@ -2395,7 +2395,10 @@ export function getStoredBotContextBudget(): number {
 
 export function getStoredDecisionFeatures(): DecisionFeatures {
   try {
-    return normalizeDecisionFeatures(getSettingsStore().get(DECISION_FEATURES_KEY))
+    const saved = getSettingsStore().get(DECISION_FEATURES_KEY)
+    const features = normalizeDecisionFeatures(saved)
+    // The preference only takes effect when a decision model is active and usable.
+    return saved === undefined ? { ...features, streamReview: true } : features
   } catch (error) {
     console.warn("[Storage] Failed to load decision features; using disabled defaults:", error)
     return normalizeDecisionFeatures(undefined)
