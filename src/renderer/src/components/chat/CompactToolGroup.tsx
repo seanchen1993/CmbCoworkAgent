@@ -1,3 +1,4 @@
+import { FileSkillSteps } from "./FileProgramStep"
 import {
   memo,
   useCallback,
@@ -97,6 +98,8 @@ const issues: Partial<Record<ToolCallStatus, string>> = {
 }
 const summaryCategory = { 查阅: "explore", 执行: "run", 修改: "change" } as const
 const verbs: Record<string, [string, string]> = {
+  read_attachment_text: ["正在查阅", "已查阅"],
+  view_attachment_image: ["正在查看", "已查看"],
   read_file: ["正在读取", "已读取"],
   ls: ["正在搜索", "已搜索"],
   grep: ["正在搜索", "已搜索"],
@@ -147,6 +150,15 @@ function reasoningText(message: Message | undefined, props: GroupProps): string 
 
 function compactToolActionText(name: string, arg: (key: string) => string): string {
   switch (name) {
+    case "view_attachment_image": return "附件图片"
+    case "read_attachment_text":
+      switch (arg("op")) {
+        case "structure": return "附件结构"
+        case "table": return "表格数据"
+        case "search": return "附件中的匹配内容"
+        case "tail": return "附件末尾"
+        default: return "附件正文"
+      }
     case "read_file": case "write_file": case "edit_file":
       if (arg("path") || arg("file_path")) return ""
       break
@@ -1721,11 +1733,17 @@ function CompactToolGroupView(props: GroupProps) {
   const current = group.running && !open && items.length > 1 ? (latestActive ?? items.at(-1)) : undefined
   const pendingCounts = useRequestedEditCounts(current, props)
   const context: GroupContext = { ...props, editPaths, isEditSourceCurrent, onResolvedEditPath }
+  const skillSteps = group.items.map(item => {
+    const call = props.messages[item.messageIndex]?.tool_calls?.[item.slot]
+    return call && (call.name === "read_attachment_text" || call.name === "view_attachment_image")
+      ? <FileSkillSteps key={item.key} result={toolResults?.get(item.key)?.content} /> : null
+  })
   if (group.items.length === 1) {
     const item = group.items[0]
     const detailOpen = open || details.has(item.key)
     return (
       <div className="compact-tools" data-compact-group={group.key}>
+        {skillSteps}
         <CompactItemRow standalone item={item} context={context} open={detailOpen} onToggle={() => {
           const next = nextDetails(item.key, detailOpen)
           if (onExpandedChange) onExpandedChange(false, next)
@@ -1759,6 +1777,7 @@ function CompactToolGroupView(props: GroupProps) {
     ? "已修改" : summary
   return (
     <div className="compact-tools" data-compact-group={group.key}>
+        {skillSteps}
       <div className="compact-line compact-summary">
         <button
           ref={summaryTrigger}

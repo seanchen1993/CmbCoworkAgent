@@ -58,6 +58,8 @@ export interface McpCapabilityService {
   catalogRevision?(): number
   trackThread?(key: string, threadId: string, busy: (id: string) => boolean): void
   hasDeferredProviders?(): boolean
+  /** Names only, for binding restricted attachment workers while the catalog loads. */
+  pendingWorkerProviders?(): McpDeferredProvider[] | undefined
   deferredProviders?(): McpDeferredProvider[]
   discoverProvider?(providerKey: string, signal?: AbortSignal): Promise<void>
   listTools(): Promise<McpCapabilityTool[]>

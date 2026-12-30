@@ -14,6 +14,11 @@ export function fairTextEnabled(entry: AttachmentWriteEntry): boolean {
   return attachmentV2WriteEnabled(entry) && globalThis.window?.api?.disabledAttachmentD41 === false
 }
 
+export function botOnDemandEnabled(entry: "bot-private" | "bot-group" | "bot-new") {
+  return !!(fairTextEnabled(entry) && globalThis.window?.api?.attachmentOnDemand &&
+    window.api.file?.attachmentQa)
+}
+
 /** A shared Bot preview is not a frozen V1 message body. */
 export function botPreviewFallbackError(files: readonly FileAttachment[]): string | undefined {
   if (files.some(file => file.fairText && file.botInputId))

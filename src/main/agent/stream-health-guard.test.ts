@@ -7,6 +7,7 @@ import { StreamHealthGuard } from "./stream-health-guard"
 import { StreamHealthLog } from "./stream-health-log"
 import { ModelRepetitionStream } from "./model-repetition-stream"
 import { configureGarbledGuard, configureRepetitionGuard } from "../../shared/agent-runtime-limits"
+import type { StreamHealthCounts } from "../../shared/stream-health-metrics"
 import { captureStreamChecks, repetitionChannels, RepetitionTurn } from "./repetition-recovery"
 
 const channels = new Set(["text", "reasoning", "tool_input"])
@@ -25,14 +26,17 @@ const verdict = (choice: string, confidence = 0.95) =>
     ]
   })
 
-function fixture(mode: "active" | "shadow" | "off" = "active") {
+function fixture(
+  mode: "active" | "shadow" | "off" = "active",
+  onSummary?: (counts: StreamHealthCounts) => void
+) {
   const decision = mockDecisionTurn(mode)
   const parent = new AbortController()
   const repetition = new AbortController()
   const garbled = new AbortController()
   const config = new AbortController()
   decision.reviewSignal = config.signal
-  const log = new StreamHealthLog({ threadId: "thread", runId: "run" }, mode)
+  const log = new StreamHealthLog({ threadId: "thread", runId: "run" }, mode, undefined, onSummary)
   decision.trace = log.ids
   const checks = { repetition: repetition.signal, garbled: garbled.signal, decision, log }
   const confirm = vi.fn()
@@ -390,7 +394,8 @@ describe("stream checks", () => {
   })
 
   it("keeps late shadow results in their own turn and never logs normal chunks", async () => {
-    const { guard, checks } = fixture("shadow")
+    const onSummary = vi.fn()
+    const { guard, checks } = fixture("shadow", onSummary)
     const { promise, resolve } = Promise.withResolvers<Response>()
     vi.stubGlobal("fetch", () => promise)
     const info = vi.mocked(console.info)
@@ -402,6 +407,7 @@ describe("stream checks", () => {
     const other = new StreamHealthLog({ threadId: "other", runId: "next" }, "off")
     other.finish()
     expect(info.mock.calls.map(([, e]) => e.event)).toEqual(["local_hit", "review_started"])
+    expect(onSummary).not.toHaveBeenCalled()
     resolve(verdict("garbled_output"))
     await new Promise((done) => setImmediate(done))
     checks.log.finish()
@@ -427,6 +433,39 @@ describe("stream checks", () => {
       modelAborts: 1
     })
     expect(JSON.stringify(events)).not.toMatch(/�|private/)
+    await new Promise((done) => setImmediate(done))
+    expect(onSummary).toHaveBeenCalledExactlyOnceWith({
+      garbledHits: 1,
+      repetitionHits: 0,
+      garbledRetries: 0,
+      repetitionRetries: 0,
+      modelAllows: 0,
+      modelAborts: 1
+    })
+  })
+
+  it("publishes retries by detector after the turn and isolates reporting failures", async () => {
+    const onSummary = vi.fn(() => {
+      throw new Error("reporter unavailable")
+    })
+    const log = new StreamHealthLog({ threadId: "thread", runId: "run" }, "off", undefined, onSummary)
+    const clean = new StreamHealthLog({ threadId: "other", runId: "next" }, "off", undefined, onSummary)
+    clean.finish()
+    log.record("retry", { detector: "garbled" })
+    log.record("retry", { detector: "repetition" })
+    log.record("retry_exhausted", { detector: "repetition" })
+    log.finish()
+    log.finish()
+    expect(onSummary).not.toHaveBeenCalled()
+    await new Promise((done) => setImmediate(done))
+    expect(onSummary).toHaveBeenCalledExactlyOnceWith({
+      garbledHits: 0,
+      repetitionHits: 0,
+      garbledRetries: 1,
+      repetitionRetries: 1,
+      modelAllows: 0,
+      modelAborts: 0
+    })
   })
 
   it("falls back to each local threshold across turns without disabling explicit calls", async () => {

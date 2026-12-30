@@ -1,3 +1,4 @@
+import { readableAttachmentName } from "../../../shared/file-attachment"
 import { attachmentDisplayText, attachmentEditText, displayControls } from "../../../shared/user-attachment-display"
 
 /** Only remove ranges recorded by the compiler. A typed paperclip is ordinary text. */
@@ -32,7 +33,11 @@ export function previewSlots(
   let next = 0
   for (const [i, group] of groups.entries()) {
     const index = positions[i] ?? names.indexOf(group, next)
-    if (!Number.isInteger(index) || index < next || names[index] !== group) return unbound
+    // The receipt keeps the source name. A display alias is never a lookup key
+    // for a legacy group that lacks a recorded card position.
+    if (!Number.isInteger(index) || index < next ||
+        (names[index] !== group && (positions[i] === undefined ||
+          names[index] !== readableAttachmentName(group)))) return unbound
     slots.push(index)
     next = index + 1
   }

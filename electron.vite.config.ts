@@ -1,4 +1,5 @@
 import { resolve } from "path"
+import { createHash } from "node:crypto"
 import { createRequire } from "node:module"
 import { readFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, realpathSync, statSync } from "fs"
 import { defineConfig } from "electron-vite"
@@ -103,8 +104,34 @@ function optionalMmjModule() {
 // Preserve their identifiers and expressions when reducing production bundle size.
 const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
 
+function fileRuntimeDefines(command: string) {
+  const devDir: string | undefined = command === "serve"
+    ? requireDependency("./scripts/dev-file-runtime.cjs").startDevRuntime()
+    : undefined
+  const stage = resolve(devDir ?? "resources/file-runtime", "stage")
+  const manifest = resolve(stage, "manifest.json")
+  const available = !!devDir || existsSync(manifest)
+  const key = devDir
+    ? readFileSync(resolve(devDir, "runtime-public.pem"), "utf8")
+    : available ? requireDependency("./scripts/file-runtime.cjs").publicKey() : ""
+  const raw = available ? readFileSync(manifest) : undefined
+  const meta = raw && JSON.parse(raw.toString("utf8"))
+  const pin = meta?.target === "win32-x64"
+    ? requireDependency("./scripts/file-sandbox.cjs").verify(meta)
+    : undefined
+  return {
+    __CMB_FILE_SANDBOX_SHA256__: JSON.stringify(pin ?? ""),
+    __CMB_DEV_RUNTIME_ROOT__: JSON.stringify(devDir ? stage : ""),
+    __CMB_RUNTIME_PUBLIC_KEY__: JSON.stringify(key),
+    __CMB_RUNTIME_SHA256__: JSON.stringify(
+      raw ? createHash("sha256").update(raw).digest("hex") : ""
+    )
+  }
+}
+
 export default defineConfig(({ command }) => ({
   main: {
+    define: fileRuntimeDefines(command),
     esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {

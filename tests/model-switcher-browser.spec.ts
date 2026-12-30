@@ -407,6 +407,131 @@ async function main(): Promise<void> {
     await page.getByText(/128k 上下文窗口由系统管理/).waitFor()
     assert.equal(await page.locator('input[value="128000"]').isDisabled(), true)
     console.log("PASS Maodou models: editable Pro context, locked Ultra context, fixed names")
+
+    const limits = {
+      maxImages: 3,
+      maxImageBytes: 500000,
+      maxRequestBytes: 5000000,
+      estimatedTokensPerImage: 8192
+    }
+    await page.evaluate(
+      (value) =>
+        (window as unknown as FixtureWindow).modelSwitcherFixture.showCustomSettings(value),
+      limits
+    )
+    const capability = page.getByLabel("端点输入能力")
+    await capability.waitFor()
+    assert.equal(await capability.inputValue(), "vision")
+    const documentTools = page.getByLabel("文档工具")
+    assert.equal(await documentTools.count(), 0)
+    assert.equal(await page.getByText("图片输入高级限制（可选）").count(), 0)
+    assert.equal(await page.getByLabel("每次请求最多图片数").count(), 0)
+    const saveCustom = async (count: number) => {
+      await page.getByRole("button", { name: "保存", exact: true }).click()
+      await page.waitForFunction(
+        (expected) =>
+          (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().length ===
+          expected,
+        count
+      )
+      await settle()
+    }
+    await capability.selectOption("text")
+    await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.failNextCustomSave()
+    )
+    await page.getByRole("button", { name: "保存", exact: true }).click()
+    await page.getByText("模拟保存失败", { exact: true }).waitFor()
+    assert.equal(await capability.inputValue(), "text")
+    await saveCustom(1)
+    assert.equal(await page.getByText("模拟保存失败", { exact: true }).count(), 0)
+    await page.getByRole("button", { name: "Legacy" }).click()
+    assert.equal(await capability.inputValue(), "undeclared")
+    await saveCustom(2)
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await capability.inputValue(), "text")
+    await capability.selectOption("vision")
+    await saveCustom(3)
+    await page.getByRole("button", { name: "新增", exact: true }).click()
+    assert.equal(await capability.inputValue(), "text")
+    assert.equal(await capability.locator("option").count(), 2)
+    await capability.selectOption("vision")
+    assert.deepEqual(await capability.locator("option:not([hidden])").allTextContents(), [
+      "仅文字",
+      "文字和图片"
+    ])
+    await page.getByPlaceholder("例如：DeepSeek Chat（生产）").fill("New vision")
+    await page.getByPlaceholder("https://api.example.com/v1").fill("https://example.test/v1")
+    await page.getByPlaceholder("gpt-4o, deepseek-chat, ...").fill("new-vision")
+    await page.locator('input[type="password"]').fill("fixture-key")
+    await saveCustom(4)
+    const writes = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites()
+    )
+    assert.deepEqual(
+      writes.map((item) => item.inputModalities),
+      [["text"], undefined, ["text", "image"], ["text", "image"]]
+    )
+    assert.deepEqual(
+      writes.map((item) => item.imageInputLimits),
+      [limits, undefined, limits, undefined]
+    )
+    assert.ok(writes.every(item => item.documentTools === undefined))
+    console.log("PASS custom model capability changes preserve per-model image limits")
+
+    await page.evaluate(
+      (value) =>
+        (window as unknown as FixtureWindow).modelSwitcherFixture.showCustomSettings(value, true),
+      limits
+    )
+    await documentTools.waitFor()
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await documentTools.inputValue(), "text")
+    await documentTools.selectOption("image")
+    await saveCustom(5)
+    await page.getByRole("button", { name: "Legacy" }).click()
+    assert.equal(await documentTools.inputValue(), "text")
+    assert.equal(await documentTools.locator("option[value=image]").count(), 0)
+    await page.getByRole("button", { name: "Vision" }).click()
+    assert.equal(await documentTools.inputValue(), "image")
+    const urlField = page.getByPlaceholder("https://api.example.com/v1")
+    const originalUrl = await urlField.inputValue()
+    await urlField.fill("https://different.test/v1")
+    await urlField.fill(originalUrl)
+    assert.equal(await documentTools.inputValue(), "text")
+    await saveCustom(6)
+    assert.equal(await documentTools.inputValue(), "text")
+    await documentTools.selectOption("image")
+    await capability.selectOption("text")
+    assert.equal(await documentTools.inputValue(), "text")
+    await saveCustom(7)
+    await page.getByPlaceholder("gpt-4o, deepseek-chat, ...").fill("other-model")
+    assert.equal(await documentTools.inputValue(), "text")
+    await documentTools.selectOption("none")
+    await page.getByPlaceholder("https://api.example.com/v1").fill("https://other.test/v1")
+    assert.equal(await documentTools.inputValue(), "none")
+    await saveCustom(8)
+    await page.getByRole("button", { name: "Legacy" }).click()
+    const address = page.getByPlaceholder("https://api.example.com/v1")
+    await address.fill("http://internal.test/v1")
+    assert.equal(await documentTools.inputValue(), "text")
+    assert.ok(await documentTools.isEnabled())
+    await address.fill("http://internal.test/v1?key=value")
+    assert.ok(await documentTools.isDisabled())
+    await address.fill("https://internal.test/v1")
+    assert.equal(await documentTools.inputValue(), "text")
+    assert.ok(await documentTools.isEnabled())
+    await documentTools.selectOption("none")
+    await address.fill("http://internal.test/v1")
+    await saveCustom(9)
+    await address.fill("https://internal.test/v1")
+    assert.ok(await documentTools.isEnabled())
+    assert.equal(await documentTools.inputValue(), "none")
+    const tools = await page.evaluate(() =>
+      (window as unknown as FixtureWindow).modelSwitcherFixture.readCustomWrites().slice(4)
+    )
+    assert.deepEqual(tools.map(item => item.documentTools), ["image", "text", "text", "none", "none"])
+    console.log("PASS default file programs, explicit opt-out, HTTP/HTTPS eligibility and tool image limits")
   } finally {
     await app.close()
   }

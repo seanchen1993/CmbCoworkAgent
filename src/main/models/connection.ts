@@ -43,6 +43,19 @@ function internalModelOrigin(input: RequestInfo | URL): string | undefined {
   }
 }
 
+/** Identity actually used on the wire. External custom connections omit it. */
+export function attachmentConnectionIdentity(
+  config: Pick<ModelConnectionConfig, "baseUrl" | "transport">,
+  headers?: Headers
+): string | undefined {
+  const key = config.transport === "idle-gateway" ? "x-spaid"
+    : internalModelOrigin(config.baseUrl) ? "x-user-id" : undefined
+  if (!key) return undefined
+  if (headers) return headers.get(key) ?? ""
+  const sapId = getUserInfo()?.sapId
+  return isValidSapId(sapId) ? sapId.trim() : ""
+}
+
 /** Return a local bad request before dispatching to the gateway. */
 export function getIdleModelServiceHoursRejection(
   config: IdleModelServiceHoursConfig

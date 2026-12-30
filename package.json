@@ -1,6 +1,6 @@
 {
   "name": "cmbdevclaw",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "CMBDevClaw description",
   "author": {
     "name": "CMBDevClaw",
@@ -96,19 +96,18 @@
     "dev:mock-task-cards": "node -e \"const { spawnSync } = require('child_process'); process.env.CMB_TASK_CARDS_MOCK = '1'; const result = spawnSync('electron-vite', ['dev'], { stdio: 'inherit', shell: true, env: process.env }); process.exit(result.status ?? 1)\"",
     "build:design-canvas": "npm --prefix apps/design-canvas run build",
     "build": "npm run test:dashboard-es && npm run build:design-canvas && electron-vite build",
-    "clean:win-code-exe": "node -e \"require('fs').rmSync('resources/bin/win32/codex.exe', { force: true })\"",
-    "predist": "npm run clean:win-code-exe",
-    "predist:win": "npm run clean:win-code-exe",
     "prepare:task-commit-git": "node scripts/prepare-task-commit-git.mjs",
-    "predist:mac": "npm run clean:win-code-exe",
-    "dist": "npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
-    "dist:win": "npm run build && electron-builder --win",
-    "dist:win:local": "node scripts/build-win-local.mjs",
-    "dist:mac": "npm run build && npm run package:mac",
+    "bundle:file-runtime": "node scripts/file-runtime.cjs --bundle",
+    "sign:file-runtime": "node scripts/file-runtime.cjs --sign",
+    "prepare:file-runtime": "node scripts/file-runtime.cjs",
+    "dist": "npm run bundle:file-runtime && npm run build && node scripts/with-macos-deployment-target.mjs electron-builder",
+    "dist:win": "npm run bundle:file-runtime -- win32-x64 && npm run build && electron-builder --win",
+    "dist:win:local": "npm run bundle:file-runtime -- win32-x64 && node scripts/build-win-local.mjs",
+    "dist:mac": "npm run bundle:file-runtime -- darwin-arm64 && npm run build && npm run package:mac",
     "package:mac": "node scripts/with-macos-deployment-target.mjs electron-builder --mac --arm64 --publish=never --config.mac.identity=- --config.mac.notarize=false",
-    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/packaging-config.test.mjs scripts/design-canvas-package.test.mjs",
+    "test:packaging": "node --test scripts/after-pack.test.mjs scripts/macos-compatibility.test.mjs scripts/file-runtime.test.mjs scripts/file-runtime-python.test.mjs scripts/packaging-config.test.mjs scripts/design-canvas-package.test.mjs",
     "test:mac-package": "node scripts/smoke-macos-package.mjs",
-    "dist:linux": "npm run build && electron-builder --linux --x64 --publish=never",
+    "dist:linux": "npm run bundle:file-runtime -- linux-x64 && npm run build && electron-builder --linux --x64 --publish=never",
     "test:design-today:unit": "npm run test:dashboard-es && npx vitest run src/main/services/design src/main/ipc/design-generation.test.ts src/main/ipc/design-canvas.test.ts src/main/ipc/design-canvas-plugin.test.ts src/main/ipc/design-url-import.test.ts src/shared/design-canvas-prototype.test.ts src/shared/design-conversation-intent.test.ts src/renderer/src/components/design/vector-preview-player.test.tsx src/renderer/src/components/design/DesignGoalPanel.test.tsx src/renderer/src/components/customize/MarketPanel/MarketPanel.test.tsx src/renderer/src/lib/design-attachment-context.test.ts src/renderer/src/lib/design-composer-attachments.test.ts src/renderer/src/lib/design-preview-resources.test.ts src/renderer/src/lib/design-session-client.test.ts src/renderer/src/lib/design-slash-picker.test.ts src/renderer/src/lib/vector-preview-runtime.test.ts && npm run test:packaging",
     "test:design-today:e2e": "npm run build && REQUIRE_DESIGN_CANVAS_E2E=1 node scripts/run-design-session-browser.mjs --direct-tsx tests/design-draft-workspace-browser.spec.mts tests/design-attachment-menu-browser.spec.mts tests/design-dark-theme-browser.spec.mts tests/design-background-session-browser.spec.ts tests/design-conversation-e2e.spec.mts tests/design-goal-browser.spec.mts tests/design-market-browser.spec.mts tests/design-system-library-browser.spec.mts && npx tsx tests/design-canvas-browser.spec.mts && npx tsx tests/design-canvas-p012-e2e.spec.mts && npx tsx tests/design-canvas-interactive-preview-e2e.spec.mts && npx tsx tests/design-canvas-interactive-preview-electron.spec.mts && npx tsx tests/design-canvas-session-electron.spec.mts && npx tsx tests/design-canvas-plugin-electron.spec.mts && npx tsx tests/design-canvas-plugin-packaged-e2e.spec.mts && npx tsx tests/design-canvas-pixso-import-electron.spec.mts && npx tsx tests/design-canvas-dom-import-electron.spec.mts && npx tsx tests/design-canvas-agent-electron.spec.mts && npx tsx tests/design-goal-ipc-e2e.spec.ts && npx tsx tests/design-telemetry-dashboard-e2e.spec.ts",
     "test:design-today:perf": "node scripts/run-design-today-performance.mjs",
@@ -123,6 +122,7 @@
   },
   "build": {
     "appId": "com.cmbdevclaw.com",
+    "afterSign": "scripts/after-sign.js",
     "afterPack": "scripts/after-pack.js",
     "productName": "CMBDevClaw",
     "directories": {
@@ -131,8 +131,7 @@
     "files": [
       "out/",
       "!out/design-canvas/**",
-      "node_modules/",
-      "package.json"
+      "node_modules/"
     ],
     "asarUnpack": [
       "out/main/pty-host.js",
@@ -143,7 +142,11 @@
       "node_modules/@img/**"
     ],
     "mac": {
+      "extraResources": [
+        { "from": "resources/bin", "to": "bin", "filter": ["**/*", "!win32/codex.exe", "!win32/codex.exe.*.tmp"] }
+      ],
       "minimumSystemVersion": "12.0",
+      "signIgnore": ["/Contents/Resources/file-runtime/"],
       "artifactName": "${productName}-${version}-macos-${arch}.${ext}",
       "target": [
         {
@@ -161,10 +164,48 @@
       ]
     },
     "win": {
+      "files": [
+        "package.json",
+        "!node_modules/node-pty/prebuilds/!(win32-${arch})/**",
+        "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
+        "!node_modules/**/*.d.{ts,cts,mts}",
+        "!node_modules/cytoscape-fcose/demo/**",
+        "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
+        "!node_modules/node-pty/third_party/conpty/**"
+      ],
+      "extraResources": [
+        { "from": "resources/bin/win32", "to": "bin/win32", "filter": ["**/*", "!codex.exe*"] }
+      ],
       "target": "nsis",
       "icon": "build/icon.ico"
     },
+    "deb": {
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0",
+        "libc6 >= 2.28",
+        "libstdc++6",
+        "zlib1g"
+      ]
+    },
     "linux": {
+      "files": [
+        "package.json",
+        "!node_modules/node-pty/prebuilds/!(linux-${arch})/**",
+        "!node_modules/**/*.{js,cjs,mjs,ts,cts,mts,css}.map",
+        "!node_modules/**/*.d.{ts,cts,mts}",
+        "!node_modules/cytoscape-fcose/demo/**",
+        "!node_modules/node-pty/build/**/*.{iobj,ipdb,tlog,vcxproj,filters,sln,lib,exp}",
+        "!node_modules/node-pty/third_party/conpty/**"
+      ],
+      "extraResources": [{ "from": "resources/bin/linux", "to": "bin/linux" }],
       "icon": "build/icon.png",
       "executableArgs": ["--no-sandbox"],
       "target": [
@@ -187,10 +228,6 @@
         "to": "licenses/Material-Icon-Theme.txt"
       },
       { "from": "resources/licenses/ripgrep", "to": "licenses/ripgrep" },
-      {
-        "from": "resources/bin",
-        "to": "bin"
-      },
       {
         "from": "pets",
         "to": "pets"

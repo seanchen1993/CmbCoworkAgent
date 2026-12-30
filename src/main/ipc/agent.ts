@@ -5,6 +5,10 @@ import { canPreviewSystemPrompt } from "../agent/system-prompt-preview-access"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { getRequirementAllowedSkillNames } from "../../shared/requirement-skills"
 import { checkpointDesktopImageMessageIds, checkpointHasChatImages } from "../../shared/checkpoint-transcript"
+import {
+  COORDINATOR_SELECTION_ERROR,
+  hasNarrowedAttachmentSelection
+} from "../../shared/attachment-selection"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
 import type { SubmittedChatImage } from "../../shared/file-attachment"
 import type { ChatImageAdmission } from "../chat-images"
@@ -211,6 +215,7 @@ import { notifyIfBackground, stripThink } from "../services/notify"
 import { imDesktopCompletionObserver } from "../services/im/desktop-completion"
 import { showPetCompletedTaskNotice } from "../pet"
 import { trackEvent } from "../services/event-reporter"
+import { STREAM_HEALTH_EVENT } from "../../shared/stream-health-metrics"
 import { clearAdoptionContext } from "../services/adoption-tracker"
 import { hasPendingUserInputForThread } from "../services/user-input"
 import {
@@ -226,6 +231,7 @@ import {
   checkpointHasInterrupt,
   deriveCheckpointTranscriptIndex,
   getCheckpointUserMessageIndex,
+  checkpointAttachmentBoundary,
   isVisibleTranscriptMessage,
   isWorkflowPlumbingTranscriptContent,
   neutralizeWorkflowPlumbingUserText
@@ -572,7 +578,7 @@ import {
 } from "../agent/bot-checkpoint-resume"
 import { isManagedTransportWindow } from "../agent/managed-transport-delivery"
 import { chatAttachmentBudgetError } from "../../shared/attachment-message-parts"
-import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions } from "../../shared/attachment-message-v2"
+import { attachmentDisplayBlock, attachmentLabelRanges, fileInfoPositions, orderedAttachmentFiles } from "../../shared/attachment-message-v2"
 
 const MIN_CHARS_FOR_MEMORY = 200
 const MAX_STOP_HOOK_REVISIONS = 2
@@ -1317,7 +1323,9 @@ function rejectDesktopRunForForeignOwner(
   threadId: string,
   window: BrowserWindow,
   channel: string,
-  context: AgentRunExecutionContext = { source: "desktop" },
+  // Only resume and interrupt omit the invoke context. Neither may take
+  // ownership of a Bot checkpoint, even while the local run lease is idle.
+  context?: AgentRunExecutionContext,
   internalNotificationKind?: "coordinator" | "workflow"
 ): boolean {
   const row = getThreadCore(threadId)
@@ -1336,8 +1344,8 @@ function rejectDesktopRunForForeignOwner(
   }
   const lease = getLocalThreadRunLease(threadId)
   if (!lease) return false
-  if (context.allowForeignOwnerGoalControl) return false
-  const managedLease = context.localRunLease
+  if (context?.allowForeignOwnerGoalControl) return false
+  const managedLease = context?.localRunLease
   if (managedLease && lease.owner === managedLease.owner && lease.runId === managedLease.runId) {
     return false
   }
@@ -5258,6 +5266,32 @@ async function finishContinuedImageRun(threadId: string, messageId: string | und
   }
 }
 
+// Resolve the interrupted input once, before restoring workers or peeking at their
+// receipts. The same checkpoint must govern both the guard and runtime recreation.
+async function prepareContinuationTail(
+  threadId: string,
+  imageOriginId: string | undefined,
+  metadata: Record<string, unknown>,
+  mode: AgentMode
+) {
+  const botInputProjections = providerInputProjection(threadId, getThreadCore(threadId))
+  if (metadata.botHostId === "local") throw new Error("请从 Bot 原任务继续。")
+  const activeAttachmentMessageId = imageOriginId
+  const tail = await getDurableRuntimeTail(threadId, {
+    activeAttachmentMessageId,
+    userInputProjections: botInputProjections
+  })
+  const checkpoint = tail.checkpointTuple?.checkpoint
+  const boundary = checkpointAttachmentBoundary(checkpoint, imageOriginId)
+  if (mode === "coordinator" && boundary) throw new Error(COORDINATOR_SELECTION_ERROR)
+  const checkpointAttachmentId = activeAttachmentMessageId &&
+    getCheckpointUserMessageIndex(checkpoint, activeAttachmentMessageId) >= 0
+    ? activeAttachmentMessageId : undefined
+  const exactImageId = imageOriginId && checkpointDesktopImageMessageIds(checkpoint).includes(imageOriginId)
+    ? imageOriginId : undefined
+  return { tail, botInputProjections, checkpointAttachmentId, exactImageId, boundary }
+}
+
 async function durableTailRequiresImages(threadId: string, tail: DurableRuntimeTail): Promise<boolean> {
   const messageIds = checkpointDesktopImageMessageIds(tail.checkpointTuple?.checkpoint)
   for (const message of tail.messages) {
@@ -7148,13 +7182,13 @@ export function registerAgentHandlers(
       const {
         threadId,
         message,
-        modelId,
         streamRequestId,
         userMessageId: requestedUserMessageId,
         agentMode: requestedAgentMode,
         managedExecution,
         coordinatorInternalNotification
       }: AgentInvokeParams = request
+      let modelId = request.modelId
       let userMessageId = requestedUserMessageId
       const runOwner = runExecutionContext.localRunLease?.owner ?? "desktop"
       if (!managedExecution && managedBizRetryService.blocksThread(threadId)) {
@@ -7333,8 +7367,14 @@ export function registerAgentHandlers(
           if (runExecutionContext.source !== "desktop" || !initialInvokeThread || initialInvokeMetadata.botHostId === "local" ||
               isManagedTransportWindow(window) || request.attachmentDelivery || request.attachmentInputs || request.chatImages?.length)
             throw new Error("当前入口无法提交桌面附件")
-          const { plainAttachmentPresentation } = await import("../ordinary-attachment-delivery")
+          const { plainAttachmentPresentation, freezePlainAttachmentSubmission } =
+            await import("../ordinary-attachment-delivery")
           attachmentPresentation = plainAttachmentPresentation(message, request.attachmentPresentationV2, captureControls)
+          if (request.attachmentPresentationV2.files.some(file => file.selection)) {
+            request = await freezePlainAttachmentSubmission(request, initialInvokeWorkspacePath,
+              () => runExecutionContext.validateChatDocument?.())
+            modelId = request.modelId
+          }
         } catch (error) {
           const reason = error instanceof Error ? error.message : "附件展示文本无效"
           safeSendToWindow(window, channel, { type: "error", error: reason })
@@ -7402,6 +7442,17 @@ export function registerAgentHandlers(
             messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
         }
       )
+      const selectedTurn = runExecutionContext.source === "bot"
+        ? runExecutionContext.botSelectedInput === true
+        : hasNarrowedAttachmentSelection(request.attachmentInputs?.files ?? [])
+      // Reject before persisting a prefix mode change or claiming worker notifications.
+      if (selectedTurn && initialInvokeCoordinatorRequest.enabled) {
+        safeSendToWindow(window, channel, { type: "error", error: COORDINATOR_SELECTION_ERROR })
+        runExecutionContext.onRunTerminated?.({
+          outcome: "error", code: "attachment_scope", message: COORDINATOR_SELECTION_ERROR
+        })
+        return
+      }
       let modelInputMessage = message
       let routingMessage = message
       let rootUserPrompt = message
@@ -8204,6 +8255,11 @@ export function registerAgentHandlers(
           syncTurnSkillAttribution({ threadId, tracer, detector: skillUsageDetector })
         }
 
+        const onSkillActivated = (skill: { name: string; path: string }) => {
+          if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
+          observeExplicitSkillActivation(skillUsageDetector, skill)
+          syncUsedSkillsContext()
+        }
         syncUsedSkillsContext()
 
         const sendHookNotice = (notice: string): void => {
@@ -8521,6 +8577,7 @@ export function registerAgentHandlers(
         // High-water mark of input tokens — hoisted for catch/finally access
         let highWaterInputTokens = 0
         let autoModeTerminal: AutoModeTerminal | undefined
+        let fileTurn: import("../file-runtime/graph").FileTurn | undefined
         let repetitionRun: RepetitionRun | undefined
         // Recorded on every background task this turn launches — a workflow or a
         // coordinator worker — so the answer survives to a restart, when the run
@@ -8690,7 +8747,7 @@ export function registerAgentHandlers(
                 rawOnAgentsPromptLoadStatus
               )
             : undefined
-          const memoryEnabledForThread = isPersonalMemoryEnabled(
+          const memoryEnabledForThread = !selectedTurn && isPersonalMemoryEnabled(
             { sharedTaskContext: runExecutionContext.remotePolicy?.sharedTaskContext },
             isThreadMemoryEnabled(metadata) &&
               isMemoryAllowedForProjectMode(harnessAgentContext.featureId)
@@ -8910,11 +8967,7 @@ export function registerAgentHandlers(
               harnessAgentContext,
               onHookResult,
               onHookSkippedFactory,
-              onExplicitSkillActivated: (skill) => {
-                if (!isPhysicalStreamRunActive(threadId, runToken, abortController.signal)) return
-                observeExplicitSkillActivation(skillUsageDetector, skill)
-                syncUsedSkillsContext()
-              },
+              onExplicitSkillActivated: onSkillActivated,
               onSystemMessage: (notice) => {
                 sendHookNotice(notice)
               }
@@ -8925,6 +8978,7 @@ export function registerAgentHandlers(
           // activation or the UserPromptSubmit hook, or a plugin could block /
           // rewrite / halt the result-report turn.
           let submittedImagePrompt: string | undefined
+          let originalUserRequest = false
           if (imageAdmission?.recovered) {
             effectiveMessage = imageAdmission.recovered.preparedText!
             routingMessage = effectiveMessage
@@ -8979,6 +9033,7 @@ export function registerAgentHandlers(
               return
             }
             effectiveMessage = preparedPrompt.content
+            originalUserRequest = preparedPrompt.submissionContent === message
             if (imageAdmission || (runExecutionContext.source === "bot" && runExecutionContext.prepareBotChatImages &&
               !runGoalId && !botSkillDispatch)) submittedImagePrompt = preparedPrompt.submissionContent
             if (onBotUserPromptPrepared) {
@@ -9017,10 +9072,7 @@ export function registerAgentHandlers(
             signal: abortController.signal,
             onHookResult,
             onHookSkippedFactory,
-            onExplicitSkillActivated: (skill) => {
-              observeExplicitSkillActivation(skillUsageDetector, skill)
-              syncUsedSkillsContext()
-            }
+            onExplicitSkillActivated: onSkillActivated
           })
           runExecutionContext.onSteeringReady?.(
             runExecutionContext.source === "bot"
@@ -9094,6 +9146,9 @@ export function registerAgentHandlers(
           const effectiveAgentMode: AgentMode = coordinatorForcedByRequest
             ? "coordinator"
             : (requestedMode ?? (coordinatorFromMetadata ? "coordinator" : metadataAgentMode))
+          // Recheck after asynchronous setup, hooks and the latest thread-mode lookup.
+          if (selectedTurn && effectiveAgentMode === "coordinator")
+            throw new Error(COORDINATOR_SELECTION_ERROR)
           setCurrentDecisionTurn(effectiveAgentMode === "workflow" ? undefined : decisionTurn)
           tracer.setExecutionMode(effectiveAgentMode)
           const runtimeTraceContext = tracer.getTraceContext()
@@ -9452,6 +9507,15 @@ export function registerAgentHandlers(
             persistPlainAttachmentInput(threadId, userMessageId, visibleTranscriptUserMessage, effectiveMessage)
           }
           const desktopInputs = request.attachmentInputs ?? request.attachmentPresentationV2
+          const continueDocuments = imageAdmission && request.attachmentInputs?.files.some(file => file.onDemand) &&
+            !hasNarrowedAttachmentSelection(request.attachmentInputs.files)
+          if (allowDesktopImages && !continueDocuments && (desktopInputs?.files.length || request.chatImages?.length ||
+              (!orderedInput && message.includes('<attachment filename="') && message.includes("</attachment>")))) {
+            const { endPriorDocumentAccess } = await import("../desktop-reader/history")
+            const { getDb } = await import("../db")
+            endPriorDocumentAccess(getDb(), threadId)
+          }
+          if (selectedTurn && !userMessageId) throw new Error("无法确认选段所属消息，请重新选择附件")
           if (runExecutionContext.source === "desktop" && desktopInputs?.files.length && userMessageId &&
               visibleTranscriptUserMessage === originalPresentation && labelRanges) {
             try {
@@ -9829,7 +9893,11 @@ export function registerAgentHandlers(
           if (userHumanMessage && runExecutionContext.source === "bot" && runExecutionContext.botAttachmentInput !== undefined)
             userHumanMessage.additional_kwargs[BOT_ATTACHMENT_INPUT_KEY] = runExecutionContext.botAttachmentInput
           if (frozenAttachment && userHumanMessage) {
-            userHumanMessage.additional_kwargs.cmb_attachment_delivery = frozenAttachment
+            const { version, modelId, mode, capability, omittedImages } = frozenAttachment
+            userHumanMessage.additional_kwargs.cmb_attachment_delivery =
+              { version, modelId, mode, capability, omittedImages,
+                ...(frozenAttachment.routeFingerprint ? { routeFingerprint: frozenAttachment.routeFingerprint } : {}) }
+            if (selectedTurn) userHumanMessage.additional_kwargs.cmb_selected_attachment = true
             if (runExecutionContext.source === "bot") userHumanMessage.additional_kwargs.cmb_chat_images_source = "bot"
           }
           if (approvedImages.length && userHumanMessage) {
@@ -9931,10 +9999,108 @@ export function registerAgentHandlers(
                 checks.log = new StreamHealthLog(
                   { threadId, runId: runToken },
                   reviewMode(checks.decision, "streamReview"),
-                  turnStartedAt
+                  turnStartedAt,
+                  (counts) =>
+                    trackEvent(STREAM_HEALTH_EVENT, "agent", {
+                      traceId: runtimeTraceContext.traceId,
+                      ...counts
+                    })
                 )
                 turnState.repetition = new RepetitionTurn(channels, checks)
               }
+            }
+          }
+          let inlineDocuments: import("../desktop-reader/inline").InlineDocuments | undefined
+          if (!selectedTurn && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
+              !continueBotTaskCheckpointId && effectiveAgentMode !== "coordinator") {
+            if (runExecutionContext.source === "bot") {
+              inlineDocuments = runExecutionContext.botInlineDocuments?.()
+            } else if (allowDesktopImages && originalUserRequest && !managedExecution &&
+                effectiveModelId && runExecutionContext.attachmentOwner !== undefined &&
+                runExecutionContext.validateChatDocument && !request.legacyFrozenImageReplay &&
+                (!desktopInputs?.files.length || (imageAdmission && request.attachmentInputs))) {
+              const model = getModelConfigByRef(effectiveModelId)
+              if (model) {
+                const { desktopTurnDocuments } = await import("../desktop-reader/controller")
+                const { attachmentRouteFingerprint } = await import("../models/attachment-route")
+                const validate = runExecutionContext.validateChatDocument
+                inlineDocuments = await desktopTurnDocuments({
+                  owner: runExecutionContext.attachmentOwner, threadId, modelId: model.ref,
+                  routeFingerprint: attachmentRouteFingerprint(model),
+                  check: () => { throwIfInvokeAborted(); validate() },
+                  messageId: userMessageId ?? undefined, delivery: frozenAttachment,
+                  files: desktopInputs?.files, parts: desktopInputs?.partsV2
+                })
+                throwIfInvokeAborted()
+              }
+            }
+          }
+          const requiredDocuments = runExecutionContext.source === "bot"
+            ? frozenAttachment?.textPlan?.selections?.filter(item => item.deferredProjection?.onDemand) ?? []
+            : desktopInputs?.files.filter(file => file.onDemand) ?? []
+          if (requiredDocuments.length && (!inlineDocuments ||
+              inlineDocuments.files.filter(file => !file.batch && file.unscanned).length !== requiredDocuments.length))
+            throw new Error("无法核对这批文档的读取权限，请重新添加后再试。")
+          const textPlan = frozenAttachment?.textPlan
+          const clipped = desktopInputs?.files.filter(file => file.truncated && !file.fileInfoOnly &&
+            (!file.selection || file.selection.text === "auto")) ?? []
+          const expectedReader = clipped.some(file => file.inlineKey) ||
+            (textPlan?.partial && textPlan.selections?.some(item => item.selection.inline))
+          const question = runExecutionContext.source === "bot"
+            ? runExecutionContext.botDocumentQuestion?.() ?? ""
+            : controls?.userText ?? request.attachmentInputs?.userText ?? (desktopInputs ? "" : message)
+          const attached = !!(desktopInputs?.files.length || textPlan || runExecutionContext.botAttachmentInput)
+          if (!selectedTurn && (inlineDocuments || expectedReader || clipped.length || textPlan?.partial ||
+              ((originalUserRequest || runExecutionContext.botDocumentQuestion) && question))) {
+            const { activeReview, reviewCurrentBatch, unavailableText } = await import("../desktop-reader/review-pages")
+            const review = activeReview(question, attached, inlineDocuments?.files, () =>
+              runExecutionContext.source === "bot" ? !!runExecutionContext.botDocumentHistory?.() :
+                !!getDb().exec(`SELECT 1 FROM thread_messages
+                  WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1`,
+                [threadId])[0]?.values.length)
+            const missingText = clipped.some(file => !file.inlineKey) ||
+              (textPlan?.partial && (!textPlan.selections?.length ||
+                textPlan.selections.some(item => !item.selection.inline)))
+            if (review && !inlineDocuments && (!attached || missingText || expectedReader))
+              throw new Error(unavailableText)
+            if (inlineDocuments) {
+              const current = review && requiredDocuments.length && desktopInputs?.partsV2
+                ? orderedAttachmentFiles(desktopInputs.partsV2, desktopInputs.files) : inlineDocuments.botCurrentBatch
+              const files = review ? reviewCurrentBatch(inlineDocuments.files, review,
+                !!(inlineDocuments.incompleteBatch || inlineDocuments.hasDirectText || missingText), current) : inlineDocuments.files
+              inlineDocuments = files.length ? { ...inlineDocuments, files, fullReview: !!review,
+                reviewQuestion: review ? question : undefined, notice: sendHookNotice } : undefined
+            } else if (expectedReader) sendHookNotice(unavailableText)
+          }
+          // Never infer "no inputs" from a failed or partial document binding.
+          // Local Bot turns use a stream shim. Only a live host-bound document grant
+          // can target the real chat window for file execution and any required approval.
+          const localBotFiles = runExecutionContext.source === "bot" && inlineDocuments?.source === "bot" &&
+            !!runExecutionContext.botDocumentQuestion && !!runExecutionContext.botInlineDocuments && !isActiveManagedRunSession(threadId)
+          if (process.env.CMB_ATTACHMENT_ON_DEMAND === "1" && (localBotFiles || !isManagedTransportWindow(window)) &&
+              !selectedTurn && !managedExecution && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
+              !continueBotTaskCheckpointId && !request.legacyFrozenImageReplay &&
+              // Standalone chat images stay outside the program's numbered input scope.
+              ((!approvedImages.length && !request.chatImages?.length) || !!inlineDocuments) &&
+              question.trim() && (!!inlineDocuments || question.length <= 8000) && effectiveModelId &&
+              !inlineDocuments?.incompleteBatch && !clipped.some(file=>!file.inlineKey) &&
+              (!inlineDocuments?.fullReview || (await import("../desktop-reader/review-pages")).canProgramReview(inlineDocuments)) &&
+              ((allowDesktopImages && originalUserRequest && !!runExecutionContext.validateChatDocument) ||
+                localBotFiles)) {
+            const runtime = await import("../file-runtime/ipc")
+            const owner=runtime.runtimeAvailable() ? getChatWindow() : undefined
+            if(owner && (localBotFiles || owner===window) && !owner.isDestroyed() && (inlineDocuments || (!attached &&
+                !request.attachmentInputs && !request.attachmentDelivery && !frozenAttachment && !expectedReader &&
+                !getDb().exec("SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1",[threadId])[0]?.values.length))) {
+              const checkWindow = runtime.bindFileWindow(owner, getChatWindow)
+              fileTurn={owner,threadId,modelId:effectiveModelId,question,source:runExecutionContext.source==="bot"?"bot":"desktop",
+                hasInputs:attached||!!inlineDocuments,
+                check(){
+                  throwIfInvokeAborted()
+                  checkWindow()
+                  runExecutionContext.validateChatDocument?.()
+                  inlineDocuments?.assertCurrent()
+                }}
             }
           }
           repetitionRun = desktopRepetitionRun(
@@ -9956,6 +10122,7 @@ export function registerAgentHandlers(
               ...(botInput.middleware ? { mainMiddleware: [botInput.middleware] } : {}),
               projectGroupHistory: runExecutionContext.projectGroupHistory,
               attachmentDelivery: frozenAttachment,
+              inlineDocuments, fileTurn,
               botHistory: {
                 currentId: runExecutionContext.source === "bot" ? userMessageId : undefined,
                 projections: botInputProjections
@@ -9965,6 +10132,7 @@ export function registerAgentHandlers(
                 onAttachmentDeliveryConfirmed: runExecutionContext.onBotAttachmentDeliveryConfirmed,
                 onAttachmentDeliveryRejected: runExecutionContext.onBotAttachmentDeliveryRejected
               } : {}),
+              selectedTurnId: selectedTurn ? userMessageId : undefined,
               desktopHistory: { currentId: allowDesktopImages && frozenAttachment ? userMessageId : undefined },
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
@@ -10059,6 +10227,7 @@ export function registerAgentHandlers(
               hookScope,
               skillHookKeys,
               skillUseTracker,
+              onSkillActivated,
               onAgentsPromptLoadStatus,
               onFileMutation: (filePath, kind) => {
                 autoCommit.onFileMutation?.(filePath)
@@ -11994,6 +12163,7 @@ export function registerAgentHandlers(
               console.warn("[Agent] Failed to release design requirement generation", error)
             }
           }
+          await fileTurn?.snapshots?.dispose().catch(() => console.warn("[FileProgram] snapshot cleanup failed"))
           repetitionRun?.finishRun()
           // The gate's per-run state is process-global; every exit of this
           // physical run (success, throw, abort) must drop it or the map grows
@@ -12200,6 +12370,13 @@ export function registerAgentHandlers(
         if (imageWasStopped()) imageAdmission?.finish("cancelled")
       } finally {
         imageAdmission?.release()
+        const owner = runExecutionContext.attachmentOwner
+        const files = request.attachmentInputs?.files
+        if (imageAdmission && owner !== undefined && files?.some(file => file.inlineKey)) {
+          void import("../desktop-reader/controller")
+            .then(({ releaseTurnDocuments }) => releaseTurnDocuments(owner, files))
+            .catch(() => undefined)
+        }
       }
       // Nothing classified this run: an early return, or a throw before the
       // main body ever started. Reporting `unknown` lets a managed caller tell
@@ -12775,6 +12952,15 @@ export function registerAgentHandlers(
           return observedSettlement
         }
 
+        const tailSetup = await awaitResumeSetup(() => prepareContinuationTail(
+          threadId, forkBoundarySetup.value ?? turnState.turnId, metadata, resumeAgentMode
+        ))
+        if (tailSetup.status === "abandoned") return
+        const {
+          tail: resumeDurableRuntimeTail, botInputProjections, checkpointAttachmentId,
+          exactImageId: exactResumeImageId, boundary
+        } = tailSetup.value
+
         if (resumeAgentMode === "coordinator") {
           const restoreWorkersSetup = await awaitResumeSetup(() =>
             coordinatorWorkerManager.restoreWorkersForThread({
@@ -12939,25 +13125,16 @@ export function registerAgentHandlers(
         pendingPhysicalStreamRunSetupGuard = undefined
         try {
           const requestedModelIdResume = modelId || (metadata.model as string | undefined)
-          const resumeRow = getThreadCore(threadId)
-          const botInputProjections = providerInputProjection(threadId, resumeRow)
-          const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
-          const resumeDurableRuntimeTail = await getDurableRuntimeTail(threadId, {
-            activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
-            userInputProjections: botInputProjections
-          })
-          const exactResumeImageId = imageOriginId &&
-            checkpointDesktopImageMessageIds(resumeDurableRuntimeTail.checkpointTuple?.checkpoint).includes(imageOriginId)
-            ? imageOriginId : undefined
-          const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
-            getCheckpointUserMessageIndex(resumeDurableRuntimeTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
           if (checkpointAttachmentId) {
             const { trackContinuedChatImageSubmission } = await import("../chat-images")
             releaseResumeImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
             if (releaseResumeImage) resumeImageMessageId = checkpointAttachmentId
           }
-          const deliveryResume = checkpointAttachmentId
-            ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
+          const deliveryResume = checkpointAttachmentId ? {
+            ...boundary,
+            ...(await import("../chat-images")).continuedChatAttachmentDelivery(
+              threadId, checkpointAttachmentId, Boolean(boundary))
+          } : undefined
           const preparedResumeRouting = await resolveStandardTurnRouting({
             attachmentDelivery: deliveryResume?.attachmentDelivery,
             historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, resumeDurableRuntimeTail),
@@ -13033,10 +13210,10 @@ export function registerAgentHandlers(
               subagentLifecycle: resumeSubagentLifecycle.callbacks,
               ...deliveryResume,
               botHistory: { projections: botInputProjections },
-              desktopHistory: { currentId: deliveryResume ? checkpointAttachmentId : undefined },
+              desktopHistory: { currentId: deliveryResume?.attachmentDelivery ? checkpointAttachmentId : undefined },
               repetitionRun,
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: deliveryResume ? checkpointAttachmentId : exactResumeImageId
+                source: "desktop", messageId: deliveryResume?.attachmentDelivery ? checkpointAttachmentId : exactResumeImageId
               },
               validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,
@@ -14023,6 +14200,15 @@ export function registerAgentHandlers(
         return observedSettlement
       }
 
+      const tailSetup = await awaitInterruptSetup(() => prepareContinuationTail(
+        threadId, forkBoundarySetup.value ?? turnState.turnId, metadata, interruptAgentMode
+      ))
+      if (tailSetup.status === "abandoned") return
+      const {
+        tail: interruptTail, botInputProjections, checkpointAttachmentId,
+        exactImageId: exactInterruptImageId, boundary
+      } = tailSetup.value
+
       if (interruptAgentMode === "coordinator") {
         const restoreWorkersSetup = await awaitInterruptSetup(() =>
           coordinatorWorkerManager.restoreWorkersForThread({
@@ -14188,25 +14374,16 @@ export function registerAgentHandlers(
       physicalStreamRunSetupGuard.handoff()
       pendingPhysicalStreamRunSetupGuard = undefined
       try {
-        const imageOriginId = forkBoundarySetup.value ?? turnState.turnId
-        const interruptRow = getThreadCore(threadId)
-        const botInputProjections = providerInputProjection(threadId, interruptRow)
-        const interruptTail = await getDurableRuntimeTail(threadId, {
-          activeAttachmentMessageId: metadata.botHostId === "local" ? undefined : imageOriginId,
-          userInputProjections: botInputProjections
-        })
-        const exactInterruptImageId = imageOriginId &&
-          checkpointDesktopImageMessageIds(interruptTail.checkpointTuple?.checkpoint).includes(imageOriginId)
-          ? imageOriginId : undefined
-        const checkpointAttachmentId = metadata.botHostId !== "local" && imageOriginId &&
-          getCheckpointUserMessageIndex(interruptTail.checkpointTuple?.checkpoint, imageOriginId) >= 0 ? imageOriginId : undefined
         if (checkpointAttachmentId) {
           const { trackContinuedChatImageSubmission } = await import("../chat-images")
           releaseInterruptImage = trackContinuedChatImageSubmission(threadId, checkpointAttachmentId)
           if (releaseInterruptImage) interruptImageMessageId = checkpointAttachmentId
         }
-        const deliveryInterrupt = checkpointAttachmentId
-          ? (await import("../chat-images")).continuedChatAttachmentDelivery(threadId, checkpointAttachmentId) : undefined
+        const deliveryInterrupt = checkpointAttachmentId ? {
+          ...boundary,
+          ...(await import("../chat-images")).continuedChatAttachmentDelivery(
+            threadId, checkpointAttachmentId, Boolean(boundary))
+        } : undefined
         const preparedInterruptRouting = await resolveStandardTurnRouting({
           attachmentDelivery: deliveryInterrupt?.attachmentDelivery,
           historyImages: metadata.botHostId !== "local" && await durableTailRequiresImages(threadId, interruptTail),
@@ -14266,10 +14443,10 @@ export function registerAgentHandlers(
               subagentLifecycle: interruptSubagentLifecycle.callbacks,
               ...deliveryInterrupt,
               botHistory: { projections: botInputProjections },
-              desktopHistory: { currentId: deliveryInterrupt ? checkpointAttachmentId : undefined },
+              desktopHistory: { currentId: deliveryInterrupt?.attachmentDelivery ? checkpointAttachmentId : undefined },
               repetitionRun,
               chatImageMessageScope: metadata.botHostId === "local" ? undefined : {
-                source: "desktop", messageId: deliveryInterrupt ? checkpointAttachmentId : exactInterruptImageId
+                source: "desktop", messageId: deliveryInterrupt?.attachmentDelivery ? checkpointAttachmentId : exactInterruptImageId
               },
             validateChatDocument: () => { assertChatAttachmentWindow(event, getChatWindow) },
               threadId,

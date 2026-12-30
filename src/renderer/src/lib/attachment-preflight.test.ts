@@ -1,11 +1,33 @@
 import { askAboutAttachments, useAttachmentConfirmation } from "./attachment-confirmation"
 import { describe, expect, it, vi } from "vitest"
-import { ordinarySubmissionFile, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
+import { reviewBotDocumentDelivery, ordinarySubmissionFile, hasPartialDirectText, attachmentUserText, authorizeAttachmentDelivery, deliveryScope, deliveryReceiptLabel, describeDelivery, describeRecipientDelivery, confirmTextDelivery, presentDraftDelivery,
   inspectAttachmentDelivery, reviewAttachmentChange, sameDeliveryScope } from "./attachment-preflight"
 import { summarizeAttachmentFiles, type AttachmentDeliveryScope } from "../../../shared/attachment-delivery"
 
 const text: AttachmentDeliveryScope = { version: 1, mode: "text", capability: "text", modelId: "m", omittedImages: 20 }
 const recipient = [{ botId: "b", scope: text }]
+
+it("reports final text loss with or without a preview, but not a readable original or user selection", () => {
+  const file = { filename: "long.txt", filePath: "", size: 500, content: "prefix", mimeType: "text/plain", truncated: true }
+  expect(hasPartialDirectText(file)).toBe(true)
+  expect(hasPartialDirectText({ ...file, fairText: true, draftTextToken: "same-preview" })).toBe(true)
+  expect(hasPartialDirectText({ ...file, truncated: false })).toBe(false)
+  expect(hasPartialDirectText({ ...file, inlineKey: "original" })).toBe(false)
+  expect(hasPartialDirectText({ ...file, draftImageOnly: true })).toBe(false)
+  expect(hasPartialDirectText({ ...file, fileInfoOnly: true })).toBe(false)
+  expect(hasPartialDirectText({ ...file, selection: { entry: "ordinary", text: "none", figures: [] } })).toBe(false)
+})
+
+it("freezes the endpoint without altering legacy receipt shapes", async () => {
+  const original = { ...text, routeFingerprint: "a".repeat(64) }
+  const changed = { ...original, routeFingerprint: "b".repeat(64) }
+  expect(deliveryScope(original)).toStrictEqual(original)
+  expect(deliveryScope(text)).toStrictEqual(text)
+  expect(sameDeliveryScope(original, changed)).toBe(false)
+  expect(sameDeliveryScope(text, original)).toBe(false)
+  await expect(presentDraftDelivery([{ botId: "b", scope: original }],
+    [{ botId: "b", scope: changed }], vi.fn())).rejects.toThrow("账号配置已变化")
+})
 
 it("sends detached Bot text beside an ordinary image without carrying the Bot's original", async () => {
   const { validateOrdinaryAttachmentInputs } = await import("../../../shared/ordinary-attachment-delivery")
@@ -40,6 +62,34 @@ it("sends detached Bot text beside an ordinary image without carrying the Bot's 
 })
 
 describe("renderer attachment delivery decisions", () => {
+  it("compares delivery rather than model identities and asks about first-send metadata once", async () => {
+    const file = { filename: "source.txt", position: 1, kind: "document" as const, mode: "text" as const,
+      imageCount: 0, textCoverage: "on-demand" as const, selectionLocation: "按需读取正文" }
+    const recipients = ["one", "two"].map(botId => ({ botId, scope: {
+      ...text, omittedImages: 0, modelId: botId, routeFingerprint: botId.repeat(10)
+    }, fileSummaries: [file] }))
+    await reviewBotDocumentDelivery(recipients, id => id, true)
+    expect(useAttachmentConfirmation.getState().pending).toBeNull()
+    const mixed = recipients.map(member => ({ ...member,
+      fileSummaries: [file, { ...file, filename: "unknown.bin", position: 2, mode: "info" as const }] }))
+    const review = reviewBotDocumentDelivery(mixed, id => id, true)
+    const pending = useAttachmentConfirmation.getState().pending!
+    expect(pending.groups).toHaveLength(2)
+    expect(pending.groups[1][2]).toContain("只发送文件名和大小")
+    pending.answer(false)
+    await expect(review).rejects.toThrow("未发送")
+    expect(useAttachmentConfirmation.getState().pending).toBeNull()
+  })
+
+  it("never copies host-only replay passages into a queued preflight receipt", () => {
+    const textPlan = { digest: "a".repeat(64), chars: 15, partial: true }
+    const result = deliveryScope({ ...text, textPlan: { ...textPlan, selections: [{
+      inputId: "input-" + crypto.randomUUID(),
+      selection: { entry: "bot-private", text: "tail", figures: [] },
+      passage: { text: "HOST_ONLY_TEXT", location: "第 9 行" }
+    }] } })
+    expect(result.textPlan).toEqual(textPlan)
+  })
   it("shows a single non-blocking partial text notice before preview settles", () => {
     const actual = [{ botId: "b", fileSummaries: [{ position: 1, filename: "a.txt",
       kind: "document" as const, mode: "text" as const, imageCount: 0, textCoverage: "partial" as const }], scope: { ...text, omittedImages: 0,
@@ -74,6 +124,16 @@ describe("renderer attachment delivery decisions", () => {
     const second = { ...empty, position: 2, filename: "short.txt", textCoverage: "full" as const }
     expect(describeRecipientDelivery({ ...recipient, fileSummaries: [empty, second] })[0]).toBe("m：仅发送部分正文")
   })
+  it("uses readable recipient labels without changing the signed filename", () => {
+    const filename = "memo\u202etxt.docx"
+    const fileSummaries = summarizeAttachmentFiles([
+      { filename, mimeType: "application/docx", filePath: "", size: 1, truncated: false, content: "a" }
+    ], text)
+    const lines = describeRecipientDelivery({ botId: "b", scope: text, fileSummaries })
+    expect(lines[1]).toContain("附件 1 · memotxt.docx")
+    expect(fileSummaries[0].filename).toBe(filename)
+  })
+
   it("distinguishes partial, full and empty same-name excerpts for a single recipient", () => {
     const doc = { filename: "same.txt", mimeType: "text/plain", filePath: "", size: 90,
       truncated: true, content: "12345678" }
@@ -220,6 +280,20 @@ describe("renderer attachment delivery decisions", () => {
   })
 })
 
+it("warns once when Enter beats the slide preview, without blocking normal image delivery", async () => {
+  const warn = vi.fn()
+  const recipient = (filename: string) => ({
+    botId: "b", scope: { ...text, mode: "images" as const, capability: "vision" as const, omittedImages: 0 },
+    fileSummaries: [{ position: 1, filename, kind: "document" as const, mode: "images" as const, imageCount: 1 }]
+  })
+  const slides = [recipient("slides.PPTX"), { ...recipient("second.ppsm"), botId: "c" }]
+  await presentDraftDelivery(undefined, slides, warn)
+  await presentDraftDelivery(slides, slides, warn)
+  await presentDraftDelivery(undefined, [recipient("letter.docx")], warn)
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("裁剪"))
+  expect(useAttachmentConfirmation.getState().pending).toBeNull()
+})
+
 it("warns about uncropped PowerPoint images only for visual recipients, including @file", () => {
   const file = { position: 1, filename: "Slides.PPTX", kind: "document" as const, imageCount: 1 }
   const describe = (mode: "images" | "text") => describeRecipientDelivery({
@@ -228,4 +302,21 @@ it("warns about uncropped PowerPoint images only for visual recipients, includin
   })[0]
   expect(describe("images")).toContain("裁剪")
   expect(describe("text")).not.toContain("裁剪")
+})
+
+it("suppresses a prefix warning only for the particular readable document and recipient", async () => {
+  const scope = { ...text, omittedImages: 0, routeFingerprint: "a".repeat(64),
+    textPlan: { chars: 2, digest: "b".repeat(64), partial: true } }
+  const file = { filename: "same.txt", content: "ab", filePath: "", mimeType: "text/plain",
+    size: 10, truncated: true, selection: { entry: "bot-private" as const, text: "auto" as const,
+      figures: [], inline: true as const } }
+  const warn = vi.fn()
+  const good = { botId: "one", scope, fileSummaries: summarizeAttachmentFiles([file], scope) }
+  await presentDraftDelivery(undefined, [good], warn)
+  expect(warn).not.toHaveBeenCalled()
+  const mixed = { botId: "two", scope, fileSummaries: summarizeAttachmentFiles([
+    file, { ...file, selection: undefined }], scope) }
+  await presentDraftDelivery(undefined, [good, mixed], warn)
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("附件 2 · same.txt — 仅发送部分正文"))
+  expect(warn.mock.calls[0][0]).not.toContain("附件 1 · same.txt — 仅发送部分正文")
 })

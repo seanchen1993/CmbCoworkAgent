@@ -37,7 +37,7 @@ import { getWindowsSandboxMode, readGlobalWorkspacePathProvenance, writeGlobalWo
 import { workflowRunManager } from "../agent/workflow/run-manager"
 import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
-import { isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
+import { declaredDocumentTools, isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
 import { LocalSandbox } from "../agent/local-sandbox"
 import {
@@ -4824,6 +4824,7 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     source: config.source,
     model: config.model,
     description: config.baseUrl,
+    ...declaredDocumentTools(config.documentTools),
     inputModalities: config.inputModalities ?? ["text"],
     inputModalitiesDeclared: config.inputModalitiesDeclared ?? Boolean(config.inputModalities),
     imageInputLimits: config.imageInputLimits,

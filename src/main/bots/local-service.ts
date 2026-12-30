@@ -1,8 +1,9 @@
 import { deliveredHistoryInputs } from "./provider-input-projection"
 import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
+import { revokeQaHistory } from "../desktop-reader/history"
 import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
-import { getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
+import { getDb, getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
 import { BotError } from "../../shared/bots/contracts"
@@ -27,7 +28,7 @@ import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
 import { notifyAlways, notifyIfBackground } from "../services/notify"
 import { emitAppAttention } from "../app-attention-events"
 import { botImReplyText } from "../services/im/bot-reply-text"
-import { openBoardHandoff } from "./feature-window"
+import { confirmWorkOriginals, openBoardHandoff } from "./feature-window"
 import { WORK_IM_MILESTONES } from "./work-im-sync"
 import { BotBrowserService } from "./browser"
 import { botDirectory } from "./paths"
@@ -376,8 +377,22 @@ export function getLocalBotHost(): LocalBotHost {
         return false
       }
     })
-    const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
-      .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
+    store.setQaCleanup(key => revokeQaHistory(getDb(), key))
+    // A single expiry may release hundreds of drafts. Coalesce a burst and
+    // serialize later sweeps so one deletion cannot race another's file checks.
+    let reclaiming = Promise.resolve()
+    let scheduled = false
+    const reclaimImageInputs = () => {
+      if (!scheduled) {
+        scheduled = true
+        reclaiming = reclaiming.then(() => {
+          scheduled = false
+          return sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
+        }).catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
+      }
+      return reclaiming
+    }
+    store.releaseInactiveBotDrafts()
     void reclaimImageInputs()
     browser = createBotBrowserService(store)
     host = new LocalBotHost(
@@ -390,6 +405,7 @@ export function getLocalBotHost(): LocalBotHost {
           summaries
         ),
         ...botWorkApprovals,
+        confirmWorkOriginals,
         reclaimImageInputs,
         refreshProjectFeatures: async id => {
           await (await import("../harness-board/service")).refreshFollowedHarnessProjects([id])

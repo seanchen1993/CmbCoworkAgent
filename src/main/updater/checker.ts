@@ -11,6 +11,9 @@ import { compareSemver } from "./semver"
 import { DEFAULT_UPDATE_MANIFEST_FILE } from "./channel-config"
 import {
   clearPendingUpdateChain,
+  compatibleRuntime,
+  installedRuntimeIntact,
+  validRuntimePin,
   readLegacyUpdateMarker,
   readPendingUpdateChain,
   type PendingUpdateChain
@@ -19,7 +22,11 @@ import { canCompleteWithAsar, isLegacyIntermediateFullUpdate } from "./update-ma
 
 export { compareSemver }
 
+declare const __CMB_RUNTIME_SHA256__: string
+
 export interface AsarInfo {
+  /** SHA256 of the exact B manifest required by this payload, absent for legacy packages. */
+  fileRuntimeSha256?: string
   /**
    * Actual version contained in this package. When omitted, the channel's
    * target version is used for backward compatibility.
@@ -37,12 +44,14 @@ export interface AsarInfo {
 }
 
 export interface RollbackInfo {
+  fileRuntimeSha256?: string
   version: string
   file: string
   sha256: string
 }
 
 export interface PlatformInfo {
+  asar?: AsarInfo
   full?: AsarInfo
   rollback?: RollbackInfo
 }
@@ -116,6 +125,7 @@ export interface UpdateCheckResult {
   updateType: UpdateType
   releaseNotes: string
   mandatory: boolean
+  fileRuntimeSha256?: string
   downloadFile: string
   downloadSha256: string
   downloadSize: number
@@ -202,6 +212,7 @@ interface ResolvedDownload {
   /** Actual version expected after installing the selected package. */
   version: string
   updateType: UpdateType
+  fileRuntimeSha256?: string
   downloadFile: string
   downloadSha256: string
   downloadSize: number
@@ -224,7 +235,8 @@ function resolveDownload(
   platforms: Record<string, PlatformInfo> | undefined,
   rollback: RollbackInfo | undefined,
   platform: NodeJS.Platform,
-  arch: string
+  arch: string,
+  allowAsar: boolean
 ): ResolvedDownload {
   if (platform === "darwin") {
     const platformKey = `darwin-${arch}`
@@ -261,8 +273,13 @@ function resolveDownload(
       downloadSize: fullInfo.size
     }
   }
-  const updateType = determineUpdateType(currentVersion, targetVersion, topLevelMinVersion)
-  const platformInfo = platforms?.[platform]
+  const installed = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
+  const platformInfo = platforms?.[platform + "-" + arch] ?? platforms?.[platform]
+  asar = platformInfo?.asar ?? asar
+  const updateType =
+    allowAsar && compatibleRuntime(installed || undefined, asar?.fileRuntimeSha256)
+      ? determineUpdateType(currentVersion, targetVersion, topLevelMinVersion)
+      : "full"
 
   let downloadFile: string
   let downloadSha256: string
@@ -289,6 +306,8 @@ function resolveDownload(
     if (!fullInfo) {
       throw new Error(`当前版本需要完整更新，但服务器未提供 ${platform} 的完整更新包`)
     }
+    if (fullInfo.fileRuntimeSha256 !== undefined && !validRuntimePin(fullInfo.fileRuntimeSha256))
+      throw new Error("Invalid full runtime digest")
     downloadFile = fullInfo.file
     downloadSha256 = fullInfo.sha256
     downloadSize = fullInfo.size
@@ -302,7 +321,10 @@ function resolveDownload(
     }
     if (
       compareSemver(packageVersion, targetVersion) < 0 &&
-      determineUpdateType(packageVersion, targetVersion, topLevelMinVersion) !== "asar"
+      (determineUpdateType(packageVersion, targetVersion, topLevelMinVersion) !== "asar" ||
+        !asar ||
+        (!!installed && !fullInfo.fileRuntimeSha256) ||
+        !compatibleRuntime(fullInfo.fileRuntimeSha256, asar.fileRuntimeSha256))
     ) {
       throw new Error(
         `full 包版本 ${packageVersion} 安装后无法通过 asar 升级到目标版本 ${targetVersion}`
@@ -327,6 +349,7 @@ function resolveDownload(
   })
   return {
     version: packageVersion,
+    fileRuntimeSha256: selectedPackage?.fileRuntimeSha256,
     updateType,
     downloadFile,
     downloadSha256,
@@ -372,8 +395,16 @@ export function selectChannelTarget(
   userInfo: UserInfoConfig | null,
   platform: NodeJS.Platform,
   pendingChain: PendingUpdateChain | null = null,
-  arch: string = process.arch
+  arch: string = process.arch,
+  runtimeIntact = true
 ): UpdateCheckResult | null {
+  const installed = typeof __CMB_RUNTIME_SHA256__ === "string" ? __CMB_RUNTIME_SHA256__ : ""
+  const allowAsar =
+    runtimeIntact &&
+    (!pendingChain ||
+      pendingChain.intermediateVersion !== currentVersion ||
+      pendingChain.fileRuntimeSha256 === undefined ||
+      compatibleRuntime(installed, pendingChain.fileRuntimeSha256))
   const decision = evaluateStaging({
     userInfo,
     currentVersion,
@@ -413,7 +444,8 @@ export function selectChannelTarget(
           staging.platforms,
           staging.rollback,
           platform,
-          arch
+          arch,
+          allowAsar
         )
         const grayReason = continuingStagingChain ? "pending-chain" : decision.reason
         updaterLog.log(
@@ -429,6 +461,7 @@ export function selectChannelTarget(
           // Staging is never mandatory — mandatory upgrades must go through the
           // stable channel so they reach everyone, not just the gray cohort.
           mandatory: false,
+          fileRuntimeSha256: resolved.fileRuntimeSha256,
           downloadFile: resolved.downloadFile,
           downloadSha256: resolved.downloadSha256,
           downloadSize: resolved.downloadSize,
@@ -459,7 +492,8 @@ export function selectChannelTarget(
     latest.platforms,
     latest.rollback,
     platform,
-    arch
+    arch,
+    allowAsar
   )
   updaterLog.log(`[Updater] Stable: v${latest.version} grayReason=${decision.reason}`)
   return {
@@ -467,6 +501,7 @@ export function selectChannelTarget(
     targetVersion: latest.version,
     minVersion: latest.minVersion,
     updateType: resolved.updateType,
+    fileRuntimeSha256: resolved.fileRuntimeSha256,
     releaseNotes: latest.releaseNotes,
     mandatory: latest.mandatory,
     downloadFile: resolved.downloadFile,
@@ -541,7 +576,9 @@ export async function checkForUpdate(
     currentVersion,
     safeGetUserInfo(),
     process.platform,
-    resolvePendingChain(latest, currentVersion)
+    resolvePendingChain(latest, currentVersion),
+    process.arch,
+    process.platform === "darwin" || (await installedRuntimeIntact())
   )
   updaterLog.log("[Updater] Check completed:", {
     currentVersion,

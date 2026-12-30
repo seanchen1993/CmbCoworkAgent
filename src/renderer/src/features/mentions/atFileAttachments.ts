@@ -307,7 +307,7 @@ export async function inspectDraftWorkspaceMentions(files: readonly FileAttachme
     const error = attachmentSourceBudgetError([result], existingBytes)
     if (error) throw new Error(error)
     existingBytes += result.size
-    if (!bot && !visual && result.firstAuthorOffset === null) continue
+    if (!bot && !visual && result.firstAuthorOffset === null && !result.deferredDocument) continue
     if (visual && budget === 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
     inspections.push(result)
     remaining -= result.chars
@@ -508,7 +508,6 @@ export async function resolveAtFileAttachments(
           const attachment = parsed
           if (!visualDocument && !attachment.image) throw new Error("@图片读取失败，请重新选择。")
           currentAttachmentChars += attachment.content.length
-          if (attachment.visualNotice) warningMessage = attachment.visualNotice
           currentAttachments.push(attachment)
           sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
           continue

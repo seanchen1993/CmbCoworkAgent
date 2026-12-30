@@ -1,13 +1,21 @@
 import { getDb } from "./db"
+import { captureDeferredRegistration, DesktopQuestions } from "./desktop-reader/controller"
+import { infoOnlyChatFile } from "./chat-document"
+import { BotDraftPreviews } from "./bots/deferred-preview"
+import type { PreviewPixels } from "../shared/attachment-preview"
 import { fileJobReceiptScope, matchFileJobHandoffs, registerPendingDesignAsset, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
 import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } from "./file-job-recovery"
-import { draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
+import { assertImageInputOwner, draftChatImageBytes, discardChatDraftImage, getChatImageSize, stageChatImage } from "./chat-images"
 import { captureOrdinaryImageDraft, stageOrdinaryDocument } from "./workspace-chat-image"
 import { randomUUID } from "node:crypto"
+import { realpath } from "node:fs/promises"
 import { fitDocumentExcerpt } from "./attachment-allocation"
+import { allocateDeferred, type DeliveryBudget } from "./deferred-allocation"
 import { DraftTextCandidates } from "./draft-text-candidates"
 import { pendingDocumentPreviews } from "./sent-document"
 import { DraftDocumentSnapshots } from "./draft-document-snapshots"
+import { draftExcerpts, enabledSelectionEntry, isDeferredDocumentEnabled } from "./draft-excerpts"
+import { searchDraft } from "./draft-search"
 import type { CaptureDraftPreview } from "./file-attachment-parser/protocol"
 import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
 import { validateOrdinaryAttachmentInputs } from "../shared/ordinary-attachment-delivery"
@@ -16,10 +24,15 @@ import { threadIncarnationKey } from "../shared/thread-incarnation"
 import path from "node:path"
 import { dialog, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { FileJobManager, missingFigureBytes, validateFileJobBudget, type ObservedFileJobBudget, type PreparedFileJob } from "./file-job-manager"
-import type { DraftDocumentSnapshot, FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
+import type { DraftDocumentSnapshot, DraftExcerpt, FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../shared/file-jobs"
 import { attachmentImages, isChatImagePath, attachmentFileLimitError, DEFAULT_ATTACHMENT_TOTAL_CHARS,
+  chatDocumentMime,
   MAX_ATTACHMENT_PICKER_FILES, type FileAttachment, type AttachmentFileSelectionResult } from "../shared/file-attachment"
-import { openStableFileHandle, readStableFileHandleBounded, type StableFileHandle } from "./services/stable-file-handle"
+import { fingerprint, rememberOrigin, draftOrigin, canPreviewOriginal, sentOrigin, botOrigin,
+  readPreviewOriginal, originalDraftMatches } from "./preview-origin"
+import { localFilePreview } from "./workspace-file-preview/local-file"
+import { withPreviewRead } from "./attachment-preview"
+import { openStableFileHandle, readStableFileHandleBounded } from "./services/stable-file-handle"
 import { assertChatAttachmentWindow } from "./ipc/chat-attachment-window"
 import { normalizeGitWorkspacePathKey } from "../shared/workspace-path"
 import { assertOriginalContent } from "./services/market-content"
@@ -33,17 +46,25 @@ export { fitDocumentExcerpt } from "./attachment-allocation"
 
 export interface FileJobAdapter {
   receiptOwner: FileJobReceiptOwner
+  deferDocuments?: boolean
+  qaRecipient?(recipient?: string): {
+    name: string
+  }
   seal?(file: FileAttachment): string
   assertCurrent(): void
   assertPreviewInput?(id: string | undefined): void
+  loadBotPreview?(id: string): Promise<Uint8Array>
+  releaseBotDraft?(id: string): Promise<void>
+  botSessionLive?(): boolean
   textBudget?(images: number): number | Promise<number>
-  textPlan?(images: number): Promise<{ chars: number; textOnly: boolean }>
+  textPlan?(images: number): Promise<DeliveryBudget>
   draftImages?(ids: string[]): { count: number; bytes: number; missing?: string[] }
   measureDraftImages?(ids: string[], signal: AbortSignal): Promise<void>
   workspaceSource(filePath: string): Promise<Location>
   recoverUnaccepted?(job: PendingFileJob): Promise<void>
   run(request: { item: FileJobItem; filename: string; bytes: ArrayBuffer; maxLength: number; jobToken: string;
     fairText?: true
+    selectionEntry?: FileJobScope["entry"]
     onPreview?: CaptureDraftPreview
     textLimitWithImages?: (newImages: number) => Promise<number>;
     signal: AbortSignal; assertCurrent(): void }): Promise<FileAttachment>
@@ -121,6 +142,12 @@ function fileAuthorityScope(draft: string, scope: FileJobScope) {
   return draft
 }
 
+function registrationKey(owner: number, scope: FileJobScope) {
+  if (scope?.previewOnly !== undefined || (scope?.fairText !== undefined && scope.fairText !== true))
+    throw new Error("附件注册参数无效")
+  return scopeKey(owner, scope)
+}
+
 function scopeKey(owner: number, scope: FileJobScope) {
   if ((scope?.modelId !== undefined && !validId(scope.modelId)) ||
       [scope?.usedInputTokens, scope?.userTextChars].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0)))
@@ -151,10 +178,12 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
   if (scope.kind === "design" || scope.kind === "design-draft") return captureDesignFileJobAdapter(scope, event, checkWindow)
   const draft = captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, checkWindow)
   const threadId = scope.threadId
+  const deferredCheck = isDeferredDocumentEnabled(scope) ? captureDeferredRegistration(scope, draft) : undefined
   return {
     receiptOwner: { threadId, workspacePath: draft.root, incarnation: draft.identity },
     seal: file => ordinaryDocumentSeal(threadId, draft, file),
-    assertCurrent: draft.assertCurrent,
+    deferDocuments: !!deferredCheck,
+    assertCurrent: deferredCheck ?? draft.assertCurrent,
     async textBudget(images) { return (await this.textPlan!(images)).chars },
     async textPlan(images) {
       const { ordinaryAttachmentTextBudget } = await import("./ordinary-attachment-delivery")
@@ -166,7 +195,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       const { resolveWorkspacePreviewCandidate } = await import("./workspace-file-preview/reader")
       return { path: resolveWorkspacePreviewCandidate(filePath, draft.root, "relative").candidate, root: draft.root }
     },
-    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
+    async run({ item, filename, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview }) {
       const source = item.source
       const filePath = source.kind === "selected" ? source.filePath : source.kind === "workspace" && draft.root
         ? (await import("./workspace-file-preview/reader")).resolveWorkspacePreviewCandidate(source.filePath, draft.root, "relative").candidate : filename
@@ -177,6 +206,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
       } else {
         const { getFileAttachmentParserClient } = await import("./file-attachment-parser/client")
         const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: filename, bytes, chatFile: true, fairText,
+          ...(selectionEntry ? { localExcerpt: true as const } : {}),
           ...(source.kind === "workspace" ? { allowHtmlSource: true as const } : {}) }, maxLength || 1,
           "file-job:" + randomUUID(), true, signal, onPreview)
         assertCurrent()
@@ -188,6 +218,7 @@ function captureAdapter(scope: FileJobScope, event: IpcMainInvokeEvent, checkWin
           ...draft, assertCurrent: () => { assertCurrent(); return draft.assertCurrent() }
         }, maxLength, signal, jobToken)
       }
+      if (deferredCheck && result.image) result.askOnEmpty = true
       const images = attachmentImages(result)
       if (images.length) result.previewImageBytes = images.map(image => getChatImageSize(threadId, image.id) ?? null)
       return result
@@ -226,11 +257,6 @@ function trustedDraftBudget(adapter: FileJobAdapter, budget: FileJobBudget): Obs
   } }
 }
 
-function fingerprint(file: StableFileHandle) {
-  const stat = file.identity
-  return [file.rootIdentity.device, file.rootIdentity.inode, stat.device, stat.inode, stat.size, stat.modifiedNs, stat.changedNs].join(":")
-}
-
 async function snapshot(location: Location) {
   assertOriginalContent(location.path)
   const file = await openStableFileHandle(location.root, location.path)
@@ -244,17 +270,40 @@ async function snapshot(location: Location) {
 
 export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | null) {
   const jobs = new FileJobManager()
+  const questions = new DesktopQuestions(ipc, getWindow, (scope, event, check) => {
+    scopeKey(event.sender.id, scope)
+    watch(event)
+    return captureAdapter(scope, event, check)
+  })
   const candidates = new DraftTextCandidates()
   const documents = new DraftDocumentSnapshots()
-  type Pick = Awaited<ReturnType<typeof snapshot>> & { owner: number; draft: string; assertCurrent(): void; expires: number }
+  const botPreviews = new BotDraftPreviews()
+  type Pick = Awaited<ReturnType<typeof snapshot>> & {
+    owner: number
+    draft: string
+    selectionEntry?: FileJobScope["entry"]
+    deferred: boolean
+    assertCurrent(): void
+    expires: number
+  }
   const picks = new Map<string, Pick>()
   const watched = new Set<number>()
+  const activeViewer = new Map<number, { origin: string; controller: AbortController }>()
+  const cancelViewer = (owner: number, origin?: string) => {
+    const active = activeViewer.get(owner)
+    if (!active || (origin !== undefined && active.origin !== origin)) return
+    activeViewer.delete(owner)
+    active.controller.abort()
+  }
   // Bound reservations while paths are being authorized, before they enter the execution queue.
   let preparing = 0
   const expire = () => {
+    questions.sweep()
     candidates.expire()
     pendingDocumentPreviews.expire()
     documents.expire()
+    botPreviews.expire()
+    draftExcerpts.expire()
     for (const [key, pick] of picks) if (pick.expires <= Date.now()) picks.delete(key)
     void jobs.sweep()
   }
@@ -269,9 +318,13 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     if (!watched.has(owner)) {
       watched.add(owner)
       const clear = () => {
+        cancelViewer(owner)
+        questions.sweep(owner)
         candidates.clearOwner(owner)
         pendingDocumentPreviews.expire(Date.now(), owner)
         documents.expire(Date.now(), owner)
+        botPreviews.expire(Date.now(), owner)
+        draftExcerpts.expire(Date.now(), owner)
         for (const [key, pick] of picks) if (pick.owner === owner) picks.delete(key)
         void jobs.sweep(owner)
       }
@@ -282,13 +335,101 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   }
   const win = (event: IpcMainInvokeEvent) => assertChatAttachmentWindow(event, getWindow)
 
-  ipc.handle("file-jobs:read-document", (event, ticket: FileJobTicket) => {
+  ipc.handle("file-jobs:preview-original", async (event, ticket: FileJobTicket | undefined,
+    scope: FileJobScope | undefined, file: FileAttachment) => {
     win(event)
-    return documents.read(event.sender.id, ticket)
+    watch(event)
+    const owner = event.sender.id
+    if (!file?.attachmentId || file.image || file.fileInfoOnly) return null
+    let origin: string | undefined
+    let authorized: () => boolean
+    if (ticket) {
+      if (ticket.attachmentId !== file.attachmentId) return null
+      origin = draftOrigin(owner, ticket)
+      authorized = () => botPreviews.canPreview(owner, ticket) || questions.canPreview(owner, ticket) ||
+        !!documents.read(owner, ticket)
+    } else {
+      if (!scope || file.deferredDocument) return null
+      scopeKey(owner, scope)
+      const adapter = captureAdapter(scope, event, () => { win(event) })
+      if (scope.kind === "thread") {
+        if (file.botInputId || !file.sourceSeal || file.sourceSeal !== adapter.seal?.(file)) return null
+        origin = sentOrigin(adapter.receiptOwner.threadId, file.attachmentId)
+      } else {
+        if (!file.botInputId || !adapter.assertPreviewInput) return null
+        origin = botOrigin(file.botInputId)
+      }
+      authorized = () => {
+        adapter.assertCurrent()
+        if (scope.kind === "bot") adapter.assertPreviewInput!(file.botInputId)
+        return true
+      }
+    }
+    if (!origin || !authorized() || !originalDraftMatches(origin, file, !ticket)) return null
+    cancelViewer(owner)
+    const controller = new AbortController()
+    const { signal } = controller
+    activeViewer.set(owner, { origin, controller })
+    const live = () => !signal.aborted && !!win(event) && authorized()
+    try {
+      return await withPreviewRead(async () => {
+        if (!live()) return null
+        const bytes = await readPreviewOriginal(origin).catch(() => null)
+        if (!bytes || !live()) return null
+        const preview = await localFilePreview(file.filename, bytes, signal)
+        return !signal.aborted && await canPreviewOriginal(origin) && live() &&
+          originalDraftMatches(origin, file, !ticket) ? preview : null
+      })
+    } catch {
+      return null
+    } finally {
+      if (activeViewer.get(owner)?.controller === controller) activeViewer.delete(owner)
+    }
+  })
+
+  // Closing the panel must also cancel an open still waiting on the filesystem,
+  // before either deferred reader has created its own abort controller.
+  const opening = new Map<string, Promise<boolean>>()
+  ipc.handle("file-jobs:read-document", async (event, ticket: FileJobTicket) => {
+    win(event)
+    const origin = draftOrigin(event.sender.id, ticket)
+    const check = canPreviewOriginal(origin)
+    opening.set(origin, check)
+    try {
+      if (!await check || opening.get(origin) !== check) return null
+    } finally {
+      if (opening.get(origin) === check) opening.delete(origin)
+    }
+    win(event)
+    const bot = botPreviews.find(event.sender.id, ticket)
+    // Each reader performs its own final synchronous ticket/owner check. No async
+    // file operations may follow it: a release or navigation can revoke the ticket.
+    if (bot) return botPreviews.read(bot)
+    return documents.read(event.sender.id, ticket) ?? questions.readDocument(event.sender.id, ticket)
+  })
+  ipc.handle("file-jobs:read-figures", async (event, ticket: FileJobTicket, query: PreviewPixels) => {
+    win(event)
+    if (!await canPreviewOriginal(draftOrigin(event.sender.id, ticket))) return []
+    win(event)
+    const bot = botPreviews.find(event.sender.id, ticket)
+    if (bot) return botPreviews.figures(bot, query)
+    return questions.readFigures(event.sender.id, ticket, query)
+  })
+  ipc.handle("file-jobs:close-preview", (event, ticket: FileJobTicket) => {
+    win(event)
+    opening.delete(draftOrigin(event.sender.id, ticket))
+    cancelViewer(event.sender.id, draftOrigin(event.sender.id, ticket))
+    questions.closePreview(event.sender.id, ticket)
+    botPreviews.close(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:release-document", (event, ticket: FileJobTicket) => {
     win(event)
+    opening.delete(draftOrigin(event.sender.id, ticket))
+    cancelViewer(event.sender.id, draftOrigin(event.sender.id, ticket))
+    questions.release(event.sender.id, ticket)
     documents.release(event.sender.id, ticket)
+    botPreviews.release(event.sender.id, ticket)
+    draftExcerpts.releaseDocument(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:allow-paste", event => { win(event) })
   ipc.handle("file-jobs:allow-clipboard-bytes", (event, ticket: FileJobTicket, size: number) => {
@@ -298,9 +439,12 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   ipc.handle("file-jobs:select", async (event, scope: FileJobScope): Promise<AttachmentFileSelectionResult> => {
     const window = win(event)
     watch(event)
-    const owner = event.sender.id, draft = scopeKey(owner, scope)
+    const owner = event.sender.id, draft = registrationKey(owner, scope)
     const adapter = await captureAdapter(scope, event, () => { win(event) })
-    const selection = await dialog.showOpenDialog(window, { title: "选择附件", properties: ["openFile", "multiSelections"] })
+    const selectionEntry = enabledSelectionEntry(scope)
+    if (scope.entry !== undefined && !selectionEntry) throw new Error("当前入口不支持附件选段")
+    const title = "选择附件"
+    const selection = await dialog.showOpenDialog(window, { title, properties: ["openFile", "multiSelections"] })
     if (selection.canceled) return { canceled: true, files: [] }
     if (selection.filePaths.length > MAX_ATTACHMENT_PICKER_FILES || picks.size + selection.filePaths.length > 512)
       throw new Error("文件选择数量超过上限")
@@ -319,7 +463,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         if (sizeError) throw new Error(sizeError)
         validateFileJobBudget({ count: pending.length + 1, bytes: totalBytes, chars: 0, images: 0 })
         pending.push({ location, size: file.size, filename: path.basename(filePath), identity: fingerprint(file),
-          owner, draft: fileAuthorityScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
+          owner, selectionEntry, deferred: !!adapter.deferDocuments, draft: fileAuthorityScope(draft, scope), assertCurrent: adapter.assertCurrent, expires: Date.now() + 300_000 })
       } finally { await file.close() }
     }
     win(event)
@@ -334,32 +478,99 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
 
   const candidateDraft = (draft: string, adapter: FileJobAdapter) =>
     JSON.stringify([draft, threadIncarnationKey(adapter.receiptOwner.incarnation)])
-  ipc.handle("file-jobs:allocate", async (event, scope: FileJobScope, files: FileAttachment[]) => {
+  const excerptAuthority = (draft: string, scope: FileJobScope, adapter: FileJobAdapter) =>
+    JSON.stringify([candidateDraft(draft, adapter), adapter.receiptOwner.threadId,
+      scope.kind === "bot" ? scope.botId : null])
+  const readExcerpt = (event: IpcMainInvokeEvent, scope: FileJobScope, file: FileAttachment) => {
+    win(event)
+    const owner = event.sender.id, draft = scopeKey(owner, scope)
+    const entry = enabledSelectionEntry(scope)
+    if (!entry || !file?.fairText || file.selectionEntry !== entry) return null
+    const adapter = captureAdapter(scope, event, () => { win(event) })
+    adapter.assertCurrent()
+    if (scope.kind === "thread") {
+      if (!validId(file.draftTextToken) || file.botInputId || !file.sourceSeal ||
+          adapter.seal!(file) !== file.sourceSeal) return null
+    } else if (!validId(file.botInputId) || file.draftTextToken) return null
+    return draftExcerpts.read(file, { owner, entry, authority: excerptAuthority(draft, scope, adapter) })
+  }
+  ipc.handle("file-jobs:read-excerpt", (event, scope: FileJobScope, file: FileAttachment) => {
+    const excerpt = readExcerpt(event, scope, file)
+    if (!excerpt) return null
+    const display = { ...excerpt }
+    delete display.search
+    return display
+  })
+  ipc.handle("file-jobs:search-draft", (event, scope: FileJobScope, file: FileAttachment, request) => {
+    const index = readExcerpt(event, scope, file)?.search
+    return index ? searchDraft(index, request) : null
+  })
+  ipc.handle("file-jobs:allocate", async (event, scope: FileJobScope, files: FileAttachment[], tickets?: FileJobTicket[]) => {
     win(event)
     const owner = event.sender.id, draft = scopeKey(owner, scope)
     if (scope.kind !== "thread") throw new Error("仅普通或项目会话可重排草稿正文")
     watch(event)
     const adapter = captureAdapter(scope, event, () => { win(event) })
     validateOrdinaryAttachmentInputs({ files, userText: "", allowTextOnly: false })
-    const images = files.reduce((sum, file) => sum + attachmentVisualCount(file), 0)
-    const plan = await adapter.textPlan!(images)
+    if (files.some(file => file.selectionEntry && file.selectionEntry !== scope.entry))
+      throw new Error("附件选区不属于当前入口，请重新选择")
+    const direct = files.filter(file => !file.deferredDocument)
+    const deferred = direct.length !== files.length
+    const sendDeferred = deferred && scope.previewOnly !== true
+    if (sendDeferred && !adapter.deferDocuments)
+      throw new Error("附件权限已变更，请重新选择文件。")
+    if (files.some(file => file.onDemand || file.deferredDelivery !== undefined))
+      throw new Error("不能重用已提交的读取授权，请重新添加文件。")
+    const images = files.reduce((sum, file) =>
+      sum + (file.selection?.figures?.length ?? attachmentVisualCount(file)), 0)
+    const plan = direct.length || sendDeferred ? await adapter.textPlan!(images) : { chars: 0, textOnly: true }
     adapter.assertCurrent()
-    const result = candidates.allocate(owner, candidateDraft(draft, adapter), files,
-      plan.chars, adapter.seal!, scope.previewOnly === true, plan.textOnly, pendingDocumentPreviews)
+    const sources = deferred ? questions.validateDeferredDrafts(owner, scope, adapter, files, tickets) : undefined
+    if (deferred && !sendDeferred && !direct.length) return files
+    // Only an explicit direct-only submission opts out. Missing or invalid
+    // tickets on an ordinary tool request must still fail closed.
+    if (scope.directDocumentsOnly === true && tickets !== undefined)
+      throw new Error("直接发送正文时不能同时授权读取原件。")
+    const keys = questions.allocate(owner, scope, adapter, files, tickets) ?? new Map<string, string>()
+    const legacy = (budget: number, preview: boolean) => candidates.allocate(owner,
+      candidateDraft(draft, adapter), direct, budget, adapter.seal!, preview, plan.textOnly,
+      pendingDocumentPreviews, keys, { threadId: scope.threadId, check: assertImageInputOwner })
+    if (sendDeferred && sources) {
+      const result = await allocateDeferred(files, sources, adapter,
+        { ...plan, directDocumentsOnly: scope.directDocumentsOnly === true }, keys, legacy,
+        typeof scope.documentQuery === "string" ? scope.documentQuery.slice(0, 2048) : undefined)
+      questions.bind(keys)
+      return result
+    }
+    const allocated = legacy(plan.chars, scope.previewOnly === true)
+    let index = 0
+    const result = direct.length === files.length ? allocated :
+      files.map(file => file.deferredDocument ? file : allocated[index++])
     validateOrdinaryAttachmentInputs({ files: result, userText: "", allowTextOnly: false })
+    questions.bind(keys)
     return result
   })
   ipc.handle("file-jobs:release-text", (event, tokens: string[]) => {
     win(event)
     if (!Array.isArray(tokens) || tokens.length > MAX_ATTACHMENT_PICKER_FILES ||
         tokens.some(token => !validId(token))) throw new Error("无效的附件草稿版本")
-    for (const token of tokens) candidates.release(event.sender.id, token)
+    questions.discardPending(event.sender.id, tokens)
+    for (const token of tokens) {
+      candidates.release(event.sender.id, token)
+      draftExcerpts.releaseText(event.sender.id, token)
+    }
   })
 
-  ipc.handle("file-jobs:reserve", async (event, scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget) => {
+  ipc.handle("file-jobs:reserve", async (event, scope: FileJobScope, items: FileJobItem[], existing: FileJobBudget, paths?: string[]) => {
     win(event)
     watch(event)
-    const owner = event.sender.id, draft = scopeKey(owner, scope)
+    const owner = event.sender.id, draft = registrationKey(owner, scope)
+    const assertSelectionEntry = () => {
+      if (scope.entry !== undefined && !enabledSelectionEntry(scope))
+        throw new Error("当前入口不支持附件选段，请保留草稿或重新选择。")
+    }
+    // A request for scoped import must never silently take the legacy editable-copy path.
+    assertSelectionEntry()
     if (!Array.isArray(items) || !items.length || items.length > MAX_ATTACHMENT_PICKER_FILES ||
         preparing + items.length > 512) throw new Error("文件作业队列已满")
     const adapter = captureAdapter(scope, event, () => { win(event) })
@@ -367,10 +578,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     const releaseBudget = jobs.prepareReservation(draft, existing)
     preparing += items.length
     try {
-      const check = () => { win(event); adapter.assertCurrent() }
+      const check = () => { win(event); assertSelectionEntry(); adapter.assertCurrent() }
       const tasks: PreparedFileJob[] = []
       const usedPicks = new Set<string>()
-      for (const item of items) {
+      for (const [index, item] of items.entries()) {
         if (!validId(item?.attachmentId) || !Number.isSafeInteger(item.attempt) || item.attempt < 1)
           throw new Error("文件作业标识无效")
         const source = item.source
@@ -378,7 +589,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         if (source?.kind === "selected") {
           const pick = picks.get(source.grant)
           if (!pick || pick.owner !== owner || pick.draft !== fileAuthorityScope(draft, scope) || pick.expires <= Date.now() ||
-              pick.location.path !== source.filePath || usedPicks.has(source.grant))
+              pick.deferred !== !!adapter.deferDocuments || pick.selectionEntry !== scope.entry || pick.location.path !== source.filePath || usedPicks.has(source.grant))
             throw new Error("文件选择已失效，请重新选择")
           pick.assertCurrent()
           usedPicks.add(source.grant)
@@ -398,42 +609,123 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         const sizeError = attachmentFileLimitError(filename, size)
         if (sizeError) throw new Error(sizeError)
         const saved = snap
+        let original = saved
+        const dropped = source.kind === "bytes" && paths?.[index]
+        if (source.kind === "bytes") {
+          const { isProtectedPath } = await import("./services/external-file-read-tokens")
+          if (isProtectedPath("/" + filename)) throw new Error("无法导入受保护的文件")
+          if (dropped && typeof dropped === "string" && path.isAbsolute(dropped)) {
+            const { findProtectedMarketRootAsync } = await import("./services/market-content")
+            const physical = await realpath(dropped).catch(() => undefined)
+            if (isProtectedPath(dropped) || (physical && isProtectedPath(physical)) ||
+                await findProtectedMarketRootAsync(dropped, physical))
+              throw new Error("无法导入受保护的文件")
+          }
+        }
         const fairText = scope.fairText === true && process.env.CMB_ATTACHMENT_D41_DISABLED !== "1"
           && !isChatImagePath(filename) ? true : undefined
+        const selectionEntry = fairText && enabledSelectionEntry(scope)
+        const deferred = selectionEntry && adapter.deferDocuments
         let pending: DraftDocumentSnapshot | undefined
+        let excerpt: DraftExcerpt | undefined
         let published: FileJobTicket | undefined
-        const onPreview: CaptureDraftPreview = ({ content, truncated, figureAnchors, visualNotice }, pdf) => {
+        const onPreview: CaptureDraftPreview = ({ content, truncated, figureAnchors, visualNotice, excerpt: passages }, pdf) => {
           pending = { content, truncated, figureAnchors, visualNotice, pdf }
+          if (selectionEntry) excerpt = passages
         }
-        tasks.push({ item, size, imageOnly: isChatImagePath(filename), textBudget: images => adapter.textBudget?.(images) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS,
+        tasks.push({ item, size, imageOnly: isChatImagePath(filename),
+          textBudget: deferred ? undefined : images => adapter.textBudget?.(images) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS,
           publishPreview(ticket, file) {
-            if (!pending || file.image || file.fileInfoOnly) return
+            // Sign the actual import before the renderer can queue or reorder the draft.
+            if (original && scope.kind === "thread" && !file.image && !file.fileInfoOnly) {
+              file.attachmentId = ticket.attachmentId
+              file.previewOrigin = draftOrigin(owner, ticket)
+              file.sourceSeal = adapter.seal!(file)
+            }
+            if (scope.kind === "thread" || scope.kind === "bot")
+              rememberOrigin(owner, ticket, adapter.receiptOwner.threadId, file, original)
             const input = file.botInputId
             const ids = attachmentImages(file).map(ref => ref.id)
-            documents.remember(owner, ticket, pending, () => {
+            const assertCurrent = () => {
               check()
               adapter.assertPreviewInput?.(input)
               if (ids.length && scope.kind === "thread") draftChatImageBytes(scope.threadId, ids)
-            })
+            }
+            if (scope.kind === "bot" && file.deferredDocument) {
+              if (!input || !selectionEntry || !deferred || !adapter.loadBotPreview)
+                throw new Error("无法核对 Bot 附件权限，请重新添加。")
+              botPreviews.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
+                authority: excerptAuthority(draft, scope, adapter) }, file.filename, input,
+                () => adapter.loadBotPreview!(input), {
+                  assertOwner: check, sessionLive: adapter.botSessionLive,
+                  release: adapter.releaseBotDraft && (() => adapter.releaseBotDraft!(input))
+                })
+              published = ticket
+              return
+            }
+            if (scope.kind === "thread") questions.publish(ticket, file, assertCurrent, file.deferredDocument && selectionEntry
+              ? { draft, entry: selectionEntry, authority: excerptAuthority(draft, scope, adapter) }
+              : undefined)
+            if (file.deferredDocument) published = ticket
+            if (!pending || file.image || file.fileInfoOnly) return
+            documents.remember(owner, ticket, pending, assertCurrent)
+            if (excerpt && selectionEntry) {
+              draftExcerpts.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
+                authority: excerptAuthority(draft, scope, adapter) }, file, excerpt)
+              excerpt = undefined
+            }
             pending = undefined
             published = ticket
           },
           previewText: fairText ? (file, limit) => scope.kind === "bot"
             ? fitDocumentExcerpt(file, limit, "preview")
             : candidates.preview(owner, candidateDraft(draft, adapter),
-              { ...file, attachmentId: item.attachmentId }, limit, adapter.seal!) : undefined,
-          trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope), assertCurrent: check,
+              { ...file, attachmentId: item.attachmentId, ...(selectionEntry ? { selectionEntry } : {}) },
+              limit, adapter.seal!) : undefined,
+          trustedBudget: budget => trustedDraftBudget(adapter, budget), handoffScope: fileAuthorityScope(draft, scope),
+          assertCurrent() {
+            if (scope.kind === "thread" && deferred && published) questions.assertPrepared(published)
+            else check()
+          },
           rollback: file => {
-            if (published) documents.release(owner, published)
+            if (published) {
+              documents.release(owner, published)
+              botPreviews.release(owner, published)
+              draftExcerpts.releaseDocument(owner, published)
+            }
             if (file.draftTextToken) candidates.release(owner, file.draftTextToken)
             return adapter.rollback(file)
           },
           begin: token => beginFileJob({ token, scope, owner: adapter.receiptOwner }),
-          releasePending: token => rollbackPendingFileJob(token, adapter.recoverUnaccepted),
-          recordHandoff: (tickets, durable) => acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable),
+          releasePending: token => {
+            if (scope.kind === "thread") questions.rollback(token)
+            return rollbackPendingFileJob(token, adapter.recoverUnaccepted)
+          },
+          recordHandoff: (tickets, durable) => {
+            acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable)
+            if (scope.kind === "thread") questions.accept(tickets)
+            else botPreviews.accept(tickets)
+          },
           async run(input, maxLength, signal, jobToken, textLimitWithImages) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
             assertCurrent()
+            const prepare = async (raw: Uint8Array): Promise<FileAttachment> => {
+              if (scope.kind === "thread" && deferred) {
+                const ext = path.extname(filename).toLowerCase()
+                const card = { filename, size, content: "", filePath: "", truncated: false,
+                  textSource: { firstAuthorOffset: null } }
+                if (infoOnlyChatFile(raw, ext))
+                  return { ...card, fileInfoOnly: true, mimeType: "application/octet-stream" }
+                if (!questions.retain(owner, scope, adapter, jobToken, filename, raw))
+                  throw new Error("无法在本机保留这份文档，请减少草稿附件后重新选择。")
+                const mimeType = chatDocumentMime(ext)
+                return { ...card, mimeType, deferredDocument: true }
+              }
+              if (scope.kind === "thread" && !isChatImagePath(filename))
+                questions.retain(owner, scope, adapter, jobToken, filename, raw)
+              return adapter.run({ item, filename, bytes: input ?? Uint8Array.from(raw).buffer,
+                maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview })
+            }
             if (saved) {
               if (input !== undefined) throw new Error("所选原件不能替换为外部字节")
               const location = source.kind === "workspace" ? await adapter.workspaceSource(source.filePath) : saved.location
@@ -442,7 +734,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
                 if (fingerprint(opened) !== saved.identity) throw new Error("文件已变更，请重新选择")
                 const raw = await readStableFileHandleBounded(opened, saved.size, signal)
                 assertCurrent()
-                const attachment = await adapter.run({ item, filename, bytes: Uint8Array.from(raw).buffer, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview })
+                const attachment = await prepare(raw)
                 try {
                   await opened.assertPathIdentity()
                   const current = await opened.handle.stat({ bigint: true })
@@ -455,7 +747,27 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               } finally { await opened.close() }
             }
             if (!(input instanceof ArrayBuffer) || input.byteLength !== size) throw new Error("附件大小已变更，请重新选择")
-            return adapter.run({ item, filename, bytes: input, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview })
+            if (dropped && typeof dropped === "string" && path.isAbsolute(dropped) &&
+                path.basename(dropped) === filename && !isChatImagePath(filename)) {
+              // Bind only the exact bytes the user dropped. Failure removes preview,
+              // never converts a path supplied with a bytes job into a read grant.
+              const { isProtectedPath } = await import("./services/external-file-read-tokens")
+              const { findProtectedMarketRoot } = await import("./services/market-content")
+              const location = { root: path.dirname(dropped), path: dropped }
+              const handle = await openStableFileHandle(location.root, location.path).catch(() => null)
+              if (handle) {
+                try {
+                  if (isProtectedPath(handle.filePath) || findProtectedMarketRoot(handle.filePath))
+                    throw new Error("无法导入受保护的文件")
+                  const data = handle.size === size
+                    ? await readStableFileHandleBounded(handle, size, signal).catch(() => null) : null
+                  if (data?.equals(Buffer.from(input)))
+                    original = { location, identity: fingerprint(handle), filename, size }
+                } finally { await handle.close() }
+              }
+              assertCurrent()
+            }
+            return prepare(new Uint8Array(input))
           } })
       }
       await jobs.waitForCancelled(draft, items)
@@ -493,6 +805,11 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   return () => {
     clearInterval(timer)
     clearInterval(retryRollback)
-    for (const owner of watched) pendingDocumentPreviews.expire(Date.now(), owner)
+    questions.dispose()
+    botPreviews.expire(Infinity)
+    for (const owner of watched) {
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      draftExcerpts.expire(Date.now(), owner)
+    }
   }
 }

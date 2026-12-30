@@ -1,8 +1,11 @@
-import type { FileAttachment } from "./file-attachment"
+import { displayedFigureNumber, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "./file-attachment"
 
 /** Only positions issued by the parser can replace text. Never match authored labels by regex. */
 export function draftDocumentParts(
-  file: Pick<FileAttachment, "content" | "figureAnchors">,
+  file: Pick<
+    FileAttachment,
+    "content" | "figureAnchors" | "wordDrawingOrder" | "documentFigureNumbers"
+  >,
   figureCount: number
 ) {
   const parts: (string | number)[] = []
@@ -12,14 +15,16 @@ export function draftDocumentParts(
     if (
       !Number.isSafeInteger(index) ||
       index < 0 ||
-      index >= figureCount ||
+      // A saved body may outlive its image permission. Its validated marker still
+      // belongs to the parser, even when there is no longer an image to load.
+      index >= MAX_CHAT_IMAGE_REFERENCES ||
       placed.has(index) ||
       !Number.isSafeInteger(start) ||
       !Number.isSafeInteger(end) ||
       start < cursor ||
       end <= start ||
       end > file.content.length ||
-      file.content.slice(start, end) !== "【图 " + (index + 1) + "】"
+      file.content.slice(start, end) !== "【图 " + displayedFigureNumber(file, index) + "】"
     )
       continue
     if (start > cursor) parts.push(file.content.slice(cursor, start))
@@ -31,6 +36,19 @@ export function draftDocumentParts(
   const unplaced: number[] = []
   for (let i = 0; i < figureCount; i++) if (!placed.has(i)) unplaced.push(i)
   return { parts, unplaced }
+}
+
+/** Show a neutral marker only at verified parser slots. The textarea maps selections
+ * back to the original UTF-16 offsets, so do not change the length of any slot. */
+export function draftSearchDisplay(file: Parameters<typeof draftDocumentParts>[0]) {
+  if (!file.figureAnchors?.length) return file.content
+  const { parts } = draftDocumentParts(file, MAX_CHAT_IMAGE_REFERENCES)
+  return parts.map(part => {
+    if (typeof part === "string") return part
+    const marker = "【图 " + displayedFigureNumber(file, part) + "】"
+    // Keep padding inside the brackets so selecting through 】 covers the whole slot.
+    return "【图片".padEnd(marker.length - 1, "\u2009") + "】"
+  }).join("")
 }
 
 /** Recover rows from the parser's SheetJS CSV projection. Ambiguous or large tables stay text. */

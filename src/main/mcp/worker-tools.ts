@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { DynamicStructuredTool } from "@langchain/core/tools"
 import { z } from "zod"
+import { waitForAbort } from "../utils/wait-for-abort"
 import { isMcpToolBlocked } from "./aliasing"
 import type { McpCapabilityService } from "./capability-types"
 import { matchesProviderToolId } from "./connector-kind"
@@ -18,7 +19,8 @@ export function createWorkerMcpTools(
   if (canUse("search_tool") && canUse("inspect_tool") && canUse("invoke_deferred_tool")) return []
 
   const tools: DynamicStructuredTool[] = []
-  for (const provider of service.deferredProviders?.() ?? []) {
+  const pending = service.pendingWorkerProviders?.()
+  for (const provider of pending ?? service.deferredProviders?.() ?? []) {
     // A plugin-active server could be called lazily to activate it in a
     // normal turn, but it was never eager in a worker before activation.
     const active = () =>
@@ -78,7 +80,9 @@ export function createWorkerMcpTools(
             }
             // An unrelated config update clears the shared catalog but
             // retains unchanged descriptors. Rebuild before checking identity.
-            if (!service.deferredProviders?.().includes(provider)) await service.listTools()
+            if (pending || !service.deferredProviders?.().includes(provider)) {
+              await waitForAbort(service.listTools(), signal)
+            }
             signal?.throwIfAborted()
             checkAccess()
             await service.discoverProvider!(providerKey, signal)

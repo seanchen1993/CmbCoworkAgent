@@ -27,7 +27,7 @@ it("distinguishes unavailability from undeclared capabilities and re-queries bot
 it("honors explicit pins and only selects an available visual candidate on automatic routing", () => {
   catalog.mockReturnValue([text, vision])
   expect(resolveAttachmentEndpoint("text", true, true).modelId).toBe("custom:text")
-  expect(resolveAttachmentEndpoint("text", false, true)).toEqual({ modelId: "custom:vision", capability: "vision" })
+  expect(resolveAttachmentEndpoint("text", false, true)).toEqual({ modelId: "custom:vision", capability: "vision", routeFingerprint: expect.stringMatching(/^[0-9a-f]{64}$/) })
   expect(() => resolveAttachmentEndpoint("missing", true, true)).toThrow("不可用")
 })
 

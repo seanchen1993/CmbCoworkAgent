@@ -179,7 +179,7 @@ function isDeclined(decision: unknown): boolean {
 
 /** Git dialogs mutate state and saving a draft can outlive its tool invocation. */
 export async function waitForToolApproval<T>(
-  req: ApprovalRequest,
+  req: ApprovalRequest | { operation: "code_exec" },
   decide: () => Promise<T>
 ): Promise<T> {
   const permit = current.getStore()

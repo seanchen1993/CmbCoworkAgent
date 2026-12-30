@@ -156,6 +156,7 @@ export interface Provider {
 
 // Model configuration
 export interface ModelConfig {
+  documentTools?: import("../shared/model-catalog").DocumentTools
   imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
   inputModalitiesDeclared?: boolean
@@ -852,6 +853,7 @@ export interface HeartbeatConfig {
 // Plugin types
 export interface PluginManifest {
   name: string
+  python?: "builtin" | "system"
   version?: string
   description?: string
   useScenario?: string

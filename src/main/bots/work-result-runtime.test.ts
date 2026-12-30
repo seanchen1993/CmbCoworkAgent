@@ -276,7 +276,11 @@ describe("Bot work result runtime", () => {
     expect(f.invoke).not.toHaveBeenCalled()
   })
 
-  it.each(["ready", "reported"])("publishes %s once without treating an unverified report as an error", async kind => {
+  it.each([
+    ["ready", "task-complete", "任务成果可查看"],
+    ["reported", "task-complete", "任务结果已回传"],
+    ["needs_user", "interaction", "任务需要你查看"]
+  ] as const)("publishes %s once with its own desktop reminder", async (kind, attention, title) => {
     const pub = {
       id: "stable-result",
       workId: work.id,
@@ -306,10 +310,9 @@ describe("Bot work result runtime", () => {
     expect(f.write).toHaveBeenCalledTimes(1)
     expect(f.mirror.mock.calls.map(([, event]) => event.type)).toEqual(["turn-messages", "done"])
     expect(f.attention).toHaveBeenCalledTimes(1)
-    expect(f.notify).toHaveBeenCalledTimes(1)
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(`Bot · ${title}`, "Verified")
     expect(f.pet).toHaveBeenCalledTimes(kind === "ready" ? 1 : 0)
-    expect(f.attention).toHaveBeenCalledWith(expect.objectContaining({ kind: "task-complete" }))
-    if (kind === "reported") expect(f.notify).toHaveBeenCalledWith("Bot · 任务结果已回传", "Verified")
+    expect(f.attention).toHaveBeenCalledWith(expect.objectContaining({ kind: attention }))
     expect(f.invoke).not.toHaveBeenCalled()
   })
 

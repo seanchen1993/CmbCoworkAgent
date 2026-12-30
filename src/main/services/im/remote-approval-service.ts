@@ -377,6 +377,7 @@ export class ImRemoteApprovalService {
       warn: dependencies.warn ?? ((message, error) => console.warn(`[IM] ${message}`, error ?? ""))
     }
     this.unsubscribePending = this.dependencies.broker.subscribePending((registration) => {
+      if (registration.desktopOwnerId !== undefined) return
       const delivery = this.handlePending(registration).catch((error) => {
         this.dependencies.warn("Failed to publish remote approval request.", error)
       })

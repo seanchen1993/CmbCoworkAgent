@@ -35,7 +35,13 @@ async function normalizeImage() {
   throw new Error("图片压缩后仍超过发送上限")
 }
 
-void normalizeImage().then(
-  result => parentPort?.postMessage(result),
-  error => parentPort?.postMessage({ error: error instanceof Error ? error.message : "图片解析失败" })
-)
+// Electron can abort the entire process if a worker is terminated while the
+// ESM loader is resolving its entry point. Do not begin a decode before the
+// owner has had a chance to discard a request cancelled during startup.
+parentPort?.once("message", () => {
+  void normalizeImage().then(
+    result => parentPort?.postMessage(result),
+    error => parentPort?.postMessage({ error: error instanceof Error ? error.message : "图片解析失败" })
+  )
+})
+parentPort?.postMessage("ready")

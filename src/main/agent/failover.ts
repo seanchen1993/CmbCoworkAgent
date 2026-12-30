@@ -1,4 +1,5 @@
-import { getModelFetchError, MODEL_STREAM_IDLE_TIMEOUT } from "../models/model-fetch-error"
+import { fileAccessReason } from "../file-runtime/failure"
+import { FileModelError, getModelFetchError, MODEL_STREAM_IDLE_TIMEOUT, type FetchErrorInfo } from "../models/model-fetch-error"
 import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
 import { MODEL_STREAM_IDLE_TIMEOUT_MS } from "../../shared/model-retry-settings"
@@ -551,7 +552,7 @@ function cleanProviderMessage(error: unknown): string | undefined {
  */
 export function extractErrorDetail(
   error: unknown,
-  fetchDetail: { status?: number; requestId?: string; rawBody?: string } | undefined = getModelFetchError(error)
+  fetchDetail: Partial<FetchErrorInfo> | undefined = getModelFetchError(error)
 ): ApiErrorDetail {
   const deployUnitContextLimitError = findErrorWithCode(
     error,
@@ -614,6 +615,12 @@ export function extractErrorDetail(
       providerMessage: localStorageMessage
     }
   }
+  // The SDK wraps fetch failures as "Connection error." without response headers.
+  // Only a locally constructed error can supply a safe replacement reason.
+  const network = findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)
+  if (network instanceof FileModelError) {
+    return { code: "network_error", statusLabel: "模型连接失败", reason: network.message }
+  }
   if (!fetchDetail?.status && isModelStreamIdleTimeout(error) && isResumableStreamFailure(error)) {
     return {
       code: "network_error",
@@ -642,12 +649,16 @@ export function extractErrorDetail(
   // Prefer the fetch-layer raw body (schema-independent), then the SDK's parsed
   // body, then the provider message, then the dictionary label.
   const bodyReason = extractBodyReason(fetchDetail?.rawBody) ?? reasonFromErrorObject(error)
+  const revoked = status === 403 && fileAccessReason(bodyReason ?? providerMessage)
+  if (revoked) return { code, status, statusLabel: "文件任务授权已失效", reason: revoked }
   // Unwrap errorMsg before IM removes embedded JSON. Preserve the original HTTP
   // status and hook classification, and use the rate-limit label only for this gateway code.
   const gateway = status === 485
     ? readLailasFailure(fetchDetail?.rawBody ?? bodyReason ?? providerMessage)
     : undefined
-  const displayInfo = gateway?.rateLimited ? getStatusInfo(429) : info
+  const displayInfo = fetchDetail?.fileRequest && (status === 485 || status === 404)
+    ? { label: "模型请求失败", hint: undefined }
+    : gateway?.rateLimited ? getStatusInfo(429) : info
   const reason =
     gateway?.errorMsg ||
     (gateway?.rateLimited && displayInfo?.label) ||

@@ -59,6 +59,9 @@ jobs:
           src/main/agent/local-sandbox-windows-device.test.ts
           src/main/agent/windows-shell-null-redirect.test.ts
 
+      - name: Check Bot imports without the Electron bundler
+        run: node --import tsx --input-type=module -e "import './src/main/bots/store.ts'"
+
       - name: Run attachment and symlink regressions
         run: >-
           npx vitest run --maxWorkers=2 --hookTimeout=35000
@@ -75,8 +78,16 @@ jobs:
           src/main/pdf-attachment.test.ts
           src/main/pptx-attachment.test.ts
           src/main/file-job-manager.test.ts
+          src/main/file-jobs.test.ts
+          src/renderer/src/lib/attachment-cards.test.ts
+          src/renderer/src/lib/attachment-preflight.test.ts
           tests/browser/composer-workspace-jobs.test.ts
           src/main/document-attachment-images.test.ts
+          src/main/models/document-tools.test.ts
+          src/main/file-runtime/transport.test.ts
+          src/main/file-runtime/windows.test.ts
+          src/main/file-runtime/environment.test.ts
+          src/main/agent/model-retry-settings.test.ts
           src/main/models/attachment-text-budget.test.ts
           src/main/bots/attachment-delivery.test.ts
           src/renderer/src/lib/composer-file-jobs.test.ts
@@ -562,6 +573,35 @@ jobs:
             exit 1
           fi
 
+      - name: Check bundled Linux sandbox packaging and failure handling
+        if: runner.os == 'Linux'
+        run: |
+          node --test scripts/file-runtime.test.mjs
+          # The updater imports electron, but these Node tests never launch it.
+          # Linux npm ci --ignore-scripts leaves electron/path.txt absent.
+          ELECTRON_OVERRIDE_DIST_PATH="$PWD" node node_modules/vitest/vitest.mjs run --maxWorkers=1 src/main/file-runtime/environment.test.ts src/main/file-runtime/graph.test.ts
+
+      - name: Bundle built-in Python and file libraries
+        env:
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ !(github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/codex/')) && secrets.CMB_FILE_RUNTIME_SIGNING_KEY || '' }}
+        run: npm run bundle:file-runtime
+
+      - name: Verify isolated Python and on-demand libraries
+        if: runner.os != 'Linux'
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
+      - name: Verify isolated Python and on-demand libraries (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: |
+          bash scripts/test-linux-file-sandbox.sh resources/file-runtime/stage/file-sandbox \
+            node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
       - name: Build
         run: npm run build
 
@@ -646,12 +686,44 @@ jobs:
           fi
           echo "OK: packaged Linux pty.node matches manylinux artifact and passes glibc check"
 
+      - name: Verify the packaged Linux sandbox and spreadsheet flow
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$PWD/dist/linux-unpacked"
+          sandbox="$app/resources/file-runtime/file-sandbox"
+          test -x "$sandbox/bin/bwrap"
+          test ! -u "$sandbox/bin/bwrap"
+          "$sandbox/bin/bwrap" --version
+          cap=$(ldd "$sandbox/bin/bwrap" | awk '$1 == "libcap.so.2" {print $3}')
+          test "$cap" -ef "$sandbox/lib/libcap.so.2"
+          for file in "$sandbox/bin/bwrap" "$sandbox/lib/"*.so.2; do
+            max=$(objdump -T "$file" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -V | tail -n1)
+            echo "$file $max"
+            test "$(printf '%s\n2.28\n' "${max#GLIBC_}" | sort -V | tail -n1)" = "2.28"
+          done
+          export CHAT_ATTACHMENT_PACKAGED_EXECUTABLE="$app/cmbdevclaw"
+          bash scripts/test-linux-file-sandbox.sh "$sandbox" \
+            xvfb-run -a node tests/support/file-program-flow.mjs --yolo --xlsx --http --twice
+
       - name: Package (Other platforms)
         if: matrix.platform != 'linux'
         run: |
           npx electron-builder --${{ matrix.platform }} --publish=never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify default file programming in the packaged Windows app
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $env:CHAT_ATTACHMENT_PACKAGED_EXECUTABLE = (Resolve-Path 'dist/win-unpacked/CMBDevClaw.exe').Path
+          node tests/support/file-program-flow.mjs --yolo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/support/file-program-flow.mjs --yolo --xlsx --http --twice
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node tests/support/file-program-flow.mjs --yolo --http --fail-report
 
       - name: Upload installer
         uses: actions/upload-artifact@v4
@@ -670,7 +742,26 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CMBDevClaw-win-unpacked-${{ steps.pkg.outputs.version }}
-          path: dist/win-unpacked/
+          # Only the signed runtime needs dotfiles (e.g. the Word template's _rels/.rels).
+          include-hidden-files: true
+          path: |
+            dist/win-unpacked/
+            !dist/win-unpacked/**/.*
+            dist/win-unpacked/resources/file-runtime/
+          if-no-files-found: error
+
+      - name: Download the Windows portable artifact for verification
+        if: matrix.platform == 'win'
+        uses: actions/download-artifact@v4
+        with:
+          name: CMBDevClaw-win-unpacked-${{ steps.pkg.outputs.version }}
+          path: ${{ runner.temp }}/win-portable-check
+
+      - name: Verify the uploaded Windows runtime and app.asar without restoring missing files
+        if: matrix.platform == 'win'
+        env:
+          APP_OUT_DIR: ${{ runner.temp }}/win-portable-check
+        run: node -e "require('./scripts/after-sign.js').checkRuntime({}, false)"
 
       - name: Package Linux unpacked as tar.gz (preserves file permissions)
         if: matrix.platform == 'linux'
@@ -764,6 +855,53 @@ jobs:
         run: node scripts/env-crypt.mjs decrypt-file .env
         env:
           ENV_ENCRYPTION_KEY: ${{ secrets.ENV_ENCRYPTION_KEY }}
+
+      - name: Import macOS identity for native file dependencies
+        if: vars.MACOS_SIGN_AND_NOTARIZE == 'true'
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cert="$RUNNER_TEMP/file-runtime.p12"
+          keychain="$RUNNER_TEMP/file-runtime.keychain-db"
+          password="$(openssl rand -hex 32)"
+          trap 'rm -f "$cert"' EXIT
+          case "$CSC_LINK" in
+            https://*) curl -fsS --proto '=https' "$CSC_LINK" -o "$cert" ;;
+            *) printf '%s' "$CSC_LINK" | base64 -D > "$cert" ;;
+          esac
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$cert" -k "$keychain" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application:/ {print $2;exit}')"
+          [[ "$identity" =~ ^[A-F0-9]{40}$ ]]
+          echo "CMB_FILE_RUNTIME_MAC_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Use ad-hoc signing for development images
+        if: vars.MACOS_SIGN_AND_NOTARIZE != 'true'
+        run: echo 'CMB_FILE_RUNTIME_MAC_IDENTITY=-' >> "$GITHUB_ENV"
+
+      - name: Bundle built-in Python and file libraries
+        env:
+          CMB_FILE_RUNTIME_SIGNING_KEY: ${{ !(github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/codex/')) && secrets.CMB_FILE_RUNTIME_SIGNING_KEY || '' }}
+        run: npm run bundle:file-runtime
+
+      - name: Verify isolated Python and on-demand libraries
+        env:
+          CMB_TEST_FILE_SANDBOX: "1"
+          CMB_FILE_RUNTIME_PUBLIC_KEY: resources/file-runtime/runtime-public.pem
+        run: node node_modules/vitest/vitest.mjs run src/main/file-runtime/runner.test.ts src/main/file-runtime/macos.test.ts --maxWorkers=1
+
+      - name: Remove temporary runtime signing keychain
+        if: always() && vars.MACOS_SIGN_AND_NOTARIZE == 'true'
+        run: |
+          security list-keychains -d user -s "$HOME/Library/Keychains/login.keychain-db"
+          if [ -f "$RUNNER_TEMP/file-runtime.keychain-db" ]; then security delete-keychain "$RUNNER_TEMP/file-runtime.keychain-db"; fi
 
       - name: Build
         run: npm run build

@@ -1,3 +1,4 @@
+import { COORDINATOR_SELECTION_ERROR } from "../../shared/attachment-selection"
 import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { getMcpConnectors } from "../storage"
 import { isBotSkill } from "../../shared/bots/skill-selection"
@@ -15,9 +16,16 @@ import {
   type ChatImageBudgetOptions,
   type ChatImageRequestContext
 } from "./chat-image-middleware"
+import { bindInlineDocuments } from "./inline-documents"
+import { initialMcpCatalog } from "../mcp/startup"
+import { loadAttachmentSkills } from "./attachment-skills"
+import { chapterReceipt } from "./document-chapters"
+import { attachmentRouteFingerprint } from "../models/attachment-route"
+import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
-import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import { FileAccessError } from "../file-runtime/failure"
+import { FileModelError, recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import {
   LAILAS_INPUT_ERROR_RETURN_CODE,
   parseLailasErrorDetail,
@@ -25,6 +33,7 @@ import {
 } from "../models/lailas-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
 import { captureDesktopImageAccess } from "../chat-images"
+import { fileRequestError, fileRequestStage, maskedRequestId, readFileErrorBody } from "../models/file-request-error"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
 import type { DesignHttpObservation } from "../services/design/context-meter"
 import { projectCanvasHistory } from "../services/design/canvas/history-projection"
@@ -90,6 +99,7 @@ import {
   deleteThreadCheckpoint,
   getEnabledSkillsSources,
   getEnabledSkillMiddlewareSources,
+  getSkillsDir,
   getUserInfo,
   getSkillEvolutionThreshold as getStoredSkillEvolutionThreshold,
   getSkillEvolutionTurnThreshold as getStoredSkillEvolutionTurnThreshold,
@@ -582,7 +592,6 @@ import { createSubagentSkillAttribution } from "./turn-attribution"
 import {
   buildOrderedChain,
   getMaodouQuotaStatus,
-  getStatusInfo,
   MODEL_FETCH_RETRIES_EXHAUSTED,
   isRetryableApiError,
   isResumableStreamFailure,
@@ -667,7 +676,7 @@ function describeToolError(error: unknown): string {
   }
 }
 
-import { ensureCodexExe } from "./codex-sandbox-binary"
+import { ensureCodexExe, resolveCodexExe } from "./codex-sandbox-binary"
 
 async function pathExists(filePath: string): Promise<boolean> {
   try {
@@ -797,6 +806,8 @@ const EXCLUSIVE_TOOL_NAMES = new Set([
  */
 const SHARED_TOOL_NAMES = new Set([
   // True read-only
+  "read_attachment_text",
+  "view_attachment_image",
   "read_file",
   "ls",
   "glob",
@@ -1129,14 +1140,26 @@ function createGradedToolConcurrencyMiddleware(
       try {
         if (sequence && botEffects) {
           report?.("admitting")
+          // Delivery orders this run's receipts but shares the workspace with
+          // file tools and other runs. Opaque mutations still require exclusivity.
           return await botEffects.use(sequence, effect =>
-            runAdmittedTool(effect, "write", async () => invoke(), signal)
+            toolCall?.name && botToolPolicy(toolCall.name)?.resource === "workspace"
+              ? runWorkspaceTool(
+                  queueId,
+                  "write",
+                  async () => invoke(),
+                  signal,
+                  false,
+                  report,
+                  effect
+                )
+              : runAdmittedTool(effect, "write", async () => invoke(), signal)
           )
         }
         if (tier === "independent") {
           return await runDetachedToolWork(async () => invoke())
         }
-        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
+        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec", "run_file_program"].includes(
           toolCall?.name ?? ""
         )
         report?.("admitting")
@@ -1571,14 +1594,16 @@ function createCompactionModels(
   customConfig: Parameters<typeof getModelInstance>[0],
   threadId: string,
   retryHooks?: ModelRetryHooks,
-  maxRetryAttempts?: number
+  maxRetryAttempts?: number,
+  validateImageAccess?: (headers: Headers) => void,
+  delivery?: FrozenDeliveryObserver
 ) {
   const contextCompactionModel = getModelInstance(
     customConfig,
     retryHooks,
     maxRetryAttempts,
     "context-compaction",
-    threadId
+    threadId, validateImageAccess, delivery
   )
   const recoveryMaxOutputTokens = Math.min(
     customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
@@ -1589,7 +1614,7 @@ function createCompactionModels(
     retryHooks,
     maxRetryAttempts,
     "context-compaction",
-    threadId
+    threadId, validateImageAccess, delivery
   )
   return { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens }
 }
@@ -1628,6 +1653,58 @@ export async function manualCompactionOptions(
   }
 }
 
+type McpCallContext = { workspacePath: string; threadId?: string; inAppBrowserSignal?: AbortSignal }
+
+function invokeEager(
+  service: McpCapabilityService, tool: McpCapabilityTool,
+  context: McpCallContext, args: Record<string, unknown>
+) {
+  // Let the scoped service run hooks before preparing or resizing the browser.
+  if (shouldPreparePlaywrightInAppBrowser(tool)) {
+    return service.invoke(tool.capabilityId, args, context.inAppBrowserSignal, { requireBrowserTarget: true })
+  }
+  return service.invoke(tool.capabilityId, args)
+}
+
+// A late eager schema cannot be added to an existing agent. For this turn
+// expose it through the existing bridge, retaining scoped aliases and hooks.
+export function lateMcpCatalog(
+  service: McpCapabilityService, blocked: ReadonlySet<string>, context: McpCallContext
+): McpCapabilityService {
+  const visible = (t: McpCapabilityTool) =>
+    !isMcpToolBlocked(t, blocked) && !isMcpToolBlocked(t, agentMcpDenials.getStore())
+  const deferred = (t: McpCapabilityTool) => ({ ...t, visibility: "lazy" as const })
+  const resolve = async (id: string, signal?: AbortSignal) => {
+    signal?.throwIfAborted()
+    if (blocked.has(id) || agentMcpDenials.getStore()?.has(id)) return null
+    const tools = await service.listTools()
+    signal?.throwIfAborted()
+    const maps = buildAliasMaps(tools)
+    let t = maps.capabilityById.get(id) ?? maps.toolIds.get(id) ?? maps.canonicalToolIds.get(id)
+    if (!t && service.deferredProviders?.().some((p) => matchesProviderToolId(p.providerAlias, id))) {
+      t = (await service.getTool(id, signal)) ?? undefined
+    }
+    return t && visible(t) ? t : null
+  }
+  return {
+    hasDeferredProviders: service.hasDeferredProviders?.bind(service),
+    deferredProviders: service.deferredProviders?.bind(service),
+    discoverProvider: service.discoverProvider?.bind(service),
+    listTools: async () => (await service.listTools()).filter(visible).map(deferred),
+    getTool: async (id, signal) => {
+      const t = await resolve(id, signal)
+      return t && deferred(t)
+    },
+    invoke: async (id, args, signal) => {
+      const t = await resolve(id, signal)
+      if (!t) throw Error("MCP tool unavailable")
+      return t.visibility === "eager" ? invokeEager(service,t,context,args) : service.invoke(t.capabilityId,args,signal)
+    },
+    invalidate: reason => service.invalidate(reason),
+    close: () => service.close()
+  }
+}
+
 export function createEagerMcpTools(
   capabilityService: McpCapabilityService,
   tools: McpCapabilityTool[],
@@ -1639,14 +1716,7 @@ export function createEagerMcpTools(
         listTools: capabilityService.listTools.bind(capabilityService),
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
-        invoke: async (_idOrAlias, args) => {
-          if (shouldPreparePlaywrightInAppBrowser(tool)) {
-            return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
-              requireBrowserTarget: true
-            })
-          }
-          return capabilityService.invoke(tool.capabilityId, args)
-        },
+        invoke: async (_idOrAlias, args) => invokeEager(capabilityService, tool, context, args),
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
       },
@@ -2027,6 +2097,7 @@ export function createScopedMcpCapabilityService(
 
   return {
     deferredProviders,
+    pendingWorkerProviders: service.pendingWorkerProviders?.bind(service),
     // An enabled plugin can become active later in the same turn. Reserve the
     // search bridge, without exposing its tools or starting its process.
     hasDeferredProviders: () => Boolean(service.deferredProviders?.().length),
@@ -3071,6 +3142,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onBotDispatchFeedback,
     chatImageMessageScope,
     chatImageBudget,
+    fileProgramMiddleware,
+    inlineDocumentMiddleware,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
@@ -3088,6 +3161,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
     chatImageBudget?: ChatImageBudgetOptions
+    fileProgramMiddleware?: ReturnType<typeof createMiddleware>
+    inlineDocumentMiddleware?: ReturnType<typeof createMiddleware>
     onBotDispatchFeedback?: BotDispatchFeedbackHandler
     onBotWaitBatch?: RuntimeInteractionWaitHooks["onBotWaitBatch"]
     openingReplyReminder?: boolean
@@ -3207,6 +3282,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    selectedTurnId: chatImageBudget?.selectedTurnId,
     ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
       textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
       projectArchiveHistory: (messages: BaseMessage[]) =>
@@ -4030,6 +4106,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
       ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      ...(fileProgramMiddleware ? [fileProgramMiddleware] : []),
+      ...(inlineDocumentMiddleware ? [inlineDocumentMiddleware] : []),
       // Last model wrapper: resends never re-enter the graph, preparation,
       // compaction, approval, or user-input middleware.
       ...(repetition ? [modelRepetition] : [])
@@ -4969,6 +5047,8 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
  * happens when SDK-level timeout aborts the shared signal).
  */
 interface FrozenDeliveryObserver {
+  generation?: { threadId: string; turn: { runs?: number } }
+  projectingImage?: () => boolean
   previouslyConfirmed?: boolean
   mode?: ReturnType<typeof attachmentRequestImageMode>
   attempt?: () => void
@@ -4980,7 +5060,7 @@ export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
   capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits
-    validateImageAccess?: () => void; purpose?: string; delivery?: FrozenDeliveryObserver },
+    validateImageAccess?: (headers: Headers) => void; purpose?: string; delivery?: FrozenDeliveryObserver },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
   let deliveryConfirmed = capture?.delivery?.previouslyConfirmed === true
@@ -4991,10 +5071,15 @@ export function createRetryingFetch(
       throw new Error("先前的附件投递结果待核对，请检查原提交")
     const body = typeof init?.body === "string" ? init.body : undefined
     const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
-      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      try { hooks?.onHttpAttempt?.({
+        body: capture?.delivery ? undefined : body, purpose: capture?.purpose, ...observation
+      }) }
       catch { /* Diagnostic hooks must never interfere with the request. */ }
     }
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
+    const imageRequest = inspectImageRequest(init?.body,
+      capture?.allowImages === true &&
+        (capture.delivery?.mode !== "text" || capture.delivery.projectingImage?.() === true),
+      capture?.imageInputLimits)
     if (imageRequest?.rejection) {
       observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
       return imageRequest.rejection
@@ -5008,9 +5093,9 @@ export function createRetryingFetch(
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
     const retryPolicy = (status?: number) => {
-      // A frozen attachment has its own receipt and retry identity. Never send
-      // it twice while the first delivery is unresolved, even in managed mode.
-      if (delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
+      // Tool follow-ups and summaries can still contain the original attachment.
+      // A first-turn receipt never authorizes automatic retransmission.
+      if (capture?.delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
       if (hooks?.isManagedSession?.()) {
         return {
           managed: true,
@@ -5126,33 +5211,33 @@ export function createRetryingFetch(
     // gateway codes (480/485/…) or non-OpenAI bodies this clone is the only place
     // the real reason survives. Called both for non-retryable statuses and when
     // the retry budget is exhausted.
+    const readFailure = capture?.delivery || imageRequest ? readFileErrorBody : readModelErrorBody
     const prepareErrorResponse = async (
       res: Response,
       capturedBody?: Promise<string | undefined>,
       upstreamImage = Boolean(imageRequest)
     ): Promise<Response> => {
       parentSignal?.throwIfAborted()
-      const rawBody = await (capturedBody ?? readModelErrorBody(res))
+      const rawBody = await (capturedBody ?? (upstreamImage || capture?.delivery ? readFileErrorBody(res) : readModelErrorBody(res)))
       parentSignal?.throwIfAborted()
       const failure = { status: res.status, responseBody: rawBody }
       const overflow = isCmbContextOverflow(failure)
       const limit = overflow ? contextWindowFromError(rawBody) : undefined
       const overflowMessage = "当前任务上下文超过最大限度" + (limit ? ` (maximum context length is ${limit} tokens)` : "")
-      if (upstreamImage || (rawBody && /data:image\//i.test(rawBody))) {
+      if (upstreamImage || capture?.delivery || (rawBody && /data:image\//i.test(rawBody))) {
         // Some gateways echo the bare encoded pixels without a data URL prefix.
         // Keep the recovery signal and numeric limit, never the upstream error text.
         const quotaStatus = getMaodouQuotaStatus(failure, { status: res.status, rawBody })
-        const message = overflow
-          ? overflowMessage
-          : getStatusInfo(quotaStatus)?.label ?? `图片请求失败（HTTP ${res.status}）`
+        const stage = fileRequestStage(body, capture?.purpose)
+        const message = fileRequestError(res.status, rawBody, stage, overflow ? overflowMessage : undefined)
         const code = overflow
           ? "context_length_exceeded"
           : quotaStatus ? `XCDZB${quotaStatus}` : MODEL_IMAGE_REQUEST_FAILED_CODE
         const safeBody = JSON.stringify({ error: { code, message } })
         return captureError(new Response(safeBody, {
-          status: res.status,
+          status: res.status === 304 ? 502 : res.status,
           headers: { "content-type": "application/json" }
-        }), { status: res.status, rawBody: safeBody })
+        }), { status: res.status, rawBody: safeBody, requestId: maskedRequestId(res.headers), fileRequest: true })
       }
       const requestId = res.headers.get("x-request-id") ?? undefined
       const detail = { status: res.status, requestId, rawBody }
@@ -5188,10 +5273,12 @@ export function createRetryingFetch(
       }
       if (retryTimeExpired()) return retryTimeoutResponse()
       try {
-        validateAccess?.()
-      } catch {
+        validateAccess?.(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)))
+      } catch (error) {
         clearRetry()
-        return Response.json({ error: { message: "当前任务的图片读取权限已失效" } }, { status: 403 })
+        const message = error instanceof FileAccessError ? error.message : capture?.delivery
+          ? "附件接收端或读取权限已改变，请重新确认" : "当前任务的图片读取权限已失效"
+        return Response.json({ error: { message } }, { status: 403 })
       }
       // Backoff can cross the closing boundary even on an already created model.
       const rejection = beforeAttempt?.()
@@ -5227,7 +5314,8 @@ export function createRetryingFetch(
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
         // Observe only attempts submitted to fetch, after cancellation checks.
-        const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
+        const sendFetch = capture && !capture.delivery
+          ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         if (pendingRetry) {
           showRetry({ ...pendingRetry, phase: "requesting", delayMs: 0, retryAt: undefined })
         }
@@ -5237,7 +5325,10 @@ export function createRetryingFetch(
           delivery.attempt?.()
           deliveryInFlight = true
         }
-        const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        const res = await sendFetch(input, {
+          ...init, signal: attemptCtrl.signal,
+          ...(capture?.delivery ? { redirect: "manual" as const } : {})
+        })
         observed = true
         observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
 
@@ -5246,15 +5337,12 @@ export function createRetryingFetch(
         // abortable while its gateway error body is inspected.
         const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
           !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
-        if (res.status !== 485 && !bufferedSuccess) cleanup()
+        if (res.status !== 485 && !bufferedSuccess && !(res.status >= 400 && (capture?.delivery || imageRequest))) cleanup()
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
         }
-        if (delivery && res.ok) {
-          delivery.confirmed?.()
-          deliveryConfirmed = true
-        } else if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
+        if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
           delivery.rejected?.(res.status)
         }
 
@@ -5266,9 +5354,14 @@ export function createRetryingFetch(
         // turn ("Received empty response from chat model call.") can be traced
         // back to the exact upstream response that produced it.
         console.log(
-          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
+          `[Runtime] fetch headers in ${Date.now() - attemptStartedAt}ms: status=${res.status}, stream requested=${requestedStream}, content-type=${imageRequest || capture?.delivery ? "omitted" : res.headers.get("content-type") ?? "unknown"}, request-id=${imageRequest || capture?.delivery ? "omitted" : res.headers.get("x-request-id") ?? "unknown"}`
         )
 
+        if (capture?.delivery && res.status >= 300 && res.status < 400) {
+          clearRetry()
+          void res.body?.cancel().catch(() => {})
+          return await prepareErrorResponse(res, Promise.resolve(undefined))
+        }
         if (res.status < 400) {
           let response = res
           // Streaming successes go straight to the SDK. A buffered completion
@@ -5283,6 +5376,12 @@ export function createRetryingFetch(
             response = new Response(bytes, { status: res.status, statusText: res.statusText, headers })
           }
           clearRetry()
+          if (delivery && response.ok) {
+            return observeAttachmentAck(response, () => {
+              delivery.confirmed?.()
+              deliveryConfirmed = true
+            })
+          }
           return response
         }
         const policy = retryPolicy(res.status)
@@ -5291,7 +5390,7 @@ export function createRetryingFetch(
         let capturedBody: Promise<string | undefined> | undefined
         if (retryable || res.status === 485) {
           // Leave context overflow and Maodou quota errors to their existing handlers.
-          capturedBody = readModelErrorBody(res)
+          capturedBody = readFailure(res)
           const rawBody = await capturedBody
           const failure = { status: res.status, responseBody: rawBody }
           retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
@@ -5344,8 +5443,12 @@ export function createRetryingFetch(
         // Distinguish per-attempt timeout from generic network errors for logging;
         // both are retryable.
         const isTimeout = err instanceof Error && err.name === "TimeoutError"
+        const safeFailure = capture?.delivery || imageRequest
+          ? new FileModelError(fileRequestStage(body, capture?.purpose) + " · " +
+            (isTimeout ? "模型请求超时" : "模型连接失败，请检查网络和接口地址"))
+          : undefined
         const rawMsg = err instanceof Error ? err.message : String(err)
-        const reason = isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg
+        const reason = safeFailure?.message ?? (isTimeout ? `timeout after ${MODEL_ATTEMPT_TIMEOUT_MS}ms` : rawMsg)
 
         const policy = retryPolicy()
         if (
@@ -5353,7 +5456,7 @@ export function createRetryingFetch(
           !(await waitBeforeRetry(attempt, policy, reason || "network error"))
         ) {
           clearRetry()
-          throw Object.assign(new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
+          throw Object.assign(safeFailure ?? new Error(rawMsg, { cause: err }), { code: MODEL_FETCH_RETRIES_EXHAUSTED })
         }
       } finally {
         cleanup()
@@ -5526,7 +5629,7 @@ async function runWorkerStopHooksWithRevision({
   return false
 }
 
-type ModelInstancePurpose = "agent" | "context-compaction" | "bot-skill-dispatch"
+type ModelInstancePurpose = "agent" | "context-compaction" | "bot-skill-dispatch" | "attachment-review"
 
 function localCompactionTokenCount(content: unknown): number {
   let text: string
@@ -5582,7 +5685,7 @@ export function getModelInstance(
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
   captureThreadId?: string,
-  validateImageAccess?: () => void,
+  validateImageAccess?: (headers: Headers) => void,
   delivery?: FrozenDeliveryObserver
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
@@ -5608,16 +5711,40 @@ export function getModelInstance(
   // return empty content, so keep thinking exclusive to normal agent calls.
   const enableThinking = purpose === "agent" && thinkingConfigured
   const enableThinkingEffort = enableThinking && customConfig.enableThinkingEffort === true
-  const modelFetch = createRetryingFetch(
-    retryHooks,
-    maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
-      allowImages: delivery?.mode !== "text" && purpose === "agent" &&
-      customConfig.inputModalities?.includes("image") === true },
-    customConfig.transport === "idle-gateway"
-      ? () => getIdleModelServiceHoursRejection(customConfig)
-      : undefined
-  )
+  const connectionFor = (sessionId?: string, guard?: FrozenDeliveryObserver) => {
+    const modelFetch = createRetryingFetch(
+      retryHooks,
+      maxRetryAttempts,
+      { threadId: sessionId, validateImageAccess, purpose, delivery: guard, imageInputLimits: customConfig.imageInputLimits,
+        allowImages: purpose === "agent" &&
+        customConfig.inputModalities?.includes("image") === true },
+      customConfig.transport === "idle-gateway"
+        ? () => getIdleModelServiceHoursRejection(customConfig)
+        : undefined
+    )
+    const cancellableFetch = withModelStreamCancellation(modelFetch)
+    return getModelClientOptions(customConfig, {
+      sessionId,
+      // Upstream request IDs and MIME parameters can echo private attachment data.
+      fetch: guard
+        ? cancellableFetch
+        : withModelResponseDiagnostics(
+            cancellableFetch,
+            { model: resolvedModel, purpose },
+            (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
+          )
+    })
+  }
+  const clientOptions = connectionFor(captureThreadId, delivery)
+  // Offering generation in a text chat does not deliver a file. Switch both
+  // gateway session and retry/diagnostic policy before sending any report.
+  if (delivery?.generation) {
+    const { threadId, turn } = delivery.generation
+    const ordinary = connectionFor(threadId).configuration.fetch!
+    const guarded = clientOptions.configuration.fetch!
+    clientOptions.configuration.fetch = (input, init) =>
+      (turn.runs ? guarded : ordinary)(input, init)
+  }
 
   const baseFields = {
     model: resolvedModel,
@@ -5625,14 +5752,14 @@ export function getModelInstance(
     // Keep the established agent protocol unchanged. Context compaction uses a
     // separate model instance because its invoke() must consume SSE internally.
     ...(purpose === "context-compaction" ? { streaming: true } : {}),
-    ...(purpose === "bot-skill-dispatch" ? { disableStreaming: true } : {}),
+    ...(purpose === "bot-skill-dispatch" || purpose === "attachment-review" ? { disableStreaming: true } : {}),
     maxTokens: maxOutputTokens,
     ...samplingFields(customConfig),
     // The SDK otherwise aborts the entire fetch after ten minutes, including backoff.
     timeout: MODEL_RETRY_SDK_TIMEOUT_MS,
     maxRetries: 0,
     modelKwargs: {
-      parallel_tool_calls: purpose !== "bot-skill-dispatch",
+      parallel_tool_calls: purpose !== "bot-skill-dispatch" && purpose !== "attachment-review",
       ...topKModelKwargs(customConfig.topK),
       chat_template_kwargs: {
         enable_thinking: enableThinking,
@@ -5647,14 +5774,7 @@ export function getModelInstance(
             ...(enableThinking ? { thinking: { type: "enabled" } } : {})
           })
     },
-    ...getModelClientOptions(customConfig, {
-      sessionId: captureThreadId,
-      fetch: withModelResponseDiagnostics(
-        withModelStreamCancellation(modelFetch),
-        { model: resolvedModel, purpose },
-        (diagnostic) => console.log("[Runtime][ModelResponse]", JSON.stringify(diagnostic))
-      )
-    })
+    ...clientOptions
   }
 
   // ChatOpenAI can choose either wire protocol per request and withConfig()
@@ -5737,11 +5857,14 @@ export interface CreateAgentRuntimeOptions {
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
+  fileTurn?: import("../file-runtime/graph").FileTurn
+  inlineDocuments?: import("../desktop-reader/inline").InlineDocuments
   projectGroupHistory?: (messages: BaseMessage[]) => BaseMessage[]
   attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onAttachmentDeliveryAttempt?: () => void
   onAttachmentDeliveryConfirmed?: () => void
   botHistory?: ChatImageBudgetOptions["botHistory"]
+  selectedTurnId?: string
   desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
   attachmentDeliveryPreviouslyConfirmed?: boolean
   onAttachmentDeliveryRejected?: (status: number) => void
@@ -5959,6 +6082,8 @@ export interface CreateAgentRuntimeOptions {
   skillHookKeys?: Set<string>
   /** Run-scoped tracker for skills used this turn. */
   skillUseTracker?: SkillUseTracker
+  /** Attribute runtime skill reads which do not emit a streamed tool call. */
+  onSkillActivated?: (skill: { name: string; path: string }) => void
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   turnChangedFiles?: Set<string>
@@ -6024,6 +6149,10 @@ export interface RuntimeInteractionWaitHooks {
 export type AgentRuntime = ReturnType<typeof createAgent>
 
 export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Promise<DeepAgent> {
+  // A coordinator's tools can reopen earlier workers even with an empty turn prompt.
+  // Fail before assembling tools, system context or a compaction model on any retry.
+  if (options.selectedTurnId && options.agentMode === "coordinator")
+    throw new Error(COORDINATOR_SELECTION_ERROR)
   // Old sessions can retain workspace paths from another machine or deleted directories.
   await validateWorkspaceDirectory(options.workspacePath)
   options.abortSignal?.throwIfAborted()
@@ -6151,7 +6280,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   })()
   const managedExecution = options.managedExecution === true
   const autoBackgroundHandoff = options.autoBackgroundHandoff !== false
-  const memoryEnabledForThread = isPersonalMemoryEnabled(
+  const memoryEnabledForThread = !options.selectedTurnId && isPersonalMemoryEnabled(
     { sharedTaskContext },
     inheritedMemoryEnabled ?? isThreadMemoryEnabled(runtimeThreadMetadata)
   )
@@ -6225,6 +6354,37 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     throw new Error("冻结的投递模型已改变，请核对原提交")
   if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
     throw new Error("冻结投递需要原视觉模型，请核对原提交")
+  const inline = sideConversationLifetime ? undefined
+    : bindInlineDocuments(options, customConfig, getModelConfigByRef)
+  if (options.inlineDocuments?.files.some(file => file.unscanned)) {
+    const { documentToolsFor } = await import("../models/document-tools")
+    const tools = documentToolsFor(customConfig.ref)
+    if (!inline || tools === "none" || (options.inlineDocuments.vision && tools !== "image"))
+      throw new Error("当前模型已无法使用文档读取工具，请检查模型后重试。")
+  }
+  if (options.inlineDocuments && !inline) {
+    const { incompleteReview, unavailableText } = await import("../desktop-reader/review-pages")
+    if (options.inlineDocuments.fullReview) throw new Error(incompleteReview)
+    options.inlineDocuments.notice?.(unavailableText)
+  }
+  const fileTurn = options.fileTurn
+  const fileProgram = fileTurn && fileTurn.modelId === customConfig.ref && fileTurn.threadId === threadId &&
+    !sideConversationLifetime && !isCoordinatorMode && (!managedExecution || (fileTurn.source === "bot" && !!inline)) && !options.agentId &&
+    !options.selectedTurnId && !options.worktreeIsolation && !options.botSkillDispatch && !options.botResultReport &&
+    !options.botResultReview && !options.canvasContext && !options.filesystemAccess &&
+    !["load_workspace_dependencies","run_file_program"].some(name=>runtimeBlockedToolNames.has(name) ||
+      (options.allowedToolNames!==undefined && !options.allowedToolNames.includes(name))) &&
+    (process.platform!=="win32" || getWindowsSandboxMode()!=="readonly") &&
+    (inline ? options.inlineDocuments?.source===fileTurn.source : !fileTurn.hasInputs && !options.inlineDocuments && !options.attachmentDelivery) &&
+    (await import("../models/document-tools")).documentToolsFor(customConfig.ref)!=="none" &&
+    (await import("../file-runtime/ipc")).runtimeAvailable() ? fileTurn : undefined
+  const programFingerprint=fileProgram && attachmentRouteFingerprint(customConfig)
+  const validateProgramModel = (headers?: Headers) => {
+    if (!fileProgram) return
+    const current=getModelConfigByRef(customConfig.ref)
+    if(!current || current.ref!==customConfig.ref || attachmentRouteFingerprint(current)!==programFingerprint ||
+       (headers && attachmentRouteFingerprint(current,headers)!==programFingerprint))throw new FileAccessError("model")
+  }
   const activeImageScope = options.chatImageMessageScope
   const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
@@ -6232,19 +6392,46 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
     : activeImageScope?.validateAccess
   const validateDocument = options.validateChatDocument
-  const validateImageAccess = desktopImageScope && validateDocument
+  const validateMedia = desktopImageScope && validateDocument
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
-    validateImageAccess, options.attachmentDelivery ? {
+  // The model ref alone survives edits to the endpoint and credentials.
+  const validateImageAccess = options.attachmentDelivery || inline || fileProgram ? (headers: Headers) => {
+    // The ordinary fetch path can still replay images from a previous turn.
+    fileProgram?.check()
+    validateProgramModel(headers)
+    validateMedia?.()
+    inline?.check(headers)
+    if (!options.attachmentDelivery) return
+    const current = getModelConfigByRef(customConfig.ref)
+    if (!current || (options.attachmentDelivery?.routeFingerprint !== undefined &&
+        (attachmentRouteFingerprint(current) !== options.attachmentDelivery.routeFingerprint ||
+         attachmentRouteFingerprint(current, headers) !== options.attachmentDelivery.routeFingerprint)) ||
+        current.ref !== customConfig.ref || current.baseUrl !== customConfig.baseUrl ||
+        current.apiKey !== customConfig.apiKey || current.model !== customConfig.model ||
+        current.transport !== customConfig.transport ||
+        (options.attachmentDelivery?.mode === "images" && !current.inputModalities?.includes("image")))
+      throw new Error("附件接收端发生变化，请重新确认")
+  } : validateMedia
+  // A restricted turn cannot continue the gateway's cached full-document session.
+  const modelSession = options.selectedTurnId || inline || fileProgram ? randomUUID() : threadId
+  const generation = fileProgram && !fileProgram.hasInputs && !inline && !options.attachmentDelivery
+    ? { threadId, turn: fileProgram } : undefined
+  const previouslyConfirmed = !options.attachmentDelivery || options.attachmentDeliveryPreviouslyConfirmed
+  const receipt = chapterReceipt(options)
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, modelSession,
+    validateImageAccess, options.attachmentDelivery || inline || fileProgram ? {
       mode: requestImageMode,
-      previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
-      attempt: options.onAttachmentDeliveryAttempt,
-      confirmed: options.onAttachmentDeliveryConfirmed,
-      rejected: options.onAttachmentDeliveryRejected
+      generation,
+      projectingImage: inline?.projectingImage,
+      previouslyConfirmed,
+      ...receipt.primary
     } : undefined)
+  // Compaction is never proof that the user's primary request was delivered.
+  const summaryGuard = options.attachmentDelivery || inline || fileProgram
+    ? { mode: "text" as const, previouslyConfirmed: true, generation } : undefined
   const { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens } =
-    createCompactionModels(customConfig, threadId, retryHooks, maxRetryAttempts)
+    createCompactionModels(customConfig, modelSession, retryHooks, maxRetryAttempts, validateImageAccess, summaryGuard)
   const projectThreadDataDirectory = await getProjectThreadDataDirectory(workspacePath, threadId)
   const conversationHistoryPathPrefix = path.join(
     projectThreadDataDirectory,
@@ -6402,7 +6589,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         : 60_000,
     maxOutputBytes,
     windowsSandbox,
-    codexExePath: codexExists ? codexExePath : undefined,
+    codexExePath: process.platform === "win32"
+      ? resolveCodexExe(codexExePath, app.isPackaged, codexExists)
+      : undefined,
     hookResolver: resolveHooksForContext,
     hookScope,
     onHookResult,
@@ -6495,14 +6684,16 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const APPROVAL_TIMEOUT_MS: number | null = null
   const requestApproval = async (
     req: ApprovalRequest,
-    signal = options.abortSignal
+    signal = options.abortSignal,
+    desktopOwnerId?: number
   ): Promise<ApprovalDecision> => {
-    return waitForToolApproval(req, () => awaitApproval(req, signal))
+    return waitForToolApproval(req, () => awaitApproval(req, signal, desktopOwnerId))
   }
 
   const awaitApproval = async (
     req: ApprovalRequest,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    desktopOwnerId?: number
   ): Promise<ApprovalDecision> => {
     // IPC fires immediately; the renderer owns the queue (pendingApprovals[]).
     // Multiple concurrent tool calls each register their own resolver here —
@@ -6593,7 +6784,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       })
       let remoteDelivery: Promise<boolean> | undefined
       approvalDecisionBroker.register({
-        request: req,
+        request: req, desktopOwnerId,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
         trackRemoteDelivery: (delivery) => { remoteDelivery = delivery },
@@ -6669,7 +6860,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
       try {
         const contents = approvalDecisionBroker.getDesktopRecipient()
-        if (contents) {
+        if (contents && (desktopOwnerId === undefined || desktopOwnerId === contents.id)) {
           const id = contents.id
           contents.send(`approval:request:${approvalThreadId}`, req)
           targetWebContentsIds.push(id)
@@ -6677,7 +6868,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       } catch {
         console.warn("[Orchestrator] Approval renderer unavailable")
       }
-      if (!settled && !targetWebContentsIds.length && !options.allowDeferredUserInputRenderer) {
+      if (!settled && !targetWebContentsIds.length &&
+          (desktopOwnerId !== undefined || !options.allowDeferredUserInputRenderer)) {
         const failDelivery = () => {
           // A trusted reloaded document can fetch the request during publication.
           if (settled || targetWebContentsIds.length) return
@@ -6959,6 +7151,9 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
   }
 
   const blockedMcpTools = new Set([...runtimeBlockedToolNames, ...(blockedFilesystemTools ?? [])])
+  const fastMcpStart = inline && !options.filesystemAccess && !options.capabilityService &&
+    !options.agentId && !options.allowedToolNames && !managedExecution
+  const mcpSignal = fastMcpStart ? options.abortSignal : sideConversationSignal
   const capabilityService = createScopedMcpCapabilityService(
     options.capabilityService ??
       (disableMcpTools
@@ -6981,7 +7176,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
       getChangedFiles,
       workspacePath,
       threadId,
-      abortSignal: sideConversationSignal,
+      abortSignal: mcpSignal,
       agentId,
       pluginOutputDir,
       systemId,
@@ -7043,7 +7238,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
     mcpTools = createEagerMcpTools(capabilityService, eagerMcpMetadata, {
       workspacePath,
       threadId: options.threadId,
-      inAppBrowserSignal: sideConversationSignal
+      inAppBrowserSignal: mcpSignal
     })
     console.log(
       "[Runtime] Constrained coordinator worker: keeping",
@@ -7051,7 +7246,13 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
       "eager MCP tools (deferred bridge + code_exec withheld)"
     )
   } else {
-    allMcpTools = await capabilityService.listTools()
+    // Only attachment turns can proceed without a complete catalog. Other routes
+    // may require eager tool schemas on the very first request.
+    const initial = fastMcpStart
+      ? await initialMcpCatalog(capabilityService, options.abortSignal)
+      : await capabilityService.listTools()
+    allMcpTools = initial ?? []
+    if (!initial) console.log("[Runtime] MCP discovery continues in background")
     // Disable ad hoc code_exec authoring in Agent Team and project mode. Saved tools remain
     // available through the deferred-tool bridge when code exec is enabled.
     codeExecRouteEnabled =
@@ -7063,15 +7264,18 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
     mcpTools = createEagerMcpTools(capabilityService, eagerMcpMetadata, {
       workspacePath,
       threadId: options.threadId,
-      inAppBrowserSignal: sideConversationSignal
+      inAppBrowserSignal: mcpSignal
     })
     toolSearchTools = await createToolSearchTools(
-      capabilityService,
+      initial ? capabilityService : lateMcpCatalog(capabilityService, blockedMcpTools, {
+        workspacePath, threadId: options.threadId, inAppBrowserSignal: mcpSignal
+      }),
       { workspacePath, threadId: options.threadId },
       {
         codeExecRouteEnabled,
         savedToolsEnabled: codeExecEnabled
-      }
+      },
+      { tools: allMcpTools, pending: !initial }
     )
 
     if (allMcpTools.length > 0) {
@@ -7081,7 +7285,7 @@ The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
         "lazy:",
         lazyMcpMetadata.length
       )
-    } else {
+    } else if (initial) {
       console.log("[Runtime] No MCP tools available in capability service")
     }
   }
@@ -8506,6 +8710,12 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     : combinedAgentsPrompt
 
   const inherited = getSideThreadContext(threadId)
+  const attachmentGuides=(inline || fileProgram) && mainSkillSources && sessionAllowedSkillNames?.length!==0
+    ? await loadAttachmentSkills(
+      options.inlineDocuments?.fullReview ? options.inlineDocuments.files :
+        options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
+      backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,options.onSkillActivated)
+    : undefined
   const agent = createDeepAgent({
     middleware: [
       ...(traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : []),
@@ -8623,10 +8833,21 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     checkFinalDelivery: options.checkFinalDelivery,
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
+    fileProgramMiddleware: fileProgram
+      ? (await import("../file-runtime/graph")).fileProgramMiddleware({
+          turn:fileProgram, docs:options.inlineDocuments, scope:inline?.programScope, skills:attachmentGuides,
+          preview:inline?.preview, inputBudget:mainModelInputBudget,
+          moduleGuide:await (await import("../file-runtime/ipc")).runtimeGuide(),
+          signal:options.abortSignal, model:customConfig, check:validateProgramModel, approve:requestApproval
+        })
+      : undefined,
+    inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget,attachmentGuides),
     chatImageMessageScope: options.chatImageMessageScope,
     chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
       botHistory: options.botHistory,
+      selectedTurnId: options.selectedTurnId,
       desktopHistory: options.desktopHistory,
+      hasPendingImage: inline?.hasPendingImage,
       historyOnly: requestImageMode === "history",
       textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
         !customConfig.inputModalities?.includes("image") },

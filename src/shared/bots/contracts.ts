@@ -195,7 +195,7 @@ export interface BotExchange {
   message: string
   createdAt: number
   state: BotTaskState
-  reply: { message: string; createdAt: number; delivered: boolean } | null
+  reply: { message: string; createdAt: number; delivered: boolean; fileNames?: string[] } | null
 }
 
 export interface BotExchangePage {
@@ -228,6 +228,7 @@ export interface BotAttachmentRecipient {
 }
 
 export interface BotAttachmentSubmission {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   parts?: import("../attachment-message-v2").AttachmentPartV2[]
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   userText: string
@@ -236,6 +237,7 @@ export interface BotAttachmentSubmission {
 }
 
 export interface BotAttachmentPreflight {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   projectMainThreadId?: string
   displayOnly?: boolean
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
@@ -272,6 +274,8 @@ export type BotTaskOrigin = {
     title: string
     goal: string
     corrections?: { kind: "group" | "bot"; message: string }[]
+    /** Bound by the host on a retry of this same private execution. */
+    repair?: { repairs: number; lastRepairFingerprint: string; expectedVersion: number }
   }
 } & (
   | { kind: "mock"; bindingId: string; eventId: string }
@@ -295,6 +299,8 @@ export type BotTaskOrigin = {
       mentions?: BotMessageMention[]
       /** Display snapshots only. Only the binding-scoped outbox references address a notification. */
       mentionLabels?: string[]
+      /** People referenced in a private App message. Never an outbound recipient list. */
+      appMemberRefs?: string[]
       /** Exact picker/drop receipts accepted with this request; text alone grants nothing. */
       inputFileIds?: string[]
       /** Visual receipts selected by the desktop user, including documents with embedded images. */
@@ -314,6 +320,7 @@ export type BotTaskOrigin = {
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentLayoutVersion?: 2
       attachmentDisplayAdmitted?: true
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
@@ -355,6 +362,8 @@ export type BotTaskOrigin = {
   | {
       kind: "bot"
       fromBotId: string
+      /** The user reserved acceptance when the caller delegated this assignment. */
+      requireUserReview?: true
       /** Exact routine authorized at the direct user turn; never inherited by children. */
       requestedRoutine?: BotScheduleInput
       /** Captured by the host at delivery, never supplied by the receiving model. */
@@ -426,7 +435,7 @@ export type BotTaskOrigin = {
 export function usesBotAttachmentLayout(origin: BotTaskOrigin | undefined): boolean {
   if (origin?.kind === "user") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentSubmission?.parts)
   if (origin?.kind === "group") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts)
-  return origin?.kind === "work" && Boolean(origin.attachmentParts)
+  return origin?.kind === "work" && (origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts))
 }
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
@@ -511,6 +520,8 @@ export interface BotGroupMessage {
   hasInputImages?: true
   /** Display labels only. A local message receipt is still required to load a preview. */
   inputFileNames?: string[]
+  /** UTF-16 offsets of generated labels, in card order. Absent on older hosts. */
+  inputLabelStarts?: number[]
   inputFileInfoPositions?: number[]
   attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */

@@ -15,11 +15,13 @@ import {
   type BotWorkFollowupResult
 } from "./task-wakeup"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
-import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
+import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication, type PeerWorkDelivery } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
 import { assertBotParts, botFrozenScope, recoverBotTextSource } from "./attachment-delivery"
+import { desktopSendReceipt } from "./attachment-projection"
+import { createSessionDocuments, type InlineDocuments } from "../desktop-reader/inline"
 import type { BotAttachmentPreflight } from "../../shared/bots/contracts"
 import { getAvailableModelConfigOrDefault, toModelRef } from "../models/registry"
 import { getGlobalRoutingMode } from "../storage"
@@ -57,7 +59,7 @@ import type {
 import type { AgentRunTerminal } from "../agent/agent-run-service"
 import { botInputImageCount, botPreviewBudget, storedBotFigureSizes } from "../../shared/bots/input-files"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
-import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles } from "./input-files"
+import { inputFileSnapshot, pinTransferredBotInputFile, retainedInputFileIds, verifyInputFiles, WorkOriginalDeclined } from "./input-files"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import { hashBotFile } from "./file-copy"
 import type { BotHistoricalDeliveryReference, BotHistoricalDeliveryUse } from "./delivery-receipt"
@@ -93,6 +95,7 @@ import {
   type BotSkillWorkspaceTarget,
   type BotWorkWorkspacePort,
   type BotWorkItem,
+  type BotWorkReceipt,
   type BotWorkSummary,
   type BotWorkControlInput,
   type BotWorkInteraction,
@@ -189,6 +192,7 @@ export interface BotRunLease {
         result?: string
         /** This communication turn ended on verified asynchronous dispatch receipts. */
         dispatchAcknowledged?: boolean
+        peerDelivery?: PeerWorkDelivery
         collaborationExecution?: CollaborationExecution
         files?: BotDeliveredFile[]
         /** Group text is published explicitly; final scratch stays private, including on failure. */
@@ -213,6 +217,9 @@ export interface GroupDeliveryChange {
   remainingWork?: string
 }
 export interface BotRunPort {
+  confirmWorkOriginals?(request: {
+    bot: string; title: string; existing: boolean; files: string[]
+  }, signal: AbortSignal): Promise<boolean>
   reviewGroupUpdate?(owner: BotDefinition, change: GroupDeliveryChange, signal: AbortSignal, previousNotice?: string): Promise<string | null>
   reclaimImageInputs?(): Promise<void>
   releaseUnboundGroupFiles?(workId: string): Promise<void>
@@ -453,7 +460,9 @@ export class LocalBotHost {
     this.board = new TaskBoardService(store, ids => this.readBoardProjects(ids),
       () => this.runningBoardWorks(), () => this.pendingApprovalWorkIds(), work =>
         work.projectId && work.featureSlug ? this.featureBoardProjection?.(work.projectId, work.featureSlug) : undefined)
-    store.attachmentEndpoint = (bot, work, hasImages) => {
+    store.setDeferredCleanup(runtime.reclaimImageInputs?.bind(runtime))
+    store.attachmentEndpoint = (bot, work, hasImages, frozenModelId) => {
+      if (frozenModelId) return resolveAttachmentEndpoint(frozenModelId, true, hasImages)
       const metadata = work?.conversation ? JSON.parse(getThreadCore(work.threadId)?.metadata || "{}") : undefined
       const selected = work?.conversation ? botWorkFollowsGlobalModel(metadata) ? undefined : metadata.model : bot.modelRef
       const fallback = selected ? undefined : getAvailableModelConfigOrDefault()
@@ -701,14 +710,16 @@ export class LocalBotHost {
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
     intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
     workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply,
-    mentionMemberRefs?: string[], mentionLabels?: string[]) {
+    mentionMemberRefs?: string[], mentionLabels?: string[], selectionVersion?: number) {
     this.requireRunning()
     if (mentionLabels !== undefined && (!Array.isArray(mentionLabels) || mentionLabels.length !== mentionMemberRefs?.length ||
         !mentionLabels.every(label => typeof label === "string" && label.trim() && label.length <= 256)))
       throw new BotError("INVALID_INPUT", "群成员名称已变化，请重新选择。")
     if (mentionMemberRefs !== undefined) {
-      if (intent === "app") throw new BotError("INVALID_INPUT", "请选择发送到招乎群后再 @ 群成员。")
       this.checkGroupMentions(mentionMemberRefs)
+      if ((intent === "app" || selectionVersion !== undefined) &&
+          this.store.desktopWorkGroup(botId, bindingId).scope.grantVersion !== selectionVersion)
+        throw new BotError("CONFLICT", "群连接已变化，请重新选择成员。")
     }
     if (intent === "app" || intent === "sync") {
       this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels))
@@ -964,6 +975,7 @@ export class LocalBotHost {
     expectedVersion?: number,
     inputFileIds?: readonly string[]
   ) {
+    if (inputFileIds?.length) throw new BotError("CONFLICT", "转交原文件需要用户确认")
     const task = this.workToolSource(source.taskId)
     if (!this.store.hasWorkUserRequest(task.id))
       throw new BotError("CONFLICT", "只有当前用户明确指令可以转达工作消息")
@@ -987,18 +999,58 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "只有当前用户明确指令可以转达工作消息")
     return this.withVerifiedWorkInputs(source, workId, inputFileIds,
       () => this.store.workSendReceipt(source, workId, message, expectedVersion, inputFileIds),
-      pins => this.store.sendWork(source, workId, message, expectedVersion, inputFileIds, pins),
+      (pins, approval) => this.store.sendWork(source, workId, message, expectedVersion, inputFileIds, pins, approval),
       admitted => this.publishWorkSend(admitted))
   }
+  private readonly originalDecisions = new WeakMap<AbortSignal, { pending: boolean; denied: Set<string> }>()
+
+  private async approveWorkOriginals(task: BotTask, ids: readonly string[], title: string,
+    existing: boolean, signal: AbortSignal) {
+    const request = this.store.workTransferRequest(task.id, ids)
+    const state = this.originalDecisions.get(signal) ?? { pending: false, denied: new Set<string>() }
+    this.originalDecisions.set(signal, state)
+    if (state.pending || ids.some(id => state.denied.has(id)))
+      throw new WorkOriginalDeclined("尚未获得授权，请勿再次请求转交原文件。")
+    state.pending = true
+    let allowed = false
+    try {
+      signal.throwIfAborted()
+      const parts = task.origin.kind === "user" ? task.origin.attachmentSubmission?.parts : undefined
+      const order = parts?.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) ?? []
+      const files = request.files.map(file => {
+        const position = order.indexOf(file.id)
+        const prefix = position < 0 ? "" : "消息中第 " + (position + 1) + " 个附件　"
+        return prefix + file.file.filename + "（" + file.file.size.toLocaleString() + " 字节）"
+      })
+      allowed = await this.runtime.confirmWorkOriginals?.({
+        bot: this.getBot(task.botId).name, title, existing, files
+      }, signal) === true
+      signal.throwIfAborted()
+      this.workToolSource(task.id)
+      if (!allowed) throw new WorkOriginalDeclined("未转交原文件。请继续聊天，不要重试或改用文件路径。")
+      return request
+    } finally {
+      state.pending = false
+      if (!allowed) for (const id of ids) state.denied.add(id)
+    }
+  }
+
   private async withVerifiedWorkInputs<T>(
     source: BotWorkDispatchSource, workId: string, inputFileIds: readonly string[],
-    replay: () => T | undefined, commit: (pins?: ReadonlyMap<string, string>) => T, onCommit: (receipt: T) => void
+    replay: () => T | undefined, commit: (pins?: ReadonlyMap<string, string>, approval?: string) => T,
+    onCommit: (receipt: T) => void
   ) {
     const task = this.workToolSource(source.taskId)
     const receipt = replay()
     if (receipt) return receipt
     const signal = this.active.get(source.taskId)!.controller.signal
-    const files = this.store.workInputFiles(source.taskId, inputFileIds)
+    const targetTitle = this.getWork(task.botId, workId).title
+    const { files, fingerprint } = await this.approveWorkOriginals(task, inputFileIds, targetTitle, true, signal)
+    const dispatch = (pins?: ReadonlyMap<string, string>) => {
+      if (this.getWork(task.botId, workId).title !== targetTitle)
+        throw new BotError("CONFLICT", "目标任务已变化，请重新确认")
+      return commit(pins, fingerprint)
+    }
     const transfers = new Set(files.filter(file => botInputNeedsLifetimePin(file, workId)).map(file => file.id))
     if (!transfers.size) {
       await verifyInputFiles(files, signal)
@@ -1006,7 +1058,7 @@ export class LocalBotHost {
       this.workToolSource(source.taskId)
       const prior = replay()
       if (prior) return prior
-      const admitted = commit()
+      const admitted = dispatch()
       onCommit(admitted)
       return admitted
     }
@@ -1029,7 +1081,7 @@ export class LocalBotHost {
         }
         signal.throwIfAborted()
         this.workToolSource(source.taskId)
-        admitted = commit(pinnedInputs)
+        admitted = dispatch(pinnedInputs)
       } catch (error) {
         await Promise.all([...createdPaths].map(path => realpath(path).then(async actual => {
           if (actual === path) await rm(path, { force: true })
@@ -1084,11 +1136,26 @@ export class LocalBotHost {
     this.workToolSource(taskId)
     return this.store.getWorkResultReview(taskId)
   }
+  peerCompletionCandidate(taskId: string) {
+    return this.store.peerCompletionCandidate(this.workToolSource(taskId))
+  }
+  continuePeerSubmission(taskId: string, input: { gap: string; instruction: string }) {
+    this.workToolSource(taskId)
+    if (this.active.get(taskId)?.acceptedSubmissions?.size)
+      throw new BotError("CONFLICT", "本轮已验收，不能再发起补修。")
+    const receipt = this.store.continuePeerSubmission(taskId, input)
+    this.changed()
+    this.wake()
+    return receipt
+  }
   /** A review tool can stage the exact submission, never change the live task directly. */
   acceptWorkResult(taskId: string, workId: string, expectedVersion: number) {
-    const context = this.workResultReview(taskId)
-    const candidate = context?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
-    if (!candidate) return { accepted: false, retryable: false, action: "leave_open" }
+    const task = this.workToolSource(taskId)
+    const candidate = task.origin.kind === "bot"
+      ? this.store.peerCompletionCandidate(task)
+      : this.store.getWorkResultReview(taskId)?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
+    if (!candidate || candidate.workId !== workId || candidate.expectedVersion !== expectedVersion)
+      return { accepted: false, retryable: false, action: "leave_open" }
     const run = this.active.get(taskId)!
     run.acceptedSubmissions ??= new Map()
     run.acceptedSubmissions.set(workId, { workId, expectedVersion, executionTaskId: candidate.executionTaskId })
@@ -1240,7 +1307,9 @@ export class LocalBotHost {
     if (projectMainThreadId && (groupId || workId || messageId)) throw new BotError("CONFLICT", "项目附件归属无效")
     if (groupId) {
       this.getGroupMember(groupId, botId)
-      return this.store.groupImageInputs(groupId, [inputId])[0]
+      const files = this.store.groupImageInputs(groupId, [inputId])
+      this.store.assertPreviewDraft(files, groupId)
+      return files[0]
     }
     if (workId) {
       const work = this.getWork(botId, workId)
@@ -1250,7 +1319,9 @@ export class LocalBotHost {
     }
     if (!workId) this.getBot(botId)
     if (messageId) return this.store.desktopMessageImageInput(botId, inputId, messageId, workId)
-    return this.store.desktopInputFiles(botId, [inputId], workId, undefined, projectMainThreadId)[0]
+    const files = this.store.desktopInputFiles(botId, [inputId], workId, undefined, projectMainThreadId)
+    this.store.assertPreviewDraft(files)
+    return files[0]
   }
   retainGroupImage(groupId: string, memberId: string, attachment: FileAttachment, path: string) {
     this.getGroupMember(groupId, memberId)
@@ -1271,8 +1342,8 @@ export class LocalBotHost {
     return task
   }
 
-  recordGroupInputAccess(taskId: string, body: string) {
-    this.store.recordGroupInputAccess(this.runningGroupInputTask(taskId), body)
+  recordGroupInputAccess(taskId: string, body: string, unchanged = false) {
+    this.store.recordGroupInputAccess(this.runningGroupInputTask(taskId), body, unchanged)
   }
 
   async readGroupInput(taskId: string, inputId: string, offset: number, encoding: "utf8" | "base64") {
@@ -1299,13 +1370,72 @@ export class LocalBotHost {
     } finally { await opened.handle.close() }
   }
 
+  groupDocumentQuestion(taskId: string) {
+    return this.store.groupDocumentQuestion(this.store.getTask(taskId))
+  }
+
+  hasDocumentHistory(taskId: string) {
+    return this.active.has(taskId) && this.store.hasDocumentHistory(taskId)
+  }
+
+  inlineDocuments(taskId: string): InlineDocuments | undefined {
+    const run = this.active.get(taskId)
+    if (!run || process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED === "1") return
+    const resolve = () => {
+      this.requireRunning()
+      if (this.active.get(taskId) !== run || run.controller.signal.aborted) return
+      return this.store.inlineDocumentSources(taskId)
+    }
+    try {
+      const batches = resolve()
+      if (!batches) return
+      const assertCurrent = () => {
+        const now = resolve()
+        if (!now || now.length !== batches.length || batches.some((source, i) => {
+          const batch = now[i]
+          return batch.id !== source.id || batch.routeFingerprint !== source.routeFingerprint ||
+            batch.modelId !== source.modelId || batch.vision !== source.vision ||
+            batch.threadId !== source.threadId || batch.documents.length !== source.documents.length ||
+            batch.documents.some(({ file, position }, j) => {
+              const original = source.documents[j]
+              return position !== original.position || file.id !== original.file.id ||
+                file.blockHash !== original.file.blockHash || file.file.filePath !== original.file.file.filePath
+            })
+        })) throw new BotError("CONFLICT", "此任务的附件读取权限已失效")
+      }
+      return createSessionDocuments(batches.map(({ id, documents, ...scope }) => ({
+        ...scope, submission: id, source: "bot", assertCurrent,
+        files: documents.map(({ file, position, legacyWord, wordPictures }) => {
+          inputFileSnapshot(file)
+          return {
+            name: file.file.filename, position, imageCount: botInputImageCount(file),
+            ...(file.attachment?.onDemand
+              ? { unscanned: true as const, size: file.file.size, legacyWord, wordPictures } : {}),
+            wordDrawingOrder: file.attachment?.wordDrawingOrder,
+            load: async (signal: AbortSignal) => {
+              const { readVerifiedBotInput } = await import("./image-import")
+              return new Uint8Array(await readVerifiedBotInput(file, signal))
+            }
+          }
+        })
+      })))
+    } catch {
+      // A revoked or unavailable previous input cannot block a normal text turn.
+      return
+    }
+  }
+
   validateFrozenAttachmentAccess(taskId: string) {
     this.requireRunning()
     const task = this.store.getTask(taskId), run = this.active.get(taskId)
     const bot = this.store.getBot(task.botId)
     if (!run || run.controller.signal.aborted || bot.deleting || bot.archived || task.mockSource || !botFrozenScope(task))
       throw new BotError("CONFLICT", "附件任务授权已失效")
-    if (task.origin.kind === "group") return this.store.groupImagesForTask(task)
+    if (task.origin.kind === "group") {
+      const files = this.store.groupImagesForTask(task)
+      this.store.checkDeferredRoute(task, files)
+      return files
+    }
     this.workToolSource(taskId)
     if (task.workId) {
       const work = this.store.getWork(task.botId, task.workId)
@@ -1320,9 +1450,13 @@ export class LocalBotHost {
       if (parent.botId !== task.botId || parent.origin.kind !== "user" || parent.origin.attachmentTargetTaskId !== taskId ||
           !parent.origin.attachmentDelivery || !parent.origin.allowedInputFileIds)
         throw new BotError("CONFLICT", "原任务的技能附件授权已失效")
-      return [...this.store.inputFiles(parent.botId, parent.origin.inputFileIds ?? []), ...this.inputFilesForTask(taskId)]
+      const files = this.store.inputFiles(parent.botId, parent.origin.inputFileIds ?? [])
+      this.store.checkDeferredRoute(parent, files)
+      return [...files, ...this.inputFilesForTask(taskId)]
     }
-    return this.inputFilesForTask(taskId)
+    const files = this.inputFilesForTask(taskId)
+    this.store.checkDeferredRoute(task, files)
+    return files
   }
   imagesForRunningTask(taskId: string) {
     this.requireRunning()
@@ -1408,7 +1542,7 @@ export class LocalBotHost {
     this.skillForDispatch(task, source)
     return this.withVerifiedWorkInputs(source, workId, inputFileIds,
       () => this.store.skillRouteReceipt(source, workId, message, inputFileIds),
-      pins => this.store.continueSkillWork(source, workId, message, inputFileIds, pins),
+      (pins, approval) => this.store.continueSkillWork(source, workId, message, inputFileIds, pins, approval),
       receipt => this.publishWorkSend(receipt.task))
   }
   /** Available only while remove() owns the deleting fence; never exposed through renderer reads. */
@@ -2093,7 +2227,7 @@ export class LocalBotHost {
   }
   workExchange(taskId: string, workId: string, delegationTaskId: string) {
     const work = this.historyTarget(taskId, workId)
-    const exchange = this.store.exchange(work.botId, delegationTaskId, undefined, work.id)
+    const exchange = this.store.workToolExchange(work.botId, work.id, delegationTaskId)
     return {
       taskId: exchange.taskId, recipient: exchange.recipient.name,
       turnState: exchange.state,
@@ -2792,13 +2926,15 @@ export class LocalBotHost {
     this.requireRunning()
     input = parseCreateBotWork(input)
     const task = source ? this.workToolSource(source.taskId) : undefined
+    const forCaller = (receipt: BotWorkReceipt) =>
+      source ? receipt : { ...receipt, task: desktopSendReceipt(receipt.task) }
     const projectSource = input.projectMainThreadId
       ? this.requireProjectThread(input.botId, input.projectMainThreadId) : undefined
     if (projectSource && !input.explicitSkill && !input.workspace)
       input = { ...input, workspace: { kind: "project", projectId: projectSource.projectId } }
     // Replay before IO: moving a project or deleting a directory must not create a second work.
     const existing = this.store.workCreationReceipt(input, source)
-    if (existing) return existing
+    if (existing) return forCaller(existing)
     const scope = task ? { botId: task.botId, audience: botTaskAudience(task) }
       : projectSource ? { botId: input.botId, audience: `space:${projectSource.spaceId}` }
       : this.featureScope(input.botId, input.imConversationId)
@@ -2822,12 +2958,18 @@ export class LocalBotHost {
     const project = projectId ? await this.requireBoardProject(projectId) : undefined
     this.requireRunning()
     if (source) this.workToolSource(source.taskId)
-    if (source && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.workInputFiles(source.taskId, input.inputFileIds), this.active.get(source.taskId)!.controller.signal)
+    let originalApproval: string | undefined
+    if (source && task && input.inputFileIds?.length) {
+      const signal = this.active.get(source.taskId)!.controller.signal
+      const request = await this.approveWorkOriginals(task, input.inputFileIds, input.title, false, signal)
+      await verifyInputFiles(request.files, signal)
+      originalApproval = request.fingerprint
       this.workToolSource(source.taskId)
     }
     if (!source && input.explicitSkill && input.inputFileIds?.length) {
-      await verifyInputFiles(this.store.desktopInputFiles(input.botId, input.inputFileIds, undefined, undefined, input.projectMainThreadId), AbortSignal.timeout(30_000))
+      const files = this.store.desktopInputFiles(input.botId, input.inputFileIds, undefined, undefined, input.projectMainThreadId)
+      this.store.assertDraftAvailable(files)
+      await verifyInputFiles(files, AbortSignal.timeout(30_000))
       this.requireRunning()
     }
     if (!source && input.explicitSkill && this.runtime.validateSkillSelection) {
@@ -2841,7 +2983,7 @@ export class LocalBotHost {
         throw new BotError("CONFLICT", "会话范围已变化，请重新确认任务。")
     }
     if (projectId) this.assertProjectWritable(scope, projectId)
-    const receipt = this.store.createWork(input, source, workspace, project?.projectCode)
+    const receipt = this.store.createWork(input, source, workspace, project?.projectCode, originalApproval)
     if (input.featureSlug && projectId) {
       const { featureSlug } = input
       void import("./feature-service").then(({ refreshFeatureStage }) =>
@@ -2849,7 +2991,7 @@ export class LocalBotHost {
     }
     this.changed()
     this.wake()
-    return receipt
+    return forCaller(receipt)
   }
   async workProjects(taskId: string, query?: string, cursor?: number) {
     const source = () => {
@@ -3380,7 +3522,7 @@ export class LocalBotHost {
       return this.notifyUserMessageAccepted(this.store.enqueue(input, { kind: "user" }, undefined, threadId))
     }
     const task = input.explicitSkill ? await this.sendWithSelectedSkill(input, enqueue, threadId) : enqueue()
-    return this.waitForDesktopImageInput(task)
+    return desktopSendReceipt(await this.waitForDesktopImageInput(task))
   }
 
   async reportGroupDeliveryChange(taskId: string, change: GroupDeliveryChange, outcome: BotWorkOutcomeReport) {
@@ -4070,6 +4212,11 @@ export class LocalBotHost {
     return budgets.length ? Math.min(...budgets) : 0
   }
 
+  assertDesktopReaderReady() {
+    this.requireRunning()
+    this.store.flushQaCleanup()
+  }
+
   workspaceMentionEndpoint(botId: string, workId?: string) {
     this.requireRunning()
     // The mention preview uses this endpoint only if the whole draft contains images.
@@ -4084,7 +4231,7 @@ export class LocalBotHost {
     }
     const { files } = this.store.preflightAttachmentSources(input, row())
     for (const file of files) {
-      if (file.attachment?.textSource) continue
+      if (file.attachment?.textSource || file.attachment?.deferredDocument) continue
       let source
       try { source = await recoverBotTextSource(file) }
       catch { throw new BotError("CONFLICT", "旧附件正文来源无法核对，请重新选择") }
@@ -4109,7 +4256,20 @@ export class LocalBotHost {
         (file, sizes) => this.rememberPreviewSizes(file, sizes))
     }
     assertSender?.()
-    return this.store.preflightAttachments(input, row())
+    if (input.displayOnly || !files.some(file => file.attachment?.deferredDocument))
+      return this.store.preflightAttachments(input, row())
+    try {
+      await this.store.prepareDeferredAttachments(input, this.lifecycle.signal, () => {
+        this.requireRunning()
+        assertSender?.()
+        return this.store.preflightAttachmentSources(input, row())
+      })
+      assertSender?.()
+      return this.store.preflightAttachments(input, row())
+    } catch (error) {
+      this.store.clearDeferredAttachments(input.inputIds)
+      throw error
+    }
   }
   queryGroupAttachmentSubmission(groupId: string, requestId: string) {
     this.requireRunning()
@@ -4166,7 +4326,8 @@ export class LocalBotHost {
     key: string,
     outputFiles: string[] = [],
     routineRequest?: { userQuote: string; schedule: BotScheduleInput },
-    feedbackForTaskId?: string
+    feedbackForTaskId?: string,
+    requireUserReview = false
   ): BotTask {
     this.requireRunning()
     if (
@@ -4176,7 +4337,7 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "任务已停止，不能继续交办")
     if (feedbackForTaskId && (routineRequest || botTaskGroupId(this.store.getTask(taskId))))
       throw new BotError("CONFLICT", "仅可补充当前私聊的协作请求")
-    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest)
+    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest, requireUserReview)
     this.changed()
     this.steerUserMessage(task)
     this.wake()
@@ -4186,6 +4347,10 @@ export class LocalBotHost {
   peerHandoff(task: Pick<BotTask, "id">) {
     this.requireRunning()
     return this.store.peerHandoff(task.id)
+  }
+
+  hasPendingPeerDelivery(task: BotTask): boolean {
+    return this.store.hasPendingPeerDelivery(task)
   }
 
   recordPeerDelivery(taskId: string, files: BotDeliveredFile[], outputBindings?: Record<string, string>, forwardedOutputs?: Record<string, string>): void {
@@ -4754,6 +4919,10 @@ export class LocalBotHost {
 
   fileJobPathRetained(path: string) { return this.store.fileJobPathRetained(path) }
 
+  async releaseBotDraft(id: string): Promise<void> {
+    if (this.store.releaseInactiveBotDrafts(id)) await this.runtime.reclaimImageInputs?.()
+  }
+
   discardUnacceptedFileJob(botId: string, groupId: string | undefined, id: string, workId?: string, snapshot?: string): boolean {
     return this.store.discardUnacceptedFileJob(botId, groupId, id, workId, snapshot)
   }
@@ -4878,8 +5047,9 @@ export class LocalBotHost {
   /** The desktop composer also accepts follow-ups during delivery review or a pending question. */
   sendDesktopMessage(input: SendBotMessageInput): BotTask | Promise<BotTask> {
     const result = this.enqueueDesktopMessage(input)
-    return result instanceof Promise
+    const admitted = result instanceof Promise
       ? result.then(task => this.waitForDesktopImageInput(task)) : this.waitForDesktopImageInput(result)
+    return admitted instanceof Promise ? admitted.then(desktopSendReceipt) : desktopSendReceipt(admitted)
   }
 
   private enqueueDesktopMessage(input: SendBotMessageInput): BotTask | Promise<BotTask> {
@@ -4891,6 +5061,7 @@ export class LocalBotHost {
         const lease = requireThreadMutationLease(work.threadId)
         return withThreadMutationLeaseLock(lease, async row => {
           const transfers = this.store.desktopDraftInputTransfers(input, row)
+          this.store.assertDraftAvailable(files)
           await verifyInputFiles(input.explicitSkill ? files : transfers, AbortSignal.timeout(30_000))
           this.assertDesktopWorkInputControl(input)
           return this.notifyUserMessageAccepted(this.store.enqueueWithDesktopDraftInputs(input, row, transfers))
@@ -4933,7 +5104,8 @@ export class LocalBotHost {
       if (input.attachmentSubmission?.parts) assertBotParts(input.attachmentSubmission, files, input.message)
       else if (retainedInputFileIds(files, input.message).length !== files.length)
         throw new BotError("INVALID_INPUT", "技能草稿附件与保留版本不一致，请重新选择")
-      await verifyInputFiles(files, AbortSignal.timeout(30_000))
+      if (this.store.shouldVerifySkillDraft(files, input.requestId))
+        await verifyInputFiles(files, AbortSignal.timeout(30_000))
     }
     return enqueue()
   }
@@ -5547,6 +5719,11 @@ export class LocalBotHost {
         this.changed()
         continue
       }
+      if (!this.store.canStartPeerRepair(task)) {
+        this.store.transition(task.id, "cancelled", "原任务已变化，已跳过本次补修。")
+        this.changed()
+        continue
+      }
       // A review may have queued before a follow-up reached its submit hook.
       // Yield before taking the lease, preserving the original result and budget.
       if (task.origin.kind === "work_result" && task.origin.review?.phase === "review" &&
@@ -5720,6 +5897,7 @@ export class LocalBotHost {
     let finalText: string | undefined
     let files: BotDeliveredFile[] | undefined
     let dispatchAcknowledged = false
+    let peerDelivery: PeerWorkDelivery | undefined
     let collaborationExecution: CollaborationExecution | undefined
     let explicitGroupMessages = false
     let publicContribution = false
@@ -5761,6 +5939,7 @@ export class LocalBotHost {
         reason = result.error ?? null
         finalText = result.result
         dispatchAcknowledged = result.dispatchAcknowledged === true
+        peerDelivery = result.peerDelivery
         collaborationExecution = result.collaborationExecution
         files = result.files
         explicitGroupMessages = result.explicitGroupMessages === true
@@ -5863,6 +6042,7 @@ export class LocalBotHost {
             dispatchAcknowledged,
             {
               quietCheck: quietBoardCheck,
+              peerDelivery, accepted: run?.acceptedSubmissions,
               settle: source => this.boardLifecycle.settle(source, state, this.store.boardTimestamp(), boardOutcome, {
                 attachments: run?.boardFiles,
                 updateNote: run?.boardComment ? undefined : run?.updateNote,
@@ -6006,6 +6186,7 @@ export class LocalBotHost {
       if (this.mockRecoveryTimer) clearTimeout(this.mockRecoveryTimer)
       this.mockRecoveryTimer = undefined
       this.lifecycle.abort()
+      this.store.clearDeferredAttachments()
       this.featureTurns.cancel()
       clearTimeout(this.scheduleTimer)
       this.unsubscribe()

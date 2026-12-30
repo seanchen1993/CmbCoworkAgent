@@ -73,9 +73,10 @@ function setup(cardAccepted = true, enabled = true, desktop = false, workId?: st
     command: "git status --short",
     cwd: tmpdir()
   } as ApprovalRequest
-  const register = (trackRemoteDelivery?: (delivery: Promise<boolean>) => void) =>
+  const register = (trackRemoteDelivery?: (delivery: Promise<boolean>) => void, desktopOwnerId?: number) =>
     broker.register({
       trackRemoteDelivery,
+      desktopOwnerId,
       threadId: "stage__worker",
       runtimeThreadId: "stage__worker",
       request,
@@ -106,6 +107,17 @@ function setup(cardAccepted = true, enabled = true, desktop = false, workId?: st
     }
   }
 }
+
+it("does not publish a desktop-bound file approval to IM", async () => {
+  const ctx = setup()
+  const track = vi.fn()
+  ctx.register(track, 7)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  expect(track).not.toHaveBeenCalled()
+  expect(ctx.cards.publish).not.toHaveBeenCalled()
+  expect(ctx.enqueue).not.toHaveBeenCalled()
+  expect(ctx.record).not.toHaveBeenCalled()
+})
 
 it("tells the original group how to review or skip a task commit without issuing a remote approval code", async () => {
   const ctx = setup(true, true, false, "work")

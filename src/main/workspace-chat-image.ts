@@ -3,7 +3,7 @@ import { basename, isAbsolute } from "node:path"
 import type { ParsedDocument } from "./file-parser"
 import { documentImageLabel } from "./document-attachment-images"
 import { ordinaryDocumentSeal } from "./ordinary-attachment-provenance"
-import type { ChatImageRef, FileAttachment } from "../shared/file-attachment"
+import { displayedFigureNumber, type ChatImageRef, type FileAttachment } from "../shared/file-attachment"
 import { getThreadCore } from "./db"
 import { findBotWorkThreadOwner, verifyWorkConversationThread } from "./bots/conversation-link-authority"
 import { hasOrdinaryBotConversationShape } from "./bots/ordinary-thread-policy"
@@ -106,7 +106,8 @@ export async function stageOrdinaryDocument(
       const result = await stageChatImage(threadId, "embedded" + image.extension, image.bytes,
         { beforePublish: assertCurrent, draftWorkspace, signal, fileJobToken })
       if (!result.image) throw new Error("文档内嵌图片解码失败")
-      staged.push({ ...result.image, filename: documentImageLabel(attachment.filename, image.index), draftWorkspace })
+      staged.push({ ...result.image, filename: documentImageLabel(attachment.filename,
+        displayedFigureNumber(attachment, image.index) - 1), draftWorkspace })
     }
     assertCurrent()
     const result = { ...attachment, embeddedImages: staged }
@@ -123,7 +124,7 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
 export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void,
   inspect: { modelId?: string }): Promise<import("../shared/file-attachment").WorkspaceMentionInspection>
 export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest, assertSender: () => void,
-  inspect?: { modelId?: string }) {
+  inspect?: { modelId?: string }): Promise<FileAttachment | import("../shared/file-attachment").WorkspaceMentionInspection> {
   if (!request || typeof request.filePath !== "string" || request.filePath.length > 32_768 ||
       (!inspect && !(isChatImagePath(request.filePath) || isVisualDocumentPath(request.filePath))) ||
       (request.maxLength !== undefined && (!Number.isSafeInteger(request.maxLength) ||
@@ -143,6 +144,20 @@ export async function stageWorkspaceChatImage(request: WorkspaceChatImageRequest
     // The mention preview uses this endpoint only if the whole draft contains images.
     const endpoint = resolveEndpoint?.(true)
     assertCurrent()
+    // Typing a workspace reference must not start parsing a container. A real
+    // registration later pins its own handle, bytes and permissions via file-jobs.
+    if (endpoint && !isChatImagePath(candidate) && process.env.CMB_ATTACHMENT_ON_DEMAND === "1") {
+      const { isDeferredDocumentEnabled } = await import("./draft-excerpts")
+      await opened.assertPathIdentity()
+      const metadata = JSON.parse(assertCurrent().metadata || "{}")
+      const route = getProjectThreadSearchRoute(metadata)
+      const entry = route?.kind === "featureSession" ? "feature" : route ? "project" : "ordinary"
+      if (isDeferredDocumentEnabled({ kind: "thread", threadId, workspacePath, entry, fairText: true }))
+        return {
+          deferredDocument: true as const, filename: basename(candidate), size: opened.size,
+          mimeType: "application/octet-stream", chars: 0, firstAuthorOffset: null, imageCount: 0, endpoint
+        }
+    }
     const bytes = await readStableFileHandleBounded(opened, attachmentFileByteLimit(candidate))
     assertCurrent()
     if (isVisualDocumentPath(candidate) || (endpoint && !isChatImagePath(candidate))) {

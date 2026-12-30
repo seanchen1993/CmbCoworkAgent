@@ -1,4 +1,10 @@
+import type { DocumentTools } from "../shared/model-catalog"
 import type { DecisionModelApi } from "../shared/decision-model"
+import type {
+  StreamHealthCursor,
+  StreamHealthMetric,
+  StreamHealthPage
+} from "../shared/stream-health-metrics"
 import type {
   DesignRequirementPageRequest,
   DesignRequirementPageResult,
@@ -571,6 +577,15 @@ const electronAPI = {
     ipcRenderer.on(WINDOW_CLOSE_BEHAVIOR_CHANGED_CHANNEL, handler)
     return () => ipcRenderer.removeListener(WINDOW_CLOSE_BEHAVIOR_CHANGED_CHANNEL, handler)
   },
+  onFileProgramStep: (listener: (event: { threadId: string; id: string; step: string; started: number }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, data: Parameters<typeof listener>[0]) => listener(data)
+    ipcRenderer.on("file-runtime:step", handler)
+    return () => ipcRenderer.removeListener("file-runtime:step", handler)
+  },
+  downloadFileProgram: (id: string): Promise<string> => ipcRenderer.invoke("file-runtime:download", id),
+  fileProgramAvailable: (): Promise<boolean> => ipcRenderer.invoke("file-runtime:available"),
+  fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string): Promise<string> =>
+    ipcRenderer.invoke("file-runtime:action", { id, op, model, prompt }),
   getStartupView: (): Promise<StartupView> =>
     ipcRenderer.invoke(STARTUP_VIEW_GET_CHANNEL) as Promise<StartupView>,
   setStartupView: (view: StartupView): Promise<StartupView> =>
@@ -627,7 +642,12 @@ const electronAPI = {
     once: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcRenderer.once(channel, (_event, ...args) => listener(...args))
     },
-    invoke: (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args)
+    invoke: (channel: string, ...args: unknown[]) => {
+      // Only createFileJobsBridge can attach OS paths from Electron-backed files.
+      if (typeof channel !== "string" || (channel === "file-jobs:reserve" && args.length > 3))
+        return Promise.reject(new Error("附件来源无效"))
+      return ipcRenderer.invoke(channel, ...args)
+    }
   },
   process: {
     platform: process.platform,
@@ -778,6 +798,7 @@ async function invokeProjectAgent<T>(
 const api = {
   disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
   disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
+  attachmentOnDemand: process.env.CMB_ATTACHMENT_ON_DEMAND === "1",
   userDirectory: {
     search: (keyword: string) => ipcRenderer.invoke("userDirectory:search", keyword)
   } satisfies import("../shared/user-directory").UserDirectory,
@@ -1686,6 +1707,7 @@ const api = {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1707,6 +1729,7 @@ const api = {
           model: string
           inputModalities?: ("text" | "image")[]
           inputModalitiesDeclared?: boolean
+          documentTools?: DocumentTools
           hasApiKey: boolean
           maxTokens: number
           maxOutputTokens: number
@@ -1730,6 +1753,7 @@ const api = {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       hasApiKey: boolean
       maxTokens: number
       maxOutputTokens: number
@@ -1749,6 +1773,7 @@ const api = {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         hasApiKey: boolean
         maxTokens: number
         maxOutputTokens: number
@@ -1824,6 +1849,7 @@ const api = {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       apiKey?: string
       maxTokens?: number
       maxOutputTokens?: number
@@ -1840,6 +1866,7 @@ const api = {
     },
     upsertCustomConfig: (config: {
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       inputModalities?: ("text" | "image")[]
       id?: string
       name: string
@@ -4933,6 +4960,19 @@ const api = {
       opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:advancedFeatures", range, granularity, opts),
+    streamHealthPage: (
+      metric: StreamHealthMetric,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope,
+      cursor?: StreamHealthCursor
+    ): Promise<{ success: boolean; data?: StreamHealthPage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:streamHealthPage", metric, range, scope, cursor),
+    streamHealthTrace: (
+      traceId: string,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
+    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
+      ipcRenderer.invoke("dashboard:streamHealthTrace", traceId, range, scope),
     skillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

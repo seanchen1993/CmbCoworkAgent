@@ -11,6 +11,7 @@ export type ApprovalDecisionSource =
 
 export interface ApprovalBrokerRegistration {
   request: ApprovalRequest
+  desktopOwnerId?: number
   threadId: string
   runtimeThreadId: string
   /** Register during dispatch, including notices that direct the owner back to the desktop. */
@@ -167,6 +168,9 @@ export class ApprovalDecisionBroker {
   }): ApprovalBrokerDecisionResult {
     const registration = this.pending.get(input.requestId)
     if (!registration) return { accepted: false, reasonCode: "APPROVAL_NOT_FOUND" }
+    if (registration.desktopOwnerId !== undefined && (input.source.kind !== "desktop" ||
+      registration.desktopOwnerId !== input.source.webContentsId))
+      return { accepted:false,reasonCode:"APPROVAL_NOT_FOUND" }
     if (this.committing.has(input.requestId))
       return { accepted: false, reasonCode: "APPROVAL_COMMIT_IN_PROGRESS" }
     const decision = input.decision

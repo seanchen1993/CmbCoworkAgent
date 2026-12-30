@@ -459,7 +459,7 @@ async function main() {
     await privateRow.click()
     const postOnce = async () => {
       await page.getByRole("button", { name: "发群方式", exact: true }).click()
-      await page.getByRole("menuitem", { name: /仅这条发到群/ }).click()
+      await page.getByRole("menuitem", { name: /本轮同步到群/ }).click()
     }
     await postOnce()
     const input = page.getByRole("textbox", { name: "发到「" + title + "」", exact: true })

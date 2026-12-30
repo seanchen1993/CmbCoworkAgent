@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState } from "react"
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useId,
+  useMemo,
+  useRef,
+  useState
+} from "react"
+import type { LocalFilePreview } from "../../../../shared/attachment-preview"
 import type { BotFilePreviewTransport } from "../../../../shared/bots/contracts"
 import type { BotDeliveredFileSource } from "../../../../shared/bots/file-delivery"
 import { AlertCircle, ChevronLeft, ChevronRight, FileCode, Loader2 } from "lucide-react"
@@ -114,12 +125,27 @@ export interface TextFilePreviewAdapter {
   readBudget?: { maxBytes: number; maxPages: number }
 }
 
-export interface OfficeFilePreviewAdapter {
-  extensions: readonly string[]
-  component: React.ComponentType<{ preview: WorkspaceOfficePreviewData; filePath: string }>
+const OfficeFilePreview = lazy(() =>
+  import("./OfficeFilePreview").then((module) => ({ default: module.OfficeFilePreview }))
+)
+
+function OfficePreview({
+  preview,
+  filePath
+}: {
+  preview: WorkspaceOfficePreviewData
+  filePath: string
+}) {
+  return (
+    <Suspense fallback={<div className="p-6 text-muted-foreground">正在加载文档…</div>}>
+      <OfficeFilePreview preview={preview} filePath={filePath} />
+    </Suspense>
+  )
 }
 
 interface FileViewerProps {
+  /** Already authorized content. filePath is only a display label in this mode. */
+  localPreview?: LocalFilePreview
   transport?: BotFilePreviewTransport
   cacheNamespace?: string
   filePath: string
@@ -151,7 +177,6 @@ interface FileViewerProps {
   /** Stable per surface so a persisted file tab cancels the prior task's preview. */
   requestLane?: string
   textPreview?: TextFilePreviewAdapter
-  officePreview?: OfficeFilePreviewAdapter
 }
 
 interface TextPageLocation {
@@ -201,7 +226,59 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
 }
 
-export function FileViewer({
+function LocalPdf({ pdf, filePath }: { pdf: ArrayBuffer; filePath: string }) {
+  const [source, setSource] = useState<{ pdf: ArrayBuffer; url: string }>()
+  const mount = useCallback(
+    (node: HTMLDivElement | null) => {
+      if (!node) return
+      const url = URL.createObjectURL(new Blob([pdf], { type: "application/pdf" }))
+      setSource({ pdf, url })
+      return () => URL.revokeObjectURL(url)
+    },
+    [pdf]
+  )
+  return (
+    <div ref={mount} className="flex min-h-0 flex-1 flex-col">
+      {source?.pdf === pdf && <PDFViewer filePath={filePath} sourceUrl={source.url} />}
+    </div>
+  )
+}
+
+export function FileViewer(props: FileViewerProps): React.JSX.Element | null {
+  // Only the path-backed component can acquire grants, touch caches or resolve dependencies.
+  if (!("localPreview" in props)) return <PathFileViewer {...props} />
+  const { localPreview, filePath } = props
+  if (localPreview?.office) {
+    return <OfficePreview preview={localPreview.office} filePath={filePath} />
+  }
+  const pdf = localPreview?.pdf
+  if (
+    pdf instanceof ArrayBuffer &&
+    /^%PDF-\d\.\d/.test(new TextDecoder("latin1").decode(pdf.slice(0, 8)))
+  ) {
+    return <LocalPdf pdf={pdf} filePath={filePath} />
+  }
+  if (localPreview?.text) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {localPreview.truncated && (
+          <p role="status" className="px-4 py-2 text-xs text-muted-foreground">
+            仅预览部分正文
+          </p>
+        )}
+        <CodeViewer filePath={filePath} content={localPreview.text} hideHeader />
+      </div>
+    )
+  }
+  return (
+    <p role="status" className="p-5 text-sm text-muted-foreground">
+      {localPreview?.unavailable ||
+        (localPreview?.text === "" ? "暂无可预览的正文。" : "暂不支持预览此格式")}
+    </p>
+  )
+}
+
+function PathFileViewer({
   filePath,
   markdownBasePath,
   botDeliveryMarkdown,
@@ -222,7 +299,6 @@ export function FileViewer({
   htmlPreviewPolicy,
   requestLane,
   textPreview,
-  officePreview,
   transport = window.api.workspace,
   cacheNamespace = ""
 }: FileViewerProps): React.JSX.Element | null {
@@ -260,9 +336,7 @@ export function FileViewer({
       ? textPreview.component
       : undefined
   const textPreviewReadBudget = TextPreview ? textPreview?.readBudget : undefined
-  const OfficePreview = officePreview?.extensions.includes(ext)
-    ? officePreview.component
-    : undefined
+  const isOffice = /^(rtf|doc[xm]?|xls[xmb]?|ppt|pp[ts][xm])$/.test(ext)
   const fileTypeInfo = useMemo(() => getFileType(fileName), [fileName])
   const isBinary = useMemo(() => isBinaryFile(fileName), [fileName])
 
@@ -469,7 +543,7 @@ export function FileViewer({
           setError({ message: "Missing thread id for workspace file preview" })
           return
         }
-        if (OfficePreview) {
+        if (isOffice) {
           const previewSource = await previewSourceForPath(displayPath)
           if (generation !== generationRef.current) return
           // Keep structured payloads out of the ordinary text-only preview cache.
@@ -570,7 +644,7 @@ export function FileViewer({
     isBinary,
     lane,
     loadTextPreview,
-    OfficePreview,
+    isOffice,
     displayPath,
     previewSourceForPath,
     readingPosition,
@@ -814,7 +888,7 @@ export function FileViewer({
     return <BinaryFileViewer filePath={displayPath} size={media.size} />
   }
 
-  if (textPage?.office && OfficePreview) {
+  if (textPage?.office && isOffice) {
     return <OfficePreview preview={textPage.office} filePath={displayPath} />
   }
 

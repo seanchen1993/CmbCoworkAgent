@@ -133,6 +133,19 @@ describe("PDF chat attachments", () => {
     }
   })
 
+  it("rejects locked and damaged PDFs before publishing a new selection or preview", async () => {
+    const preview = vi.fn()
+    for (const input of [
+      fixture([text("SECRET")], "encrypted"),
+      new TextEncoder().encode("%PDF-1.7 SECRET").buffer,
+      new TextEncoder().encode("wrong format").buffer
+    ]) {
+      await expect(parseFileBytes("locked.pdf", input, 100, true, false, undefined,
+        { chatFile: true, fairText: true, localExcerpt: true }, preview)).rejects.toThrow(/加密、损坏/)
+    }
+    expect(preview).not.toHaveBeenCalled()
+  })
+
   it("limits page and visual work independently, retaining text on the 33rd visual page", async () => {
     const pages = Array.from(
       { length: 501 },
@@ -143,8 +156,8 @@ describe("PDF chat attachments", () => {
     expect(parsed.content).toContain("VALUE500")
     expect(parsed.content).not.toContain("VALUE501")
     expect(parsed.truncated).toBe(true)
-    expect(parsed.visualNotice).toMatch(/500.*32/)
-    expect(parsed.embeddedImageCount).toBe(32)
+    expect(parsed.visualNotice).toMatch(/500/)
+    expect(parsed.embeddedImageCount).toBe(33)
   })
 
   it("keeps cancellation distinct from a damaged document and can process another", async () => {

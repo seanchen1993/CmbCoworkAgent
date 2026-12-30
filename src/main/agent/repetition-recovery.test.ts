@@ -1139,8 +1139,12 @@ describe("recovery after built-in queries", () => {
       )
       expect(turn.total).toBe(1)
       expect(messages.at(-1)?.content).toBe("done")
-      if (mode === "write")
-        expect(await readFile(join(root, "note.txt"), "utf8")).toContain("saved")
+      if (mode === "write") {
+        // Windows PowerShell redirects with a UTF-16LE BOM.
+        const bytes = await readFile(join(root, "note.txt"))
+        const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf16le" : "utf8"
+        expect(bytes.toString(encoding)).toContain("saved")
+      }
     }
   )
 })

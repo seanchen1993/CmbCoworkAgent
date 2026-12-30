@@ -6,6 +6,7 @@ import { createHash } from "node:crypto"
 import {
   constants,
   copyFileSync,
+  cpSync,
   createReadStream,
   existsSync,
   mkdirSync,
@@ -13,7 +14,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync
 } from "node:fs"
@@ -74,6 +74,10 @@ function stageSources(host) {
     copyFileSync(join(root, name), dest, constants.COPYFILE_FICLONE)
   }
   copyFileSync(join(root, ".env"), join(host, ".env"))
+  const pub="resources/file-runtime/runtime-public.pem"
+  if(existsSync(join(root,pub)))copyFileSync(join(root,pub),join(host,pub))
+  const stage = "resources/file-runtime/stage"
+  if (existsSync(join(root, stage))) cpSync(join(root, stage), join(host, stage), { recursive: true })
   run(host, process.execPath, ["scripts/env-crypt.mjs", "decrypt-file", ".env"])
 }
 
@@ -121,7 +125,8 @@ function verifyPackage(load, unpacked) {
   verifyX64(join(sharp, "libvips-42.dll"))
   verifyX64(join(resources, "task-commit-git", "cmd", "git.exe"))
   verifyX64(join(resources, "bin", "win32", "rg.exe"))
-  assert(statSync(join(resources, "bin", "win32", "codex.exe.gz")).size > 0)
+  verifyX64(join(resources, "bin", "win32", "codex.exe"))
+  assert(!existsSync(join(resources, "bin", "win32", "codex.exe.gz")))
   load("./scripts/design-canvas-manifest.cjs").verifyDesignCanvasResources(resources)
   canvasPackage.assertCanvasPluginWorkerUnpacked(resources)
 
@@ -211,6 +216,15 @@ async function build(work) {
   const output = join(runtime, "dist")
   const unpacked = join(output, "win-unpacked")
   verifyPackage(load, unpacked)
+  const verifier = load("./scripts/file-runtime.cjs")
+  const b = join(unpacked, "resources", "file-runtime")
+  if (verifier.verifyRuntime(join(runtime, "resources", "file-runtime"), b, target, verifier.runtimeRequired(), false)) {
+    const { files, python } = JSON.parse(readFileSync(join(b, "manifest.json"), "utf8"))
+    verifyX64(join(b, python))
+    for (const name of Object.keys(files)) {
+      if (/\.(dll|pyd)$/i.test(name)) verifyX64(join(b, name))
+    }
+  }
 
   console.log("[5/5] Creating and testing ZIP")
   const zip = join(output, name + ".zip")

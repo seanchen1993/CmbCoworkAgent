@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import type { PreviewFigure, PreviewReader, SentDocumentReader } from "../../../../shared/attachment-preview"
 import { loadVisibleMessageImages, sharePreviewReads } from "@/lib/load-visible-message-images"
 import { Check, Clock3 } from "lucide-react"
-import { deliveryReceiptLabel, describeDelivery } from "@/lib/attachment-preflight"
+import { deliveryReceiptLabel, describeDelivery, hasTextGap } from "@/lib/attachment-preflight"
 import type { AttachmentDeliveryScope, AttachmentReceiptStatus } from "../../../../shared/attachment-delivery"
 import { AttachmentFigureList, PlainAttachmentCards } from "./AttachmentFigureList"
 
@@ -17,7 +17,7 @@ export function AttachmentReceipt({ scope, status }: {
   if (scope.omittedImages && (!status || status === "pending" || status === "confirmed"))
     return <span data-attachment-receipt className="order-last text-xs text-muted-foreground" title={label}>
       {deliveryReceiptLabel(status)} · {scope.omittedImages} 张图片未发送
-      {scope.textPlan?.partial && " · 正文不完整"}
+      {hasTextGap(scope) && " · 正文不完整"}
     </span>
   if (status && status !== "pending" && status !== "confirmed")
     return <div data-attachment-receipt className="max-w-full break-words text-xs text-status-warning">{label}</div>

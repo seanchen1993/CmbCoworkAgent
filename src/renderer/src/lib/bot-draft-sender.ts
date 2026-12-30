@@ -8,7 +8,7 @@ import {
 import type { QueuedMessage } from "../types"
 import type { ThreadActions } from "./thread-context"
 import { getQueuedBotMessageInput, getQueuedModelContent } from "./queued-message-content"
-import { reviewAttachmentChange, authorizeAttachmentDelivery, confirmTextDelivery, sameDeliveryScope } from "./attachment-preflight"
+import { assertStableAttachmentRoute, reviewAttachmentChange, authorizeAttachmentDelivery, confirmTextDelivery, sameDeliveryScope } from "./attachment-preflight"
 import { canonicalBotMessageInput } from "../../../shared/bots/message-mentions"
 import { botErrorMessage } from "./bot-error-message"
 import { attachmentFallbackText, type FileAttachment } from "../../../shared/file-attachment"
@@ -369,10 +369,15 @@ export class BotDraftSender {
           return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
             ...(this.projectMainThreadId ? { projectMainThreadId: this.projectMainThreadId } : {}),
             inputIds, userText: previous.userText, allowTextOnly,
+            ...(previous.selections ? { selections: previous.selections } : {}),
             ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
-        }, recipients => current() && (previous.allowTextOnly === true && recipients.every(item =>
-          sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||
-          confirmTextDelivery(recipients)), async recipients => {
+        }, recipients => {
+          if (!current()) return false
+          assertStableAttachmentRoute(previous.recipients, recipients)
+          return previous.allowTextOnly === true && recipients.every(item =>
+            sameDeliveryScope(previous.recipients.find(prior => prior.botId === item.botId)?.scope, item.scope)) ||
+            confirmTextDelivery(recipients)
+        }, async recipients => {
           if (current()) await reviewAttachmentChange(previous.recipients, recipients, undefined, false)
         })
         if (!current()) return

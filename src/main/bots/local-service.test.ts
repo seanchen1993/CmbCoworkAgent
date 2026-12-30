@@ -8,6 +8,9 @@ import type { BotRunPort } from "./host"
 
 const fixture = vi.hoisted(() => ({
   stop: vi.fn(),
+  releaseInactiveBotDrafts: vi.fn(),
+  sweepBotImageInputs: vi.fn(),
+  reclaimImageInputs: undefined as BotRunPort["reclaimImageInputs"],
   browserClose: vi.fn(),
   browserScope: vi.fn(),
   hasPersonalBrowserScope: vi.fn(),
@@ -51,8 +54,11 @@ vi.mock("../db/native-sqlite-adapter", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../db/native-sqlite-adapter")>()),
   openNativeSqliteDatabase: fixture.openDatabase
 }))
+vi.mock("./image-import", () => ({ sweepBotImageInputs: fixture.sweepBotImageInputs }))
 vi.mock("./store", () => ({
   BotStore: class {
+    setQaCleanup = vi.fn()
+    releaseInactiveBotDrafts = fixture.releaseInactiveBotDrafts
     restoreCombinedPublications = fixture.restoreCombinedPublications
     constructor(...args: unknown[]) {
       fixture.readReactions = args[6] as typeof fixture.readReactions
@@ -64,6 +70,7 @@ vi.mock("./host", () => ({
   LocalBotHost: class {
     constructor(_store: unknown, runtime: BotRunPort) {
       fixture.validateSkillSelection = runtime.validateSkillSelection
+      fixture.reclaimImageInputs = runtime.reclaimImageInputs
     }
     telemetry = { due: () => [], settle: () => 0 }
     stop = fixture.stop
@@ -133,6 +140,23 @@ beforeEach(() => {
 })
 
 describe("Bot local service shutdown", () => {
+  it("revokes orphaned drafts before startup cleanup and serializes a burst of releases", async () => {
+    const service = await import("./local-service")
+    const sweep = Promise.withResolvers<void>()
+    fixture.sweepBotImageInputs.mockReturnValueOnce(sweep.promise)
+    service.getLocalBotHost()
+    expect(fixture.releaseInactiveBotDrafts).toHaveBeenCalledOnce()
+    await Promise.resolve()
+    expect(fixture.sweepBotImageInputs).toHaveBeenCalledOnce()
+    const later = fixture.reclaimImageInputs!()
+    expect(fixture.reclaimImageInputs!()).toBe(later)
+    await Promise.resolve()
+    expect(fixture.sweepBotImageInputs).toHaveBeenCalledOnce()
+    sweep.resolve()
+    await later
+    expect(fixture.sweepBotImageInputs).toHaveBeenCalledTimes(2)
+  })
+
   it("wires shared result recovery once for the local host", async () => {
     const service = await import("./local-service")
     try {

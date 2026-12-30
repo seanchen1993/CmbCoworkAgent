@@ -216,6 +216,76 @@ describe("M4 project Zhaohu channels", () => {
     }
   )
 
+  it.each(["key_updates", "manual"] as const)("keeps App member references private on the project main thread (%s)", async mode => {
+    const ref = "c".repeat(64)
+    const f = fixture(async (task, host) => {
+      if (task.message === "帮我问问") {
+        expect(() => host.questionMentions(task.id, [ref])).toThrow("核实")
+        await host.searchGroupMembers(task.id, undefined, "小王", 0)
+        expect(host.questionMentions(task.id, [ref]).names).toEqual(["小王"])
+        expect(host.setReplyMentions(task.id, [ref])).toBe(1)
+        return { state: "completed", result: "请确认排期" }
+      }
+      return { state: "completed", result: "私下答复" }
+    })
+    Object.assign(f.client, { supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef: ref, name: "小王", role: "member" }], hasMore: false }) })
+    await f.prepare()
+    const group = await f.bind("alpha", "项目群", "private-reference")
+    const id = f.scopeId(group.id)
+    f.service.start()
+    f.host.setGroupPublicationMode(f.bot.id, id, mode)
+    await f.service.searchGroupMembers(id, "小王")
+    const select = (requestId: string, text: string) => f.host.sendImConversation(f.bot.id, id, requestId, text,
+      "app", [], undefined, undefined, [ref], ["小王"], group.version)
+    select("reference", "之前的排期")
+    await vi.waitFor(() => expect(f.received.length && f.store.getTask(f.received[0].id).state).toBe("completed"))
+    const config = f.host.getProjectConfig("alpha")!
+    expect(f.received[0]).toMatchObject({ threadId: config.mainThreadId, spaceId: config.spaceId,
+      origin: { kind: "user", mentionLabels: ["小王"] } })
+    expect(f.received[0].mockSource).toBeFalsy()
+    expect(f.received[0].origin.groupReplySource).toBeUndefined()
+    expect(f.host.groupTurnContext(f.received[0])).toContain(ref)
+    expect(f.client.submitReply).not.toHaveBeenCalled()
+    select("question", "帮我问问")
+    await vi.waitFor(() => expect(f.delivered()).toHaveLength(1))
+    expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
+      { type: "text", content: "请确认排期", mentionMemberRefs: [ref] }
+    ])
+    expect(f.errors).not.toHaveBeenCalled()
+  })
+
+  it("keeps project reference attachments private and rejects a changed project audience", async () => {
+    const f = fixture()
+    f.pauseWork()
+    const ref = "a".repeat(64)
+    Object.assign(f.client, { supportsGroupMentions: () => true,
+      searchGroupMembers: async () => ({ members: [{ memberRef: ref, name: "小王", role: "member" }], hasMore: false }) })
+    await f.prepare()
+    const group = await f.bind("alpha", "项目群", "reference-with-file")
+    const id = f.scopeId(group.id)
+    f.host.setGroupPublicationMode(f.bot.id, id, "key_updates")
+    await f.service.searchGroupMembers(id, "小王")
+    const scope = f.host.imAttachmentContext(f.bot.id, id).scope
+    const [file] = f.host.retainImSelection(f.bot.id, id, scope, [{
+      path: "/fixture/.bot-deliveries/" + "a".repeat(64) + "/report.txt",
+      attachment: { filename: "report.txt", filePath: "report.txt", size: 5, content: "draft", truncated: false, mimeType: "text/plain" }
+    }])
+    const send = (requestId: string) => f.host.sendImConversation(f.bot.id, id, requestId,
+      "看看他的修改", "app", [file.botInputId!], undefined, undefined, [ref], ["小王"], group.version)
+    send("draft")
+    const task = f.store.recentTasks().find(t => t.requestId === "draft")!
+    expect(task.threadId).toBe(f.host.getProjectConfig("alpha")!.mainThreadId)
+    expect(f.host.inputFilesForTask(task.id).map(input => input.id)).toEqual([file.botInputId])
+    expect(f.host.groupTurnContext(task)).toContain(ref)
+    f.host.setGroupPublicationMode(f.bot.id, id, "sync_conversation")
+    expect(() => send("stale")).toThrow("群消息输入框")
+    expect(f.db.exec("SELECT count(*) FROM bot_im_outbox")[0].values).toEqual([[0]])
+    await f.bind("alpha", "新项目群", "new-reference-target", group.id)
+    expect(f.host.groupTurnContext(task)).not.toContain(ref)
+    expect(() => send("rebound")).toThrow()
+  })
+
   it.each(["app", "group", "dm", "replace"] as const)("routes project mentions only to the admitted group (%s)", async mode => {
     const memberRef = "d".repeat(64)
     const f = fixture(async (task, host) => {

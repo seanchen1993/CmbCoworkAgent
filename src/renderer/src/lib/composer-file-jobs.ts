@@ -1,7 +1,10 @@
 import { rememberDraftDocument } from "./draft-document-tickets"
+import { rememberQaImport } from "./attachment-qa"
+import { initializeDraftSelection } from "./draft-selection"
+import { cleanIpcError } from "./harness-ipc-error"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
+import { attachmentFileByteLimit, attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
   attachmentImages, attachmentSourceBudgetError, isChatImagePath } from "../../../shared/file-attachment"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
@@ -22,7 +25,7 @@ export function browserFileBudgetError(files: readonly { name: string; size: num
     const retainedName = file.name.replace(/[. ]+$/, "")
     const image = isChatImagePath(retainedName)
     const maxBytes = image ? policy.maxImageBytes : policy.maxDocumentBytes
-    const limit = file.size > maxBytes
+    const limit = maxBytes < attachmentFileByteLimit(retainedName) && file.size > maxBytes
       ? `${image ? "单张图片" : "单个文档"}不能超过 ${maxBytes / (1024 * 1024)} MiB`
       : attachmentFileLimitError(retainedName, file.size)
     if (limit) return `文件“${file.name}”${limit}`
@@ -65,6 +68,51 @@ export function matchesDraftJob(file: FileAttachment, id: string, attempt?: numb
 export function holdsFileJob(files: readonly FileAttachment[], ticket: FileJobTicket) {
   return files.some(file => matchesDraftJob(file, ticket.attachmentId, ticket.attempt))
 }
+export function canAwaitFiles(rows: readonly ComposerFileRow[]) {
+  return rows.some(row => row.state !== "ready") &&
+    rows.every(row => row.state !== "failed" && row.state !== "cancelled")
+}
+
+/** An import can start inside Send (typed @path or a newly bound Bot).
+ * Release the submit lock on Stop without discarding the still-running import. */
+export function waitForFilePreparation<T>(pending: Promise<T>, signal: AbortSignal) {
+  const stop = Promise.withResolvers<undefined>()
+  const cancel = () => stop.resolve(undefined)
+  if (signal.aborted) cancel()
+  else signal.addEventListener("abort", cancel, { once: true })
+  return Promise.race([pending, stop.promise]).finally(() => signal.removeEventListener("abort", cancel))
+}
+
+/** Wait only for the exact attempts present when Send was pressed. No retry,
+ * edit, persisted draft or replacement can inherit this one-shot intent. */
+export function waitForComposerFiles(
+  rows: readonly ComposerFileRow[], files: readonly FileAttachment[], version: string
+) {
+  const pending = rows.filter(row => row.state !== "ready")
+  let live = canAwaitFiles(rows)
+  return {
+    cancel() { live = false },
+    check(current: readonly ComposerFileRow[], attachments: readonly FileAttachment[], key: string) {
+      if (!live) return "cancel" as const
+      live = false
+      if (key !== version || current.length !== rows.length ||
+          current.some((row, i) => row.id !== rows[i].id || row.attempt !== rows[i].attempt ||
+            row.state === "failed" || row.state === "cancelled") ||
+          files.some(file => !attachments.includes(file)) ||
+          attachments.some(file => !files.includes(file) && (
+            (file.selection && file.selection.text !== "auto") ||
+            !pending.some(row => matchesDraftJob(file, row.id, row.attempt))
+          ))) return "cancel" as const
+      if (canAwaitFiles(current)) {
+        live = true
+        return "waiting" as const
+      }
+      return pending.every(row => attachments.some(file => matchesDraftJob(file, row.id, row.attempt)))
+        ? "send" as const : "cancel" as const
+    }
+  }
+}
+
 interface JobOptions {
   scope: FileJobScope | null
   key: string
@@ -335,6 +383,45 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
+  /** Keep the detached excerpt as the only published card until the host accepts
+   * the new private input. The editor anchor survives, the file grant does not. */
+  async pickBotReplacement(old: FileAttachment, maxChars: number, current: () => boolean) {
+    const { scope, context, budget, validate } = this.options()
+    if (scope?.kind !== "bot" || scope.groupId || !old.originalUnavailable || old.botInputId ||
+        !this.live || !current()) return []
+    const api = window.api.file
+    const result = await api.select(scope)
+    if (result.error) throw new Error(result.error)
+    if (result.canceled || !this.live || !current()) return []
+    if (result.files.length !== 1) throw new Error("请为该项重新选择一个文件。")
+    const totals = budget()
+    const remaining = { ...totals, count: Math.max(0, totals.count - 1),
+      bytes: Math.max(0, totals.bytes - old.size), chars: Math.max(0, totals.chars - old.content.length),
+      jobIds: totals.jobIds?.filter(id => id !== fileJobId(old)) }
+    const attachmentId = old.attachmentId ?? crypto.randomUUID()
+    const [ticket] = await api.reserveJobs({ ...scope, ...context?.() }, [{
+      attachmentId, attempt: 1, source: { kind: "selected", ...result.files[0] }
+    }], remaining)
+    let accepted = false
+    try {
+      if (!this.live || !current()) return []
+      await api.activateJob(ticket)
+      const file = await api.runJob(ticket, undefined, scope.fairText ? MAX_ATTACHMENT_TOTAL_CHARS : maxChars, remaining)
+      if (!this.live || !current()) return []
+      validate?.(file)
+      if (!file.botInputId) throw new Error("未能保留所选原文件，原草稿已保留。")
+      const picked = { ...initializeDraftSelection(file, scope), attachmentId }
+      await api.acceptJob(ticket)
+      accepted = true
+      if (!this.live || !current()) return []
+      rememberDraftDocument(picked, ticket)
+      rememberQaImport(picked, ticket, scope)
+      return [picked]
+    } finally {
+      if (!accepted) await api.cancelJob(ticket).catch(() => undefined)
+    }
+  }
+
   add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => unknown) => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
     const budget = this.options().budget()
@@ -349,7 +436,7 @@ export class ComposerFileJobs {
     const bytes = inputs.flatMap((input): { name: string; size: number }[] =>
       input.kind === "file" ? [input.file] :
         input.kind === "clipboard" ? [{ name: input.filename, size: input.size }] : [])
-    const error = browserFileBudgetError(bytes, budget.bytes)
+    const error = browserFileBudgetError(bytes, budget.bytes, policy)
     if (error) {
       forgetPaste(inputs)
       throw new Error(error)
@@ -421,7 +508,10 @@ export class ComposerFileJobs {
       const nextBudget = paths.length ? botMentionTextBudgets(paths, remaining) : undefined
       const tickets = await window.api.file.reserveJobs({ ...scope, ...this.options().context?.() }, current.map(row => ({
         attachmentId: row.id, attempt: row.attempt, source: source(this.inputs.get(row.id)!)
-      })), budget())
+      })), budget(), current.map(row => {
+        const input = this.inputs.get(row.id)
+        return input?.kind === "file" ? input.file : null
+      }))
       let priorText = Promise.resolve()
       await Promise.all(tickets.map(async ticket => {
         if (!this.current(ticket.attachmentId, ticket.attempt)) {
@@ -460,7 +550,8 @@ export class ComposerFileJobs {
     if (input?.kind === "clipboard") window.api.file.forgetClipboardImage(input.token)
     const canRetry = input?.kind === "file" || input?.kind === "workspace"
     if (!canRetry) this.inputs.delete(id)
-    this.patch(id, { state: "failed", error: failure.message, canRetry, receiptToken: undefined })
+    const message = cleanIpcError(failure).split(/\r?\n/, 1)[0]
+    this.patch(id, { state: "failed", error: message || "文件准备失败", canRetry, receiptToken: undefined })
     try { this.options().onError?.(id, failure) } catch { /* Error reporting must not change job state. */ }
   }
   private async run(ticket: FileJobTicket, scope: FileJobScope) {
@@ -491,12 +582,14 @@ export class ComposerFileJobs {
       if (!this.current(id, attempt)) return
       this.options().validate?.(result)
       const { workspacePath, publish, retract } = this.options()
-      const tagged: TaggedFile = { ...result, attachmentId: result.attachmentId ?? id, draftJobId: id, draftJobAttempt: attempt }
+      const tagged: TaggedFile = { ...initializeDraftSelection(result, scope),
+        attachmentId: result.attachmentId ?? id, draftJobId: id, draftJobAttempt: attempt }
       if (workspacePath && input.kind === "workspace") {
         tagged.draftWorkspaceJob = workspacePath.replace(/[/\\]+$/, "") + "/" + input.filePath.replace(/^[/\\]+/, "")
         tagged.draftJobWorkspace = workspacePath
       }
       rememberDraftDocument(tagged, ticket)
+      rememberQaImport(tagged, ticket, scope)
       this.transfers.set(id, () => retract(id))
       ComposerFileJobs.saving.set(this.key, this)
       this.patch(id, { state: "saving", receiptToken: ticket.token, receiptScope: scope })

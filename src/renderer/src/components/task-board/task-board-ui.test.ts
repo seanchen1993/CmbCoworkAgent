@@ -299,8 +299,11 @@ describe("任务看板交互", () => {
     }
   })
 
-  it.each([["chat", "聊天交办"], ["manual", "手动创建"], ["feature", "特性卡"]] as const)("渲染 %s 卡片来源", (taskOriginKind, label) => {
-    expect(renderToStaticMarkup(createElement(TaskCard, { work: boardWork({ taskOriginKind }), onOpen: vi.fn() }))).toContain(label)
+  it.each([["chat", "Bot 创建"], ["manual", "手动创建"], ["feature", "特性卡"]] as const)("渲染 %s 卡片来源", (taskOriginKind, label) => {
+    const card = renderToStaticMarkup(createElement(TaskCard, { work: boardWork({ taskOriginKind }), onOpen: vi.fn() }))
+    expect(card).toContain(label)
+    // Static markup retains the original text even when the badge uppercases it on screen.
+    expect(card).not.toMatch(new RegExp(`\\buppercase\\b[^>]*>${label}<`))
   })
 
   it("看板分页沿用同一搜索条件，保留聊天交办", () => {

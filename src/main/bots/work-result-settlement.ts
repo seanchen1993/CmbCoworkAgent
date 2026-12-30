@@ -17,7 +17,7 @@ export function needsBoardResponse(task: BotTask, work: BotWorkSummary): boolean
   if (work.boardStatus !== "in_progress" && work.boardStatus !== "in_review") return false
   if (task.origin.kind === "work") return work.completionPolicy !== "chat_continuous"
   if (task.origin.kind === "bot") return task.origin.expectsReply && !!task.origin.collaborationExecution &&
-    work.completionPolicy === "review_required"
+    (work.completionPolicy === "review_required" || work.completionPolicy === "bot_review")
   if (task.origin.kind !== "user") return false
   return isBoardCommentTurn(task) || (work.completionPolicy !== "chat_continuous" &&
     (work.taskOriginKind === "manual" || task.requestId.startsWith("work-start-") || task.requestId.startsWith("board-reject-")))
@@ -106,6 +106,9 @@ export interface BotWorkResultReviewRecord {
 }
 
 export type BotWorkAcceptance = { workId: string; expectedVersion: number; executionTaskId: string }
+
+/** The final assistant row and the original peer file versions delivered by this run. */
+export type PeerWorkDelivery = { messageId: string; files: BotDeliveredFile[] }
 
 export interface BotWorkResultPublication {
   /** The parent accepted only these submissions. Acknowledgement still checks each live task. */

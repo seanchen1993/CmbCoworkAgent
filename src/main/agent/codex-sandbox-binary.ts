@@ -6,6 +6,11 @@ import { createGunzip } from "node:zlib"
 
 const pending = new Map<string, Promise<void>>()
 
+// Never redirect sandbox execution to PATH when the installed binary is missing.
+export function resolveCodexExe(exePath: string, packaged: boolean, exists: boolean) {
+  return packaged || exists ? exePath : undefined
+}
+
 /** App-owned resource only. Share extraction between concurrent model turns. */
 export function ensureCodexExe(exePath: string): Promise<void> {
   const existing = pending.get(exePath)

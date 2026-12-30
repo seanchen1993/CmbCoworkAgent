@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path"
 import { tool } from "langchain"
 import { z } from "zod"
 import { BotError } from "../../shared/bots/contracts"
+import { withFileOperation, withWorkspaceExecution } from "../agent/file-operation-lock"
 
 async function authorizedProject(projectId: string, remote: boolean) {
   const { imFeatureBindingService, desktopFeatureCatalog } =
@@ -46,7 +47,8 @@ type BotContextProject = Awaited<ReturnType<typeof readBotContextProject>>
 export function createBotProjectKnowledgeTool(
   projectIds: readonly string[],
   remote: boolean,
-  checkRequest: (projectId: string) => void
+  checkRequest: (projectId: string) => void,
+  signal?: AbortSignal
 ) {
   return tool(
     async ({ knowledgeBaseId, path = ".", action, offset = 0 }) => {
@@ -95,36 +97,75 @@ export function createBotProjectKnowledgeTool(
       const part = relative(root, target)
       if (isAbsolute(part) || part.split(sep).some((segment) => segment.startsWith(".")))
         throw new BotError("INVALID_INPUT", "资料路径不属于此项目资料库。")
-      checkRequest(owner)
-      let result
-      if (action === "list") {
-        const entries: { name: string; directory: boolean }[] = []
-        let index = 0
-        const dir = await opendir(target)
-        for await (const entry of dir) {
-          if (entry.name.startsWith(".") || (!entry.isFile() && !entry.isDirectory())) continue
-          if (index++ < offset) continue
-          if (entries.length === 64) break
-          entries.push({ name: entry.name, directory: entry.isDirectory() })
-        }
-        result = {
-          entries,
-          nextOffset: index > offset + entries.length ? offset + entries.length : null
-        }
-      } else {
-        const { getWorkspaceFilePreviewClient } = await import("../workspace-file-preview/client")
-        const office = /\.(docx|xlsx)$/i.test(path) || undefined
-        const { result: page } = await getWorkspaceFilePreviewClient().readText(
-          { knowledgeBaseRootPath: root, filePath: target },
-          undefined,
-          offset,
-          randomUUID(),
-          office
-        )
-        result = { content: page.office ?? page.content, nextOffset: page.nextOffset }
+      // A binding or symlink may change while this caller waits behind a writer.
+      const revalidate = async () => {
+        signal?.throwIfAborted()
+        checkRequest(owner)
+        if ((await realpath(resolve(root, path))) !== target || (await realpath(target)) !== target)
+          throw new BotError("CONFLICT", "项目资料已变化，请重新打开。")
       }
+      const result =
+        action === "list"
+          ? await withWorkspaceExecution(
+              root,
+              "search",
+              async () => {
+                await revalidate()
+                const entries: { name: string; directory: boolean }[] = []
+                let index = 0
+                const dir = await opendir(target)
+                for await (const entry of dir) {
+                  signal?.throwIfAborted()
+                  if (entry.name.startsWith(".") || (!entry.isFile() && !entry.isDirectory()))
+                    continue
+                  if (index++ < offset) continue
+                  if (entries.length === 64) break
+                  entries.push({ name: entry.name, directory: entry.isDirectory() })
+                }
+                return {
+                  entries,
+                  nextOffset: index > offset + entries.length ? offset + entries.length : null
+                }
+              },
+              signal
+            )
+          : await withFileOperation(
+              root,
+              target,
+              "read",
+              async (_, physical) => {
+                if (physical !== target)
+                  throw new BotError("CONFLICT", "项目资料已变化，请重新打开。")
+                const { getWorkspaceFilePreviewClient } =
+                  await import("../workspace-file-preview/client")
+                await revalidate()
+                const client = getWorkspaceFilePreviewClient()
+                const requestId = randomUUID()
+                const cancel = () => client.cancelLatest(requestId)
+                signal?.throwIfAborted()
+                signal?.addEventListener("abort", cancel, { once: true })
+                try {
+                  const { result: page } = await client.readText(
+                    { knowledgeBaseRootPath: root, filePath: target },
+                    undefined,
+                    offset,
+                    requestId,
+                    /\.(docx|xlsx)$/i.test(path) || undefined
+                  )
+                  return { content: page.office ?? page.content, nextOffset: page.nextOffset }
+                } finally {
+                  signal?.removeEventListener("abort", cancel)
+                }
+              },
+              signal
+            )
+      signal?.throwIfAborted()
       const current = await check()
-      if (current.root !== root || (await realpath(target)) !== target)
+      if (
+        current.root !== root ||
+        (await realpath(resolve(root, path))) !== target ||
+        (await realpath(target)) !== target
+      )
         throw new BotError("CONFLICT", "项目资料已变化，请重新打开。")
       checkRequest(current.owner)
       return JSON.stringify(result)

@@ -19,7 +19,7 @@ class OwnedStdioTransport extends StdioClientTransport {
 }
 
 type Session = {
-  transport: StdioClientTransport
+  transport?: StdioClientTransport
   ready: Promise<Client>
   refresh?: Promise<void>
   initialized?: boolean
@@ -48,18 +48,14 @@ export class OnDemandStdio {
   }
 
   constructor(
-    private readonly config: StdioServerParameters,
+    private readonly config: StdioServerParameters | (() => Promise<StdioServerParameters>),
     private readonly policy: StdioLifecycle,
     private readonly publish: (tools: Record<string, unknown>[]) => void
   ) {}
 
   private open(): Session {
-    const transport = new OwnedStdioTransport({
-      ...this.config,
-      ...(this.config.env && { env: { PATH: process.env.PATH ?? "", ...this.config.env } })
-    })
     const client = new Client({ name: adapterPackage.name, version: adapterPackage.version })
-    const session: Session = { transport, users: 0, ready: Promise.resolve(client) }
+    const session: Session = { users: 0, ready: Promise.resolve(client) }
     this.session = session
     client.onclose = () => {
       if (this.session === session) {
@@ -73,6 +69,13 @@ export class OnDemandStdio {
 
   private async initialize(session: Session, client: Client): Promise<Client> {
     try {
+      // Share interpreter validation with concurrent callers, and never start a retired plugin.
+      const config = typeof this.config === "function" ? await this.config() : this.config
+      if (this.session !== session) throw new Error("MCP provider was disabled or reconfigured")
+      session.transport = new OwnedStdioTransport({
+        ...config,
+        ...(config.env && { env: { PATH: process.env.PATH ?? "", ...config.env } })
+      })
       await client.connect(session.transport)
       await this.readManifest(session, client)
       session.initialized = true
@@ -146,6 +149,7 @@ export class OnDemandStdio {
   private retire(session: Session): Promise<void> {
     clearTimeout(session.timer)
     this.session = undefined
+    if (!session.transport) return Promise.resolve()
     this.closing = session.transport
       .close()
       .catch((error) => {

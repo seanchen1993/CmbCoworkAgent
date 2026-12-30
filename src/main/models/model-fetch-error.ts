@@ -1,3 +1,5 @@
+/** Only constructed locally with safe descriptions, never upstream response text. */
+export class FileModelError extends Error {}
 // Distinguish a stalled HTTP 200 stream from user cancellation and pre-header timeouts.
 export const MODEL_STREAM_IDLE_TIMEOUT = "MODEL_STREAM_IDLE_TIMEOUT"
 
@@ -7,6 +9,7 @@ export interface FetchErrorInfo {
   status: number
   /** Upstream request id (x-request-id), when present. */
   requestId?: string
+  fileRequest?: boolean
   /** Raw response body text — the only schema-independent source of the real
    *  reason. Surfaced even when the SDK drops a non-OpenAI error envelope. */
   rawBody?: string

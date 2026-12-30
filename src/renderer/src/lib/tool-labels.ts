@@ -46,6 +46,7 @@ export const IN_APP_BROWSER_TOOL_LABELS: Record<string, string> = {
 
 const TOOL_LABELS: Record<string, string> = {
   read_file: "读取文件",
+  run_file_program: "处理文件",
   write_file: "写入文件",
   edit_file: "编辑文件",
   canvas_batch_edit: "批量编辑画布",
@@ -98,7 +99,16 @@ function formatMappedLabel(
 }
 
 export function getChineseLabel(toolName: string, options?: ToolLabelOptions): string | null {
-  void options
+  if (toolName === "view_attachment_image") return "查看附件图片"
+  if (toolName === "read_attachment_text") {
+    switch (options?.args?.op) {
+      case "structure": return "查看附件结构"
+      case "table": return "读取表格"
+      case "search": return "检索附件"
+      case "tail": return "读取附件末尾"
+      default: return "读取附件"
+    }
+  }
   return TOOL_LABELS[toolName] ?? null
 }
 

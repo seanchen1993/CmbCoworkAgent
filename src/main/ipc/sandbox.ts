@@ -694,7 +694,11 @@ export function registerSandboxHandlers(ipcMain: IpcMain): void {
     const recipient = approvalDecisionBroker.getDesktopRecipient()
     if (!recipient || event.sender !== recipient || event.senderFrame !== event.sender.mainFrame) return []
     return Array.from(pendingApprovals.values())
-      .filter((pending) => pending.threadId === threadId)
+      .filter((pending) => {
+        if (pending.threadId !== threadId) return false
+        const owner = approvalDecisionBroker.get(pending.request.id)?.desktopOwnerId
+        return owner === undefined || owner === recipient.id
+      })
       .map((pending) => {
         // Bind a deferred request to its first trusted recipient. Never replace
         // an existing push owner just because a different window asks for it.

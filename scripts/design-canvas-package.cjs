@@ -1,5 +1,5 @@
 const { lstatSync } = require("node:fs")
-const { join } = require("node:path")
+const { join, normalize } = require("node:path")
 
 const WORKER_ENTRY = "out/main/design-canvas-plugin-worker.js"
 const REQUIRED_ASAR_ENTRIES = [
@@ -23,10 +23,10 @@ function assertCanvasPluginWorkerUnpacked(resourcesDir) {
 
 function assertCanvasAsarEntries(archive, asarModule = require("@electron/asar")) {
   for (const entry of REQUIRED_ASAR_ENTRIES) {
-    const stat = asarModule.statFile(archive, entry)
+    const stat = asarModule.statFile(archive, normalize(entry))
     if (!stat) throw new Error(`Missing packaged canvas entry: ${entry}`)
   }
-  const worker = asarModule.statFile(archive, WORKER_ENTRY)
+  const worker = asarModule.statFile(archive, normalize(WORKER_ENTRY))
   if (!worker?.unpacked) throw new Error(`Canvas plugin worker is not marked unpacked: ${WORKER_ENTRY}`)
   return true
 }

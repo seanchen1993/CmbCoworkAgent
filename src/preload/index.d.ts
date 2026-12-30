@@ -1,5 +1,11 @@
+import type { DocumentTools } from "../shared/model-catalog"
 import type { BotTraceAttribution } from "../shared/bots/telemetry"
 import type { DecisionModelApi } from "../shared/decision-model"
+import type {
+  StreamHealthCursor,
+  StreamHealthMetric,
+  StreamHealthPage
+} from "../shared/stream-health-metrics"
 import type {
   DesignRequirementPageRequest,
   DesignRequirementPageResult,
@@ -390,6 +396,10 @@ interface ElectronAPI {
   getWindowCloseBehavior: () => Promise<WindowCloseBehavior>
   setWindowCloseBehavior: (behavior: WindowCloseBehavior) => Promise<WindowCloseBehavior>
   onWindowCloseBehaviorChanged: (callback: (behavior: WindowCloseBehavior) => void) => () => void
+  onFileProgramStep: (listener: (event:{threadId:string; id:string; step:string; started:number}) => void) => () => void
+  downloadFileProgram: (id: string) => Promise<string>
+  fileProgramAvailable: () => Promise<boolean>
+  fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string) => Promise<string>
   getStartupView: () => Promise<StartupView>
   setStartupView: (view: StartupView) => Promise<StartupView>
   getNewThreadModelPriority: () => Promise<NewThreadModelPriority>
@@ -1200,6 +1210,7 @@ interface DashboardPluginAggregate {
 interface CustomAPI {
   disabledAttachmentV2Writes?: string
   disabledAttachmentD41?: boolean
+  attachmentOnDemand?: boolean
   userDirectory: import("../shared/user-directory").UserDirectory
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
@@ -1554,6 +1565,7 @@ interface CustomAPI {
         model: string
         inputModalities?: ("text" | "image")[]
         inputModalitiesDeclared?: boolean
+        documentTools?: DocumentTools
         imageInputLimits?: ImageInputLimits
         hasApiKey: boolean
         maxTokens: number
@@ -1575,6 +1587,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       hasApiKey: boolean
       maxTokens: number
@@ -1641,6 +1654,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
@@ -1662,6 +1676,7 @@ interface CustomAPI {
       model: string
       inputModalities?: ("text" | "image")[]
       inputModalitiesDeclared?: boolean
+      documentTools?: DocumentTools
       imageInputLimits?: ImageInputLimits
       apiKey?: string
       maxTokens?: number
@@ -3558,6 +3573,17 @@ interface CustomAPI {
       granularity: "day" | "week" | "month" | "custom",
       opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
+    streamHealthPage: (
+      metric: StreamHealthMetric,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope,
+      cursor?: StreamHealthCursor
+    ) => Promise<{ success: boolean; data?: StreamHealthPage; error?: string }>
+    streamHealthTrace: (
+      traceId: string,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
+    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
     skillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

@@ -1,3 +1,4 @@
+import { FileProgramStep, FileSkillSteps } from "./FileProgramStep"
 import "./compact-tool-group.css"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
@@ -1482,6 +1483,11 @@ function MessageBubbleImpl({
                 )
               }
 
+              if (resolvedToolCall.name === "run_file_program") {
+                return <FileProgramStep key={toolId} threadId={threadId} call={resolvedToolCall}
+                  result={result?.content} status={inferredStatus} />
+              }
+
               if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
                 const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus
                 const linkedRun = resolvedToolCall.name === "workflow" && displayStatus === "completed" && !result?.is_error
@@ -1524,6 +1530,7 @@ function MessageBubbleImpl({
                   key={toolId}
                   className={compactFallback ? "compact-tools" : "rounded-sm border overflow-hidden border-border bg-background-elevated"}
                 >
+                  {(resolvedToolCall.name === "read_attachment_text" || resolvedToolCall.name === "view_attachment_image") && <FileSkillSteps result={result?.content} />}
                   {/* 可折叠的工具标题 */}
                   <div className={compactFallback ? "compact-line" : "flex w-full items-center hover:bg-muted/50 transition-colors"}>
                     <button

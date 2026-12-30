@@ -19,6 +19,7 @@ import {
   isModelAvailable,
   isModelSelectable,
   isValidSapId,
+  declaredDocumentTools,
   modelInputModalities,
   type BuiltinModelLockedField,
   type RemoteModelCatalogItem
@@ -210,6 +211,7 @@ function normalizeDefinition(
     id,
     name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : model,
     baseUrl: requireUrl(item.baseUrl),
+    ...declaredDocumentTools(item.documentTools),
     inputModalities: modelInputModalities(item.inputModalities),
     inputModalitiesDeclared: Array.isArray(item.inputModalities) &&
       (item.inputModalities.includes("text") || item.inputModalities.includes("image")),

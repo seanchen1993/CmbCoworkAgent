@@ -1,4 +1,5 @@
 import { canReadBotFeatures } from "./mock-runtime-policy"
+import { collaborationTurn } from "./collaboration-turn"
 import { MAX_ATTACHMENT_PICKER_FILES } from "../../shared/file-attachment"
 import { tool } from "langchain"
 import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
@@ -6,6 +7,7 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import { WorkOriginalDeclined } from "./input-files"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { WorkInputChanged, WorkUpdateUnavailable } from "./work-update-policy"
@@ -111,12 +113,14 @@ export function createBotWorkTools(
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).optional().describe(
     (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
-    " Choose only the attachments this assignment needs. The host transfers their retained bytes. Do not substitute source paths. If images are present, explicitly select the required IDs or pass [] for no attachments."
+    " Request only originals actually needed by the work (e.g. editing the source file). " +
+    "Omit for normal Q&A or when text suffices. The host asks the user before transfer. " +
+    "For images select the required IDs or pass [] for no attachments. Never substitute paths or retry a denied transfer."
   )
   const invoke = async (
     name: string,
     config: { toolCall?: { id?: string; args?: Record<string, unknown> } },
-    action: (host: LocalBotHost) => unknown | Promise<unknown>
+    action: (host: LocalBotHost, peerAcceptance: boolean) => unknown | Promise<unknown>
   ) => {
     const callId = config.toolCall?.id
     const args = config.toolCall?.args
@@ -135,9 +139,12 @@ export function createBotWorkTools(
       const reference = current?.origin?.kind === "user" ? current.origin.workReference : undefined
       if (reference && (name === "bot_work_create" || (args?.workId && args.workId !== reference.workId)))
         throw new Error("请使用本条消息已引用的原任务，不能新建或改投其他任务。")
-      if (current && typeof args?.workId === "string")
+      // The caller can accept only the host's bound submission. Never query
+      // another Bot's work (including feature ownership) by a supplied ID.
+      const peerAcceptance = name === "bot_work_complete" && current?.origin?.kind === "bot" && collaborationTurn(current) === "report"
+      if (current && typeof args?.workId === "string" && !peerAcceptance)
         host.assertOrdinaryWorkToolTarget(current, args.workId.trim())
-      const receipt = await action(host)
+      const receipt = await action(host, peerAcceptance)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
         const outcome = receipt as { outcome?: string; accepted?: boolean; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
@@ -150,6 +157,8 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
+      if (cause instanceof WorkOriginalDeclined)
+        return JSON.stringify({ kind: "original-transfer-declined", dispatched: false, reason: cause.message })
       if (cause instanceof WorkImageSelectionRequired && callId)
         return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
       if (cause instanceof WorkInputChanged) {
@@ -620,7 +629,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host validates the workspace and asks before transferring requested original files. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,
@@ -729,8 +738,8 @@ export function createBotWorkTools(
     ...(["complete", "continue"] as const).map((action) =>
       tool(
         async ({ requestKey, workId, expectedVersion }, config) =>
-          invoke(`bot_work_${action}`, config, async (host) => {
-            if (action === "complete" && task.origin?.kind === "work_result")
+          invoke(`bot_work_${action}`, config, async (host, peerAcceptance) => {
+            if (action === "complete" && (task.origin?.kind === "work_result" || peerAcceptance))
               return host.acceptWorkResult(taskId, workId, expectedVersion)
             const work = await host.changeWorkFromTool(
               { taskId, callId: config.toolCall!.id!, key: requestKey },
@@ -794,7 +803,8 @@ export function createBotWorkResultTools(
     try {
       signal.throwIfAborted()
       if (!callId) throw new Error("只有原主 Bot 的当前结果回合可以处理此结果。")
-      if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "review" || getHookAgentIdFromRequest(config))
+      const peerRepair = name === "bot_work_result_continue" && collaborationTurn(task) === "report"
+      if ((!peerRepair && (task.origin.kind !== "work_result" || task.origin.review?.phase !== "review")) || getHookAgentIdFromRequest(config))
         return botToolControlMessage("result_tool_outside_review", { id: callId, name })
       const receipt = await action()
       if (attempt?.isRetry && receipt && typeof receipt === "object" &&
@@ -863,6 +873,7 @@ export function createBotWorkResultTools(
     tool(async (input, config) => invoke("bot_work_result_continue", config, () =>
       // Existing commit validates the live request, cancellation, takeover,
       // newer input, repeated gaps and persisted follow-up budget atomically.
+      task.origin.kind === "bot" ? getHost().continuePeerSubmission(task.id, input) :
       getHost().commitWorkResultReview(task.id,
         { kind: "repair", gap: input.gap, instruction: input.instruction, evidenceIds: [] }, [], [], undefined, undefined, true)), {
       name: "bot_work_result_continue", metadata,

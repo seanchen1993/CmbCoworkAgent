@@ -59,6 +59,8 @@ export function createForegroundWorkBudget(options: {
         return
       // A synchronous child/workflow blocks the caller for its entire lifetime.
       // Persistent work is the asynchronous executor available to a main Bot.
+      // Attachment grants belong to this turn. A background task cannot inherit them.
+      if (!handoffRequired && (name === "run_file_program" || name === "view_attachment_image")) return
       const exhausted =
         name === "task" ||
         name === "workflow" ||

@@ -3,6 +3,8 @@ import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
 import { isDeepStrictEqual } from "node:util"
 import type { StdioServerParameters } from "@modelcontextprotocol/sdk/client/stdio.js"
+import { builtinPython, pluginCommand, pluginEnv, pluginPythonMode } from "../plugins/python"
+import { resolveMarketRuntimePath } from "../services/market-content"
 import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
 import { usesBundledPlaywrightCatalog } from "../browser/cdp/browser-playwright-mcp-connector"
 import playwrightCatalog from "../browser/cdp/playwright-mcp-catalog.generated.json"
@@ -53,6 +55,8 @@ interface CapabilitySource {
   priority: number
   scope: "global" | "plugin-active" | "plugin-installed"
   pluginId?: string
+  pythonRoot?: string
+  pythonMode?: "builtin" | "system"
   fallback?: McpFallbackPolicy
   aliasSlot?: number
   pluginVersion?: string
@@ -92,6 +96,8 @@ function toPluginSources(): CapabilitySource[] {
     const configPath = join(plugin.path, ".mcp.json")
     const servers = parseMcpJsonFile(configPath)
     if (!servers) continue
+    const pythonMode = Object.values(servers).some(server => server.command)
+      ? pluginPythonMode(plugin.path) : undefined
 
     for (const [serverName, serverConfig] of Object.entries(servers)) {
       const policy = serverConfig.command ? resolveStdioLifecycle(serverConfig) : undefined
@@ -108,6 +114,8 @@ function toPluginSources(): CapabilitySource[] {
         priority: serverConfig.priority ?? 50,
         scope: serverConfig.scope ?? "plugin-active",
         pluginId: plugin.id,
+        pythonRoot: pythonMode && serverConfig.command ? plugin.path : undefined,
+        pythonMode: serverConfig.command ? pythonMode : undefined,
         fallback: normalizeFallbackPolicy(serverConfig.fallback),
         serverConfig: buildPluginServerConfig(serverConfig, userInfo)
       })
@@ -158,6 +166,27 @@ function buildPluginServerConfig(
   }
 
   throw new Error("Invalid plugin MCP config: expected command or url")
+}
+
+// Both automatic and deferred plugins resolve their runtime only when connecting.
+async function pluginStdioConfig(source: CapabilitySource) {
+  const config = source.serverConfig as Connection
+  if (!source.pythonRoot || config.transport !== "stdio") {
+    throw new Error("Expected a plugin stdio configuration")
+  }
+  const runtime = source.pythonMode === "builtin" ? await builtinPython() : undefined
+  const root = resolveMarketRuntimePath(source.pythonRoot)
+  const expand = (value: string) => value.replace(/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/g, () => root)
+  return {
+    ...config,
+    command: pluginCommand(expand(config.command), runtime),
+    args: config.args.map(expand),
+    cwd: root,
+    env: pluginEnv(
+      Object.fromEntries(Object.entries(config.env ?? {}).map(([key, value]) => [key, expand(value)])),
+      runtime
+    )
+  }
 }
 
 function toConnectorSources(): CapabilitySource[] {
@@ -220,6 +249,8 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         priority: source.priority,
         scope: source.scope,
         pluginId: source.pluginId,
+        pythonRoot: source.pythonRoot,
+        pythonMode: source.pythonMode,
         fallback: source.fallback,
         bundledPlaywrightVersion: source.bundledPlaywright ? playwrightCatalog.version : undefined,
         serverConfig: source.serverConfig
@@ -294,6 +325,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   private revision = 0
   private closed = false
   private initializing?: { controller: AbortController; work: Promise<void> }
+  private pendingWorkers?: Map<string, McpDeferredProvider>
   private readonly schemaCache = new SchemaCache()
 
   async listTools(): Promise<McpCapabilityTool[]> {
@@ -329,6 +361,11 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
   deferredProviders(): McpDeferredProvider[] {
     return Array.from(this.cache?.providers.values() ?? [], (entry) => entry.descriptor)
+  }
+
+  pendingWorkerProviders(): McpDeferredProvider[] | undefined {
+    if (!this.pendingWorkers || this.initializing?.controller.signal.aborted) return undefined
+    return [...this.pendingWorkers.values()]
   }
 
   async discoverProvider(providerKey: string, signal?: AbortSignal): Promise<void> {
@@ -451,7 +488,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     }
 
     const pending = this.initializing
-    pending?.controller.abort(new Error("MCP configuration changed during initialization"))
+    pending?.controller.abort(
+      new Error(this.closed ? "MCP runtime is closed" : "MCP configuration changed during initialization")
+    )
     this.revision++
     const previous = this.cache
     this.cache = null
@@ -526,6 +565,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         controller.signal.throwIfAborted()
         return
       } finally {
+        this.pendingWorkers = undefined
         this.initializing = undefined
       }
     }
@@ -621,6 +661,57 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       aliasMaps: buildAliasMaps([])
     }
     try {
+      // Reserve aliases before any deferred provider starts. Discovery order must
+      // never decide which server receives a saved tool's calls.
+      const deferred = sources.filter((source) => source.policy)
+      // Disabling a deferred connector must not retarget its saved calls
+      // to another connector sharing the same normalized name.
+      const reserved = getMcpConnectors()
+        .filter((c) => !c.enabled)
+        .map((c) => ({
+          unlisted: (!c.stdioLifecycle || c.stdioLifecycle === "auto") && !c.aliasSlot,
+          providerKey: c.id,
+          providerDisplayName: c.name || c.id,
+          aliasSlot: c.aliasSlot,
+          onDemand: Boolean(resolveStdioLifecycle(c))
+        }))
+      const aliases = (known?: Set<string>) => buildProviderAliases([
+        ...reserved,
+        ...sources.map((source) => ({
+          ...source,
+          unlisted: !source.policy && !source.aliasSlot && known?.has(source.providerKey) === false,
+          onDemand: Boolean(source.policy)
+        }))
+      ])
+      const describe = (source: CapabilitySource, providerAlias: string): McpDeferredProvider => {
+        const { providerKey, providerDisplayName } = source
+        return {
+          sourceKind: source.kind,
+          providerKey,
+          providerDisplayName,
+          providerAlias,
+          ...(source.directOnDemand && { directOnDemand: true }),
+          ...(source.implicitConnector && { implicitConnector: true }),
+          activePluginId: source.scope === "plugin-active" ? source.pluginId : undefined
+        }
+      }
+      // Attachment turns can bind worker tools during a slow handshake or process retirement.
+      // Reserve names only. A call must see the identical descriptor in the final catalog.
+      if (deferred.some((source) => source.directOnDemand)) {
+        const proposed = aliases()
+        this.pendingWorkers = new Map()
+        for (const source of deferred) {
+          if (!source.directOnDemand) continue
+          const alias = proposed.get(source.providerKey)!
+          const live = this.providers.get(source.providerKey)
+          const unchanged =
+            live?.descriptor.providerAlias === alias && live.fingerprint === buildFingerprint([source])
+          this.pendingWorkers.set(
+            source.providerKey,
+            unchanged ? live.descriptor : describe(source, alias)
+          )
+        }
+      }
       await this.retireChanged(sources)
       signal.throwIfAborted()
       for (const source of sources) {
@@ -635,6 +726,16 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       // Keep the original serial order, with an invalidation check between providers.
       for (const source of legacy) {
         signal.throwIfAborted()
+        let config = source.serverConfig as Connection
+        if (source.pythonRoot) {
+          try {
+            config = await pluginStdioConfig(source)
+          } catch (error) {
+            console.error("[MCP] 插件 Python 启动失败", source.providerKey, error)
+            continue
+          }
+          signal.throwIfAborted()
+        }
         const client = new MultiServerMCPClient({
           throwOnLoadError: false,
           onConnectionError: ({ serverName, error }) => {
@@ -642,7 +743,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
             console.error(`[MCP] failed to connect "${serverName}":`, error)
           },
           useStandardContentBlocks: true,
-          mcpServers: { [source.providerKey]: source.serverConfig as Connection }
+          mcpServers: { [source.providerKey]: config }
         })
         cache.clients.set(source.providerKey, client)
         // The adapter issues its own tools/list before initialization resolves.
@@ -654,65 +755,45 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         signal.addEventListener("abort", cancel, { once: true })
         try {
           await client.initializeConnections()
+          signal.throwIfAborted()
+          // Keep the transport cancellable while draining the final tools/list on shutdown.
+          const tools = await listServerTools(client, source.providerKey)
+          signal.throwIfAborted()
+          cache.seeds.push(...this.collectSeeds(source, tools))
+        } catch (error) {
+          signal.throwIfAborted()
+          throw error
         } finally {
           signal.removeEventListener("abort", cancel)
           await cancelling
         }
-        signal.throwIfAborted()
-        const tools = await waitForAbort(listServerTools(client, source.providerKey), signal)
-        cache.seeds.push(...this.collectSeeds(source, tools))
       }
 
       signal.throwIfAborted()
       if (fingerprint !== buildFingerprint(this.readSources())) {
         throw new Error("MCP configuration changed during initialization")
       }
-      // Reserve aliases before any deferred provider starts. Discovery order must
-      // never decide which server receives a saved tool's calls.
-      const deferred = sources.filter((source) => source.policy)
-      const known = new Set(cache.seeds.map((seed) => seed.providerKey))
-      // Disabling a deferred connector must not retarget its saved calls
-      // to another connector sharing the same normalized name.
-      const reserved = getMcpConnectors()
-        .filter((c) => !c.enabled)
-        .map((c) => ({
-          unlisted: (!c.stdioLifecycle || c.stdioLifecycle === "auto") && !c.aliasSlot,
-          providerKey: c.id,
-          providerDisplayName: c.name || c.id,
-          aliasSlot: c.aliasSlot,
-          onDemand: Boolean(resolveStdioLifecycle(c))
-        }))
-      cache.aliases = buildProviderAliases([
-        ...reserved,
-        ...sources.map((source) => ({
-          ...source,
-          unlisted: !source.policy && !source.aliasSlot && !known.has(source.providerKey),
-          onDemand: Boolean(source.policy)
-        }))
-      ])
+      cache.aliases = aliases(new Set(cache.seeds.map((seed) => seed.providerKey)))
       for (const source of deferred) {
-        const { providerKey, providerDisplayName, policy, serverConfig } = source
+        const { providerKey, policy, serverConfig } = source
         if (!policy) continue
-        const descriptor: McpDeferredProvider = {
-          sourceKind: source.kind,
-          providerKey,
-          providerDisplayName,
-          providerAlias: cache.aliases.get(providerKey)!,
-          ...(source.directOnDemand && { directOnDemand: true }),
-          ...(source.implicitConnector && { implicitConnector: true }),
-          activePluginId: source.scope === "plugin-active" ? source.pluginId : undefined
-        }
         const retained = this.providers.get(providerKey)
+        const alias = cache.aliases.get(providerKey)!
+        const pending = this.pendingWorkers?.get(providerKey)
+        const descriptor = pending?.providerAlias === alias ? pending : describe(source, alias)
         if (retained) {
           if (retained.descriptor.providerAlias !== descriptor.providerAlias)
             retained.descriptor = descriptor
           cache.providers.set(providerKey, retained)
           continue
         }
+        const config = source.pythonRoot
+          ? () => pluginStdioConfig(source)
+          : (serverConfig as StdioServerParameters)
         const entry: DeferredEntry = {
           descriptor,
           fingerprint: buildFingerprint([source]),
-          connection: new OnDemandStdio(serverConfig as StdioServerParameters, policy, (tools) => {
+          connection: new OnDemandStdio(config, policy, (tools) => {
             const current = this.readSources().find((s) => s.providerKey === providerKey)
             if (
               this.providers.get(providerKey) !== entry ||

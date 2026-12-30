@@ -17,6 +17,41 @@ const parts: AttachmentPartV2[] = [{ type: "text", text: literal }, { type: "att
   { type: "text", text: "中间" }, { type: "attachment", attachmentId: "first" }, { type: "text", text: "末尾" }]
 
 describe("visible attachment order and model input", () => {
+  it("removes direction controls from projected names without renaming the source or old receipts", () => {
+    const unsafe = "memo\u202etxt.docx"
+    const original = { ...doc, filename: unsafe, content: "", embeddedImages: [], figureAnchors: [] }
+    const atom = { type: "attachment" as const, attachmentId: "first" }
+    for (const file of [
+      { ...original, onDemand: true as const },
+      { ...original, deferredDelivery: "batch" },
+      { ...original, botDocumentVersion: 2 as const }
+    ]) {
+      const result = compileAttachmentMessageV2([atom], [file])
+      expect(result.message).toContain("memotxt.docx")
+      expect(result.displayMessage).toBe("📎 memotxt.docx")
+      expect(attachmentLabelRanges(result.displayMessage, { files: [file], partsV2: [atom] }))
+        .toEqual([[0, result.displayMessage.length]])
+      expect(file.filename).toBe(unsafe)
+    }
+    expect(compileAttachmentMessageV2([atom], [original]).message).toContain(unsafe)
+  })
+
+  it("asks for intent on new attachment-only turns and preserves previous V2 replay", () => {
+    for (const file of [
+      { ...doc, deferredDelivery: "batch" },
+      { ...photo, askOnEmpty: true as const }
+    ]) {
+      const atom = { type: "attachment" as const, attachmentId: file.attachmentId! }
+      const raw = compileAttachmentMessageV2([atom], [file])
+      expect(raw.message).toContain("请询问用户的需求")
+      expect(raw.displayMessage).not.toContain("请询问")
+      expect(compileAttachmentMessageV2([atom, { type: "text", text: "总结" }], [file]).message)
+        .not.toContain("请询问")
+      expect(compileAttachmentMessageV2([atom], [
+        { ...file, deferredDelivery: undefined, askOnEmpty: undefined }
+      ]).message).not.toContain("请询问")
+    }
+  })
   it.each([false, true])("only projects verified outer controls across replay (selected=%s)", async selected => {
     const { readCheckpointToolReplayMessages } = await import("./checkpoint-transcript")
     const { formatSkillUseBlock } = await import("./skill-use-block")

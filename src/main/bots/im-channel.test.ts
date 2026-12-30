@@ -1614,7 +1614,43 @@ describe("Bot conversation foundation", () => {
     }
   )
 
-  it("addresses one reply from a linked main thread and keeps the owner's original private", async () => {
+  it.each(["connect_current", "independent"] as const)(
+    "uses an App member selection as private context without notifying namesakes (%s)", async mode => {
+      const refs = ["a".repeat(64), "b".repeat(64)]
+      const f = setup()
+      Object.assign(f.client, { supportsGroupMentions: () => true,
+        searchGroupMembers: async () => ({ members: refs.map((memberRef, i) => ({
+          memberRef, name: "小王", nickname: i ? "产品" : "开发", role: "member"
+        })), hasMore: false }) })
+      const pending = await f.service.create(f.bot.id, "group", "select", undefined, { mode })
+      const group = await f.active(pending, "协作群")
+      const id = botImScopeId("realm", "owner", group.id)
+      f.host.setGroupPublicationMode(f.bot.id, id, "key_updates")
+      await f.service.searchGroupMembers(id, "小王")
+      const send = (ref: string, version = group.version) => f.host.sendImConversation(
+        f.bot.id, id, "private-ref", "之前怎么说的？", "app", [], undefined, undefined, [ref], ["小王"], version)
+      expect(() => send(refs[1], group.version + 1)).toThrow()
+      expect(() => send("f".repeat(64))).toThrow()
+      send(refs[1])
+      send(refs[1])
+      expect(() => send(refs[0])).toThrow()
+      await eventually(() => f.calls.length === 1 && f.store.getTask(f.calls[0].id).state === "completed")
+      const task = f.calls[0]
+      expect(task.threadId === f.bot.threadId).toBe(mode === "connect_current")
+      expect(task.message).toBe("之前怎么说的？")
+      expect(task.origin).toMatchObject({ kind: "user", mentionLabels: ["小王"] })
+      const facts = f.host.groupTurnContext(task)
+      expect(facts).toContain('"replyAudience":"app"')
+      expect(facts).toContain(refs[1])
+      expect(facts).toContain("产品")
+      expect(facts).not.toContain(refs[0])
+      expect(f.db.exec("SELECT count(*) FROM bot_im_outbox")[0].values).toEqual([[0]])
+      expect(f.client.submitReply).not.toHaveBeenCalled()
+      expect(f.errors).toEqual([])
+    }
+  )
+
+  it.each([false, true])("addresses one reply from a linked main thread and keeps the owner's original private (reference=%s)", async selected => {
     const ref = "a".repeat(64)
     const f = setup(true, async (task, host) => {
       await host.searchGroupMembers(task.id, undefined, "小王", 0)
@@ -1626,7 +1662,10 @@ describe("Bot conversation foundation", () => {
     const pending = await f.service.create(f.bot.id, "group", "attach", undefined, { mode: "connect_current" })
     const group = await f.active(pending, "协作群")
     const id = botImScopeId("realm", "owner", group.id)
-    f.host.sendImConversation(f.bot.id, id, "one", "私下分析", "app")
+    if (selected) {
+      await f.service.searchGroupMembers(id, "小王")
+      f.host.sendImConversation(f.bot.id, id, "one", "私下分析后通知他", "app", [], undefined, undefined, [ref], ["小王"], group.version)
+    } else f.host.sendImConversation(f.bot.id, id, "one", "私下分析", "app")
     await eventually(() => f.client.submitReply.mock.calls.length > 0 || f.errors.length > 0)
     expect(f.errors).toEqual([])
     expect(f.client.submitReply.mock.calls.map(([r]) => r.message)).toEqual([
@@ -7041,10 +7080,10 @@ describe("Zhaohu member mentions", () => {
     const f = fixture(undefined, undefined, () => false)
     const group = await f.binding(), id = scoped(group)
     f.host.sendImConversation(f.bot.id, id, "app-chat", "只在应用里讨论", "app")
-    f.host.sendImConversation(f.bot.id, id, "app-public", "仅这条发到群", "group")
+    f.host.sendImConversation(f.bot.id, id, "app-public", "本轮同步到群", "group")
     const tasks = f.store.recentTasks()
     const local = tasks.find(t => t.requestId === "app-chat")!
-    const sent = tasks.find(t => t.message === "仅这条发到群")!
+    const sent = tasks.find(t => t.message === "本轮同步到群")!
     expect(f.host.groupTurnContext(local)).toContain('"source":"app","replyAudience":"app"')
     expect(f.host.groupTurnContext(sent)).toContain('"source":"app","replyAudience":"group"')
     expect(buildBotPrompt(f.bot, local, "/unused")).toContain("Zhaohu group")
@@ -7180,7 +7219,7 @@ describe("Zhaohu member mentions", () => {
       f.host.sendImConversation(f.bot.id, id, "one-post", "分段".repeat(2000), intent, [], undefined, undefined, to, to.map(() => "王宁"))
     expect(() => post(refs)).toThrow("未启用")
     const directory = enable(f.client)
-    expect(() => post(refs, "app")).toThrow("请选择发送")
+    expect(() => post(refs, "app")).toThrow("重新选择成员")
     expect(() => post([refs[0],refs[0]])).toThrow("不重复")
     expect(() => post(["姓名"])).toThrow()
     await expect(f.service.searchGroupMembers(scoped(await f.binding("dm")), "")).rejects.toThrow("连接已变化")

@@ -13,6 +13,19 @@ import {
   type StreamingMarkdownPreview
 } from "../../../shared/streaming-markdown-preview"
 
+// The preview may cut away the opening JSON fence. Don't parse thousands of
+// URL-like values in its tail as links. Leave mixed/ambiguous Markdown alone.
+export function jsonPreviewTail(text: string, head: string, tail: string): string | undefined {
+  const opening = /^(```|~~~)json[ \t]*\r?\n/im.exec(head)
+  if (!opening || /```|~~~/.test(head.slice(0, opening.index))) return
+  const after = opening.index + opening[0].length
+  const end = text.indexOf(opening[1], after)
+  if (end < 0) return tail
+  const start = text.length - tail.length
+  if (end <= start || text[end - 1] !== "\n" || text.slice(end + 3).trim()) return
+  return tail.slice(0, end - start)
+}
+
 export interface StreamingMarkdownRenderPlan extends StreamingMarkdownPreview {
   renderFullDocument: boolean
 }

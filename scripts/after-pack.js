@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const fs = require("fs")
 const path = require("path")
+const { pipeline } = require("node:stream/promises")
+const { createGunzip } = require("node:zlib")
 const { verifyDesignCanvasResources } = require("./design-canvas-manifest.cjs")
 const { assertCanvasPluginWorkerUnpacked } = require("./design-canvas-package.cjs")
 const { verifyMacBundle, macPtyDirectories } = require("./verify-macos-bundle.cjs")
@@ -16,11 +18,25 @@ module.exports = async function (context) {
         : path.join(appOutDir, "resources")
     verifyDesignCanvasResources(resourcesDir)
     assertCanvasPluginWorkerUnpacked(resourcesDir)
+    require("./after-sign.js").checkRuntime(context, true)
   }
   if (context?.electronPlatformName === "win32") {
     const { Arch } = require("builder-util")
     const { installTaskCommitGit } = await import("./prepare-task-commit-git.mjs")
-    await installTaskCommitGit(path.join(context.appOutDir, "resources"), Arch[context.arch])
+    const resources = path.join(context.appOutDir, "resources")
+    // Use the tracked archive, never the developer's extracted copy. Ship only
+    // the executable so first launch needs no write access to the install dir.
+    const archive = path.join(context.packager.projectDir, "resources/bin/win32/codex.exe.gz")
+    const exe = path.join(resources, "bin/win32/codex.exe")
+    const output = await fs.promises.open(exe, "wx")
+    try {
+      await pipeline(fs.createReadStream(archive), createGunzip(), output.createWriteStream())
+    } catch (error) {
+      await output.close()
+      await fs.promises.unlink(exe)
+      throw error
+    }
+    await installTaskCommitGit(resources, Arch[context.arch])
     return
   }
   if (context?.electronPlatformName === "darwin") {

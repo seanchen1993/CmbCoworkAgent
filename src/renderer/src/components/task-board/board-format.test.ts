@@ -12,7 +12,7 @@ describe("任务看板展示", () => {
       ["todo", "待办"], ["in_progress", "进行中"], ["in_review", "审核中"],
       ["blocked", "已阻塞"], ["done", "已完成"], ["cancelled", "已取消"]
     ])
-    expect(ORIGIN_LABELS).toEqual({ chat: "聊天交办", manual: "手动创建", feature: "特性卡" })
+    expect(ORIGIN_LABELS).toEqual({ chat: "Bot 创建", manual: "手动创建", feature: "特性卡" })
   })
 
   it("已结单卡片不再使用审核阶段的摘要", () => {

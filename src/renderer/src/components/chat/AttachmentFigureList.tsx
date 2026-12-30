@@ -1,11 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from "react"
+import { type FileAttachment, displayedFigureNumber, readableAttachmentName } from "../../../../shared/file-attachment"
 import { previewSlots } from "@/lib/attachment-cards"
 import { SentDocumentCard } from "./SentDocumentCard"
 import type { PreviewFigure, SentDocumentReader } from "../../../../shared/attachment-preview"
 import { loadVisibleMessageImages, type PixelReader } from "@/lib/load-visible-message-images"
 import { AttachmentPreviewButton } from "./AttachmentPreviewButton"
 
-export function FigurePage({ figures, read, inline, tile }: { figures: PreviewFigure[]; read: PixelReader; inline: boolean; tile?: boolean }) {
+/** An explicit image-only selection is a receipt gallery, not a document. */
+export function SelectedImages({ file, figures, read }: {
+  file: FileAttachment; figures: PreviewFigure[]; read: PixelReader
+}) {
+  if (!figures.length) return null
+  const name = readableAttachmentName(file.filename)
+  return <div className="min-h-0 flex-1 overflow-auto p-4">
+    {figures.map((figure, i) => {
+      const position = file.documentFigureNumbers?.[i] ??
+        (file.wordDrawingOrder ? displayedFigureNumber(file, i) : undefined)
+      return <figure key={figure.id} data-draft-figure={i} className="my-3 flex justify-center"
+        aria-label={position ? "第 " + position + " 张图片" : "文档附图"}>
+        <FigurePage figures={[figure]} read={read} inline documentImage={{ name, position }} />
+      </figure>
+    })}
+  </div>
+}
+
+export function FigurePage({ figures, read, inline, tile, documentImage }: {
+  figures: PreviewFigure[]
+  read: PixelReader
+  inline: boolean
+  tile?: boolean
+  documentImage?: { name: string; position?: number }
+}) {
   const root = useRef<HTMLSpanElement>(null)
   const [result, setResult] = useState<PreviewFigure[] | null>()
   const [attempt, setAttempt] = useState(0)
@@ -22,8 +47,9 @@ export function FigurePage({ figures, read, inline, tile }: { figures: PreviewFi
         if (figure.available && result === undefined) return <span key={figure.id} aria-hidden
           className={tile ? "size-[120px] rounded-xl bg-muted" : inline ? "size-20 rounded-lg bg-muted" : "size-10 bg-muted"} />
         return pixel?.url
-          ? <AttachmentPreviewButton key={figure.id} figure={figure} tile={tile} thumbnail={pixel.url} inline={inline} read={read} />
-          : <span key={figure.id} className="max-w-[120px] break-all text-xs text-muted-foreground">{figure.filename}（图片不可用）</span>
+          ? <AttachmentPreviewButton key={figure.id} figure={figure}
+              documentImage={documentImage} tile={tile} thumbnail={pixel.url} inline={inline} read={read} />
+          : <span key={figure.id} className="max-w-[120px] break-all text-xs text-muted-foreground">{documentImage ? "图片不可用" : figure.filename + "（图片不可用）"}</span>
       })}
   </span>
 }

@@ -1,4 +1,6 @@
 import { prepareMarketCommand } from "../services/market-content"
+import { waitForAbort } from "../utils/wait-for-abort"
+import { builtinPython, pluginCommand, pluginEnv, pluginPythonMode } from "../plugins/python"
 import { archiveArtifactsInternally } from "./artifact-archive"
 import {
   harnessStageWatches,
@@ -1380,6 +1382,8 @@ async function runHarnessInvocationAsync(
   try {
     if (signal?.aborted) throw harnessDetailCancelledError()
     const { cwd, invocation } = configured
+    const runtime = pluginPythonMode(cwd) === "builtin" ? await waitForAbort(builtinPython(), signal) : undefined
+    if (signal?.aborted) throw harnessDetailCancelledError()
     if (logOptions) logHarnessInvocationStart(configured, logOptions)
     const stdoutBuffer = await new Promise<Buffer>((resolvePromise, rejectPromise) => {
       timing.preparing()
@@ -1387,13 +1391,13 @@ async function runHarnessInvocationAsync(
       const executable = prepareMarketCommand(invocation.executable, cwd, roots)
       const args = invocation.args.map((arg) => prepareMarketCommand(arg, cwd, roots).command)
       timing.spawning()
-      const child = spawn(executable.command, args, {
+      const child = spawn(pluginCommand(executable.command, runtime), args, {
         cwd: executable.cwd,
-        env: {
+        env: pluginEnv({
           ...process.env,
           PYTHONIOENCODING: "utf-8",
           PYTHONUTF8: "1"
-        },
+        }, runtime),
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true
       })

@@ -9,6 +9,8 @@ import type { SubmittedChatImage } from "../../shared/file-attachment"
 import { resolveImageInputLimits, type ImageInputLimits } from "../../shared/chat-image-budget"
 import { boundChatImageReceipt, getChatImageSize, getUnconfirmedDesktopAttachmentMessageIds, readChatImage } from "../chat-images"
 import {
+  chatImageLabel,
+  chatImageLabelTokens,
   isDesktopChatImageScope,
   planChatImages,
   type ChatImageMessageScope
@@ -17,8 +19,11 @@ import {
 export { isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-plan"
 
 export interface ChatImageBudgetOptions {
+  /** A new explicit selection invalidates the provenance of all earlier material. */
+  selectedTurnId?: string
   textOnly?: boolean
   historyOnly?: boolean
+  hasPendingImage?: (messages: BaseMessage[]) => boolean
   desktopHistory?: { currentId?: string }
   botHistory?: {
     currentId?: string
@@ -77,7 +82,7 @@ function requestPlan(
     ? { source: "bot", images } : boundChatImageReceipt(threadId, id), {
     ...options,
     strict,
-    omitHistoryImages: context.omitHistoryImages,
+    omitHistoryImages: context.omitHistoryImages || options.hasPendingImage?.(messages),
     textTokens: countTokensApproximately(counted, tools),
     // Message dictionaries include tool calls and text escaping. Reserve framing and
     // provider fields as well; the fetch guard verifies the final serialized body.
@@ -114,8 +119,10 @@ export function estimateChatImageTokens(
     const message = projected[entry.index]
     const text = typeof message.content === "string" ? message.content : message.text
     estimates[originalIndices?.[entry.index] ?? entry.index] =
-      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).length *
-      resolveImageInputLimits(options.limits).estimatedTokensPerImage
+      entry.refs.filter((ref) => text.includes(chatImageMarker(ref))).reduce(
+        (sum, ref) => sum + resolveImageInputLimits(options.limits).estimatedTokensPerImage +
+          chatImageLabelTokens(ref, isDesktopChatImageScope(scope)), 0
+      )
   }
   return estimates
 }
@@ -195,6 +202,14 @@ export function textOnlyHistory(threadId: string, original: BaseMessage[], canVi
 
 /** A rejected attempt may already be checkpointed under its physical task ID. */
 export function providerAttachmentHistory(threadId: string, messages: BaseMessage[], options?: ChatImageBudgetOptions) {
+  if (options?.selectedTurnId) {
+    const start = messages.findIndex(message =>
+      HumanMessage.isInstance(message) && message.id === options.selectedTurnId)
+    // Summarization may ask about a prefix without the selected message. Never
+    // admit that prefix, even if it contains a previous model's paraphrase.
+    if (start < 0) return []
+    messages = messages.slice(start)
+  }
   if (!options?.desktopHistory && !options?.botHistory) return messages
   const inputs = messages.flatMap(message => {
     if (!HumanMessage.isInstance(message) || !message.id) return []
@@ -241,6 +256,8 @@ export async function materializeChatImages(
   context: ChatImageRequestContext = {}
 ) {
   original = providerAttachmentHistory(threadId, original, options)
+  if (options.selectedTurnId && !original.length)
+    throw new Error("无法核验本次附件选段，请在新会话中重新选择")
   if (options.textOnly) return textOnlyHistory(threadId, original)
   const desktop = isDesktopChatImageScope(scope)
   const { messages: projected, plan } = requestPlan(threadId, original, scope, options, context, true)
@@ -281,15 +298,15 @@ export async function materializeChatImages(
         parts.push("\n" + ref.filename + "（历史图片标记不可用）\n")
         continue
       }
-      const title = text.slice(0, position) + (ref.layoutVersion === 2 ? "" : ref.filename)
+      const title = text.slice(0, position)
       try {
         const image = await readChatImage(threadId, ref.id)
-        if (title) parts.push(title)
+        parts.push(title + chatImageLabel(ref, desktop))
         parts.push(image)
         imageCount++
       } catch (error) {
         if (required) throw new Error("本会话无法读取该图片，请重新添加", { cause: error })
-        parts.push(title + (ref.layoutVersion === 2 ? ref.filename : "") + "（历史图片不可用）")
+        parts.push(title + ref.filename + "（历史图片不可用）")
       }
       text = text.slice(position + marker.length)
     }

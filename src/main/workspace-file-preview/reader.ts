@@ -270,12 +270,11 @@ export async function readPreviewTextPage(
         }
       : {}
     if (officePreview) {
-      if (offset !== 0 || !/\.(docx|xlsx)$/i.test(file.filePath)) {
-        throw new Error("Office 预览仅支持从文件起始读取 DOCX、XLSX")
+      if (offset !== 0 || !/\.(rtf|doc[xm]?|xls[xmb]?|ppt|pp[ts][xm])$/i.test(file.filePath)) {
+        throw new Error("Office 预览仅支持从文件起始读取受支持的文档")
       }
       // Keep archive/parser dependencies out of ordinary text-preview startup.
-      const [{ assertBoundedOfficeArchive, verifyOfficeEntries }, { parseOfficePreview }] =
-        await Promise.all([import("../file-parser"), import("./office-preview")])
+      const { parseOfficeFilePreview } = await import("./office-preview")
       throwIfCancelled(cancellation)
       const bytes = await readStableFileHandleBounded(file, MAX_ATTACHMENT_DOCUMENT_BYTES).catch(
         (error) => {
@@ -287,16 +286,7 @@ export async function readPreviewTextPage(
       )
       const check = () => throwIfCancelled(cancellation)
       check()
-      verifyOfficeEntries(assertBoundedOfficeArchive(bytes), false, check)
-      const office = await parseOfficePreview(bytes, file.filePath, check, true).catch((error) => {
-        check()
-        if (
-          error instanceof Error &&
-          /^(Office 预览内容|工作表|文档内容过多|XLSX )/.test(error.message)
-        )
-          throw error
-        throw new Error("Office 文档无法解析，请检查文件格式和内容是否完整。")
-      })
+      const office = await parseOfficeFilePreview(bytes, file.filePath, check)
       check()
       await file.assertPathIdentity()
       check()

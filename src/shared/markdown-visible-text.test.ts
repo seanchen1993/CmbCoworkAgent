@@ -3,6 +3,9 @@ import { markdownSearchAdmission, projectMarkdownVisibleText } from "./markdown-
 
 describe("Markdown visible search projection", () => {
   it.each([
+    ["结论[原文](cite)。说明[原文](cite)。", "结论。说明。"],
+    ["[原文](https://example.org/cite) [文章](cite) [查看原文](#doc-123)", "原文 文章 查看原文"],
+    ["`[原文](cite)`", "[原文](cite)"],
     ["Release is **very *ready*** for rollout.", "Release is very ready for rollout."],
     ["Inline code is ` line\nbreak ` today.", "Inline code is line break today."],
     ["Build &copy; 2026 after review.", "Build © 2026 after review."],

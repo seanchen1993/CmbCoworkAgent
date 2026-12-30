@@ -1,4 +1,5 @@
 import { createWorkerMcpTools } from "./worker-tools"
+import { initialMcpCatalog } from "./startup"
 import {
   blockedToolNamesForAccess,
   registryAgentBlockedTools
@@ -16,6 +17,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import {
   createAgentToolGuardMiddleware,
   createScopedMcpCapabilityService,
+  lateMcpCatalog,
   pinCheckpointer,
   wrapRuntimeToolErrors
 } from "../agent/runtime"
@@ -33,6 +35,7 @@ import {
 import type { McpConnectorConfig, PluginMcpServerConfig } from "../types"
 import type { StdioLifecycleSetting } from "./connector-kind"
 import { parseMcpImportConfig } from "./config-import"
+import * as python from "../plugins/python"
 
 const settings = vi.hoisted(() => ({
   sources: [] as McpConnectorConfig[],
@@ -137,6 +140,139 @@ afterEach(async () => {
 })
 
 describe("stdio lifecycle", () => {
+  it("preserves a restricted attachment worker while a disabled stdio process exits", async () => {
+    const slow = add("slow", "on-demand")
+    slow.env!.IGNORE_EOF = "1"
+    add("tickets", undefined)
+    await scope().invoke("mcp__slow__first", {})
+    slow.enabled = false
+    const disabling = getGlobalMcpCapabilityService().invalidate("mcp:setEnabled")
+    try {
+      const service = scope()
+      expect(await initialMcpCatalog(service)).toBeUndefined()
+      const workers = createWorkerMcpTools(service, registryAgentBlockedTools([], "none"))
+      expect(workers).toHaveLength(1)
+      expect(await workers[0].invoke({})).toContain("mcp__tickets__first")
+    } finally {
+      await disabling
+    }
+  })
+
+  it.each(["ready", "replaced"] as const)(
+    "binds a restricted worker during slow attachment discovery and checks identity (%s)",
+    async (outcome) => {
+      add("slow", "auto").env!.INIT_MS = "750"
+      const direct = add("tickets", undefined)
+      add("lazy", "on-demand")
+      const service = scope()
+      const start = vi.spyOn(StdioClientTransport.prototype, "start")
+      expect(await initialMcpCatalog(service)).toBeUndefined()
+      expect(service.deferredProviders!()).toEqual([])
+      const blocked = registryAgentBlockedTools(["search_tool", "mcp__second"], "full")
+      const workers = createWorkerMcpTools(service, blocked)
+      expect(workers.map((tool) => tool.name)).toEqual([expect.stringMatching(/^mcp_server_tickets_/)])
+      expect(createWorkerMcpTools(service, new Set())).toEqual([])
+      expect(createWorkerMcpTools(service, registryAgentBlockedTools([], "read_only"))).toHaveLength(1)
+      expect(start).toHaveBeenCalledOnce()
+      if (outcome === "replaced") {
+        direct.env = { LABEL: "replacement" }
+        settings.sources[0].enabled = false
+        await getGlobalMcpCapabilityService().invalidate("mcp:update")
+        await expect(workers[0].invoke({})).rejects.toThrow()
+        expect(start).toHaveBeenCalledOnce()
+        return
+      }
+      const list = await workers[0].invoke({})
+      expect(list).toContain("mcp__tickets__first")
+      expect(list).not.toContain("mcp__tickets__second")
+      expect(await workers[0].invoke({ tool_id: "mcp__tickets__first" })).toContain("tickets:")
+      expect(start).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  it("isolates a failed interpreter check and retries without falling back to system Python", async () => {
+    vi.spyOn(python, "pluginPythonMode").mockReturnValue("builtin")
+    const runtime = vi.spyOn(python, "builtinPython")
+      .mockRejectedValueOnce(new Error("missing runtime"))
+      .mockResolvedValue({ python: process.execPath, vendor: ".", extra: "." })
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    add("other", undefined)
+    settings.plugin = {
+      command: "python", args: ["-e", server], env: { LABEL: "plugin" }, scope: "plugin-installed"
+    }
+    const service = scope()
+    await expect(service.getTool("mcp__indexer__first")).rejects.toThrow("missing runtime")
+    expect(start).not.toHaveBeenCalled()
+    expect((await service.invoke("mcp__other__first", {})).text).toContain("other:")
+    expect((await service.invoke("mcp__indexer__first", {})).text).toContain("plugin:")
+    expect(runtime).toHaveBeenCalledTimes(2)
+  })
+
+  it("keeps scoped cold search and exact calls available after attachment startup times out", async () => {
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    add("tickets", undefined)
+    add("other", undefined)
+    const context = { workspacePath: ".", threadId: "test" }
+    const late = lateMcpCatalog(scope(), new Set(["mcp__second"]), context)
+    const [search, , invoke] = (await createToolSearchTools(
+      late, context, { savedToolsEnabled: false }, { tools: [], pending: true }
+    )) as { invoke(input: unknown): Promise<string> }[]
+    expect(await search.invoke({ query: "ordinary" })).toContain("provider:tickets")
+    expect(start).not.toHaveBeenCalled()
+    const result = await search.invoke({ query: "provider:tickets" })
+    expect(result).toContain("mcp__tickets__first")
+    expect(result).not.toContain("mcp__tickets__second")
+    expect(start).toHaveBeenCalledOnce()
+    expect(await invoke.invoke({ tool_id: "mcp__other__first", tool_args: {} })).toContain("other:")
+    expect(start).toHaveBeenCalledTimes(2)
+    await expect(late.invoke("mcp__other__second", {})).rejects.toThrow("unavailable")
+  })
+
+  it.each(["auto", "on-demand"] as const)(
+    "resolves the plugin interpreter and root at connection time for %s",
+    async (stdioLifecycle) => {
+      vi.spyOn(python, "pluginPythonMode").mockReturnValue("builtin")
+      const runtime = vi.spyOn(python, "builtinPython").mockResolvedValue({
+        python: process.execPath, vendor: ".", extra: "."
+      })
+      settings.plugin = {
+        command: "python3",
+        args: ["-e", server],
+        env: { LABEL: "root=${CLAUDE_PLUGIN_ROOT}" },
+        scope: "plugin-installed",
+        stdioLifecycle
+      }
+      const service = scope()
+      await service.listTools()
+      if (stdioLifecycle === "on-demand") {
+        expect(runtime).not.toHaveBeenCalled()
+        await service.discoverProvider!("plugin:files/Indexer")
+      }
+      const [first] = await service.listTools()
+      expect((await service.invoke(first.toolId, {})).text).toContain("root=.:")
+      expect(runtime).toHaveBeenCalledOnce()
+    }
+  )
+
+  it("never spawns a disabled plugin after deferred interpreter validation", async () => {
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    const pending = Promise.withResolvers<python.PluginPython>()
+    vi.spyOn(python, "pluginPythonMode").mockReturnValue("builtin")
+    const runtime = vi.spyOn(python, "builtinPython").mockReturnValue(pending.promise)
+    settings.plugin = { command: "python", args: ["-e", server], scope: "plugin-installed" }
+    const service = getGlobalMcpCapabilityService()
+    await service.listTools()
+    const lookup = expect(service.discoverProvider!("plugin:files/Indexer")).rejects.toThrow(
+      "disabled or reconfigured"
+    )
+    await vi.waitFor(() => expect(runtime).toHaveBeenCalledOnce())
+    settings.plugin = undefined
+    await service.invalidate("plugin:disable")
+    pending.resolve({ python: process.execPath, vendor: ".", extra: "." })
+    await lookup
+    expect(start).not.toHaveBeenCalled()
+  })
+
   it("rechecks the Bot connector grant for cold discovery, cached tools and reconnect", async () => {
     add("one", "idle-5m")
     const start = vi.spyOn(StdioClientTransport.prototype, "start")

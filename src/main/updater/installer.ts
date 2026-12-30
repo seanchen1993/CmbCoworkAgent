@@ -820,7 +820,8 @@ export function installFullUpdate(
   releaseVersion: string = toVersion,
   channel: "stable" | "staging" = "stable",
   minVersion: string = toVersion,
-  expectedSha256?: string
+  expectedSha256?: string,
+  fileRuntimeSha256?: string
 ): void | Promise<void> {
   if (process.platform === "darwin") {
     return installMacAppUpdate(filePath, toVersion, expectedSha256 ?? "")
@@ -832,6 +833,7 @@ export function installFullUpdate(
     // when the next process reports exactly toVersion, so a failed install
     // cannot accidentally activate the continuation.
     const persisted = writePendingUpdateChain({
+      fileRuntimeSha256,
       intermediateVersion: toVersion,
       targetVersion: releaseVersion,
       channel,

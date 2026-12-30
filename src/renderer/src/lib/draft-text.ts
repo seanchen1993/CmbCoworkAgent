@@ -17,11 +17,11 @@ export function releaseDraftText(files: readonly FileAttachment[], retained: rea
  * still be needed after switching back to a larger model or removing a file. */
 export function useDraftTextPreview(enabled: boolean, files: FileAttachment[], threadId: string,
   workspacePath: string | null, modelId: string | undefined, usedInputTokens: number | undefined,
-  userTextChars: number, endpointPolicy: string) {
+  userTextChars: number, endpointPolicy: string, entry?: FileJobScope["entry"]) {
   const scope = useMemo<FileJobScope>(() => ({
     kind: "thread", threadId, workspacePath, modelId, usedInputTokens, userTextChars,
-    previewOnly: true
-  }), [threadId, workspacePath, modelId, usedInputTokens, userTextChars])
+    previewOnly: true, ...(entry ? { entry } : {})
+  }), [threadId, workspacePath, modelId, usedInputTokens, userTextChars, entry])
   const [preview, setPreview] = useState<{
     scope: FileJobScope
     endpointPolicy: string

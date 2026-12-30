@@ -132,11 +132,18 @@ function parseDocument(source: string, onClip?: () => void) {
   return parser.document
 }
 
+// Static extraction only. Never evaluate page scripts, stylesheets or URLs.
+function explicitlyHidden(element: Element) {
+  if (attribute(element, "hidden") !== undefined) return true
+  const style = attribute(element, "style")?.replace(/\/\*[\s\S]*?(?:\*\/|$)/gu, "")
+  return !!style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|content-visibility\s*:\s*hidden)\b/iu.test(style)
+}
+
 export function extractHtmlText(source: string, image?: (src: string) => string,
-  origin?: { firstAuthorOffset: number | null }, onClip?: () => void): string {
+  origin?: { firstAuthorOffset: number | null }, onClip?: () => void, visibleOnly = false): string {
   const doc = parseDocument(source, onClip)
   const html = doc.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "html")
-  if (!html) return ""
+  if (!html || (visibleOnly && explicitlyHidden(html))) return ""
   const head = html.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "head")
   const title = head?.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "title")
   const body = html.childNodes.find((node): node is Element => "tagName" in node && node.tagName === "body")
@@ -170,7 +177,7 @@ export function extractHtmlText(source: string, image?: (src: string) => string,
     }
     if (!("childNodes" in node)) continue
     const tag = "tagName" in node ? node.tagName : ""
-    if (hidden.has(tag)) continue
+    if (hidden.has(tag) || (visibleOnly && "tagName" in node && explicitlyHidden(node))) continue
     if (image && "tagName" in node && tag === "img") {
       parts.push(image(attribute(node, "src") ?? ""))
       const alternative = attribute(node, "alt")?.trim()
@@ -212,7 +219,8 @@ export function extractHtmlText(source: string, image?: (src: string) => string,
     for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i])
   }
   if (!hasBodyText) return ""
-  const heading = title?.childNodes
+  const heading = visibleOnly && title && (explicitlyHidden(title) || (head && explicitlyHidden(head)))
+    ? undefined : title?.childNodes
     .flatMap(node => "value" in node ? [node.value] : []).join("").trim()
   const normalize = (value: string) => trimLayout(foldLayout(value))
   // Normalizing through the first author character accounts for leading whitespace and layout

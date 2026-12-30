@@ -4,7 +4,7 @@ import { botTaskGroupId, usesBotAttachmentLayout, type BotDefinition, type BotTa
 import { projectVisibleChatSearchContent } from "../../../shared/chat-search-visible-content"
 import { projectMarkdownVisibleText } from "../../../shared/markdown-visible-text"
 import type { ThreadStateSummary } from "./thread-context"
-import { BOT_REPLY_FILES_PREFIX } from "../../../shared/bots/file-delivery"
+import { visiblePeerReply } from "../../../shared/bots/peer-reply"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { botWorkResultLabel } from "../../../shared/bots/work-result"
 
@@ -115,9 +115,7 @@ export function botTaskPreview(task: BotTask): string {
       const end = text.indexOf("）。\n", prefix.length)
       if (end >= 0) text = text.slice(end + 3)
     }
-    const appendix = text.indexOf(BOT_REPLY_FILES_PREFIX)
-    if (appendix >= 0) text = text.slice(0, appendix)
-    text = `${task.origin.fromBotName ?? "其他 Bot"}：${text}`
+    text = `${task.origin.fromBotName ?? "其他 Bot"}：${visiblePeerReply(text, task.origin.replyFiles).message}`
   }
   return projectMarkdownVisibleText(text).text
 }

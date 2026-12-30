@@ -521,6 +521,55 @@ describe("graded tool concurrency cancellation", () => {
     }
   })
 
+  it("lets a sibling view an image while a file program awaits its owner", async () => {
+    const { create, approvals } = createHarness()
+    const gate = create("file")
+    const sent = deferred()
+    const { ask, broker } = approvals([{ webContents: { id: 7, send: () => sent.resolve() } }])
+    const program = gate.wrapToolCall(request("run_file_program"), async () => {
+      const decision = await ask({ id: "prog", operation: "code_exec" }, undefined, 7)
+      return decision.type
+    })
+    await sent.promise
+    const release = deferred()
+    const entered = vi.fn()
+    const image = gate.wrapToolCall(request("view_attachment_image"), async () => {
+      entered()
+      await release.promise
+      return "image"
+    })
+    try {
+      await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce())
+      broker.get("prog")!.resolve({ type: "approve", tool_call_id: "prog" })
+      const resumed = vi.fn()
+      void program.then(resumed)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(resumed).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      broker.get("prog")?.resolve({ type: "reject", tool_call_id: "prog" })
+    }
+    expect(await image).toBe("image")
+    expect(await program).toBe("approve")
+  })
+
+  it("only delivers a file approval to its original trusted renderer", async () => {
+    const send = vi.fn()
+    const { ask, broker, pendingApprovals } = createHarness().approvals([{ webContents: { id: 7, send } }], true)
+    await expect(ask({ id: "wrong", operation: "execute" }, undefined, 9)).rejects.toThrow("审批请求未送达")
+    expect(send.mock.calls.some(([channel]) => channel === "approval:request:parent")).toBe(false)
+    const registered = deferred()
+    broker.subscribePending(({ desktopOwnerId }) => {
+      if (desktopOwnerId === 7) registered.resolve()
+    })
+    const result = ask({ id: "owned", operation: "execute" }, undefined, 7)
+    await registered.promise
+    expect(pendingApprovals.get("owned").targetWebContentsIds).toEqual([7])
+    expect(send).toHaveBeenCalledWith("approval:request:parent", expect.objectContaining({ id: "owned" }))
+    broker.get("owned")!.resolve({ type: "reject", tool_call_id: "owned" })
+    await expect(result).resolves.toMatchObject({ type: "reject" })
+  })
+
   it("keeps a push pulled by the trusted desktop while remote publication fails", async () => {
     const { ask, broker, pendingApprovals } = createHarness().approvals([])
     const published = deferred<boolean>()
@@ -547,6 +596,15 @@ describe("graded tool concurrency cancellation", () => {
     expect(await pull(event, "other")).toHaveLength(0)
     expect(await pull(event, "parent")).toHaveLength(1)
     expect(pendingApprovals.get("push").targetWebContentsIds).toEqual([7])
+    const owned = ask({ id: "file", operation: "execute" }, undefined, 7)
+    await vi.waitFor(() => expect(broker.get("file")?.desktopOwnerId).toBe(7))
+    expect(await pull(event, "parent")).toHaveLength(2)
+    const replacement = { ...main, id: 8 }
+    broker.getDesktopRecipient = () => replacement
+    expect(await pull({ sender: replacement, senderFrame: replacement.mainFrame }, "parent"))
+      .toEqual([expect.objectContaining({ id: "push" })])
+    broker.get("file")!.resolve({ type: "reject", tool_call_id: "file" })
+    await owned
     published.resolve(false)
     await new Promise<void>(resolve => setImmediate(resolve))
     broker.get("push")!.resolve({ type: "reject", tool_call_id: "push" })
@@ -939,4 +997,34 @@ describe("graded tool concurrency cancellation", () => {
       create("thread").wrapToolCall(request("read_file"), async () => "read works")
     ).resolves.toBe("read works")
   })
+})
+
+it("overlaps attachment readers but queues exclusive file programs until readers finish", async () => {
+  const { create, classifyToolConcurrency } = createHarness()
+  for (const name of ["read_attachment_text", "view_attachment_image"])
+    expect(classifyToolConcurrency(request(name).toolCall)).toBe("shared")
+  expect(classifyToolConcurrency(request("load_workspace_dependencies").toolCall)).toBe("exclusive")
+  const queue = create("reader")
+  const started = deferred()
+  const release = deferred()
+  const first = queue.wrapToolCall(request("read_attachment_text"), async () => {
+    started.resolve()
+    await release.promise
+    return "done"
+  })
+  await started.promise
+  const execute = vi.fn(async () => "executed")
+  try {
+    await expect(
+      queue.wrapToolCall(request("view_attachment_image"), async () => "read")
+    ).resolves.toBe("read")
+    const program = queue.wrapToolCall(request("load_workspace_dependencies"), execute)
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(execute).not.toHaveBeenCalled()
+    release.resolve()
+    await expect(program).resolves.toBe("executed")
+  } finally {
+    release.resolve()
+    await first
+  }
 })

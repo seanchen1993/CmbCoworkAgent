@@ -18,7 +18,7 @@ export function limitPdfHeap(imports: WebAssembly.Imports, exceeded: () => never
   }
 }
 
-async function renderPage(page: PDFiumPage, check: () => void) {
+async function renderPage(page: PDFiumPage, check: () => void, webp = false) {
   const { originalWidth: w, originalHeight: h } = page.getOriginalSize()
   if (![w, h].every((n) => Number.isFinite(n) && n > 0)) throw new Error("PDF 页面尺寸无效")
   const longest = Math.max(w, h)
@@ -34,12 +34,58 @@ async function renderPage(page: PDFiumPage, check: () => void) {
     render: "bitmap"
   })
   check()
-  return sharp(data, { raw: { width, height, channels: 4 } })
-    .jpeg({ quality: 85 })
-    .toBuffer()
+  const image = sharp(data, { raw: { width, height, channels: 4 } })
+  return (webp ? image.webp({ quality: 92 }) : image.jpeg({ quality: 85 })).toBuffer()
 }
 
-export async function parsePdf(bytes: Buffer, output: PagedDocument) {
+export async function parsePdf(
+  bytes: Buffer, output: PagedDocument, countPages?: (total: number) => void
+) {
+  return withPdf(bytes, output.check, async (pdf, checkOverflow) => {
+    const count = pdf.getPageCount()
+    countPages?.(count)
+    for (let i = 0; i < count && output.page(i + 1, "页"); i++) {
+      const page = pdf.getPage(i)
+      try {
+        if (!output.preview) {
+          const text = page.getText().replace(/\r\n?/g, "\n").trim()
+          if (text) output.append(text + "\n", true)
+        }
+        output.check()
+        // Keep the legacy graphic-candidate numbering stable for existing grants.
+        for (const object of page.objects()) {
+          if (object.type === "text") continue
+          await output.figure("image/jpeg", () => renderPage(page, output.check))
+          checkOverflow()
+          break
+        }
+      } finally {
+        page.close()
+      }
+    }
+  })
+}
+
+// File page numbers are independent of the old graphic candidate list.
+export async function renderPdfPage(bytes: Buffer, number: number, check: () => void) {
+  return withPdf(bytes, check, async (pdf, checkOverflow) => {
+    if (!Number.isSafeInteger(number) || number < 1 || number > pdf.getPageCount())
+      throw new Error("页码不存在")
+    const page = pdf.getPage(number - 1)
+    try {
+      const result = await renderPage(page, check, true)
+      checkOverflow()
+      return result
+    } finally {
+      page.close()
+    }
+  })
+}
+
+async function withPdf<T>(
+  bytes: Buffer, check: () => void,
+  run: (pdf: Awaited<ReturnType<PDFiumLibrary["loadDocument"]>>, checkOverflow: () => void) => Promise<T>
+) {
   if (bytes.toString("latin1", 0, 5) !== "%PDF-") throw new UnreadableDocument()
   const local = createRequire(import.meta.url)
   const module = (code ??= new WebAssembly.Module(
@@ -57,35 +103,15 @@ export async function parsePdf(bytes: Buffer, output: PagedDocument) {
     }
   })
   try {
-    output.check()
+    check()
     const pdf = await library.loadDocument(bytes)
     try {
-      const count = pdf.getPageCount()
-      for (let i = 0; i < count && output.page(i + 1, "页"); i++) {
-        const page = pdf.getPage(i)
-        try {
-          if (!output.preview) {
-            const text = page.getText().replace(/\r\n?/g, "\n").trim()
-            if (text) output.append(text + "\n", true)
-          }
-          output.check()
-          // A Form XObject may itself contain images. Render the composed page only once.
-          for (const object of page.objects()) {
-            if (object.type === "text") continue
-            await output.figure("image/jpeg", () => renderPage(page, output.check))
-            // DocumentImages can omit bad pictures. A heap refusal must fail the whole job.
-            if (overflow) fail()
-            break
-          }
-        } finally {
-          page.close()
-        }
-      }
+      return await run(pdf, () => { if (overflow) fail() })
     } finally {
       pdf.destroy()
     }
   } catch (error) {
-    output.check()
+    check()
     if (overflow) fail()
     throw new UnreadableDocument("PDF 无法打开", { cause: error })
   } finally {

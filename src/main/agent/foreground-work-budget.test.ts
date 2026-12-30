@@ -13,6 +13,21 @@ const receipt = (operation: string) =>
   })
 
 describe("main Bot foreground allowance", () => {
+  it("keeps attachment calls inline without relaxing required handoffs or other tool limits", () => {
+    const budget = createForegroundWorkBudget({ yieldCommand: vi.fn() })
+    for (let i = 0; i < 6; i++) {
+      expect(budget.beforeTool("run_file_program", {})).toBeUndefined()
+      expect(budget.beforeTool("view_attachment_image", {})).toBeUndefined()
+    }
+    expect(budget.checkFinal()).toBeUndefined()
+    for (let i = 0; i < 4; i++) expect(budget.beforeTool("execute", {})).toBeUndefined()
+    expect(budget.beforeTool("execute", {})).toBeTruthy()
+    expect(budget.beforeTool("run_file_program", {})).toBeTruthy()
+    const guarded = createForegroundWorkBudget({ yieldCommand: vi.fn() })
+    expect(guarded.beforeTool("workflow", {})).toBeTruthy()
+    expect(guarded.beforeTool("view_attachment_image", {})).toBeTruthy()
+  })
+
   it("allows short work and free coordination, then blocks BEFORE another effect", async () => {
     const budget = createForegroundWorkBudget({ yieldCommand: vi.fn(), maxOperations: 2 })
     const middleware = createForegroundWorkBudgetMiddleware(budget)

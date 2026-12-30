@@ -3,6 +3,7 @@ import { countTokensApproximately, tool } from "langchain"
 import { z } from "zod"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { chatImageMarker } from "../../shared/attachment-message-parts"
+import { chatImageLabelTokens } from "./chat-image-plan"
 import { ESTIMATED_TOKENS_PER_CHAT_IMAGE } from "../../shared/chat-image-budget"
 import { attachmentArchiveHistory, estimateChatImageTokens, materializeChatImages, providerAttachmentHistory, textOnlyHistory } from "./chat-image-middleware"
 import { buildSummaryMessage, createCmbSummarizationMiddleware, type SummarizationEvent } from "./context-summarization-middleware"
@@ -20,12 +21,85 @@ const ref = { id: "image", filename: "chart.png", slot: 0 }
 const turn = (id: string) => new HumanMessage({ id, content: "Body/table " + chatImageMarker(ref) })
 
 describe("shared image selection for estimates and requests", () => {
+  it("excludes earlier user input, summaries and derived answers when narrowing a selection", async () => {
+    const previous = [
+      new HumanMessage({ id: "old", content: "OUT_OF_RANGE" }),
+      new AIMessage("previous answer OUT_OF_RANGE"),
+      new SystemMessage("summary OUT_OF_RANGE")
+    ]
+    const current = new HumanMessage({ id: "new", content: "selected passage" })
+    const options = { selectedTurnId: "new", textOnly: true }
+    expect(providerAttachmentHistory("t", previous, options)).toEqual([])
+    const projected = await materializeChatImages("t", [...previous, current], "desktop", options)
+    expect(projected).toEqual([current])
+    await expect(materializeChatImages("t", previous, "desktop", options)).rejects.toThrow("选段")
+    expect(providerAttachmentHistory("t", previous)).toEqual(previous)
+  })
+
+  it("never sends a prior anchor to compaction, including after a checkpoint resume", async () => {
+    const invoke = vi.fn(), write = vi.fn(), archive = vi.fn()
+    const selected = new HumanMessage({ id: "current", content: "SELECTED" })
+    const old = new HumanMessage({ id: "older", content: "OUT_OF_SCOPE" })
+    const middleware = createCmbSummarizationMiddleware({
+      selectedTurnId: selected.id,
+      projectArchiveHistory: archive,
+      model: { profile: { maxInputTokens: 32000 }, invoke } as never,
+      backend: { write } as never,
+      trigger: { type: "messages", value: 2 }, keep: { type: "messages", value: 1 }
+    }).wrapModelCall as unknown as (request: { messages: BaseMessage[]; state: Record<string, unknown>; tools: [] },
+      handler: (next: { messages: BaseMessage[] }) => Promise<AIMessage>) => Promise<unknown>
+    const saved = { _summarizationEvent: { cutoffIndex: 1, summaryMessage: new AIMessage("OUT_OF_SCOPE") } }
+    for (const state of [{}, saved]) {
+      const next = vi.fn(async () => new AIMessage("ok"))
+      await middleware({ messages: [old, new AIMessage("prior"), selected], state, tools: [] }, next)
+      expect(next).toHaveBeenCalledWith(expect.objectContaining({ messages: [selected] }))
+      await expect(middleware({ messages: [old], state, tools: [] }, next)).rejects.toThrow("选段")
+      expect(next).toHaveBeenCalledOnce()
+    }
+    expect(invoke).not.toHaveBeenCalled()
+    expect(archive).not.toHaveBeenCalled()
+    expect(write).not.toHaveBeenCalled()
+  })
+
   beforeEach(() => {
     mocks.size.mockReset().mockReturnValue(1)
     mocks.receipt.mockReset().mockReturnValue({ images: [ref] })
     mocks.read
       .mockReset()
       .mockResolvedValue({ type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } })
+  })
+
+  it.each(["desktop", "bot"] as const)("labels %s direct pixels by receipt, preserving original figure ordinals", async source => {
+    const photo = { ...ref, layoutVersion: 2 as const, filename: 'A "B" C.png' }
+    const figure = { ...photo, id: "doc", slot: 1, filename: "report.docx · 图 7" +
+      (source === "bot" ? "（input-secret）" : ""), group: source === "desktop" ? "report.docx" : undefined }
+    mocks.receipt.mockReturnValue({ images: [photo, figure], source: source === "bot" ? source : undefined })
+    const scope = { source, messageId: "current" }
+    const human = new HumanMessage({ id: "current", content: chatImageMarker(figure) + chatImageMarker(photo) })
+    const [sent] = await materializeChatImages("thread", [human], scope)
+    expect(sent.content).toMatchObject([
+      { type: "text", text: '\n【直发图片 2 · 文档内嵌图 "report.docx · 图 7"】\n' },
+      { type: "image_url" },
+      { type: "text", text: '\n【直发图片 1 · 独立图片 ' + JSON.stringify(photo.filename) + '】\n' },
+      { type: "image_url" }
+    ])
+    expect(mocks.read.mock.calls).toEqual([["thread", "doc"], ["thread", "image"]])
+    expect(human.text).not.toContain("直发图片")
+  })
+
+  it("reserves V2 labels in both compaction and final request budgets", async () => {
+    const visual = { ...ref, layoutVersion: 2 as const, filename: "表".repeat(300) + ".png" }
+    mocks.receipt.mockReturnValue({ images: [visual] })
+    const messages = [new HumanMessage({ id: "current", content: chatImageMarker(visual) })]
+    const scope = { source: "desktop" as const, messageId: "current" }
+    const [cost] = estimateChatImageTokens("thread", messages, scope)
+    expect(cost).toBeGreaterThan(ESTIMATED_TOKENS_PER_CHAT_IMAGE)
+    const inputBudgetTokens = countTokensApproximately(messages) + cost
+    await expect(materializeChatImages("thread", messages, scope, {
+      inputBudgetTokens: inputBudgetTokens - 1
+    })).rejects.toThrow("超出模型上下文")
+    expect(mocks.read).not.toHaveBeenCalled()
+    await expect(materializeChatImages("thread", messages, scope, { inputBudgetTokens })).resolves.toHaveLength(1)
   })
 
   it("only projects requested work images for this question, within the same budget and live grant", async () => {
@@ -59,7 +133,7 @@ describe("shared image selection for estimates and requests", () => {
     const literal = chatImageMarker(ref)
     const human = new HumanMessage({ id: "current", content: literal + chatImageMarker(visual) + "后" })
     const sent = await materializeChatImages("thread", [human], { source: "desktop", messageId: "current" })
-    expect(sent[0].content).toEqual([{ type: "text", text: literal },
+    expect(sent[0].content).toEqual([{ type: "text", text: literal + '\n【直发图片 1 · 独立图片 "chart.png"】\n' },
       { type: "image_url", image_url: { url: "data:image/webp;base64,AA==" } }, { type: "text", text: "后" }])
     expect(textOnlyHistory("thread", [human])[0].content).toBe(literal + "chart.png（历史图片未随本次请求发送）后")
     await expect(materializeChatImages("thread", [new HumanMessage({ id: "current",
@@ -72,7 +146,9 @@ describe("shared image selection for estimates and requests", () => {
     const scope = { messageId: "current", submitted: true, viewer }
     const original = turn("current")
     mocks.receipt.mockReturnValue({ source: "bot", images: [ref] })
-    expect(estimateChatImageTokens("thread", [original], scope)).toEqual([2 * ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    expect(estimateChatImageTokens("thread", [original], scope)).toEqual([
+      2 * ESTIMATED_TOKENS_PER_CHAT_IMAGE + chatImageLabelTokens(extra, false)
+    ])
     await expect(materializeChatImages("thread", [original], scope, { limits: { maxImages: 1 } })).rejects.toThrow("数量")
     expect(mocks.read).not.toHaveBeenCalled()
     await materializeChatImages("thread", [original], scope)
@@ -143,11 +219,13 @@ describe("shared image selection for estimates and requests", () => {
     mocks.receipt.mockImplementation((_thread, id) => id === "stale-bot" ? undefined :
       { images: [{ ...visual, id }], source: id === "desktop" ? undefined : "bot" })
     const scope = { source: "bot" as const, messageId: "current" }
-    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, 0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, 0, ESTIMATED_TOKENS_PER_CHAT_IMAGE + 3])
     const result = await materializeChatImages("thread", messages, scope)
     expect(result[0].content).toBe("chart.png（历史图片未随本次请求发送）")
     expect(result[1].content).toBe("chart.png（历史图片不可用）")
-    expect(result[2].content).toMatchObject([{ type: "image_url" }])
+    expect(result[2].content).toMatchObject([
+      { type: "text", text: expect.stringContaining('独立图片 "chart.png"') }, { type: "image_url" }
+    ])
     expect(mocks.read.mock.calls).toEqual([["thread", "current"]])
   })
 
@@ -160,10 +238,12 @@ describe("shared image selection for estimates and requests", () => {
       images: [{ ...visual, id }], source: id === "bot" ? "bot" : undefined
     }))
     const scope = { source: "desktop" as const }
-    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, ESTIMATED_TOKENS_PER_CHAT_IMAGE])
+    expect(estimateChatImageTokens("thread", messages, scope)).toEqual([0, ESTIMATED_TOKENS_PER_CHAT_IMAGE + 3])
     const result = await materializeChatImages("thread", messages, scope)
     expect(result[0].content).toBe("chart.png（历史图片未随本次请求发送）")
-    expect(result[1].content).toMatchObject([{ type: "image_url" }])
+    expect(result[1].content).toMatchObject([
+      { type: "text", text: expect.stringContaining('独立图片 "chart.png"') }, { type: "image_url" }
+    ])
     expect(mocks.read.mock.calls).toEqual([["thread", "desktop"]])
   })
 

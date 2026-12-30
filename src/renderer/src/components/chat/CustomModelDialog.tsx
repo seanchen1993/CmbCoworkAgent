@@ -1,10 +1,4 @@
 import type { ImageInputLimits } from "../../../../shared/chat-image-budget"
-import {
-  IMAGE_INPUT_LIMIT_FIELDS,
-  imageInputLimitsToForm,
-  parseImageInputLimitsForm,
-  type ImageInputLimitsForm
-} from "@/lib/image-input-limits-form"
 import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import { DecisionModelForm } from "./DecisionModelForm"
 import { useState, useEffect } from "react"
@@ -22,7 +16,12 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import type { BuiltinModelLockedField } from "../../../../shared/model-catalog"
+import {
+  effectiveDocumentTools,
+  declaredDocumentTools,
+  type BuiltinModelLockedField,
+  type DocumentTools
+} from "../../../../shared/model-catalog"
 import {
   calculateSummarizationKeepTokens,
   calculateSummarizationTriggerTokens,
@@ -56,7 +55,8 @@ interface CustomConfig {
   temperatureInput: string
   topPInput: string
   topKInput: string
-  imageInputLimitsForm: ImageInputLimitsForm
+  imageInputLimits?: ImageInputLimits
+  documentTools?: DocumentTools
   imageInput: boolean
   inputDeclared: boolean
   interleavedThinking: boolean
@@ -99,6 +99,7 @@ interface CustomModelItem {
   topP?: number
   topK?: number
   imageInputLimits?: ImageInputLimits
+  documentTools?: DocumentTools
   inputModalities?: ("text" | "image")[]
   inputModalitiesDeclared?: boolean
   interleavedThinking?: boolean
@@ -178,8 +179,7 @@ function emptyConfig(limits: TokenLimits): CustomConfig {
     topPInput: "",
     topKInput: "",
     imageInput: false,
-    inputDeclared: false,
-    imageInputLimitsForm: imageInputLimitsToForm(),
+    inputDeclared: true,
     interleavedThinking: false,
     enableThinking: false,
     enableThinkingEffort: false,
@@ -207,7 +207,9 @@ function configFromItem(item: CustomModelItem, limits: TokenLimits): CustomConfi
     topKInput: String(item.topK ?? ""),
     imageInput: item.inputModalities?.includes("image") === true,
     inputDeclared: item.inputModalitiesDeclared ?? Boolean(item.inputModalities?.includes("image")),
-    imageInputLimitsForm: imageInputLimitsToForm(item.imageInputLimits),
+    imageInputLimits: item.imageInputLimits,
+    documentTools: item.documentTools === "image" && !item.inputModalities?.includes("image")
+      ? "text" : declaredDocumentTools(item.documentTools).documentTools,
     interleavedThinking:
       defaultInterleavedThinkingForModel(item.model) && (item.interleavedThinking ?? true),
     enableThinking: item.enableThinking === true,
@@ -484,6 +486,12 @@ export function CustomModelDialog({
     }
   }, [open])
 
+  const defaultTools = effectiveDocumentTools({
+    source: "custom", baseUrl: config.baseUrl, model: config.model,
+    inputModalities: config.imageInput ? ["text", "image"] : ["text"]
+  })
+  const shownTools = defaultTools === "none" ? "none" : config.documentTools ?? defaultTools
+  const showDocumentTools = config.source === "custom" && window.api.attachmentOnDemand === true
   const selectedConfigKey = config.id ? `${config.source}:${config.id}` : ""
 
   async function selectConfigToEdit(id: string, source: "builtin" | "custom"): Promise<void> {
@@ -526,11 +534,6 @@ export function CustomModelDialog({
       ? "显示名称不能重复，请使用不同的显示名称"
       : null
 
-  const parsedImageLimits =
-    config.source === "custom" && config.imageInput
-      ? parseImageInputLimitsForm(config.imageInputLimitsForm)
-      : {}
-
   const canSave =
     config.name.trim() &&
     config.baseUrl.trim() &&
@@ -542,8 +545,7 @@ export function CustomModelDialog({
     !temperatureError &&
     !topPError &&
     !topKError &&
-    !duplicateNameError &&
-    !parsedImageLimits.error
+    !duplicateNameError
 
   const canTest =
     !config.unavailableReason &&
@@ -606,7 +608,6 @@ export function CustomModelDialog({
       else if (topPError) setFormError(topPError)
       else if (topKError) setFormError(topKError)
       else if (duplicateNameError) setFormError(duplicateNameError)
-      else if (parsedImageLimits.error) setFormError(parsedImageLimits.error)
       return
     }
     setSaving(true)
@@ -646,8 +647,10 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
+          ...(showDocumentTools ? declaredDocumentTools(defaultTools === "none" ? config.documentTools : shownTools) : {}),
           inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
-          imageInputLimits: parsedImageLimits.limits,
+          // Preserve provider limits even while image input is disabled.
+          imageInputLimits: config.imageInputLimits,
           name: config.name.trim(),
           baseUrl: config.baseUrl.trim(),
           model: config.model.trim(),
@@ -879,7 +882,7 @@ export function CustomModelDialog({
                   value={config.baseUrl}
                   disabled={config.source === "builtin"}
                   onChange={(e) => {
-                    setConfig((c) => ({ ...c, baseUrl: e.target.value }))
+                    setConfig((c) => ({ ...c, baseUrl: e.target.value, documentTools: c.documentTools === "none" ? "none" : undefined }))
                     setTestResult(null)
                   }}
                   placeholder="https://api.example.com/v1"
@@ -908,6 +911,7 @@ export function CustomModelDialog({
                       return {
                         ...c,
                         model: nextModel,
+                        documentTools: c.documentTools === "none" ? "none" : undefined,
                         interleavedThinking:
                           nextInterleavedDefault &&
                           (c.interleavedThinking === currentInterleavedDefault
@@ -978,55 +982,57 @@ export function CustomModelDialog({
               {config.source === "custom" && (
                 <label className="flex items-center gap-2 text-sm">
                   端点输入能力
-                  <select value={config.imageInput ? "vision" : config.inputDeclared ? "text" : "undeclared"}
+                  <select
+                    value={
+                      config.imageInput ? "vision" : config.inputDeclared ? "text" : "undeclared"
+                    }
                     className="rounded border bg-background px-2 py-1"
-                    onChange={event => setConfig({ ...config, imageInput: event.target.value === "vision",
-                      inputDeclared: event.target.value !== "undeclared" })}>
-                    <option value="undeclared">未声明</option>
+                    onChange={(event) =>
+                      setConfig({
+                        ...config,
+                        documentTools: event.target.value !== "vision" && config.documentTools === "image"
+                          ? "text" : config.documentTools,
+                        imageInput: event.target.value === "vision",
+                        inputDeclared: event.target.value !== "undeclared"
+                      })
+                    }
+                  >
+                    {!config.inputDeclared && (
+                      <option value="undeclared" hidden disabled>
+                        未声明
+                      </option>
+                    )}
                     <option value="text">仅文字</option>
                     <option value="vision">文字和图片</option>
                   </select>
                 </label>
               )}
 
-              {config.source === "custom" && config.imageInput && (
-                <details className="space-y-2 text-sm">
-                  <summary className="cursor-pointer">图片输入高级限制（可选）</summary>
+              {showDocumentTools && (
+                <div className="space-y-1">
+                  <label className="flex items-center gap-2 text-sm">
+                    文档工具
+                    <select
+                      className="rounded border bg-background px-2 py-1"
+                      disabled={defaultTools === "none"}
+                      value={shownTools}
+                      onChange={(event) => setConfig({
+                        ...config,
+                        documentTools: declaredDocumentTools(event.target.value).documentTools
+                      })}
+                    >
+                      <option value="none">不启用</option>
+                      <option value="text">返回文字</option>
+                      {config.imageInput && <option value="image">返回文字和图片</option>}
+                    </select>
+                  </label>
                   <p className="text-xs text-muted-foreground">
-                    留空表示未声明模型限制，应用保护仍有效。数量最多 256 张，每张最多 2 MiB，
-                    图片合计最多 24 MiB，完整请求最多 32 MiB；声明更小限制时以更小值为准。
-                    每张图片估算 Tokens 用于本地上下文预算，不是服务端实际计费值。
+                    {/^http:/i.test(config.baseUrl.trim()) && "HTTP 不加密传输，请仅使用可信网络。"}
+                    {defaultTools === "none"
+                      ? "文件编程需要不含账号、密码、查询参数和片段的 HTTP 或 HTTPS 接口。当前使用兼容模式。"
+                      : "默认允许模型使用内置环境编程处理文件。模型不支持工具调用时请选择“不启用”。返回图片还需要支持工具回图。"}
                   </p>
-                  <div className="grid grid-cols-2 gap-3">
-                    {IMAGE_INPUT_LIMIT_FIELDS.map(({ key, label, placeholder }) => (
-                      <label key={key} className="space-y-1 text-xs text-muted-foreground">
-                        <span>{label}</span>
-                        <Input
-                          aria-label={label}
-                          type="text"
-                          inputMode="numeric"
-                          className="h-8"
-                          value={config.imageInputLimitsForm[key]}
-                          placeholder={placeholder}
-                          onChange={(event) =>
-                            setConfig({
-                              ...config,
-                              imageInputLimitsForm: {
-                                ...config.imageInputLimitsForm,
-                                [key]: event.target.value
-                              }
-                            })
-                          }
-                        />
-                      </label>
-                    ))}
-                  </div>
-                  {parsedImageLimits.error && (
-                    <p role="alert" className="text-xs text-destructive">
-                      {parsedImageLimits.error}
-                    </p>
-                  )}
-                </details>
+                </div>
               )}
 
               <details className="space-y-2" key={config.id ?? "new-model"}>

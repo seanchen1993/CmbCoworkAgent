@@ -12,11 +12,15 @@ vi.mock("./installer", () => ({
   getMarkerPath: () => join(state.root, "app", "resources", "update-marker.json"),
   getBackupPath: () => join(state.root, "app", "resources", "app.asar.bak"),
   isWindows: true,
+  generateRollbackPs1: vi.fn(),
   writePowerShellScript: vi.fn(),
   launchDetachedPowerShellScript: state.launch
 }))
 
-import { runStartupSelfCheck } from "./rollback"
+import { rollbackToPrevious, runStartupSelfCheck } from "./rollback"
+import { fetchLatestJson } from "./checker"
+import * as downloader from "./downloader"
+import * as chainStore from "./update-chain"
 
 function markerPath(): string {
   return join(state.root, "app", "resources", "update-marker.json")
@@ -40,12 +44,20 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(state.root, { recursive: true, force: true })
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
 })
 
 describe("startup self-check diagnostics", () => {
   it.each(["stable", "staging"])(
     "logs a successful %s intermediate ZIP and preserves its chain",
     async (channel) => {
+      chainStore.writePendingUpdateChain({
+        intermediateVersion: "1.5.0",
+        targetVersion: "1.5.1",
+        channel: channel as "stable" | "staging",
+        minVersion: "1.5.0",
+        fileRuntimeSha256: "a".repeat(64)
+      })
       writeFileSync(
         markerPath(),
         JSON.stringify({
@@ -67,7 +79,12 @@ describe("startup self-check diagnostics", () => {
       const chain = JSON.parse(
         readFileSync(join(state.root, "updates", "pending-update-chain.json"), "utf-8")
       )
-      expect(chain).toMatchObject({ intermediateVersion: "1.5.0", targetVersion: "1.5.1", channel })
+      expect(chain).toMatchObject({
+        fileRuntimeSha256: "a".repeat(64),
+        intermediateVersion: "1.5.0",
+        targetVersion: "1.5.1",
+        channel
+      })
     }
   )
 
@@ -108,5 +125,74 @@ describe("startup self-check diagnostics", () => {
     expect(state.launch).not.toHaveBeenCalled()
     expect(existsSync(markerPath())).toBe(true)
     expect(logText()).toContain("Legacy full bootstrap awaits manifest validation")
+  })
+})
+
+describe("remote ASAR rollback", () => {
+  const pin = "a".repeat(64)
+  const legacy = { version: "1.4.9", file: "legacy.asar.gz", sha256: "b".repeat(64) }
+  const current = { ...legacy, file: "platform.asar.gz", fileRuntimeSha256: pin }
+  function server(rollback: typeof legacy & { fileRuntimeSha256?: string } = current) {
+    vi.mocked(fetchLatestJson).mockResolvedValue({
+      version: "1.5.1",
+      minVersion: "1.0.0",
+      mandatory: false,
+      releaseNotes: "",
+      rollback: legacy,
+      platforms: { win32: { rollback: current }, "win32-x64": { rollback } }
+    })
+  }
+  beforeEach(() => {
+    rmSync(join(state.root, "app.bak"), { recursive: true })
+    vi.stubGlobal("process", { ...process, platform: "win32", arch: "x64" })
+    vi.stubGlobal("__CMB_RUNTIME_SHA256__", pin)
+    vi.spyOn(downloader, "downloadUpdate").mockResolvedValue("verified.tmp")
+    vi.spyOn(chainStore, "installedRuntimeIntact").mockResolvedValue(true)
+  })
+  it.each(["exact.asar.gz", "cmbdevclaw-0.1.11-asar.gz"])("uses the selected manifest and platform-specific pin for %s", async (file) => {
+    server({ ...current, file })
+    await rollbackToPrevious("https://example.org", "qa.json")
+    expect(fetchLatestJson).toHaveBeenCalledWith("https://example.org", "qa.json")
+    expect(downloader.downloadUpdate).toHaveBeenCalledWith(
+      "https://example.org",
+      file,
+      legacy.sha256,
+      0
+    )
+    expect(state.launch).toHaveBeenCalledOnce()
+  })
+  it.each([
+    { fileRuntimeSha256: undefined },
+    { fileRuntimeSha256: "d".repeat(64) },
+    { sha256: "bad" },
+    { file: "../x.asar.gz" }
+  ])("rejects an incompatible descriptor %o before download", async (patch) => {
+    server({ ...current, ...patch })
+    await expect(rollbackToPrevious("server")).rejects.toThrow()
+    expect(downloader.downloadUpdate).not.toHaveBeenCalled()
+    expect(state.launch).not.toHaveBeenCalled()
+  })
+  it("refuses a runtime changed during download", async () => {
+    server()
+    const clear = vi.spyOn(chainStore, "clearPendingUpdateChain")
+    vi.mocked(chainStore.installedRuntimeIntact)
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+    await expect(rollbackToPrevious("server")).rejects.toThrow()
+    expect(clear).not.toHaveBeenCalled()
+    expect(downloader.downloadUpdate).toHaveBeenCalledOnce()
+    expect(state.launch).not.toHaveBeenCalled()
+  })
+  it("allows a legacy pair without runtime metadata", async () => {
+    vi.stubGlobal("__CMB_RUNTIME_SHA256__", "")
+    vi.mocked(fetchLatestJson).mockResolvedValue({
+      version: "1.5.1",
+      minVersion: "1.0.0",
+      mandatory: false,
+      releaseNotes: "",
+      rollback: legacy
+    })
+    await rollbackToPrevious("server")
+    expect(state.launch).toHaveBeenCalledOnce()
   })
 })

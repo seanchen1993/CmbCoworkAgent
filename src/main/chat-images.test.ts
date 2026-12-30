@@ -1,3 +1,4 @@
+import { registerTestOriginal } from "../../tests/support/preview-origin"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { rename } from "node:fs/promises"
@@ -28,6 +29,7 @@ import {
 import { captureThreadIncarnation } from "./services/thread-incarnation"
 import {
   abandonOldWorkspaceChatImages,
+  assertImageInputOwner,
   approveChatImages,
   beginChatImageSubmission,
   bindBotChatImages,
@@ -61,6 +63,13 @@ import {
 import * as db from "./db"
 
 const state = vi.hoisted(() => ({ path: "", linkedLeaf: "", decodeGate: undefined as SharedArrayBuffer | undefined }))
+vi.mock("./workspace-file-preview/client", () => ({
+  getWorkspaceFilePreviewClient: () => ({
+    readOfficeBytes: async (name: string, bytes: ArrayBuffer) =>
+      (await import("./workspace-file-preview/office-preview")).parseOfficeFilePreview(Buffer.from(bytes), name, () => {})
+  })
+}))
+
 vi.mock("node:fs/promises", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs/promises")>()
   return {
@@ -86,7 +95,7 @@ vi.mock("./chat-image-worker?nodeWorker", () => ({
     const code = transformSync(readFileSync(file, "utf8"), { loader: "ts", format: "cjs" }).code
     const load = 'require("module").createRequire(' + JSON.stringify(file) + ')'
     const gate = !options.workerData.tempPath && state.decodeGate
-    const pause = gate ? 'const latch = new Int32Array(require("node:worker_threads").workerData.gate); if(latch.length > 1) Atomics.store(latch, 1, 1); Atomics.wait(latch, 0, 0, 15000);' : ""
+    const pause = gate ? 'require("node:worker_threads").parentPort.once("message", () => { const latch = new Int32Array(require("node:worker_threads").workerData.gate); if(latch.length > 1) Atomics.store(latch, 1, 1); Atomics.wait(latch, 0, 0, 15000); });' : ""
     return new Worker(pause + "(function(require) {" + code + "})(" + load + ")", {
       ...options, workerData: { ...options.workerData, gate }, eval: true
     })
@@ -108,6 +117,390 @@ afterAll(async () => {
 })
 
 describe("chat image input", () => {
+  it.each(["unknown", "rejected", "confirmed"] as const)(
+    "keeps selected plain text out of later and forked prompts until confirmed (%s)", async status => {
+      const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+      const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+      const { freezePlainAttachmentSubmission, verifyOrdinaryAttachmentDispatch } =
+        await import("./ordinary-attachment-delivery")
+      const { providerAttachmentHistory } = await import("./agent/chat-image-middleware")
+      const candidates = await import("./models/image-candidates")
+      const routeFingerprint = "b".repeat(64)
+      const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint")
+        .mockReturnValue({ modelId: "custom:plain", capability: "text", routeFingerprint })
+      const threadId = crypto.randomUUID(), fork = crypto.randomUUID(), messageId = crypto.randomUUID()
+      db.createThread(threadId)
+      db.createThread(fork)
+      try {
+        const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+        const file: FileAttachment = {
+          filename: "selection.txt", filePath: "", attachmentId: "one", content: "PRIVATE_TEXT_BODY",
+          size: 200, mimeType: "text/plain", truncated: true, textSource: { firstAuthorOffset: 0 },
+          fairText: true, selectionEntry: "ordinary", selectionLocation: "末段",
+          selection: { entry: "ordinary", text: "tail", figures: [] }
+        }
+        file.sourceSeal = ordinaryDocumentSeal(threadId, scope, file)
+        const partsV2 = [{ type: "attachment" as const, attachmentId: "one" },
+          { type: "text" as const, text: "D42_QUESTION" }]
+        const inputs = { files: [file], userText: "D42_QUESTION", allowTextOnly: false, partsV2, routeFingerprint }
+        const { message } = compileAttachmentMessageV2(partsV2, [file])
+        const original = { threadId, userMessageId: messageId, message, attachmentPresentationV2: inputs }
+        const freeze = (input: Parameters<typeof freezePlainAttachmentSubmission>[0]) =>
+          freezePlainAttachmentSubmission(input, undefined, () => {})
+        await expect(freeze({ ...original, userMessageId: "" })).rejects.toThrow()
+        await expect(freeze({ ...original, attachmentPresentationV2: { ...inputs,
+          routeFingerprint: "a".repeat(64) } })).rejects.toThrow()
+        const structured = await freeze(original)
+        expect(structured).not.toHaveProperty("attachmentPresentationV2")
+        expect(structured).toMatchObject({ modelId: "custom:plain", attachmentInputs: inputs,
+          attachmentDelivery: { routeFingerprint, mode: "text", omittedImages: 0 } })
+        const claim = beginChatImageSubmission(structured)
+        if (!claim || !("owner" in claim)) throw new Error("missing text admission")
+        try {
+          const validate = await verifyOrdinaryAttachmentDispatch(structured, undefined, () => {})
+          validate!()
+          if (status === "confirmed") {
+            const { plainAttachmentPresentation } = await import("./ordinary-attachment-delivery")
+            const { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX } =
+              await import("../shared/user-input-transport")
+            const { formatSkillUseBlock } = await import("../shared/skill-use-block")
+            const { appendBtwReferences } = await import("../shared/btw-references")
+            const check = (body: string) => verifyOrdinaryAttachmentDispatch(
+              { ...structured, message: body }, undefined, () => {})
+            const quote = "引用原消息\n> PRIVATE_HEAD\n\n"
+            for (const body of [
+              quote + message,
+              BUILTIN_BROWSER_PROMPT_PREFIX + quote + message,
+              appendBtwReferences(message.trim(), [{ text: "PRIVATE_HEAD" }])
+            ]) {
+              expect(() => plainAttachmentPresentation(body, inputs)).toThrow(/额外引用/)
+              await expect(check(body)).rejects.toThrow(/额外引用/)
+            }
+            for (const prefix of [BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX])
+              expect(await check(prefix + message)).toBeTypeOf("function")
+            const skill = { name: "demo", path: "/demo/SKILL.md" }
+            vi.doMock("./ipc/skills", () => ({
+              listAllSkills: async () => [], listPluginSkills: async () => [skill]
+            }))
+            try {
+              const block = formatSkillUseBlock(skill)
+              expect(await check(message.trim() + "\n\n" + block)).toBeTypeOf("function")
+              const stale = formatSkillUseBlock({ ...skill, description: "PRIVATE_HEAD" })
+              await expect(check(message.trim() + "\n\n" + stale)).rejects.toThrow(/技能信息/)
+              await expect(check(message.trim() + quote + block)).rejects.toThrow(/额外引用/)
+            } finally {
+              vi.doUnmock("./ipc/skills")
+            }
+          }
+          claim.owner.accept(message, [])
+          claim.owner.start()
+          claim.owner.dispatching()
+          if (status === "confirmed") claim.owner.confirmed()
+          if (status === "rejected") claim.owner.deliveryRejected()
+          claim.owner.finish(status === "confirmed" ? "success" : "error")
+        } finally { claim.owner.release() }
+        expect(beginChatImageSubmission(structured)).toHaveProperty("replay")
+        expect(() => continuedChatAttachmentDelivery(threadId, crypto.randomUUID(), true)).toThrow("原始投递记录")
+        if (status !== "confirmed") expect(() => continuedChatAttachmentDelivery(threadId, messageId, true)).toThrow()
+        else expect(continuedChatAttachmentDelivery(threadId, messageId, true)).toEqual({
+          attachmentDelivery: structured.attachmentDelivery, attachmentDeliveryPreviouslyConfirmed: true
+        })
+        await copyBoundChatImages(threadId, fork, messageId)
+        expect(boundChatImageReceipt(fork, messageId)?.preparedText)
+          .toBe(status === "confirmed" ? message : undefined)
+        for (const id of [threadId, fork]) {
+          expect(getChatImageHistoryProjections(id, [messageId]).get(messageId)?.deliveryStatus).toBe(status)
+          const follow = new HumanMessage({ id: "follow", content: "independent question" })
+          const previous = new HumanMessage({ id: messageId, content: message })
+          const history = providerAttachmentHistory(id, [previous, follow], { desktopHistory: {} })
+          expect(history).toEqual(status === "confirmed" ? [previous, follow] : [follow])
+        }
+      } finally {
+        endpoint.mockRestore()
+        db.deleteThread(threadId)
+        db.deleteThread(fork)
+      }
+    })
+
+  it("binds deferred delivery to the active session, route, entry and tool capability", async () => {
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+    const { preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
+    const { invalidateSidebarSession } = await import("./services/sidebar-session")
+    const candidates = await import("./models/image-candidates")
+    const tools = await import("./models/document-tools")
+    const routeFingerprint = "a".repeat(64)
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({
+      modelId: "vision", capability: "vision", routeFingerprint
+    })
+    const ability = vi.spyOn(tools, "documentToolsFor").mockReturnValue("text")
+    const previous = process.env.CMB_ATTACHMENT_ON_DEMAND
+    const disabled = process.env.CMB_ATTACHMENT_V2_DISABLED
+    vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+    const threadId = crypto.randomUUID()
+    db.createThread(threadId)
+    try {
+      const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+      const file: FileAttachment = {
+        filename: "long.docx", filePath: "", attachmentId: "one", content: "", size: 50000,
+        mimeType: "application/octet-stream", truncated: false, textSource: { firstAuthorOffset: null },
+        selectionEntry: "ordinary", deferredDelivery: crypto.randomUUID(), onDemand: true,
+        inlineKey: crypto.randomUUID(), deferredRoute: routeFingerprint,
+        selectionLocation: "按需读取",
+        selection: { entry: "ordinary", text: "auto", inline: true, figures: [] }
+      }
+      file.sourceSeal = ordinaryDocumentSeal(threadId, scope, file)
+      const check = (input = file) => preflightOrdinaryAttachmentDelivery({
+        threadId, workspacePath: null, modelId: "vision", files: [input],
+        userText: input.fileInfoOnly ? "name?" : "", allowTextOnly: false, partsV2: [
+          { type: "attachment", attachmentId: "one" },
+          ...(input.fileInfoOnly ? [{ type: "text" as const, text: "name?" }] : [])
+        ]
+      }, () => {})
+      const accepted = await check()
+      expect(accepted.compiledV2?.message).toContain("long.docx")
+      expect(accepted.compiledV2?.message).not.toContain(file.inlineKey!)
+      await expect(check({ ...file, content: "leak" })).rejects.toThrow()
+      await expect(check({ ...file, inlineKey: crypto.randomUUID() })).rejects.toThrow()
+      await expect(check({ ...file, deferredRoute: "b".repeat(64) })).rejects.toThrow()
+      await expect(check({ ...file, deferredDelivery: undefined })).rejects.toThrow()
+      await expect(check({ ...file, deferredDelivery: crypto.randomUUID() })).rejects.toThrow()
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", "ordinary")
+      await expect(check()).rejects.toThrow()
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", "")
+      ability.mockReturnValue("none")
+      await expect(check()).rejects.toThrow()
+      ability.mockReturnValue("image")
+      const info: FileAttachment = {
+        ...file, fileInfoOnly: true, onDemand: undefined, inlineKey: undefined,
+        selectionLocation: "仅文件名和大小", selection: { entry: "ordinary", text: "none", figures: [] }
+      }
+      info.sourceSeal = ordinaryDocumentSeal(threadId, scope, info)
+      const separate = { ...info, attachmentId: "two", deferredDelivery: crypto.randomUUID() }
+      separate.sourceSeal = ordinaryDocumentSeal(threadId, scope, separate)
+      const { validateOrdinaryAttachmentInputs } = await import("../shared/ordinary-attachment-delivery")
+      expect(() => validateOrdinaryAttachmentInputs({
+        files: [info, separate], userText: "names?", allowTextOnly: false
+      })).toThrow("不同批次")
+      expect((await check(info)).compiledV2?.message).toContain("long.docx")
+      await expect(check({ ...info, fileInfoOnly: undefined })).rejects.toThrow()
+      for (const text of ["auto", "head"] as const) {
+        const direct: FileAttachment = {
+          ...info, fileInfoOnly: undefined, content: "DIRECT_ONLY", size: 18000,
+          mimeType: "text/plain", textSource: { firstAuthorOffset: 0 },
+          selectionLocation: "正文", selection: { entry: "ordinary", text, figures: [] }
+        }
+        direct.sourceSeal = ordinaryDocumentSeal(threadId, scope, direct)
+        expect((await check(direct)).compiledV2?.message).toContain("DIRECT_ONLY")
+        endpoint.mockReturnValue({ modelId: "vision", capability: "vision", routeFingerprint: "b".repeat(64) })
+        await expect(check(direct)).rejects.toThrow("接收端")
+        await expect(check(info)).rejects.toThrow("接收端")
+        await expect(check({ ...direct, deferredRoute: "b".repeat(64) })).rejects.toThrow()
+        await expect(check({ ...direct, deferredRoute: undefined })).rejects.toThrow()
+        endpoint.mockReturnValue({ modelId: "vision", capability: "vision", routeFingerprint })
+      }
+      invalidateSidebarSession()
+      await expect(check(info)).rejects.toThrow()
+      await expect(check()).rejects.toThrow()
+    } finally {
+      endpoint.mockRestore()
+      ability.mockRestore()
+      vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", previous)
+      vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", disabled)
+      db.deleteThread(threadId)
+    }
+  })
+
+  it("rejects an old detached reply on a narrowed request with an actual image", async () => {
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+    const { preflightOrdinaryAttachmentDelivery, verifyOrdinaryAttachmentDispatch } =
+      await import("./ordinary-attachment-delivery")
+    const candidates = await import("./models/image-candidates")
+    const endpoint = vi.spyOn(candidates, "resolveAttachmentEndpoint").mockReturnValue({
+      modelId: "vision", capability: "vision", routeFingerprint: "a".repeat(64)
+    })
+    const threadId = crypto.randomUUID()
+    db.createThread(threadId)
+    try {
+      const png = await sharp({ create: { width: 7, height: 4, channels: 3, background: "blue" } }).png().toBuffer()
+      const image = { ...await stageChatImage(threadId, "file.png", Uint8Array.from(png).buffer,
+        { draftWorkspace: "" }), attachmentId: "figure" }
+      const file: FileAttachment = {
+        filename: "report.txt", filePath: "", attachmentId: "one", content: "SENT_TAIL",
+        size: 200, mimeType: "text/plain", truncated: true, textSource: { firstAuthorOffset: 0 },
+        fairText: true, selectionEntry: "ordinary", selectionLocation: "末段",
+        selection: { entry: "ordinary", text: "tail", figures: [] }
+      }
+      file.sourceSeal = ordinaryDocumentSeal(threadId, captureOrdinaryImageDraft(threadId, null, () => {}), file)
+      const inputs = { files: [file, image], userText: "QUESTION", allowTextOnly: false, partsV2: [
+        { type: "text" as const, text: "QUESTION" }, { type: "attachment" as const, attachmentId: "one" },
+        { type: "attachment" as const, attachmentId: "figure" }
+      ] }
+      const { compiledV2, fileSummaries, ...scope } = await preflightOrdinaryAttachmentDelivery({
+        ...inputs, threadId, workspacePath: null, modelId: "vision"
+      }, () => {})
+      expect(fileSummaries).toHaveLength(2)
+      const check = (message: string) => verifyOrdinaryAttachmentDispatch({
+        message, threadId, userMessageId: crypto.randomUUID(), modelId: "vision",
+        chatImages: compiledV2!.chatImages, attachmentInputs: inputs, attachmentDelivery: scope
+      }, undefined, () => {})
+      await expect(check("引用原消息\n> PRIVATE_HEAD\n\n" + compiledV2!.message)).rejects.toThrow(/额外引用/)
+      expect(await check(compiledV2!.message)).toBeTypeOf("function")
+    } finally {
+      endpoint.mockRestore()
+      db.deleteThread(threadId)
+    }
+  })
+
+  it("seals the selected range and rejects changing or widening it after allocation", async () => {
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const threadId = crypto.randomUUID()
+    db.createThread(threadId)
+    try {
+      const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+      const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+      const jobs = new DraftTextCandidates()
+      const draft = jobs.preview(1, threadId, { filename: "same.txt", filePath: "private",
+        content: "SECRETshownSECRET", attachmentId: "doc", size: 100, mimeType: "text/plain",
+        selectionEntry: "ordinary", truncated: false, textSource: { firstAuthorOffset: 0 } }, 30, seal)
+      const selection = { entry: "ordinary" as const, text: { start: 6, end: 11 }, figures: [] }
+      const [file] = jobs.allocate(1, threadId, [{ ...draft, selection }], 5, seal)
+      expect(file.content).toBe("shown")
+      const { displayFile } = await import("./sent-document")
+      expect(displayFile(file)).toMatchObject({ selectionLocation: "第 7–11 个字符" })
+      expect(displayFile(file)).not.toHaveProperty("selection")
+      expect(displayFile(file)).not.toHaveProperty("sourceSeal")
+      expect(file.sourceSeal).toBe(seal(file))
+      expect(file.sourceSeal).not.toBe(seal({ ...file, content: draft.content }))
+      expect(file.sourceSeal).not.toBe(seal({ ...file, selection: { ...selection, text: "all" } }))
+      expect(() => jobs.allocate(1, threadId, [{ ...draft, selection, content: "changed" }], 30, seal)).toThrow()
+      expect(() => jobs.allocate(1, threadId, [file], 30, seal)).toThrow()
+    } finally { db.deleteThread(threadId) }
+  })
+  it("binds an unopened document to its signed empty draft and blocks raw submission", async () => {
+    const { captureOrdinaryImageDraft } = await import("./workspace-chat-image")
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { validateOrdinaryAttachmentInputs } = await import("../shared/ordinary-attachment-delivery")
+    const { preflightOrdinaryAttachmentDelivery } = await import("./ordinary-attachment-delivery")
+    const threadId = crypto.randomUUID()
+    db.createThread(threadId)
+    try {
+      const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+      const file: FileAttachment = {
+        filename: "report.docx", filePath: "", mimeType: "application/octet-stream", size: 922,
+        content: "", truncated: false, textSource: { firstAuthorOffset: null },
+        selectionEntry: "ordinary", selection: { entry: "ordinary", text: "auto", figures: [] },
+        attachmentId: "doc", draftTextToken: crypto.randomUUID(), deferredDocument: true
+      }
+      file.sourceSeal = ordinaryDocumentSeal(threadId, scope, file)
+      expect(ordinaryDocumentSeal(threadId, scope, { ...file, deferredDocument: undefined }))
+        .not.toBe(file.sourceSeal)
+      const request = { files: [file], threadId, workspacePath: null, userText: "read", allowTextOnly: false }
+      validateOrdinaryAttachmentInputs(request)
+      for (const override of [{ content: "forged" }, { filePath: "other" }, { inlineKey: "old" },
+        { draftTextToken: undefined }, { sourceSeal: undefined }, { image: {} }]) {
+        expect(() => validateOrdinaryAttachmentInputs({
+          ...request, files: [{ ...file, ...override } as FileAttachment]
+        })).toThrow()
+      }
+      await expect(preflightOrdinaryAttachmentDelivery(request, () => {})).rejects.toThrow("还未准备好发送")
+    } finally {
+      db.deleteThread(threadId)
+    }
+  })
+
+  it.each([24_000, 48_000])("retains local figures for automatic %i text delivery without granting model pixels", async budget => {
+    const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
+    const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
+    const { DraftTextCandidates } = await import("./draft-text-candidates")
+    const { pendingDocumentPreviews } = await import("./sent-document")
+    const threadId = crypto.randomUUID(), messageId = crypto.randomUUID(), owner = 232
+    db.createThread(threadId)
+    const scope = captureOrdinaryImageDraft(threadId, null, () => {})
+    const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
+    const content = "文".repeat(24_000) + "【图 1】ending"
+    const figureAnchors = [{ index: 0, start: 24_000, end: 24_005 }]
+    const png = await sharp({ create: { width: 1, height: 1, channels: 3, background: "blue" } }).png().toBuffer()
+    const file = await stageOrdinaryDocument(threadId, { filename: "report.docx", filePath: "",
+      size: 91_000, mimeType: "application/test", content, truncated: false, figureAnchors,
+      embeddedImageCount: 1, textSource: { firstAuthorOffset: 0 },
+      documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: Uint8Array.from(png).buffer }]
+    }, scope)
+    expect(seal({ ...file, wordDrawingOrder: ["EMF", null] })).not.toBe(file.sourceSeal)
+    expect(seal({ ...file, documentFigureNumbers: [2] })).not.toBe(file.sourceSeal)
+    const jobs = new DraftTextCandidates()
+    const { persistPlainAttachmentInput } = await import("./bots/fork-input-projection")
+    const { visualDocx } = await import("../../tests/support/document-attachment-fixtures.mjs")
+    const source = { ...file, attachmentId: "doc", selectionEntry: "ordinary" as const }
+    await registerTestOriginal(directory, threadId, source, visualDocx([png]))
+    const draft = jobs.preview(owner, "draft", source, budget, seal)
+    const files = jobs.allocate(owner, "draft", [{ ...draft,
+      selection: { entry: "ordinary", text: "auto", figures: [] }
+    }], budget, seal, false, true, pendingDocumentPreviews, undefined,
+      { threadId, check: assertImageInputOwner })
+    const partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }]
+    const inputs = { files, partsV2, userText: "", allowTextOnly: false }
+    const { message, displayMessage, chatImages } = compileAttachmentMessageV2(partsV2, files)
+    const fork = crypto.randomUUID()
+    const row = { id: messageId, role: "user" as const, created_at: new Date(),
+      content: [attachmentDisplayBlock(displayMessage, attachmentLabelRanges(displayMessage, inputs))] }
+    try {
+      db.createThread(fork)
+      expect(chatImages).toHaveLength(0)
+      expect(message).not.toContain("【图 1】")
+      for (const thread of [threadId, fork]) {
+        db.upsertThreadMessages(thread, [row])
+        persistPlainAttachmentInput(thread, messageId, displayMessage, message)
+      }
+      const id = file.embeddedImages![0].id
+      // Queued sends consume the draft before admission. A held file grants no send rights.
+      await discardChatDraftImage(threadId, null, id)
+      expect(pendingDocumentPreviews.holds(threadId, id)).toBe(true)
+      expect(pendingDocumentPreviews.holds(fork, id)).toBe(false)
+      expect(() => assertImageInputOwner(threadId, id)).toThrow()
+      const { PendingDocumentPreviews } = await import("./sent-document")
+      const expired = new PendingDocumentPreviews(100_000, 0)
+      expired.remember(owner, files[0], file, { threadId, check: () => {} })
+      expect(expired.holds(threadId, id)).toBe(false)
+      expect(expired.take(owner, files[0], seal)).toBeUndefined()
+      const revoked = new PendingDocumentPreviews()
+      revoked.remember(owner, files[0], file, { threadId, check: assertImageInputOwner })
+      expect(revoked.holds(threadId, id)).toBe(false)
+      const fallback = revoked.take(owner, files[0], seal)
+      expect(fallback?.content).toBe(content)
+      expect(fallback?.embeddedImages).toBeUndefined()
+      await sweepChatImageStorage()
+      persistMessageDocuments(threadId, messageId, displayMessage, inputs, false, owner)
+      expect(pendingDocumentPreviews.holds(threadId, id)).toBe(false)
+      await copyMessageDocuments(threadId, fork, [messageId])
+      await sweepChatImageStorage()
+      for (const thread of [threadId, fork]) {
+        const document = await previewMessageDocument(thread, messageId, {
+          position: 0, filename: file.filename
+        }, () => {})
+        expect(document?.file).toMatchObject({ content, figureAnchors })
+        expect(document?.preview?.office?.images).toHaveLength(1)
+        expect(document?.preview?.office).toMatchObject({ kind: "docx", html: expect.stringContaining("Row 1") })
+        // An old scoped image request still works, but FileViewer uses the verified original only.
+        expect(document?.figures).toBeUndefined()
+        const read = () => previewMessageFigures(thread, messageId,
+          { kind: "full", ids: ["local:" + id] }, () => {})
+        expect((await read())[0].url).toMatch(/^data:image/)
+        expect(await previewMessageFigures(thread, messageId, { kind: "manifest" }, () => {})).toEqual([])
+        expect(boundChatImageReceipt(thread, messageId)).toBeFalsy()
+        db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=?", [thread])
+        await expect(read()).rejects.toThrow()
+      }
+    } finally {
+      pendingDocumentPreviews.expire(Date.now(), owner)
+      db.deleteThread(threadId)
+      db.deleteThread(fork)
+      await sweepChatImageStorage()
+    }
+  })
   it.each([24_000, 48_000])("keeps the same signed text and figure beyond a %i model budget", async budget => {
     const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("./workspace-chat-image")
     const { ordinaryDocumentSeal } = await import("./ordinary-attachment-provenance")
@@ -126,7 +519,9 @@ describe("chat image input", () => {
       documentImages: [{ index: 0, sourceIndex: 0, extension: ".png", bytes: Uint8Array.from(png).buffer }]
     }, scope)
     const jobs = new DraftTextCandidates()
-    const draft = jobs.preview(owner, "draft", { ...file, attachmentId: "doc" }, budget, seal)
+    const source = { ...file, attachmentId: "doc" }
+    await registerTestOriginal(directory, threadId, source)
+    const draft = jobs.preview(owner, "draft", source, budget, seal)
     const files = jobs.allocate(owner, "draft", [draft], budget, seal, false, true, pendingDocumentPreviews)
     jobs.release(owner, draft.draftTextToken)
     const partsV2 = [{ type: "attachment" as const, attachmentId: "doc" }]
@@ -170,9 +565,10 @@ describe("chat image input", () => {
     const scope = captureOrdinaryImageDraft(threadId, null, () => {})
     const seal = (file: FileAttachment) => ordinaryDocumentSeal(threadId, scope, file)
     const jobs = new DraftTextCandidates()
-    const allocate = (suffix: string) => {
+    const allocate = async (suffix: string) => {
       const original = { filename: "same.txt", filePath: "private", content: "body" + suffix,
         attachmentId: "doc", size: 100, mimeType: "text/plain", truncated: false }
+      await registerTestOriginal(directory, threadId, original)
       const draft = jobs.preview(owner, "draft", original, 4, seal)
       return jobs.allocate(owner, "draft", [draft], 4, seal, false, false, pendingDocumentPreviews)[0]
     }
@@ -187,24 +583,36 @@ describe("chat image input", () => {
       return (await previewMessageDocument(thread, id, { position: 0, filename: file.filename }, () => {}))?.file
     }
     try {
-      const a = allocate("A"), b = allocate("B")
-      expect(a.sourceSeal).not.toBe(b.sourceSeal)
-      expect(await send(a, other)).toMatchObject({ content: "body", truncated: true })
+      const a = await allocate("A")
+      expect(await send(a, other)).toBeUndefined()
+      expect(await send({ ...a, sourceSeal: undefined, previewTextKey: undefined })).toBeUndefined()
+      expect(await send({ ...a, content: "fake" })).toBeUndefined()
       expect(await send(a, threadId, owner + 1)).toMatchObject({ content: "body", truncated: true })
-      expect(await send({ ...a, content: "fake" })).toMatchObject({ content: "fake", truncated: true })
-      expect(await send({ ...a, previewTextKey: b.previewTextKey })).toMatchObject({ content: "body", truncated: true })
-      expect(await send(b)).toMatchObject({ content: "bodyB", truncated: false })
       expect(await send(a)).toMatchObject({ content: "bodyA", truncated: false })
       expect(await send(a)).toMatchObject({ content: "body", truncated: true })
-      const expired = allocate("C")
+      // Same name, card id and prefix. A queued allocation cannot adopt B's original.
+      const b = await allocate("B")
+      expect(a.sourceSeal).not.toBe(b.sourceSeal)
+      expect(await send(a)).toBeUndefined()
+      expect(await send({ ...a, previewOrigin: b.previewOrigin })).toBeUndefined()
+      expect(await send({ ...b, previewTextKey: a.previewTextKey })).toBeUndefined()
+      expect(await send(b)).toMatchObject({ content: "bodyB", truncated: false })
+      const narrow: FileAttachment = { ...b, selectionEntry: "ordinary",
+        selection: { entry: "ordinary", text: "head", figures: [] }, selectionLocation: "开头" }
+      narrow.sourceSeal = seal(narrow)
+      expect(await send(narrow)).toMatchObject({ content: "body" })
+      const { originalDraftMatches } = await import("./preview-origin")
+      expect(originalDraftMatches(b.previewOrigin!, b, false)).toBe(false)
+      expect(await send(b)).toBeUndefined()
+      const expired = await allocate("C")
       pendingDocumentPreviews.expire(Date.now() + 31 * 60_000)
       expect(await send(expired)).toMatchObject({ content: "body", truncated: true })
-      const changed = allocate("D")
+      const changed = await allocate("D")
       db.updateThread(threadId, { metadata: JSON.stringify({ workspacePath: "/other" }) })
-      expect(await send(changed)).toMatchObject({ content: "body", truncated: true })
+      expect(await send(changed)).toBeUndefined()
       db.deleteThread(threadId)
       db.createThread(threadId)
-      expect(await send(changed)).toMatchObject({ content: "body", truncated: true })
+      expect(await send(changed)).toBeUndefined()
     } finally {
       pendingDocumentPreviews.expire(Date.now(), owner)
       db.deleteThread(threadId)
@@ -283,6 +691,7 @@ describe("chat image input", () => {
       const manifest = await previewMessageFigures(threadId, messageId, { kind: "manifest" }, check)
       expect(manifest).toHaveLength(count)
       expect(manifest.every(ref => ref.cardPosition === query.position)).toBe(true)
+      for (const doc of inputs.files) await registerTestOriginal(directory, threadId, doc)
       persistMessageDocuments(threadId, messageId, displayMessage, inputs, true)
       const preview = await previewMessageDocument(threadId, messageId, query, check)
       expect(preview?.file).toEqual({ filename: file.filename, filePath: "", content, figureAnchors,
@@ -295,7 +704,7 @@ describe("chat image input", () => {
         expect(other?.file.content).toBe("同名无图")
       }
       db.upsertThreadMessages(fork, [row])
-      copyMessageDocuments(threadId, fork, [messageId])
+      await copyMessageDocuments(threadId, fork, [messageId])
       expect(await previewMessageDocument(fork, messageId, query, check)).toBeNull()
       await copyBoundChatImages(threadId, fork, messageId)
       expect(await previewMessageDocument(fork, messageId, query, check)).toEqual(preview)
@@ -333,12 +742,13 @@ describe("chat image input", () => {
       db.upsertThreadMessages(threadId, [row])
       persistPlainAttachmentInput(threadId, messageId, displayMessage, "hook-private")
       expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
+      for (const doc of inputs.files) await registerTestOriginal(directory, threadId, doc)
       persistMessageDocuments(threadId, messageId, displayMessage, inputs, false)
       expect((await previewMessageDocument(threadId, messageId, query, check))?.file.content).toBe("second")
       expect((await previewMessageDocument(threadId, messageId, { ...query, position: 1 }, check))?.file.content).toBe("first")
       expect(await previewMessageDocument(threadId, messageId, { ...query, filename: "other" }, check)).toBeNull()
       db.upsertThreadMessages(fork, [row])
-      copyMessageDocuments(threadId, fork, [messageId])
+      await copyMessageDocuments(threadId, fork, [messageId])
       copyForkInputProjections({ sourceThreadId: threadId, targetThreadId: fork, persistedMessages: [row],
         messages: [row], prepared: [] })
       expect((await previewMessageDocument(fork, messageId, query, check))?.file.content).toBe("second")
@@ -348,7 +758,9 @@ describe("chat image input", () => {
       expect(db.replaceThreadMessageId(fork, messageId, different, "user")).toBe(false)
       expect(db.replaceThreadMessageId(fork, messageId, alias, "user")).toBe(true)
       expect((await previewMessageDocument(fork, alias, query, check))?.file.content).toBe("second")
+      const opening = previewMessageDocument(threadId, messageId, query, check)
       db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=?", [threadId])
+      expect(await opening).toBeNull()
       expect(await previewMessageDocument(threadId, messageId, query, check)).toBeNull()
     } finally {
       db.deleteThread(threadId)
@@ -378,12 +790,13 @@ describe("chat image input", () => {
           db.upsertThreadMessages(thread, [row])
           persistPlainAttachmentInput(thread, id, displayMessage, "private-" + id)
         }
+        for (const doc of inputs.files) await registerTestOriginal(directory, source, doc)
         persistMessageDocuments(source, id, displayMessage, inputs, false)
       }
       db.getDb().run("UPDATE thread_messages SET content_json='[]' WHERE thread_id=? AND message_id='changed'", [source])
       const bulkRead = vi.spyOn(db.getDb(), "exec")
       try {
-        copyMessageDocuments(source, target, ["missing", ...ids, "first"])
+        await copyMessageDocuments(source, target, ["missing", ...ids, "first"])
         expect(bulkRead.mock.calls.some(([sql]) => sql.includes("desktop_attachment_preview"))).toBe(false)
       } finally {
         bulkRead.mockRestore()
@@ -857,6 +1270,23 @@ describe("chat image input", () => {
       expect(fileSummaries?.[0].mode).toBe("text")
       expect(delivery).toMatchObject({ modelId: vision.ref, mode: "text", omittedImages: 0 })
       const message = inputs.userText + textAttachmentBlocks
+      expect(delivery.routeFingerprint).toMatch(/^[0-9a-f]{64}$/)
+      catalog.mockImplementation(() => { throw new Error("offline") })
+      await expect(verifyOrdinaryAttachmentDispatch({ threadId, userMessageId: current,
+        modelId: vision.ref, message, attachmentInputs: inputs,
+        attachmentDelivery: { ...delivery, routeFingerprint: undefined, capability: "catalog-unavailable" } },
+        undefined, () => undefined)).rejects.toThrow("无法核实附件接收端")
+      for (const change of [{ baseUrl: "http://127.0.0.1:1" }, { apiKey: "replaced" }, { model: "other" }]) {
+        catalog.mockReturnValue([plain, { ...vision, ...change }])
+        await expect(verifyOrdinaryAttachmentDispatch({ threadId, userMessageId: current,
+          modelId: vision.ref, message, attachmentInputs: inputs, attachmentDelivery: delivery },
+          undefined, () => undefined)).rejects.toThrow("接收端")
+        await expect(preflightOrdinaryAttachmentDelivery({ ...inputs, threadId, workspacePath: null,
+          modelId: vision.ref, routeFingerprint: delivery.routeFingerprint },
+          () => undefined)).rejects.toThrow("接收端")
+      }
+      expect(send).not.toHaveBeenCalled()
+      catalog.mockReturnValue([plain, vision])
       await verifyOrdinaryAttachmentDispatch({ threadId, userMessageId: current, modelId: vision.ref,
         message, attachmentInputs: inputs, attachmentDelivery: delivery }, undefined, () => {})
       const rows = [new HumanMessage({ id: previous, content: priorText }), new HumanMessage({ id: current, content: message })]
@@ -940,7 +1370,7 @@ describe("chat image input", () => {
           [new HumanMessage({ id, content: request.message })], { source: "desktop", messageId: id }))
         expect(bodies).toHaveLength(1)
         const content = JSON.parse(bodies[0]).messages.at(-1).content
-        expect(content).toEqual([{ type: "text", text: before },
+        expect(content).toEqual([{ type: "text", text: before + '\n【直发图片 1 · 独立图片 "figure.png"】\n' },
           { type: "image_url", image_url: { url: expect.stringMatching(/^data:image\/webp;base64,/) } },
           { type: "text", text: after }])
         const decoded = await sharp(Buffer.from(content[1].image_url.url.split(",")[1], "base64")).metadata()

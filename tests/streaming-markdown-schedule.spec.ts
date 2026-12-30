@@ -3,8 +3,24 @@ import {
   buildStreamingMarkdownPreview,
   buildStreamingMarkdownRenderPlan,
   getStreamingMarkdownDelayMs,
+  jsonPreviewTail,
   MAX_STREAMING_MARKDOWN_RENDER_CHARS
 } from "../src/renderer/src/lib/streaming-markdown-schedule"
+
+const json = '{"url":"https://example.invalid/file"},\n'.repeat(2400)
+for (const fence of ["```", "~~~"]) {
+  const opening = "Header\n\n" + fence + "json\n"
+  for (const ending of ["", fence + "\n"]) {
+    const content = opening + json + ending
+    const { head, tail } = buildStreamingMarkdownPreview(content)
+    assert.equal(jsonPreviewTail(content, head, tail), json.slice(ending.length - tail.length))
+  }
+  for (const content of [opening + json + fence + "\nNotes", opening + "[]\n" + fence + "\n" + json,
+    "```html\ntext\n```\n" + opening + json, "just plain text\n" + json]) {
+    const { head, tail } = buildStreamingMarkdownPreview(content)
+    assert.equal(jsonPreviewTail(content, head, tail), undefined)
+  }
+}
 
 assert.equal(getStreamingMarkdownDelayMs(0), 50)
 assert.equal(getStreamingMarkdownDelayMs(3_200), 50)

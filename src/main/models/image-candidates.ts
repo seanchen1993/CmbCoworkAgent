@@ -1,3 +1,4 @@
+import { attachmentRouteFingerprint } from "./attachment-route"
 import { declaredImageCapability, isModelAvailable } from "../../shared/model-catalog"
 import type { AttachmentEndpoint } from "../../shared/attachment-delivery"
 import { getModelConfigByRef, getModelConfigs, resolveModelConfigFromList, toModelRef } from "./registry"
@@ -17,7 +18,8 @@ export function resolveAttachmentEndpoint(
       ? eligible.find(candidate => declaredImageCapability(candidate) === "vision") ?? eligible[0]
       : eligible[0]
     if (!isModelAvailable(model)) throw new Error("所选模型不可用，请检查模型配置")
-    return { modelId: toModelRef(model), capability: declaredImageCapability(model) }
+    return { modelId: toModelRef(model), capability: declaredImageCapability(model),
+      routeFingerprint: attachmentRouteFingerprint(model) }
   }
   const first = lookup()
   return first.capability === "undeclared" || first.capability === "catalog-unavailable" ? lookup() : first

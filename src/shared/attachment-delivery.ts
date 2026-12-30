@@ -5,13 +5,32 @@ import type { ImageCapability } from "./model-catalog"
 export type AttachmentReceiptStatus =
   | "pending" | "confirmed" | "rejected" | "unknown" | "not-attempted"
   | "stopped-unconfirmed" | "stopped-unsent"
-export type AttachmentEndpoint = { modelId: string; capability: ImageCapability }
+export type AttachmentEndpoint = {
+  modelId: string
+  capability: ImageCapability
+  /** Opaque commitment to the resolved model route. Legacy receipts predate this field. */
+  routeFingerprint?: string
+}
 export type AttachmentDeliveryScope = AttachmentEndpoint & {
   version: 1
   mode: "images" | "text"
   omittedImages: number
   /** Bot V2 only. Rebuild the recipient's excerpts from the immutable picker receipts. */
-  textPlan?: { chars: number; digest: string; partial: boolean }
+  textPlan?: {
+    chars: number
+    digest: string
+    partial: boolean
+    /** Display only. Never accepted as proof of access or used for replay. */
+    readableRemainder?: true
+    /** Host-only replay data. The preflight IPC returns the digest, never the passage. */
+    selections?: Array<{
+      inputId: string
+      selection: import("./attachment-selection").AttachmentSelection
+      location?: string
+      passage?: import("./file-jobs").DraftExcerpt["tail"]
+      deferredProjection?: FileAttachment
+    }>
+  }
 }
 
 const inspectedMention = Symbol("workspace mention inspection")
@@ -42,6 +61,7 @@ export function hasAuthoredAttachmentText(file: PlannableFile): boolean {
 
 /** For authorized preflight display only. Positions distinguish same-name submissions. */
 export interface AttachmentFileSummary {
+  selectionLocation?: string
   position: number
   filename: string
   kind: "image" | "document"
@@ -49,7 +69,7 @@ export interface AttachmentFileSummary {
   imageCount: number
   excerptOnly?: true
   /** Preflight only. The replay budget cannot tell whether a complete character fit. */
-  textCoverage?: "none" | "partial" | "full"
+  textCoverage?: "none" | "partial" | "full" | "on-demand"
 }
 
 export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope: AttachmentDeliveryScope): AttachmentFileSummary[] {
@@ -59,16 +79,21 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
       ["image/png", "image/jpeg", "image/webp"].includes(file.mimeType))
     const mode = file.fileInfoOnly ? "info" : !imageCount ? "text" : scope.mode === "images" ? "images" :
       hasAuthoredAttachmentText(file) ? "text" : "omitted"
-    let textCoverage: AttachmentFileSummary["textCoverage"]
+    let textCoverage: AttachmentFileSummary["textCoverage"] =
+      "onDemand" in file && file.onDemand ? "on-demand" : undefined
     // An empty, clipped document does not prove the original was image-only.
     // Ordinary and project submissions do not carry a Bot replay plan.
-    if (!directImage && !file.fileInfoOnly && !(inspectedMention in file) &&
+    if (textCoverage !== "on-demand" && !directImage && !file.fileInfoOnly && !(inspectedMention in file) &&
         (mode === "omitted" ? file.truncated : scope.textPlan?.partial)) {
       // Detached excerpts are sent even if they cannot establish A2 authorship.
       const sendsText = imageCount ? hasAuthoredAttachmentText(file) : file.content.length > 0
-      textCoverage = !sendsText ? "none" : file.truncated ? "partial" : "full"
+      textCoverage = file.truncated && file.selection?.inline && !file.originalUnavailable &&
+        scope.routeFingerprint ? "on-demand" : !sendsText ? "none" : file.truncated ? "partial" : "full"
     }
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
+      ...("selectionLocation" in file && file.selectionLocation && file.selection?.text !== "auto" &&
+        file.selection?.text !== "all" && (scope.mode === "images" || !imageCount)
+        ? { selectionLocation: file.selectionLocation } : {}),
       ...(textCoverage ? { textCoverage } : {}),
       ...("originalUnavailable" in file && file.originalUnavailable && !file.botInputId ? { excerptOnly: true as const } : {}) }
   })
@@ -85,12 +110,14 @@ export function planAttachmentDelivery(files: readonly PlannableFile[], userText
     throw new Error("旧附件缺少正文来源，请重新选择文档后发送")
   if (!userText.trim() && files.every(file => file.fileInfoOnly))
     throw new Error("附件仅含文件信息，请输入问题后发送。")
-  if (!userText.trim() && !files.some(hasAuthoredAttachmentText))
+  if (!userText.trim() && !files.some(hasAuthoredAttachmentText) &&
+      !files.some(file => "onDemand" in file && file.onDemand))
     throw new Error("没有可发送的正文或表格，草稿已保留。请添加问题或更换视觉模型。")
   if (!count) return scope
   const reason = endpoint.capability === "text" ? "当前模型仅支持文字" :
     endpoint.capability === "catalog-unavailable" ? "模型目录暂不可读，图片能力未确认" : "模型未声明图片能力"
   if (!allowTextOnly && (endpoint.capability !== "text" ||
+    files.some(file => "selection" in file && file.selection?.figures.length) ||
     files.some(file => attachmentVisualCount(file) > 0 && !hasAuthoredAttachmentText(file))))
     throw new Error(reason + "。请确认仅发送文字和可读附件，或保留草稿。")
   return scope

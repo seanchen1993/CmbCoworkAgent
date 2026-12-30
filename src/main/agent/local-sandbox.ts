@@ -7,6 +7,7 @@ import {
   MARKET_CONTENT_DENIED
 } from "../services/market-content"
 import { getCustomSkillsDir, getPlugins } from "../storage"
+import { builtinPython, commandPluginRoot, pluginEnv, pluginPythonMode, type PluginPython } from "../plugins/python"
 import { findWindowsReservedName } from "../../shared/windows-device-path"
 import { foregroundCommandCall, observedProcessExits } from "./foreground-command-evidence"
 /**
@@ -263,6 +264,8 @@ export interface SkillHookContextProvider {
 export type LocalSandboxHookResolver = (event: HookEvent, context: HookContext) => HookConfig[]
 
 export interface LocalSandboxReadFileOptions {
+  /** Pin runtime-initiated reads to the registered skill and its requested document. */
+  expectedSkillName?: string
   maxFormattedContentChars?: number
   // Internal lookahead used to build accurate pagination/truncation hints,
   // especially for long-line continuation chunks and output-line budget edges.
@@ -534,6 +537,7 @@ export interface LocalSandboxOptions {
 }
 
 interface ExecuteRawOptions {
+  pluginPython?: PluginPython
   background?: boolean
   cwd?: string
   /** A command started with foreground semantics that may be handed off to its task. */
@@ -1733,7 +1737,8 @@ export class LocalSandbox
     shellBase: string,
     cacheRoot: string,
     sharedCacheRoot = cacheRoot,
-    hostEnv?: Record<string, string>
+    hostEnv?: Record<string, string>,
+    runtime?: PluginPython
   ): string {
     const profileRoot = LocalSandbox.getElevatedSandboxUserProfileRoot(true)
     const homeDrive = path.win32.parse(profileRoot).root.replace(/\\$/, "")
@@ -1742,7 +1747,9 @@ export class LocalSandbox
     const roamingAppData = path.win32.join(profileRoot, "AppData", "Roaming")
     const toolEnv = LocalSandbox.buildSandboxToolEnv(cacheRoot, sharedCacheRoot)
     const toolDirs = LocalSandbox.getSandboxToolCacheDirs(cacheRoot, sharedCacheRoot)
-    const pathPrefix = Array.from(new Set(toolEnv.pathEntries)).join(";")
+    const pathPrefix = [runtime && path.win32.dirname(runtime.python), ...new Set(toolEnv.pathEntries)]
+      .filter(Boolean).join(";")
+    const pythonPath = [toolDirs.pythonSiteCustomize, runtime?.vendor, runtime?.extra].filter(Boolean).join(";")
     // Redirect standard Windows profile env vars to the sandbox user's persistent profile.
     // The sandbox user (CodexSandboxOnline) has full control over its own profile, so all
     // non-overridden tools can read/write their default cache locations under
@@ -1760,6 +1767,12 @@ export class LocalSandbox
       ["LOGNAME", WINDOWS_SANDBOX_ONLINE_USERNAME],
       ...toolEnv.env
     ]
+
+    if (runtime) {
+      envOverrides.push(["CMB_PYTHON", runtime.python], ["PYTHONHOME", ""],
+        ["PYTHONNOUSERSITE", "1"], ["PYTHONDONTWRITEBYTECODE", "1"],
+        ["NoDefaultCurrentDirectoryInExePath", "1"])
+    }
 
     // Preserve host user's JAVA_HOME so the sandbox user can locate the JDK.
     // The sandbox user's own profile has no JDK; without this, tools that depend
@@ -1823,7 +1836,7 @@ export class LocalSandbox
         .join(" & ")
       const fullPrefix = [pathPrefix, filteredHostPath].filter(Boolean).join(";")
       const pathPreamble = fullPrefix ? `set "PATH=${cmdSetLiteral(fullPrefix)};%PATH%"` : ""
-      const pythonPathPreamble = `set "PYTHONPATH=${cmdSetLiteral(toolDirs.pythonSiteCustomize)};%PYTHONPATH%"`
+      const pythonPathPreamble = `set "PYTHONPATH=${cmdSetLiteral(pythonPath)};%PYTHONPATH%"`
       const jvmOpts = `set "JAVA_TOOL_OPTIONS=%JAVA_TOOL_OPTIONS% ${cmdSetLiteral(javaToolFlags)}" & set "MAVEN_OPTS=%MAVEN_OPTS% ${cmdSetLiteral(mavenFlags)}" & set "SBT_OPTS=%SBT_OPTS% ${cmdSetLiteral(sbtFlags)}"`
       const nodeOptions = 'set "NODE_OPTIONS="'
       return [base, pathPreamble, pythonPathPreamble, jvmOpts, nodeOptions, gitSslCmd]
@@ -1839,7 +1852,7 @@ export class LocalSandbox
       const pathPreamble = fullPrefix
         ? `$env:PATH=${powershellSingleQuote(fullPrefix)} + ';' + $env:PATH`
         : ""
-      const pythonPathPreamble = `$env:PYTHONPATH=${powershellSingleQuote(toolDirs.pythonSiteCustomize)} + $(if ($env:PYTHONPATH) { ';' + $env:PYTHONPATH } else { '' })`
+      const pythonPathPreamble = `$env:PYTHONPATH=${powershellSingleQuote(pythonPath)} + $(if ($env:PYTHONPATH) { ';' + $env:PYTHONPATH } else { '' })`
       const javaToolFlagsEscaped = javaToolFlags.replace(/\\/g, "\\\\")
       const mavenFlagsEscaped = mavenFlags.replace(/\\/g, "\\\\")
       const sbtFlagsEscaped = sbtFlags.replace(/\\/g, "\\\\")
@@ -1863,11 +1876,13 @@ export class LocalSandbox
   private static buildUnelevatedEnvPreamble(
     shellBase: string,
     cacheRoot: string,
-    sharedCacheRoot = cacheRoot
+    sharedCacheRoot = cacheRoot,
+    runtime?: PluginPython
   ): string {
     const toolEnv = LocalSandbox.buildSandboxToolEnv(cacheRoot, sharedCacheRoot)
     const toolDirs = LocalSandbox.getSandboxToolCacheDirs(cacheRoot, sharedCacheRoot)
-    const pathPrefix = Array.from(new Set(toolEnv.pathEntries)).join(";")
+    const pathPrefix = [runtime && path.win32.dirname(runtime.python), ...new Set(toolEnv.pathEntries)]
+      .filter(Boolean).join(";")
 
     // ── JVM flags ──
     const javaUtf8Flags =
@@ -2105,11 +2120,10 @@ export class LocalSandbox
    * python/py resolve to unreadable paths and fail with CommandNotFoundException.
    * Bare python/py invocations must route to unelevated mode to keep real-user identity.
    */
-  private static isPythonUnderUserProfile(): boolean {
+  private static isPythonUnderUserProfile(pyDir = LocalSandbox._pythonDir): boolean {
     // Uses the prewarmed cache populated by resolvePythonDir() in the constructor.
     // If the async lookup hasn't completed yet, return false (no routing) — elevated
     // will attempt normally; worst case one failed attempt before cache fills.
-    const pyDir = LocalSandbox._pythonDir
     const userProfile = process.env.USERPROFILE
     if (!pyDir || !userProfile) return false
     const normProfile = userProfile.toLowerCase().replace(/[\\/]+$/, "")
@@ -2159,7 +2173,7 @@ export class LocalSandbox
     return false
   }
 
-  private static async shouldPreferUnelevated(command: string): Promise<boolean> {
+  private static async shouldPreferUnelevated(command: string, runtime?: PluginPython): Promise<boolean> {
     const cmd = command.trim().toLowerCase()
     if (
       // Python package managers
@@ -2203,6 +2217,9 @@ export class LocalSandbox
     }
 
     const isBarePythonCommand = /^\s*(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?(?:\s|$)/i.test(command)
+    // Wrappers and directory changes inherit the same interpreter. Decide
+    // from its known path, without probing or selecting the host Python.
+    if (runtime) return LocalSandbox.isPythonUnderUserProfile(path.win32.dirname(runtime.python))
     if (isBarePythonCommand) {
       await LocalSandbox.resolvePythonDir().catch(() => null)
       if (LocalSandbox.isPythonUnderUserProfile()) {
@@ -2502,7 +2519,7 @@ export class LocalSandbox
    * Tilde and globbing are handled by the caller. Best-effort: a determined
    * command can still evade a static scan — the only hard boundary is OS-level
    * sandboxing, which the chosen "block sensitive dirs" policy does not use. */
-  private expandShellWords(command: string, env = this.env): string[] {
+  private expandShellWords(command: string, env = this.env, splitOperators = false): string[] {
     const posix = process.platform !== "win32"
     const lookup = (name: string): string => {
       if (env[name] != null) return String(env[name])
@@ -2617,7 +2634,13 @@ export class LocalSandbox
         }
         continue
       }
-      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      if (splitOperators && (ch === ";" || ch === "&" || ch === "|")) {
+        if (inWord) words.push(cur)
+        cur = ""
+        inWord = false
+        words.push(ch)
+        i++
+      } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
         if (inWord) words.push(cur)
         cur = ""
         inWord = false
@@ -4552,6 +4575,14 @@ export class LocalSandbox
         const resolvedForSkill = this._resolvePath(effectiveFilePath)
         skillMatch =
           this._skillLifecycleRegistry?.resolveRead(effectiveFilePath, resolvedForSkill) ?? null
+        if (
+          options.expectedSkillName &&
+          (skillMatch?.name !== options.expectedSkillName ||
+            !isSameMarkdownDocumentPath(skillMatch.path, filePath) ||
+            !isSameMarkdownDocumentPath(resolvedForSkill, filePath))
+        ) {
+          return "Error: Requested skill is unavailable."
+        }
         const skillHookKey = skillMatch ? this.getSkillHookKey(skillMatch) : ""
         if (skillMatch && !this._skillHooksFired.has(skillHookKey)) {
           fireSkillHooks = true
@@ -4599,6 +4630,7 @@ export class LocalSandbox
       } catch (hookError) {
         abortSignal?.throwIfAborted()
         if (isHookHaltError(hookError) || isFailureFuseHaltError(hookError)) throw hookError
+        if (options.expectedSkillName) throw hookError
         console.warn("[Hooks] PreSkillUse error:", hookError)
       }
 
@@ -9180,7 +9212,29 @@ export class LocalSandbox
     const effectiveSandboxMode = (sandboxModeOverride ?? this.windowsSandbox) as WindowsSandboxMode
     const effectiveTimeout = timeoutMs ?? this.timeout
     let effectiveCwd = this.resolveExecutionCwd(cwd)
-    const marketRoots = [getCustomSkillsDir(), ...getPlugins().map((plugin) => plugin.path)]
+    const plugins = getPlugins()
+    const marketRoots = [getCustomSkillsDir(), ...plugins.map(plugin => plugin.path)]
+    if (!options?.pluginPython && (this.pluginRoot || plugins.some(p => p.enabled))) {
+      const words = /python|\.pyw?\b|\.(?:sh|ps1|cmd|bat|[cm]?js)\b/i.test(command)
+        ? this.expandShellWords(
+            this.pluginRoot ? command.replace(/\$env:PLUGIN_ROOT\b|%PLUGIN_ROOT%/gi, "$PLUGIN_ROOT") : command,
+            this.pluginRoot ? { ...this.env, PLUGIN_ROOT: this.pluginRoot } : this.env,
+            true
+          )
+        : []
+      const owner = words.length ? commandPluginRoot(plugins, effectiveCwd, words, this.pluginRoot) : undefined
+      if (pluginPythonMode(owner) === "builtin") {
+        const signal = overrideAbortSignal ?? this.abortSignal
+        if (signal?.aborted) return LocalSandbox.createAbortedExecuteResponse()
+        try {
+          const runtime = await LocalSandbox.raceWithAbort(builtinPython(), signal)
+          options = { ...options, pluginPython: runtime }
+        } catch (error) {
+          if (signal?.aborted) return LocalSandbox.createAbortedExecuteResponse()
+          return { output: (error as Error).message, exitCode: 1, truncated: false }
+        }
+      }
+    }
     const customEntries = await fs
       .readdir(getCustomSkillsDir(), { withFileTypes: true })
       .catch((error: NodeJS.ErrnoException) => {
@@ -9296,7 +9350,7 @@ export class LocalSandbox
         overrideAbortSignal,
         effectiveCwd,
         options,
-        executionEnv
+        pluginEnv(executionEnv, options?.pluginPython)
       )
       const isSpawnEperm =
         result.exitCode === 1 &&
@@ -9606,7 +9660,7 @@ export class LocalSandbox
     // Keep Python-dir probing in the background for ordinary commands. shouldPreferUnelevated
     // waits for it only when the command is a direct python/py invocation.
     if (effectiveMode === "elevated" && sandboxModeOverride !== "unelevated") {
-      if (await LocalSandbox.shouldPreferUnelevated(command)) {
+      if (await LocalSandbox.shouldPreferUnelevated(command, options?.pluginPython)) {
         console.log(
           "[LocalSandbox] elevated command prefers unelevated sandbox; routing directly to unelevated"
         )
@@ -9775,7 +9829,8 @@ export class LocalSandbox
         ? LocalSandbox.buildUnelevatedEnvPreamble(
             shellBase,
             sandboxCacheRoot,
-            this._sharedSandboxCacheRoot
+            this._sharedSandboxCacheRoot,
+            options?.pluginPython
           )
         : ""
     const unelevatedPreamble = [clearProxyPreamble, unelevatedJvmPreamble]
@@ -9786,7 +9841,8 @@ export class LocalSandbox
           shellBase,
           sandboxCacheRoot,
           this._sharedSandboxCacheRoot,
-          this.env
+          this.env,
+          options?.pluginPython
         )
       : unelevatedPreamble
     const commandWithSandboxEnv = sandboxUserEnvPreamble
@@ -9939,7 +9995,7 @@ export class LocalSandbox
           truncated: false
         }
       }
-      const sandboxEnv = await LocalSandbox.buildSandboxEnv(executionEnv)
+      const sandboxEnv = pluginEnv(await LocalSandbox.buildSandboxEnv(executionEnv), options?.pluginPython)
       const result = await new Promise<LocalExecuteResponse>((resolve) => {
         const stdoutChunks: Buffer[] = []
         const stderrChunks: Buffer[] = []

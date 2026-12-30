@@ -55,7 +55,37 @@ function gatewayNotice(model: string): string | undefined {
   if (model === "ultra") return IDLE_MODEL_NOTICE
 }
 
+type CustomModel = {
+  id: string
+  name: string
+  inputModalities?: string[]
+  documentTools?: "text" | "image" | "none"
+  imageInputLimits?: Record<string, number>
+}
+let customModels: CustomModel[] = []
+let failNextSave = false
+let attachmentOnDemand = false
+const customWrites: CustomModel[] = []
+
 const fixture = {
+  showCustomSettings(limits: Record<string, number>, enabled = false) {
+    attachmentOnDemand = enabled
+    customModels = [
+      {
+        id: "vision",
+        name: "Vision",
+        inputModalities: ["text", "image"],
+        imageInputLimits: limits
+      },
+      { id: "legacy", name: "Legacy" }
+    ]
+    flushSync(() => root.render(null))
+    root.render(<CustomModelDialog open selectedModelId="custom:vision" onOpenChange={() => {}} />)
+  },
+  readCustomWrites: () => customWrites,
+  failNextCustomSave() {
+    failNextSave = true
+  },
   idleCatalog(status: "open" | "closed" | "missing-sap" = "open") {
     gatewayStatus = status
     store.setModels([
@@ -111,6 +141,7 @@ const fixture = {
 Object.assign(window, {
   modelSwitcherFixture: fixture,
   api: {
+    get attachmentOnDemand() { return attachmentOnDemand },
     routing: { setMode: store.persistRoutingMode },
     models: {
       onChanged: (listener: () => void) => {
@@ -124,7 +155,25 @@ Object.assign(window, {
           notice: gatewayNotice(item.model),
           unavailableReason: gatewayUnavailableReason(item.model)
         })),
-      getCustomConfigs: async () => [],
+      getCustomConfigs: async () =>
+        customModels.map((item) => ({
+          baseUrl: "https://example.test/v1",
+          model: item.id,
+          hasApiKey: true,
+          ...item,
+          inputModalities: item.inputModalities ?? ["text"],
+          inputModalitiesDeclared: !!item.inputModalities
+        })),
+      upsertCustomConfig: async (item: CustomModel) => {
+        if (failNextSave) {
+          failNextSave = false
+          throw new Error("模拟保存失败")
+        }
+        const saved = { ...item, id: item.id ?? "new-model" }
+        customWrites.push(saved)
+        customModels = [...customModels.filter((old) => old.id !== saved.id), saved]
+        return { id: saved.id }
+      },
       getDefault: async () => pro.ref,
       testConnection: async ({ temperature, topP, topK }: Sampling) => {
         testedSampling = { temperature, topP, topK }

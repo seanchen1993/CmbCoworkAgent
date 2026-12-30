@@ -118,7 +118,10 @@ export function imageComposerSource(draft: ImageComposer, inlineParts?: Composer
 
 function serializeComposer(draft: ImageComposer, inlineParts?: ComposerParts): string {
   return JSON.stringify([draft.draftInput, draft.draftAttachments.map(file =>
-    file.image ? [file.image.id] : [file.filename, file.filePath, file.size, file.content,
+    file.image ? [file.image.id] : file.selection && file.attachmentId
+      ? [file.attachmentId, (file as { draftJobAttempt?: number }).draftJobAttempt,
+          file.selection.entry, file.selection.text, file.selection.figures]
+      : [file.filename, file.filePath, file.size, file.content,
       ...(file.embeddedImages ?? []).map(image => image.id)]),
     draft.draftMentionedWorkspaceFiles.map(file => [file.workspaceKey, file.workspaceFilePath]),
     draft.draftSkill?.path ?? null, draft.draftBuiltinBrowser, draft.draftBotReplyTo?.id ?? null,

@@ -9,6 +9,18 @@ const composer = { draftInput: "请分析图表", draftAttachments: [{
   image: { id: ref.id, filename: ref.filename, height: 3, width: 3 }
 }], draftMentionedWorkspaceFiles: [], draftSkill: null, draftBuiltinBrowser: false }
 const source = imageComposerSource(composer)
+
+it("keeps omitted draft text out of the queue identity and separates range changes", () => {
+  const item = {
+    ...composer.draftAttachments[0], image: undefined, attachmentId: crypto.randomUUID(),
+    content: "UNSENT", selection: { entry: "ordinary" as const, text: "none" as const, figures: [12] }
+  }
+  const selected = imageComposerSource({ ...composer, draftAttachments: [item] })
+  expect(selected).not.toContain("UNSENT")
+  expect(selected).not.toBe(imageComposerSource({ ...composer, draftAttachments: [
+    { ...item, selection: { ...item.selection, figures: [8] } }
+  ] }))
+})
 const frozen = { message: "请分析图表\n<attachment chart>", mode: "normal" as const, modelId: "selected-model" }
 const entry: QueuedMessage = {
   id: "1880a326-a5f0-4869-a8cc-89ec9fee814b", text: composer.draftInput, chatImages: [ref],

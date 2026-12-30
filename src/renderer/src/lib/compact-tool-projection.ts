@@ -133,6 +133,8 @@ export function compactReasoningKey(messageId: string): string {
 // Only these families share an inner summary. Other calls keep their native details.
 function categoryOf(name: string): CompactCategory | undefined {
   switch (name) {
+    case "read_attachment_text":
+    case "view_attachment_image":
     case "read_file":
     case "ls":
     case "grep":
@@ -154,6 +156,7 @@ function categoryOf(name: string): CompactCategory | undefined {
 interface ToolShape {
   key: string
   category?: CompactCategory
+  attachment?: boolean
   path?: string
   workflow?: boolean
   resumeRunId?: string
@@ -238,6 +241,8 @@ function shapeOf(
             category,
             path: category === "change" ? fileKey(call, input.workspacePath) : undefined
           }
+          if (call.name === "read_attachment_text" || call.name === "view_attachment_image")
+            shape.attachment = true
           if (call.name === "workflow") {
             shape.workflow = true
             const resume = call.args?.resumeFromRunId
@@ -267,7 +272,7 @@ function sameShape(left: MessageShape, right: MessageShape): boolean {
         left.calls.every((call, i) => {
           const next = right.calls[i]
           return next.key === call.key && next.category === call.category && next.path === call.path &&
-            next.workflow === call.workflow && next.resumeRunId === call.resumeRunId
+            next.attachment === call.attachment && next.workflow === call.workflow && next.resumeRunId === call.resumeRunId
         })))
   )
 }
@@ -282,13 +287,17 @@ function buildGroup(
   workspacePath?: string | null
 ): CompactGroup {
   let reads = 0
+  let attachments = 0
   let runs = 0
   let changes = 0
   let representative = items[0]
   const files = new Map<string, CompactItem[]>()
   for (const item of items) {
     if (priority[item.category] > priority[representative.category]) representative = item
-    if (item.category === "explore") reads++
+    if (item.category === "explore") {
+      reads++
+      if (shapes.get(item.messageIndex)?.calls[item.slot].attachment) attachments++
+    }
     if (item.category === "run") runs++
     if (item.category === "change") {
       changes++
@@ -301,7 +310,7 @@ function buildGroup(
     }
   }
   const labels = [
-    reads && `${running ? "查阅" : "已查阅"} ${reads} 项`,
+    reads && `${running ? "查阅" : "已查阅"} ${attachments === reads ? `附件 ${reads} 次` : `${reads} 项`}`,
     runs && `${running ? "执行" : "已执行"} ${runs} 命令`,
     changes && `${running ? "修改" : "已修改"} ${changes} 次`
   ].filter(Boolean)

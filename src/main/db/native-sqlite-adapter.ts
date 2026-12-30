@@ -199,6 +199,10 @@ export class NativeSqliteAdapter {
 
   constructor(private readonly native: DatabaseSync) {}
 
+  get inTransaction() {
+    return this.transactionOwned || this.native.isTransaction
+  }
+
   /** Main-process-only SQL callback, used by connection-local control-state observers. */
   registerFunction(name: string, callback: () => string): void {
     this.assertOpen()
@@ -228,7 +232,7 @@ export class NativeSqliteAdapter {
   /** Keep related reads on one WAL snapshot without taking the writer lock. */
   withReadSnapshot<T>(operation: () => T): T {
     this.assertOpen()
-    return this.transactionOwned || this.native.isTransaction
+    return this.inTransaction
       ? operation()
       : this.withTransaction("BEGIN", operation)
   }

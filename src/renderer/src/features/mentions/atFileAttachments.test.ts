@@ -19,6 +19,16 @@ afterEach(() => {
 })
 
 describe("bounded @file attachment reads", () => {
+  it("keeps deferred text and Office metadata even before author text or images are known", async () => {
+    const pending = await inspectDraftWorkspaceMentions([], ["notes.txt", "report.docx"], false,
+      async filename => ({
+        filename, size: 1024, chars: 0, imageCount: 0, firstAuthorOffset: null, deferredDocument: true,
+        mimeType: "application/octet-stream", endpoint: { modelId: "model", capability: "text" }
+      }), true)
+    expect(pending.map(file => file.filename)).toEqual(["notes.txt", "report.docx"])
+    expect(pending.every(file => file.deferredDocument)).toBe(true)
+  })
+
   it("does not admit hidden image jobs for typed text-only workspace references", async () => {
     const workspace = "/work"
     const files = ["x.png", "source.html", "notes.txt"].map(path => ({ path, is_dir: false, size: 11 })) as FileInfo[]
@@ -116,6 +126,24 @@ describe("bounded @file attachment reads", () => {
     expect(readWorkspaceFile).not.toHaveBeenCalled()
     readWorkspaceImage.mockRejectedValueOnce(new Error("image failed"))
     await expect(resolveAtFileAttachments({ ...params, readWorkspaceImage })).rejects.toThrow("image failed")
+  })
+
+  it.each(["docx", "xlsx", "pdf", "pptx", "html"])("keeps @file %s preview diagnostics off the send path", async ext => {
+    const filename = "report." + ext
+    const path = "/" + filename
+    const visualNotice = "部分文档视觉内容未读取"
+    const readWorkspaceImage = vi.fn(async () => ({
+      filename, filePath: path, content: "text", size: 10, mimeType: "application/octet-stream",
+      truncated: false, visualNotice
+    }))
+    const result = await resolveAtFileAttachments({
+      rawMessage: "review @" + filename, attachments: [], mentionedFiles: [], workspacePath: "/workspace",
+      workspaceFiles: [{ path, name: filename, is_dir: false } as FileInfo],
+      maxAttachments: 3, maxTotalChars: 100, readWorkspaceFile: vi.fn(), readWorkspaceImage
+    })
+    expect(readWorkspaceImage).toHaveBeenCalledWith(path, 100)
+    expect(result.attachments[0].visualNotice).toBe(visualNotice)
+    expect(result.warningMessage).toBeUndefined()
   })
 
   it("counts only new @files against an already full attachment list", async () => {
