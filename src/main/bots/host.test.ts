@@ -5,6 +5,7 @@ import { BotStore } from "./store"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { parseCreateBot, parseSendBotMessage, parseUpdateBot } from "../../shared/bots/validation"
 import { BOT_ROUTINE_SILENT } from "../../shared/bots/routine-silence"
+import { DEFAULT_MODEL_RETRY_SETTINGS } from "../../shared/model-retry-settings"
 import { botContinuationMessageId } from "./continuation"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { groupMessageRecipients } from "../../renderer/src/lib/bot-group-mentions"
@@ -84,6 +85,31 @@ afterEach(async () => {
 })
 
 describe("Bot control state", () => {
+  it.each([
+    { state: "completed", dispatchAcknowledged: true, notify: false },
+    { state: "completed", dispatchAcknowledged: false, notify: true },
+    { state: "failed", dispatchAcknowledged: true, notify: true },
+    { state: "outcome_unknown", dispatchAcknowledged: true, notify: true }
+  ] as const)("settles the main turn and notifies=$notify for $state with dispatchAcknowledged=$dispatchAcknowledged",
+    async ({ state, dispatchAcknowledged, notify }) => {
+      const db = store()
+      const owner = db.create(input)
+      const onSettled = vi.fn()
+      const host = new LocalBotHost(db, {
+        onAvailable: () => () => {},
+        acquire: () => ({
+          release() {},
+          execute: async () => ({ state, dispatchAcknowledged, result: "Reply" })
+        }),
+        onSettled
+      })
+      hosts.push(host)
+      const sent = host.send({ botId: owner.id, requestId: "dispatch-notification", message: "Prepare a report" })
+      await vi.waitFor(() => expect(db.getTask(sent.id).state).toBe(state))
+      expect(onSettled).toHaveBeenCalledTimes(notify ? 1 : 0)
+    }
+  )
+
   it("persists portable skill choices, preserves old-client updates, and defaults legacy rows to all", () => {
     const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     databases.push(raw)
@@ -93,6 +119,8 @@ describe("Bot control state", () => {
         INSERT INTO bots VALUES ('legacy', 'old-thread', 'Legacy', '', NULL, '#123456', 0, 1, 1, 1)`)
     const db = new BotStore(raw)
     expect(db.getBot("legacy").allowedSkillNames).toBeNull()
+    expect(db.getBot("legacy").allowedConnectorIds).toBeNull()
+    expect(db.getBot("legacy").groupConnectorIds).toEqual([])
     expect(db.create(input).allowedSkillNames).toBeNull()
     const configured = db.create(
       parseCreateBot({ ...input, allowedSkillNames: ["review", "template-not-installed"] })
@@ -136,6 +164,119 @@ describe("Bot control state", () => {
         parseUpdateBot({ ...all, expectedVersion: all.version, allowedSkillNames: invalid })
       ).toThrow("技能")
     }
+  })
+
+  it("starts new Bots without connections and preserves exact grants across old-client edits and reopening", () => {
+    const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    databases.push(raw)
+    const db = new BotStore(raw)
+    const unconfigured = db.create(parseCreateBot(input))
+    expect(unconfigured.allowedConnectorIds).toEqual([])
+    expect(unconfigured.groupConnectorIds).toEqual([])
+    const all = db.create(parseCreateBot({ ...input, allowedConnectorIds: null }))
+    expect(all.allowedConnectorIds).toBeNull()
+    expect(all.groupConnectorIds).toEqual([])
+    const ids = ["service-1", "Service-1", "removed-connector"]
+    const configured = db.create(parseCreateBot({ ...input, allowedConnectorIds: ids }))
+    expect(new BotStore(raw).getBot(configured.id).allowedConnectorIds).toEqual(ids)
+    const rename = (bot: typeof configured) => db.update(parseUpdateBot({
+      ...input, id: bot.id, expectedVersion: bot.version, archived: false, name: "Renamed"
+    }))
+    expect(rename(unconfigured).allowedConnectorIds).toEqual([])
+    expect(rename(all).allowedConnectorIds).toBeNull()
+    const renamed = rename(configured)
+    expect(renamed.allowedConnectorIds).toEqual(ids)
+    const restrict = (bot: typeof configured, allowedConnectorIds: string[] | null) =>
+      db.update(parseUpdateBot({ ...bot, expectedVersion: bot.version, allowedConnectorIds }))
+    const none = restrict(renamed, [])
+    expect(new BotStore(raw).getBot(none.id).allowedConnectorIds).toEqual([])
+    expect(() => restrict(renamed, null)).toThrow("已被修改")
+    const selected = restrict(none, ["service-2"])
+    expect(new BotStore(raw).getBot(selected.id).allowedConnectorIds).toEqual(["service-2"])
+    const restored = restrict(selected, null)
+    expect(new BotStore(raw).getBot(restored.id).allowedConnectorIds).toBeNull()
+  })
+
+  it("keeps IM group grants explicit and never restores them by expanding a Bot's own access", () => {
+    const raw = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    databases.push(raw)
+    const db = new BotStore(raw)
+    const bot = db.create(parseCreateBot({
+      ...input, allowedConnectorIds: ["a", "b"], groupConnectorIds: ["a", "b", "c"]
+    }))
+    expect(bot.groupConnectorIds).toEqual(["a", "b"])
+    const update = (current: typeof bot, patch: Partial<typeof bot>) => db.update(parseUpdateBot({
+      ...input, id: current.id, expectedVersion: current.version, archived: false, ...patch
+    }))
+    const renamed = update(bot, { name: "Renamed" })
+    expect(renamed.groupConnectorIds).toEqual(["a", "b"])
+    const limited = update(renamed, { allowedConnectorIds: ["b"] })
+    expect(limited.groupConnectorIds).toEqual(["b"])
+    const attempted = update(limited, { groupConnectorIds: ["a", "b"] })
+    expect(attempted.groupConnectorIds).toEqual(["b"])
+    const expanded = update(attempted, { allowedConnectorIds: null })
+    expect(new BotStore(raw).getBot(bot.id).groupConnectorIds).toEqual(["b"])
+    const explicit = update(expanded, { groupConnectorIds: ["c"] })
+    expect(explicit.groupConnectorIds).toEqual(["c"])
+    const revoked = update(explicit, { allowedConnectorIds: [], groupConnectorIds: ["c"] })
+    expect(new BotStore(raw).getBot(revoked.id).groupConnectorIds).toEqual([])
+  })
+
+  it.each(["running", "waiting_user"] as const)(
+    "allows only strict connector revocation while a task is %s", (state) => {
+      const db = store()
+      const bot = db.create({
+        ...input, allowedSkillNames: ["review"], allowedConnectorIds: null, groupConnectorIds: ["a", "b"]
+      })
+      const task = db.enqueue({ botId: bot.id, requestId: "live-revoke", message: "Work" })
+      db.transition(task.id, "running")
+      if (state === "waiting_user") db.transition(task.id, state)
+      const edit = (current: typeof bot, patch: Partial<typeof bot>) =>
+        db.update({ ...current, expectedVersion: current.version, ...patch })
+      const selected = edit(bot, { allowedConnectorIds: ["a", "b", "c"] })
+      expect(selected.groupConnectorIds).toEqual(["a", "b"])
+      expect(() => edit(bot, { allowedConnectorIds: [] })).toThrow("已被修改")
+      for (const patch of [
+        { allowedConnectorIds: null }, { allowedConnectorIds: ["c", "b", "a"] },
+        { allowedConnectorIds: ["d"] }, { groupConnectorIds: ["c"] },
+        { allowedConnectorIds: ["a", "c"], groupConnectorIds: ["c"] },
+        { allowedConnectorIds: null, groupConnectorIds: [] }
+      ]) expect(() => edit(selected, patch)).toThrow("请先停止")
+      for (const patch of [
+        { name: "Other" }, { instructions: "Other" }, { modelRef: "test" }, { color: "#ffffff" },
+        { shape: "star" }, { label: "Other" }, { memoryMode: "disabled" },
+        { allowedSkillNames: [] }, { archived: true }
+      ] satisfies Partial<typeof bot>[]) {
+        expect(() => edit(selected, { ...patch, allowedConnectorIds: [] })).toThrow("请先停止")
+      }
+      const privateOnly = edit(selected, { groupConnectorIds: [] })
+      expect(privateOnly.allowedConnectorIds).toEqual(["a", "b", "c"])
+      expect(privateOnly.groupConnectorIds).toEqual([])
+      const revoked = edit(privateOnly, { allowedConnectorIds: [] })
+      expect(revoked.allowedConnectorIds).toEqual([])
+      expect(() => edit(revoked, { allowedConnectorIds: ["a"] })).toThrow("请先停止")
+      expect(db.getTask(task.id).state).toBe(state)
+    }
+  )
+
+  it("rejects invalid connector grants without normalizing IDs or changing existing permissions", () => {
+    const db = store()
+    const bot = db.create(input)
+    expect(() => parseCreateBot({ ...input, groupConnectorIds: null })).toThrow("连接器")
+    for (const invalid of [
+      true, "service", {}, [""], [" service "], ["service", "service"], [12],
+      ["a\0b"], ["a".repeat(257)], Array.from({ length: 513 }, (_, i) => String(i))
+    ]) {
+      expect(() => parseCreateBot({ ...input, allowedConnectorIds: invalid })).toThrow("连接器")
+      expect(() => parseCreateBot({ ...input, groupConnectorIds: invalid })).toThrow("连接器")
+      expect(() => parseUpdateBot({
+        ...bot, expectedVersion: bot.version, allowedConnectorIds: invalid
+      })).toThrow("连接器")
+    }
+    expect(() => db.update({
+      ...bot, expectedVersion: bot.version, allowedConnectorIds: ["duplicate", "duplicate"]
+    })).toThrow("连接器")
+    expect(db.getBot(bot.id)).toEqual(bot)
   })
 
   it.each(["queued", "running", "waiting_user"] as const)(
@@ -256,7 +397,8 @@ describe("Bot control state", () => {
     const queried: string[][] = []
     const host = new LocalBotHost(db, {
       onAvailable: () => () => {}, acquire: () => null,
-      recover: () => new Promise<void>(resolve => { recovered = resolve }),
+      recover: threads => threads.includes(pendingThread)
+        ? new Promise<void>(resolve => { recovered = resolve }) : Promise.resolve(),
       hasPendingCoordinator: (threads) => {
         queried.push([...threads])
         return threads.includes(pendingThread)
@@ -271,12 +413,12 @@ describe("Bot control state", () => {
     const archive = () => host.update({ ...a, archived: true, expectedVersion: a.version })
     expect(archive).toThrow("恢复")
     await vi.waitFor(() => expect(recovered).toBeTypeOf("function"))
+    // This Bot has finished its own discovery, even while the other Bot is stalled.
+    expect(host.update({ ...b, archived: true, expectedVersion: b.version }).archived).toBe(true)
     recovered()
     await vi.waitFor(() => expect(archive).toThrow("后台执行"))
     expect(queried.at(-1)).toEqual(expect.arrayContaining([a.threadId, work.threadId]))
     expect(queried.at(-1)).not.toContain(b.threadId)
-    // Another Bot's pending workers cannot block an unrelated archive.
-    expect(host.update({ ...b, archived: true, expectedVersion: b.version }).archived).toBe(true)
     expect(host.getBot(a.id).version).toBe(a.version)
     pendingThread = ""
     expect(archive().archived).toBe(true)
@@ -792,7 +934,10 @@ describe("Bot control state", () => {
 
   it("creates a persistent teammate from direct work once, without starting work or copying private state", () => {
     const db = store(),
-      owner = db.create({ ...input, modelRef: "custom:test-model", shape: "cloud" })
+      owner = db.create({
+        ...input, modelRef: "custom:test-model", shape: "cloud",
+        allowedConnectorIds: null, groupConnectorIds: ["service"]
+      })
     const task = db.enqueue({
       botId: owner.id,
       requestId: "create-colleague",
@@ -802,7 +947,9 @@ describe("Bot control state", () => {
     expect(() => db.createTeammate(task.id, "reviewer", profile)).toThrow("当前用户")
     db.transition(task.id, "running")
     const created = db.createTeammate(task.id, "reviewer", profile)
-    expect(created).toMatchObject({ ...profile, modelRef: "custom:test-model" })
+    expect(created).toMatchObject({
+      ...profile, modelRef: "custom:test-model", allowedConnectorIds: [], groupConnectorIds: []
+    })
     expect(created.id).not.toBe(owner.id)
     expect(created.threadId).not.toBe(owner.threadId)
     expect(db.recentTasks()).toHaveLength(1)
@@ -2011,6 +2158,26 @@ describe("Bot control state", () => {
     expect(() => db.updateOwnProfile(task.id, { name: "Too late" })).toThrow("当前用户")
     expect(db.getBot(a.id).name).toBe("Sean")
   })
+  it("repairs old admission and history definitions once on reopen", () => {
+    const raw = new DatabaseSync(":memory:")
+    const adapter = new NativeSqliteAdapter(raw)
+    databases.push(adapter)
+    new BotStore(adapter)
+    const definitions = raw.prepare(
+      "SELECT name,sql FROM sqlite_schema WHERE name IN ('bot_tasks_single_run','bot_exchange_records') ORDER BY name"
+    )
+    const current = definitions.all()
+    raw.exec(`DROP INDEX bot_tasks_single_run;
+      CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(bot_id) WHERE state='running';
+      DROP VIEW bot_exchange_records;
+      CREATE VIEW bot_exchange_records AS SELECT id FROM bot_tasks`)
+    new BotStore(adapter)
+    expect(definitions.all()).toEqual(current)
+    const version = raw.prepare("PRAGMA schema_version")
+    const afterUpgrade = version.get()
+    new BotStore(adapter)
+    expect(version.get()).toEqual(afterUpgrade)
+  })
   it("rolls back a failed schema upgrade and repairs unfinished legacy task ownership", () => {
     const raw = new DatabaseSync(":memory:")
     raw.exec(`CREATE TABLE bots (
@@ -2407,8 +2574,14 @@ describe("Bot control state", () => {
     expect(db.recentTasks().every((task) => task.state === "completed")).toBe(true)
   })
 
-  it("fails after the original six fetch watchdog attempts and recovers on the same Bot host", async () => {
+  const firstFiveRetryDelays = [1_000, 2_000, 4_000, 8_000, 16_000]
+  it.each([
+    { label: "default ten retries", maxRetries: null, delays: [...firstFiveRetryDelays, 32_000, 60_000, 60_000, 60_000, 60_000] },
+    { label: "saved five retries", maxRetries: 5, delays: firstFiveRetryDelays }
+  ])("exhausts $label with independent watchdog signals and recovers on the same Bot host", async ({ maxRetries, delays }) => {
     const { getModelInstance } = await import("../agent/runtime")
+    const storage = await import("../storage")
+    vi.spyOn(storage, "getStoredModelRetrySettings").mockReturnValue({ ...DEFAULT_MODEL_RETRY_SETTINGS, maxRetries })
     const retryNotices: Array<{ attempt: number; maxRetries: number; delayMs: number }> = []
     const attemptSignals: AbortSignal[] = []
     const parentSignals: AbortSignal[] = []
@@ -2474,19 +2647,20 @@ describe("Bot control state", () => {
         message: "Timeout probe"
       })
       await vi.waitFor(() => expect(fetchModel).toHaveBeenCalledTimes(1))
-      for (let attempt = 1; attempt <= 6; attempt++) {
+      const totalAttempts = delays.length + 1
+      for (let attempt = 1; attempt <= totalAttempts; attempt++) {
         expect(db.getTask(failed.id).state).toBe("running")
         await vi.advanceTimersByTimeAsync(60_000)
-        if (attempt < 6) {
+        if (attempt < totalAttempts) {
           expect(retryNotices).toHaveLength(attempt)
-          await vi.advanceTimersByTimeAsync(1_000 * 2 ** (attempt - 1))
+          await vi.advanceTimersByTimeAsync(delays[attempt - 1])
           expect(fetchModel).toHaveBeenCalledTimes(attempt + 1)
         }
       }
       await vi.waitFor(() => expect(db.getTask(failed.id).state).toBe("failed"))
       expect(db.getTask(failed.id).error).toBeTruthy()
-      expect(fetchModel).toHaveBeenCalledTimes(6)
-      expect(new Set(attemptSignals).size).toBe(6)
+      expect(fetchModel).toHaveBeenCalledTimes(totalAttempts)
+      expect(new Set(attemptSignals).size).toBe(totalAttempts)
       expect(
         attemptSignals.every(
           (signal) =>
@@ -2497,8 +2671,8 @@ describe("Bot control state", () => {
       ).toBe(true)
       expect(parentSignals[0].aborted).toBe(false)
       expect(retryNotices).toEqual(
-        [1, 2, 3, 4, 5].map((attempt) =>
-          expect.objectContaining({ attempt, maxRetries: 5, delayMs: 1_000 * 2 ** (attempt - 1) })
+        delays.map((delayMs, index) =>
+          expect.objectContaining({ attempt: index + 1, maxRetries: delays.length, delayMs })
         )
       )
 
@@ -2512,8 +2686,8 @@ describe("Bot control state", () => {
       expect(db.activities().find((activity) => activity.id === bot.id)?.preview).toBe("43")
       expect(db.getTask(failed.id).state).toBe("failed")
       expect(db.recentTasks()).toHaveLength(2)
-      expect(fetchModel).toHaveBeenCalledTimes(7)
-      expect(requestedModels).toEqual(Array(7).fill("o07-test-model"))
+      expect(fetchModel).toHaveBeenCalledTimes(totalAttempts + 1)
+      expect(requestedModels).toEqual(Array(totalAttempts + 1).fill("o07-test-model"))
       expect(parentSignals).toHaveLength(2)
     } finally {
       vi.useRealTimers()
@@ -2585,6 +2759,276 @@ describe("Bot control state", () => {
     expect(started).toBe(true)
     await host.stop()
     expect(cancelled).toBe(true)
+  })
+
+  it("settles independent handoffs while recovery stalls and retries only a requested failed thread", async () => {
+    const db = store(), bot = db.create(input)
+    const work = (key: string) => db.createWork({
+      botId: bot.id, operationId: key, title: key, goal: "Review"
+    }).work
+    const slow = work("slow"), failed = work("failed"), ready = work("ready")
+    let release!: () => void
+    const starts: string[] = [], errors = vi.fn(), hasPendingWork = vi.fn(async () => false)
+    let broken = true
+    const host = new LocalBotHost(db, {
+      acquire: () => null, onAvailable: () => () => {}, hasPendingWork,
+      recover: async ([id], signal) => {
+        starts.push(id)
+        if (id === slow.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+        if (id === failed.threadId && broken) throw new Error("unreadable recovery record")
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    const take = (target: typeof slow) => host.changeWorkControl({
+      botId: bot.id, workId: target.id, action: "take", operationId: `take-${target.id}`,
+      expectedVersion: target.version
+    })
+    const settling = (target: typeof slow) => db.getWork(bot.id, target.id).userControl?.settling
+    for (const target of [slow, failed, ready]) expect(take(target).userControl?.settling).toBe(true)
+    await vi.waitFor(() => expect(settling(ready)).toBe(false))
+    expect(errors).toHaveBeenCalledTimes(1)
+    expect(settling(slow)).toBe(true)
+    expect(settling(failed)).toBe(true)
+    expect(starts.filter(id => id === failed.threadId)).toHaveLength(1)
+    await expect(host.assertConversationLinkIdle(failed.threadId)).rejects.toMatchObject({ code: "CONFLICT" })
+    expect(hasPendingWork).not.toHaveBeenCalled()
+    broken = false
+    take(failed)
+    await vi.waitFor(() => expect(settling(failed)).toBe(false))
+    expect(starts.filter(id => id === failed.threadId)).toHaveLength(3)
+    expect(starts.filter(id => id === slow.threadId)).toHaveLength(1)
+    expect(settling(slow)).toBe(true)
+    release()
+    await vi.waitFor(() => expect(settling(slow)).toBe(false))
+  })
+
+  it("joins a requested thread once, continues past stalled slices and drains live recovery on exit", async () => {
+    const db = store()
+    for (let i = 0; i < 40; i++) db.create({ ...input, name: `Bot ${i}` })
+    const ids = db.notificationThreadIds()
+    const requested = ids.at(-1)!, later = ids.at(-2)!
+    const starts: string[] = []
+    let release!: () => void
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const host = new LocalBotHost(db, {
+      acquire: () => null, onAvailable: () => () => {},
+      recover: async ([id]) => {
+        starts.push(id)
+        if (id !== requested && id !== later) await blocked
+      }
+    })
+    hosts.push(host)
+    try {
+      await Promise.all([host.assertConversationLinkIdle(requested), host.assertConversationLinkIdle(requested)])
+      expect(starts).toContain(requested)
+      expect(starts).not.toContain(later)
+      await vi.waitFor(() => expect(starts).toContain(later))
+      expect(starts.filter(id => id === requested)).toHaveLength(1)
+      expect(new Set(starts)).toEqual(new Set(ids))
+      const stopped = vi.fn()
+      const closing = host.stop().then(stopped)
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(stopped).not.toHaveBeenCalled()
+      release()
+      await closing
+      expect(stopped).toHaveBeenCalledTimes(1)
+    } finally {
+      release()
+    }
+  })
+
+  it("holds a persisted stop for its peer thread while another stop on the same Bot completes", async () => {
+    const db = store(), bot = db.create(input), peer = db.create({ ...input, name: "Peer" })
+    const first = db.createWork({ botId: bot.id, operationId: "first", title: "First", goal: "Review" })
+    const second = db.createWork({ botId: bot.id, operationId: "second", title: "Second", goal: "Verify" })
+    db.transition(first.task.id, "running")
+    const child = db.delegate(first.task.id, peer.id, "Review", "peer")
+    db.settle(first.task.id, "completed", null)
+    for (const { work } of [first, second]) db.changeWorkControl({
+      botId: bot.id, workId: work.id, action: "stop_and_take", operationId: `stop-${work.id}`,
+      expectedVersion: db.getWork(bot.id, work.id).version
+    })
+    let release!: () => void
+    const errors = vi.fn(), attempted: string[] = []
+    const host = new LocalBotHost(db, {
+      acquire: (_bot, task) => { attempted.push(task.id); return null }, onAvailable: () => () => {},
+      recover: async ([id], signal) => {
+        if (id === child.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(db.getWork(bot.id, second.work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(second.task.id).state).toBe("queued")
+    expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(true)
+    expect(db.getTask(child.id).state).toBe("queued")
+    expect(attempted).not.toContain(child.id)
+    release()
+    await vi.waitFor(() => expect(db.getWork(bot.id, first.work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(child.id).state).toBe("cancelled")
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])("fences stopped peers across failed recovery and resource changes (persisted=%s)", async persisted => {
+    const db = store(), bot = db.create(input), peer = db.create({ ...input, name: "Peer" })
+    const assign = (key: string) => {
+      const { work, task } = db.createWork({ botId: bot.id, operationId: key, title: key, goal: "Review" })
+      db.transition(task.id, "running")
+      const child = db.delegate(task.id, peer.id, "Review", key)
+      db.settle(task.id, "completed", null)
+      return { work, child }
+    }
+    const { work, child } = assign("first"), other = assign("other").child
+    expect(other.threadId).toBe(child.threadId)
+    const stop = { botId: bot.id, workId: work.id, action: "stop_and_take" as const, operationId: "stop",
+      expectedVersion: db.getWork(bot.id, work.id).version }
+    if (persisted) db.changeWorkControl(stop)
+    let available = false, broken = true, wake!: () => void
+    const errors = vi.fn(), attempted: string[] = [], executed: string[] = []
+    const host = new LocalBotHost(db, {
+      onAvailable: listener => { wake = listener; return () => {} },
+      recover: async ([id]) => {
+        if (id === child.threadId && broken) throw new Error("worker recovery failed")
+      },
+      acquire: (_bot, task) => {
+        if (task.threadId !== child.threadId) return null
+        attempted.push(task.id)
+        if (!available) return null
+        return { release() {}, async execute() { executed.push(task.id); return { state: "completed" } } }
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(1))
+    if (!persisted) {
+      expect(attempted).toContain(child.id)
+      attempted.length = 0
+      host.changeWorkControl(stop)
+      await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2))
+    }
+    expect(db.nextQueued([bot.threadId])?.id).toBe(other.id)
+    expect(db.workDispatchToken(child.id)).toBeNull()
+    const pending = host.workControlPending(bot.id, work.id)
+    const returning = { ...stop, action: "return" as const, operationId: "return", expectedVersion: pending.version,
+      confirmedTaskIds: pending.items.map(item => item.taskId) }
+    expect(() => host.changeWorkControl(returning)).toThrow("正在停止")
+    available = true
+    wake()
+    await vi.waitFor(() => expect(db.getTask(other.id).state).toBe("completed"))
+    expect(attempted).not.toContain(child.id)
+    expect(executed).toEqual([other.id])
+    expect(db.getTask(child.id).state).toBe("queued")
+    expect(db.getWork(bot.id, work.id).userControl?.stopping).toBe(true)
+    const original = db.workControlStops()
+    const retry = persisted ? stop : { ...stop, operationId: "retry", expectedVersion: pending.version }
+    broken = false
+    expect(host.changeWorkControl(retry).version).toBe(pending.version)
+    expect(db.workControlStops()).toEqual(original)
+    await vi.waitFor(() => expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false))
+    expect(db.getTask(child.id).state).toBe("cancelled")
+    expect(executed).toEqual([other.id])
+    expect(errors).toHaveBeenCalledTimes(persisted ? 1 : 2)
+    const settled = host.changeWorkControl(retry)
+    expect(host.changeWorkControl({ ...returning, expectedVersion: settled.version }).userControl).toBeUndefined()
+    expect(() => host.changeWorkControl(retry)).toThrow("状态后来已变化")
+  })
+
+  it("revokes the live run immediately but waits for recovery to clean up workflows and late callbacks", async () => {
+    const db = store(), bot = db.create(input)
+    const { work, task } = db.createWork({ botId: bot.id, operationId: "live", title: "Live", goal: "Review" })
+    const workflow = { threadId: work.threadId, runId: "check", workspacePath: "/synthetic", startedAt: "2026-10-01T00:00:00Z" }
+    const errors = vi.fn(), cleanup = vi.fn(async () => {}), attempted: string[] = []
+    let release!: () => void, live!: AbortSignal
+    const host = new LocalBotHost(db, {
+      onAvailable: () => () => {}, cancelWorkflowInstances: cleanup,
+      recover: async ([id], signal) => {
+        if (id === work.threadId) await new Promise<void>(resolve => {
+          release = resolve
+          signal.addEventListener("abort", release, { once: true })
+        })
+      },
+      acquire: (_bot, queued) => {
+        attempted.push(queued.id)
+        if (queued.id !== task.id) return null
+        return { release() {}, async execute(signal) {
+          live = signal
+          await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+          return { state: "completed" }
+        } }
+      }
+    }, Infinity, errors)
+    hosts.push(host)
+    await vi.waitFor(() => expect(live).toBeDefined())
+    host.acceptWorkflow(task.id, workflow)
+    host.changeWorkControl({ botId: bot.id, workId: work.id, action: "stop_and_take", operationId: "stop-live",
+      expectedVersion: db.getWork(bot.id, work.id).version })
+    expect(live.aborted).toBe(true)
+    const notice = host.enqueueNotification(bot.id, work.threadId, "coordinator", "late", "Result")!
+    await vi.waitFor(() => expect(db.getTask(task.id).state).toBe("cancelled"))
+    expect(db.getTask(notice.id).state).toBe("queued")
+    expect(attempted).not.toContain(notice.id)
+    expect(cleanup).not.toHaveBeenCalled()
+    release()
+    await vi.waitFor(() => expect(cleanup).toHaveBeenCalledTimes(1))
+    expect(db.getTask(notice.id).state).toBe("cancelled")
+    expect(db.getWork(bot.id, work.id).userControl?.stopping).toBe(true)
+    const frozen = db.workControlStops()
+    host.changeWorkControl({ botId: bot.id, workId: work.id, action: "stop_and_take", operationId: "retry-cleanup",
+      expectedVersion: db.getWork(bot.id, work.id).version })
+    expect(db.workControlStops()).toEqual(frozen)
+    const later = host.enqueueNotification(bot.id, work.threadId, "coordinator", "later", "Next result")!
+    await vi.waitFor(() => expect(db.getTask(later.id).state).toBe("cancelled"))
+    expect(attempted).not.toContain(later.id)
+    expect(cleanup).toHaveBeenCalledTimes(1)
+    host.retireWorkflow(workflow)
+    await vi.waitFor(() => expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false))
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it.each([true, false])("withdraws a confirmation still in the outbox on stop and keeps the draft (restart=%s)", async restart => {
+    const db = store(), bot = db.create(input)
+    const parent = db.enqueue({ botId: bot.id, requestId: "request", message: "Prepare the requested report" })
+    db.transition(parent.id, "running")
+    db.recordPreparedInput(parent.id, parent.message)
+    const { task, work } = db.createWork({ botId: bot.id, operationId: "report", title: "Report", goal: "Deliver report" },
+      { taskId: parent.id, callId: "report", key: "report", delivery: { confirmBeforeSending: true } })
+    db.transition(parent.id, "completed")
+    db.transition(task.id, "running")
+    db.recordPreparedInput(task.id, task.message)
+    expect(db.armWorkResultReview(task.id, "incarnation", false, true)).toBe(true)
+    db.settle(task.id, "completed", null, "Initial draft")
+    db.flushReplies()
+    const review = db.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "review")!
+    db.transition(review.id, "running")
+    const commit = () => db.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "draft", finalText: "Draft" })
+    const receipt = commit()
+    expect(receipt).toMatchObject({ state: "publish", publication: { summary: "Draft" } })
+    db.settle(review.id, "completed", null)
+    const confirmation = () => db.recentTasks().find(t => t.origin.kind === "work_result" && t.origin.review?.phase === "confirm")
+    expect(confirmation()).toBeUndefined()
+    const stop = { botId: bot.id, workId: work.id, action: "stop_and_take" as const, operationId: "stop",
+      expectedVersion: db.getWork(bot.id, work.id).version }
+    if (restart) db.changeWorkControl(stop)
+    const errors = vi.fn(), acquire = vi.fn(() => null)
+    const host = new LocalBotHost(db, {
+      onAvailable: () => () => {}, acquire, ...(restart ? { recover: async () => {} } : {})
+    }, Infinity, errors)
+    hosts.push(host)
+    if (!restart) expect(host.changeWorkControl(stop).userControl?.stopping).toBe(true)
+    await vi.waitFor(() => expect(confirmation()?.state).toBe("cancelled"))
+    expect(db.getWork(bot.id, work.id).userControl?.settling).toBe(false)
+    expect(db.pendingWorkFamily(bot.id, work.id)).toEqual([])
+    expect(db.pendingResultConfirmation(confirmation()!.id)).toBeUndefined()
+    expect(() => db.resolveResultConfirmation(confirmation()!.id, true)).toThrow("已变化")
+    expect(commit()).toEqual(receipt)
+    db.flushReplies()
+    expect(db.recentTasks().some(t => t.origin.kind === "work_result" && t.origin.review?.phase === "publish")).toBe(false)
+    expect(acquire).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
   })
 
   it("prioritizes direct user work over pending Bot messages without preempting an active run", () => {
@@ -4267,7 +4711,7 @@ it("does not dispatch a persisted peer of a cancelled root after host restart", 
   await vi.waitFor(() => expect(db.getTask(child.id).state).toBe("cancelled"))
   expect(execute).toHaveBeenCalledTimes(1)
 })
-it("stops outstanding peers of a completed dispatch and blocks late replies without changing finished unrelated history", async () => {
+it.each([undefined, "background"] as const)("stops outstanding peers of a completed dispatch and blocks late replies without changing finished unrelated history (scope=%s)", async scope => {
   const db = store()
   let childId = "",
     bid = ""
@@ -4307,8 +4751,10 @@ it("stops outstanding peers of a completed dispatch and blocks late replies with
     expect(db.getTask(root.id).state).toBe("completed")
     expect(db.getTask(childId).state).toBe("running")
   })
-  host.stopConversation(a.id)
+  expect(host.snapshot().collaborationThreads).toContain(a.threadId)
+  host.stopConversation(a.id, undefined, undefined, scope)
   await vi.waitFor(() => expect(db.getTask(childId).state).toBe("cancelled"))
+  expect(host.snapshot().collaborationThreads).not.toContain(a.threadId)
   db.flushReplies()
   expect(db.getTask(root.id).state).toBe("cancelled")
   expect(db.getTask(previous.id).state).toBe("completed")

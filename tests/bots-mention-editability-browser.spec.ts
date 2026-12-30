@@ -24,6 +24,7 @@ function Fixture(){
  const [value,setValue]=useState(()=>bounded ? JSON.parse(localStorage.getItem('fixture-text')||'{"text":"","mentions":[]}') : {text:'@Peer saved draft',mentions:[{start:0,end:5,botId:'peer',label:'Peer'}]});
  const [files,setFiles]=useState(()=>bounded?JSON.parse(localStorage.getItem('fixture-files')||'[]'):[]);
  state.selection=()=>ref.current?.selectionStart;
+ state.select=(start,end)=>ref.current.setSelectionRange(start,end);
  state.replaceText=text=>setValue({text,mentions:[]});
  state.remove=id=>ref.current.removeAttachment(id);
  state.add=(id,range)=>{const next=[...files,{attachmentId:id,filename:id,size:1,content:'test'}];setFiles(next);localStorage.setItem('fixture-files',JSON.stringify(next));ref.current.insertAttachments([id],range)};
@@ -184,10 +185,8 @@ state.render();`
     await atoms.waitFor({ state: "detached" })
     await rich.focus()
     await page.keyboard.insertText("ABCD")
-    await rich.press("Home")
-    await rich.press("ArrowRight")
-    await rich.press("Shift+ArrowRight")
-    await rich.press("Shift+ArrowRight")
+    // A synthetic paste can run before the editor receives the browser's selectionchange.
+    await page.evaluate(() => Reflect.get(window, "fixture").select(1, 3))
     const pasteMixed = (length: number) => rich.evaluate((element, count) => {
       const data = new DataTransfer()
       data.setData("text/plain", "X".repeat(count))
@@ -202,7 +201,7 @@ state.render();`
     await pasteMixed(29_998)
     await atoms.waitFor({ state: "attached" })
     assert.equal(await rich.locator("pre").textContent(), "X".repeat(29_998))
-    await rich.press("Control+z")
+    await rich.press("ControlOrMeta+z")
     await atoms.waitFor({ state: "detached" })
     assert.equal(await rich.textContent(), "ABCD")
     await page.evaluate(() => Reflect.get(window, "fixture").accept())
@@ -232,7 +231,7 @@ state.render();`
     assert.deepEqual(await parts(), ["LEFT ", "prior", "pick", " RIGHT"])
     await rich.press("Backspace")
     assert.deepEqual(await parts(), ["LEFT", "prior", "pick", " RIGHT"])
-    await rich.press("Control+a")
+    await rich.press("ControlOrMeta+a")
     const copy = await rich.evaluate(element => {
       const data = new DataTransfer()
       element.dispatchEvent(new ClipboardEvent("copy", { clipboardData: data, bubbles: true, cancelable: true }))
@@ -244,9 +243,9 @@ state.render();`
     assert.deepEqual(await parts(), ["prior", "pick", "new"])
     assert.equal(await page.evaluate(() => Reflect.get(window, "fixture").remove("prior")), true)
     assert.deepEqual(await parts(), ["pick", "new"])
-    await rich.press("Control+z")
+    await rich.press("ControlOrMeta+z")
     assert.deepEqual(await parts(), ["prior", "pick", "new"])
-    await rich.press("Control+y")
+    await rich.press("ControlOrMeta+Shift+z")
     assert.deepEqual(await parts(), ["pick", "new"])
     await page.evaluate(() => Reflect.get(window, "fixture").accept())
     await atoms.waitFor({ state: "detached" })
@@ -266,7 +265,7 @@ state.render();`
     await add("middle")
     await page.keyboard.insertText("乙")
     await add("last")
-    await rich.press("Control+a")
+    await rich.press("ControlOrMeta+a")
     const cutText = await rich.evaluate(element => {
       const data = new DataTransfer()
       element.dispatchEvent(new ClipboardEvent("cut", { clipboardData: data, bubbles: true, cancelable: true }))
@@ -279,12 +278,12 @@ state.render();`
       clipboardData: Reflect.get(window, "cutData"), bubbles: true, cancelable: true
     })))
     assert.deepEqual(await parts(), ["first.txt", "甲", "middle", "乙", "last"])
-    await rich.press("Control+a")
+    await rich.press("ControlOrMeta+a")
     await rich.press("Backspace")
     assert.deepEqual(await parts(), ["first.txt", "middle", "last"])
     await page.evaluate(() => Reflect.get(window, "fixture").accept())
     await atoms.waitFor({ state: "detached" })
-    await rich.press("Control+z")
+    await rich.press("ControlOrMeta+z")
     assert.equal(await atoms.count(), 0, "accepting a file-only draft also resets undo")
     await rich.click()
     await page.keyboard.insertText("abcd")
@@ -319,6 +318,27 @@ state.render();`
     assert.equal(await atoms.count(), 0, "a stale sidecar cannot authorize a restored atom")
     await page.evaluate(() => Reflect.get(window, "fixture").prune())
     assert.equal(await page.evaluate(() => localStorage.getItem("bot-editor-v2:"+Reflect.get(window, "fixture").key)), null)
+    await page.evaluate(() => {
+      const state = Reflect.get(window, "fixture")
+      state.mode = "private"
+      state.render()
+    })
+    await page.getByRole("textbox", { name: "私聊消息" }).waitFor()
+    await page.addStyleTag({ path: resolve("src/renderer/src/components/bots/bots.css") })
+    await page.addStyleTag({ content: "#root{padding-top:340px;overflow:hidden}" })
+    await rich.click()
+    await rich.press("End")
+    await page.keyboard.insertText(" @")
+    const choices = page.getByRole("listbox", { name: "提及 Bot、群或文件" })
+    await choices.waitFor()
+    for (const width of [1200, 320]) {
+      await page.setViewportSize({ width, height: 550 })
+      const bounds = await page.locator(".bot-private-input").boundingBox()
+      const menu = await choices.boundingBox()
+      assert(bounds && menu && menu.x >= bounds.x && menu.x + menu.width <= bounds.x + bounds.width)
+    }
+    await rich.press("Escape")
+    await choices.waitFor({ state: "hidden" })
     assert.deepEqual(errors, [])
     console.log("PASS: group/private restored mention drafts, disabled/enabled transitions, real typing and remount")
   } finally {

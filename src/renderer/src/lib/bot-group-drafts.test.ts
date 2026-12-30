@@ -3,7 +3,7 @@ import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { groupEditorContent } from "./bot-editor-document"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import type { BotClient, BotGroup } from "../../../shared/bots/contracts"
-import { groupDraftKey, sendGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
+import { groupDraftKey, imDraftKey, sendGroupDraft, sendImGroupDraft, useBotGroupDrafts } from "./bot-group-drafts"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { buildAttachmentMessageParts } from "../../../shared/attachment-message-parts"
 
@@ -39,6 +39,77 @@ it("holds direct new-chat group sends while a restored group attachment still ne
 })
 
 describe("durable group drafts", () => {
+  it("keeps unsent App discussion out of both public composers across settings changes and restart", async () => {
+    const send = vi.fn().mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const local = imDraftKey("local", "room", "app")
+    const sync = imDraftKey("local", "room", "sync")
+    const group = imDraftKey("local", "room", "group")
+    for (const [key, text] of [[local, "内部排查"], [sync, "同步给群"], [group, "明确发群"]])
+      useBotGroupDrafts.getState().edit(key, { text })
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().prune("local", ["room"])
+    for (const key of [local, sync, group]) useBotGroupDrafts.getState().restore(key)
+    await sendImGroupDraft(client, "bot", "room", "sync")
+    expect(send).toHaveBeenCalledExactlyOnceWith("bot", "room", expect.any(String), "同步给群", "sync")
+    expect(useBotGroupDrafts.getState().drafts[local].text).toBe("内部排查")
+    expect(useBotGroupDrafts.getState().drafts[group].text).toBe("明确发群")
+  })
+
+  it("keeps a failed project post editable in its original binding without reusing the request after edits", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执丢失")).mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const key = imDraftKey("local", "project", "app")
+    const { edit, restore } = useBotGroupDrafts.getState()
+    const current = () => useBotGroupDrafts.getState().drafts[key]
+    edit(key, { text: "请核对", projectPostVersion: 3 })
+    await sendImGroupDraft(client, "bot", "project", "app", true, 3)
+    useBotGroupDrafts.setState({ drafts: {} })
+    restore(key)
+    edit(key, { text: "请核对明细" })
+    expect(current().projectPostVersion).toBe(3)
+    await sendImGroupDraft(client, "bot", "project", "app", true, 4)
+    expect(send).toHaveBeenCalledTimes(1)
+    await sendImGroupDraft(client, "bot", "project", "app", true, 3)
+    expect(send.mock.calls[1][2]).not.toBe(send.mock.calls[0][2])
+    expect(send.mock.calls[1][3]).toBe("请核对明细")
+    expect(current().projectPostVersion).toBeUndefined()
+    expect(current().text).toBe("")
+  })
+
+  it("retries a one-off public post to the original audience, then resumes App discussion", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执丢失")).mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const draftKey = imDraftKey("local", "room", "app")
+    useBotGroupDrafts.getState().edit(draftKey, { text: "请补充账单" })
+    await sendImGroupDraft(client, "bot", "room", "app", true)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(draftKey)
+    await sendImGroupDraft(client, "bot", "room", "app")
+    expect(send.mock.calls[0]).toHaveLength(4)
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
+    useBotGroupDrafts.getState().edit(draftKey, { text: "继续核对" })
+    await sendImGroupDraft(client, "bot", "room", "app")
+    expect(send).toHaveBeenLastCalledWith("bot", "room", expect.any(String), "继续核对", "app")
+  })
+
+  it("retries the same App post after a lost receipt without changing the other group's draft", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执未收到")).mockResolvedValue(undefined)
+    const client = {hostId:"local", im:{sendConversation:send}} as unknown as BotClient
+    const a = groupDraftKey("local","group-a"), b = groupDraftKey("local","group-b")
+    useBotGroupDrafts.getState().edit(a, { text:"群 A 的补充" })
+    useBotGroupDrafts.getState().edit(b, { text:"群 B 的草稿" })
+    await sendImGroupDraft(client, "bot", "group-a")
+    const first = send.mock.calls[0]
+    expect(useBotGroupDrafts.getState().drafts[a].text).toBe(first[3])
+    useBotGroupDrafts.setState({ drafts:{} })
+    for (const key of [a,b]) useBotGroupDrafts.getState().restore(key)
+    await sendImGroupDraft(client, "bot", "group-a")
+    expect(send.mock.calls[1]).toEqual(first)
+    expect(useBotGroupDrafts.getState().drafts[a].text).toBe("")
+    expect(useBotGroupDrafts.getState().drafts[b].text).toBe("群 B 的草稿")
+  })
+
   const file: FileAttachment = {
     filename: "source.csv",
     filePath: "/group/shared/source.csv",
@@ -662,5 +733,171 @@ describe("Bot group composer lifecycle", () => {
     expect(useBotGroupDrafts.getState().drafts[key]).toBeUndefined()
     expect(useBotGroupDrafts.getState().drafts[remoteKey].text).toBe("Remote draft")
     expect(loadBotEditorLayout(key, "Review")).toBeUndefined()
+  })
+})
+
+it("keeps a quoted Bot message with its IM draft across restore and retries, without folding it into the public text", async () => {
+  const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
+  const client = { hostId: "local", im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "app")
+  const sync = imDraftKey("local", "room", "sync")
+  const imReply = { bindingId: "room", bindingVersion: 2, threadId: "parent",
+    reply: { id: "assistant:1", role: "assistant" as const, ordinal: 0, text: "私下讨论的内容" } }
+  const workReference = { botId: "bot", workId: "work", title: "核对", threadId: "task",
+    parentThreadId: "parent", group: { id: "room", version: 2 } }
+  const { edit, restore } = useBotGroupDrafts.getState()
+  const current = () => useBotGroupDrafts.getState().drafts[local]
+  edit(local, { imReply })
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  restore(sync)
+  expect(current().imReply).toEqual(imReply)
+  expect(useBotGroupDrafts.getState().drafts[sync].imReply).toBeUndefined()
+  edit(local, { workReference, text: "查一下进度" })
+  await sendImGroupDraft(client, "bot", "room", "app", true)
+  expect(sendConversation).toHaveBeenCalledWith("bot", "room", expect.any(String), "查一下进度", "group",
+    undefined, workReference, imReply)
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  expect(current().imReply).toEqual(imReply)
+  await sendImGroupDraft(client, "bot", "room", "app")
+  expect(sendConversation.mock.calls[1]).toEqual(sendConversation.mock.calls[0])
+  expect(current().imReply).toBeUndefined()
+  expect(current().text).toBe("")
+})
+
+it("keeps unsent text and attachments with the quoted task, room, binding version and publication mode", async () => {
+  const local = imDraftKey("local", "room", "app")
+  const a = { botId: "bot", workId: "a", threadId: "ta", title: "同名任务", parentThreadId: "p",
+    group: { id: "room", version: 1 } }
+  const b = { ...a, workId: "b", threadId: "tb" }
+  const file = { filename: "A.csv", filePath: "/group/A.csv", mimeType: "text/csv",
+    size: 1, content: "a", truncated: false, botInputId: "input-00000000-0000-4000-8000-000000000001" }
+  const { edit, restore } = useBotGroupDrafts.getState()
+  const current = () => useBotGroupDrafts.getState().drafts[local]
+  edit(local, { text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  expect(current()).toMatchObject({ workReference: b, text: "", attachments: [] })
+  edit(local, { text: "B 的要求" })
+  useBotGroupDrafts.setState({ drafts: {} })
+  restore(local)
+  expect(current()).toMatchObject({ workReference: b, text: "B 的要求", attachments: [] })
+  const sync = imDraftKey("local", "room", "sync")
+  edit(sync, { workReference: a })
+  expect(useBotGroupDrafts.getState().drafts[sync]).toMatchObject({ text: "", attachments: [] })
+  edit(local, { workReference: { ...a, group: { id: "room", version: 2 } } })
+  expect(current()).toMatchObject({ text: "", attachments: [] })
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  const sendConversation = vi.fn().mockResolvedValue(undefined)
+  await sendImGroupDraft({ hostId: "local", im: { sendConversation } } as unknown as BotClient, "bot", "room", "app")
+  expect(sendConversation).toHaveBeenCalledWith("bot", "room", expect.any(String), "B 的要求", "app", undefined, b)
+  edit(local, { workReference: a })
+  expect(current()).toMatchObject({ workReference: a, text: "A 的附件", attachments: [file] })
+  edit(local, { workReference: b })
+  expect(current()).toMatchObject({ workReference: b, text: "", attachments: [] })
+})
+
+it("pins a quoted follow-up to the original group task across retries and clears it after success", async () => {
+  const sendConversation = vi.fn().mockRejectedValueOnce(new Error("lost")).mockResolvedValue(undefined)
+  const send = vi.fn()
+  const client = { hostId: "local", send, im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "sync")
+  const workReference = { botId: "bot", workId: "work", threadId: "work-thread", title: "核对",
+    parentThreadId: "main", group: { id: "room", version: 4 } }
+  useBotGroupDrafts.getState().edit(local, { text: "继续", workReference })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  useBotGroupDrafts.setState({ drafts: {} })
+  useBotGroupDrafts.getState().restore(local)
+  useBotGroupDrafts.getState().edit(local, { workReference: { ...workReference, workId: "another" } })
+  expect(useBotGroupDrafts.getState().drafts[local].workReference).toEqual(workReference)
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(sendConversation.mock.calls[0]).toEqual(["bot", "room", expect.any(String), "继续", "sync", undefined, workReference])
+  expect(sendConversation.mock.calls[1]).toEqual(sendConversation.mock.calls[0])
+  expect(useBotGroupDrafts.getState().drafts[local].workReference).toBeUndefined()
+  useBotGroupDrafts.getState().edit(local, { text: "另一条", workReference: { ...workReference, group: { id: "other", version: 1 } } })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(useBotGroupDrafts.getState().drafts[local].error).toBeTruthy()
+  expect(sendConversation).toHaveBeenCalledTimes(2)
+  expect(send).not.toHaveBeenCalled()
+})
+
+it("never publishes an older unconfirmed direct send on a sync retry", async () => {
+  const sendConversation = vi.fn()
+  const client = { hostId: "local", im: { sendConversation } } as unknown as BotClient
+  const local = imDraftKey("local", "room", "sync")
+  const workReference = { botId: "bot", workId: "work", threadId: "task", title: "检查",
+    parentThreadId: "main", group: { id: "room", version: 1 } }
+  useBotGroupDrafts.getState().edit(local, { text: "仅给任务", workReference })
+  const draft = useBotGroupDrafts.getState().drafts[local]
+  useBotGroupDrafts.setState({ drafts: { [local]: { ...draft,
+    request: { id: "legacy", text: draft.text, targets: "[]", revision: draft.revision, imIntent: "sync", workReference } } } })
+  await sendImGroupDraft(client, "bot", "room", "sync")
+  expect(sendConversation).not.toHaveBeenCalled()
+  expect(useBotGroupDrafts.getState().drafts[local].error).toContain("旧版")
+})
+
+describe("Zhaohu member mentions", () => {
+  const selected = {
+    bindingId: "room", bindingVersion: 3,
+    members: ["a", "b"].map(c => ({ memberRef: c.repeat(64), name: "李明", nickname: c, role: "member" as const }))
+  }
+  const references = selected.members.map(m => m.memberRef)
+  const draftKey = imDraftKey("local", "room", "sync")
+  const clientWith = (sendConversation: ReturnType<typeof vi.fn>) =>
+    ({ hostId: "local", im: { sendConversation, searchGroupMembers: vi.fn() } }) as unknown as BotClient
+
+  it("keeps same-name recipients across restart/retry without putting names or ids into the body", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("网络超时")).mockResolvedValue(undefined)
+    const client = clientWith(send)
+    useBotGroupDrafts.getState().edit(draftKey, { text: "请检查", imMembers: selected })
+    await sendImGroupDraft(client, "bot", "room", "sync", false, 3)
+    expect(JSON.parse(values.get("cmb-bot-group-draft-v1:" + draftKey)!)).toMatchObject({ version: 2 })
+    expect(send).toHaveBeenCalledWith("bot", "room", expect.any(String), "请检查", "sync", undefined, undefined, undefined, references, ["李明", "李明"], 3)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(draftKey)
+    expect(useBotGroupDrafts.getState().drafts[draftKey].imMembers).toEqual(selected)
+    await sendImGroupDraft(client, "bot", "room", "sync", false, 3)
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
+    expect(useBotGroupDrafts.getState().drafts[draftKey].imMembers).toBeUndefined()
+  })
+
+  it("does not silently downgrade a mention after switching group, version or client", async () => {
+    const send = vi.fn()
+    const client = clientWith(send)
+    for (const [id, version, intent] of [["room", 4, "sync"], ["other", 3, "sync"]] as const) {
+      const target = imDraftKey(client.hostId, id, intent)
+      useBotGroupDrafts.getState().edit(target, { text: "核对", imMembers: selected })
+      await sendImGroupDraft(client, "bot", id, intent, false, version)
+      expect(useBotGroupDrafts.getState().drafts[target].error).toBeTruthy()
+    }
+    const oldClient = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    useBotGroupDrafts.getState().edit(draftKey, { text: "核对", imMembers: selected })
+    await sendImGroupDraft(oldClient, "bot", "room", "sync", false, 3)
+    expect(useBotGroupDrafts.getState().drafts[draftKey].error).toContain("不支持")
+    expect(send).not.toHaveBeenCalled()
+    useBotGroupDrafts.getState().edit(draftKey, { imMembers: undefined })
+    await sendImGroupDraft(oldClient, "bot", "room", "sync", false, 3)
+    expect(send).toHaveBeenCalledWith("bot", "room", expect.any(String), "核对", "sync")
+  })
+
+  it.each([false, true])("freezes the chosen audience independently of selected members on retry (publish=%s)", async publish => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("重试")).mockResolvedValue(undefined)
+    const client = clientWith(send)
+    const target = imDraftKey(client.hostId, "room", "app")
+    useBotGroupDrafts.getState().edit(target, { text: "通知", imMembers: selected })
+    await sendImGroupDraft(client, "bot", "room", "app", publish, 3)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(target)
+    await sendImGroupDraft(client, "bot", "room", "app", !publish, 3)
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
+    expect(send.mock.calls[1]).toEqual(["bot", "room", expect.any(String), "通知", publish ? "group" : "app",
+      undefined, undefined, undefined, references, ["李明", "李明"], 3])
+    useBotGroupDrafts.getState().edit(target, { text: "新消息" })
+    await sendImGroupDraft(client, "bot", "room", "app", false, 3)
+    expect(send.mock.calls[2]).toEqual(["bot", "room", expect.any(String), "新消息", "app"])
   })
 })

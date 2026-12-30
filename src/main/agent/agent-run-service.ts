@@ -1,3 +1,4 @@
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
 import type { DecisionTurn } from "../decision/config"
 import type { BotSkillDispatch } from "./bot-skill-dispatch"
 import type { BrowserWindow } from "electron"
@@ -160,6 +161,10 @@ export interface AgentGoalControlResult {
  * that their lease or security policy belongs to the desktop.
  */
 export interface AgentRunExecutionContext {
+  /** Assigned by the Bot host, never accepted from an invoke payload. */
+  botTrace?: BotTraceAttribution
+  /** Work executing this turn. A result reported to the main Bot has only a trace reference. */
+  botRunWorkId?: string
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
   /** Captured from the invoking desktop frame, never from request data or a transport shim. */
@@ -271,13 +276,19 @@ export interface AgentRunExecutionContext {
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>
   /** Revalidate live ownership immediately before a provider request uses a prepared Bot image. */
   resumeBotChatImageMessageId?: string
+  recalledBotImageSource?: () => string | undefined
+  /** Turn-scoped image lookup. No bytes or additional messages enter the checkpoint. */
+  botImageViewer?: import("../bots/view-image").BotImageViewer
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
   persistedUserInputProjections?: import("../bots/provider-input-projection").ProviderInputProjection
+  projectHistoryOwner?: string
+  projectGroupHistory?: CreateAgentRuntimeOptions["projectGroupHistory"]
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
-  onModelRequestState?: (interrupt: (() => boolean) | undefined) => void
+  onModelRequestState?: (interrupt: (() => boolean) | undefined, checkpointId?: string) => void
+  restartWorkId?: string
   /** Trusted local Bot only. Resume its exact yielded model checkpoint without adding a message. */
   resumeCheckpointId?: string
   /** Trusted local Bot continuation. Keep newer completed conversation history instead of restoring its old branch. */
@@ -302,7 +313,14 @@ type AgentRunImplementation = (
 
 type ActiveAgentRunInspector = (threadId: string) => boolean
 
-type ActiveAgentRunCanceller = (threadId: string) => boolean
+type ActiveAgentRunCanceller = (threadId: string, expectedRunId?: string) => boolean
+
+type RunControls = { canSteer: boolean; backgroundShell: boolean; managedRunId?: string }
+let inspectControls: (threadId: string) => RunControls = () => ({ canSteer: false, backgroundShell: false })
+
+export function inspectAgentRunControls(threadId: string): RunControls {
+  return inspectControls(threadId)
+}
 
 type AgentGoalControlImplementation = (
   request: AgentGoalControlRequest,
@@ -349,7 +367,8 @@ export function registerAgentGoalControlImplementation(
   agentGoalControlImplementation = implementation
 }
 
-export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector): void {
+export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector, controls?: typeof inspectControls): void {
+  if (controls) inspectControls = controls
   activeAgentRunInspector = inspector
 }
 
@@ -372,8 +391,8 @@ export function registerActiveAgentRunCanceller(canceller: ActiveAgentRunCancell
  *
  * Returns whether a run was actually aborted.
  */
-export function cancelActiveAgentRun(threadId: string): boolean {
-  return activeAgentRunCanceller(threadId)
+export function cancelActiveAgentRun(threadId: string, expectedRunId?: string): boolean {
+  return activeAgentRunCanceller(threadId, expectedRunId)
 }
 
 export function createBrowserWindowAgentRunDelivery(window: BrowserWindow): AgentRunDelivery {

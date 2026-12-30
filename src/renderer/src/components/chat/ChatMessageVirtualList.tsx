@@ -1,5 +1,6 @@
 import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { ChatPresentationContext } from "./chat-presentation-context"
+import { ChatPresentationContext, ChatUserHeadingContext } from "./chat-presentation-context"
+import { ContextCompactionMarker } from "./ContextCompactionCard"
 import { botMessageDate } from "@/lib/bot-message-date"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
 import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
@@ -63,7 +64,6 @@ export interface ChatToolResultInfo {
   is_error?: boolean
 }
 
-export const CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD = 100
 const DETACHED_HOOK_LOG_WINDOW_SIZE = 80
 const emptyCompactSourceMessages: readonly Message[] = []
 
@@ -189,6 +189,7 @@ export interface ChatMessageVirtualListProps {
   messageAttempts?: MessageAttempts
   searchReveal?: ChatSearchReveal | null
   messages: Message[]
+  compactionAnchors?: readonly string[]
   assistantReplayContent?: ReadonlyMap<string, Message["content"]>
   visibleMessageIndexes: readonly number[]
   lastUserMessageIndex: number
@@ -334,6 +335,7 @@ function ChatMessageRowImpl({
   searchLocation
 }: ChatMessageRowProps): React.JSX.Element {
   const presentation = useContext(ChatPresentationContext)
+  const userHeading = useContext(ChatUserHeadingContext)
   const dateSeparator = presentation === "bot" ? botMessageDate(message, previousMessage) : null
   const navigatorRef = useMemo(
     () => setMessageRef(message.id, message.role),
@@ -491,6 +493,8 @@ function ChatMessageRowImpl({
           active={botMessageHasEntranceBody(message)}
           onEntered={onEntered}
         >
+          {message.role === "user" && userHeading?.(message.id,
+            !dateSeparator && previousMessage?.role === "user" ? previousMessage.id : undefined)}
           {bubble}
         </BotMessageEntrance>
       ) : (
@@ -579,6 +583,7 @@ function areChatMessageRowPropsEqual(
     (previous.message === next.message ||
       getAssistantStartTime(previous.message) === getAssistantStartTime(next.message)) &&
     (previous.previousMessage?.role ?? null) === (next.previousMessage?.role ?? null) &&
+    (next.message.role !== "user" || previous.previousMessage?.id === next.previousMessage?.id) &&
     previous.isLastMessage === next.isLastMessage &&
     previous.hasUserAfterHead === next.hasUserAfterHead &&
     previous.showAssistantMeta === next.showAssistantMeta &&
@@ -671,6 +676,7 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
   canAnimateMessages = true,
   messageAttempts,
   messages,
+  compactionAnchors,
   assistantReplayContent,
   visibleMessageIndexes,
   compactProjection,
@@ -736,6 +742,9 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
 }: ChatMessageVirtualListProps): React.JSX.Element | null {
   const presentation = useContext(ChatPresentationContext)
   const renderedIndexes = compactProjection?.visibleMessageIndexes ?? visibleMessageIndexes
+  const compactionRows = useMemo(() => new Set(compactionAnchors?.map(id =>
+    compactProjection?.ownerByMessageId.get(id) ?? id
+  )), [compactProjection, compactionAnchors])
   const compactActive = Boolean(compactProjection)
   const reading = useMemo(
     () => compactActive ? compactReading ?? new CompactToolReadingStore() : undefined,
@@ -1174,11 +1183,13 @@ export const ChatMessageVirtualList = React.memo(function ChatMessageVirtualList
               onOpen={onOpenWorkflowDetails}
             />
           ))}
+          {(compactionRows.has(messageIndex) || compactionRows.has(message.id)) && <ContextCompactionMarker />}
         </>
       )
     },
     [
       businessIndexById, compactProjection, compactViews, compactSearchGroup, compactSearchCall, compactGroupChoices,
+      compactionRows,
       renderedIndexes,
       onCompactDisclosure, onDismissCompactSearchGroup, onToggleToolHistory, reading,
       turnFileMode,

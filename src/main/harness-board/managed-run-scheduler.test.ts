@@ -44,7 +44,7 @@ afterEach(() => {
 describe("managed run reservations", () => {
   it("persists model changes across restart and launches with the latest selection", async () => {
     const scheduler = make()
-    const row = scheduler.create({ ...input, modelSelection: "ultra" }, now)
+    const row = scheduler.create({ ...input, modelSelection: "ultra" }, now, "bot-operation")
     expect(make().get("project", "feature")?.modelSelection).toBe("ultra")
     scheduler.reschedule({ ...row, modelSelection: "default" }, now)
     expect(make().get("project", "feature")?.modelSelection).toBe("default")
@@ -56,7 +56,7 @@ describe("managed run reservations", () => {
     restarted.initialize(callbacks, now)
     await restarted.tick(due)
     expect(callbacks.start).toHaveBeenCalledWith(
-      expect.objectContaining({ modelSelection: "ultra", existingThreadId: "origin" })
+      expect.objectContaining({ modelSelection: "ultra", existingThreadId: "origin", botOperationId: "bot-operation" })
     )
     await vi.waitFor(() => expect(restarted.get("project", "feature")).toBeNull())
   })
@@ -179,12 +179,14 @@ describe("managed run reservations", () => {
 
   it("marks overdue reservations missed on restart and allows changing their time", async () => {
     const original = make()
-    const row = original.create(input, now)
+    const row = original.create(input, now, "bot-op")
     const restarted = make()
+    expect(restarted.botOperationIds()).toEqual(["bot-op"])
     const callbacks = runtime()
     restarted.initialize(callbacks, due)
     expect(restarted.get("project", "feature")?.status).toBe("missed")
     expect(restarted.listActive()).toEqual([])
+    expect(restarted.botOperationIds()).toEqual(["bot-op"])
     await restarted.tick(due)
     expect(callbacks.start).not.toHaveBeenCalled()
     restarted.reschedule({ ...row, scheduledAt: "2026-10-28 23:00:00" }, due)

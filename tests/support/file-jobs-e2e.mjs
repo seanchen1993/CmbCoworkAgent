@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import sharp from "sharp"
+import { openBotChats } from "./open-bot-chats.cjs"
 import { visualDocx, visualPdf, visualPptx } from "./document-attachment-fixtures.mjs"
 
 function callsFor(requests, question, model) {
@@ -84,10 +85,10 @@ async function verifyBitmapPaste(app, page, editor, png) {
       Object.defineProperty(event, "clipboardData", { value: transfer })
       window.bTrustedBitmap = event.isTrusted
     }, { capture: true, once: true }))
-    await app.evaluate(({ BrowserWindow }) => {
-      const win = BrowserWindow.getAllWindows().find(window => !window.isDestroyed() && window.isVisible())
-      win.webContents.paste()
-    })
+    // Target this exact renderer even if the test window is running offscreen.
+    const win = await app.browserWindow(page)
+    try { await win.evaluate(window => window.webContents.paste()) }
+    finally { await win.dispose() }
   }
   try {
     assert.equal(await page.evaluate(() => window.api.file.clipboardImage()), null)
@@ -603,8 +604,8 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
     return a.threadId
   }, { baseUrl, groupTitle, privateTitle })
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Bots", { exact: true }).first().click()
-  await page.getByRole("button", { name: privateTitle, exact: true }).click()
+  const chats = await openBotChats(page)
+  await chats.getByRole("button", { name: privateTitle, exact: true }).click()
   const privateChat = page.locator(`[data-chat-surface="bot"][data-chat-thread-id="${privateThread}"]`)
   const privateEditor = privateChat.locator('[role="textbox"][contenteditable="true"]')
   const privateQuestion = "B private pasted content"
@@ -759,8 +760,8 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
       path: join(process.env.ATTACHMENT_SCREENSHOTS, "bot-stopped.png")
     })
     await page.reload({ waitUntil: "domcontentloaded" })
-    await page.getByText("Bots", { exact: true }).first().click()
-    await page.getByRole("button", { name: privateTitle, exact: true }).click()
+    const chats = await openBotChats(page)
+    await chats.getByRole("button", { name: privateTitle, exact: true }).click()
     await checkStopped()
     const next = "AFTER_BOT_STOP"
     await privateEditor.fill(next)

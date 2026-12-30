@@ -45,7 +45,7 @@ export class ImHumanGateAdapter {
 
   private routeValid(gateId: string) {
     const route = this.botRoutes.get(gateId)
-    return !route || botInteractionRoutes.get(route.threadId) === route
+    return !route || route.isCurrent()
   }
 
   /** See ImWithheldTextNotices: the notices whose cards went out instead. */
@@ -61,7 +61,7 @@ export class ImHumanGateAdapter {
   }
 
   async publish(gate: HarnessHumanGateSnapshot): Promise<void> {
-    const bot = botInteractionRoutes.get(gate.sourceThreadId)
+    const bot = botInteractionRoutes.forQuestion(gate.sourceThreadId)
     const feature = bot?.featureGate
     if (
       botInteractionRoutes.has(gate.sourceThreadId) &&
@@ -183,6 +183,7 @@ export class ImHumanGateAdapter {
     decision: "approve" | "reject"
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }): Promise<string> {
     const resolved = this.codes.resolve(input)
     if ("message" in resolved) return resolved.message
@@ -191,7 +192,8 @@ export class ImHumanGateAdapter {
       notificationId: entry.notificationId,
       decision: input.decision,
       principalId: input.principalId,
-      conversationKey: input.conversationKey
+      conversationKey: input.conversationKey,
+      isCurrent: input.isCurrent
     })
     this.codes.settle(code, applied)
     if (!applied) return message
@@ -214,14 +216,15 @@ export class ImHumanGateAdapter {
     decision: "approve" | "reject"
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }) {
     const route = this.botRoutes.get(input.notificationId)
-    const isCurrent =
-      route &&
-      (() =>
-        botInteractionRoutes.get(route.threadId) === route &&
-        route.principalId === input.principalId &&
-        route.conversationKey === input.conversationKey)
+    const isCurrent = route
+      ? () => route.isCurrent() &&
+          route.principalId === input.principalId &&
+          route.conversationKey === input.conversationKey &&
+          input.isCurrent?.() !== false
+      : input.isCurrent
     if (isCurrent && !isCurrent())
       return { applied: false, message: "原招乎绑定或项目执行已失效，请在 App 中查看。" }
     return decideNotification(

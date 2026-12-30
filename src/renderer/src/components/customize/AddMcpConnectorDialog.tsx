@@ -23,6 +23,7 @@ export function AddMcpConnectorDialog(props: {
   open: boolean
   onOpenChange: (open: boolean) => void
   onSuccess: (preferredConnectorName?: string) => void
+  title?: string
   editConnector?: McpConnectorConfig | null
 }): React.JSX.Element {
   const { open, onOpenChange, onSuccess, editConnector } = props
@@ -414,7 +415,7 @@ export function AddMcpConnectorDialog(props: {
         }`}
       >
         <DialogHeader>
-          <DialogTitle>{editConnector ? "编辑 MCP 连接器" : "添加 MCP 连接器"}</DialogTitle>
+          <DialogTitle>{props.title ?? (editConnector ? "编辑 MCP 连接器" : "添加 MCP 连接器")}</DialogTitle>
           <DialogDescription>连接到外部 MCP 服务器，为 Agent 提供额外工具。</DialogDescription>
         </DialogHeader>
 

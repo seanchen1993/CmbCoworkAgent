@@ -1,3 +1,11 @@
+import { ProjectDetailTabs } from "./ProjectDetailTabs"
+import { ProjectIndicators, type ProjectReviewState } from "./ProjectIndicators"
+import { ProjectBotBindingSection } from "../task-board/ProjectBotBindingSection"
+import { CreatedProjectImDialogs, EMPTY_PROJECT_IM_OPTIONS, prepareCreatedProjectIm,
+  type ProjectImBindingFlow } from "../task-board/ProjectImBindingDialogs"
+import type { HarnessBoardReturn } from "../bots/view-store"
+import type { OpenWorkThread } from "../task-board/board-actions"
+import { botErrorMessage } from "@/lib/bot-error-message"
 import { resolveRequirementDevelopmentHandoff } from "@/lib/requirement-development"
 import { type EnterpriseProjectCodeVerification, EnterpriseProjectSearchInput, useEnterpriseProjectCodeVerification, harnessProjectCreateInputClassName, harnessProjectPopoverContentClassName, cleanIpcError, ENTERPRISE_PROJECT_SEARCH_DEBOUNCE_MS } from "./EnterpriseProjectSearchInput"
 import {
@@ -39,7 +47,6 @@ import * as PopoverPrimitive from "@radix-ui/react-popover"
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowRight,
   Archive,
   Check,
   ChevronDown,
@@ -77,8 +84,6 @@ import {
   Workflow,
   X,
   Zap,
-  CircleCheckBig,
-  TriangleAlert,
   Bot,
   ExternalLink
 } from "lucide-react"
@@ -120,8 +125,6 @@ import { ManagedRunIcon } from "@/components/ui/managed-run-icon"
 import { ManagedRunHistory } from "@/components/harness-board/ManagedRunHistory"
 import { ManagedRunScheduleBadge } from "./ManagedRunScheduleBadge"
 import { useManagedRunSchedule, useManagedRunScheduleIndex } from "@/lib/use-managed-run-schedule"
-import { FeatureBotLinkButton, linkFeatureToBot } from "./FeatureBotLinkButton"
-import type { BotFeatureTarget } from "../../../../shared/bots/feature"
 import { ManagedRunStartDialog } from "./ManagedRunStartDialog"
 import { buildManagedRunSessionOptions } from "@/lib/managed-run-session-options"
 import {
@@ -195,8 +198,6 @@ import type {
   HarnessProjectListItem,
   HarnessBoardCatalogPageResult,
   HarnessProjectMetadataUpdateInput,
-  HarnessProjectReviewItem,
-  HarnessProjectReviewResult,
   HarnessFeatureSummary,
   HarnessNodeStatus,
   HarnessRunDetailViewModel,
@@ -444,49 +445,6 @@ interface HarnessBoardStats {
   incompatibleProjects: number
 }
 
-type HarnessProjectPhaseTone = "done" | "upcoming"
-
-interface HarnessProjectPhaseStep {
-  id: string
-  order: number
-  title: string
-  statusLabel: string
-  tone: HarnessProjectPhaseTone
-}
-
-const ENTERPRISE_PROJECT_PHASE_SEQUENCE = [
-  "计划中",
-  "开发中",
-  "ST中",
-  "ST完成",
-  "UAT业务审核",
-  "上线中",
-  "上线完成",
-  "结项中",
-  "结项完成"
-] as const
-
-function buildEnterpriseProjectPhaseSteps(currentPhaseStatus: string): HarnessProjectPhaseStep[] {
-  const normalizedPhaseStatus = currentPhaseStatus.trim()
-  const currentIndex = ENTERPRISE_PROJECT_PHASE_SEQUENCE.findIndex(
-    (phaseStatus) => phaseStatus === normalizedPhaseStatus
-  )
-
-  return ENTERPRISE_PROJECT_PHASE_SEQUENCE.filter(
-    (phaseStatus) => phaseStatus !== "上线中" && phaseStatus !== "结项中"
-  ).map((phaseStatus, index) => {
-    const completed = currentIndex !== -1 && index <= currentIndex
-
-    return {
-      id: `enterprise-phase-${index + 1}`,
-      order: index + 1,
-      title: phaseStatus,
-      statusLabel: completed ? "已完成" : "未完成",
-      tone: completed ? "done" : "upcoming"
-    }
-  })
-}
-
 interface SelectedFeature {
   projectId: string
   slug: string
@@ -553,12 +511,6 @@ interface ProjectThreadGroupDeleteTarget {
 type EnterpriseProjectDetailCacheEntry =
   | { kind: "hit"; project: HarnessEnterpriseProjectDetailItem }
   | { kind: "miss" }
-
-type ProjectReviewState =
-  | { kind: "idle" }
-  | { kind: "loading"; projectCode: string }
-  | { kind: "loaded"; projectCode: string; result: HarnessProjectReviewResult }
-  | { kind: "error"; projectCode: string; message: string }
 
 type GitChangedFileStatus = "added" | "modified" | "deleted" | "renamed" | "copied" | "untracked"
 
@@ -1116,7 +1068,7 @@ function HarnessBreadcrumb({
               {project.name}
             </button>
           ) : (
-            <span className="min-w-0 truncate rounded-sm px-1 py-0.5 text-foreground">
+            <span title={project.name} className="min-w-0 truncate rounded-sm px-1 py-0.5 text-foreground">
               {project.name}
             </span>
           )}
@@ -1688,125 +1640,6 @@ function HarnessBoardOverview({
             tone="warning"
           />
         </div>
-      </div>
-    </section>
-  )
-}
-
-function HarnessProjectPhaseFlow({
-  steps
-}: {
-  steps: HarnessProjectPhaseStep[]
-}): React.JSX.Element {
-  return (
-    <section className="w-full shrink-0 rounded-2xl border border-border/80 bg-background-elevated/80 p-3 shadow-sx">
-      <div className="mb-2 flex">
-        <span className="text-sm">项目流程</span>
-        <span className="ml-2 shrink-0 rounded border border-status-info/25 bg-status-info/10 px-1.5 py-0.5 text-[10px] text-status-info">
-          来自精益之星
-        </span>
-      </div>
-      <div className="overflow-x-auto pb-1">
-        <div className="grid w-full grid-cols-[repeat(auto-fit,minmax(120px,1fr))] gap-6">
-          {steps.map((step, index) => {
-            const isDone = step.tone === "done"
-            const isLast = index === steps.length - 1
-
-            return (
-              <div key={step.id} className="relative min-w-0">
-                {!isLast && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute left-[calc(100%-0px)] top-1/2 z-20 hidden -translate-y-1/2 min-[1198px]:flex"
-                  >
-                    <div
-                      className={cn(
-                        "flex h-7 w-6 items-center justify-center",
-                        isDone && "text-status-nominal",
-                        step.tone === "upcoming" && "text-muted-foreground"
-                      )}
-                    >
-                      <ArrowRight className="size-4" strokeWidth={2.6} />
-                    </div>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  className={cn(
-                    "relative z-10 flex w-full min-w-0 items-center gap-4 rounded-xl border px-2 py-2 text-left transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    isDone
-                      ? "border-status-nominal/20 bg-status-nominal/[0.04]"
-                      : "border-border/100 bg-background/100 hover:border-status-info/20 hover:bg-background"
-                  )}
-                  title={`${step.title} ${step.statusLabel}`}
-                >
-                  <div
-                    className={cn(
-                      "flex size-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold transition-all duration-200",
-                      isDone && "bg-status-nominal text-white",
-                      step.tone === "upcoming" && "bg-background-interactive text-muted-foreground"
-                    )}
-                  >
-                    {isDone ? <Check className="size-3.5" /> : step.order}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div
-                      className={cn(
-                        "truncate text-[11px] font-semibold tracking-tight",
-                        isDone && "text-status-nominal",
-                        step.tone === "upcoming" && "text-foreground"
-                      )}
-                    >
-                      {step.title}
-                    </div>
-                    <div
-                      className={cn(
-                        "mt-0.5 text-[10px]",
-                        isDone && "text-status-nominal/80",
-                        step.tone === "upcoming" && "text-muted-foreground"
-                      )}
-                    >
-                      {step.statusLabel}
-                    </div>
-                  </div>
-                </button>
-              </div>
-            )
-          })}
-        </div>
-      </div>
-    </section>
-  )
-}
-
-function HarnessProjectStageStatusPanel({
-  projectCode,
-  reviewState,
-  onOpenLeanTokenSettings
-}: {
-  projectCode: string
-  reviewState: ProjectReviewState
-  onOpenLeanTokenSettings: () => void
-}): React.JSX.Element {
-  return (
-    <section
-      className={
-        "flex h-full min-h-0 flex-col overflow-hidden p-3 bg-background-elevated/80 shadow-sm ml-2 rounded-xl"
-      }
-    >
-      <div className="flex items-center justify-between gap-3 px-1 py-1">
-        <div className="min-w-0">
-          <div className="text-sm font-semibold">项目度量信息</div>
-        </div>
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto px-1 pr-1">
-        <ProjectReviewSummary
-          projectCode={projectCode}
-          reviewState={reviewState}
-          onOpenLeanTokenSettings={onOpenLeanTokenSettings}
-        />
       </div>
     </section>
   )
@@ -2635,6 +2468,10 @@ function ProjectFormDialog({
   workspaceValidating,
   workspaceError,
   form,
+  defaultBotId,
+  onBotChange,
+  imOptions,
+  onImOptionsChange,
   registry,
   knowledgeBases,
   installingPluginNames,
@@ -2653,6 +2490,10 @@ function ProjectFormDialog({
   workspaceValidating: boolean
   workspaceError: string | null
   form: ProjectCreateForm
+  defaultBotId: string
+  imOptions: typeof EMPTY_PROJECT_IM_OPTIONS
+  onImOptionsChange(options: typeof EMPTY_PROJECT_IM_OPTIONS): void
+  onBotChange: (botId: string) => void
   registry: ProjectModeAdapterItem[]
   knowledgeBases: KnowledgeBaseListResult | null
   installingPluginNames: Set<string>
@@ -2851,6 +2692,11 @@ function ProjectFormDialog({
               />
             </section>
 
+            {open && <ProjectBotBindingSection client={window.api.bots} mode="create"
+              defaultBotId={defaultBotId} onChange={onBotChange} disabled={creating}
+              imOptions={imOptions} onImOptionsChange={onImOptionsChange}
+              portalContainer={dialogPortalContainer} variant="harness-card" />}
+
             {error && (
               <div className="rounded-md border border-status-critical/30 bg-status-critical/10 px-3 py-2 text-sm text-status-critical">
                 {error}
@@ -2899,7 +2745,7 @@ function ProjectEditDialog({
   error,
   verification,
   onOpenChange,
-  onChange,
+  onChange: onFormChange,
   onInstallPlugin,
   onOpenSystemConstraints,
   onSubmit
@@ -2916,9 +2762,16 @@ function ProjectEditDialog({
   onChange: (form: HarnessProjectMetadataUpdateInput) => void
   onInstallPlugin: (adapter: HarnessAdapterRegistryItem) => void | Promise<void>
   onOpenSystemConstraints: () => void
-  onSubmit: () => void
+  onSubmit: (botId: string, onlyBindingBot: boolean) => void
 }): React.JSX.Element {
   const [dialogPortalContainer, setDialogPortalContainer] = useState<HTMLDivElement | null>(null)
+  const [botId, setBotId] = useState("")
+  const [metadataEdited, setMetadataEdited] = useState(false)
+  const onlyBindingBot = !!botId && !metadataEdited
+  const onChange = (next: HarnessProjectMetadataUpdateInput) => {
+    setMetadataEdited(true)
+    onFormChange(next)
+  }
   const projectCodeError = getHarnessNameError("项目编号", form.projectCode)
   const projectNameLengthError = getTextLengthError("项目名称", form.name, PROJECT_NAME_MAX_CHARS)
   const projectCodeLengthError = getTextLengthError(
@@ -3084,6 +2937,10 @@ function ProjectEditDialog({
               />
             </section>
 
+            {project && <ProjectBotBindingSection client={window.api.bots}
+              mode="edit" projectId={project.projectId} defaultBotId={botId} onChange={setBotId} disabled={saving}
+              portalContainer={dialogPortalContainer} variant="harness-card" />}
+
             {error && (
               <div className="rounded-md border border-status-critical/30 bg-status-critical/10 px-3 py-2 text-sm text-status-critical">
                 {error}
@@ -3096,14 +2953,13 @@ function ProjectEditDialog({
             取消
           </Button>
           <Button
-            onClick={onSubmit}
-            disabled={
-              saving ||
+            onClick={() => onSubmit(botId, onlyBindingBot)}
+            disabled={saving || (!onlyBindingBot && (
               verification.pending ||
               metadataRequiredMissing(form) ||
               metadataNameInvalid(form) ||
               metadataLengthInvalid(form)
-            }
+            ))}
             className="gap-2"
           >
             {saving ? <Loader2 className="size-4 animate-spin" /> : <Pencil className="size-4" />}
@@ -3400,14 +3256,13 @@ function FeatureCreateDialog({
   onWorkflowNodeToggle: (nodeId: string, checked: boolean) => void
   onDeployUnitToggle: (deployUnitIdMapping: string, checked: boolean) => void
   onOpenDeployUnitSettings: () => void
-  onSubmit: (target: BotFeatureTarget | null) => void
+  onSubmit: () => void
 }): React.JSX.Element {
   const [pathPickerId, setPathPickerId] = useState<string | null>(null)
   const [deployUnitSearch, setDeployUnitSearch] = useState("")
   const [dialogContentElement, setDialogContentElement] = useState<HTMLDivElement | null>(null)
   const workspaceInputRef = useRef<HTMLInputElement>(null)
   const dialogTitleRef = useRef<HTMLHeadingElement>(null)
-  const [botTarget, setBotTarget] = useState<BotFeatureTarget | null>(null)
   const [isFeatureNameComposing, setIsFeatureNameComposing] = useState(false)
   const editing = mode === "edit"
   const showLeanTokenHint = !editing && !leanTokenLoading && !leanToken.trim()
@@ -3782,7 +3637,7 @@ function FeatureCreateDialog({
           onSubmit={(event) => {
             event.preventDefault()
             if (!workspacePath.trim()) return
-            onSubmit(editing ? null : botTarget)
+            onSubmit()
           }}
         >
           <div className="grid gap-1.5 text-xs font-medium text-muted-foreground">
@@ -3918,16 +3773,6 @@ function FeatureCreateDialog({
             </div>
           )}
           <DialogFooter>
-            {!editing && (
-              <div className="min-w-0 sm:mr-auto sm:max-w-[55%]">
-                <FeatureBotLinkButton
-                  mode="create"
-                  target={botTarget}
-                  onSelect={setBotTarget}
-                  disabled={creating}
-                />
-              </div>
-            )}
             <Button
               type="button"
               variant="ghost"
@@ -4468,13 +4313,13 @@ function FeatureCard({
   return (
     <button
       type="button"
-      className="flex h-[112px] w-full cursor-pointer flex-col gap-2 rounded-md border border-border bg-background px-3 py-3 text-left transition-all hover:border-primary/50 hover:shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      className="flex min-h-[112px] w-full cursor-pointer flex-col gap-2 rounded-md border border-border bg-background px-3 py-3 text-left transition-all hover:border-primary/50 hover:shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
       onClick={onOpen}
     >
-      <div className="flex min-w-0 items-start justify-between gap-3">
+      <div className="flex min-w-0 flex-1 items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="truncate text-sm font-semibold">{run.title}</div>
-          <div className="mt-1 truncate text-[11px] text-muted-foreground">{run.slug}</div>
+          <div className="line-clamp-2 text-sm font-semibold" title={run.title}>{run.title}</div>
+          {run.title !== run.slug && <div className="truncate text-[11px] text-muted-foreground">{run.slug}</div>}
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
           {pendingDecision ? (
@@ -5576,142 +5421,6 @@ function FeatureWorkspaceChangesPanel({
   )
 }
 
-const PROJECT_REVIEW_HEADERS: Array<[keyof HarnessProjectReviewItem, string]> = [
-  ["title", "标题"],
-  ["type", "类型"],
-  ["start_time", "开始时间"],
-  ["end_time", "结束时间"],
-  ["creator", "发起人"],
-  ["members", "参与成员"]
-]
-
-function buildLeanstarProjectReviewUrl(projectCode: string): string {
-  return (import.meta.env.VITE_LEANSTAR_PROJECT_REVIEW_URL_TEMPLATE?.trim() || "").replace(
-    "{projectCode}",
-    encodeURIComponent(projectCode)
-  )
-}
-
-function ProjectReviewCard({ review }: { review: HarnessProjectReviewItem }): React.JSX.Element {
-  return (
-    <article className="min-w-0 rounded-lg border border-border/70 bg-muted/[0.18] px-3 py-2.5">
-      <div className="border-b border-border/70 pb-2">
-        <div className="flex items-center gap-2 justify-between">
-          <div className="line-clamp-2 text-sm font-semibold leading-5 text-foreground flex-1">
-            {review.title || "-"}
-          </div>
-          <CircleCheckBig className="size-4 shrink-0 text-green-500" />
-        </div>
-      </div>
-      <dl className="grid gap-1.5 pt-2 text-xs leading-5">
-        {PROJECT_REVIEW_HEADERS.filter(([key]) => key !== "title").map(([key, label]) => (
-          <div key={key} className="grid min-w-0 grid-cols-[64px_minmax(0,1fr)] gap-2">
-            <dt className="text-muted-foreground">{label}</dt>
-            <dd className="min-w-0 whitespace-normal break-words font-medium text-foreground [overflow-wrap:anywhere]">
-              {review[key] || "-"}
-            </dd>
-          </div>
-        ))}
-      </dl>
-    </article>
-  )
-}
-
-function ProjectReviewSummary({
-  projectCode,
-  reviewState,
-  onOpenLeanTokenSettings
-}: {
-  projectCode: string
-  reviewState: ProjectReviewState
-  onOpenLeanTokenSettings: () => void
-}): React.JSX.Element {
-  const normalizedProjectCode = normalizeEnterpriseProjectCode(projectCode)
-  const openReviewPage = useCallback((): void => {
-    void window.electron
-      .openExternal(buildLeanstarProjectReviewUrl(normalizedProjectCode))
-      .catch((error) => {
-        toast.error(cleanIpcError(error))
-      })
-  }, [normalizedProjectCode])
-
-  const isCurrentProject =
-    reviewState.kind === "loaded" || reviewState.kind === "loading" || reviewState.kind === "error"
-      ? reviewState.projectCode === normalizedProjectCode
-      : false
-  const result = reviewState.kind === "loaded" && isCurrentProject ? reviewState.result : null
-  const reviews = result?.reviews ?? []
-  const hasReviewResult = Boolean(result?.tokenConfigured)
-  const metricBoxClassName = "rounded-lg border border-border/70 bg-muted/[0.18] px-3 py-2.5"
-
-  return (
-    <div className="space-y-3 text-xs mt-2">
-      {hasReviewResult && (
-        <div className="flex items-center">
-          {reviews.length > 0 ? (
-            <div className="flex items-start gap-1.5 text-status-nominal">
-              <CheckCircle2 className="size-3.5 text-status-nominal" aria-label="存在评审记录" />
-              <span>已有项目评审流程，请确认详设文档已存在。</span>
-            </div>
-          ) : (
-            <div className="flex items-start gap-1.5 text-destructive">
-              <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
-              <span>在进入 ST 流程之前发起评审并上传文档以避免 NC</span>
-            </div>
-          )}
-        </div>
-      )}
-      <section className="">
-        <div className="mt-1">
-          {!normalizedProjectCode ? (
-            <div className={cn(metricBoxClassName, "leading-5 text-muted-foreground")}>-</div>
-          ) : !isCurrentProject || reviewState.kind === "loading" ? (
-            <div
-              className={cn(metricBoxClassName, "flex items-center gap-1.5 text-muted-foreground")}
-            >
-              <Loader2 className="size-3 animate-spin" />
-              查询中
-            </div>
-          ) : reviewState.kind === "error" ? (
-            <div className={cn(metricBoxClassName, "leading-5 text-status-warning")}>
-              {reviewState.message}
-            </div>
-          ) : result && !result.tokenConfigured ? (
-            <button
-              type="button"
-              className={cn(
-                metricBoxClassName,
-                "w-full text-left font-medium text-status-warning underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              )}
-              onClick={onOpenLeanTokenSettings}
-            >
-              请配置精益平台 token
-            </button>
-          ) : reviews.length === 0 ? (
-            <button
-              type="button"
-              className={cn(
-                metricBoxClassName,
-                "w-full text-left font-medium text-primary/85 underline-offset-4 hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              )}
-              onClick={openReviewPage}
-            >
-              发起项目评审流程
-            </button>
-          ) : (
-            <div className="space-y-2">
-              {reviews.map((review, index) => (
-                <ProjectReviewCard key={`${review.title}:${index}`} review={review} />
-              ))}
-            </div>
-          )}
-        </div>
-      </section>
-    </div>
-  )
-}
-
-
 function ProjectDetailPage({
   project,
   detail,
@@ -5734,7 +5443,9 @@ function ProjectDetailPage({
   onEditProject,
   onUpdatePlugin,
   onOpenLeanTokenSettings,
-  onOpenFeature
+  onOpenFeature,
+  initialBoard,
+  onOpenBoardWork
 }: {
   project: HarnessProjectListItem
   detail?: HarnessProjectDetailViewModel
@@ -5761,14 +5472,12 @@ function ProjectDetailPage({
   onUpdatePlugin: (project: HarnessProjectListItem, updateInfo: MarketPluginUpdateInfo) => void
   onOpenLeanTokenSettings: () => void
   onOpenFeature: (projectId: string, slug: string) => void
+  initialBoard?: HarnessBoardReturn
+  onOpenBoardWork: (work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn, destination: Parameters<OpenWorkThread>[1]) => void
 }): React.JSX.Element {
   const managedScheduleIndex = useManagedRunScheduleIndex(managedScheduleRefreshRevision)
   const runs = detail?.runs ?? []
-  const activeCount = runs.filter((run) => run.overallStatus.uiKind === "active").length
   const archived = project.lifecycle.status === "archived"
-  const phaseSteps = buildEnterpriseProjectPhaseSteps(
-    enterpriseProjectDetail?.kind === "hit" ? enterpriseProjectDetail.project.phaseStatus : ""
-  )
   const pluginCompatibilityMessage = boardCompatibilityMessage(project.boardCompatibility)
   const projectStatus = detail?.projectState
   const projectRootPath = resolveProjectRootPath(project)
@@ -5784,14 +5493,34 @@ function ProjectDetailPage({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-gradient-to-br from-background via-background to-muted/70">
-      <div className={cn(harnessPageHeaderClassName, "mb-0")}>
+      <div className={harnessPageHeaderClassName}>
         <div className={harnessPageHeaderContentClassName}>
-          <div className="min-w-0 space-y-2">
+          <div className="flex min-w-0 items-center gap-2">
             <HarnessBreadcrumb
               project={project}
               onBack={onBackToList}
               onProjectList={onBackToList}
             />
+            {pluginUpdateInfo ? (
+              <ProjectPluginUpdateButton
+                pluginUpdateInfo={pluginUpdateInfo}
+                updatingPlugin={updatingPlugin}
+                onClick={() => onUpdatePlugin(project, pluginUpdateInfo)}
+              />
+            ) : projectStatus ? (
+              isAdapterLoadedStatus(projectStatus) ? (
+                <AdapterLoadedTag status={projectStatus} />
+              ) : (
+                <StatusPill
+                  status={projectStatus}
+                  tooltip={detail?.error ?? pluginCompatibilityMessage}
+                />
+              )
+            ) : (
+              <span className="shrink-0 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground">
+                {loading ? "同步中" : "暂无状态"}
+              </span>
+            )}
           </div>
           <div className={harnessPageHeaderActionsClassName}>
             {detail?.systemConstraintUpdate && (
@@ -5884,181 +5613,97 @@ function ProjectDetailPage({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-hidden">
-        <main className="flex h-full min-h-0 w-full flex-col gap-4 p-2">
-          {pluginCompatibilityMessage && (
-            <div className="flex items-start gap-2 rounded-xl border border-status-warning/30 bg-status-warning/10 px-4 py-3 text-sm text-status-warning shadow-sm">
-              <ShieldAlert className="mt-0.5 size-4 shrink-0" />
-              <div>{pluginCompatibilityMessage}</div>
+      <main className="flex min-h-0 flex-1 flex-col gap-2 p-2">
+        <ProjectIndicators
+          key={project.projectId}
+          phase={enterpriseProjectDetail?.kind === "hit" ? enterpriseProjectDetail.project.phaseStatus.trim() : ""}
+          projectCode={normalizeEnterpriseProjectCode(project.projectCode)}
+          reviewState={projectReviewState}
+          onSettings={onOpenLeanTokenSettings}
+          onOpenWorkspace={openProjectWorkspaceInFileManager}
+        />
+        {pluginCompatibilityMessage && (
+          <div className="flex items-start gap-2 rounded-xl border border-status-warning/30 bg-status-warning/10 px-4 py-3 text-sm text-status-warning shadow-sm">
+            <ShieldAlert className="mt-0.5 size-4 shrink-0" />
+            <div>{pluginCompatibilityMessage}</div>
+          </div>
+        )}
+        <ProjectDetailTabs key={project.projectId} client={window.api.bots}
+          projectId={project.projectId} projectName={project.name} featureCount={runs.length} initialBoard={initialBoard}
+          onOpenWork={onOpenBoardWork}
+          onBindBot={() => onEditProject(project)}>
+          {loading || !detail ? (
+            <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-dashed border-border/80 text-sm text-muted-foreground">
+              <Loader2 className="mr-2 size-4 animate-spin text-status-info" />
+              读取项目详情
             </div>
-          )}
-          <div className="min-h-0 flex-1 overflow-hidden">
-            <div className="flex h-full min-h-0 flex-col gap-2">
-              <section className={cn(harnessSurfaceClassName, "overflow-hidden p-3")}>
-                <div className="flex min-w-0 items-center gap-2 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-status-info/20 bg-status-info/10 text-status-info">
-                    <Workflow className="size-4" />
-                  </div>
-                  <h2
-                    className="max-w-56 shrink-0 truncate text-sm font-semibold"
-                    title={project.name}
-                  >
-                    {project.name}
-                  </h2>
-                  {pluginUpdateInfo ? (
-                    <ProjectPluginUpdateButton
-                      pluginUpdateInfo={pluginUpdateInfo}
-                      updatingPlugin={updatingPlugin}
-                      onClick={() => onUpdatePlugin(project, pluginUpdateInfo)}
-                    />
-                  ) : projectStatus ? (
-                    isAdapterLoadedStatus(projectStatus) ? (
-                      <AdapterLoadedTag status={projectStatus} />
-                    ) : (
-                      <StatusPill
-                        status={projectStatus}
-                        tooltip={detail?.error ?? pluginCompatibilityMessage}
-                      />
-                    )
-                  ) : (
-                    <span className="shrink-0 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground">
-                      {loading ? "同步中" : "暂无状态"}
-                    </span>
-                  )}
-                  <span className="shrink-0 rounded-full border border-border/70 bg-background/70 px-2 py-0.5 text-[11px] text-muted-foreground">
-                    系统编号{" "}
-                    <strong className="font-medium text-foreground">
-                      {project.systemId || "-"}
-                    </strong>
-                  </span>
-                  <span
-                    className="shrink-0 max-w-48 truncate rounded-full border border-border/70 bg-background/70 px-2 py-0.5 text-[11px] text-muted-foreground"
-                    title={project.systemName}
-                  >
-                    系统名称{" "}
-                    <strong className="font-medium text-foreground">
-                      {project.systemName || "-"}
-                    </strong>
-                  </span>
-                  <span className="shrink-0 rounded-full border border-border/70 bg-muted/35 px-2 py-0.5 text-[11px] text-muted-foreground">
-                    特性{" "}
-                    <strong className="font-medium text-foreground">
-                      {loading || !detail ? "-" : runs.length}
-                    </strong>
-                  </span>
-                  <span className="shrink-0 rounded-full border border-border/70 bg-muted/35 px-2 py-0.5 text-[11px] text-muted-foreground">
-                    进行中{" "}
-                    <strong className="font-medium text-foreground">
-                      {loading || !detail ? "-" : activeCount}
-                    </strong>
-                  </span>
-                  <button
+          ) : detail.error ? (
+            <div className="flex items-start gap-2 rounded-xl border border-status-warning/30 bg-status-warning/10 px-3 py-3 text-sm text-status-warning">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <div>{detail.error}</div>
+            </div>
+          ) : runs.length === 0 ? (
+            <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-dashed border-border/80 bg-gradient-to-br from-background via-background/95 to-muted/35 px-6 py-12 text-center shadow-sm">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -right-8 -top-10 size-28 rounded-full bg-status-info/10 blur-2xl"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -bottom-12 left-8 size-32 rounded-full bg-primary/10 blur-3xl"
+              />
+              <div className="relative flex max-w-md flex-col items-center">
+                <div className="flex size-14 items-center justify-center rounded-2xl border border-status-info/20 bg-status-info/10 text-status-info shadow-sm">
+                  <Workflow className="size-6" />
+                </div>
+                <div className="mt-4 text-base font-semibold text-foreground">
+                  当前项目还没有特性
+                </div>
+                <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                  从一个清晰的 feature
+                  开始拆解工作，创建后就可以在这里持续跟踪阶段、产物和协作会话。
+                </p>
+                {!archived && (
+                  <Button
                     type="button"
-                    className="shrink-0 rounded-full border border-border/70 bg-background/70 px-2 py-0.5 text-[11px] text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                    onClick={openProjectWorkspaceInFileManager}
+                    size="sm"
+                    className={cn("mt-5 gap-2", harnessActionButtonClassName)}
+                    onClick={() => onCreateFeature(project)}
+                    disabled={creatingFeature || !!pluginCompatibilityMessage}
+                    title={pluginCompatibilityMessage || undefined}
                   >
-                    打开工作区
-                  </button>
-                </div>
-              </section>
-              <HarnessProjectPhaseFlow steps={phaseSteps} />
-
-              <div className="flex min-h-0 min-w-0 flex-1 flex-col xl:flex-row  mb-1">
-                <div className="flex min-h-0 min-w-0 flex-1 flex-col ">
-                  <div className=" flex min-h-0 flex-1 flex-col rounded-2xl border border-border/80  p-4 shadow-sm bg-background-elevated/80 ">
-                    <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <div className="mt-1 text-base font-semibold">特性列表</div>
-                      </div>
-                      <div className="rounded-full border border-border/70 bg-muted/40 px-3 py-1 text-xs text-muted-foreground">
-                        {loading || !detail ? "读取中" : `${runs.length} 个特性`}
-                      </div>
-                    </div>
-                    {loading || !detail ? (
-                      <div className="flex min-h-0 flex-1 items-center justify-center rounded-xl border border-dashed border-border/80 text-sm text-muted-foreground">
-                        <Loader2 className="mr-2 size-4 animate-spin text-status-info" />
-                        读取项目详情
-                      </div>
-                    ) : detail.error ? (
-                      <div className="flex items-start gap-2 rounded-xl border border-status-warning/30 bg-status-warning/10 px-3 py-3 text-sm text-status-warning">
-                        <AlertCircle className="mt-0.5 size-4 shrink-0" />
-                        <div>{detail.error}</div>
-                      </div>
-                    ) : runs.length === 0 ? (
-                      <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden rounded-2xl border border-dashed border-border/80 bg-gradient-to-br from-background via-background/95 to-muted/35 px-6 py-12 text-center shadow-sm">
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute -right-8 -top-10 size-28 rounded-full bg-status-info/10 blur-2xl"
-                        />
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute -bottom-12 left-8 size-32 rounded-full bg-primary/10 blur-3xl"
-                        />
-                        <div className="relative flex max-w-md flex-col items-center">
-                          <div className="flex size-14 items-center justify-center rounded-2xl border border-status-info/20 bg-status-info/10 text-status-info shadow-sm">
-                            <Workflow className="size-6" />
-                          </div>
-                          <div className="mt-4 text-base font-semibold text-foreground">
-                            当前项目还没有特性
-                          </div>
-                          <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                            从一个清晰的 feature
-                            开始拆解工作，创建后就可以在这里持续跟踪阶段、产物和协作会话。
-                          </p>
-                          {!archived && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              className={cn("mt-5 gap-2", harnessActionButtonClassName)}
-                              onClick={() => onCreateFeature(project)}
-                              disabled={creatingFeature || !!pluginCompatibilityMessage}
-                              title={pluginCompatibilityMessage || undefined}
-                            >
-                              <span aria-hidden="true" className={harnessActionOverlayClassName} />
-                              <span className={harnessActionIconClassName}>
-                                {creatingFeature ? (
-                                  <Loader2 className="size-2.5 animate-spin" />
-                                ) : (
-                                  <Plus className="size-2.5" />
-                                )}
-                              </span>
-                              <span className="relative">新建特性</span>
-                            </Button>
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <ScrollArea className="min-h-0 flex-1">
-                        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3 pr-2">
-                          {runs.map((run) => (
-                            <FeatureCard
-                              projectId={project.projectId}
-                              key={run.slug}
-                              run={run}
-                              scheduledAt={managedScheduleIndex.get(
-                                JSON.stringify([project.projectId, run.slug])
-                              )}
-                              workflowNodes={workflowForProjectRun(detail, run).nodes}
-                              onOpen={() => onOpenFeature(project.projectId, run.slug)}
-                            />
-                          ))}
-                        </div>
-                      </ScrollArea>
-                    )}
-                  </div>
-                </div>
-                <aside className="w-full shrink-0 xl:w-[360px]">
-                  <HarnessProjectStageStatusPanel
-                    projectCode={project.projectCode}
-                    reviewState={projectReviewState}
-                    onOpenLeanTokenSettings={onOpenLeanTokenSettings}
-                  />
-                </aside>
+                    <span aria-hidden="true" className={harnessActionOverlayClassName} />
+                    <span className={harnessActionIconClassName}>
+                      {creatingFeature ? (
+                        <Loader2 className="size-2.5 animate-spin" />
+                      ) : (
+                        <Plus className="size-2.5" />
+                      )}
+                    </span>
+                    <span className="relative">新建特性</span>
+                  </Button>
+                )}
               </div>
             </div>
-          </div>
-        </main>
-      </div>
+          ) : (
+            <ScrollArea className="min-h-0 flex-1">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-3 pr-2">
+                {runs.map(run => (
+                  <div key={run.slug} className="min-w-0">
+                    <FeatureCard
+                      projectId={project.projectId}
+                      run={run}
+                      scheduledAt={managedScheduleIndex.get(JSON.stringify([project.projectId, run.slug]))}
+                      workflowNodes={workflowForProjectRun(detail, run).nodes}
+                      onOpen={() => onOpenFeature(project.projectId, run.slug)}
+                    />
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+          )}
+        </ProjectDetailTabs>
+      </main>
     </div>
   )
 }
@@ -7362,16 +7007,6 @@ function FeatureDetailPage({
                         Mock
                       </span>
                     )}
-                    <div className="ml-auto">
-                      <FeatureBotLinkButton
-                        key={detailKey}
-                        mode="detail"
-                        projectId={detail.project.projectId}
-                        slug={detail.run.slug}
-                        title={detail.run.title}
-                        disabled={projectInteractionDisabled || detail.run.featureStatus === "archived"}
-                      />
-                    </div>
                   </div>
                   <p className="mt-1.5 max-w-3xl text-xs leading-5 text-muted-foreground">
                     {detail.run.source?.label ? `${detail.run.source.label}` : ""}
@@ -8269,6 +7904,9 @@ function ProjectFeatureSidebar({
 
 interface HarnessBoardViewProps {
   onActiveSessionThreadChange?: (threadId: string | null) => void
+  initialBoardEntry?: HarnessBoardReturn
+  onBoardEntryHandled?: () => void
+  onOpenBoardWork?: Parameters<typeof ProjectDetailPage>[0]["onOpenBoardWork"]
 }
 
 /** All Board route changes share search ownership, including settings and direct links. */
@@ -8282,8 +7920,12 @@ function useHarnessRouteState<T>(initial: T) {
 }
 
 export function HarnessBoardView({
-  onActiveSessionThreadChange
+  onActiveSessionThreadChange,
+  initialBoardEntry,
+  onBoardEntryHandled,
+  onOpenBoardWork = () => {}
 }: HarnessBoardViewProps = {}): React.JSX.Element {
+  const [initialBoard] = useState(initialBoardEntry)
   const [initialCatalogSnapshot] = useState(readHarnessBoardCatalogCache)
   const [projects, setProjects] = useState<HarnessProjectListItem[]>(
     () => initialCatalogSnapshot?.projects ?? []
@@ -8307,7 +7949,7 @@ export function HarnessBoardView({
   >({})
   const [projectReviewState, setProjectReviewState] = useState<ProjectReviewState>({ kind: "idle" })
   const [loadingDetailIds, setLoadingDetailIds] = useState<Set<string>>(new Set())
-  const [selectedProjectId, setSelectedProjectId, reconcileSelectedProjectId] = useHarnessRouteState<string | null>(null)
+  const [selectedProjectId, setSelectedProjectId, reconcileSelectedProjectId] = useHarnessRouteState<string | null>(initialBoard?.projectId ?? null)
   const [selectedFeature, setSelectedFeature] = useHarnessRouteState<SelectedFeature | null>(null)
   const [selectedProjectSession, setSelectedProjectSession] =
     useHarnessRouteState<SelectedProjectSession | null>(null)
@@ -8341,6 +7983,9 @@ export function HarnessBoardView({
   const [loadingRun, setLoadingRun] = useState(false)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [creating, setCreating] = useState(false)
+  const [createProjectBotId, setCreateProjectBotId] = useState("")
+  const [createProjectIm, setCreateProjectIm] = useState(EMPTY_PROJECT_IM_OPTIONS)
+  const [projectImFlow, setProjectImFlow] = useState<ProjectImBindingFlow>()
   const [form, setForm] = useState<ProjectCreateForm>(() => createEmptyProjectForm())
   const [formError, setFormError] = useState<string | null>(null)
   const [requirementProjectChoice, setRequirementProjectChoice] =
@@ -9327,6 +8972,7 @@ export function HarnessBoardView({
         reconcileSelectedProjectId((current) =>
           current &&
           (items.some((item) => item.projectId === current) ||
+            current === initialBoard?.projectId ||
             (selectedFeatureRef.current?.projectId === current &&
               (selectedFeatureRef.current.deleted || selectedFeatureRef.current.historyOnly ||
                 selectedFeatureRef.current.searchSessionThreadId)) ||
@@ -9348,7 +8994,7 @@ export function HarnessBoardView({
         }
       }
     },
-    [catalogQuery, pluginVersion, projectPageCursor, refreshFeatureTimes, reportLoadError]
+    [catalogQuery, initialBoard?.projectId, pluginVersion, projectPageCursor, refreshFeatureTimes, reportLoadError]
   )
 
   useEffect(() => {
@@ -9850,18 +9496,31 @@ export function HarnessBoardView({
   const draggableOrder = query.trim() || catalogQuery ? [] : orderedIds
 
   const resetCreateForm = useCallback(() => {
+    setCreateProjectBotId("")
+    setCreateProjectIm(EMPTY_PROJECT_IM_OPTIONS)
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
   }, [])
 
   const openCreateDialog = useCallback(() => {
+    setCreateProjectBotId("")
+    setCreateProjectIm(EMPTY_PROJECT_IM_OPTIONS)
     setForm(createEmptyProjectForm())
     setFormError(null)
     setWorkspaceError(null)
     openProjectDialogAdapterSession()
     setDialogOpen(true)
   }, [openProjectDialogAdapterSession])
+
+  useEffect(() => {
+    if (!initialBoard) return
+    const frame = window.requestAnimationFrame(() => {
+      void loadProjectDetail(initialBoard.projectId)
+      onBoardEntryHandled?.()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [initialBoard, loadProjectDetail, onBoardEntryHandled])
 
   const handleCreateDialogOpenChange = useCallback(
     (open: boolean) => {
@@ -9939,6 +9598,23 @@ export function HarnessBoardView({
     setCreating(true)
     try {
       const created = await window.api.harnessBoard.createProject(form)
+      if (createProjectBotId && window.api.bots.projectConfig) {
+        try {
+          const config = await window.api.bots.projectConfig.set(created.projectId, createProjectBotId)
+          if (createProjectIm.dm || createProjectIm.group) {
+            try {
+              const flow = await prepareCreatedProjectIm(window.api.bots, config, created.name, createProjectIm)
+              if (flow.kinds.length) setProjectImFlow(flow)
+            } catch (cause) {
+              toast.error(`项目已创建。配置招乎私聊同步失败：${botErrorMessage(cause)}`)
+              if (createProjectIm.group)
+                setProjectImFlow({ config, projectName: created.name, kinds: ["group"] })
+            }
+          }
+        } catch (cause) {
+          toast.error(`项目已创建。绑定负责 Bot 失败：${botErrorMessage(cause)}`)
+        }
+      }
       if (requirementProjectChoice) {
         setRequirementCreatedProjectId(created.projectId)
       }
@@ -10010,33 +9686,52 @@ export function HarnessBoardView({
     [confirmingProjectAction, deletingProjectId]
   )
 
-  const handleSubmitEdit = async (): Promise<void> => {
-    if (!editingProject || savingEdit || editProjectVerification.pending) return
+  const handleSubmitEdit = async (botId: string, onlyBindingBot: boolean): Promise<void> => {
+    if (!editingProject || savingEdit || (!onlyBindingBot && editProjectVerification.pending)) return
     setEditError(null)
-    if (metadataRequiredMissing(editForm)) {
-      setEditError("所有字段均为必填")
-      return
-    }
-    const nameError = getProjectMetadataNameError(editForm)
-    if (nameError) {
-      setEditError(nameError)
-      return
-    }
-
-    if (editForm.adapterId !== editingProject.harnessAdapter.id) {
-      const selectedAdapter = findSelectedAdapter(projectDialogAdapterRegistry, editForm.adapterId)
-      if (!selectedAdapter?.boardCompatibility.compatible) {
-        setEditError("请选择已安装且可用的插件")
+    if (!onlyBindingBot) {
+      if (metadataRequiredMissing(editForm)) {
+        setEditError("所有字段均为必填")
         return
+      }
+      const nameError = getProjectMetadataNameError(editForm)
+      if (nameError) {
+        setEditError(nameError)
+        return
+      }
+
+      if (editForm.adapterId !== editingProject.harnessAdapter.id) {
+        const selectedAdapter = findSelectedAdapter(projectDialogAdapterRegistry, editForm.adapterId)
+        if (!selectedAdapter?.boardCompatibility.compatible) {
+          setEditError("请选择已安装且可用的插件")
+          return
+        }
       }
     }
 
     setSavingEdit(true)
     try {
-      await window.api.harnessBoard.updateProject(editingProject.projectId, editForm)
       const projectId = editingProject.projectId
-      setEditingProject(null)
-      closeProjectDialogAdapterSession()
+      if (!onlyBindingBot) await window.api.harnessBoard.updateProject(projectId, editForm)
+      let bindingFailed = false
+      if (botId) {
+        try {
+          const config = window.api.bots.projectConfig
+          if (!config) throw new Error("当前 Bot 服务不可用")
+          const existing = await config.get(projectId)
+          if (!existing) await config.set(projectId, botId)
+          else if (existing.defaultBotId !== botId) throw new Error("该项目已绑定其他负责 Bot")
+        } catch (cause) {
+          const prefix = onlyBindingBot ? "" : "项目信息已保存。"
+          setEditError(`${prefix}绑定负责 Bot 失败：${botErrorMessage(cause)}`)
+          if (onlyBindingBot) return
+          bindingFailed = true
+        }
+      }
+      if (!bindingFailed) {
+        setEditingProject(null)
+        closeProjectDialogAdapterSession()
+      }
       invalidateHarnessProjectDetails([projectId])
       const nextDetails = { ...detailsByProjectIdRef.current }
       delete nextDetails[projectId]
@@ -10337,7 +10032,7 @@ export function HarnessBoardView({
     [featureMappings, featureWorkspace, handleSelectFeaturePath]
   )
 
-  const handleSubmitFeature = useCallback(async (target: BotFeatureTarget | null): Promise<void> => {
+  const handleSubmitFeature = useCallback(async (): Promise<void> => {
     if (!featureDialogProject || creatingFeatureRef.current) return
     const feature = sanitizeHarnessNameInput(featureName).trim()
     if (!feature) {
@@ -10419,17 +10114,6 @@ export function HarnessBoardView({
           createThread
         })
         setRequirementProjectChoice(null)
-      }
-
-      if (target) {
-        try {
-          await linkFeatureToBot(result.projectId, result.slug, target)
-          toast.success("特性已创建并关联到 " + target.label)
-        } catch (error) {
-          toast.error("特性已创建，关联失败：" + cleanIpcError(error), {
-            description: "可在特性详情中重新关联。"
-          })
-        }
       }
 
       setFeatureDialogProject(null)
@@ -10540,6 +10224,10 @@ export function HarnessBoardView({
 
   useEffect(() => {
     const knownIds = new Set(sidebarProjects.map((project) => project.projectId))
+    if (initialBoard?.projectId === selectedProjectId && selectedProjectId) {
+      enqueueHarnessSidebarProjectLookups([selectedProjectId], knownIds, resolvedSidebarProjectIds,
+        sidebarProjectLookupPendingIdsRef.current, sidebarProjectLookupQueueRef.current)
+    }
     enqueueHarnessSidebarProjectLookups(
       harnessSessionIndex.byProjectSlug.keys(),
       knownIds,
@@ -10558,7 +10246,9 @@ export function HarnessBoardView({
   }, [
     drainSidebarProjectLookupQueue,
     harnessSessionIndex,
+    initialBoard?.projectId,
     resolvedSidebarProjectIds,
+    selectedProjectId,
     sidebarProjects
   ])
   const selectedFeatureSessions = useMemo(
@@ -10832,12 +10522,12 @@ export function HarnessBoardView({
   ])
   const featureDialogSubmitting =
     featureDialogMode === "edit" ? updatingFeatureDeployUnits : creatingFeatureProjectId !== null
-  const handleSubmitFeatureDialog = useCallback((target: BotFeatureTarget | null): void => {
+  const handleSubmitFeatureDialog = useCallback((): void => {
     if (featureDialogMode === "edit") {
       void handleSubmitFeatureDeployUnits()
       return
     }
-    void handleSubmitFeature(target)
+    void handleSubmitFeature()
   }, [featureDialogMode, handleSubmitFeature, handleSubmitFeatureDeployUnits])
   const selectedProjectSessionThread = selectedProjectSession
     ? (threadsById.get(selectedProjectSession.threadId) ?? null)
@@ -12077,6 +11767,8 @@ export function HarnessBoardView({
           }}
           onOpenLeanTokenSettings={handleOpenDeployUnitSettings}
           onOpenFeature={openFeatureDetail}
+          initialBoard={initialBoard}
+          onOpenBoardWork={onOpenBoardWork}
         />
         <FeatureCreateDialog
           key={`${featureDialogMode}:${featureDialogProject?.projectId ?? ""}`}
@@ -12109,6 +11801,7 @@ export function HarnessBoardView({
           onSubmit={handleSubmitFeatureDialog}
         />
         <ProjectEditDialog
+          key={editingProject?.projectId}
           project={editingProject}
           saving={savingEdit}
           form={editForm}
@@ -12121,7 +11814,7 @@ export function HarnessBoardView({
           onChange={setEditForm}
           onInstallPlugin={handleInstallMarketPlugin}
           onOpenSystemConstraints={handleOpenSystemConstraints}
-          onSubmit={() => void handleSubmitEdit()}
+          onSubmit={handleSubmitEdit}
         />
         <KnowledgeDialog
           open={knowledgeDialogOpen}
@@ -12517,6 +12210,10 @@ export function HarnessBoardView({
         workspaceValidating={workspaceValidating}
         workspaceError={workspaceError}
         form={form}
+        defaultBotId={createProjectBotId}
+        onBotChange={setCreateProjectBotId}
+        imOptions={createProjectIm}
+        onImOptionsChange={setCreateProjectIm}
         registry={projectDialogAdapterRegistry}
         knowledgeBases={knowledgeBaseResult}
         installingPluginNames={updatingPluginNames}
@@ -12530,7 +12227,10 @@ export function HarnessBoardView({
         onUseDefaultWorkspace={handleUseDefaultWorkspace}
         onSubmit={() => void handleSubmit()}
       />
+      {projectImFlow && <CreatedProjectImDialogs client={window.api.bots} flow={projectImFlow}
+        onClose={() => setProjectImFlow(undefined)} />}
       <ProjectEditDialog
+        key={editingProject?.projectId}
         project={editingProject}
         saving={savingEdit}
         form={editForm}
@@ -12543,7 +12243,7 @@ export function HarnessBoardView({
         onChange={setEditForm}
         onInstallPlugin={handleInstallMarketPlugin}
         onOpenSystemConstraints={handleOpenSystemConstraints}
-        onSubmit={() => void handleSubmitEdit()}
+        onSubmit={handleSubmitEdit}
       />
       <ProjectActionConfirmDialog
         action={pendingProjectAction}

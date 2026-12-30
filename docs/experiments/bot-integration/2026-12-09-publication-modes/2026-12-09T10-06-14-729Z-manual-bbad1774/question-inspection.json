@@ -1,0 +1,23 @@
+{
+  "taskCreatedAt": 1796810779403,
+  "assistantTool": "request_user_input",
+  "questions": [
+    {
+      "header": "交期判断",
+      "id": "delivery_change",
+      "question": "您提到“若已确认交期变动”，是否已经有确认的新交期？",
+      "options": [
+        {
+          "label": "以核准单为准",
+          "description": "交期以核准单上写明的为准，请按该新交期记录重要进展"
+        },
+        {
+          "label": "尚未确认变动",
+          "description": "交期仍为今天15:00，暂不记录交期进展"
+        }
+      ]
+    }
+  ],
+  "persistedWorkQuestions": 0,
+  "source": "只读检查本轮隔离的会话库与 Bot 控制库。运行中的 waiting_user 和群收件以同目录 record.json 为准。"
+}

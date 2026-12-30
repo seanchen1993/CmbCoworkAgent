@@ -17,6 +17,24 @@ const text = (messageId: string, body = "evidence"): BotResultEvidence => ({
 })
 
 describe("work result evidence", () => {
+  it("resolves the selected snapshots together and rejects stale or ambiguous receipts", () => {
+    const files = ["notes.md", "report.md"].map((name, fileIndex) => ({
+      kind: "snapshot" as const, sourceTaskId: "worker", callId: "files", fileIndex, root: "/saved",
+      file: { name, filePath: "/work/" + name, attachmentPath: "/saved/" + name, size: 4 }
+    }))
+    const load = vi.fn(() => files)
+    const reader = createBotResultEvidenceReader(binding, load)
+    const ids = files.map(file => reader.snapshotId(file))
+    expect(reader.references(ids.slice().reverse()).map(ref => ref.label)).toEqual(["report.md", "notes.md"])
+    expect(load).toHaveBeenCalledTimes(1)
+    load.mockReturnValue([files[0]])
+    expect(() => reader.references([ids[1]])).toThrow("不可访问")
+    load.mockReturnValue([files[1], files[1]])
+    expect(() => reader.references([ids[1]])).toThrow("不可访问")
+    expect(reader.references([])).toEqual([])
+    expect(load).toHaveBeenCalledTimes(3)
+  })
+
   it.each([2, 3] as const)("loads %s adjacent catalogue pages once without caching later authority", async pageCount => {
     const entries = Array.from({ length: 27 }, (_, index) => text(String(index)))
     let authorized = true

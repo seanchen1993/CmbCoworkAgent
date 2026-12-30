@@ -1,9 +1,15 @@
+import { ImMentionLabels } from "./ImMentionLabels"
+import { useImSpeakers } from "./use-im-speakers"
+import { ImMessageSpeaker } from "./ImMessageSpeaker"
 import { isBotContinuationReceipt } from "../../../../shared/bots/turn-feedback"
 import { botGroupReceipt } from "@/lib/bot-group-receipt"
 import { AttachmentReceipt, MessageImageGallery } from "@/components/chat/MessageImageGallery"
 import { BotHistorySources } from "./BotHistorySources"
 import { BotWorkInstruction } from "./BotWorkInstruction"
 import { toast } from "sonner"
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { botErrorMessage } from "@/lib/bot-error-message"
+import type { BotGroupStageSource, BotStageShareDetails } from "../../../../shared/bots/im-channel"
 import { parseBotWorkAttachmentHref, parseBotWorkHistoryHref, parseBotWorkHref } from "../../../../shared/bots/work-history"
 import { parseBotThreadHistoryHref } from "../../../../shared/bots/thread-history"
 import { attachmentDisplayText, cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
@@ -13,7 +19,8 @@ import {
   openBotWorkThreadChat,
   resolveBotWorkThreadForNavigation
 } from "@/lib/bot/work-thread-summary"
-import { matchesBotThreadDraftRef } from "@/lib/bot-conversation-draft"
+import { matchesBotThreadDraftRef, referenceBotConversationDraft } from "@/lib/bot-conversation-draft"
+import { WorkReferenceAction } from "./BotWorkReference"
 import { botHistoryReceipt } from "@/lib/bot-history-receipt"
 import { useChatSourceNavigation } from "@/lib/chat-source-navigation"
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
@@ -29,6 +36,7 @@ import type {
 import { useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import {
   ChatHistorySourceContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatReplySourceContext,
@@ -38,12 +46,13 @@ import {
   ChatMessageVisibilityContext,
   ChatMessagePresentationContext,
   ChatUserTextPresentationContext,
+  ChatUserHeadingContext,
   ChatUserImagePresentationContext,
   ChatToolPresentationContext
 } from "../chat/chat-presentation-context"
-import { botWorkCardIds, botWorkReceipt, loadBotWorkCardTitles } from "@/lib/bot-work-receipt"
+import { botWorkCardIds, botWorkReceipt, loadBotWorkCards, type BotWorkCard } from "@/lib/bot-work-receipt"
 import { botWorkResultLabel } from "../../../../shared/bots/work-result"
-import { delegatedTaskReceipt } from "@/lib/bot-exchange-view"
+import { delegatedTaskReceipt, pendingExchangeLabel } from "@/lib/bot-exchange-view"
 import { BotExchangePanel } from "./BotExchangePanel"
 import { mergeBotMessageOrigins, hiddenBotTaskMessageIds } from "@/lib/bot-routine-visibility"
 import { BOT_ROUTINE_SILENT } from "../../../../shared/bots/routine-silence"
@@ -56,6 +65,7 @@ import { acceptPanelRequest } from "@/lib/document-preview-panel"
 import { reservePreviewIntent, type OpenResourcePreviewDetail } from "@/lib/resource-preview-events"
 import { botGroupBrowserScope, usesBotAttachmentLayout } from "../../../../shared/bots/contracts"
 import { botImBrowserScope } from "../../../../shared/bots/im-channel"
+import { botProjectBrowserScope } from "../../../../shared/bots/work"
 import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import { botProfileEvent } from "@/lib/bot-profile-event"
 import { botScheduleReceipt } from "@/lib/bot-schedule-view"
@@ -67,13 +77,15 @@ import {
 } from "@/lib/bot-question-history"
 import { BotQuestionHistory } from "./BotQuestionHistory"
 import { botAttachmentReceiptStatus, parseBotMessageReply } from "../../../../shared/bots/message-reply"
+import { useImGroupReply, type ImComposerTarget } from "./use-im-group-reply"
 import { botDeliveredFileReferences } from "@/lib/bot-delivered-file-references"
 import { useBotViewStore } from "./view-store"
 import { BotActivity } from "./BotActivity"
 import { botAttachmentProgress, botConversationState } from "@/lib/bot-task-view"
 import { botActiveTaskCreatedAt } from "@/lib/bot-avatar-mood"
 import { projectPrivateBotMentions } from "@/lib/bot-private-mentions"
-import type { BotGroupTarget } from "../../../../shared/bots/im-channel"
+import { BotShareWorkResult } from "./BotShareWorkResult"
+import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
 import { BotMentionLabel } from "./BotMentionLabel"
 
 export function BotConversationTools({
@@ -81,13 +93,20 @@ export function BotConversationTools({
   botId,
   groupId,
   imConversationId,
+  imComposer,
+  speakerGroup,
+  publicationGroups,
+  publicationWorkId,
   conversationThreadId,
+  projectMainThreadId,
   desktopWorkId,
   workRevision = 0,
   onOpenWork,
   onPreviewWork,
   scheduleAudience = imConversationId ? `im:${imConversationId}` : "desktop",
+  projectOwnerThreadId = projectMainThreadId,
   schedulesReadOnly = false,
+  allowReplies = true,
   onOpenBot,
   onOpenGroup,
   groups = [],
@@ -100,16 +119,24 @@ export function BotConversationTools({
   client: BotClient
   botId: string
   groupId?: string
+  publicationWorkId?: string
+  publicationGroups?: readonly BotImConversation[]
   imConversationId?: string
+  imComposer?: ImComposerTarget
+  speakerGroup?: BotImConversation
+  projectMainThreadId?: string
   conversationThreadId?: string
   desktopWorkId?: string
   workRevision?: number
   onOpenWork?(workId: string): void
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
   scheduleAudience?: string
+  /** Project main thread for either the project chat or one of its independent tasks. */
+  projectOwnerThreadId?: string
   schedulesReadOnly?: boolean
+  allowReplies?: boolean
   onOpenBot?(botId: string): void
-  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(groupId: string): void
   groups?: readonly BotGroupTarget[]
   tasks: BotTask[]
   bots: BotDefinition[]
@@ -122,7 +149,7 @@ export function BotConversationTools({
   const routinesById = useMemo(() => {
     const index = new Map<string, BotSchedule>()
     for (const schedule of schedules ?? []) {
-      if (schedule.botId === botId && (schedule.audienceKey ?? "desktop") === scheduleAudience)
+      if (!schedule.taskWakeup && schedule.botId === botId && (schedule.audienceKey ?? "desktop") === scheduleAudience)
         index.set(schedule.id, schedule)
     }
     return index
@@ -131,6 +158,30 @@ export function BotConversationTools({
   const exchangeTrigger = useRef<HTMLButtonElement | null>(null)
   const threadId =
     conversationThreadId ?? (groupId ? `group-${groupId}-${botId}` : (bot?.threadId ?? null))
+  const replyInComposer = useImGroupReply(client, botId, threadId, imComposer)
+  const originBindingId = imConversationId ?? imComposer?.conversation.id
+  const projectThread = originBindingId ? undefined : projectMainThreadId
+  const conversation = speakerGroup ?? imComposer?.conversation
+  const speakers = useImSpeakers(client, !groupId && !projectMainThreadId && conversation?.botId === botId
+    ? conversation : undefined)
+  const presentSpeaker = useMemo(() => speakers ? (id: string, previousId?: string) =>
+    <ImMessageSpeaker scope={speakers} id={id} previousId={previousId} /> : null, [speakers])
+  const [stageShare, setStageShare] = useState<{ botId: string; source: BotGroupStageSource; details: BotStageShareDetails } | null>(null)
+  const shareRevision = useRef(0)
+  const canShare = Boolean(!groupId && !projectMainThreadId && client.im?.stageDetails && client.im.shareStage &&
+    publicationGroups?.some(group => group.state === "active" && group.botId === botId && !group.spaceProjectId &&
+      group.contextMode !== "reuse_bot_thread"))
+  const shareReply = useCallback(async (messageId: string) => {
+    if (!canShare || !threadId || !client.im?.stageDetails) return
+    const source = { threadId, messageId, workId: publicationWorkId }
+    const revision = ++shareRevision.current
+    try {
+      const details = await client.im.stageDetails(botId, source)
+      if (revision === shareRevision.current) setStageShare({ botId, source, details })
+    } catch (cause) {
+      if (revision === shareRevision.current) toast.error(botErrorMessage(cause, "无法读取这条回复，请重新打开对话。"))
+    }
+  }, [botId, canShare, client, threadId, publicationWorkId])
   const context = useThreadContext()
   const savedExecutionDetails = useBotViewStore((state) =>
     Boolean(state.hosts[client.hostId]?.showExecutionDetails)
@@ -158,7 +209,7 @@ export function BotConversationTools({
     return origins.some(origin => origin.attachmentDeliveryStatus === "pending" && !live.has(origin.id))
       ? workRevision : undefined
   }, [origins, tasks, workRevision])
-  const originWindow = JSON.stringify([client.hostId, botId, groupId, threadId, windowKey])
+  const originWindow = JSON.stringify([client.hostId, botId, groupId, originBindingId, threadId, windowKey])
   const [loadedOriginWindow, setLoadedOriginWindow] = useState<string | null>(null)
   const [originRetry, setOriginRetry] = useState(0)
   useEffect(() => {
@@ -178,7 +229,7 @@ export function BotConversationTools({
       const found: BotMessageOrigin[] = []
       for (let offset = 0; offset < ids.length && !disposed; offset += 100)
         found.push(
-          ...(await client.messageOrigins(botId, ids.slice(offset, offset + 100), groupId))
+          ...(await client.messageOrigins(botId, ids.slice(offset, offset + 100), groupId, undefined, originBindingId, projectThread))
         )
       if (!disposed) {
         setOrigins(found)
@@ -197,36 +248,72 @@ export function BotConversationTools({
     return () => {
       disposed = true
     }
-  }, [client, botId, groupId, threadId, windowKey, context, originWindow, originRetry, pendingReceiptRevision])
+  }, [client, botId, groupId, originBindingId, projectThread, threadId, windowKey, context, originWindow, originRetry, pendingReceiptRevision])
   const taskByMessage = useMemo(() => mergeBotMessageOrigins(origins, tasks), [tasks, origins])
-  const workTitleScope = JSON.stringify([client.hostId, botId, threadId])
-  const [workTitleState, setWorkTitleState] = useState<{ scope: string; titles: Map<string, string> }>()
-  const workTitles = workTitleState?.scope === workTitleScope ? workTitleState.titles : undefined
+  const cardScope = JSON.stringify([client.hostId, botId, threadId])
+  const [cardState, setCardState] = useState<{ scope: string; cards: Map<string, BotWorkCard> }>()
+  const workCards = cardState?.scope === cardScope ? cardState.cards : undefined
   useEffect(() => {
     if (!threadId || groupId || !client.works) return
     let disposed = false
     const ids = botWorkCardIds(context.getThreadState(threadId).messages, taskByMessage, botId)
-    void loadBotWorkCardTitles(client.works, botId, ids, () => !disposed).then(titles => {
-      if (!disposed) setWorkTitleState(previous =>
-        previous?.scope === workTitleScope && previous.titles.size === titles.size &&
-        [...titles].every(([id, title]) => previous.titles.get(id) === title)
-          ? previous : { scope: workTitleScope, titles })
+    void loadBotWorkCards(client.works, botId, ids, () => !disposed, projectMainThreadId).then(cards => {
+      if (!disposed) setCardState(previous =>
+        previous?.scope === cardScope && previous.cards.size === cards.size &&
+        [...cards].every(([id, card]) => {
+          const old = previous.cards.get(id)
+          return old?.title === card.title && old.reference?.threadId === card.reference?.threadId
+        }) ? previous : { scope: cardScope, cards })
     }).catch(error => {
       if (!disposed) console.warn("[Bots] Current task titles unavailable", error)
     })
     return () => { disposed = true }
-  }, [client, botId, groupId, threadId, context, windowKey, taskByMessage, workRevision, workTitleScope])
+  }, [client, botId, groupId, threadId, context, windowKey, taskByMessage, workRevision, cardScope, projectMainThreadId])
+  const workLink = useCallback((id: string, label: string, fallback: string, result = false) => {
+    const card = workCards?.get(id)
+    const title = card?.title ?? fallback
+    const link = (
+      <button type="button" className="bot-exchange-link"
+        onClick={event => onOpenWork ? onOpenWork(id) : onPreviewWork?.(id, event.currentTarget, title)}
+        disabled={(!onPreviewWork && !onOpenWork) || (!!projectMainThreadId && !card)}
+        aria-label={result ? label + "：" + title : undefined}>
+        <span>{label} · {title}</span>
+        <ChevronRight size={14} />
+      </button>
+    )
+    const reference = card?.reference
+    if (!reference || !projectThread || !allowReplies || bot?.archived || bot?.deleting) return link
+    return <span className="bot-project-work-link">
+      {link}
+      <WorkReferenceAction title={title} onReference={() => {
+        const error = referenceBotConversationDraft(context, client.hostId, reference, projectThread)
+        if (error) toast.error(error)
+      }} />
+    </span>
+  }, [workCards, onOpenWork, onPreviewWork, projectMainThreadId, projectThread, allowReplies, bot?.archived, bot?.deleting, context, client.hostId])
   const mentionProjectionWarnings = useRef(new Set<string>())
   useEffect(() => {
     mentionProjectionWarnings.current.clear()
   }, [windowKey, threadId])
   const replySource = useMemo(
     () =>
-      groupId
+      groupId || !allowReplies
         ? null
         : {
             editReady: loadedOriginWindow === originWindow,
-            resolve: (messageId: string) => client.messageReply(botId, messageId),
+            replyInComposer,
+            resolve: (messageId: string) => projectThread
+              ? client.messageReply(botId, messageId, undefined, projectThread)
+              : client.messageReply(botId, messageId),
+            workTopicFor: (messageId: string) => {
+              const origin = taskByMessage.get(messageId)?.origin
+              const reference = origin?.kind === "user" ? origin.workReference : undefined
+              if (!reference || reference.botId !== botId || reference.parentThreadId !== threadId) return
+              return { reference, open(trigger: HTMLButtonElement) {
+                if (onPreviewWork) onPreviewWork(reference.workId, trigger, reference.title)
+                else onOpenWork?.(reference.workId)
+              } }
+            },
             skillFor: (messageId: string) => {
               const origin = taskByMessage.get(messageId)?.origin
               return origin?.kind === "user" ? origin.explicitSkill : undefined
@@ -243,7 +330,7 @@ export function BotConversationTools({
                 : undefined
             }
           },
-    [client, botId, groupId, taskByMessage, loadedOriginWindow, originWindow]
+    [allowReplies, client, botId, groupId, projectThread, replyInComposer, taskByMessage, loadedOriginWindow, originWindow, threadId, onPreviewWork, onOpenWork]
   )
   const presentUserImages = useCallback((message: Message, names?: string[], infoPositions?: number[]) => {
     const read = client.previewFigures
@@ -258,14 +345,16 @@ export function BotConversationTools({
       receipt: origin.attachmentDelivery && <AttachmentReceipt scope={origin.attachmentDelivery}
         status={task.attachmentDeliveryStatus ?? botAttachmentReceiptStatus(origin, task.state)} />,
       gallery: <MessageImageGallery names={names} infoPositions={infoPositions} key={key} sourceKey={key}
-        readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query))}
-        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, messageId: message.id }, query)} />
+        readDocument={client.previewDocument && (query => client.previewDocument!({ kind: "message", botId, workId: desktopWorkId, projectMainThreadId, messageId: message.id }, query))}
+        read={query => read.call(client, { kind: "message", botId, workId: desktopWorkId, projectMainThreadId, messageId: message.id }, query)} />
     }
-  }, [botId, client, desktopWorkId, groupId, imConversationId, taskByMessage, threadId])
+  }, [botId, client, desktopWorkId, projectMainThreadId, groupId, imConversationId, taskByMessage, threadId])
   const presentUserText = useCallback(
     (message: Message, text: string, cards?: boolean) => {
       if (groupId) return text
       const origin = taskByMessage.get(message.id)?.origin
+      if ((originBindingId || projectThread) && origin?.kind === "user" && origin.mentionLabels?.length)
+        return <><ImMentionLabels labels={origin.mentionLabels} />{text}</>
       if (origin?.kind !== "user" || !origin.mentions?.length) return text
       const { mentions, reason } = projectPrivateBotMentions(origin, message.content, text, cards)
       if (reason && !mentionProjectionWarnings.current.has(message.id)) {
@@ -288,7 +377,7 @@ export function BotConversationTools({
         const label = <BotMentionLabel mention={mention} bot={peer} />
         const open =
           mentionedGroup && onOpenGroup
-            ? () => onOpenGroup(mentionedGroup.id, mentionedGroup.source)
+            ? () => onOpenGroup(mentionedGroup.id)
             : peer && onOpenBot
               ? () => onOpenBot(peer.id)
               : undefined
@@ -315,7 +404,7 @@ export function BotConversationTools({
       nodes.push(text.slice(offset))
       return <>{nodes}</>
     },
-    [groupId, taskByMessage, bots, groups, onOpenBot, onOpenGroup]
+    [groupId, originBindingId, projectThread, taskByMessage, bots, groups, onOpenBot, onOpenGroup]
   )
   const deliveredReferences = useMemo(
     () => botDeliveredFileReferences(threadId ? context.getThreadState(threadId).messages : []),
@@ -352,6 +441,7 @@ export function BotConversationTools({
     botId: string
     request: OpenResourcePreviewDetail
   } | null>(null)
+  const attachmentOwner = Boolean(threadId && (threadId === bot?.threadId || threadId === projectMainThreadId))
   const closeAttachmentPreview = useCallback(() => {
     historyNavigation.current++
     setAttachmentPreview(null)
@@ -359,7 +449,7 @@ export function BotConversationTools({
   useEffect(() => {
     setAttachmentPreview(null)
     const initial = useAppStore.getState()
-    const unsubscribe = client.hostId === "local" && !groupId && !imConversationId && threadId === bot?.threadId
+    const unsubscribe = client.hostId === "local" && !groupId && !imConversationId && attachmentOwner
       ? useAppStore.subscribe(state => {
       if (state.mainView !== initial.mainView || state.currentThreadId !== initial.currentThreadId ||
           state.showCustomizeView) closeAttachmentPreview()
@@ -368,7 +458,7 @@ export function BotConversationTools({
       historyNavigation.current++
       unsubscribe()
     }
-  }, [client, threadId, botId, bot?.threadId, groupId, imConversationId, closeAttachmentPreview])
+  }, [client, threadId, botId, attachmentOwner, groupId, imConversationId, closeAttachmentPreview])
   const openHistorySource = useCallback(
     async (href: string) => {
       const navigation = ++historyNavigation.current
@@ -398,15 +488,16 @@ export function BotConversationTools({
         if (groupId) throw unavailable()
         const attachment = parseBotWorkAttachmentHref(href)
         if (attachment) {
-          if (imConversationId || client.hostId !== "local" || !threadId || threadId !== bot?.threadId ||
+          if (imConversationId || client.hostId !== "local" || !threadId || !attachmentOwner ||
               !client.works?.resolveSource || !client.authorizeDeliveredFile) throw unavailable()
           const intentId = reservePreviewIntent()
           const { callId, fileIndex, ...historySource } = attachment
-          const target = await client.works.resolveSource(botId, historySource)
+          const target = await client.works.resolveSource(botId, historySource, projectMainThreadId)
           if (!isCurrent()) return
           if (target.messageId !== attachment.messageId || isThreadDeletionPending(target.threadId) ||
               isThreadRetired(target.threadId)) throw unavailable()
-          const source = { threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex }
+          const source = { threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex,
+            ...(projectMainThreadId ? { projectMainThreadId } : {}) }
           const authorized = await client.authorizeDeliveredFile(source)
           if (!isCurrent()) return
           if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
@@ -425,15 +516,18 @@ export function BotConversationTools({
         const workId = parseBotWorkHref(href)
         if (workId) {
           if (imConversationId || client.hostId !== "local" || !onOpenWork || !client.works) throw unavailable()
-          const work = await client.works.get(botId, workId)
+          const work = await client.works.get(botId, workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
           if (!isCurrent()) return
-          if (work.id !== workId || work.botId !== botId || work.audienceKey !== "desktop" ||
+          const inChat = projectMainThreadId
+            ? work.parentThreadId === projectMainThreadId && work.spaceId && work.audienceKey === `space:${work.spaceId}`
+            : work.audienceKey === "desktop"
+          if (work.id !== workId || work.botId !== botId || !inChat ||
               work.source || (work.conversation && work.conversation.state !== "bound")) throw unavailable()
           onOpenWork(workId)
           return
         }
         const ordinary = parseBotThreadHistoryHref(href)
-        if (ordinary && client.conversations?.resolveHistory) {
+        if (ordinary && !projectMainThreadId && client.conversations?.resolveHistory) {
           const target = await client.conversations.resolveHistory(botId, ordinary)
           if (!isCurrent()) return
           if (target.threadId !== ordinary.conversation.threadId || target.messageId !== ordinary.messageId)
@@ -446,7 +540,7 @@ export function BotConversationTools({
 
         const source = parseBotWorkHistoryHref(href)
         if (!source || !client.works?.resolveSource) throw unavailable()
-        const target = await client.works.resolveSource(botId, source)
+        const target = await client.works.resolveSource(botId, source, projectMainThreadId)
         if (!isCurrent()) return
         if (target.messageId !== source.messageId) throw unavailable()
         if (target.detached) {
@@ -458,12 +552,18 @@ export function BotConversationTools({
         }
 
         if (client.hostId === "local" && client.conversations && !imConversationId) {
-          const work = await client.works.get(botId, source.workId)
+          const work = await client.works.get(botId, source.workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
           if (!isCurrent()) return
           if (work.botId !== botId || work.id !== source.workId || work.threadId !== target.threadId)
             throw unavailable()
           if (!work.source && work.audienceKey === "desktop") {
             if (work.conversation && work.conversation.state !== "bound") throw unavailable()
+            if (onOpenWork && initial.mainView === "bots") {
+              if (isThreadDeletionPending(target.threadId) || isThreadRetired(target.threadId)) throw unavailable()
+              request(target)
+              onOpenWork(work.id)
+              return
+            }
             const threadId = await resolveBotWorkThreadForNavigation(client, work, isCurrent)
             if (threadId === target.threadId) await openThread(target)
             return
@@ -481,7 +581,7 @@ export function BotConversationTools({
         unsubscribe()
       }
     },
-    [client, botId, bot?.threadId, threadId, onOpenWork, groupId, imConversationId, context]
+    [client, botId, attachmentOwner, projectMainThreadId, threadId, onOpenWork, groupId, imConversationId, context]
   )
   const presentTool = useCallback(
     (tool: ToolCall, result?: Pick<ToolResult, "content" | "is_error">, assistantMessageId?: string,
@@ -505,7 +605,8 @@ export function BotConversationTools({
           <BotBrowserHelpCard
             client={client}
             scopeId={
-              imConversationId
+              projectMainThreadId ? botProjectBrowserScope(projectMainThreadId, botId)
+                : imConversationId
                 ? botImBrowserScope(imConversationId, botId)
                 : groupId
                   ? botGroupBrowserScope(groupId, botId)
@@ -518,7 +619,7 @@ export function BotConversationTools({
       if (isBotContinuationReceipt(result))
         return showExecutionDetails ? (
           <div className="bot-profile-event" role="note" data-bot-continuation>
-            已转入后台续办流程；本次工具未执行。
+            正在安排后台处理。
           </div>
         ) : null
       const browserHelpHistory = !showExecutionDetails ? botBrowserHelpHistory(tool, result) : null
@@ -542,11 +643,11 @@ export function BotConversationTools({
           </div>
         )
       const groupReceipt = botGroupReceipt(tool, result)
-      if (groupReceipt && !groupId && !imConversationId) {
+      if (groupReceipt?.source === "app" && !groupId && !imConversationId) {
         const destination = groups.find(item => item.id === groupReceipt.groupId && item.source === groupReceipt.source)
         if (destination && onOpenGroup)
-          return <button type="button" className="bot-exchange-link" onClick={() => onOpenGroup(destination.id, destination.source)}>
-            <span>{destination.source === "zhaohu" ? "已交办到招乎群" : "已发送到 App 群"} · {destination.name}</span>
+          return <button type="button" className="bot-exchange-link" onClick={() => onOpenGroup(destination.id)}>
+            <span>已发送到 App 群 · {destination.name}</span>
             <ChevronRight size={14} />
           </button>
       }
@@ -562,21 +663,8 @@ export function BotConversationTools({
           />
         )
       const workReceipt = botWorkReceipt(tool, result, botId)
-      if (workReceipt && (onPreviewWork || onOpenWork)) {
-        const title = workTitles?.get(workReceipt.id) ?? workReceipt.title
-        return (
-          <button
-            type="button"
-            className="bot-exchange-link"
-            onClick={(event) => onOpenWork ? onOpenWork(workReceipt.id) : onPreviewWork?.(workReceipt.id, event.currentTarget, title)}
-          >
-            <span>
-              {workReceipt.label} · {title}
-            </span>
-            <ChevronRight size={14} />
-          </button>
-        )
-      }
+      if (workReceipt && (onPreviewWork || onOpenWork))
+        return workLink(workReceipt.id, workReceipt.label, workReceipt.title)
       const scheduleReceipt = !showExecutionDetails ? botScheduleReceipt(tool, result) : null
       if (scheduleReceipt && scheduleReceipt.action !== "list") {
         if (scheduleReceipt.action === "remove")
@@ -616,14 +704,20 @@ export function BotConversationTools({
         if (!files) return null
         return (
           <BotDeliveredFiles
+            key={JSON.stringify([threadId, assistantMessageId, tool.id, imConversationId, conversation?.bindingVersion])}
             files={files}
             callId={tool.id}
             client={client}
             botId={botId}
             groupId={groupId}
             imConversationId={imConversationId}
+            imGroup={!groupId && !projectOwnerThreadId && !publicationWorkId &&
+              conversation?.id === imConversationId && conversation?.threadId === threadId &&
+              conversation?.botId === botId ? conversation : undefined}
             threadId={threadId}
-            assistantMessageId={desktopWorkId ? assistantMessageId : undefined}
+            projectMainThreadId={projectOwnerThreadId}
+            groupMessageId={imConversationId ? assistantMessageId : undefined}
+            assistantMessageId={desktopWorkId || (projectOwnerThreadId && publicationWorkId) ? assistantMessageId : undefined}
           />
         )
       }
@@ -654,12 +748,16 @@ export function BotConversationTools({
       bot?.threadId,
       onOpenWork,
       onPreviewWork,
-      workTitles,
+      workLink,
       routinesById,
       tasks,
       client,
       groupId,
       imConversationId,
+      conversation,
+      projectMainThreadId,
+      projectOwnerThreadId,
+      publicationWorkId,
       botId,
       threadId,
       desktopWorkId,
@@ -671,6 +769,10 @@ export function BotConversationTools({
     (message: Message) => {
       if (message.role !== "user") return null
       const task = taskByMessage.get(message.id)
+      if (!task) {
+        const label = pendingExchangeLabel(message)
+        return label ? <span className="bot-exchange-link">{label}</span> : null
+      }
       if (task?.origin.kind === "work" && task.origin.dispatch) {
         const text = typeof message.content === "string"
           ? message.content
@@ -678,6 +780,7 @@ export function BotConversationTools({
         return (
           <BotWorkInstruction
             key={message.id}
+            bot={bot}
             label={task.origin.dispatch === "create" ? "Bot 交办" : "Bot 补充"}
             text={attachmentDisplayText(message.content) ?? (usesBotAttachmentLayout(task.origin)
               ? text : cleanUserAttachmentContentForDisplay(text))}
@@ -686,21 +789,14 @@ export function BotConversationTools({
       }
       if (task?.origin.kind === "work_result") {
         const origin = task.origin
-        const title = workTitles?.get(origin.workId) ?? origin.workTitle
-        return (
-          <button
-            type="button"
-            className="bot-exchange-link"
-            onClick={(event) => onOpenWork ? onOpenWork(origin.workId) : onPreviewWork?.(origin.workId, event.currentTarget, title)}
-            disabled={!onPreviewWork && !onOpenWork}
-            aria-label={botWorkResultLabel(origin.executionState) + "：" + title}
-          >
-            <span>
-              {botWorkResultLabel(origin.executionState)} · {title}
-            </span>
-            <ChevronRight size={14} />
-          </button>
-        )
+        return (<>
+          {origin.combinedCount && origin.combinedCount > 1 ? (
+            <span className="bot-exchange-link">{origin.combinedCount} 项任务汇总</span>
+          ) : workLink(origin.workId, botWorkResultLabel(origin.executionState), origin.workTitle, true)}
+          {publicationGroups && !projectMainThreadId && task.state === "completed" && origin.review?.phase === "publish" &&
+            <BotShareWorkResult key={task.requestId} client={client} work={{ id: origin.workId, botId, resultPublicationId: task.requestId,
+              spaceId: null }} groups={publicationGroups} />}
+        </>)
       }
       if (task?.origin.kind === "schedule") {
         return (
@@ -747,7 +843,7 @@ export function BotConversationTools({
         </button>
       )
     },
-    [taskByMessage, onOpenWork, onPreviewWork, workTitles]
+    [taskByMessage, workLink, publicationGroups, projectMainThreadId, client, botId, bot]
   )
   const presentFile = useCallback(
     (file: { filePath: string; threadId: string; label: ReactNode; messageId?: string }) => {
@@ -759,13 +855,15 @@ export function BotConversationTools({
           botId={botId}
           groupId={groupId}
           imConversationId={imConversationId}
+          projectMainThreadId={projectMainThreadId}
         />
       )
     },
-    [client, botId, groupId, imConversationId, deliveredReferences]
+    [client, botId, groupId, imConversationId, projectMainThreadId, deliveredReferences]
   )
   return (
     <ChatHistorySourceContext.Provider value={groupId ? null : openHistorySource}>
+      <ChatShareBotReplyContext.Provider value={canShare ? shareReply : null}>
       <div className="bot-conversation-content" hidden={Boolean(exchangeId)}>
         <ChatToolPresentationContext.Provider value={presentTool}>
           <ChatMessagePresentationContext.Provider value={presentMessage}>
@@ -790,7 +888,9 @@ export function BotConversationTools({
                         <ChatReplySourceContext.Provider value={replySource}>
                           <ChatUserTextPresentationContext.Provider value={presentUserText}>
                             <ChatUserImagePresentationContext.Provider value={presentUserImages}>
-                              {children}
+                              <ChatUserHeadingContext.Provider value={presentSpeaker}>
+                                {children}
+                              </ChatUserHeadingContext.Provider>
                             </ChatUserImagePresentationContext.Provider>
                           </ChatUserTextPresentationContext.Provider>
                         </ChatReplySourceContext.Provider>
@@ -803,6 +903,17 @@ export function BotConversationTools({
           </ChatMessagePresentationContext.Provider>
         </ChatToolPresentationContext.Provider>
       </div>
+      </ChatShareBotReplyContext.Provider>
+      {stageShare?.botId === botId && stageShare.source.threadId === threadId && publicationGroups && (
+        <Dialog open onOpenChange={(open) => { if (!open) setStageShare(null) }}>
+          <DialogContent className="bot-dialog bot-share-dialog" data-bot-popup>
+            <DialogTitle>发送到群</DialogTitle>
+            <DialogDescription className="sr-only">确认接收群和要发送的内容。</DialogDescription>
+            <BotShareWorkResult key={stageShare.source.messageId} client={client} stage={stageShare} groups={publicationGroups}
+              onClose={() => setStageShare(current => current === stageShare ? null : current)} />
+          </DialogContent>
+        </Dialog>
+      )}
       {attachmentPreview && attachmentPreview.ownerThreadId === threadId &&
         attachmentPreview.client === client && attachmentPreview.botId === botId && !groupId && !imConversationId && (
         <BotFileDeliveryPreview
@@ -817,7 +928,7 @@ export function BotConversationTools({
         />
       )}
       {routineEditor && routinesById.has(routineEditor.schedule.id) && (
-        <BotScheduleEditor target={routineEditor} client={client} botId={botId}
+        <BotScheduleEditor target={routineEditor} client={client} botId={botId} projectMainThreadId={projectOwnerThreadId}
           readOnly={schedulesReadOnly} onClose={() => setRoutineEditor(null)} />
       )}
       {exchangeId && (
@@ -827,7 +938,8 @@ export function BotConversationTools({
           botId={botId}
           taskId={exchangeId}
           groupId={groupId}
-          imConversationId={imConversationId}
+          imConversationId={projectMainThreadId ? originBindingId : imConversationId}
+          projectMainThreadId={projectThread}
           onClose={() => setExchangeId(null)}
         />
       )}

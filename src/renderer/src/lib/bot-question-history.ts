@@ -9,7 +9,7 @@ type QuestionOptions = UserInputRequest["questions"][number]["options"]
 export interface BotQuestionHistory {
   status: "submitted" | "ignored" | "auto_resolved" | "cancelled" | "interrupted"
   submittedAt?: number
-  questions: Array<{ id: string; question: string; options?: QuestionOptions; answer?: Answer }>
+  questions: Array<{ id: string; question: string; options?: QuestionOptions; answer?: Answer; skipped?: true }>
 }
 
 /** Display receipts after the last loaded message preceding the actual answer.
@@ -232,6 +232,10 @@ export function botQuestionHistory(
         continue
       }
       if (answer.questionId !== source.id) return null
+      if (status === "submitted" && answer.type === "skipped") {
+        projected.push({ ...source, skipped: true })
+        continue
+      }
       let shown: Answer
       if (answer.type === "other" && text(answer.text, 100_000)) {
         shown = { text: answer.text }
@@ -285,6 +289,7 @@ export function botQuestionHistory(
     }
     if (Object.keys(answers).some((id) => !questions.some((question) => question.id === id)))
       return null
+    if (status === "submitted" && !projected.some(question => question.answer)) return null
     const submittedAt =
       typeof receipt?.submittedAt === "string" ? Date.parse(receipt.submittedAt) : NaN
     return {

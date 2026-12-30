@@ -8,7 +8,10 @@
  * VITE_KNOWLEDGE_ROOM_ORG_IDS，是「室名称: 室编号」的 JSON 对象，映射里没有的室查不了。
  * env 在构建时注入，增删室要重新打包。
  */
-import { normalizeRoomName } from "../../shared/dashboard-knowledge-overview"
+import {
+  KNOWLEDGE_API_TIMEOUT_MS,
+  normalizeRoomName
+} from "../../shared/dashboard-knowledge-overview"
 import { DashboardRequestCancelledError } from "../services/dashboard-request-coordinator"
 import type {
   DashboardKnowledgeCommitRate,
@@ -16,8 +19,6 @@ import type {
 } from "../../shared/dashboard-knowledge-commit-rate"
 
 export { normalizeRoomName }
-
-const KNOWLEDGE_COMMIT_RATE_TIMEOUT_MS = 10_000
 
 export function getKnowledgeCommitRateUrl(): string {
   return (import.meta.env.VITE_KNOWLEDGE_COMMIT_RATE_URL as string | undefined)?.trim() || ""
@@ -130,7 +131,7 @@ export async function requestKnowledgeCommitRate(
   params: KnowledgeCommitRateParams,
   cancelSignal?: AbortSignal
 ): Promise<number | null> {
-  const timeoutSignal = AbortSignal.timeout(KNOWLEDGE_COMMIT_RATE_TIMEOUT_MS)
+  const timeoutSignal = AbortSignal.timeout(KNOWLEDGE_API_TIMEOUT_MS)
   const signal = cancelSignal ? AbortSignal.any([cancelSignal, timeoutSignal]) : timeoutSignal
   const body = {
     ...(params.orgId ? { orgId: params.orgId } : {}),
@@ -153,7 +154,7 @@ export async function requestKnowledgeCommitRate(
     // 被同类新请求顶掉时按取消处理，外层不会把它记成错误。
     if (cancelSignal?.aborted) throw new DashboardRequestCancelledError()
     if (timeoutSignal.aborted) {
-      throw new Error(`知识文档入库率接口 ${KNOWLEDGE_COMMIT_RATE_TIMEOUT_MS / 1000} 秒内未响应`)
+      throw new Error(`知识文档入库率接口 ${KNOWLEDGE_API_TIMEOUT_MS / 1000} 秒内未响应`)
     }
     throw error
   }

@@ -1,5 +1,27 @@
-import { BotError, type BotMessageMention } from "./contracts"
+import { BotError, type BotDefinition, type BotGroup, type BotMessageMention } from "./contracts"
+import type { BotGroupTarget } from "./im-channel"
 import { parseBotInputFileIds } from "./input-files"
+
+/** The private @ picker and bot_list_groups must expose the same App memberships. */
+export function privateAppGroupTargets(
+  bot: Pick<BotDefinition, "id" | "hostId">,
+  groups: readonly BotGroup[],
+  bots: readonly BotDefinition[]
+): BotGroupTarget[] {
+  const allowed = groups.filter(group =>
+    !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
+  if (!allowed.length) return []
+  const names = new Map(bots
+    .filter(peer => peer.hostId === bot.hostId && !peer.archived && !peer.deleting)
+    .map(peer => [peer.id, peer.name]))
+  return allowed.map(group => ({
+    id: group.id,
+    source: "app",
+    name: group.name,
+    description: group.memberIds.map(id => names.get(id)).filter(Boolean).join("、"),
+    available: true
+  }))
+}
 
 /** Validate selected identities against exact text, never infer identity from an @name. */
 export function parseBotMessageMentions(
@@ -51,12 +73,13 @@ export function canonicalBotMessageInput(
   mentions?: readonly BotMessageMention[],
   inputFileIds?: readonly string[],
   explicitSkill?: import("./skill-selection").BotSkillSelection,
-  submission?: import("./contracts").BotAttachmentSubmission
+  submission?: import("./contracts").BotAttachmentSubmission,
+  reference?: import("./work-reference").BotWorkReference
 ): string {
   const selected = parseBotMessageMentions(message, mentions)
   const files = parseBotInputFileIds(inputFileIds)
   if (submission) return "\0bot-delivery-v1:" + JSON.stringify([
-    canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill),
+    canonicalBotMessageInput(message, mentions, inputFileIds, explicitSkill, undefined, reference),
       submission.userText, !!submission.allowTextOnly,
       ...(submission.parts ? [["parts-v2", submission.parts]] : []),
     [...submission.recipients].sort((a, b) => a.botId.localeCompare(b.botId)).map(({ botId, scope }) =>
@@ -64,6 +87,11 @@ export function canonicalBotMessageInput(
         ...(scope.textPlan ? [scope.textPlan.chars, scope.textPlan.digest, scope.textPlan.partial] : [])]),
     ...(submission.excerpts?.length ? [submission.excerpts.map(e =>
       [e.position, e.filename, e.mimeType, e.size, e.truncated, e.content, !!e.literalXml])] : [])
+  ])
+  // A rename must not break reconciliation. Another quoted task is a different request.
+  if (reference) return "\0bot-reference-v1:" + JSON.stringify([
+    message, selected, files, explicitSkill?.name, explicitSkill?.path, reference.workId,
+    reference.threadId, reference.parentThreadId, reference.group?.id, reference.group?.version
   ])
   if (explicitSkill) return "\0bot-skill-v1:" + JSON.stringify([message, selected, files, explicitSkill.name, explicitSkill.path])
   // NUL is forbidden in a real message, so literal JSON prose cannot alias a

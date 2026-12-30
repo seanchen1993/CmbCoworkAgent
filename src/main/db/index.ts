@@ -1066,6 +1066,14 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     );
     CREATE TRIGGER IF NOT EXISTS delete_task_commit_receipts AFTER DELETE ON threads
     BEGIN DELETE FROM task_commit_receipts WHERE thread_id = OLD.thread_id; END;
+    CREATE TABLE IF NOT EXISTS bot_work_git_roots (
+      thread_id TEXT NOT NULL, path_key TEXT NOT NULL, owner TEXT NOT NULL,
+      root TEXT NOT NULL, checkout TEXT NOT NULL, PRIMARY KEY(thread_id,path_key)
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_bot_work_git_roots AFTER DELETE ON threads
+    BEGIN
+      DELETE FROM bot_work_git_roots WHERE thread_id=OLD.thread_id;
+    END;
     CREATE TABLE IF NOT EXISTS task_commit_bindings (
       thread_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
       version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT
@@ -1991,8 +1999,8 @@ function getOrRepairThreadMessageBucket(
   }
 }
 
-/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
-export function getThreadMessageCount(threadId: string): number {
+/** Persist the initial bucket so repeated reads of an empty transcript have the same watermark. */
+export function getThreadTranscriptWatermark(threadId: string): Readonly<ThreadMessageBucketRow> {
   const database = getDb()
   const repaired = getOrRepairThreadMessageBucket(database, threadId)
   if (repaired.create) {
@@ -2008,7 +2016,12 @@ export function getThreadMessageCount(threadId: string): number {
       ]
     )
   }
-  return repaired.bucket.message_count
+  return repaired.bucket
+}
+
+/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
+export function getThreadMessageCount(threadId: string): number {
+  return getThreadTranscriptWatermark(threadId).message_count
 }
 
 export function hasThreadMessages(threadId: string): boolean {
@@ -6464,6 +6477,17 @@ export function getThreadRowLifetime(threadId: string): string | null {
   )
   const token = result[0]?.values[0]?.[0]
   return typeof token === "string" ? token : null
+}
+
+/** Notification recovery reads only metadata. Selecting title as well can force
+ * SQLite to traverse the preceding thread_values overflow pages. */
+export function getThreadMetadataRow(threadId: string): Pick<ThreadRow, "metadata"> | null {
+  const stmt = getDb().prepare("SELECT metadata FROM threads WHERE thread_id = ?", [threadId])
+  try {
+    return stmt.step() ? stmt.getAsObject() as Pick<ThreadRow, "metadata"> : null
+  } finally {
+    stmt.free()
+  }
 }
 
 /** Metadata/status projection for hot main-process paths. */

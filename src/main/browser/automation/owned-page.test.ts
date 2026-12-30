@@ -4,6 +4,41 @@ import type { Page } from "playwright"
 import { expect, it, vi } from "vitest"
 import { OwnedPageAutomation } from "./owned-page"
 
+it("reuses an unchanged read-only snapshot only until activity, revision, frame change or expiry", async () => {
+  const page = Object.assign(new EventEmitter(), {
+    ariaSnapshot: vi.fn(async () => '- link "Report" [ref=e1]')
+  })
+  let version: string | null = "v1"
+  const automation = new OwnedPageAutomation(page as unknown as Page, async () => version)
+  const first = await automation.observe()
+  expect(await automation.observe()).toEqual(first)
+  expect(page.ariaSnapshot).toHaveBeenCalledOnce()
+  version = "v2"
+  await automation.observe()
+  automation.markChanged()
+  await automation.observe()
+  page.emit("frameattached")
+  await automation.observe()
+  const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1600)
+  try { await automation.observe() } finally { clock.mockRestore() }
+  expect(page.ariaSnapshot).toHaveBeenCalledTimes(5)
+  version = null
+  await automation.observe()
+  await automation.observe()
+  expect(page.ariaSnapshot).toHaveBeenCalledTimes(7)
+})
+
+it("does not cache a snapshot that changed during capture or lost its revision probe", async () => {
+  const page = Object.assign(new EventEmitter(), { ariaSnapshot: vi.fn(async () => "Report") })
+  const revision = vi.fn().mockResolvedValueOnce("a").mockResolvedValue("b")
+  const automation = new OwnedPageAutomation(page as unknown as Page, revision)
+  await automation.observe()
+  await automation.observe()
+  revision.mockRejectedValueOnce(new Error("unavailable"))
+  await automation.observe()
+  expect(page.ariaSnapshot).toHaveBeenCalledTimes(3)
+})
+
 it("defers loading playwright-core/lib/coreBundle until a supported tool runs", () => {
   // Other tests use the real handlers. A fresh Node process gives this check a cold module cache.
   const probe = `
@@ -209,9 +244,8 @@ it("waits for loading to disappear before checking the result, even when the res
     .then(() => {
       completed = true
     })
-  await new Promise<void>((resolve) => setImmediate(resolve))
+  await vi.waitFor(() => expect(loading.waitFor).toHaveBeenCalledWith({ state: "hidden" }))
   expect(completed).toBe(false)
-  expect(loading.waitFor).toHaveBeenCalledWith({ state: "hidden" })
   expect(result.waitFor).not.toHaveBeenCalled()
   hide()
   await pending

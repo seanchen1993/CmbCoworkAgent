@@ -1,7 +1,12 @@
 import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import { assertHarnessConfigAvailable, FEATURE_V2_FILE } from "./config-v2"
+import { stat } from "node:fs/promises"
+import type { BotBoardProject } from "../../shared/bots/work"
+import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import type { Worker } from "node:worker_threads"
+import type { BotProjectPage, BotProjectPageQuery } from "../../shared/bots/project-page"
+import type { BotWorkWorkspace } from "../../shared/bots/work"
 import { getOpenworkDir } from "../storage"
 import type {
   HarnessBoardCatalogPageInput,
@@ -11,6 +16,7 @@ import {
   HARNESS_CATALOG_MAX_RESPONSE_BYTES,
   HARNESS_DIALOG_TIPS_MAX_RESPONSE_BYTES,
   HARNESS_LEAN_TOKEN_MAX_RESPONSE_BYTES,
+  type BotCatalogRequest,
   type HarnessCatalogReadRequest,
   type SidebarFeatureTimesRequest,
   type HarnessDialogTipsResult,
@@ -133,12 +139,19 @@ export class HarnessCatalogClient {
     input: HarnessBoardCatalogPageInput,
     scope: string
   ): Promise<HarnessBoardCatalogPageResult> {
+    return this.readCatalog({ type: "read-page", input }, scope)
+  }
+
+  readCatalog(request: Extract<BotCatalogRequest, { type: "bot-board-projects" }>, scope: string): Promise<BotBoardProject[]>
+  readCatalog(request: { type: "read-page"; input: HarnessBoardCatalogPageInput }, scope: string): Promise<HarnessBoardCatalogPageResult>
+  readCatalog(request: Extract<BotCatalogRequest, { type: "bot-project-page" }>, scope: string): Promise<BotProjectPage>
+  readCatalog(request: Extract<BotCatalogRequest, { type: "bot-project-directory" }>, scope: string): Promise<Extract<BotWorkWorkspace, { kind: "project" }> | undefined>
+  async readCatalog(request: BotCatalogRequest | { type: "read-page"; input: HarnessBoardCatalogPageInput }, scope: string): Promise<unknown> {
     const openworkDir = getOpenworkDir()
     return this.request(scope, {
-      type: "read-page",
+      ...request,
       projectStorePath: join(openworkDir, "harness-board-projects.json"),
       pluginStorePath: join(openworkDir, "plugins.json"),
-      input,
       maxResponseBytes: HARNESS_CATALOG_MAX_RESPONSE_BYTES
     })
   }
@@ -153,6 +166,7 @@ export class HarnessCatalogClient {
   private async request<T>(
     scope: string,
     message:
+      | (BotCatalogRequest & Omit<HarnessCatalogReadRequest, "type" | "input" | "requestId" | "cancelBuffer">)
       | Omit<HarnessCatalogReadRequest, "requestId" | "cancelBuffer">
       | Omit<SidebarFeatureTimesRequest, "requestId" | "cancelBuffer">
   ): Promise<T> {
@@ -347,6 +361,28 @@ export function readHarnessCatalogPageInWorker(
   scope: string
 ): Promise<HarnessBoardCatalogPageResult> {
   return getDefaultClient().readPage(input, scope)
+}
+
+export async function readBotBoardProjectsInWorker(ids?: readonly string[]): Promise<BotBoardProject[]> {
+  if (ids?.length === 0) return []
+  // A new profile has no project registry. Leave the catalog worker asleep until it is needed.
+  try {
+    await stat(join(getOpenworkDir(), "harness-board-projects.json"))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw error
+  }
+  return getDefaultClient().readCatalog({ type: "bot-board-projects", ids }, "bot-board-projects:" + randomUUID())
+}
+
+export function readBotProjectPageInWorker(input: BotProjectPageQuery) {
+  return getDefaultClient().readCatalog(
+    { type: "bot-project-page", input }, "bot-project-page:" + randomUUID())
+}
+
+export function findBotProjectDirectoryInWorker(path: string) {
+  return getDefaultClient().readCatalog(
+    { type: "bot-project-directory", path }, "bot-project-directory:" + randomUUID())
 }
 
 export function cancelHarnessCatalogScope(scope: string): void {

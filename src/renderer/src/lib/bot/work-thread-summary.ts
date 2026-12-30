@@ -4,17 +4,18 @@ import { isManagedLocalWorkConversation } from "../thread-classification"
 import type { ThreadActions } from "../thread-context"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { Thread } from "../../types"
-import type { BotWorkItem } from "../../../../shared/bots/work"
+import { isLocalBotWork, nativeBotWorkAudience, nativeBotWorkSource, type BotWorkItem } from "../../../../shared/bots/work"
 
 export function matchesBoundBotWorkThreadSummary(thread: Thread, work: BotWorkItem): boolean {
   const link = work.conversation, metadata = thread.metadata
+  const source = nativeBotWorkSource(work)
   return link?.state === "bound" && link.ref.kind === "local_thread" &&
     thread.thread_id === work.threadId && thread.thread_id === link.ref.threadId &&
     new Date(thread.created_at).getTime() === link.ref.incarnation.legacyCreatedAt &&
     metadata?.botLocalConversation === true && metadata.botHostId === "local" &&
     metadata.botId === work.botId && metadata.botWorkId === work.id &&
-    metadata.botAudienceKey === work.audienceKey && (metadata.botMockBindingId ?? null) === (work.source?.bindingId ?? null) &&
-    (!work.source || (metadata.botMockConversationId === work.source.conversationId && metadata.botMockGrantVersion === work.source.grantVersion)) &&
+    metadata.botAudienceKey === nativeBotWorkAudience(work) && (metadata.botMockBindingId ?? null) === (source?.bindingId ?? null) &&
+    (!source || (metadata.botMockConversationId === source.conversationId && metadata.botMockGrantVersion === source.grantVersion)) &&
     metadata.botWorkOrigin === link.origin
 }
 
@@ -38,25 +39,35 @@ export async function ensureBotWorkThreadSummary(
   }
 }
 
+export function canOpenBotWorkInChat(client: BotClient, work: BotWorkItem): boolean {
+  return client.hostId === "local" && !!client.conversations && !work.spaceId &&
+    !work.deletionPending && !work.deletionCommitted && isLocalBotWork(work) &&
+    (!work.source || (work.source.transport === "im" && work.source.audienceKey === work.audienceKey))
+}
+
 export async function resolveBotWorkThreadForNavigation(
   client: BotClient,
   work: BotWorkItem,
   isCurrent: () => boolean
 ): Promise<string | null> {
   if (!isCurrent()) return null
-  if (client.hostId !== "local" || !client.conversations || work.source || work.audienceKey !== "desktop")
-    throw new Error("此任务没有可打开的本机会话。")
   if (work.deletionPending || work.deletionCommitted)
     throw new Error("此任务正在删除或已删除，无法打开。")
+  if (!client.conversations || !canOpenBotWorkInChat(client, work))
+    throw new Error("此任务没有可打开的本机会话。")
 
-  // The Host verifies or exposes the existing task thread. Opening it does not take control.
-  const original = await client.conversations.expose(work.botId, work.id)
+  // A task created in the App after connecting the Bot to a group can still be unbound.
+  // Expose its existing thread through the Host without changing the original audience.
+  const original = work.audienceKey !== "desktop" && work.conversation?.state === "bound"
+    ? (await client.conversations.resolve(work.threadId))?.work
+    : await client.conversations.expose(work.botId, work.id)
   if (!isCurrent()) return null
+  if (!original) throw new Error("原任务关联已变化，无法打开。")
   const link = original.conversation
   const expectedRef = work.conversation?.ref
   if (
     original.botId !== work.botId || original.id !== work.id || original.threadId !== work.threadId ||
-    original.source || original.audienceKey !== "desktop" || original.deletionPending || original.deletionCommitted ||
+    !canOpenBotWorkInChat(client, original) || original.audienceKey !== work.audienceKey ||
     link?.ref.kind !== "local_thread" || link.ref.threadId !== original.threadId ||
     (link.state !== "bound" && link.state !== "detached") ||
     (work.conversation?.state === "detached") !== (link.state === "detached")

@@ -3,6 +3,11 @@ import { BaseChatModel } from "@langchain/core/language_models/chat_models"
 import { createAgent, tool } from "langchain"
 import { z } from "zod"
 import { describe, it, expect, vi } from "vitest"
+import * as hookRunner from "../hooks/required-skill"
+import { createHookScope } from "../hooks/scope"
+import { registerBotTools } from "./bot-tool-admission"
+import { createToolHookMiddleware } from "./tool-hooks"
+import { createForegroundWorkBudget, createForegroundWorkBudgetMiddleware } from "./foreground-work-budget"
 import {
   acceptedBotDispatch,
   hasOutstandingBotRequest,
@@ -11,6 +16,7 @@ import {
 } from "./bot-dispatch-feedback"
 import { createTurnCompletionGateMiddleware } from "./turn-completion-integrity"
 import { createOpeningReplyReminderMiddleware } from "./opening-reply-reminder"
+import { createCollaborationExecutionTool } from "../bots/tools"
 import { TURN_COMPLETION_GATE_MARKER_PREFIX } from "../../shared/checkpoint-transcript"
 import {
   createCurrentRunMessageQueueMiddleware,
@@ -62,6 +68,30 @@ class Model extends BaseChatModel {
 }
 
 describe("Bot dispatch feedback", () => {
+  it("hands a peer assignment off at the actual graph boundary without an extra model turn or greeting", async () => {
+    const args = { title: "分析依赖", goal: "复用清单，检查剩余依赖" }
+    const model = new Model([new AIMessage({ content: "", tool_calls: [
+      { id: "transfer", name: "bot_work_create", args, type: "tool_call" }
+    ] })])
+    const transfer = vi.fn()
+    const budget = createForegroundWorkBudget({ maxOperations: 0, yieldCommand: vi.fn(), collaboration: true })
+    expect(budget.beforeTool("execute", {})).toContain("bot_work_create")
+    const agent = createAgent({
+      model,
+      tools: registerBotTools([createCollaborationExecutionTool(new AbortController().signal, transfer)]),
+      middleware: [
+        createForegroundWorkBudgetMiddleware(budget),
+        createTurnCompletionGateMiddleware({ ownerRunToken: "transfer", checkFinalDelivery: () =>
+          transfer.mock.calls.length ? undefined : budget.checkFinal() }),
+        createBotDispatchFeedbackMiddleware(() => transfer.mock.calls.length ? "end" : "continue")
+      ]
+    })
+    const output = await agent.invoke({ messages: [user()] }, { configurable: { thread_id: "transfer" } })
+    expect(transfer).toHaveBeenCalledExactlyOnceWith(args)
+    expect(model.calls).toBe(1)
+    expect(output.messages.some(message => AIMessage.isInstance(message) && !!message.content)).toBe(false)
+  })
+
   it("uses the current request's acknowledgement and verified receipt", () => {
     expect(botDispatchFeedback([user(), dispatch(), result()])).toEqual({
       requestMessageId: "request",
@@ -83,6 +113,11 @@ describe("Bot dispatch feedback", () => {
     const handoff = dispatch()
     handoff.tool_calls![0].args.confirmation = confirmation
     expect(botDispatchFeedback([user(), handoff, result()])?.acknowledgement).toBe("我来处理这件事，结果发回这里。")
+  })
+  it("formats a fallback receipt using the explicit language, independent of quoted text", () => {
+    const handoff = dispatch()
+    handoff.tool_calls![0].args.confirmation = { kind: "continue", text: "mismatched", language: "en" }
+    expect(botDispatchFeedback([user(), handoff, result()])?.acknowledgement).toContain("I'll take care")
   })
   it("combines a verified finding and the Bot's confirmation in one message", () => {
     const handoff = dispatch()
@@ -157,12 +192,20 @@ describe("Bot dispatch feedback", () => {
       ])
     ).toBeDefined()
   })
-  it("distinguishes an actual additional instruction from the assigned result's return address", () => {
+  it("validates a separate request against its source without interpreting the quoted words", () => {
     const source = "请开任务分析日志，直接在这里回复。另请计算：19 加 23 是多少？"
     expect(hasOutstandingBotRequest({ remainingRequest: "用户还要求把结论直接在本对话中回复。" }, source)).toBe(false)
-    expect(hasOutstandingBotRequest({ remainingRequest: "直接在这里回复。" }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({}, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: source }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "return", quote: "直接在这里回复。" } }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "answer", quote: "19 加 23 是多少？" } }, source)).toBe(true)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "other_destination", quote: "抄送乙组" } }, source)).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "other_destination", quote: "抄送乙组" } }, "完成后请抄送乙组")).toBe(true)
     expect(hasOutstandingBotRequest({ remainingRequest: "19 加 23 是多少？" }, source)).toBe(true)
-    expect(hasOutstandingBotRequest({ remainingRequest: "reply here" }, "Check these records and reply here")).toBe(false)
+    expect(hasOutstandingBotRequest({}, "Check these records and reply here")).toBe(false)
+    expect(hasOutstandingBotRequest({ remainingRequest: { kind: "answer", quote: "reply here" } },
+      "Start a task. Also translate the phrase reply here")).toBe(true)
+    expect(hasOutstandingBotRequest({ remainingRequest: "另外交办" }, "检查后直接回复")).toBe(false)
     expect(hasOutstandingBotRequest({ finishTurn: false }, source)).toBe(true)
   })
   it("rejects forged, mismatched, failed and merely reopened/starting receipts", () => {
@@ -185,11 +228,11 @@ describe("Bot dispatch feedback", () => {
       expect(
         acceptedBotDispatch(
           "bot_feature_update",
-          { action: "manage" },
+          { action: "start" },
           JSON.stringify({
             kind: "bot-work-receipt",
             operation: "bot_feature_update",
-            receipt: { operation: { id: "op", action: "manage", state, runId: "run" } }
+            receipt: { operation: { id: "op", action: "start", state, runId: "run" } }
           })
         )
       ).toBe(false)
@@ -197,11 +240,11 @@ describe("Bot dispatch feedback", () => {
     expect(
       acceptedBotDispatch(
         "bot_feature_update",
-        { action: "manage" },
+        { action: "start" },
         JSON.stringify({
           kind: "bot-work-receipt",
           operation: "bot_feature_update",
-          receipt: { operation: { id: "op", action: "manage", state: "active", runId: "run" } }
+          receipt: { action: "start", accepted: true }
         })
       )
     ).toBe(true)
@@ -239,6 +282,68 @@ describe("Bot dispatch feedback", () => {
       expect(visible).toHaveLength(1)
     }
   )
+  it("keeps an accepted dispatch but lets the host finish an outstanding public reply", async () => {
+    const model = new Model([dispatch(), new AIMessage("请核对这份数据")])
+    const create = vi.fn(async () => receipt())
+    const agent = createAgent({
+      model,
+      tools: [tool(create, { name: "bot_work_create", description: "dispatch",
+        schema: z.object({ finishTurn: z.boolean() }) })],
+      middleware: [createBotDispatchFeedbackMiddleware(feedback => feedback ? "continue" : undefined)]
+    })
+    const output = await agent.invoke({ messages: [user()] })
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(model.calls).toBe(2)
+    expect(output.messages.at(-1)?.content).toBe("请核对这份数据")
+    expect(output.messages.some(message => message.id?.startsWith("bot-dispatch-"))).toBe(false)
+  })
+
+  it.each([false, true])("keeps the accepted handoff after PostToolUse feedback (review=%s)", async review => {
+    const hook = vi.spyOn(hookRunner, "runHooksEnriched").mockImplementation(async (_hooks, event) =>
+      event !== "PostToolUse" ? null : {
+        exitCode: 1, stdout: "", stderr: "", blocked: false,
+        additionalContext: "工作区忙，后置检查未运行。",
+        ...(review ? { decision: "block" as const, reason: "核对操作回执" } : {})
+      })
+    try {
+      const budget = createForegroundWorkBudget({ maxOperations: 0, yieldCommand: vi.fn() })
+      budget.beforeTool("execute", {})
+      expect(budget.checkFinal()).toBeDefined()
+      const model = new Model([dispatch(), new AIMessage("已核对回执。")])
+      const create = vi.fn(async () => receipt())
+      const agent = createAgent({
+        model,
+        tools: registerBotTools([tool(create, { name: "bot_work_create", description: "dispatch",
+          schema: z.object({ finishTurn: z.boolean() }) })]),
+        middleware: [
+          createForegroundWorkBudgetMiddleware(budget),
+          createToolHookMiddleware({
+            threadId: "post-tool", workspacePath: ".", hookScope: createHookScope(),
+            resolveHooksForContext: () => []
+          }),
+          createBotDispatchFeedbackMiddleware(() => {})
+        ]
+      })
+      const output = await agent.invoke({ messages: [user()] })
+      const message = output.messages.find(ToolMessage.isInstance)!
+      expect(message.tool_call_id).toBe("call")
+      expect(message.content).toContain("工作区忙，后置检查未运行。")
+      expect(create).toHaveBeenCalledTimes(1)
+      expect(budget.checkFinal()).toBeUndefined()
+      expect(model.calls).toBe(review ? 2 : 1)
+
+      const accepted = (m: ToolMessage) => acceptedBotDispatch("bot_work_create", {}, m)
+      expect(accepted(message)).toBe(true)
+      expect(accepted(new ToolMessage({ ...message, name: "bot_work_send" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, tool_call_id: "different" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, status: "error" }))).toBe(false)
+      expect(accepted(new ToolMessage({ ...message, content: message.content + "!" }))).toBe(false)
+      expect(accepted(new ToolMessage({ tool_call_id: "call", content: message.content }))).toBe(false)
+    } finally {
+      hook.mockRestore()
+    }
+  })
+
   it("delivers a steer injected during dispatch instead of ending on the previous receipt", async () => {
     const thread = "feedback-steer",
       run = "feedback-steer-run"
@@ -285,4 +390,30 @@ describe("Bot dispatch feedback", () => {
       clearCurrentRunMessageQueue(thread, run)
     }
   })
+})
+
+it.each([
+  ["existing", "接着核对原来的需求。"],
+  ["new", "已在新会话中开启「报表」的托管。"],
+  [undefined, "已接受「报表」的托管请求。"]
+] as const)("confirms Feature start using the actual session mode %s", (sessionMode, expected) => {
+  const name = "bot_feature_update"
+  const args = { action: "start", slug: "报表", confirmation: { kind: "continue", text: "接着核对原来的需求。" } }
+  const assistant = new AIMessage({ content: "", tool_calls: [{ id: "call", name, args }] })
+  const result = new ToolMessage({ tool_call_id: "call", name, content: JSON.stringify({
+    kind: "bot-work-receipt", operation: name,
+    receipt: { action: "start", slug: args.slug, accepted: true, sessionMode }
+  }) })
+  expect(botDispatchFeedback([user(), assistant, result])?.acknowledgement).toBe(expected)
+})
+
+it("counts queued Feature input as accepted but leaves the user reply to the model", () => {
+  const name = "bot_feature_update"
+  const args = { action: "send" }
+  const assistant = new AIMessage({ content: "", tool_calls: [{ id: "call", name, args }] })
+  const queued = new ToolMessage({ tool_call_id: "call", name, content: JSON.stringify({
+    kind: "bot-work-receipt", operation: name, receipt: { ...args, accepted: true, deliveryState: "queued" }
+  }) })
+  expect(acceptedBotDispatch(name, args, queued)).toBe(true)
+  expect(botDispatchFeedback([user(), assistant, queued])).toBeUndefined()
 })

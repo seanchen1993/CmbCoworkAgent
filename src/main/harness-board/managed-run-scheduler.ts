@@ -15,7 +15,7 @@ import { resolveManagedRunModelSelection } from "../../shared/managed-run-model"
 
 interface SchedulerRuntime {
   start(schedule: ManagedRunSchedule): Promise<ManagedRunSummary>
-  changed(event: ManagedRunScheduleChange): void
+  changed(event: ManagedRunScheduleChange, startedRun?: ManagedRunSummary): void
 }
 
 export class ManagedRunScheduler {
@@ -23,17 +23,17 @@ export class ManagedRunScheduler {
 
   constructor(private readonly store: ManagedRunScheduleStore) {}
 
-  private publish(projectId: string, featureId: string, schedule: ManagedRunSchedule | null): void {
+  private publish(projectId: string, featureId: string, schedule: ManagedRunSchedule | null, startedRun?: ManagedRunSummary): void {
     try {
-      this.runtime?.changed({ projectId, featureId, schedule })
+      this.runtime?.changed({ projectId, featureId, schedule }, startedRun)
     } catch (error) {
       console.warn("[ManagedRunScheduler] Failed to publish schedule change:", error)
     }
   }
 
-  private save(row: ManagedRunSchedule): void {
+  private save(row: ManagedRunSchedule, startedRun?: ManagedRunSummary): void {
     this.store.update(row)
-    this.publish(row.projectId, row.featureId, row)
+    this.publish(row.projectId, row.featureId, row, startedRun)
   }
 
   private remove(row: ManagedRunSchedule): void {
@@ -56,6 +56,10 @@ export class ManagedRunScheduler {
     }
   }
 
+  botOperationIds(): string[] {
+    return this.store.botOperationIds()
+  }
+
   listActive(): ManagedRunSchedule[] {
     return this.store.listActive()
   }
@@ -64,7 +68,7 @@ export class ManagedRunScheduler {
     return this.store.hasActiveProject(projectId)
   }
 
-  create(input: ManagedRunScheduleInput, now = new Date()): ManagedRunSchedule {
+  create(input: ManagedRunScheduleInput, now = new Date(), botOperationId?: string): ManagedRunSchedule {
     this.assertFuture(input.scheduledAt, now)
     if (!input.workspacePath?.trim()) throw new Error("请选择本次托管使用的会话工作区")
     if (this.get(input.projectId, input.featureId)) {
@@ -80,6 +84,7 @@ export class ManagedRunScheduler {
       modelSelection: resolveManagedRunModelSelection(input.modelSelection),
       scheduledAt: input.scheduledAt,
       scheduleId: randomUUID(),
+      botOperationId,
       status: "pending",
       createdAt: timestamp,
       updatedAt: timestamp
@@ -156,8 +161,9 @@ export class ManagedRunScheduler {
   }
 
   private async launch(row: ManagedRunSchedule): Promise<void> {
+    let run: ManagedRunSummary | undefined
     try {
-      const run = await this.runtime!.start(row)
+      run = await this.runtime!.start(row)
       if (run.status !== "running" && run.status !== "completed") {
         throw new Error(run.failureReason || "托管启动失败，请查看托管运行记录")
       }
@@ -168,7 +174,7 @@ export class ManagedRunScheduler {
         status: "failed",
         updatedAt: formatGmt8Timestamp(),
         failureReason: error instanceof Error ? error.message : String(error)
-      })
+      }, run)
     }
   }
 }

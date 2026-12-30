@@ -8,7 +8,7 @@ export function createBotThreadReplyResolver(
   threadId: string,
   row: ThreadIncarnationRow,
   metadata: Record<string, unknown>,
-  host: Pick<LocalBotHost, "getBot" | "getWork" | "messageOrigins">
+  host: Pick<LocalBotHost, "getBot" | "getWork" | "messageOrigins" | "projectConfigForThread" | "projectMessageOrigins">
 ):
   | ((
       messageIds: string[]
@@ -22,10 +22,17 @@ export function createBotThreadReplyResolver(
     return undefined
   let workId: string | undefined
   let botId: string
+  let project = false
   try {
     const bot = host.getBot(metadata.botId)
     botId = bot.id
-    if (bot.threadId !== threadId) {
+    if (metadata.botSpaceId != null && metadata.botWorkId == null) {
+      const config = host.projectConfigForThread(threadId, botId)
+      if (!config || config.spaceId !== metadata.botSpaceId ||
+          config.imChannels?.some(channel => channel.channelType === "group" && channel.state === "active"))
+        return undefined
+      project = true
+    } else if (bot.threadId !== threadId) {
       if (typeof metadata.botWorkId !== "string") return undefined
       const work = host.getWork(botId, metadata.botWorkId)
       if (work.botId !== botId || work.threadId !== threadId) return undefined
@@ -42,8 +49,8 @@ export function createBotThreadReplyResolver(
   // One batched lookup per bounded search window, never one query per message.
   return (messageIds) =>
     new Map(
-      host
-        .messageOrigins(botId, messageIds, undefined, workId)
+      (project ? host.projectMessageOrigins(botId, messageIds, threadId)
+        : host.messageOrigins(botId, messageIds, undefined, workId))
         .flatMap(({ requestId, origin }) =>
           origin.kind === "user" && origin.replyTo ? [[requestId, origin.replyTo]] : []
         )

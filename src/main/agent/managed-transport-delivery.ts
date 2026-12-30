@@ -1,5 +1,6 @@
 import type { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import type { BrowserWindow } from "electron"
+import type { ToolInvocation } from "../../shared/tool-phase"
 import type { AgentRunDelivery } from "./agent-run-service"
 import { broadcastToRenderers, mirrorStandardTurnStreamToRenderer } from "./renderer-stream-mirror"
 import { StreamConverter, type SchedulerRendererEvent } from "./stream-converter"
@@ -95,6 +96,9 @@ function toRendererEvents(converter: StreamConverter, payload: unknown): Schedul
   }
   if (envelope.type === "custom") {
     const data = (envelope.data ?? {}) as Record<string, unknown>
+    if (data.type === "tool_phase" && data.invocation) {
+      converter.observeMainTool(data.invocation as ToolInvocation)
+    }
     if (data.type === "current_run_user_injected") {
       return converter.processCurrentRunUserInjected(data)
     }

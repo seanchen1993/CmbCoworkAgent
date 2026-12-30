@@ -1,7 +1,8 @@
 import { deliveredHistoryInputs } from "./provider-input-projection"
 import { pendingBotSnapshotPaths } from "./file-job-recovery"
 import { sweepBotImageInputs } from "./image-import"
-import { getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
+import { managedRunScheduler } from "../harness-board/managed-run-scheduler"
+import { getFeatureThreadSummaries, getThreadCore, getThreadMessagesByIds, getThreadMessagesAfterAnyId } from "../db"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { createBotNotificationDispatcher } from "./notification-dispatch"
 import { BotError } from "../../shared/bots/contracts"
@@ -17,11 +18,18 @@ import { buildEventContext, getEventReporter } from "../services/event-reporter"
 import { LocalBotHost } from "./host"
 import { verifyWorkConversationThread } from "./conversation-link-authority"
 import { createLocalBotRunPort, prepareBotThread } from "./runtime-adapter"
-import { announceBotResultMessage, persistScheduledBotResultMessage } from "./work-result-publication"
+import { projectResourceWorkspace } from "./project-resource"
+import { announceBotResultMessage, persistScheduledBotResultMessage, restoreCombinedResultLinks } from "./work-result-publication"
+import { verifiedWorkResultThread } from "./work-result-thread"
 import { BotMemoryService } from "./memory"
 import { computeNextRunAt } from "../storage"
+import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
+import { notifyAlways, notifyIfBackground } from "../services/notify"
+import { emitAppAttention } from "../app-attention-events"
+import { botImReplyText } from "../services/im/bot-reply-text"
+import { openBoardHandoff } from "./feature-window"
+import { WORK_IM_MILESTONES } from "./work-im-sync"
 import { BotBrowserService } from "./browser"
-import { startElectronBotBrowser } from "./electron-browser-engine"
 import { botDirectory } from "./paths"
 import { createBotMemoryMaintainer } from "./memory-summary-adapter"
 import { isBotMemoryEnabled } from "./memory-policy"
@@ -32,10 +40,12 @@ import { botHistoryDeliveryScope, botHistoryInputProjection, deleteBotThreadHist
   setBotHistoryInputSource } from "./history-input-projection"
 import { parseBotFileDelivery, parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { getLocalThreadRunLease } from "../agent/thread-run-lease"
-import { getPendingUserInputForThread, submitUserInputResponse } from "../services/user-input"
+import { bindWorkUserInputResponse, getPendingUserInputForThread, submitUserInputResponse, subscribeDesktopUserInputChanges } from "../services/user-input"
 import { botWorkApprovals } from "./work-approvals"
 import { readForkInputProjections } from "./fork-input-projection"
+import { onHarnessStageChanged } from "../services/harness-stage-attribution"
 import { onHarnessFeatureCatalogChange } from "../harness-board/feature-catalog-lifecycle"
+import { botFeatureDecisionRoutes } from "../services/im/bot-interaction-route"
 
 let host: LocalBotHost | undefined
 let telemetry: BotTelemetryReporter | undefined
@@ -45,22 +55,23 @@ let browser: BotBrowserService | undefined
 let summaries: BotMemoryMaintainer | undefined
 let shutdown: Promise<void> | undefined
 let stopFollowingCatalog: (() => void) | undefined
+let stopFeatureStageObserver: (() => void) | undefined
 let catalogRefresh = Promise.resolve()
 const nextFeatureCheck = new Map<string, number>()
 
 /** Opening several conversations should not launch duplicate plugin inspections. The board's
  * own successful inspections and project deletes still reach the host immediately. */
-export function refreshBotFeatureProjects(projectIds: readonly string[]): Promise<void> {
-  if (shutdown || !projectIds.length) return Promise.resolve()
+export function refreshBotFeatureProjects(projectIds: readonly string[], bindingIds: readonly string[] = []): Promise<void> {
+  if (shutdown || (!projectIds.length && !bindingIds.length)) return Promise.resolve()
   const now = Date.now()
   for (const [id, until] of nextFeatureCheck) if (until <= now) nextFeatureCheck.delete(id)
   const due = [...new Set(projectIds)].filter((id) => !nextFeatureCheck.has(id))
-  if (due.length) {
+  if (due.length || bindingIds.length) {
     for (const id of due) nextFeatureCheck.set(id, Infinity)
     catalogRefresh = catalogRefresh.then(async () => {
       try {
         if (!shutdown)
-          await (await import("../harness-board/service")).refreshFollowedHarnessProjects(due)
+          await (await import("../harness-board/service")).refreshFollowedHarnessProjects(due, bindingIds)
       } catch (error) {
         console.warn("[BotFeatures] Could not refresh followed projects", error)
       } finally {
@@ -78,9 +89,22 @@ export function getBotGroupFileWorkspace(groupId: string): string {
 }
 
 export function getBotBrowserService(): BotBrowserService {
-  return (browser ??= new BotBrowserService(
-    () => startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile")),
+  if (!browser) getLocalBotHost()
+  return browser!
+}
+
+function createBotBrowserService(store: BotStore): BotBrowserService {
+  return new BotBrowserService(
+    async () => {
+      const { startElectronBotBrowser } = await import("./electron-browser-engine")
+      return startElectronBotBrowser(join(getCmbCoworkAgentDataRoot(), "bots", "browser-profile"))
+    },
     (scope) => {
+      if (scope.startsWith("project-")) {
+        const [threadId, botId] = scope.slice(8).split("--")
+        const current = projectResourceWorkspace(getLocalBotHost(), botId, threadId)
+        return current.validateLive().then(() => current.workspace)
+      }
       if (scope.startsWith("work-")) {
         const [workId, botId] = scope.slice(5).split("--")
         const work = getLocalBotHost().getWork(botId, workId),
@@ -90,9 +114,17 @@ export function getBotBrowserService(): BotBrowserService {
             throw new BotError("CONFLICT", "原任务会话关联不可用")
           const metadata = JSON.parse(row.metadata || "{}")
           verifyWorkConversationThread(work, row, metadata)
-          return metadata.workspacePath
+          if (!work.spaceId) return metadata.workspacePath
+          if (metadata.workspacePath !== work.workspace?.path)
+            throw new BotError("CONFLICT", "任务工作目录已变化")
         }
-        if (work.workspace) return work.workspace.path
+        if (work.workspace) {
+          const { path } = work.workspace
+          return work.spaceId
+            ? getLocalBotHost().assertProjectWorkspace(botId, work.parentThreadId, path).then(() => path)
+            : path
+        }
+        if (work.spaceId) throw new BotError("CONFLICT", "项目任务工作目录不可用")
         if (work.source) {
           getLocalBotHost().browserScope(scope)
           return botDirectory(
@@ -120,8 +152,10 @@ export function getBotBrowserService(): BotBrowserService {
             : scope
       )
     },
-    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope)
-  ))
+    (viewer, scope) => getLocalBotHost().hasPersonalBrowserScope(viewer, scope),
+    undefined, undefined,
+    { get: scope => store.getWorkBrowserTabs(scope), set: (scope, tabs) => store.setWorkBrowserTabs(scope, tabs) }
+  )
 }
 
 export function getBotMemoryService(): BotMemoryService {
@@ -135,6 +169,10 @@ export function initializeBotNotificationDispatch(): void {
   pendingNotificationScheduler.setManagedDispatcher((notice) =>
     shutdown ? Promise.resolve(true) : dispatch(notice)
   )
+}
+
+export function currentLocalBotHost(): LocalBotHost | undefined {
+  return shutdown ? undefined : host
 }
 
 export function getLocalBotHost(): LocalBotHost {
@@ -299,12 +337,15 @@ export function getLocalBotHost(): LocalBotHost {
           } catch {
             throw new BotError("CONFLICT", "原消息会话元数据无效")
           }
+          const spaceId = work?.spaceId ?? (threadId.startsWith("bot-space-")
+            ? store.projectConfigForThread(threadId, botId)?.spaceId : undefined)
           if (work?.conversation) verifyWorkConversationThread(work, row, metadata)
           else if (
             metadata.botHostId !== "local" ||
             metadata.botId !== botId ||
             metadata.botGroupId != null ||
-            (metadata.botWorkId ?? undefined) !== work?.id
+            (metadata.botWorkId ?? undefined) !== work?.id ||
+            (metadata.botSpaceId ?? null) !== (spaceId ?? null)
           )
             throw new BotError("CONFLICT", "原消息会话归属已改变")
           // Identity only: file-only messages are eligible; no transcript text is
@@ -319,25 +360,63 @@ export function getLocalBotHost(): LocalBotHost {
         },
         buildEventContext
       )
+    store.restoreCombinedPublications((parent, packet) => {
+      try {
+        const row = getThreadCore(parent)
+        const metadata = row && JSON.parse(row.metadata || "{}")
+        if (!metadata || metadata.botId !== packet.botId || metadata.botHostId !== "local") return false
+        for (const source of packet.sources ?? []) {
+          const owner = store.getWork(packet.botId, source.workId)
+          if (owner.parentThreadId !== parent || owner.threadId !== source.workThreadId ||
+              verifiedWorkResultThread(owner).incarnation !== source.incarnation) return false
+        }
+        return restoreCombinedResultLinks(parent, packet)
+      } catch {
+        // A removed or changed thread must not prevent the remaining Bots from starting.
+        return false
+      }
+    })
     const reclaimImageInputs = () => sweepBotImageInputs(root => [...store.managedImageSnapshotPaths(root), ...pendingBotSnapshotPaths()])
       .catch(error => console.warn("[Bots] Image selection cleanup failed", error?.code))
     void reclaimImageInputs()
+    browser = createBotBrowserService(store)
     host = new LocalBotHost(
       store,
       {
         ...createLocalBotRunPort(
           getBotMemoryService(),
           getLocalBotHost,
-          getBotBrowserService(),
+          browser,
           summaries
         ),
         ...botWorkApprovals,
         reclaimImageInputs,
-        validateSkillSelection: async (selection) => {
+        refreshProjectFeatures: async id => {
+          await (await import("../harness-board/service")).refreshFollowedHarnessProjects([id])
+        },
+        reportProjectBindingChange: async id => {
+          await (await import("../services/harness-status-reporter")).reportProjectSnapshotNow(id)
+        },
+        boardProjects: async ids => {
+          const { readBotBoardProjectsInWorker } = await import("../harness-board/catalog-client")
+          return readBotBoardProjectsInWorker(ids)
+        },
+        prepareProjectMainThread: (bot, config, workspace) => {
+          prepareBotThread(bot, { threadId: config.mainThreadId!, origin: { kind: "user" } },
+            undefined, undefined, false, { spaceId: config.spaceId, workspacePath: workspace.path })
+        },
+        validateSkillSelection: async (selection, bot) => {
           const { validateExplicitSkillReference } = await import("../agent/standard-thread-turn")
-          const error = await validateExplicitSkillReference(selection, undefined, undefined, true)
+          const { withBotTemplate } = await import("./template-scope")
+          const error = await withBotTemplate(bot, () => validateExplicitSkillReference(selection, undefined, bot.allowedSkillNames ?? undefined, true))
           if (error) throw new BotError("CONFLICT", error)
         },
+        subscribeWorkQuestionChanges: subscribeDesktopUserInputChanges,
+        bindWorkUserInputResponse,
+        scheduledFeatureOperationIds: () => managedRunScheduler.botOperationIds(),
+        featureThreadIds: (projectId, slug) =>
+          getFeatureThreadSummaries(projectId, slug).map((row) => row.thread_id),
+        pendingThreadUserInput: (threadId) => getPendingUserInputForThread(threadId),
         pendingUserInput: (task) => {
           const lease = getLocalThreadRunLease(task.threadId)
           return lease?.owner === "bot" && lease.runId === task.id
@@ -346,13 +425,32 @@ export function getLocalBotHost(): LocalBotHost {
         },
         answerUserInput: (response) => submitUserInputResponse(response, {
           notifyRenderer: true,
+          desktopMainFrame: true,
           reason: "已在原交办对话处理此问题。"
         }),
+        notifyBoardHandoff: event => {
+          const { workId, eventId, status, threadId } = event
+          const clean = (text: string) => botImReplyText(splitBotInlineReasoning(text).body)
+            .split("\n")[0].replace(/[`*_#]/g, "").trim()
+          const summary = clean(event.summary)
+          const label = status === "in_review" ? "审核中" : WORK_IM_MILESTONES[status]
+          emitAppAttention({ threadId, key: "board:" + eventId,
+            kind: status === "blocked" ? "task-error" : status === "in_review" ? "interaction" : "task-complete" })
+          notifyIfBackground(event.taskKey + " · " + clean(event.title).slice(0, 80),
+            summary && !/^(?:\{|\[|<|bot_)/.test(summary) ? label + " · " + summary : label,
+            () => openBoardHandoff(workId, eventId))
+        },
+        notifyTaskReminder: reminder => notifyAlways(reminder.title, reminder.message),
         scheduleObservationPublication: {
           persist: (bot, publication) => {
             if (bot.threadId !== publication.threadId) {
               const task = store.getTask(publication.taskId)
               const meta = JSON.parse(getThreadCore(publication.threadId)?.metadata || "{}")
+              const project = store.projectConfigForThread(publication.threadId, bot.id)
+              if (project && task.threadId === publication.threadId && task.botId === bot.id && !task.mockSource &&
+                  !task.workId && meta.botId === bot.id && meta.botHostId === "local" && !meta.botWorkId &&
+                  !meta.botMockBindingId && !meta.botGroupId && meta.botSpaceId === project.spaceId)
+                return persistScheduledBotResultMessage(publication)
               if (task.mockSource?.transport !== "im" || task.mockSource.personal || task.workId ||
                   task.threadId !== publication.threadId || task.botId !== bot.id ||
                   meta.botId !== bot.id || meta.botHostId !== "local" || meta.botWorkId ||
@@ -382,8 +480,8 @@ export function getLocalBotHost(): LocalBotHost {
       },
       Number.POSITIVE_INFINITY,
       console.error,
-      (input, from) =>
-        computeNextRunAt(
+      (input, from) => input.taskWakeup ? computeNextTaskWakeupAt(input, from)
+        : computeNextRunAt(
           input.frequency,
           from,
           input.runAtTime,
@@ -394,11 +492,27 @@ export function getLocalBotHost(): LocalBotHost {
     )
     telemetry = new BotTelemetryReporter(host.telemetry, getEventReporter)
     telemetry.start()
-    stopFollowingCatalog = onHarnessFeatureCatalogChange((id, slugs) => {
-      host?.reconcileProjectFeatures(id, slugs)
+    stopFollowingCatalog = onHarnessFeatureCatalogChange((id, slugs, change) => {
+      host?.reconcileProjectFeatures(id, slugs, change === "deleted")
       // A successful board inspection also satisfies a subsequent Bot panel refresh.
       if (nextFeatureCheck.get(id) !== Infinity) nextFeatureCheck.set(id, Date.now() + 60_000)
     })
+    botFeatureDecisionRoutes.clear()
+    const featureHost = host
+    void import("./feature-service").then(async ({ buildFeatureSnapshotSync, observeDecisions, refreshFeatureStage }) => {
+      if (shutdown || host !== featureHost) return
+      observeDecisions()
+      featureHost.setFeatureBoardProjection((projectId, slug) => buildFeatureSnapshotSync(featureHost, projectId, slug))
+      stopFeatureStageObserver = onHarnessStageChanged((projectId, slug) => {
+        if (featureHost.hasLinkedFeatureWork(projectId, slug))
+          void refreshFeatureStage(featureHost, projectId, slug, true).catch(console.warn)
+      })
+      for (const work of featureHost.listActiveFeatureWorks()) {
+        if (shutdown) return
+        await refreshFeatureStage(featureHost, work.projectId!, work.featureSlug!)
+      }
+      featureHost.featureBoardChanged()
+    }).catch(console.warn)
     setWorkConversationLookup((threadId) => host?.conversationLinks.forThread(threadId) ?? null)
     setBotHistoryInputSource({
       nativeBotId(threadId, row) {
@@ -423,6 +537,7 @@ export function getLocalBotHost(): LocalBotHost {
     })
     return host
   } catch (error) {
+    browser = undefined
     database.close()
     database = undefined
     throw error
@@ -486,6 +601,7 @@ export function removeLocalBotMessageReactionsForThreads(threadIds: readonly str
 export function stopLocalBotHost(): Promise<void> {
   if (shutdown) return shutdown
   stopFollowingCatalog?.()
+  stopFeatureStageObserver?.()
   shutdown = Promise.resolve().then(async () => {
     const results: PromiseSettledResult<unknown>[] = []
     results.push(...(await Promise.allSettled([host?.stop()])))

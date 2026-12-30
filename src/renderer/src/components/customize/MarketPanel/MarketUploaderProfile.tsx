@@ -1,5 +1,8 @@
 import type React from "react"
+import { useEffect, useState } from "react"
 import type { MarketItem } from "../../../api/market"
+import { buildUploaderIdCandidates } from "../../../../../shared/market-item-visibility"
+import { formatTopUserOrgName } from "../../dashboard/use-dashboard"
 
 export interface UploaderProfile {
   sapId: string
@@ -7,6 +10,55 @@ export interface UploaderProfile {
   orgName: string
   upperOrgLv0?: string
   upperOrgLv1?: string
+}
+
+export function useMarketUploaderProfiles(ids: string[], reloadToken?: number) {
+  const [profiles, setProfiles] = useState(() => new Map<string, UploaderProfile>())
+  useEffect(() => {
+    let active = true
+    const rawIds = [...new Set(ids.map((id) => id?.trim()).filter(Boolean))]
+    async function load() {
+      const next = new Map<string, UploaderProfile>()
+      if (rawIds.length && window.api?.dashboard?.userProfiles) {
+        const candidates = rawIds.map((id) => buildUploaderIdCandidates(id))
+        const response = await window.api.dashboard.userProfiles([...new Set(candidates.flat())], {
+          family: "customize-market"
+        })
+        if (!active) return
+        if (!response.success || !response.data)
+          throw new Error(response.error || "获取上传者信息失败")
+        const users = response.data.filter((user) => user?.sapId?.trim())
+        const exact = new Map(users.map((user) => [user.sapId.trim(), user]))
+        rawIds.forEach((id, index) => {
+          const aliases = candidates[index]
+          const exactId = aliases.find((alias) => exact.has(alias))
+          // Older directory records can embed the account number in a longer identifier.
+          const user = exactId
+            ? exact.get(exactId)
+            : users.find((u) => aliases.some((alias) => u.sapId.includes(alias)))
+          if (user)
+            next.set(id, {
+              ...user,
+              orgName: formatTopUserOrgName(
+                user.orgName || "",
+                user.upperOrgLv1 || "",
+                user.upperOrgLv0 || ""
+              )
+            })
+        })
+      }
+      if (active) setProfiles(next)
+    }
+    void load().catch((error) => {
+      if (!active) return
+      console.warn("[MarketPanel] Failed to load uploader profiles:", error)
+      setProfiles(new Map())
+    })
+    return () => {
+      active = false
+    }
+  }, [ids, reloadToken])
+  return profiles
 }
 
 export function getOrgSkillUploaderProfile(item: MarketItem): UploaderProfile | null {

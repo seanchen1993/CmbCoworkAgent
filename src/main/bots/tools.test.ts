@@ -12,6 +12,7 @@ import {
   symlink,
   rm
 } from "node:fs/promises"
+import { withFileOperation } from "../agent/file-operation-lock"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { projectBotExecution } from "../../renderer/src/lib/bot-execution-visibility"
@@ -519,6 +520,33 @@ it("delivers verified current-workspace files and rejects missing, private, link
     await expect(call(["核验 报告.md"])).rejects.toThrow("cancelled")
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+})
+
+it("stages two current screenshots as paths even when historical receipts are supported", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "bot-screenshots-"))
+  try {
+    const files = ["east.png", "west.png"]
+    for (const name of files) await writeFile(join(workspace, name), name)
+    const capture = vi.fn()
+    const [deliver] = createBotDeliveryTools(workspace, new AbortController().signal, capture, undefined,
+      false, undefined, "work", undefined, "thread", async () => undefined)
+    const call = { type: "tool_call" as const, name: deliver.name }
+    const invalid = await deliver.invoke({ ...call, id: "invalid", args: {
+      files: [{ filePath: "east.png", attachmentPath: "unverified.png" }]
+    } })
+    expect(invalid.status).toBe("error")
+    expect(capture).not.toHaveBeenCalled()
+    const result = await deliver.invoke({ ...call, id: "both", args: { files, selectionReason: "  " } })
+    expect(capture.mock.calls[0]?.[5]).toBeUndefined()
+    const receipt = parseBotFileDelivery(result.content)!
+    expect(receipt.map(file => file.name)).toEqual(files)
+    expect(await Promise.all(receipt.map(file => readFile(file.attachmentPath!, "utf8")))).toEqual(files)
+    expect(capture).toHaveBeenCalledTimes(1)
+    await deliver.invoke({ ...call, id: "variants", args: { files, selectionReason: "待选择版本" } })
+    expect(capture.mock.calls[1]?.[5]).toMatchObject({ selectionReason: "待选择版本" })
+  } finally {
+    await rm(workspace, { recursive: true, force: true })
   }
 })
 
@@ -1352,12 +1380,23 @@ it("imports only host-verified files from this exact peer handoff, preserving or
   }
 })
 
+it("keeps web actions in the task browser when following a skill", () => {
+  const browser = createBotBrowserTools(
+    { id: "private" } as BotDefinition,
+    new BotBrowserService(vi.fn()),
+    new AbortController().signal,
+    vi.fn()
+  ).find(entry => entry.name === "bot_browser")!
+  expect(browser.description).toContain("Follow applicable skills for the workflow")
+  expect(browser.description).toContain("use bot_browser for all webpage interactions")
+})
+
 it("exposes human browser help as a dedicated scope-bound tool with original error and cancellation semantics", async () => {
   const controller = new AbortController(),
     waiting = vi.fn()
   const act = vi.fn().mockResolvedValue("fresh page evidence")
   const helpChanged = vi.fn()
-  const fileLock = vi.fn(async (operation: () => Promise<string>) => operation())
+  const fileLock = vi.fn(async <T>(operation: () => Promise<T>) => operation()) as import("./browser").BotBrowserFileLock
   const help = createBotBrowserTools(
     { id: "private" } as BotDefinition,
     { act } as unknown as BotBrowserService,
@@ -1562,6 +1601,39 @@ function fixture(
 }
 
 describe("Bot schedule tool contract", () => {
+  it("lists live plans before old one-shots when history exceeds the model receipt limit", async () => {
+    const old: BotSchedule = {
+      id: "old", botId: "a", version: 2, name: "Reminder", message: "Review", frequency: "once",
+      enabled: false, runAt: "2027-01-01T01:00:00Z", nextRunAt: null,
+      lastTriggeredAt: "2027-01-01T01:00:00Z", timezone: "UTC"
+    }
+    const { schedule } = fixture({ kind: "user" }, [
+      ...Array.from({ length: 201 }, (_, i) => ({ ...old, id: "old-" + i })),
+      { ...old, id: "active", enabled: true, nextRunAt: "2099-05-01T01:00:00Z" },
+      { ...old, id: "queued", pendingOccurrenceId: "accepted" }
+    ])
+    const call = { type: "tool_call" as const, name: "bot_schedule", id: "list", args: { action: "list" } }
+    const list = await schedule.invoke(call)
+    const rows = JSON.parse(list.content)
+    expect(rows).toHaveLength(200)
+    expect(rows.slice(0, 2).map((row: BotSchedule) => row.id)).toEqual(["active", "queued"])
+    expect(botScheduleReceipt(call, list)).toEqual({ action: "list" })
+  })
+
+  it("keeps task plans out of bot_schedule even when visible in the user's snapshot", async () => {
+    const { schedule } = fixture({ kind: "user" }, [{
+      id: "plan", workId: "work", botId: "a", version: 1, desktopWork: true,
+      name: "任务定时计划", message: "个人提醒", frequency: "weekdays", runAtTime: "12:00",
+      enabled: false, nextRunAt: null, timezone: "Asia/Shanghai",
+      taskWakeup: { createdBy: "user", mode: "remind_only", kind: "periodic" }
+    }])
+    const call = { type: "tool_call" as const, name: "bot_schedule" }
+    const list = await schedule.invoke({ ...call, id: "list", args: { action: "list" } })
+    expect(JSON.parse(list.content)).toEqual([])
+    const remove = await schedule.invoke({ ...call, id: "remove", args: { action: "remove", id: "plan" } })
+    expect(remove.content).toContain("不存在该例行任务")
+  })
+
   it("confirms a retried save only for the exact schedule request", async () => {
     const { schedule, saveFollowUp } = fixture()
     const invoke = (id: string, requestKey: string) => schedule.invoke({ type: "tool_call", name: schedule.name, id,
@@ -1867,3 +1939,44 @@ describe("Bot schedule tool contract", () => {
     expect(await nested.schedule.invoke({ action: "list" })).toBe("[]")
   })
 })
+
+it.each(["deliver", "return"])(
+  "waits for the other group member's source write before %s",
+  async (mode) => {
+    const workspace = await realpath(await mkdtemp(join(tmpdir(), "group-version-")))
+    const file = join(workspace, "report.md")
+    const { signal } = new AbortController()
+    const capture = vi.fn()
+    const [tool] =
+      mode === "return"
+        ? createBotReturnFileTools(workspace, signal, capture)
+        : createBotDeliveryTools(workspace, signal, capture, undefined, true)
+    const entered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>()
+    const writer = withFileOperation(workspace, file, "write", async () => {
+      await writeFile(file, "partial")
+      entered.resolve()
+      await release.promise
+      await writeFile(file, "final complete version")
+    })
+    await entered.promise
+    const pending = tool.invoke({
+      files: ["report.md"],
+      ...(mode === "deliver" ? { content: "" } : {})
+    })
+    try {
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 60))])
+      expect(capture).not.toHaveBeenCalled()
+      release.resolve()
+      await Promise.all([writer, pending])
+      expect(capture).toHaveBeenCalledOnce()
+      const result = capture.mock.calls[0][0][0]
+      expect(await readFile(result.attachmentPath, "utf8")).toBe("final complete version")
+      expect(result.size).toBe("final complete version".length)
+    } finally {
+      release.resolve()
+      await Promise.allSettled([writer, pending])
+      await rm(workspace, { recursive: true, force: true })
+    }
+  }
+)

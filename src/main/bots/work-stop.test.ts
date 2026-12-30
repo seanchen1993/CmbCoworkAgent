@@ -119,7 +119,7 @@ describe("explicit Bot work Stop", () => {
         expect(results[0].state).toBe("running")
         expect(f.host.workResultPublication(results[0].id)).toMatchObject({
           executionTaskId: f.task.id, kind: "blocked", summary: expect.stringContaining("已请求停止原执行"),
-          attachments: [{ sourceTaskId: f.task.id, finalMessageId: "final", file }]
+          attachments: []
         })
       }
     })
@@ -183,7 +183,7 @@ describe("explicit Bot work Stop", () => {
       expect(results).toHaveLength(1)
       expect(f.host.workResultPublication(results[0].id)).toMatchObject({
         executionTaskId: f.task.id, kind: "reported", summary: expect.stringContaining("Report created"),
-        attachments: [{ sourceTaskId: f.task.id, finalMessageId: "final", file }]
+        attachments: []
       })
     })
   })

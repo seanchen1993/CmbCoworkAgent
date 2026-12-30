@@ -4,6 +4,7 @@ import { mkdir, lstat, realpath, rename, rm, rmdir, writeFile, link } from "node
 import { basename, dirname, join, relative, sep } from "node:path"
 import { Transform, Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
+import { withFileOperation } from "../agent/file-operation-lock"
 import { AsyncKeyedLock } from "../ipc/async-keyed-lock"
 import { openStableFileHandle } from "../services/stable-file-handle"
 import { attachmentFileLimitError } from "../../shared/file-attachment"
@@ -120,30 +121,62 @@ async function streamBotFileCopy(
 
 type BotDeliverySnapshotBatch = {
   workspace: string
+  targets: ReadonlySet<string>
   remember: (path: string, identity: BigIntStats) => void
 }
 
 const deliverySnapshotLocks = new AsyncKeyedLock()
 
-/** Hold other publishers off this store until the new links have committed receipts. */
+// A case-only spelling change may still address the very same hard link.
+function snapshotKey(target: string): string {
+  const key = normalizeGitWorkspacePathKey(target)
+  return process.platform === "darwin" ? key.normalize("NFD").toLowerCase() : key
+}
+
+function stagedTarget(workspace: string, staging: string, source: string): string {
+  const [directory, digest, name, ...tail] = relative(staging, source).split(sep)
+  if (directory !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest) || !name || tail.length)
+    throw new Error("待保留的附件版本无效")
+  return join(workspace, directory, digest, name)
+}
+
+/** Reserve only the versions this receipt may publish, in one order even for overlapping batches. */
 export async function withBotDeliverySnapshotBatch<T>(
-  workspace: string, run: (batch: BotDeliverySnapshotBatch) => Promise<T>
+  workspace: string,
+  run: (batch: BotDeliverySnapshotBatch) => Promise<T>,
+  { staging, sources, signal }: { staging: string; sources: string[]; signal: AbortSignal }
 ): Promise<T> {
+  signal.throwIfAborted()
   const root = await realpath(workspace)
-  return deliverySnapshotLocks.withKey(normalizeGitWorkspacePathKey(root), async () => {
+  const targets = new Set(sources.map((source) => snapshotKey(stagedTarget(root, staging, source))))
+  const keys = [...targets].sort()
+  async function publish(index: number): Promise<T> {
+    signal.throwIfAborted()
+    if (index < keys.length)
+      return deliverySnapshotLocks.withKey(keys[index], () => publish(index + 1), signal)
     const created: Array<{ path: string; identity: BigIntStats }> = []
     try {
-      return await run({ workspace: root, remember: (path, identity) => created.push({ path, identity }) })
+      return await run({
+        workspace: root,
+        targets,
+        remember: (path, identity) => created.push({ path, identity })
+      })
     } catch (error) {
       for (const { path, identity } of created.reverse()) {
-        await removeUncommittedSnapshotEntry(path, identity).catch((cleanupError: NodeJS.ErrnoException) => {
+        const remove = () => removeUncommittedSnapshotEntry(path, identity)
+        // Another filename with the same digest may be linking into this directory.
+        const rollback = identity.isDirectory()
+          ? deliverySnapshotLocks.withKey(snapshotKey(path), remove)
+          : remove()
+        await rollback.catch((cleanupError: NodeJS.ErrnoException) => {
           if (cleanupError.code !== "ENOENT" && cleanupError.code !== "ENOTEMPTY")
             console.warn("[Bots] Could not roll back attachment snapshot", cleanupError.code)
         })
       }
       throw error
     }
-  })
+  }
+  return publish(0)
 }
 
 export async function removeUncommittedSnapshotEntry(path: string, identity: BigIntStats): Promise<void> {
@@ -176,8 +209,19 @@ async function linkBotDeliverySnapshot(
   if (identity && !identity.isFile()) throw new Error("待保留的附件版本无效")
   try {
     // Publish complete bytes without replacing a version already in use.
-    await link(source, attachmentPath)
-    if (identity) batch?.remember(attachmentPath, identity)
+    // Only directory creation and link race with removal of an empty digest folder.
+    // Copying, hashing and committing receipts never hold this directory lock.
+    const directory = dirname(attachmentPath)
+    await deliverySnapshotLocks.withKey(
+      snapshotKey(directory),
+      async () => {
+        await ensureBotDeliveryDirectory(directory, batch)
+        signal.throwIfAborted()
+        await link(source, attachmentPath)
+        if (identity) batch?.remember(attachmentPath, identity)
+      },
+      signal
+    )
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
     const existing = await lstat(attachmentPath)
@@ -192,19 +236,23 @@ async function linkBotDeliverySnapshot(
 
 /** Promote a snapshot made in this attachment operation's private staging directory. */
 export async function publishStagedBotDeliveryFile(
-  batch: BotDeliverySnapshotBatch, staging: string, source: string, signal: AbortSignal,
-  privateName?: string
+  batch: BotDeliverySnapshotBatch,
+  staging: string,
+  source: string,
+  signal: AbortSignal
 ): Promise<string> {
-  const [directory, digest, name, ...tail] = relative(staging, source).split(sep)
-  if (directory !== ".bot-deliveries" || !/^[a-f0-9]{64}$/.test(digest) || !name || tail.length)
-    throw new Error("待保留的附件版本无效")
-  const destination = join(batch.workspace, directory)
-  await ensureBotDeliveryDirectory(destination, batch)
-  const contentDirectory = join(destination, digest)
-  await ensureBotDeliveryDirectory(contentDirectory, batch)
-  if (privateName && (basename(privateName) !== privateName || privateName === "." || privateName === ".."))
-    throw new Error("附件版本名称无效")
-  return linkBotDeliverySnapshot(batch.workspace, source, join(contentDirectory, privateName ?? name), digest, signal, batch)
+  const target = stagedTarget(batch.workspace, staging, source)
+  if (!batch.targets.has(snapshotKey(target))) throw new Error("附件不属于本次提交")
+  // The store root is shared infrastructure. Roll back only newly owned versions and empty digest folders.
+  await ensureBotDeliveryDirectory(join(batch.workspace, ".bot-deliveries"))
+  return linkBotDeliverySnapshot(
+    batch.workspace,
+    source,
+    target,
+    basename(dirname(target)),
+    signal,
+    batch
+  )
 }
 
 /** Publish only this batch's separately editable workspace copy. */
@@ -250,57 +298,70 @@ export async function snapshotBotDeliveryFile(
 ): Promise<{ attachmentPath: string; size: number }> {
   signal.throwIfAborted()
   const root = await realpath(workspace)
-  return deliverySnapshotLocks.withKey(normalizeGitWorkspacePathKey(root), () =>
-    snapshotBotDeliveryFileLocked(root, source, signal, sourceWorkspace, byteLimit, expected))
-}
-
-async function snapshotBotDeliveryFileLocked(
-  workspace: string, source: string, signal: AbortSignal, sourceWorkspace: string, byteLimit: number,
-  expected?: { digest: string; size: number }
-): Promise<{ attachmentPath: string; size: number }> {
-  signal.throwIfAborted()
-  const directory = join(workspace, ".bot-deliveries")
-  await ensureBotDeliveryDirectory(directory)
+  const directory = join(root, ".bot-deliveries")
   if (expected) {
+    await ensureBotDeliveryDirectory(directory)
     if (!/^[a-f0-9]{64}$/.test(expected.digest) || expected.size > byteLimit)
       throw new Error("原附件版本无效或超出大小限制")
     const retained = join(directory, expected.digest, basename(source))
-    const existing = await lstat(retained).catch(error => {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
-      return undefined
-    })
-    if (existing) {
-      await ensureBotDeliveryDirectory(dirname(retained))
-      if (!existing.isFile() || existing.size !== expected.size ||
-          await hashBotFile(workspace, retained, signal) !== expected.digest)
-        throw new Error("已保存的附件发生变化，请重新交付")
-      signal.throwIfAborted()
-      return { attachmentPath: await realpath(retained), size: expected.size }
-    }
+    // A concurrent batch can still roll this version back until its receipt commits.
+    const cached = await deliverySnapshotLocks.withKey(
+      snapshotKey(retained),
+      async () => {
+        const existing = await lstat(retained).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+          return undefined
+        })
+        if (!existing) return
+        await ensureBotDeliveryDirectory(dirname(retained))
+        if (
+          !existing.isFile() ||
+          existing.size !== expected.size ||
+          (await hashBotFile(root, retained, signal)) !== expected.digest
+        )
+          throw new Error("已保存的附件发生变化，请重新交付")
+        signal.throwIfAborted()
+        return { attachmentPath: await realpath(retained), size: expected.size }
+      },
+      signal
+    )
+    if (cached) return cached
   }
   const temporary = join(directory, `.${randomUUID()}.part`)
+  let cleanup = false
   try {
     const digest = createHash("sha256")
-    // Delivery previously had no copy-size cap. Keep streaming and its existing
-    // supported metadata range; imports and internal copies keep their own cap.
-    const size = await streamBotFileCopy(
+    // A group member's tool queue is private. Coordinate with all actual writers
+    // through the canonical backend lock, then release it before publication.
+    const size = await withFileOperation(
       sourceWorkspace,
       source,
-      temporary,
-      signal,
-      byteLimit,
-      digest
+      "read",
+      async () => {
+        await ensureBotDeliveryDirectory(directory)
+        cleanup = true
+        return streamBotFileCopy(sourceWorkspace, source, temporary, signal, byteLimit, digest)
+      },
+      signal
     )
-    await ensureBotDeliveryDirectory(directory)
     const hash = digest.digest("hex")
     if (expected && (hash !== expected.digest || size !== expected.size))
       throw new Error("所选附件的保存版本不可用或已变化，请重新选择附件")
-    const contentDirectory = join(directory, hash)
-    await ensureBotDeliveryDirectory(contentDirectory)
-    const attachmentPath = join(contentDirectory, basename(source))
-    return { attachmentPath: await linkBotDeliverySnapshot(workspace, temporary, attachmentPath, hash, signal), size }
+    const target = join(directory, hash, basename(source))
+    return await deliverySnapshotLocks.withKey(
+      snapshotKey(target),
+      async () => {
+        await ensureBotDeliveryDirectory(directory)
+        const attachmentPath = await linkBotDeliverySnapshot(root, temporary, target, hash, signal)
+        // Removing a hard link changes ctime. Finish before the next reader verifies it.
+        await rm(temporary, { force: true }).catch(() => {})
+        cleanup = false
+        return { attachmentPath, size }
+      },
+      signal
+    )
   } finally {
-    await rm(temporary, { force: true }).catch(() => {})
+    if (cleanup) await rm(temporary, { force: true }).catch(() => {})
   }
 }
 

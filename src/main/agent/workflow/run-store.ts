@@ -6,7 +6,7 @@ import {
   statSync,
   writeFileSync
 } from "fs"
-import { mkdir, open, opendir, rename, rm, stat, unlink, writeFile } from "fs/promises"
+import { access, mkdir, open, opendir, rename, rm, stat, unlink, writeFile } from "fs/promises"
 import { dirname, join, resolve } from "path"
 import { Worker, type ResourceLimits } from "worker_threads"
 import { getCmbCoworkAgentDataRoot } from "../../app-data-root"
@@ -15,7 +15,9 @@ import {
   readStableFileHandleBounded
 } from "../../services/stable-file-handle"
 import {
+  canonicalizeWorkspacePath,
   dedupePathsByRealLocation,
+  projectThreadDataDirectories,
   getProjectThreadDataDirectoryReadCandidates,
   getProjectThreadDataDirectoryReadCandidatesSync,
   getProjectThreadDataDirectorySync
@@ -1926,6 +1928,7 @@ function workflowRunDirForAuthority(
 }
 
 interface WorkflowRunIndexCache {
+  incomplete?: boolean
   entries: Map<string, WorkflowRunIndexEntry>
   summaries: Map<string, WorkflowRunSummary>
   summarySizes: Map<string, number>
@@ -2593,6 +2596,7 @@ async function ensureWorkflowRunIndexDiscovered(
           }
         }
         if (discoveredRunDirs.size === 0) {
+          mutable.incomplete = false
           mutable.entries.clear()
           clearCachedWorkflowRunSummaries(mutable)
           mutable.sortedEntries = []
@@ -2706,6 +2710,7 @@ async function ensureWorkflowRunIndexDiscovered(
             return { runId, sourceDir, summary }
           }
         )
+        mutable.incomplete = repaired.some(entry => !entry.summary)
         for (const { runId, sourceDir, summary } of repaired) {
           if (!summary) {
             changed = mutable.entries.delete(runId) || changed
@@ -3082,6 +3087,61 @@ export function findUndeliveredTerminalRun(
   }
 }
 
+/** A startup pass over Bot threads often visits the same workspace hundreds
+ * of times. Only definite absence of ALL candidate parent directories can rule
+ * out disk history. Existing folders (including symlinks) and uncertain I/O
+ * fall back to the normal per-thread, owner-checked discovery. Live events
+ * never go through this startup probe. */
+export function createWorkflowRecoveryWorkspaceProbe() {
+  let previousKey: string | undefined
+  let previousResult = true
+  return async (workspacePath: string, threadId: string): Promise<boolean> => {
+    const key = `${getCmbCoworkAgentDataRoot()}\0${workspacePath}`
+    if (key === previousKey) return previousResult
+    const canonicalWorkspace = await canonicalizeWorkspacePath(workspacePath)
+    const parents = [
+      ...projectThreadDataDirectories(canonicalWorkspace, threadId).map(dir => dirname(dir)),
+      dirname(getLegacyWorkflowRunsDir(workspacePath, threadId))
+    ]
+    const found = await Promise.all(parents.map(async dir => {
+      try {
+        await access(dir)
+        return true
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code !== "ENOENT"
+      }
+    }))
+    previousKey = key
+    previousResult = found.some(Boolean)
+    return previousResult
+  }
+}
+
+// Most Bot task threads have never run a workflow. Avoid constructing (and persisting)
+// an empty index during restart recovery. An absence is never cached: the next notice
+// must see a run created after this probe, including one under a legacy root.
+async function mayHaveWorkflowHistory(workspacePath: string, threadId: string): Promise<boolean> {
+  const cached = workflowRunsDirCandidateCache.get(workflowRunsDirCandidateKey(workspacePath, threadId))
+  if (cached && workflowRunIndexCaches.has(join(cached.managed, "runs.index"))) return true
+
+  const legacy = getLegacyWorkflowRunsDir(workspacePath, threadId)
+  const dirs = cached?.readDirs ?? [
+    ...projectThreadDataDirectories(await canonicalizeWorkspacePath(workspacePath), threadId)
+      .map(dir => join(dir, "workflows")),
+    legacy
+  ]
+  const present = await Promise.all(dirs.map(async dir => {
+    try {
+      await access(dir)
+      return true
+    } catch (error) {
+      // Let normal discovery handle permission and transient I/O errors.
+      return (error as NodeJS.ErrnoException).code !== "ENOENT"
+    }
+  }))
+  return present.some(Boolean)
+}
+
 /** Async main-process notification lookup. Discovery/revalidation is shared with
  * the compact runs.index cache; after that, only ids in its pending set are
  * point-read, newest first. Delivered history therefore never gets JSON-parsed
@@ -3091,22 +3151,30 @@ export function findUndeliveredTerminalRun(
 export async function findUndeliveredTerminalRunAsync(
   workspacePath: string,
   threadId: string,
-  isEligible?: (run: PersistedWorkflowRun) => boolean
+  isEligible?: (run: PersistedWorkflowRun) => boolean,
+  strict = false
 ): Promise<PersistedWorkflowRun | null> {
   try {
+    if (!await mayHaveWorkflowHistory(workspacePath, threadId)) return null
     const cache = await ensureWorkflowRunIndexDiscovered(workspacePath, threadId)
+    if (strict && cache.incomplete) {
+      cache.discovered = false
+      throw new Error("Workflow 记录读取不完整")
+    }
     const pending = cache.pendingNotificationRunIds
     if (!pending || pending.size === 0) return null
     const ordered = (cache.sortedEntries ??= Array.from(cache.entries.values()).sort(byNewestRun))
     for (const entry of ordered) {
       if (!pending.has(entry.runId)) continue
       const run = await loadWorkflowRunAsync(workspacePath, threadId, entry.runId)
+      if (strict && !run) throw new Error("Workflow 待汇总记录无法读取")
       if (!run || run.status === "running" || run.notificationDelivered) continue
       if (isEligible && !isEligible(run)) continue
       return run
     }
     return null
   } catch (error) {
+    if (strict) throw error
     console.warn("[Workflow] Failed to scan asynchronously for pending notification:", error)
     return null
   }

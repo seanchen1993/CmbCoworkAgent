@@ -42,6 +42,40 @@ function fixture() {
 }
 
 describe("yielded foreground command ownership", () => {
+  it.each(["failed", "outcome_unknown", "cancelled"] as const)(
+    "keeps the %s explanation in peer chat but leaves command receipts to the caller", state => {
+      const { store, requester, bot, peer, command, result } = fixture()
+      store.acceptCommand(peer.id, command, true)
+      store.deferTask(peer.id, "saved")
+      store.settleCommand({ ...result, exitCode: 1, cancelled: state === "cancelled" }, state === "outcome_unknown")
+      store.transition(peer.id, "running")
+      const explanation = "导出未完成，请检查源文件。"
+      store.settle(peer.id, state, explanation)
+      expect(store.exchange(requester.id, peer.id).reply).toMatchObject({ message: explanation, delivered: false })
+      store.flushReplies()
+      const raw = store.recentTasks().find(task => task.requestId === `reply-${peer.id}`)!
+      expect(raw.message).toContain(result.output)
+      expect(raw.message).toContain(command.command)
+      for (const viewer of [requester, bot]) {
+        const history = store.exchangeHistory(viewer.id, peer.id)
+        expect(history.anchor).toMatchObject({ state, reply: { message: explanation, delivered: true } })
+        expect(history.items[0].reply).toEqual(history.anchor.reply)
+      }
+      expect(store.getTask(raw.id).message).toBe(raw.message)
+    }
+  )
+
+  it("does not direct users to a hidden command receipt when there is no failure explanation", () => {
+    const { store, requester, peer, command, result } = fixture()
+    store.acceptCommand(peer.id, command, true)
+    store.deferTask(peer.id, "saved")
+    store.settleCommand({ ...result, cancelled: true, exitCode: 130 })
+    store.settle(peer.id, "cancelled", null)
+    expect(store.exchange(requester.id, peer.id)).toMatchObject({
+      state: "cancelled", reply: { message: "未收到可确认的结果，请核对任务状态。" }
+    })
+  })
+
   it.each([false, true])("preserves observation times on retained receipts (unknown=%s)", unknown => {
     const { db, store, peer, command, result } = fixture()
     store.acceptCommand(peer.id, command, true)

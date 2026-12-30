@@ -7,7 +7,9 @@ import {
 } from "./message-reactions"
 
 describe("persisted user message reaction inputs", () => {
-  it("accepts only one explicit private, work or public group target", () => {
+  it("accepts only one explicit private, work, project or public group target", () => {
+    const project = { kind: "project", botId: "b", projectId: "p", threadId: "bot-space-a" }
+    expect(parseBotReactionTarget(project)).toEqual(project)
     expect(parseBotReactionTarget({ kind: "bot", botId: "b", workId: "w" })).toEqual({
       kind: "bot",
       botId: "b",
@@ -24,6 +26,9 @@ describe("persisted user message reaction inputs", () => {
       { kind: "group", groupId: "g", workId: "w" },
       { kind: "bot", botId: "../b" },
       { kind: "bot", botId: "b", threadId: "other" },
+      { ...project, threadId: undefined },
+      { ...project, projectId: "../p" },
+      { ...project, workId: "w" },
       { kind: "group", groupId: "g", actor: "peer" }
     ])
       expect(() => parseBotReactionTarget(value)).toThrow()

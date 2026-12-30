@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
+import { fetchKnowledgeActiveList } from "./dashboard-knowledge-active-details"
+import { requestKnowledgeCommitRate } from "./dashboard-knowledge-commit-rate"
+import { fetchKnowledgeUserDetailList } from "./dashboard-knowledge-user-details"
 import {
   buildKnowledgeProjectQueries,
   fetchKnowledgeProjectAggregates,
@@ -90,6 +93,36 @@ describe("knowledge APIs", () => {
         : [{ name: null, value: 806 }]
     )
   }
+  it("allows 120 seconds per external request and preserves the awards timeout override", async () => {
+    const base = "http://kb.test"
+    const timeout = vi.spyOn(AbortSignal, "timeout")
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/rate")) return Response.json(25)
+      if (String(url).endsWith("-list")) return Response.json([])
+      return response(String(url))
+    })
+    try {
+      const data = await fetchKnowledgeAccumulation(base, null)
+      expect(data.errors).toEqual({})
+      await fetchKnowledgeOrgDistribution(base, ["1"])
+      await fetchKnowledgeActiveList(base, null)
+      await fetchKnowledgeUserDetailList(base, null)
+      await requestKnowledgeCommitRate(`${base}/rate`, {
+        startTime: "2026-10-01",
+        endTime: "2026-10-31"
+      })
+      expect(request).toHaveBeenCalledTimes(8)
+      expect(timeout.mock.calls).toEqual(Array.from({ length: 8 }, () => [120_000]))
+
+      timeout.mockClear()
+      await fetchKnowledgeUserDetailList(base, null, undefined, fetch, 0)
+      expect(timeout).not.toHaveBeenCalled()
+    } finally {
+      request.mockRestore()
+      timeout.mockRestore()
+    }
+  })
+
   it("makes four bounded concurrent POSTs without dates or authorization", async () => {
     let active = 0
     let peak = 0

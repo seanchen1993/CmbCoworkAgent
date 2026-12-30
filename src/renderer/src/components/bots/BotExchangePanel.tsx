@@ -1,11 +1,12 @@
 import { useEffect, useRef } from "react"
-import { ArrowLeftRight, Loader2 } from "lucide-react"
+import { ArrowLeftRight, Loader2, Paperclip } from "lucide-react"
 import { StreamingMarkdown } from "../chat/StreamingMarkdown"
 import { BotAvatar } from "./BotAvatar"
 import { formatMessageTimeLabel } from "@/lib/message-bubble-timing"
 import { Virtuoso } from "react-virtuoso"
 import { useBotExchange } from "./use-bot-exchange"
 import type { BotClient } from "../../../../shared/bots/contracts"
+import { botFileLabel } from "../../../../shared/bots/file-delivery"
 
 /** Reads the existing dispatch/outbox records only while open; no transcript copy or polling. */
 export function BotExchangePanel({
@@ -14,6 +15,7 @@ export function BotExchangePanel({
   taskId,
   groupId,
   imConversationId,
+  projectMainThreadId,
   onClose
 }: {
   client: BotClient
@@ -21,9 +23,10 @@ export function BotExchangePanel({
   taskId: string
   groupId?: string
   imConversationId?: string
+  projectMainThreadId?: string
   onClose(): void
 }) {
-  const history = useBotExchange(client, botId, taskId, groupId, imConversationId)
+  const history = useBotExchange(client, botId, taskId, groupId, imConversationId, projectMainThreadId)
   const exchange = history.anchor
   const closeRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -116,6 +119,12 @@ export function BotExchangePanel({
                           <StreamingMarkdown isStreaming={false} botTranscript>
                             {item.message}
                           </StreamingMarkdown>
+                          {item.fileNames?.map((name, index) => (
+                            <div className="bot-exchange-file" key={index}>
+                              <Paperclip size={13} aria-hidden="true" />
+                              <span>{botFileLabel(name)}</span>
+                            </div>
+                          ))}
                         </div>
                       </div>
                     </article>

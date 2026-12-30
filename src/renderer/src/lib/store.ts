@@ -1,3 +1,4 @@
+import type { BotMarketItem } from "../../../shared/bots/templates"
 import { compareCursors, isSidebarChat, SIDEBAR_EXACT_FIELDS, type SidebarCursor } from "../../../shared/chat-sidebar"
 import { matchesPin, sidebarIdentity } from "./chat-sidebar-directory"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
@@ -42,7 +43,7 @@ import {
   mergeThreadDirectoryFirstPage
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
-import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
+import { clearBotWorkDrafts, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
 import { clearBotEditorLayout } from "./bot-editor-layout"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
@@ -93,7 +94,7 @@ export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationD
   runBestEffortCommittedDeletionCleanups([
     {
       label: "Failed to remove deleted Bot work draft",
-      run: () => globalThis.localStorage.removeItem(botConversationDraftKey(LOCAL_BOT_HOST_ID, work.botId, work.workId))
+      run: () => clearBotWorkDrafts(LOCAL_BOT_HOST_ID, work.botId, work.workId)
     }
   ])
 }
@@ -1382,10 +1383,12 @@ interface AppState {
   marketInitialSkillSearchQuery: string | null
   marketInitialSkillDetailName: string | null
   marketInitialSkillFilters: string[] | null
+  marketInitialBotTemplate: BotMarketItem | null
   marketInitialTab: MarketPanelTab | null
 
   // Thread actions
   loadThreads: (options?: ThreadDirectoryLoadOptions) => Promise<void>
+  adoptThreadSummary: (thread: Thread) => boolean
   addThreadSummary: (thread: Thread) => void
   loadMoreThreads: () => Promise<void>
   touchThreadSummaries: (threadIds: Iterable<string>, updatedAt: Date) => void
@@ -1579,6 +1582,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   marketInitialSkillSearchQuery: null,
   marketInitialSkillDetailName: null,
   marketInitialSkillFilters: null,
+  marketInitialBotTemplate: null,
   marketInitialTab: null,
   pluginVersion: 0,
   evolutionTab: "candidates",
@@ -1732,6 +1736,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       return threads ? { threads: adoptThreadDirectorySnapshot(threads) } : state
     })
   },
+
+  adoptThreadSummary: (thread) => adoptThreadDirectorySummary(thread),
 
   addThreadSummary: (thread) => {
     if (isBtwThreadId(thread.thread_id)) {
@@ -3707,15 +3713,24 @@ export function admitSidebarThread(thread: Thread): boolean {
 }
 
 export function adoptThreadSearchSummary(thread: Thread, identity: ThreadIncarnationSnapshot): boolean {
+  return adoptThreadDirectorySummary(thread, identity)
+}
+
+function adoptThreadDirectorySummary(thread: Thread, identity?: ThreadIncarnationSnapshot): boolean {
   if (isThreadDeletionPending(thread.thread_id)) return false
   const state = useAppStore.getState()
   const existing = state.threads.find((item) => item.thread_id === thread.thread_id)
   if (existing) {
     const token = existing.metadata?.[THREAD_INCARNATION_METADATA_KEY]
     // Some legacy summaries omit the private token; retain the richer row when creation agrees.
+    const incomingToken = thread.metadata?.[THREAD_INCARNATION_METADATA_KEY]
+    const expected = identity ?? {
+      token: typeof incomingToken === "string" ? incomingToken : null,
+      legacyCreatedAt: +new Date(thread.created_at)
+    }
     const same = typeof token === "string"
-      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, identity)
-      : +new Date(existing.created_at) === identity.legacyCreatedAt
+      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, expected)
+      : +new Date(existing.created_at) === expected.legacyCreatedAt
     if (!same) return false
     if (+new Date(thread.updated_at) > +new Date(existing.updated_at)) {
       const metadata = { ...existing.metadata, ...thread.metadata }

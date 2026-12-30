@@ -157,6 +157,12 @@ export function getHarnessStageAttributionVersion(
   return cache.getVersion(projectId, featureSlug)
 }
 
+const stageChangeListeners = new Set<(projectId: string, slug: string) => void>()
+export function onHarnessStageChanged(listener: (projectId: string, slug: string) => void): () => void {
+  stageChangeListeners.add(listener)
+  return () => { stageChangeListeners.delete(listener) }
+}
+
 export function markHarnessStageAttributionDirty(
   projectId: string | undefined,
   featureSlug: string | undefined
@@ -166,6 +172,13 @@ export function markHarnessStageAttributionDirty(
   if (!project || !feature || project.includes("\0") || feature.includes("\0")) return
   invalidateHarnessRunInspection(project, feature)
   cache.markDirty(project, feature)
+  for (const listener of stageChangeListeners) {
+    try {
+      listener(project, feature)
+    } catch (error) {
+      console.warn("[Harness] Feature stage listener failed:", error)
+    }
+  }
   const key = observerKey(project, feature)
   if (!observers.has(key)) return
   let scheduled = scheduledObservations.get(key)

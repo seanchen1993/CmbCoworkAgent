@@ -15,7 +15,8 @@ const labels: Record<BotAvatarMood, string> = {
   send: "正在更新",
   orbit: "正在协作",
   stream: "正在回复",
-  blocked: "等待你确认"
+  blocked: "等待你确认",
+  retry: "正在重试连接"
 }
 
 /** Mounted only for a live turn. Reuses the avatar clock and original Runtime state. */

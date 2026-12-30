@@ -34,7 +34,8 @@ async function main() {
     text: string,
     id = randomUUID(),
     sender = "local-owner-open",
-    robot: "bot" | "legacy" = "bot"
+    robot: "bot" | "legacy" = "bot",
+    groupOpenId = "local-group-open"
   ) => {
     const response = await fetch(
       base +
@@ -52,7 +53,7 @@ async function main() {
           toId: robot === "bot" ? "local-bot-robot-open" : "local-robot-open",
           msgContent: text,
           netWorkStatus: 1,
-          ...(kind === "group" ? { groupOpenId: "local-group-open", groupName: "本地验收群" } : {})
+          ...(kind === "group" ? { groupOpenId, groupName: "本地验收群" } : {})
         })
       }
     )
@@ -91,9 +92,24 @@ async function main() {
       onAvailable: () => () => {},
       acquire: (_bot, task) => ({
         release() {},
-        execute: async () => {
+        execute: async (signal) => {
           runs.push(task)
           host.mockExecution(task)
+          if (task.workId && task.message === "wait for App exit") {
+            host.recordWorkModelBoundary(task.id, "model-" + task.id, [])
+            await new Promise<void>(resolve => {
+              if (signal.aborted) resolve()
+              else signal.addEventListener("abort", () => resolve(), { once: true })
+            })
+            return { state: "interrupted" }
+          }
+          if (task.message === "create exit test works") {
+            for (const label of ["one", "two"]) {
+              await host.createWork({ botId: task.botId, operationId: task.id + label, title: label,
+                goal: "wait for App exit" }, { taskId: task.id, callId: label, key: label })
+            }
+            return { state: "completed", result: "已交办两项任务" }
+          }
           if (task.origin.kind === "work_result")
             return { state: "completed", result: "已回报：" + JSON.parse(task.message).result }
           if (task.workId && host.getWork(task.botId, task.workId).goal === "media:work")
@@ -148,7 +164,7 @@ async function main() {
         }
       })
     },
-    2,
+    process.env.BOT_IM_QUIT_ONLY === "1" ? Number.POSITIVE_INFINITY : 2,
     (error) => errors.push(error)
   )
   const client: ImGatewayWsClient = new ImGatewayWsClient({
@@ -183,11 +199,12 @@ async function main() {
     (error) => errors.push(error),
     () => false
   )
+  let initialSessionStopped = false
   const waitForBotAcknowledgements = () => wait(() =>
     host.imGateway.active().length === 0 &&
     host.imGateway.pendingAcknowledgements("local-mysql-verification", client.getStatus().principalId!).length === 0,
     "independent inbound execution and delivery acknowledgements")
-  const bind = async (kind: "dm" | "group"): Promise<BotImBinding> => {
+  const bind = async (kind: "dm" | "group", groupOpenId = "local-group-open"): Promise<BotImBinding> => {
     const pending = await service.create(bot.id, kind, randomUUID())
     assert(pending.instruction)
     if (kind === "group") {
@@ -197,7 +214,7 @@ async function main() {
         "pending"
       )
     }
-    await post(kind, pending.instruction)
+    await post(kind, pending.instruction, randomUUID(), "local-owner-open", "bot", groupOpenId)
     let active: BotImBinding | undefined
     await wait(async () => {
       active = (await service.list(bot.id)).items.find((b) => b.id === pending.id)
@@ -210,6 +227,106 @@ async function main() {
     client.start()
     await wait(() => client.supportsBotChannel(), "authenticated Bot negotiation")
     assert.equal(client.getStatus().principalId, "local-bot-owner")
+    if (process.env.BOT_IM_EXPECT_OLD === "1") {
+      assert(!client.supportsWorkRestart())
+      client.announceAppQuit(() => { throw Error("old gateway must not request quit destinations") })
+    }
+    if (process.env.BOT_IM_QUIT_ONLY === "1") {
+      assert(client.supportsWorkRestart())
+      const busy = await bind("group")
+      const idle = await bind("group", "idle-group-open")
+      const dm = await bind("dm")
+      await post("group", "create exit test works")
+      const principal = client.getStatus().principalId!
+      const targets = () => service.quitNoticeBindings(principal)
+      await wait(() => targets().some(route => route.id === busy.id && route.running === 2), "two running group tasks")
+      assert(targets().some(route => route.id === dm.id))
+      assert(!targets().some(route => route.id === idle.id))
+      const previousRuns = runs.filter(task => task.workId)
+      assert.equal(previousRuns.length, 2)
+      await wait(async () => (await messages()).some(m => m.content === "已交办两项任务"), "dispatch published")
+      const closedAt = performance.now()
+      service.prepareAppQuit()
+      client.announceAppQuit(targets)
+      client.announceAppQuit(targets)
+      service.stop()
+      client.stop()
+      await host.stop()
+      initialSessionStopped = true
+      const notices = async () => (await messages()).filter(message => message.content?.includes("桌面 App 已退出"))
+      await wait(async () => (await notices()).length >= 2, "quit notices delivered to platform")
+      assert(performance.now() - closedAt >= 4900, "offline notice arrived before the five-second grace period")
+      await post("group", "offline message", randomUUID(), "member-a")
+      await post("dm", "offline message")
+      // Wait beyond the outbox grace period so late duplicates would be visible too.
+      await new Promise(resolve => setTimeout(resolve, 6500))
+      const delivered = await notices()
+      assert.equal(delivered.length, 2)
+      assert.equal(delivered.filter(m => m.groupOpenId === "local-group-open" && m.content.includes("2 项任务")).length, 1)
+      assert.equal(delivered.filter(m => !m.groupOpenId && m.toId === "local-owner-open").length, 1)
+      assert(!(await messages()).some(m => m.content?.includes("消息已收到，Bot 暂时离线")))
+      console.log("PASS: Java/MySQL/WebSocket: owner DM once, two active works in one group receive one notice, idle group silent, offline inbound does not repeat notice")
+      for (const task of previousRuns) assert.equal(store.getTask(task.id).state, "queued")
+      const reopenedStore = new BotStore(db)
+      const resumed: string[] = []
+      const reopened: LocalBotHost = new LocalBotHost(reopenedStore, {
+        onAvailable: () => () => {},
+        acquire: (_bot, task) => ({
+          release() {},
+          execute: async () => {
+            reopened.mockExecution(task)
+            if (task.workId) {
+              assert(previousRuns.some(original => original.id === task.id && original.threadId === task.threadId))
+              assert.equal(reopened.taskCheckpoint(task.id), "model-" + task.id)
+              resumed.push(task.id)
+              return {state: "completed", result: "已恢复任务 " + task.workId}
+            }
+            if (task.origin.kind === "work_result")
+              return {state: "completed", result: "任务回报 " + task.origin.workId}
+            return {state: "completed", result: "已处理离线留言"}
+          }
+        })
+      }, Number.POSITIVE_INFINITY, error => errors.push(error))
+      const reconnect: ImGatewayWsClient = new ImGatewayWsClient({
+        url: () => base.replace("http:", "ws:") + "/ws/desktop", token: () => "local-test-identity-only",
+        appVersion: "bot-quit-restart", onBotEvent: event => channel.receive(event),
+        onRemoteEvent: () => { throw Error("unexpected legacy traffic") },
+        isProactiveRouteConfirmed: (key, owner) => channel.isRouteConfirmed(key, owner)
+      })
+      const channel = new BotImChannelService(reconnect, "local-mysql-verification", () => reopened, error => errors.push(error), () => false)
+      try {
+        channel.start()
+        reconnect.start()
+        await wait(() => reconnect.supportsWorkRestart(), "new desktop connected")
+        await wait(() => resumed.length === 2, "both original IM work IDs recovered")
+        for (const task of previousRuns) assert.equal(reopenedStore.getTask(task.id).state, "completed")
+        await wait(async () => (await messages()).filter(m => m.content === "已处理离线留言").length === 2, "offline messages delivered")
+        const workResults = async () => (await messages()).filter(m => m.content?.startsWith("已恢复任务 "))
+        await wait(async () => (await workResults()).length >= 2,
+          "both resumed works reported in the original group")
+        await wait(() => !reopened.imGateway.active().length && !reopened.imGateway.pendingAcknowledgements("local-mysql-verification", principal).length,
+          "all recovered messages acknowledged")
+        assert.deepEqual([...resumed].sort(), previousRuns.map(t => t.id).sort())
+        const reports = await workResults()
+        assert(reports.every(m => m.groupOpenId === "local-group-open"))
+        assert.deepEqual(reports.map(m => m.content).sort(), previousRuns.map(t => "已恢复任务 " + t.workId).sort())
+        const firstSession = reconnect.getStatus().sessionId
+        reconnect.announceAppQuit(() => channel.quitNoticeBindings(principal))
+        reconnect.stop()
+        await new Promise(resolve => setTimeout(resolve, 750))
+        reconnect.start()
+        await wait(() => reconnect.supportsWorkRestart() && reconnect.getStatus().sessionId !== firstSession, "rapid reconnect")
+        await new Promise(resolve => setTimeout(resolve, 7500))
+        assert.equal((await notices()).length, 2, "superseded offline notice reached the test platform")
+        assert.deepEqual(errors, [])
+        console.log("PASS: both original IM tasks resumed and reported in their own group, queued offline DMs and group messages delivered, rapid reconnect suppressed stale notice")
+      } finally {
+        channel.stop()
+        reconnect.stop()
+        await reopened.stop()
+      }
+      return
+    }
     if (process.env.BOT_IM_MEDIA_ONLY === "1") {
       assert(client.supportsBotFiles())
       assert(client.supportsBotFileReceipts())
@@ -636,9 +753,11 @@ async function main() {
     })
     throw error
   } finally {
-    service.stop()
-    client.stop()
-    await host.stop()
+    if (!initialSessionStopped) {
+      service.stop()
+      client.stop()
+      await host.stop()
+    }
     db.close()
     if (mediaRoot) await rm(mediaRoot, { recursive: true, force: true })
   }

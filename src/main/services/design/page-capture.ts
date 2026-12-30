@@ -110,18 +110,20 @@ export async function captureDesignPage(
   let frames: CaptureFrameTree | undefined
   let window: BrowserWindow | null = null
   let contents: WebContents
+  let releaseBrowser: (() => void) | undefined
   let httpStatus = 200
   if (request.source === "current-browser") {
     const browser = getGlobalBrowserService()
     const current = browser?.getWebContents()
-    if (!current || !/^https?:\/\//i.test(current.getURL()))
+    if (!browser || !current || !/^https?:\/\//i.test(current.getURL()))
       throw new Error("请先在内置浏览器中打开要还原的网页")
     if (request.documentGeneration !== undefined &&
       request.documentGeneration !== browser?.getState().documentGeneration)
       throw new Error("网页已切换，请重新确认当前页面")
     if (canvas) validateCanvasWebUrl(current.getURL())
     contents = current
-    httpStatus = browser?.getDocumentHttpStatus?.(contents) ?? httpStatus
+    httpStatus = browser.getDocumentHttpStatus?.(contents) ?? httpStatus
+    releaseBrowser = browser.beginAutomation?.()
   } else {
     if (canvas) validateCanvasWebUrl(request.url!)
     const browserSession = getBuiltinBrowserSession()
@@ -204,6 +206,7 @@ export async function captureDesignPage(
   const dispose = () => {
     if (disposed) return
     disposed = true
+    releaseBrowser?.()
     frames?.dispose()
     contents.removeListener("did-start-navigation", onNavigation)
     contents.removeListener("did-fail-load", onFrameLoadFailed)

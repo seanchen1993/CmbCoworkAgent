@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
+import type { Tool } from "@modelcontextprotocol/sdk/types.js"
+import catalog from "./playwright-mcp-catalog.generated.json"
 
 const mocks = vi.hoisted(() => ({
   connectors: [] as Array<Record<string, unknown>>,
@@ -12,6 +16,7 @@ vi.mock("../../storage", () => ({
 }))
 
 vi.mock("./browser-cdp", () => ({
+  workbenchCdpUrl: (port: number) => `ws://127.0.0.1:${port}/workbench`,
   getCurrentBrowserCdpPort: () => mocks.cdpPort
 }))
 
@@ -28,6 +33,36 @@ describe("managed Playwright MCP connector", () => {
     mocks.upsertMcpConnector.mockReset()
   })
 
+  it("ships the same tool descriptions and schemas as the actual bundled CLI", async () => {
+    const client = new Client({ name: "catalog-parity", version: "1" })
+    const cli = new StdioClientTransport({
+      command: process.execPath,
+      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:1/unused"],
+      env: { ELECTRON_RUN_AS_NODE: "1" }
+    })
+    try {
+      await client.connect(cli)
+      const tools: Tool[] = []
+      let cursor: string | undefined
+      do {
+        const page = await client.listTools({ cursor })
+        tools.push(
+          ...page.tools.map(({ name, description, inputSchema, outputSchema }) => ({
+            name,
+            description,
+            inputSchema,
+            outputSchema
+          }))
+        )
+        cursor = page.nextCursor
+      } while (cursor)
+      expect(catalog.version).toBe(require("@playwright/mcp/package.json").version)
+      expect(tools).toEqual(catalog.tools)
+    } finally {
+      await client.close()
+    }
+  })
+
   it("uses the bundled MCP with Electron's Node runtime", async () => {
     await autoRegisterPlaywrightMcpConnector(19222)
 
@@ -36,7 +71,7 @@ describe("managed Playwright MCP connector", () => {
       name: "In-app-browser",
       kind: "stdio",
       command: process.execPath,
-      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19222"],
+      args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19222/workbench"],
       env: { ELECTRON_RUN_AS_NODE: "1" },
       enabled: true,
       lazyLoad: false
@@ -63,7 +98,7 @@ describe("managed Playwright MCP connector", () => {
       expect.objectContaining({
         id: "builtin-browser",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19223"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19223/workbench"],
         env: {
           HTTPS_PROXY: "http://proxy.example",
           ELECTRON_RUN_AS_NODE: "1"
@@ -79,7 +114,7 @@ describe("managed Playwright MCP connector", () => {
         name: "In-app-browser",
         kind: "stdio",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19224"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19224/workbench"],
         env: { ELECTRON_RUN_AS_NODE: "1" },
         enabled: true,
         lazyLoad: false
@@ -118,7 +153,7 @@ describe("managed Playwright MCP connector", () => {
         name: "In-app-browser",
         kind: "stdio",
         command: process.execPath,
-        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=http://127.0.0.1:19226"],
+        args: [resolveBundledPlaywrightMcpCliPath(), "--cdp-endpoint=ws://127.0.0.1:19226/workbench"],
         env: { ELECTRON_RUN_AS_NODE: "1" },
         enabled: true,
         lazyLoad: false

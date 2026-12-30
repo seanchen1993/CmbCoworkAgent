@@ -13,31 +13,25 @@ type Page = { items: BotMockFeedEntry[]; before: string | null }
 // This covers wiring and invalidation without mounting Electron or duplicating the merge.
 function consumer(read: (before?: string) => Promise<Page>) {
   const source = readFileSync(new URL("../components/bots/BotImChannelDialog.tsx", import.meta.url), "utf8")
-  const prefix = "const refresh = useCallback(async () => {"
-  const start = source.indexOf(prefix)
-  const end = source.indexOf("  }, [api, bot.id])", start)
+  const start = source.indexOf("const readHistory = async () => {")
+  const end = source.indexOf("\n    void readHistory()", start)
   expect(start).toBeGreaterThan(-1)
   expect(end).toBeGreaterThan(start)
   const initial = { id: "binding", items: [row(50), row(10, "pending")], before: "unloaded" }
   const window = { current: initial }
   const selection = { current: "binding" }
   const setEntries = vi.fn()
-  const setError = vi.fn()
-  const noop = () => {}
+  const setHistoryNotice = vi.fn()
   const env = {
-    api: { status: async () => ({ available: true, connected: true, scope: "scope" }),
-      list: async () => ({ items: [], before: null }),
-      history: (_bot: string, _binding: string, before?: string) => read(before) },
-    bot: { id: "bot" }, historyWindow: window, selection,
-    live: { current: true }, loading: { current: false }, connectionScope: { current: "scope" },
-    loadedBindingPages: { current: true }, removedBindings: { current: new Set() },
-    setRefreshing: noop, setStatus: noop, setBindings: noop, setCursor: noop, setSelected: noop,
-    setEntries, setHistoryCursor: noop, setHistoryNotice: noop, setError, merge: noop,
+    id: selection.current,
+    bot: { id: "bot" },
+    api: { history: (_bot: string, _binding: string, before?: string) => read(before) },
+    historyWindow: window, selection, setEntries, setHistoryCursor: vi.fn(), setHistoryNotice,
     botErrorMessage: String, refreshBotImHistory
   }
   const refresh: () => Promise<void> = new Function(...Object.keys(env),
-    `return async () => {${source.slice(start + prefix.length, end)}\n}`)(...Object.values(env))
-  return { refresh, window, selection, setEntries, setError }
+    `let active = true, reading = false;\n${source.slice(start, end)}\nreturn readHistory`)(...Object.values(env))
+  return { refresh, window, selection, setEntries, setHistoryNotice }
 }
 
 it("refreshes the dialog's loaded older delivery state and preserves its cursor", async () => {
@@ -46,7 +40,7 @@ it("refreshes the dialog's loaded older delivery state and preserves its cursor"
     : { items: [row(51), row(50)], before: "older" })
   const view = consumer(read)
   await view.refresh()
-  expect(view.setError).toHaveBeenLastCalledWith(null)
+  expect(view.setHistoryNotice).toHaveBeenLastCalledWith(null)
   expect(view.window.current.items.find(item => item.id === "message-10")?.state).toBe("accepted")
   expect(view.window.current.before).toBe("unloaded")
   expect(read).toHaveBeenCalledTimes(2)
