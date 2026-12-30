@@ -7,7 +7,7 @@ import { getModelConfigByRef, getDefaultModelConfig } from "../models/registry"
 import { getModelConnection } from "../models/connection"
 import { SelectedModelUnavailableError } from "../models/selection-error"
 import { samplingFields, topKModelKwargs } from "../models/sampling-params"
-import { summarizeAndSave, type MemoryOperation } from "../memory/summarizer"
+import { extractScopedMemory, type MemoryOperation } from "../memory/summarizer"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { BotMemoryMaintainer } from "./memory-maintainer"
 import type { BotMemoryService } from "./memory"
@@ -97,7 +97,7 @@ export function createBotMemoryMaintainer(
     const eligible = () =>
       !signal.aborted &&
       canSummarize(batch.botId, batch.botVersion) &&
-      memory.editVersion(batch.botId) === batch.editVersion
+      memory.editVersion(batch.botId, batch.groupId) === batch.editVersion
     if (!eligible()) return
     const routingMode = getGlobalRoutingMode()
     let routing: Awaited<ReturnType<typeof resolveModel>> | null
@@ -131,7 +131,7 @@ export function createBotMemoryMaintainer(
       modelKwargs: topKModelKwargs(config.topK)
     })
     let proposed: readonly MemoryOperation[] = []
-    await summarizeAndSave({
+    await extractScopedMemory({
       model,
       conversation: batch.conversation,
       memoryDir: memory.summaryDirectory(batch.botId),

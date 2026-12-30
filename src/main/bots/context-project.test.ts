@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
+import { withFileOperation } from "../agent/file-operation-lock"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createBotProjectKnowledgeTool, readBotContextProject } from "./context-project"
@@ -11,7 +12,8 @@ const catalog = vi.hoisted(() => ({
   local: vi.fn(),
   contexts: vi.fn(),
   resources: vi.fn(),
-  afterPreviewRead: vi.fn()
+  afterPreviewRead: vi.fn(),
+  cancel: vi.fn()
 }))
 vi.mock("../services/im/feature-binding-service", () => ({
   desktopFeatureCatalog: { listRemoteProjects: catalog.local },
@@ -25,6 +27,7 @@ vi.mock("../services/knowledge-base-manager", () => ({
 }))
 vi.mock("../workspace-file-preview/client", () => ({
   getWorkspaceFilePreviewClient: () => ({
+    cancelLatest: catalog.cancel,
     readText: async (source: WorkspaceFilePreviewWorkerSource, _root: undefined, offset: number) => {
       const page = await readPreviewTextPage(source, undefined, offset, new Int32Array(new SharedArrayBuffer(4)))
       catalog.afterPreviewRead()
@@ -140,4 +143,61 @@ it("discovers new resources on the same tool and withholds removed resources", a
   await expect(tool.invoke({ action: "list", knowledgeBaseId: "rules" })).rejects.toThrow("移除")
   expect(JSON.parse(await tool.invoke({ action: "list", knowledgeBaseId: "settlement" })).entries)
     .toEqual([{ name: "规则.md", directory: false }])
+})
+
+it("waits only for the requested document and reads the committed bytes", async () => {
+  const root = join(directory, "docs"),
+    source = join(root, "规则.md")
+  const tool = createBotProjectKnowledgeTool(["p"], true, () => {})
+  const enter = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>()
+  await writeFile(join(root, "other.md"), "other")
+  const writing = withFileOperation(root, source, "write", async () => {
+    enter.resolve()
+    await release.promise
+    await writeFile(source, "committed")
+  })
+  await enter.promise
+  const read = (path: string) => tool.invoke({ knowledgeBaseId: "rules", action: "read", path })
+  const pending = read("规则.md")
+  try {
+    await vi.waitFor(() => expect(catalog.resources).toHaveBeenCalled())
+    expect(JSON.parse(await read("other.md")).content).toContain("other")
+    await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 60))])
+    expect(catalog.afterPreviewRead).toHaveBeenCalledOnce()
+    release.resolve()
+    expect(JSON.parse(await pending).content).toContain("committed")
+  } finally {
+    release.resolve()
+    await Promise.allSettled([pending, writing])
+  }
+})
+
+it("cancels an individual document read while queued and releases the waiter", async () => {
+  const root = join(directory, "docs"),
+    source = join(root, "规则.md")
+  const controller = new AbortController()
+  const tool = createBotProjectKnowledgeTool(["p"], true, () => {}, controller.signal)
+  const entered = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>()
+  const owner = withFileOperation(root, source, "write", async () => {
+    entered.resolve()
+    await release.promise
+  })
+  await entered.promise
+  const pending = tool
+    .invoke({ action: "read", path: "规则.md", knowledgeBaseId: "rules" })
+    .catch((error) => error)
+  try {
+    await vi.waitFor(() => expect(catalog.resources).toHaveBeenCalled())
+    controller.abort(new Error("cancel test"))
+    expect(await Promise.race([pending, new Promise((r) => setTimeout(r, 300))])).toMatchObject({
+      message: "cancel test"
+    })
+    expect(catalog.afterPreviewRead).not.toHaveBeenCalled()
+    expect(catalog.cancel).not.toHaveBeenCalled()
+  } finally {
+    release.resolve()
+    await Promise.all([owner, pending])
+  }
 })

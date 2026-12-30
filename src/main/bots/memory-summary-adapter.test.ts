@@ -30,7 +30,7 @@ vi.mock("../models/registry", () => ({
   getModelConfigByRef: fixture.config,
   getDefaultModelConfig: fixture.defaultConfig
 }))
-vi.mock("../memory/summarizer", () => ({ summarizeAndSave: fixture.extraction }))
+vi.mock("../memory/summarizer", () => ({ extractScopedMemory: fixture.extraction }))
 import { createBotMemoryMaintainer } from "./memory-summary-adapter"
 import { BotMemoryService } from "./memory"
 import { SelectedModelUnavailableError } from "../models/selection-error"
@@ -151,7 +151,7 @@ describe("Bot automatic memory verification", () => {
       const memory = new BotMemoryService(root)
       const original =
         await vi.importActual<typeof import("../memory/summarizer")>("../memory/summarizer")
-      fixture.extraction.mockImplementation(original.summarizeAndSave)
+      fixture.extraction.mockImplementation(original.extractScopedMemory)
       fixture.verify
         .mockResolvedValueOnce({
           content: JSON.stringify({ operations: [preference], memory_md: "# Memory Index" })
@@ -415,13 +415,18 @@ describe("Bot memory extraction wiring", () => {
     const maintainer = createBotMemoryMaintainer(memory, () => true)
     try {
       fixture.extraction.mockImplementation(async options => options.apply([preference]))
-      maintainer.enqueue({ ...turn, groupId: "one", editVersion: memory.editVersion("a") })
+      maintainer.enqueue({ ...turn, groupId: "one", editVersion: memory.editVersion("a", "one") })
       await tick()
       expect(fixture.extraction).toHaveBeenCalledWith(expect.objectContaining({ allowedFilenames: [own.id + ".md"] }))
       expect(memory.list("a").find(item => item.name === preference.name)?.scope).toEqual({ kind: "group", groupId: "one" })
       const original = memory.list("a")
       for (const entry of [other, personal, shared]) {
-        memory.applySummary("a", memory.editVersion("a"), [{ ...preference, action: "update", filename: entry.id + ".md" }], "one")
+        memory.applySummary(
+          "a",
+          memory.editVersion("a", "one"),
+          [{ ...preference, action: "update", filename: entry.id + ".md" }],
+          "one"
+        )
       }
       expect(memory.list("a")).toEqual(original)
     } finally {
@@ -661,4 +666,44 @@ describe("Bot memory extraction wiring", () => {
       }
     }
   )
+})
+
+it("runs the real extractor concurrently for separate audiences of one Bot without leaking facts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bot-memory-concurrent-"))
+  const memory = new BotMemoryService(root)
+  const original =
+    await vi.importActual<typeof import("../memory/summarizer")>("../memory/summarizer")
+  fixture.extraction.mockImplementation(original.extractScopedMemory)
+  const release = Promise.withResolvers<void>()
+  const prompts: string[] = []
+  fixture.verify.mockImplementation(async (messages) => {
+    prompts.push(messages[1].content)
+    await release.promise
+    return { content: JSON.stringify({ operations: [], memory_md: "" }) }
+  })
+  const maintainer = createBotMemoryMaintainer(memory, () => true)
+  try {
+    memory.write("a", { name: "private-only", content: "Private" })
+    memory.writeInContext("a", { name: "group-only", content: "Group" }, { groupId: "g" })
+    maintainer.enqueue({ ...turn, editVersion: memory.editVersion("a") })
+    maintainer.enqueue({
+      ...turn,
+      groupId: "g",
+      threadId: "t-g",
+      editVersion: memory.editVersion("a", "g")
+    })
+    await tick()
+    expect(prompts).toHaveLength(2)
+    expect(
+      prompts.filter((p) => p.includes("private-only") && !p.includes("group-only"))
+    ).toHaveLength(1)
+    expect(
+      prompts.filter((p) => p.includes("group-only") && !p.includes("private-only"))
+    ).toHaveLength(1)
+  } finally {
+    release.resolve()
+    await maintainer.close()
+    await memory.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })

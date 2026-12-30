@@ -10,6 +10,7 @@ import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { ApprovalRequest } from "../types"
+import { withFileOperation } from "./file-operation-lock"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
 import { botToolPolicy, botToolSequence, registerBotTools } from "./bot-tool-admission"
 import { isShellTaskMonitorToolName } from "./shell-task-monitor"
@@ -368,7 +369,9 @@ describe("Bot tool resource admission", () => {
         pending.push(gate.wrapToolCall(request(name), async () => ++admitted))
       }
       for (const call of [
-        request("bot_deliver_files"), request("bot_return_files"), request("bot_project_knowledge"),
+        request("bot_deliver_files"),
+        request("bot_return_files"),
+        { ...request("bot_project_knowledge"), tool: { name: "bot_project_knowledge" } },
         request("bot_unknown"), { ...request("bot_schedule"), tool: { name: "bot_schedule" } },
         { ...request("bot_browser", "copy", { action: "observe" }), tool: { name: "bot_browser" } },
         { ...request("bot_work_list"), tool: request("bot_schedule").tool }
@@ -381,6 +384,54 @@ describe("Bot tool resource admission", () => {
       await Promise.all([owner, ...pending])
     }
     expect(blocked).toHaveBeenCalledTimes(7)
+  })
+
+  it("lets a trusted catalog query proceed independently of the conversation workspace", async () => {
+    const gate = createGate(true, true)
+    const entered = deferred(),
+      release = deferred()
+    const held = gate.withFileLock(async () => {
+      entered.resolve()
+      await release.promise
+    })
+    await entered.promise
+    const catalog = vi.fn(async () => "ok")
+    const run = gate.wrapToolCall(
+      request("bot_project_knowledge", "list", { action: "catalog" }),
+      catalog
+    )
+    try {
+      await turn()
+      expect(catalog).toHaveBeenCalledOnce()
+    } finally {
+      release.resolve()
+      await Promise.all([held, run])
+    }
+  })
+
+  it("orders this run's delivery receipts while allowing other runs to copy files", async () => {
+    const gate = createGate(true, true)
+    const other = gate.forQueue("shared-test-workspace", "other")
+    const entered = deferred(),
+      release = deferred()
+    const hold = gate.wrapToolCall(request("bot_deliver_files"), async () => {
+      entered.resolve()
+      await release.promise
+    })
+    await entered.promise
+    const next = vi.fn(async () => "next")
+    const copy = vi.fn(async () => "copy")
+    const sibling = gate.wrapToolCall(request("bot_return_files"), next)
+    const independent = other.wrapToolCall(request("bot_return_files"), copy)
+    try {
+      await turn()
+      expect(copy).toHaveBeenCalledOnce()
+      expect(next).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await Promise.all([hold, sibling, independent])
+    }
+    expect(next).toHaveBeenCalledOnce()
   })
 
   it("orders same-target changes and discards a cancelled waiter without delaying another target", async () => {
@@ -700,12 +751,24 @@ describe("shared-workspace user input", () => {
         release: () => undefined,
         execute: async (signal) => {
           started.push(task.id)
-          await gate.wrapToolCall(request("code_exec", task.id), async () => {
-            entered.push(task.id)
-            appendFileSync(file, `start:${task.id}\n`)
-            if (entered.length === 1) await release.promise
-            if (!signal.aborted) appendFileSync(file, `end:${task.id}\n`)
-          })
+          const member = gate.forQueue(
+            `bot-group:${JSON.stringify([group.id, task.botId])}`,
+            task.threadId
+          )
+          await member.wrapToolCall(request("edit_file", task.id), () =>
+            withFileOperation(
+              dir,
+              file,
+              "write",
+              async () => {
+                entered.push(task.id)
+                appendFileSync(file, `start:${task.id}\n`)
+                if (entered.length === 1) await release.promise
+                if (!signal.aborted) appendFileSync(file, `end:${task.id}\n`)
+              },
+              signal
+            )
+          )
           return { state: "completed", explicitGroupMessages: true }
         }
       })
@@ -718,8 +781,10 @@ describe("shared-workspace user input", () => {
         text: "Work in the shared room",
         targetBotIds: group.memberIds
       })
-      await vi.waitFor(() => expect(started).toHaveLength(2))
-      expect(entered).toHaveLength(1)
+      await vi.waitFor(() => {
+        expect(started).toHaveLength(2)
+        expect(entered).toHaveLength(1)
+      })
       host.cancel(entered[0])
       await turn()
       expect(entered).toHaveLength(1)
@@ -758,20 +823,32 @@ describe("shared-workspace user input", () => {
       acquire: (bot, task) => ({
         release: () => undefined,
         execute: async (signal) => {
-          await gate.wrapToolCall(request("code_exec", task.id), async () => {
-            if (bot.id === a.id) {
-              writeFileSync(file, "A_STARTED\n")
-              entered.resolve()
-              await new Promise<void>((resolve) =>
-                signal.addEventListener("abort", () => resolve(), { once: true })
-              )
-              if (!signal.aborted) appendFileSync(file, "A_LATE\n")
-            } else {
-              expect(readFileSync(file, "utf8")).toBe("A_STARTED\n")
-              appendFileSync(file, "B_DONE\n")
-              survivorWrites++
-            }
-          })
+          const member = gate.forQueue(
+            `bot-group:${JSON.stringify([group.id, bot.id])}`,
+            task.threadId
+          )
+          await member.wrapToolCall(request("edit_file", task.id), () =>
+            withFileOperation(
+              directory,
+              file,
+              "write",
+              async () => {
+                if (bot.id === a.id) {
+                  writeFileSync(file, "A_STARTED\n")
+                  entered.resolve()
+                  await new Promise<void>((resolve) =>
+                    signal.addEventListener("abort", () => resolve(), { once: true })
+                  )
+                  if (!signal.aborted) appendFileSync(file, "A_LATE\n")
+                } else {
+                  expect(readFileSync(file, "utf8")).toBe("A_STARTED\n")
+                  appendFileSync(file, "B_DONE\n")
+                  survivorWrites++
+                }
+              },
+              signal
+            )
+          )
           if (!signal.aborted) host.publishGroupMessage(task.id, "survivor-result", "B_DONE")
           return { state: "completed", explicitGroupMessages: true }
         }
