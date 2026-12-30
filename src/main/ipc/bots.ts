@@ -474,7 +474,7 @@ export function registerBotHandlers(
     if (missing.length) channel.warmGroupMembers(id, version, missing)
     return speakers
   })
-  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels) => {
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels, selectionVersion) => {
     const host = desktopHost(event, hostId)
     const args = [botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds] as const
     if (quote !== undefined && (!isBotImMessageReply(quote) || quote.bindingId !== id))
@@ -482,7 +482,7 @@ export function registerBotHandlers(
     const parsed = reference === undefined ? undefined : botWorkReferenceSchema.safeParse(reference)
     if (parsed && (!parsed.success || parsed.data.botId !== botId || parsed.data.group?.id !== id))
       throw new BotError("INVALID_INPUT", "引用的任务不属于本群，请重新选择。")
-    if (mentionMemberRefs !== undefined) return host.sendImConversation(...args, parsed?.data, quote, mentionMemberRefs, mentionLabels)
+    if (mentionMemberRefs !== undefined) return host.sendImConversation(...args, parsed?.data, quote, mentionMemberRefs, mentionLabels, selectionVersion)
     if (quote) return host.sendImConversation(...args, parsed?.data, quote)
     return parsed ? host.sendImConversation(...args, parsed.data) : host.sendImConversation(...args)
   })

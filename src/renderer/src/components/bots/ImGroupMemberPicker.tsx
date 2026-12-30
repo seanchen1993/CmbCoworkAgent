@@ -27,12 +27,12 @@ export function ImGroupMemberPicker({ anchor, open, disabled, onOpenChange, ...p
       <PopoverAnchor virtualRef={anchor} />
       <PopoverTrigger asChild>
         <button type="button" className="bot-icon-button" disabled={disabled}
-          title="提醒招乎群成员" aria-label="提醒招乎群成员">
+          title="选择招乎群成员" aria-label="选择招乎群成员">
           <AtSign size={17} aria-hidden />
         </button>
       </PopoverTrigger>
       <PopoverContent data-bot-settings side="top" align="start" sideOffset={8} collisionPadding={12}
-        aria-label="提醒招乎群成员"
+        aria-label="选择招乎群成员"
         onCloseAutoFocus={event => {
           if (finished.current) {
             event.preventDefault()

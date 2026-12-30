@@ -136,9 +136,9 @@ export const localBotsApi: BotClient = {
       ipcRenderer.invoke("bots:im:attach-files", LOCAL_BOT_HOST_ID, botId, id, count, chars),
     messageReply: (botId, id, messageId) =>
       ipcRenderer.invoke("bots:im:message-reply", LOCAL_BOT_HOST_ID, botId, id, messageId),
-    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels) =>
+    sendConversation: (botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels, selectionVersion) =>
       ipcRenderer.invoke("bots:im:conversation-send", LOCAL_BOT_HOST_ID, botId, id, requestId, text, intent, inputFileIds,
-        ...(mentionMemberRefs ? [reference, quote, mentionMemberRefs, mentionLabels] : quote ? [reference, quote] : reference ? [reference] : [])),
+        ...(mentionMemberRefs ? [reference, quote, mentionMemberRefs, mentionLabels, selectionVersion] : quote ? [reference, quote] : reference ? [reference] : [])),
     setPublicationMode: (botId, id, mode) => ipcRenderer.invoke("bots:im:publication-mode", LOCAL_BOT_HOST_ID, botId, id, mode),
     dismissPublicationUpgrade: (botId, id) => ipcRenderer.invoke("bots:im:publication-seen", LOCAL_BOT_HOST_ID, botId, id),
     questionGroupShare: (taskId, requestId, send) =>
