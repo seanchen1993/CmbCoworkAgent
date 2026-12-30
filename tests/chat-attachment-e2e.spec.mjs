@@ -1035,8 +1035,9 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   await atoms.nth(2).waitFor({ state: "attached" })
   assert.deepEqual(await atoms.allTextContents(), ["", "", ""])
   assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
+  // This legacy fixture disables on-demand access. The saved excerpt uses the entire text budget.
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 不发送这张图片",
-    "附件 3 · budget-mention.docx — 可按需查阅正文"]
+    "附件 3 · budget-mention.docx — 未发送附件正文"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
@@ -1045,7 +1046,8 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.ok(request(), "The text endpoint must receive the declared excerpt")
   const users = JSON.stringify(request().messages.filter(m => m.role === "user"))
   assert.match(users, /Only extracted text is available/)
-  assert.doesNotMatch(users, /Row 2/)
+  assert.ok(users.includes(docName), "The workspace document must still be identified")
+  assert.doesNotMatch(users, /Row [12]/, "No document body fits alongside the saved excerpt")
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
   await chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "archived.txt" })
     .getByText(/已发送/).waitFor({ timeout: 90_000 })
@@ -1057,7 +1059,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
     "Read the typed work references.",
     true
   )
-  console.log("Linked work: the full excerpt, selected workspace document and exact typed workspace file reached HTTP")
+  console.log("Linked work: the full excerpt, selected document name and exact typed workspace file reached HTTP")
 }
 
 async function configureTextEndpoint(page, port) {
