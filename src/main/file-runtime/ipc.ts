@@ -46,7 +46,7 @@ function fileSession() {
   try {
     const user = getUserInfo()
     const { session } = resolveSidebarSession(user)
-    const signedIn = !!user?.ystIdToken?.trim()
+    const signedIn = !!(user?.ystIdToken?.trim() || user?.ystAccessToken?.trim())
     if (signedIn && !user?.sapId?.trim() && !user?.ystId?.trim()) return
     return { session, signedIn }
   } catch {

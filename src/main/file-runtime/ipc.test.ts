@@ -129,6 +129,23 @@ it("keeps a project grant across token rotation, but never across a reload or a 
   expect(bindFileWindow(win, () => null)).toThrow(/窗口已关闭/)
 })
 
+it("supports access-token-only refresh without accepting a lost or unidentified login", () => {
+  const webContents = { mainFrame: {}, isDestroyed: () => false }
+  const win = { webContents, isDestroyed: () => false } as unknown as BrowserWindow
+  const bind = () => bindFileWindow(win, () => win)
+  f.user.mockReturnValue({ ystId: "123456", ystIdToken: "first" })
+  const fromId = bind()
+  f.user.mockReturnValue({ ystId: "123456", ystAccessToken: "second" })
+  expect(fromId).not.toThrow()
+  const fromAccess = bind()
+  f.user.mockReturnValue({ ystId: "123456", ystAccessToken: "third" })
+  expect(fromAccess).not.toThrow()
+  f.user.mockReturnValue({ ystId: "123456", ystAccessToken: " " })
+  expect(fromAccess).toThrow(/登录会话/)
+  f.user.mockReturnValue({ ystAccessToken: "alone" })
+  expect(bind()).toThrow(/登录身份/)
+})
+
 it.each([
   ["logout", null],
   ["switch", { ...identity, sapId: "87654321" }],

@@ -6,7 +6,6 @@ import {
   type ModelRetryInfo
 } from "../../shared/model-retry-settings"
 import * as storage from "../storage"
-import { extractErrorDetail } from "./failover"
 import { FileAccessError } from "../file-runtime/failure"
 import { createRetryingFetch, getModelInstance } from "./runtime"
 import { runWorkflowSubagent } from "./workflow/subagent"
