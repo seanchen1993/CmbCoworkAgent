@@ -51,10 +51,15 @@ export async function verifyLegacy(page, button, check, capture) {
   console.log("LEGACY read answered and interrupted, cancel, delete with chunks and turns, adjacent row preserved")
 }
 
-export async function verifyPartial(app, page, capture) {
-  const summary = page.locator("summary:visible").filter({ hasText: "会话附件" })
-  const empty = page.getByText("暂无本机保存的附件")
-  const failure = page.getByText("部分群成员的附件暂时无法加载，请收起后重试。")
+export async function verifyPartial(app, page, group) {
+  // The Bot archive has no UI entry. Exercise the same recipient scopes via preload.
+  const list = () => page.evaluate(async ({ id, memberIds }) => {
+    const scope = { kind: "bot", entry: "bot-group", fairText: true, groupId: id, botId: memberIds[0] }
+    const results = await Promise.allSettled(memberIds.map(recipient =>
+      window.api.file.attachmentQa.list({ scope, recipient })
+    ))
+    return results.map(result => result.status === "fulfilled" ? result.value : "failed")
+  }, group)
   await app.evaluate(({ ipcMain }) => {
     const handlers = ipcMain._invokeHandlers
     const key = "file-jobs:qa-list"
@@ -68,17 +73,9 @@ export async function verifyPartial(app, page, capture) {
     globalThis.restoreList = () => handlers.set(key, original)
   })
   try {
-    await summary.click({ timeout: 5000 })
-    await failure.waitFor({ timeout: 5000 })
-    assert.equal(await empty.count(), 0)
-    await capture("group-partial")
-    await summary.click()
+    assert.deepEqual(await list(), ["failed", []])
   } finally {
     await app.evaluate(() => { globalThis.restoreList(); delete globalThis.restoreList })
   }
-  await summary.click()
-  await empty.waitFor({ timeout: 5000 })
-  assert.equal(await failure.count(), 0)
-  await summary.click()
-  console.log("PARTIAL one rejection and empty peer, recovered on reopen")
+  assert.deepEqual(await list(), [[], []])
 }

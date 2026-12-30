@@ -28,7 +28,7 @@ export function AttachmentArchive({ scope, members }: { scope: FileJobScope; mem
       offModel()
     }
   }, [api, open])
-  if (!api || !scope.fairText || !scope.entry || scope.entry === "bot-new") return null
+  if (!api || scope.kind === "bot" || !scope.fairText || !scope.entry || scope.entry === "bot-new") return null
   const targets = members ? members.map((recipient) => ({ scope, recipient })) : [{ scope }]
   return (
     <details
