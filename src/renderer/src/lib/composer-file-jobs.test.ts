@@ -1,5 +1,3 @@
-import { assertBotDocumentSubmission, withBotDocumentScope } from "./attachment-qa"
-import { resolveSubmissionParts } from "./ordered-submission"
 import { getDraftDocumentTicket, releaseDraftDocuments } from "./draft-document-tickets"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -119,7 +117,7 @@ describe("ordered composer file jobs", () => {
     const { jobs, api, files } = fixture()
     const ack = deferred<void>()
     api.acceptJob.mockImplementationOnce(async () => ack.promise)
-    const pending = jobs.add([workspaceCandidateInput("/note.txt", { kind: "bot", botId: "b" })])
+    const pending = jobs.add([workspaceCandidateInput("/note.txt", { kind: "thread", threadId: "t", workspacePath: "/" })])
     const controller = new AbortController()
     const waiting = waitForFilePreparation(pending, controller.signal)
     controller.abort()
@@ -207,50 +205,6 @@ describe("ordered composer file jobs", () => {
     releaseDraftDocuments(files, [])
   })
 
-  it.each(["bot-private", "bot-group"] as const)(
-    "publishes live %s cards without preloading and preserves an older restricted draft without granting it inline access", async entry => {
-      const { jobs, api, budget } = fixture()
-      const scope = { kind: "bot" as const, botId: "b", entry, fairText: true as const,
-        ...(entry === "bot-group" ? { groupId: "g" } : {}) }
-      const files: FileAttachment[] = []
-      const previewOriginal = vi.fn(), readDraftFigures = vi.fn(), releaseDraftDocument = vi.fn(async () => {})
-      Object.assign(api, { previewOriginal, readDraftFigures, releaseDraftDocument, attachmentQa: {} })
-      vi.stubGlobal("window", { api: { file: api, attachmentOnDemand: true, disabledAttachmentD41: false } })
-      const receipt: FileAttachment = { filename: "mixed.docx", mimeType: "application/docx",
-        filePath: "", content: "", truncated: false, size: 12, botInputId: "input-" + crypto.randomUUID(),
-        botInlineReader: "test-owner", fairText: true, selectionEntry: entry, botDocumentVersion: 2,
-        deferredDocument: true, textSource: { firstAuthorOffset: null },
-        selection: { entry, text: "auto", figures: [] } }
-      api.runJob.mockResolvedValueOnce(receipt)
-      jobs.configure({ scope, key: "current", budget: () => budget, retract: vi.fn(), workspacePath: "/workspace",
-        publish: file => { files.push(file) } })
-      const add = jobs.add([entry === "bot-private"
-        ? workspaceCandidateInput("/mixed.docx", scope) : upload("mixed.docx")])
-      const waiting = waitForComposerFiles(jobs.snapshot(), files.slice(), "frozen")
-      expect(waiting.check(jobs.snapshot(), files, "frozen")).toBe("waiting")
-      await add
-      expect(waiting.check(jobs.snapshot(), files, "frozen")).toBe("send")
-      expect(api.reserveJobs.mock.calls[0][0]).toEqual(scope)
-      const ticket = api.acceptJob.mock.calls[0][0]
-      const [file] = files
-      expect(getDraftDocumentTicket(file)).toBe(ticket)
-      if (entry === "bot-private") expect(file).toMatchObject({ draftWorkspaceJob: "/workspace/mixed.docx" })
-      expect(() => assertBotDocumentSubmission(files, entry)).not.toThrow()
-      expect(withBotDocumentScope(files)[0].selection?.inline).toBe(true)
-      expect(file.selection).toEqual({ entry, text: "auto", figures: [] })
-      const html = renderToStaticMarkup(createElement(DraftAttachmentCard, { file, read: vi.fn(), onRemove: vi.fn() }))
-      expect(html).toContain("预览文档 mixed.docx")
-      expect(html).not.toMatch(/仅发送|未发送|0 张图|test-owner/)
-      expect(previewOriginal).not.toHaveBeenCalled()
-      expect(readDraftFigures).not.toHaveBeenCalled()
-      const selected: FileAttachment = { ...file, selection: { entry, text: "none", figures: [2] } }
-      expect(getDraftDocumentTicket(selected)).toBe(ticket)
-      expect(() => assertBotDocumentSubmission([selected], entry)).toThrow("重新添加")
-      expect(withBotDocumentScope([selected])[0].selection).toEqual({ entry, text: "none", figures: [2] })
-      releaseDraftDocuments([selected], [])
-      expect(releaseDraftDocument).toHaveBeenCalledExactlyOnceWith(ticket)
-    })
-
   it("keeps actionable preparation errors without an IPC channel or stack", async () => {
     const { jobs, api } = fixture()
     api.runJob.mockRejectedValueOnce(new Error(
@@ -295,46 +249,6 @@ describe("ordered composer file jobs", () => {
     expect(jobs.hasUnresolved()).toBe(false)
     expect(orderedComposerFileRows(files(), jobs.snapshot())).toEqual([{ file: files()[0], index: 0 }])
   })
-
-  it.each(["ok", "removed", "cancelled", "failed", "removed-at-accept"])(
-    "replaces a detached card in place only while it is still current (%s)", async scenario => {
-      const { jobs, api, budget } = fixture()
-      const scope = { kind: "bot" as const, botId: "bot", entry: "bot-private" as const, fairText: true as const }
-      const publish = vi.fn()
-      jobs.configure({ key: "current", scope, budget: () => budget, publish, retract: vi.fn() })
-      const old: FileAttachment = { filename: "report.txt", filePath: "", content: "old", size: 3,
-        originalUnavailable: true, attachmentId: crypto.randomUUID(), mimeType: "text/plain", truncated: false }
-      let current = true
-      Object.assign(api, {
-        select: async () => ({ canceled: scenario === "cancelled", files: [{ filePath: "report.txt", grant: "new" }] }),
-        previewOriginal: vi.fn()
-      })
-      api.runJob.mockImplementation(async () => {
-        if (scenario === "removed") current = false
-        return { ...old, content: "new", originalUnavailable: undefined, botInputId: "fresh",
-          fairText: true, botDocumentVersion: 1, selectionEntry: "bot-private" }
-      })
-      api.acceptJob.mockImplementation(async () => {
-        if (scenario === "failed") throw new Error("not saved")
-        if (scenario === "removed-at-accept") current = false
-      })
-      const result = jobs.pickBotReplacement(old, 100, () => current)
-      if (scenario === "failed") await expect(result).rejects.toThrow("not saved")
-      else if (scenario !== "ok") expect(await result).toEqual([])
-      else {
-        const [picked] = await result
-        expect(picked).toMatchObject({ attachmentId: old.attachmentId, botInputId: "fresh", content: "new" })
-        expect(getDraftDocumentTicket(picked)).toEqual(api.acceptJob.mock.calls[0][0])
-        expect(getDraftDocumentTicket(old)).toBeUndefined()
-        const parts = [{ type: "text" as const, text: "前" },
-          { type: "attachment" as const, attachmentId: old.attachmentId! }, { type: "text" as const, text: "后" }]
-        expect(resolveSubmissionParts(parts, [picked], "前后", [])).toEqual(parts)
-      }
-      expect(api.cancelJob).toHaveBeenCalledTimes(["failed", "removed"].includes(scenario) ? 1 : 0)
-      expect(publish).not.toHaveBeenCalled()
-      expect(old.content).toBe("old")
-    })
-
 
   it("keeps private selection on every Bot picker batch", async () => {
     const { jobs, api, budget } = fixture()

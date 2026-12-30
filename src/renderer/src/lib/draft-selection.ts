@@ -6,16 +6,15 @@ import type { FileJobScope } from "../../../shared/file-jobs"
 /** Initialize only a newly parsed receipt. Never expand or reinterpret a recovered draft. */
 export function initializeDraftSelection(file: FileAttachment, scope: FileJobScope): FileAttachment {
   const entry = file.selectionEntry
-  if (!entry || !scope.fairText || entry !== scope.entry || !file.fairText || file.selection ||
+  if (scope.kind !== "thread" || !entry || !scope.fairText || entry !== scope.entry || !file.fairText || file.selection ||
       file.fileInfoOnly || file.image || /^image\//.test(file.mimeType)) return file
   return { ...file, selection: automaticDraftSelection(file, entry) }
 }
 
-/** Bot previews share a display budget. Recipient preflight reports the actual text allocation. */
 export function needsTypedSelectionReview(file: FileAttachment) {
   if (!file.selection) return false
   if (attachmentVisualCount(file)) return true
-  return file.truncated && !(file.botInputId && file.fairText && file.selection.text === "auto")
+  return file.truncated
 }
 
 export function automaticDraftSelection(file: FileAttachment, entry: AttachmentSelection["entry"]): AttachmentSelection {

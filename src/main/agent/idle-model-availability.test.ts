@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { createServer } from "node:http"
 import { once } from "node:events"
-import { checkpointAttachmentBoundary } from "../../shared/checkpoint-transcript"
+import { checkpointAttachmentBoundary, checkpointFileContext } from "../../shared/checkpoint-transcript"
 import { HumanMessage } from "@langchain/core/messages"
 import { ChatOpenAICompletions } from "@langchain/openai"
 import * as storage from "../storage"
@@ -55,6 +55,22 @@ afterEach(() => {
 })
 
 describe("frozen attachment HTTP receipt", () => {
+  it("uses only the initiating desktop checkpoint hint, never Bot, selected or synthetic turns", () => {
+    const key = "a".repeat(64)
+    const human = (id: string, fields: Record<string, unknown>) => ({
+      id, type: "human", content: "question", additional_kwargs: { cmb_file_context: key, ...fields }
+    })
+    const checkpoint = { channel_values: { messages: [
+      human("first", {}), human("generate", { cmb_file_context: "generate" }),
+      human("bot", { cmb_chat_images_source: "bot" }), human("subset", { cmb_selected_attachment: true }),
+      human("bad", { cmb_file_context: "untrusted" }), { type: "ai", id: "answer", content: "ok" }
+    ] } }
+    expect(checkpointFileContext(checkpoint, "first")).toBe(key)
+    expect(checkpointFileContext(checkpoint, "generate")).toBe("generate")
+    for (const id of ["bot", "subset", "bad", "answer", "resume:synthetic"])
+      expect(checkpointFileContext(checkpoint, id)).toBeUndefined()
+  })
+
   it("blocks coordinator context and tool setup for a selected checkpoint before model or summary work", async () => {
     const checkpoint = { channel_values: { messages: [
       { id: "selected", type: "human", content: "part", additional_kwargs: { cmb_selected_attachment: true } }

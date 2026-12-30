@@ -1,7 +1,6 @@
 import { getDb } from "./db"
 import { captureDeferredRegistration, DesktopQuestions } from "./desktop-reader/controller"
 import { infoOnlyChatFile } from "./chat-document"
-import { BotDraftPreviews } from "./bots/deferred-preview"
 import type { PreviewPixels } from "../shared/attachment-preview"
 import { fileJobReceiptScope, matchFileJobHandoffs, registerPendingDesignAsset, type FileJobReceiptOwner, type PendingFileJob } from "./db/file-job-receipts"
 import { acceptFileJobs, beginFileJob, recoverPendingFileJobs, rollbackPendingFileJob } from "./file-job-recovery"
@@ -47,15 +46,9 @@ export { fitDocumentExcerpt } from "./attachment-allocation"
 export interface FileJobAdapter {
   receiptOwner: FileJobReceiptOwner
   deferDocuments?: boolean
-  qaRecipient?(recipient?: string): {
-    name: string
-  }
   seal?(file: FileAttachment): string
   assertCurrent(): void
   assertPreviewInput?(id: string | undefined): void
-  loadBotPreview?(id: string): Promise<Uint8Array>
-  releaseBotDraft?(id: string): Promise<void>
-  botSessionLive?(): boolean
   textBudget?(images: number): number | Promise<number>
   textPlan?(images: number): Promise<DeliveryBudget>
   draftImages?(ids: string[]): { count: number; bytes: number; missing?: string[] }
@@ -277,7 +270,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   })
   const candidates = new DraftTextCandidates()
   const documents = new DraftDocumentSnapshots()
-  const botPreviews = new BotDraftPreviews()
   type Pick = Awaited<ReturnType<typeof snapshot>> & {
     owner: number
     draft: string
@@ -302,7 +294,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     candidates.expire()
     pendingDocumentPreviews.expire()
     documents.expire()
-    botPreviews.expire()
     draftExcerpts.expire()
     for (const [key, pick] of picks) if (pick.expires <= Date.now()) picks.delete(key)
     void jobs.sweep()
@@ -323,7 +314,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
         candidates.clearOwner(owner)
         pendingDocumentPreviews.expire(Date.now(), owner)
         documents.expire(Date.now(), owner)
-        botPreviews.expire(Date.now(), owner)
         draftExcerpts.expire(Date.now(), owner)
         for (const [key, pick] of picks) if (pick.owner === owner) picks.delete(key)
         void jobs.sweep(owner)
@@ -346,7 +336,7 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     if (ticket) {
       if (ticket.attachmentId !== file.attachmentId) return null
       origin = draftOrigin(owner, ticket)
-      authorized = () => botPreviews.canPreview(owner, ticket) || questions.canPreview(owner, ticket) ||
+      authorized = () => questions.canPreview(owner, ticket) ||
         !!documents.read(owner, ticket)
     } else {
       if (!scope || file.deferredDocument) return null
@@ -390,6 +380,10 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
   // Closing the panel must also cancel an open still waiting on the filesystem,
   // before either deferred reader has created its own abort controller.
   const opening = new Map<string, Promise<boolean>>()
+  ipc.handle("file-jobs:read-bot-document", (event, ticket: FileJobTicket, inputId: string) => {
+    win(event)
+    return documents.readBot(event.sender.id, ticket, inputId)
+  })
   ipc.handle("file-jobs:read-document", async (event, ticket: FileJobTicket) => {
     win(event)
     const origin = draftOrigin(event.sender.id, ticket)
@@ -401,18 +395,14 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
       if (opening.get(origin) === check) opening.delete(origin)
     }
     win(event)
-    const bot = botPreviews.find(event.sender.id, ticket)
     // Each reader performs its own final synchronous ticket/owner check. No async
     // file operations may follow it: a release or navigation can revoke the ticket.
-    if (bot) return botPreviews.read(bot)
     return documents.read(event.sender.id, ticket) ?? questions.readDocument(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:read-figures", async (event, ticket: FileJobTicket, query: PreviewPixels) => {
     win(event)
     if (!await canPreviewOriginal(draftOrigin(event.sender.id, ticket))) return []
     win(event)
-    const bot = botPreviews.find(event.sender.id, ticket)
-    if (bot) return botPreviews.figures(bot, query)
     return questions.readFigures(event.sender.id, ticket, query)
   })
   ipc.handle("file-jobs:close-preview", (event, ticket: FileJobTicket) => {
@@ -420,7 +410,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     opening.delete(draftOrigin(event.sender.id, ticket))
     cancelViewer(event.sender.id, draftOrigin(event.sender.id, ticket))
     questions.closePreview(event.sender.id, ticket)
-    botPreviews.close(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:release-document", (event, ticket: FileJobTicket) => {
     win(event)
@@ -428,7 +417,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     cancelViewer(event.sender.id, draftOrigin(event.sender.id, ticket))
     questions.release(event.sender.id, ticket)
     documents.release(event.sender.id, ticket)
-    botPreviews.release(event.sender.id, ticket)
     draftExcerpts.releaseDocument(event.sender.id, ticket)
   })
   ipc.handle("file-jobs:allow-paste", event => { win(event) })
@@ -651,24 +639,12 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
               adapter.assertPreviewInput?.(input)
               if (ids.length && scope.kind === "thread") draftChatImageBytes(scope.threadId, ids)
             }
-            if (scope.kind === "bot" && file.deferredDocument) {
-              if (!input || !selectionEntry || !deferred || !adapter.loadBotPreview)
-                throw new Error("无法核对 Bot 附件权限，请重新添加。")
-              botPreviews.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
-                authority: excerptAuthority(draft, scope, adapter) }, file.filename, input,
-                () => adapter.loadBotPreview!(input), {
-                  assertOwner: check, sessionLive: adapter.botSessionLive,
-                  release: adapter.releaseBotDraft && (() => adapter.releaseBotDraft!(input))
-                })
-              published = ticket
-              return
-            }
             if (scope.kind === "thread") questions.publish(ticket, file, assertCurrent, file.deferredDocument && selectionEntry
               ? { draft, entry: selectionEntry, authority: excerptAuthority(draft, scope, adapter) }
               : undefined)
             if (file.deferredDocument) published = ticket
             if (!pending || file.image || file.fileInfoOnly) return
-            documents.remember(owner, ticket, pending, assertCurrent)
+            documents.remember(owner, ticket, pending, assertCurrent, scope.kind === "bot" ? input : undefined)
             if (excerpt && selectionEntry) {
               draftExcerpts.remember({ owner, draft, ticket, assertCurrent, entry: selectionEntry,
                 authority: excerptAuthority(draft, scope, adapter) }, file, excerpt)
@@ -690,7 +666,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
           rollback: file => {
             if (published) {
               documents.release(owner, published)
-              botPreviews.release(owner, published)
               draftExcerpts.releaseDocument(owner, published)
             }
             if (file.draftTextToken) candidates.release(owner, file.draftTextToken)
@@ -704,7 +679,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
           recordHandoff: (tickets, durable) => {
             acceptFileJobs({ scope, owner: adapter.receiptOwner }, tickets, durable)
             if (scope.kind === "thread") questions.accept(tickets)
-            else botPreviews.accept(tickets)
           },
           async run(input, maxLength, signal, jobToken, textLimitWithImages) {
             const assertCurrent = () => { signal.throwIfAborted(); check() }
@@ -806,7 +780,6 @@ export function registerFileJobs(ipc: IpcMain, getWindow: () => BrowserWindow | 
     clearInterval(timer)
     clearInterval(retryRollback)
     questions.dispose()
-    botPreviews.expire(Infinity)
     for (const owner of watched) {
       pendingDocumentPreviews.expire(Date.now(), owner)
       draftExcerpts.expire(Date.now(), owner)

@@ -1,16 +1,12 @@
-import { IconPopoverButton } from "@/components/ui/icon-popover-button"
 import { useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
-import { useDocumentImports, withBotDocumentScope } from "@/lib/attachment-qa"
 import { botAttachmentIdentity } from "../../../../shared/bots/input-files"
-import { botAttachmentSelections } from "../../../../shared/attachment-selection"
-import type { FileJobScope } from "../../../../shared/file-jobs"
-import { botPreflightFiles, botSubmissionParts, loadBotEditorLayout } from "@/lib/bot-editor-layout"
-import { attachmentV2WriteEnabled, botOnDemandEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
+import { botPreflightFiles, botSubmissionParts } from "@/lib/bot-editor-layout"
+import { attachmentV2WriteEnabled, fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { FileJobChip } from "@/components/chat/FileJobChip"
-import { browserFileBudgetError, canAwaitFiles, waitForComposerFiles, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
+import { browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, useComposerFileJobs, orderedComposerFileRows, type ComposerFileInput } from "@/lib/composer-file-jobs"
 import { AttachmentDeliveryNotice } from "@/components/chat/AttachmentDeliveryNotice"
 import { subscribeModelCatalog, readAttachmentModelPolicy } from "@/lib/model-catalog-cache"
-import { assertStableAttachmentRoute, presentDraftDelivery, confirmTextDelivery, describeDelivery, hasTextGap } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, presentDraftDelivery, confirmTextDelivery, describeDelivery } from "@/lib/attachment-preflight"
 import { toast } from "sonner"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
 import { MessageImageGallery } from "@/components/chat/MessageImageGallery"
@@ -19,7 +15,6 @@ import { type DraftFigureReader } from "@/components/chat/AttachmentImagePreview
 import { BotGroupMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import {
   displayedGroupMentions,
-  groupCardBody,
   groupMessageRecipients,
   type BotGroupMention
 } from "@/lib/bot-group-mentions"
@@ -38,7 +33,7 @@ import { GroupComposerActions, type GroupExecution } from "./GroupComposerAction
 import { botGroupActiveTasks, botGroupBackgroundMembers } from "@/lib/bot-group-question"
 import { useGroupQuestions, type BotGroupPendingQuestion } from "./use-group-questions"
 import { BotMentionLabel } from "./BotMentionLabel"
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { useBotMessageEntrances } from "@/lib/use-bot-message-entrances"
 import { BotMessageEntrance } from "./BotMessageEntrance"
 import {
@@ -244,7 +239,7 @@ export function BotGroupConversation({
   )
   const jobScope = useMemo(() => client.hostId === "local" && attachmentBotId
     ? { kind: "bot" as const, botId: attachmentBotId, groupId: group.id,
-      ...(fairTextEnabled("bot-group") ? { fairText: true as const, entry: "bot-group" as const } : {}) } : null,
+      ...(fairTextEnabled("bot-group") ? { fairText: true as const } : {}) } : null,
   [client.hostId, attachmentBotId, group.id])
   const jobs = useComposerFileJobs({
     scope: jobScope,
@@ -555,7 +550,7 @@ export function BotGroupConversation({
     await sendGroupDraft(client, group, recipients => {
       assertStableAttachmentRoute(shownAtSubmit, recipients)
       return confirmTextDelivery(recipients, name)
-    }, recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name), "bot-group", name)
+    }, recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning, name))
     if (!mounted.current) return
     if (useBotGroupDrafts.getState().drafts[draftKey]?.error) scrollAfterOrdinal.current = null
     refreshRef.current()
@@ -769,7 +764,6 @@ export function BotGroupConversation({
                           question.request.requestId === item.question?.request.requestId
                       )
                     const questionHistory = item.question && botGroupQuestionHistory(item.question)
-                    const cardBody = client.previewFigures ? groupCardBody(item) : item
                     const displayText = item.authorBotId
                       ? splitBotInlineReasoning(item.text).body
                       : item.attachmentLayoutVersion === 2 ? item.text : cleanUserAttachmentContentForDisplay(item.text)
@@ -907,13 +901,10 @@ export function BotGroupConversation({
                                     </span>
                                   </button>
                                 )}
-                                {item.attachmentDeliveries?.filter(delivery =>
-                                  delivery.status !== "succeeded" || delivery.scope.omittedImages ||
-                                  hasTextGap(delivery.scope) || delivery.attempt > 1
-                                ).map(delivery =>
+                                {item.attachmentDeliveries?.map(delivery =>
                                   <div key={delivery.botId} className="text-xs text-muted-foreground">
-                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? "已移除的 Bot"} · {describeDelivery(delivery.scope)} · {
-                                      { pending: "等待发送", running: "处理中", succeeded: "已发送", failed: "发送失败", unknown: "请核对是否已送达" }[delivery.status]}
+                                    {bots.find(bot => bot.id === delivery.botId)?.name ?? delivery.botId} · {describeDelivery(delivery.scope)} · {
+                                      { pending: "待派发", running: "执行中", succeeded: "已确认", failed: "明确失败", unknown: "结果待核对" }[delivery.status]}
                                     {delivery.attempt > 1 && ` · 第 ${delivery.attempt} 次尝试`}
                                     {delivery.status === "failed" && members.some(member => member.id === delivery.botId &&
                                       !member.archived && !member.deleting) && <button type="button" className="ml-2 underline"
@@ -937,8 +928,8 @@ export function BotGroupConversation({
                                   />
                                 )}
                                 <GroupMessageMarkdown
-                                  message={cardBody}
-                                  text={cardBody === item ? displayText : cardBody.text}
+                                  message={item}
+                                  text={displayText}
                                   bots={bots}
                                   onOpenBot={onOpenBot}
                                   threadId={
@@ -1078,7 +1069,6 @@ export function BotGroupConversation({
               </div>
             )}
             <GroupComposer
-              jobScope={jobScope}
               execution={executing ? { label: "停止群聊工作", stopping, stop } : undefined}
               onDeliveryPresented={onDeliveryPresented}
               client={client}
@@ -1185,7 +1175,6 @@ function useGroupDeliveryCheck(client: BotClient, requestKey: string, recipientE
 }
 
 function GroupComposer({
-  jobScope,
   execution,
   onDeliveryPresented,
   client,
@@ -1205,7 +1194,6 @@ function GroupComposer({
   jumpToReply,
   hasQuestions
 }: {
-  jobScope: FileJobScope | null
   client: BotClient
   draftKey: string
   group: BotGroup
@@ -1243,41 +1231,15 @@ function GroupComposer({
   const recipientError = mentioned.error
   const parts = attachmentV2WriteEnabled("bot-group")
     ? botSubmissionParts(draftKey, draft.text, draft.attachments) : undefined
-  const deferred = draft.attachments.some(file => file.deferredDocument)
   const requestKey = JSON.stringify({ memberPolicy, catalogPolicy, request: {
     groupId: group.id, userText: draft.text.trim(),
-    ...botAttachmentSelections(deferred ? draft.attachments : withBotDocumentScope(draft.attachments)),
     inputIds: botPreflightFiles(draft.attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
     targetBotIds: targets, mentions: draft.mentions.map(m => ({ ...m, start: m.start - leading, end: m.end - leading })) } })
   const check = useGroupDeliveryCheck(client, requestKey, recipientError)
-  useDocumentImports(draftKey, draft.attachments)
-  const [waiting, setWaiting] = useState<ReturnType<typeof waitForComposerFiles>>()
-  const mayWait = jobScope?.entry === "bot-group" && botOnDemandEnabled("bot-group") &&
-    !retrying && !recipientError && !draft.sending && !attaching && targets.length > 0
-  const version = () => JSON.stringify([draftKey, jobScope, memberPolicy, catalogPolicy, input, targets,
-    draft.replyTo, draft.mentions, loadBotEditorLayout(draftKey, input)?.parts])
-  useLayoutEffect(() => {
-    if (!waiting) return
-    if (useBotGroupDrafts.getState().drafts[draftKey] !== draft) return
-    const editor = inputRef.current
-    const result = mayWait && editor && !editor.composing && editor.value === input
-      ? waiting.check(jobs.controller.snapshot(), draft.attachments, version()) : "cancel"
-    if (result === "waiting") return
-    waiting.cancel()
-    queueMicrotask(() => setWaiting(current => current === waiting ? undefined : current))
-    if (result === "send") editor?.form?.requestSubmit()
-  })
-  const canWait = mayWait && canAwaitFiles(jobs.rows)
   return (
-    <>
     <form
       className="bot-group-composer"
-      onSubmit={event => {
-        if (!jobs.hasUnresolved()) return void send(event)
-        event.preventDefault()
-        if (canWait && !waiting)
-          setWaiting(waitForComposerFiles(jobs.controller.snapshot(), draft.attachments, version()))
-      }}
+      onSubmit={send}
       onKeyDown={(event) => {
         if (
           event.key === "Escape" &&
@@ -1350,10 +1312,7 @@ function GroupComposer({
             if ("job" in row) return <FileJobChip key={row.job.id} job={row.job} controller={jobs} onReselect={onReselect} />
             const file = row.file
             return <DraftAttachmentCard key={botAttachmentIdentity(file)}
-              file={file} deferredBatch={deferred} read={readAttachmentImages} disabled={attaching || draft.sending}
-              position={row.index + 1}
-              restoreFocus={() => inputRef.current?.focus()}
-              scope={jobScope?.entry ? jobScope : undefined}
+              file={file} read={readAttachmentImages} disabled={attaching || draft.sending}
               onRemove={() => {
                   if (file.attachmentId && inputRef.current?.removeAttachment?.(file.attachmentId)) return
                   editDraft({ attachments: draft.attachments.filter(item => botAttachmentIdentity(item) !== botAttachmentIdentity(file)) })
@@ -1361,27 +1320,23 @@ function GroupComposer({
           })}
         </ul>
       )}
-      {waiting && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
-        文件准备完成后发送，编辑草稿会取消本次发送。
-        <button type="button" className="shrink-0 text-primary hover:underline"
-          onClick={() => { waiting.cancel(); setWaiting(undefined) }}>停止等待</button>
-      </div>}
-      {!retrying && !deferred &&
-        draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check} documents={draft.attachments}
+      {!retrying && draft.attachments.some(file => file.fairText || file.fileInfoOnly || attachmentVisualCount(file)) && <AttachmentDeliveryNotice onPresented={onDeliveryPresented} check={check}
         name={id => members.find(bot => bot.id === id)?.name ?? id} />}
       <div
         className="bot-group-composer-fields"
         data-expanded={expandedInput || draft.attachments.length > 0}
       >
-        <IconPopoverButton
+        <button
+          type="button"
           className="bot-icon-button"
           aria-label="添加群附件"
-          icon={attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
-          popoverClassName="max-w-64 leading-relaxed"
-          popoverContent="添加群附件"
-          disabled={attaching || draft.sending || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES}
+          disabled={
+            attaching || draft.sending || draft.attachments.length >= MAX_ATTACHMENT_PICKER_FILES
+          }
           onClick={() => void attach()}
-        />
+        >
+          {attaching ? <Loader2 size={18} className="animate-spin" /> : <Plus size={20} />}
+        </button>
         <BotGroupMentionInput key={draftKey} layoutKey={draftKey} attachments={draft.attachments}
           pendingAttachmentIds={jobs.rows.filter(row => row.state !== "ready").map(row => row.id)}
           updateAttachments={attachments => editDraft({ attachments })}
@@ -1410,9 +1365,8 @@ function GroupComposer({
           label="发送群聊消息"
           execution={execution}
           sending={draft.sending}
-          hasContent={hasContent || canWait}
-          canSend={(hasContent || canWait) && !draft.sending && !attaching &&
-            (!jobs.blocked || (canWait && !waiting)) && (retrying || targets.length > 0)}
+          hasContent={hasContent}
+          canSend={hasContent && !draft.sending && !attaching && !jobs.blocked && (retrying || targets.length > 0)}
         />
       </div>
       {!retrying && mentioned.error && (
@@ -1431,6 +1385,5 @@ function GroupComposer({
         </p>
       )}
     </form>
-    </>
   )
 }

@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { z } from "zod"
-import type { AttachmentQaTarget } from "../../shared/attachment-qa"
 import type { DraftExcerpt, FileJobScope, FileJobTicket } from "../../shared/file-jobs"
 import type { FileAttachment } from "../../shared/file-attachment"
 import type { PreviewPixels } from "../../shared/attachment-preview"
@@ -45,18 +44,14 @@ const id = z
   .regex(/^[^\0]+$/)
 const ticket = z.strictObject({ token: id, attachmentId: id, attempt: z.int().positive() })
 const target = z.strictObject({
-  recipient: id.optional(),
   scope: z.object({
-    kind: z.enum(["thread", "bot"]),
-    entry: z.enum(["ordinary", "project", "feature", "bot-private", "bot-group"]),
+    kind: z.literal("thread"),
+    entry: z.enum(["ordinary", "project", "feature"]),
     fairText: z.literal(true),
     modelId: id.optional(),
-    workspacePath: z.string().max(32768).nullable().optional(),
-    threadId: id.optional(),
-    botId: id.optional(),
-    workId: id.optional(),
-    groupId: id.optional(),
-    previewOnly: z.literal(false).optional()
+    workspacePath: z.string().max(32768).nullable(),
+    threadId: id,
+    previewOnly: z.never().optional()
   })
 })
 export function proof(scope: FileJobScope, adapter: Pick<FileJobAdapter, "receiptOwner">) {
@@ -137,6 +132,7 @@ type Turn = {
   routeFingerprint: string
   check(): void
   messageId?: string
+  resume?: { directoryKey?: string; submission?: string }
   delivery?: AttachmentDeliveryScope
   files?: FileAttachment[]
   parts?: AttachmentPartV2[]
@@ -533,65 +529,17 @@ export class DesktopQuestions {
   }
 
   context(event: IpcMainInvokeEvent, raw: unknown) {
-    const { scope, recipient } = target.parse(raw) as AttachmentQaTarget
-    if (
-      !enabled(scope) ||
-      (scope.kind === "thread"
-        ? !scope.threadId || recipient !== undefined
-        : scope.kind !== "bot" || !scope.botId || (scope.groupId && !recipient))
-    )
-      throw new Error(denied)
+    const { scope } = target.parse(raw)
+    if (!enabled(scope)) throw new Error(denied)
     const window = () => assertChatAttachmentWindow(event, this.getWindow)
     const adapter = this.capture(scope, event, window)
     const stamp = proof(scope, adapter)
-    const bot = scope.kind === "bot" ? scope : undefined
-    const targetId = recipient ?? bot?.botId
-    const who = () => {
-      if (!bot) return
-      const value = adapter.qaRecipient?.(targetId)
-      if (!value) throw new Error(denied)
-      return value
-    }
-    const label = who()?.name ?? "当前会话"
-    const check = () => {
-      window()
-      adapter.assertCurrent()
-      if (
-        !enabled(scope) ||
-        proof(scope, adapter) !== stamp ||
-        (who()?.name ?? "当前会话") !== label
-      )
-        throw new Error(denied)
-    }
-    check()
-    // A group's first visible member may change on reorder. Bind durable history
-    // to the actual recipient's thread, while the import proof stays with the picker.
-    const receiver =
-      bot?.groupId && targetId && targetId !== bot.botId
-        ? { ...bot, botId: targetId, threadId: undefined }
-        : scope
-    const receiverAdapter = receiver === scope ? adapter : this.capture(receiver, event, window)
-    receiverAdapter.assertCurrent()
-    const domain = checksum(JSON.stringify([proof(receiver, receiverAdapter), targetId]))
+    window()
+    adapter.assertCurrent()
     const history = new QaHistory(getDb(), {
-      domain,
-      thread: receiverAdapter.receiptOwner.threadId,
-      project: scope.kind === "thread"
-        ? projectIdentity(captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, window))
-        : undefined,
-      bot: bot?.botId,
-      group: bot?.groupId,
-      work: bot?.workId,
-      recipient: targetId,
-      importerAllowed: bot?.groupId
-        ? (id) => {
-            try {
-              return !!adapter.qaRecipient?.(id)
-            } catch {
-              return false
-            }
-          }
-        : undefined
+      domain: checksum(JSON.stringify([stamp, undefined])),
+      thread: adapter.receiptOwner.threadId,
+      project: projectIdentity(captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, window))
     })
     return { history }
   }
@@ -670,6 +618,7 @@ export class DesktopQuestions {
     const row = latest()
     if (!row || typeof row[0] !== "string") return
     const submission = row[0]
+    if (turn.resume && (turn.resume.submission ? turn.resume.submission !== submission : !turn.resume.directoryKey)) return
     if (
       files?.length
         ? !turn.parts ||
@@ -855,6 +804,12 @@ export class DesktopQuestions {
         prior.images, prior.incompleteBatch)
       if (savedSeal === JSON.stringify(expected)) batches.push(batch(prior, prior.messageId))
     }
-    return createSessionDocuments(batches)
+    const directoryKey = checksum(JSON.stringify(batches.map(batch => [
+      batch.submission, batch.currentSlots, batch.files.map(file => file.position)
+    ])))
+    if (turn.resume?.directoryKey && turn.resume.directoryKey !== directoryKey) return
+    const documents = createSessionDocuments(batches)
+    if (documents) documents.directoryKey = directoryKey
+    return documents
   }
 }

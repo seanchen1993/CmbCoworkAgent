@@ -1,10 +1,10 @@
+import { verifyLongReview } from "./document-review-e2e.mjs"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import sharp from "sharp"
-import { seedLegacy, verifyLegacy, verifyPartial } from "./archive-regression.mjs"
+import { seedLegacy, verifyLegacy } from "./archive-regression.mjs"
 import { writeFile, unlink } from "node:fs/promises"
 import { join } from "node:path"
-import { verifyLongReview } from "./document-review-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
 import { openBotChats } from "./open-bot-chats.cjs"
 import { dispatchFiles, waitForPreflight } from "./file-jobs-e2e.mjs"
@@ -305,7 +305,7 @@ export async function verifyDesktopQa(context) {
       assert.match(first, /独立图片/)
       assert.doesNotMatch(first, /FINAL_MARK_582/)
     } else assert.doesNotMatch(first, /data:image|FINAL_MARK_582/)
-    if (["D6_AFTER", "D6_INFO", "D6_FENCE"].includes(question)) {
+    if (/D6_(AFTER|INFO|FENCE|REMOVED|FULL|NOFILES)/.test(question)) {
       assert.doesNotMatch(first, /imageCount/)
       assert.ok(
         !sent[0].tools?.some((tool) =>
@@ -327,6 +327,7 @@ export async function verifyDesktopQa(context) {
   if (process.platform === "win32") await page.evaluate(() => window.api.sandbox.setMode("none"))
   const { chat, editor, select, scope } = await setupChatFiles(context, "D6 chat")
   await capture("ordinary-empty")
+  await send(editor, "附件里有哪些内容？ D6_NOFILES")
   await add(editor, chat, "slides.pptx", visualPptx(png))
   await waitForPreflight(chat)
   const slideWarning = chat.getByText("幻灯片原图可能包含被裁掉的内容", { exact: true })
@@ -402,20 +403,10 @@ export async function verifyDesktopQa(context) {
   await page.getByText("暂无本机保存的附件").waitFor()
   await page.keyboard.press("Escape")
   await send(reopened, "D6_AFTER")
-  const beforeRemovedReview = requests.length
-  await reopened.fill("刚才文件结尾的编号是什么？")
-  await reopened.press("Enter")
-  await page.getByText(/无法继续读取原件/).first().waitFor({ timeout: 12000 })
-  assert.ok(!requests.slice(beforeRemovedReview).some(r => JSON.stringify(r.messages).includes("刚才文件结尾的编号是什么")))
-  await page.getByRole("button", { name: "Dismiss error" }).click()
-  await page.getByText(/无法继续读取原件/).first().waitFor({ state: "hidden" })
-  await reopened.fill("请核对附件 1 全文")
-  await reopened.press("Enter")
-  // Loss of access says nothing about how much text was already delivered.
-  await page.getByText("无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。")
-    .first().waitFor({ timeout: 12000 })
-  assert.ok(!requests.slice(beforeRemovedReview).some(r => JSON.stringify(r.messages).includes("请核对附件 1 全文")))
-  console.log("Explicit review of removed document stopped before model delivery")
+  for (const question of ["刚才文件结尾的编号是什么？ D6_REMOVED", "请核对附件 1 全文 D6_FULL"]) {
+    await send(reopened, question)
+  }
+  console.log("After removal the model receives the question without access to the original")
   await page.evaluate(
     async (baseUrl) =>
       window.api.models.setCustomConfig({
@@ -590,7 +581,7 @@ export async function verifyDesktopQa(context) {
     await tabs.getByRole("tab", { name: "资料库", selected: true }).waitFor()
     await details.click()
   }
-  const [a, qaRoom] = await page.evaluate(async (baseUrl) => {
+  const [a] = await page.evaluate(async (baseUrl) => {
     const api = window.api
     await api.models.setCustomConfig({
       id: "qa-text",
@@ -624,94 +615,21 @@ export async function verifyDesktopQa(context) {
   await root.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
   await capture("private-empty")
   await checkBotDetails("Bot 详情导航")
-  assert.deepEqual(await page.evaluate(({ id, threadId }) => window.api.file.attachmentQa.list({
-    scope: { kind: "bot", entry: "bot-private", fairText: true, botId: id, threadId }
-  }), a), [])
-  await verifyLongReview(page, root, box, "PRIVATE")
-  await add(box, root, "mixed.docx", mixed)
-  await expectQuiet(root)
-  await capture("private-ready")
-  if (process.env.ATTACHMENT_SCREENSHOTS) {
-    await root.getByRole("button", { name: "预览文档 mixed.docx" }).click()
-    await page.locator("[data-attachment-preview] [data-draft-document-body]").waitFor()
-    await capture("private-preview")
-    await page.locator("[data-attachment-preview]").press("Escape")
-    await page.locator("[data-attachment-preview]").waitFor({ state: "hidden" })
-  }
-  await send(box, "D6_IMAGE", /data:image\/webp;base64/)
-  await capture("private-sent")
-  async function nineFiles(editor, container, tag, models) {
-    const n = requests.length
-    const files = names.map((name, i) => [name, tag + "_FILE_" + (i + 1)])
-    await dispatchFiles(page, editor, files)
-    await container.locator("[data-attachment-preflight]").getByText(/第 9 份「batch-9.txt」/).waitFor({ timeout: 8000 })
-    await editor.fill(tag)
-    await editor.press("Enter")
-    for (const model of models) {
-      const matching = () => requests.slice(n).filter(r => r.model === model &&
-        JSON.stringify(r.messages.findLast(m => m.role === "user" &&
-          !String(m.content).startsWith("<bot_reply_reminder>"))).includes(tag))
-      for (let i = 0; i < 150 && matching().length < 1; i++) await page.waitForTimeout(200)
-      const calls = matching()
-      assert.ok(calls.length >= 1, tag + " " + model + " turns=" + calls.length)
-      const first = JSON.stringify(calls[0].messages.at(-1))
-      assert.ok(first.includes(tag + "_FILE_9"))
-      const dir = first.slice(first.lastIndexOf("附件目录（"))
-      for (const name of names.slice(0, 8)) assert.ok(dir.includes(name))
-      assert.ok(!dir.includes(names[8]))
-      assert.doesNotMatch(JSON.stringify(calls[0].tools), /read_attachment_text/)
-      console.log(tag, model, "ninth direct, eight in directory")
-    }
-    for (const model of models) {
-      const answer = "ACCEPTED_" + tag + (models.length > 1 ? "_" + model : "")
-      await page.getByText(answer, { exact: true }).first().waitFor({ timeout: 10000 })
-    }
-  }
-  await nineFiles(box, root, "D6_PRIVATEBATCH", ["image-history"])
+  // Bot delivery is covered by --bot-matrix with desktop on-demand enabled.
+  await add(box, root, "private.txt", Buffer.from("BOT_PRIVATE_UAT"))
+  const before = requests.length
+  await box.fill("D6_PRIVATE")
+  await box.press("Enter")
+  await root.getByText("ACCEPTED_D6_PRIVATE", { exact: true }).last().waitFor()
+  const actual = requests.slice(before).find(body => JSON.stringify(body.messages).includes("D6_PRIVATE"))
+  assert.match(JSON.stringify(actual.messages), /BOT_PRIVATE_UAT/)
+  assert.ok(!actual.tools?.some(tool => ["read_attachment_text", "view_attachment_image", "run_file_program"]
+    .includes(tool.function?.name)))
   await chats.getByRole("button", { name: "QA Room", exact: true }).click()
   const group = page.locator(".bot-group-composer")
   await group.getByRole("textbox").waitFor()
   await capture("group-empty")
   await checkBotDetails("群聊详情导航")
-  await verifyPartial(app, page, qaRoom)
-  await verifyLongReview(page, group, group.getByRole("textbox"), "GROUP")
-  await add(group, group, "mixed.docx", mixed)
-  await expectQuiet(group)
-  const start = requests.length
-  const input = group.getByRole("textbox")
-  await capture("group-ready")
-  if (process.env.ATTACHMENT_SCREENSHOTS) {
-    await group.getByRole("button", { name: "预览文档 mixed.docx" }).click()
-    await page.locator("[data-attachment-preview] [data-draft-document-body]").waitFor()
-    await capture("group-preview")
-    await page.locator("[data-attachment-preview]").press("Escape")
-    await page.locator("[data-attachment-preview]").waitFor({ state: "hidden" })
-  }
-  await input.fill("D6_GROUP")
-  await input.press("Enter")
-  const sentTo = (model) =>
-    requests
-      .slice(start)
-      .find((r) => r.model === model && JSON.stringify(r.messages).includes("D6_GROUP"))
-  await expectBoth()
-  async function expectBoth() {
-    for (let i = 0; i < 150 && (!sentTo("qa-text") || !sentTo("image-history")); i++)
-      await page.waitForTimeout(200)
-    for (const model of ["qa-text", "image-history"]) {
-      const request = sentTo(model)
-      assert.ok(request, model)
-      assert.match(JSON.stringify(request.messages), /imageCount/)
-      assert.equal(
-        request.tools.some((t) => t.function?.name === "view_attachment_image"),
-        model === "image-history"
-      )
-    }
-  }
-  const row = page.locator(".bot-group-message").filter({ hasText: "D6_GROUP" }).first()
-  await row.getByRole("button", { name: /预览文档 mixed\.docx/ }).waitFor()
-  assert.doesNotMatch(await row.innerText(), /📎 mixed\.docx/)
-  await capture("group-sent")
-  await nineFiles(input, group, "D6_GROUPBATCH", ["image-history", "qa-text"])
   console.log("Inline file and follow-up requests verified")
   assert.deepEqual(blockedCards, [], "The task link intercepts clicks on a sent attachment")
 }

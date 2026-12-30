@@ -833,6 +833,16 @@ export function checkpointAttachmentBoundary(checkpoint: unknown, messageId?: st
   return { selectedTurnId: messageId }
 }
 
+/** A hint for the exact initiating message only. Never a file grant. */
+export function checkpointFileContext(checkpoint: unknown, messageId: string) {
+  const item = getCheckpointMessages(checkpoint)[getCheckpointUserMessageIndex(checkpoint, messageId)]
+  if (!isRecord(item)) return
+  const meta = getAdditionalKwargs(item)
+  if (meta?.cmb_selected_attachment || meta?.cmb_chat_images_source === "bot") return
+  const key = meta?.cmb_file_context
+  return typeof key === "string" && (key === "generate" || /^[a-f0-9]{64}$/.test(key)) ? key : undefined
+}
+
 export function getCheckpointUserMessageIndex(checkpoint: unknown, messageId: string): number {
   return getCheckpointMessages(checkpoint).findIndex(
     (message, index) =>

@@ -176,11 +176,8 @@ describe("Bot sends through the original durable draft queue", () => {
     const scope = { version: 1, mode: "text", modelId: "text-only", capability: "text", omittedImages: 0,
       textPlan: { chars: 5, partial: false, digest: "a".repeat(64) } } as const
     const recipients = [{ botId: "bot-1", scope }]
-    const selections = [{ inputId: second, selection: {
-      entry: "bot-private" as const, text: "tail" as const, figures: []
-    } }]
     f.patch({ botInputFileIds: [first, second], botAttachmentSubmission: {
-      userText: f.draft().text, recipients, selections, parts: [
+      userText: f.draft().text, recipients, parts: [
         { type: "attachment", attachmentId: second }, { type: "text", text: f.draft().text },
         { type: "attachment", attachmentId: first }
       ]
@@ -191,8 +188,6 @@ describe("Bot sends through the original durable draft queue", () => {
       "bot-1", f.queue, f.report, f.changed)
     await sender.send(f.draft())
     expect(preflightAttachments.mock.calls[0][0].inputIds).toEqual([second, first])
-    expect(preflightAttachments.mock.calls[0][0].selections).toEqual(selections)
-    expect(send.mock.calls[0][0].attachmentSubmission.selections).toEqual(selections)
     expect(send.mock.calls[0][0].inputFileIds).toEqual([first, second])
   })
   it("keeps the original zero-image submission when a restarted transport has an unknown result", async () => {

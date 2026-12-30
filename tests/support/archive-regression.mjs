@@ -50,32 +50,3 @@ export async function verifyLegacy(page, button, check, capture) {
   check()
   console.log("LEGACY read answered and interrupted, cancel, delete with chunks and turns, adjacent row preserved")
 }
-
-export async function verifyPartial(app, page, group) {
-  // The Bot archive has no UI entry. Exercise the same recipient scopes via preload.
-  const list = () => page.evaluate(async ({ id, memberIds }) => {
-    const scope = { kind: "bot", entry: "bot-group", fairText: true, groupId: id, botId: memberIds[0] }
-    const results = await Promise.allSettled(memberIds.map(recipient =>
-      window.api.file.attachmentQa.list({ scope, recipient })
-    ))
-    return results.map(result => result.status === "fulfilled" ? result.value : "failed")
-  }, group)
-  await app.evaluate(({ ipcMain }) => {
-    const handlers = ipcMain._invokeHandlers
-    const key = "file-jobs:qa-list"
-    const original = handlers.get(key)
-    if (!original) throw Error("Missing list handler")
-    handlers.set(key, (event, target) => {
-      if (!target.recipient) return original(event, target)
-      handlers.set(key, original)
-      throw Error("Synthetic offline member")
-    })
-    globalThis.restoreList = () => handlers.set(key, original)
-  })
-  try {
-    assert.deepEqual(await list(), ["failed", []])
-  } finally {
-    await app.evaluate(() => { globalThis.restoreList(); delete globalThis.restoreList })
-  }
-  assert.deepEqual(await list(), [[], []])
-}

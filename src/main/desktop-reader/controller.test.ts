@@ -6,6 +6,7 @@ import type { FileJobAdapter } from "../file-jobs"
 import type { FileAttachment } from "../../shared/file-attachment"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { endPriorDocumentAccess, initializeQaHistory } from "./history"
+import { checkpointFileContext } from "../../shared/checkpoint-transcript"
 import { DesktopQuestions, desktopTurnDocuments, restoreSentSource } from "./controller"
 import { DeferredPreview } from "../deferred-preview"
 
@@ -247,6 +248,43 @@ describe("ordinary chat attachments", () => {
       qa.bind(new Map([[file.draftTextToken!, key]]))
     })
 
+    it.each(["ordinary", "project", "feature"] as const)(
+      "reopens only the exact %s checkpoint directory after restart", async entry => {
+        h.metadata = JSON.stringify(entry === "feature" ? { harnessFeature: { projectId: "p", slug: "a" } } :
+          entry === "project" ? { harnessProjectSession: true } : {})
+        qa.rollback(ticket.token)
+        qa.retain(7, { ...scope, entry }, adapter, ticket.token, "a.txt", Buffer.from("hello"))
+        qa.publish(ticket, { ...file, embeddedImageCount: undefined, deferredDocument: true }, vi.fn())
+        qa.accept([ticket])
+        qa.bind(new Map([[file.draftTextToken!, key]]))
+        const current = await send("r", "m", { deferredDelivery: "batch" })
+        const additional_kwargs = { cmb_file_context: current?.directoryKey }
+        const checkpoint = { channel_values: { messages: [
+          { type: "human", id: "followup", content: "附件里有哪些内容？", additional_kwargs }
+        ] } }
+        const directoryKey = checkpointFileContext(checkpoint, "followup")
+        expect(directoryKey).toMatch(/^[a-f0-9]{64}$/)
+        expect(checkpointFileContext(checkpoint, "other")).toBeUndefined()
+        const resume = { directoryKey }
+        expect(await desktopTurnDocuments({ ...turn, resume })).toBeUndefined()
+        confirm()
+        qa.dispose()
+        qa = new DesktopQuestions(ipc, () => window, () => adapter)
+        for (const scope of [resume, { submission: "m" }, { ...resume, submission: "m" }]) {
+          const restored = await desktopTurnDocuments({ ...turn, owner: 23, resume: scope })
+          expect(restored?.files).toEqual(current?.files)
+          expect(Buffer.from(await restored!.authorizedOriginal!(2, new AbortController().signal)).toString()).toBe("hello")
+          await expect(restored!.authorizedOriginal!(1, new AbortController().signal)).rejects.toThrow()
+        }
+        expect(await desktopTurnDocuments({ ...turn, resume: { ...resume, submission: "other" } })).toBeUndefined()
+        expect(await desktopTurnDocuments({ ...turn, resume: { directoryKey: "a".repeat(64) } })).toBeUndefined()
+        expect(await desktopTurnDocuments({ ...turn, resume, routeFingerprint: "other" })).toBeUndefined()
+        const live = await desktopTurnDocuments({ ...turn, resume })
+        mark("rejected")
+        expect(live?.assertCurrent).toThrow()
+        expect(await desktopTurnDocuments({ ...turn, resume })).toBeUndefined()
+      })
+
     it.each([{}, {truncated: true}, {fileInfoOnly: true}] as const)(
       "grants only the retained original alongside complete direct text (%o)", async extra => {
         const current = await send("r", "m", {deferredDelivery: "batch", ...extra})
@@ -298,10 +336,14 @@ describe("ordinary chat attachments", () => {
       qa = new DesktopQuestions(ipc, () => window, () => adapter)
       const resumed = await qa.documents(turn)
       expect(resumed?.files).toEqual(uploaded?.files)
+      const resume = { directoryKey: uploaded?.directoryKey }
+      expect((await desktopTurnDocuments({ ...turn, resume }))?.files).toEqual(uploaded?.files)
+      expect(await desktopTurnDocuments({ ...turn, resume: { directoryKey: first?.directoryKey } })).toBeUndefined()
       expect(await qa.documents({ ...turn, modelId: "another" })).toBeUndefined()
       const change = (status: string) => db.run(
         "UPDATE chat_image_messages SET images_json=json_set(images_json,'$.deliveryStatus',?) WHERE rowid=1", [status])
       change("failed")
+      expect(await desktopTurnDocuments({ ...turn, resume })).toBeUndefined()
       expect(resumed?.assertCurrent).toThrow()
       expect((await qa.documents(turn))?.files).toHaveLength(1)
       change("confirmed")

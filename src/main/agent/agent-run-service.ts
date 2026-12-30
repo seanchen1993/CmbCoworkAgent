@@ -268,10 +268,6 @@ export interface AgentRunExecutionContext {
   botFileInfoPositions?: number[]
   botAttachmentBrowser?: boolean
   /** Also applies to a label-only skill dispatcher before the worker receives the scope. */
-  botSelectedInput?: boolean
-  botDocumentQuestion?: () => string
-  botDocumentHistory?: () => boolean
-  botInlineDocuments?: () => import("../desktop-reader/inline").InlineDocuments | undefined
   botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   onBotAttachmentDeliveryConfirmed?: () => void
   onBotAttachmentDeliveryAttempt?: () => void

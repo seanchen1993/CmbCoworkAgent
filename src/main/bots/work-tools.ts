@@ -7,7 +7,6 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
-import { WorkOriginalDeclined } from "./input-files"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { WorkInputChanged, WorkUpdateUnavailable } from "./work-update-policy"
@@ -113,9 +112,7 @@ export function createBotWorkTools(
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).optional().describe(
     (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
-    " Request only originals actually needed by the work (e.g. editing the source file). " +
-    "Omit for normal Q&A or when text suffices. The host asks the user before transfer. " +
-    "For images select the required IDs or pass [] for no attachments. Never substitute paths or retry a denied transfer."
+    " Choose only the attachments this assignment needs. The host transfers their retained bytes. Do not substitute source paths. If images are present, explicitly select the required IDs or pass [] for no attachments."
   )
   const invoke = async (
     name: string,
@@ -157,8 +154,6 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
-      if (cause instanceof WorkOriginalDeclined)
-        return JSON.stringify({ kind: "original-transfer-declined", dispatched: false, reason: cause.message })
       if (cause instanceof WorkImageSelectionRequired && callId)
         return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
       if (cause instanceof WorkInputChanged) {
@@ -629,7 +624,7 @@ export function createBotWorkTools(
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host validates the workspace and asks before transferring requested original files. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,

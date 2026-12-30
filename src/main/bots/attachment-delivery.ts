@@ -1,5 +1,4 @@
-import { getUserInfo } from "../storage"
-import { botDocumentOptions } from "../file-attachment-parser/protocol"
+import { legacyDocumentOptions } from "../file-attachment-parser/protocol"
 import type { BotAttachmentRecipient, BotAttachmentSubmission, BotTask } from "../../shared/bots/contracts"
 import { BotError } from "../../shared/bots/contracts"
 import type { BotInputFile } from "../../shared/bots/input-files"
@@ -9,7 +8,6 @@ import { compileTextAttachmentParts, planAttachmentDelivery, summarizeAttachment
   type AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import type { AttachmentPartV2 } from "../../shared/attachment-message-v2"
 import { allocateAttachmentText } from "../attachment-allocation"
-import { draftSelectionPassage, projectSelection, verifySelection } from "../attachment-selection"
 import { BOT_FILE_INFO_NOTICE, BOT_EXCERPT_NOTICE, buildAttachmentMessageParts, withoutOriginalReference } from "../../shared/attachment-message-parts"
 import { userAttachmentSpans } from "../../shared/user-attachment-display"
 import type { FileAttachment } from "../../shared/file-attachment"
@@ -17,27 +15,10 @@ import { parseBotMessageReply } from "../../shared/bots/message-reply"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import { inputAttachmentHash, inputFileSnapshot, restrictBotOriginal, taskInputAttachment } from "./input-files"
 import { createHash } from "node:crypto"
-import { readableAttachmentName, fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath } from "../../shared/file-attachment"
-import { DESKTOP_PROJECTION_VERSION } from "../desktop-reader/index-projection"
-import { documentToolsFor } from "../models/document-tools"
-import { checkDeferredOwner, deferredBotInput, invalidPlan, type DeferredPlan } from "./deferred-plans"
-import { botDirectoryProjection } from "./deferred-projection"
+import { fileInfoDescription, MAX_ATTACHMENT_DOCUMENT_BYTES, MAX_ATTACHMENT_TOTAL_CHARS, isVisualDocumentPath } from "../../shared/file-attachment"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 
 export { withoutOriginalReference }
-
-/** Capture the desktop profile at import and bind its proof to one private input. */
-export function botReaderOwner() {
-  try {
-    const user = getUserInfo()
-    if (user !== null && ![user.sapId, user.ystId].some(value => typeof value === "string" && value.trim()))
-      return
-    const owner = JSON.stringify([user?.sapId, user?.ystId, DESKTOP_PROJECTION_VERSION])
-    return (inputId: string) => createHash("sha256").update(inputId).update(owner).digest("hex")
-  } catch {
-    return
-  }
-}
 
 function verified(file: BotInputFile): FileAttachment {
   if (!file.attachment || !file.blockHash || inputAttachmentHash(file.attachment) !== file.blockHash)
@@ -46,55 +27,6 @@ function verified(file: BotInputFile): FileAttachment {
 }
 
 type TextPlan = NonNullable<AttachmentDeliveryScope["textPlan"]>
-
-/** Resolve selections after checking the immutable input. Renderer data never supplies a passage. */
-export function selectedBotFiles(files: readonly BotInputFile[], requests: TextPlan["selections"],
-  replay = false, prepared?: Map<string, FileAttachment>) {
-  const index = new Map(requests?.map(item => [item.inputId, item]))
-  const selections: NonNullable<TextPlan["selections"]> = []
-  if (index.size !== (requests?.length ?? 0))
-    throw new BotError("CONFLICT", "附件选区重复")
-  const projected = files.map(input => {
-    const item = index.get(input.id)
-    if (!item && !input.attachment?.selectionEntry) return input
-    const file = verified(input)
-    if (file.selection || !item || !file.selectionEntry?.startsWith("bot-"))
-      throw new BotError("CONFLICT", "附件缺少已核实的选区，请重新选择")
-    if (deferredBotInput(input)) {
-      checkDeferredOwner(input, botReaderOwner())
-      const attachment = replay ? item.deferredProjection : prepared?.get(input.id)
-      const selection = attachment?.selection
-      if (!attachment || !selection || attachment.botDocumentVersion !== 2 ||
-          attachment.botInputId !== input.id || attachment.botInlineReader !== file.botInlineReader ||
-          attachment.filename !== file.filename || attachment.size !== file.size || attachment.filePath ||
-          selection.entry !== file.selectionEntry || (replay && (attachment.deferredDocument ||
-            JSON.stringify(selection) !== JSON.stringify(item.selection) ||
-            !!selection.inline !== !!attachment.onDemand))) throw invalidPlan()
-      index.delete(input.id)
-      selections.push({ inputId: input.id, selection, location: attachment.selectionLocation,
-        deferredProjection: attachment })
-      return { ...input, attachment, blockHash: inputAttachmentHash(attachment) }
-    }
-    if (item.deferredProjection || (file.botDocumentVersion !== undefined && file.botDocumentVersion !== 1))
-      throw invalidPlan()
-    const selection = verifySelection(file, item.selection, replay)
-    if (!selection) throw new BotError("CONFLICT", "附件选区无效，请重新选择")
-    if (selection.inline && (!file.botInlineReader || file.filePath || file.botDocumentVersion !== 1))
-      throw new BotError("CONFLICT", "请重新添加原文件后再启用自动读取")
-    index.delete(input.id)
-    const passage = replay ? item.passage :
-      draftSelectionPassage({ botInputId: input.id }, selection.text)
-    const attachment = projectSelection(file, selection, passage)
-    if (selection.figures.length && (!attachment.embeddedImageSources ||
-        attachment.embeddedImageSources.some(n => !Number.isSafeInteger(n) || n < 0)))
-      throw new BotError("CONFLICT", "无法核实所选图片的位置，请重新选择")
-    selections.push({ inputId: input.id, selection, location: attachment.selectionLocation,
-      ...(passage ? { passage } : {}) })
-    return { ...input, attachment, blockHash: inputAttachmentHash(attachment) }
-  })
-  if (index.size) throw new BotError("CONFLICT", "附件选区不属于本次提交")
-  return { files: projected, selections }
-}
 
 /** Renderer preflight is in visual order. Task storage can use the original picker order. */
 function botTextProjection(files: readonly BotInputFile[], budget: number, textOnly: boolean, parts?: readonly AttachmentPartV2[]) {
@@ -116,46 +48,10 @@ function botTextProjection(files: readonly BotInputFile[], budget: number, textO
   for (const [i, file] of ordered.entries()) {
     const excerpt = selected[i]
     digest.update(JSON.stringify([file.id, file.blockHash, excerpt.content.length, inputAttachmentHash(excerpt)]))
-    if (deferredBotInput(file)) digest.update(inputFileSnapshot(file).digest)
     byId.set(file.id, excerpt)
   }
   const textPlan = { chars, digest: digest.digest("hex"), partial: selected.some(file => file.truncated) }
   return { textPlan, attachments: files.map(file => byId.get(file.id)!) }
-}
-
-/** Never clip a new draft. Small auto texts which lose their fair share
- * can only switch to a directory on an already-authorized tool route. */
-export function fitBotProjections(
-  original: BotInputFile[], projected: ReturnType<typeof selectedBotFiles>,
-  budget: number, textOnly: boolean, plan: DeferredPlan,
-  parts?: readonly AttachmentPartV2[]
-) {
-  const { files, selections } = projected
-  const trial = botTextProjection(files, budget, textOnly, parts)
-  for (const [i, file] of files.entries()) {
-    const candidate = file.attachment!
-    if (!deferredBotInput(file)) {
-      if ((candidate.selection?.inline && plan.direct) ||
-          (trial.attachments[i].truncated && (!candidate.selection || candidate.selection.text === "auto")))
-        throw new BotError("CONFLICT", "旧版草稿无法完整投递，请拆批或重新添加。")
-      continue
-    }
-    if (trial.attachments[i].content === candidate.content) continue
-    if (plan.direct || candidate.selection?.text !== "auto")
-      throw new BotError("CONFLICT", "「" + readableAttachmentName(candidate.filename) + "」正文超出当前可用额度，请分批发送或更换模型。")
-    const choice = selections.find(item => item.inputId === file.id)!
-    const attachment = botDirectoryProjection(original[i], plan.choices.get(file.id)!)
-    files[i] = { ...file, attachment, blockHash: inputAttachmentHash(attachment) }
-    choice.selection = attachment.selection!
-    choice.location = attachment.selectionLocation
-    choice.deferredProjection = attachment
-  }
-  const ids = parts?.flatMap(part => part.type === "attachment" ? [part.attachmentId] : []) ??
-    files.map(file => file.id)
-  const ninth = ids.flatMap(id => files.filter(file =>
-    file.id === id && file.attachment?.selection?.inline))[8]
-  if (ninth)
-    throw new BotError("CONFLICT", "「" + readableAttachmentName(ninth.file.filename) + "」超出每批 8 份自动读取文档的上限，请分批发送。")
 }
 
 function sameTextPlan(a?: TextPlan, b?: TextPlan) {
@@ -171,9 +67,7 @@ export function frozenBotInputs(task: BotTask, files: readonly BotInputFile[]): 
   if (!expected && !files.some(file => file.attachment?.fairText)) return files
   const parts = origin.kind === "user" ? origin.attachmentSubmission?.parts : origin.attachmentParts
   if (!expected || !parts) throw new BotError("CONFLICT", "附件正文缺少冻结范围，请重新选择")
-  const projected = selectedBotFiles(files, expected.selections, true)
-  const { attachments, textPlan } = botTextProjection(projected.files, expected.chars,
-    origin.attachmentDelivery?.mode === "text", parts)
+  const { attachments, textPlan } = botTextProjection(files, expected.chars, origin.attachmentDelivery?.mode === "text", parts)
   if (!sameTextPlan(textPlan, expected)) throw new BotError("CONFLICT", "附件正文与已确认的投递范围不一致")
   return files.map((file, index) => {
     const attachment = attachments[index]
@@ -183,8 +77,7 @@ export function frozenBotInputs(task: BotTask, files: readonly BotInputFile[]): 
 
 export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], userText: string,
   endpoint: AttachmentEndpoint, allowTextOnly?: boolean, excerpts?: readonly BotAttachmentExcerpt[],
-  textBudget?: number, parts?: readonly AttachmentPartV2[],
-  selections?: TextPlan["selections"]): BotAttachmentRecipient {
+  textBudget?: number, parts?: readonly AttachmentPartV2[]): BotAttachmentRecipient {
   if (!files.length && !excerpts?.length) throw new BotError("CONFLICT", "此提交没有可用的原件")
   const hasCandidate = files.some(file => file.attachment?.fairText)
   const remaining = Math.min(textBudget ?? MAX_ATTACHMENT_TOTAL_CHARS, MAX_ATTACHMENT_TOTAL_CHARS)
@@ -202,25 +95,8 @@ export function botDeliveryPlan(botId: string, files: readonly BotInputFile[], u
   })
   const ordered = withBotExcerpts(attachments, excerpts)
   const scope = planAttachmentDelivery(ordered, userText, endpoint, !!allowTextOnly)
-  if (projection) scope.textPlan = { ...projection.textPlan,
-    ...(parts && selections?.length ? { selections } : {}) }
-  const fileSummaries = summarizeAttachmentFiles(ordered, scope)
-  for (const [i, file] of ordered.entries()) {
-    if (file.botDocumentVersion !== 2) continue
-    if (file.onDemand) {
-      fileSummaries[i].textCoverage = "on-demand"
-      fileSummaries[i].selectionLocation = isVisualDocumentPath(file.filename) &&
-        endpoint.capability === "vision" && documentToolsFor(endpoint.modelId) === "image"
-        ? "按需读取正文和图片" : "按需读取正文"
-    } else if (file.content && !file.truncated) {
-      fileSummaries[i].textCoverage = "full"
-      fileSummaries[i].selectionLocation = file.selectionLocation
-    }
-  }
-  if (scope.textPlan?.partial && fileSummaries.some(file => file.textCoverage === "on-demand") &&
-      fileSummaries.every(file => !file.excerptOnly && file.textCoverage !== "none" && file.textCoverage !== "partial"))
-    scope.textPlan.readableRemainder = true
-  return { botId, scope, fileSummaries }
+  if (projection) scope.textPlan = projection.textPlan
+  return { botId, scope, fileSummaries: summarizeAttachmentFiles(ordered, scope) }
 }
 
 export async function recoverBotTextSource(file: BotInputFile) {
@@ -236,7 +112,7 @@ export async function recoverBotTextSource(file: BotInputFile) {
       throw new BotError("CONFLICT", "旧附件的保留版本已变化，请重新选择")
     const { getFileAttachmentParserClient } = await import("../file-attachment-parser/client")
     const parsed = await getFileAttachmentParserClient().parse({ kind: "bytes", fileName: attachment.filename,
-      bytes: Uint8Array.from(bytes).buffer, ...botDocumentOptions(attachment) }, excerpt.length, "bot-attachment-source:" + file.id)
+      bytes: Uint8Array.from(bytes).buffer, ...legacyDocumentOptions(attachment) }, excerpt.length, "bot-attachment-source:" + file.id)
     if (parsed.content !== excerpt || !parsed.textSource)
       throw new BotError("CONFLICT", "旧附件正文与已选版本不一致，请重新选择")
     const offset = parsed.textSource.firstAuthorOffset
@@ -305,15 +181,6 @@ export function assertPreparedBotExcerpts(submission: BotAttachmentSubmission, b
 }
 
 /** Mentions select recipients. A standalone mention cannot replace a question for a text-only image delivery. */
-export function privateAttachmentQuestion(message: string, text: string,
-  mentions?: readonly { start: number; end: number }[]) {
-  const wire = message.trimEnd()
-  if (!mentions?.length || !wire.endsWith(text)) return text
-  const offset = wire.length - text.length
-  return groupAttachmentQuestion(text, mentions.filter(m => m.start >= offset)
-    .map(m => ({ start: m.start - offset, end: m.end - offset })))
-}
-
 export function groupAttachmentQuestion(text: string, mentions?: readonly { start: number; end: number }[]) {
   for (const mention of [...(mentions ?? [])].reverse()) text = text.slice(0, mention.start) + text.slice(mention.end)
   return text.trim()

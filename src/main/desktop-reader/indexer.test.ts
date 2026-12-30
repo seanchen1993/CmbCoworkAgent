@@ -24,7 +24,7 @@ import { projectionDigest, type IndexResponse } from "./index-projection"
 import { localDocumentSearch } from "../local-document-search"
 import { createInlineDocuments } from "./inline"
 import { reviewInContext } from "../agent/document-chapters"
-import { activeReview, requiresOriginal, reviewFiles, reviewTarget, reviewPageUnits } from "./review-pages"
+import { reviewPageUnits } from "./review-pages"
 import { indexDesktopDocuments, type DeferredIndex } from "./indexer"
 
 const launch = vi.hoisted(() => vi.fn<(options: WorkerOptions) => Worker>())
@@ -427,143 +427,6 @@ describe("in-chat reading", () => {
   })
 })
 
-it.each([
-  ["请逐段核对全文", true],
-  ["请通读后列出错别字", true],
-  ["请逐段核对全文，按顺序列出所有编号，不要解释。", true],
-  ["请通读后总结禁止外发", false],
-  ["请通读后总结并跳过第二章", false],
-  ["请核对附件全文，总结时严禁外传", false],
-  ["请通读后总结但别发给模型", false],
-  ["请核对附件全文，列出结果前拒绝外传", false],
-  ["Please review the entire report", true],
-  ["不用通读，请告诉我末尾编号", false],
-  ["不要逐行检查，找出包含退款的条款", false],
-  ["全文搜索两个关键字", false],
-  ["通读下面粘贴的文字", false],
-  ["“通读”是什么意思？", false],
-  ["请不要发送附件原文，我只想知道什么叫通读", false],
-  ["逐段核对附件全文，按以下格式答复", true],
-  ["请核对附件 1 全文", true],
-  ["请逐段核对全文，但仅在本地处理", false],
-  ["请核对附件全文，别把正文发给模型", false],
-  ["请核对附件全文，无需发送正文", false],
-  ["请核对附件全文，仅阅读前两页", false],
-  ["请通读附件全文，按要求避免发送原文", false],
-  ["请通读刚才附件，注意仅在本地操作", false],
-  ["只通读附件 1 的第 2 章", false],
-  ["请通读附件1的摘要", false],
-  ["请核对附件1全文，但不要发正文给模型", false],
-  ["请核对附件1全文，仅限前两页", false],
-  ["请逐条分析这个错误的原因", false],
-  ["通读附件1", true],
-  ["请核对刚才所传附件全文", true],
-  ["请逐段核对所有附件", true],
-  ["这份文档的结尾是什么？", false]
-] as const)("recognizes explicit full review requests in authored questions only (%s)", (text, expected) => {
-  expect(Boolean(reviewTarget(text))).toBe(expected)
-})
-
-it("recognizes a whole-format command only for the single matching current file", () => {
-  for (const [name, format] of [["a.pdf", "PDF"], ["b.docx", "Word"], ["c.pptx", "PPT"], ["d.xlsx", "Excel"]]) {
-    const file = { name, unscanned: true }
-    const request = "请完整阅读这份 " + format
-    expect(activeReview(request, true, [file])).toEqual({ kind: "document" })
-    expect(activeReview("请通读刚才上传的 " + format, true, [file])).toEqual({ kind: "document" })
-    for (const prefix of [
-      "请通读上次上传的 ", "请通读之前的", "请通读上一轮的 ", "请完整阅读先前的这份 ",
-      "请通读上次 上传的 ", "请通读上次的这份 "
-    ]) {
-      expect(() => activeReview(prefix + format, true, [file])).toThrow("不能用当前编号")
-    }
-    expect(activeReview(request, false, [file])).toBeUndefined()
-    expect(activeReview(request, true, [file, file])).toBeUndefined()
-    expect(activeReview(request + "，只看开头", true, [file])).toBeUndefined()
-    expect(activeReview("不要" + request, true, [file])).toBeUndefined()
-  }
-  expect(activeReview("通读 PDF", true, [{ name: "b.docx", unscanned: true }])).toBeUndefined()
-})
-
-it("preserves workspace requests and recognizes explicit missing-attachment follow-ups", () => {
-  for (const text of ["请通读 README.md", "Review all files", "请检查所有文件", "Please review the entire report"]) {
-    expect(activeReview(text, false)).toBeUndefined()
-    expect(activeReview(text, false, [{ name: "a.txt" }])).toBeUndefined()
-  }
-  expect(activeReview("请核对附件 1 全文", false)).toEqual({ kind: "number", position: 1 })
-  expect(activeReview("请核对刚才附件全文", false)).toEqual({ kind: "document" })
-  expect(activeReview("请逐段核对全文", false, [{ name: "old.txt" }])).toBeUndefined()
-  expect(activeReview("请逐段核对全文", true)).toEqual({ kind: "current" })
-})
-
-it.each(["请核对文件 1 全文", "Review the entire report 2", "Check the whole file #1"])(
-  "does not bind numbered workspace requests to earlier attachments (%s)", question => {
-    expect(activeReview(question, false)).toBeUndefined()
-    expect(activeReview(question, false, [{ name: "unrelated.txt" }])).toBeUndefined()
-    expect(activeReview(question, true)).toMatchObject({ kind: "number" })
-  }
-)
-
-it("never resolves previous ordinals against a newly uploaded batch", () => {
-  const files = [{ name: "new.txt", position: 1 }]
-  for (const question of ["请核对上一轮附件 1 全文", "请通读上次上传的附件",
-    "请逐段核对之前的文档", "核对先前发送的附件全文", "请核对上次所有附件全文"]) {
-    expect(() => activeReview(question, true, files)).toThrow("不能用当前编号")
-    expect(activeReview(question, false, files)).toBeDefined()
-  }
-})
-
-it("distinguishes an unrelated workspace, a lost batch and a mixed prior question", () => {
-  const question = "之前文件最后一行写了什么"
-  expect(activeReview(question, false, undefined, () => false)).toBeUndefined()
-  expect(activeReview("请通读之前的文件", false, undefined, () => false)).toBeUndefined()
-  expect(() => activeReview(question, false, undefined, () => true)).toThrow("无法继续读取原件")
-  expect(() => activeReview("请总结附件", false, undefined, () => false)).toThrow("无法继续读取原件")
-  const files = [{ name: "new", position: 1 }]
-  expect(() => activeReview("上次附件末尾是什么", true, files)).toThrow("不能用当前编号")
-  expect(() => activeReview("附件 2 最后一页的编号", false, files)).toThrow("无法继续读取原件")
-  expect(activeReview("刚才文件末尾是什么", true, files)).toBeUndefined()
-  expect(activeReview("附件内容为什么显示不全？", false, undefined, () => true)).toBeUndefined()
-})
-
-it.each(["附件最后一段与前面数据一致吗？", "附件最后一段与之前的章节是否矛盾？",
-  "附件里的数据与上次计算结果相比如何？", "请问这份附件最后的编号是什么？"])(
-  "allows comparisons within the current upload (%s)", question => {
-    const files = [{ name: "current.txt", position: 1 }]
-    expect(activeReview(question, true, files)).toBeUndefined()
-  }
-)
-it.each(["请问附件末尾的编号是什么？", "请问上一批附件中的数据是多少", "能否帮我总结附件内容",
-  "我想问一下附件最后一行的原文"])("handles polite follow-ups when the source is gone (%s)", question => {
-  expect(() => activeReview(question, false, undefined, () => true)).toThrow("无法继续读取原件")
-})
-it("only traverses a clear review scope, never defaulting to unrelated files", () => {
-  const files = [{ position: 1, name: "a.txt" }, { position: 2, name: "b.txt" }]
-  const choose = (text: string, incomplete = false) => {
-    const target = reviewTarget(text)
-    return target && reviewFiles(files, target, incomplete)
-  }
-  expect(choose("请核对附件 1 全文")).toEqual([files[0]])
-  expect(choose("通读 b.txt")).toEqual([files[1]])
-  expect(() => choose("通读 b.txt", true)).toThrow("指定")
-  expect(choose("逐段核对所有附件")).toEqual(files)
-  expect(choose("请核对附件1全文", true)).toEqual([files[0]])
-  expect(() => choose("核对所有附件全文", true)).toThrow("请重新添加")
-  for (const text of ["Review the entire codebase", "请逐段分析这首诗", "请只核对附件1全文，附件2不要读",
-    "请逐段核对所有附件全文，排除附件2", "请通读第一份，不要读附件2",
-    "核对附件1、2全文", "请通读除附件1以外的所有文件", "通读附件 c.txt",
-    "只核对第二份附件全文，跳过附件1", "通读 b.txt 和 c.txt",
-    "核对附件1之外的全文", "核对全文，绕开附件2"])
-    expect(choose(text)).toBeUndefined()
-  for (const text of ["核对附件9全文", "核对全文", "请通读 beta.txt"])
-    expect(() => choose(text)).toThrow("指定")
-  for (const text of ["Review the entire document 2", "Check the full report 2", "核对附件 2 全文"]) {
-    const target = reviewTarget(text)!
-    expect(reviewFiles(files, target)).toEqual([files[1]])
-    expect(() => reviewFiles(files.slice(0, 1), target)).toThrow("指定")
-  }
-  expect(reviewTarget("请核对刚才所传附件全文")).toEqual({ kind: "document" })
-})
-
 function documentFixture(name: string, data: Buffer, load = async () => data) {
   return createInlineDocuments({
     threadId: "document", modelId: "local", routeFingerprint: "route", source: "desktop",
@@ -744,40 +607,6 @@ it("isolates parsed data across recipients and rechecks changed input", async ()
   const denied = vi.fn(async () => { throw new Error("revoked") })
   await expect(documentFixture(body.name, body.bytes, denied).read(endRequest, signal)).rejects.toThrow("revoked")
   expect(denied).toHaveBeenCalledTimes(1)
-})
-
-it.each([
-  ["请帮我把这份附件从头到尾看一遍，看看有什么问题", true],
-  ["请你审阅整份文档并给出修改建议", true],
-  ["麻烦帮我完整阅读这份文件，然后不发原文", false],
-  ["请把所有附件逐段核对，检查前后是否一致", true],
-  ["请完整阅读附件并总结主要内容", true],
-  ["summarize the entire document", true],
-  ["请核对我刚上传的附件全文", true], ["请核对刚上传的文档全文，仅检查第一章", false],
-  ["完整阅读附件，但第二章除外", false],
-  ["请通篇审阅附件，检查前后是否一致，原文不要发出去", false],
-  ["完整查看项目代码", false]
-] as const)("interprets natural whole-document scope without dropping qualifiers (%s)", (question, expected) => {
-  expect(!!reviewTarget(question)).toBe(expected)
-})
-
-it.each([
-  ["刚才文件结尾的编号是什么", true], ["上次上传的文档第 4 页写了什么", true],
-  ["之前发的附件提到的数字是多少", true], ["What is on the last page of the attachment?", true],
-  ["无需查阅附件，根据聊天记录总结", false], ["如何上传附件", false],
-  ["附件第3页的数字是多少？无需说明", true],
-  ["附件最后一页写了什么？不要解释", true],
-  ["刚才文件结尾的编号是什么？不要解释。", true],
-  ["之前上传的附件末尾是什么，不要解释", true],
-  ["附件内容为什么显示不全？", false], ["请总结附件", true],
-  ["请再帮我查找附件中的编号", true], ["请问之前附件末尾的提示语原文是什么", true],
-  ["之前文件上传失败，如何查看报错内容", false],
-  ["不要再查阅之前的附件末尾", false],
-  ["附件第3页的数字是多少", true], ["为什么附件内容显示不全", false],
-  ["如何查看附件内容", false], ["请检查附件上传模块的代码", false],
-  ["检查工作区文件结尾", false], ["之前提到的问题怎么修复", false]
-] as const)("only requires a retained original for direct follow-ups (%s)", (question, expected) => {
-  expect(requiresOriginal(question)).toBe(expected)
 })
 
 it.each([8000, 16000])("reflows 20k Chinese characters for a %i token input window", async inputBudget => {

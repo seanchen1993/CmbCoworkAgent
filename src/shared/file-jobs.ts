@@ -96,6 +96,7 @@ export interface DraftSearchResult {
 
 export interface FileJobsApi {
   attachmentQa?: import("./attachment-qa").AttachmentQaApi
+  readBotDraftDocument?(ticket: FileJobTicket, inputId: string): Promise<DraftDocumentSnapshot | null>
   previewOriginal?(ticket: FileJobTicket | undefined, scope: FileJobScope | undefined, file: FileAttachment):
     Promise<import("./attachment-preview").LocalFilePreview | null>
   closeDraftPreview?(ticket: FileJobTicket): Promise<void>

@@ -1,5 +1,3 @@
-import { useAttachmentConfirmation } from "./attachment-confirmation"
-import { rememberQaImport } from "./attachment-qa"
 import { insertGroupMention } from "./bot-group-mentions"
 import { loadBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { groupEditorContent } from "./bot-editor-document"
@@ -120,131 +118,6 @@ describe("durable group drafts", () => {
     size: 12,
     truncated: false
   }
-  it.each([true, false])("freezes same-name files through ACK loss and recovery (manual figure %s)", async manual => {
-    const notes = [1, 2].map(i => ({
-      ...file, filename: "same.docx", filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
-      botInputId: "input-" + crypto.randomUUID(), embeddedImageCount: 18, selectionEntry: "bot-group" as const,
-      botInlineReader: "reader-owner" as const,
-      selection: { entry: "bot-group" as const, text: !manual || i === 1 ? "auto" as const : "none" as const,
-        figures: !manual || i === 1 ? [] : [12] }
-    }))
-    vi.stubGlobal("window", { api: { file: { attachmentQa: {} } } })
-    const token = crypto.randomUUID()
-    rememberQaImport(notes[0], { token, attachmentId: notes[0].attachmentId, attempt: 1 }, {
-      kind: "bot", botId: "a", groupId: group.id, fairText: true, entry: "bot-group"
-    })
-    const selections = notes.map((item, i) => ({ inputId: item.botInputId,
-      selection: !manual && i === 0 ? { ...item.selection, inline: true } : item.selection }))
-    const recipients = [{ botId: "a", scope: { version: 1, mode: "images", modelId: "v", capability: "vision",
-      routeFingerprint: "a".repeat(64), omittedImages: 0 } }]
-    const sendGroup = vi.fn().mockRejectedValueOnce(Error("ACK lost")).mockResolvedValue(undefined)
-    const preflightAttachments = vi.fn().mockResolvedValue(recipients)
-    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
-    useBotGroupDrafts.getState().edit(key, { text: "read", attachments: notes, targets: ["a"] })
-    await sendGroupDraft(client, group)
-    expect(preflightAttachments.mock.calls[0][0].selections).toEqual(selections)
-    const frozen = sendGroup.mock.calls[0][0]
-    expect(frozen.attachmentSubmission.selections).toEqual(selections)
-    expect([...values.values()].join("")).not.toContain(token)
-    expect(frozen.attachmentSubmission.recipients).toEqual(recipients)
-    useBotGroupDrafts.setState({ drafts: {} })
-    useBotGroupDrafts.getState().restore(key)
-    await sendGroupDraft(client, group)
-    expect(sendGroup.mock.calls[1][0]).toEqual(frozen)
-    expect(preflightAttachments).toHaveBeenCalledOnce()
-  })
-
-  it.each(["bot-group", "bot-new"] as const)("confirms differing %s plans once before the first group send", async entry => {
-    vi.stubGlobal("window", { api: { attachmentOnDemand: true, disabledAttachmentD41: false,
-      file: { attachmentQa: {} } } })
-    const note = { ...file, filename: "mixed.docx", filePath: "", content: "", attachmentId: crypto.randomUUID(),
-      botInputId: "input-" + crypto.randomUUID(), botInlineReader: "test-reader", fairText: true as const,
-      deferredDocument: true as const, botDocumentVersion: 2 as const, selectionEntry: entry,
-      selection: { entry, text: "auto" as const, figures: [] } }
-    rememberQaImport(note, { token: crypto.randomUUID(), attachmentId: note.attachmentId, attempt: 1 },
-      { kind: "bot", botId: "a", groupId: group.id, fairText: true, entry })
-    const plans = ["按需读取正文", "按需读取正文和图片"].map((selectionLocation, i) => ({
-      botId: group.memberIds[i], scope: { version: 1, mode: "text", capability: "text",
-        modelId: "private-model-key", omittedImages: 0 },
-      fileSummaries: [{ filename: note.filename, kind: "document", mode: "text", imageCount: 0,
-        textCoverage: "on-demand", selectionLocation, position: 1 }]
-    }))
-    const sendGroup = vi.fn()
-    const preflightAttachments = vi.fn().mockResolvedValue(plans)
-    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
-    useBotGroupDrafts.getState().edit(key, { text: "q", attachments: [note] })
-    const pending = () => useAttachmentConfirmation.getState().pending
-    for (const approve of [false, true]) {
-      const sending = sendGroupDraft(client, group, undefined, undefined, entry, id => "成员" + id)
-      await vi.waitFor(() => expect(pending()).not.toBeNull())
-      expect(sendGroup).not.toHaveBeenCalled()
-      expect(pending()?.groups.map(lines => lines.at(-1))).toEqual([
-        "附件 1 · mixed.docx — 按需读取正文", "附件 1 · mixed.docx — 按需读取正文和图片"
-      ])
-      expect(JSON.stringify(pending())).not.toContain("private-model-key")
-      pending()!.answer(approve)
-      await sending
-      expect(pending()).toBeNull()
-      expect(sendGroup).toHaveBeenCalledTimes(Number(approve))
-    }
-    expect(sendGroup.mock.calls[0][0].attachmentSubmission.selections).toEqual([
-      { inputId: note.botInputId, selection: { ...note.selection, inline: true } }
-    ])
-    expect(sendGroup.mock.calls[0][0].text).toBe("q")
-    expect(preflightAttachments).toHaveBeenCalledTimes(2)
-    useBotGroupDrafts.getState().edit(key, { text: "again", attachments: [note] })
-    expect([...values.values()].join("")).not.toContain(note.botInlineReader)
-    useBotGroupDrafts.setState({ drafts: {} })
-    useBotGroupDrafts.getState().restore(key)
-    await sendGroupDraft(client, group)
-    expect(useBotGroupDrafts.getState().drafts[key]).toMatchObject({
-      attachments: [{ deferredDocument: true, botDocumentVersion: 2 }], error: expect.stringContaining("重新添加")
-    })
-    expect(preflightAttachments).toHaveBeenCalledTimes(2)
-  })
-
-  it("drops an obsolete ninth-file error and sends eight directories plus direct text without a model-only prompt", async () => {
-    vi.stubGlobal("window", { api: { attachmentOnDemand: true, disabledAttachmentD41: false,
-      file: { attachmentQa: {} } } })
-    const entry = "bot-group" as const
-    const notes = Array.from({ length: 10 }, (_, index) => {
-      const note = { ...file, filename: "doc" + (index + 1) + ".txt", size: index === 9 ? 8 : 18_000,
-        filePath: "", content: "", attachmentId: crypto.randomUUID(), botInputId: "input-" + crypto.randomUUID(),
-        botInlineReader: "owner", fairText: true as const, deferredDocument: true as const,
-        botDocumentVersion: 2 as const, selectionEntry: entry,
-        selection: { entry, text: "auto" as const, figures: [] } }
-      rememberQaImport(note, { token: crypto.randomUUID(), attachmentId: note.attachmentId, attempt: 1 },
-        { kind: "bot", botId: "a", groupId: group.id, fairText: true, entry })
-      return note
-    })
-    const sendGroup = vi.fn()
-    const preflightAttachments = vi.fn(async ({ inputIds }) => {
-      if (inputIds.includes(notes[8].botInputId)) throw Error("doc9.txt 超出每批 8 份自动读取文档的上限")
-      return group.memberIds.map((botId, index) => ({
-        botId, scope: { version: 1, mode: "text", capability: index ? "text" : "vision",
-          modelId: index ? "qa-text" : "image-history", omittedImages: 0 },
-        fileSummaries: notes.filter(note => inputIds.includes(note.botInputId)).map((note, i) => ({
-          filename: note.filename, kind: "document", mode: "text", imageCount: 0, position: i + 1,
-          textCoverage: i === 8 ? "full" : "on-demand", selectionLocation: i === 8 ? "已提取正文" : "按需读取正文"
-        }))
-      }))
-    })
-    const client = { hostId: "local", sendGroup, preflightAttachments } as unknown as BotClient
-    const state = () => useBotGroupDrafts.getState()
-    state().edit(key, { text: "read", attachments: notes.slice(0, 9) })
-    await sendGroupDraft(client, group)
-    expect(state().drafts[key].error).toContain("doc9.txt")
-    expect(sendGroup).not.toHaveBeenCalled()
-    state().edit(key, { attachments: notes.slice(0, 8) })
-    expect(state().drafts[key].error).toBeNull()
-    state().edit(key, { attachments: [...notes.slice(0, 8), notes[9]] })
-    await sendGroupDraft(client, group)
-    expect(sendGroup).toHaveBeenCalledOnce()
-    expect(sendGroup.mock.calls[0][0].attachmentSubmission.selections).toHaveLength(9)
-    expect(useAttachmentConfirmation.getState().pending).toBeNull()
-    expect(state().drafts[key]).toMatchObject({ error: null, attachments: [] })
-  })
-
   it("does not compile a pending fair-text Bot preview as V1 after rollback", async () => {
     const note = { ...file, filePath: "", attachmentId: crypto.randomUUID(), fairText: true as const,
       botInputId: "input-00000000-0000-0000-0000-000000000001" }
@@ -407,7 +280,6 @@ describe("durable group drafts", () => {
     await sendGroupDraft(client, group)
     const original = sendGroup.mock.calls[0][0]
     useBotGroupDrafts.getState().edit(key, { text: "later", attachments: [first, later] })
-    expect(useBotGroupDrafts.getState().drafts[key].error).toBe("ack lost")
     await sendGroupDraft(client, group)
     expect(queryGroupAttachmentSubmission).toHaveBeenCalledWith(group.id, original.requestId)
     expect(sendGroup.mock.calls[1][0]).toEqual(original)

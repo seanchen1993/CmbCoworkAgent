@@ -1,6 +1,6 @@
 import { RuntimeFailure } from "./failure"
 import { FileModelError } from "../models/model-fetch-error"
-import { runAdmittedTool } from "../agent/tool-admission"
+import { runAdmittedTool, waitForToolApproval } from "../agent/tool-admission"
 import { AsyncRWLock } from "../agent/async-lock"
 import { runDirect } from "./direct"
 import { enterFileTask, leaveFileTask } from "./lifecycle"
@@ -107,8 +107,8 @@ function setup() {
     download: (token: string, client = sender) =>
       handlers.get("file-runtime:download")({ sender: client }, token),
     available: () => handlers.get("file-runtime:available")({ sender }),
-    invoke: (op = "select") =>
-      handlers.get("file-runtime:action")({ sender }, { id, op, model: "ref", prompt: "test" })
+    invoke: (op = "select", task = id, client = sender) =>
+      handlers.get("file-runtime:action")({ sender: client }, { id: task, op, model: "ref", prompt: "test" })
   }
 }
 const identity = { sapId: "12345678", ystId: "123456", originOrgId: "test", ystIdToken: "fixture-first" }
@@ -164,6 +164,33 @@ it.each([
   const result = await h.invoke("generate")
   expect(result).toMatch(/登录会话|登录身份/)
   expect(result).not.toMatch(/private answer|fixture|窗口/)
+})
+
+it("keeps a pending file picker independent and scopes cancellation to its sender and ID", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.confirm.mockResolvedValue({ response: 1 })
+  f.send.mockResolvedValue({ choices: [{ finish_reason: "stop", message: { content: "second" } }] })
+  let finish!: (result: { canceled: boolean }) => void
+  f.pick.mockImplementation(() => new Promise(resolve => { finish = resolve }))
+  const first = randomUUID()
+  const waiting = h.invoke("select", first)
+  await vi.waitFor(() => expect(f.pick).toHaveBeenCalledOnce())
+  try {
+    expect(await h.invoke("generate", first)).toContain("正在执行")
+    await h.invoke("cancel", first, new EventEmitter())
+    expect(f.confirm.mock.calls[0][1].signal.aborted).toBe(false)
+    expect(await h.invoke("generate")).toContain("second")
+    expect(enterFileTask()).toBe(true)
+    try {
+      expect(enterFileTask()).toBe(true)
+      leaveFileTask()
+    } finally { leaveFileTask() }
+  } finally {
+    finish({ canceled: true })
+    expect(await waiting).toContain("已取消")
+  }
+  expect(await h.invoke("generate", first)).toContain("second")
 })
 
 it("accepts a token refresh during a standalone model request", async () => {
@@ -282,27 +309,18 @@ it("accepts only the compiled dev stage in an unpackaged app and ignores it in r
 })
 
 it.each([
-  ["desktop", true, "none", true, false],
+  ["desktop", true, "none", true],
   ["desktop", false, "none", false],
   ["desktop", true, "unelevated", false],
   ["desktop", true, "elevated", false],
-  ["bot", true, "none", true, false],
-  ["bot", false, "none", false, false],
-  ["bot", true, "unelevated", false, false],
-  ["bot", true, "elevated", false, false],
-  ["bot", true, "none", true, true],
-  ["bot", false, "none", false, true],
-  ["bot", true, "unelevated", false, true],
-  ["bot", true, "elevated", false, true]
 ] as const)(
-  "checks execution approval for %s yolo=%s sandbox=%s auto=%s group=%s",
-  async (source, yolo, mode, auto, group = false) => {
+  "checks execution approval for %s yolo=%s sandbox=%s auto=%s",
+  async (source, yolo, mode, auto) => {
     vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
     const { sender } = setup()
     Object.defineProperty(process, "platform", { value: "win32" })
     f.yolo = yolo
     f.mode = mode
-    if (group && !auto) f.confirm.mockResolvedValueOnce({ response: 0 })
     const confirm = vi.fn(async () => false)
     const inputs = vi.fn(async () => [])
     f.send.mockResolvedValue({
@@ -323,7 +341,6 @@ it.each([
           budget: { count: 0, bytes: 0 }
         },
         source,
-        groupRecipient: group ? "同事" : undefined,
         confirm,
         scope: "test",
         signal: new AbortController().signal,
@@ -331,20 +348,15 @@ it.each([
         check: vi.fn()
       }
     )
-    expect(confirm).toHaveBeenCalledTimes(auto || group ? 0 : 1)
+    expect(confirm).toHaveBeenCalledTimes(auto ? 0 : 1)
     expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
     expect(f.send).not.toHaveBeenCalled()
     expect(report).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(f.confirm).toHaveBeenCalledTimes(group && !auto ? 1 : 0)
-    if (group && !auto)
-      expect(f.confirm.mock.calls[0][1]).toMatchObject({
-        message: expect.stringContaining("同事"),
-        defaultId: 0
-      })
+    expect(f.confirm).not.toHaveBeenCalled()
     expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )
-it.each(["revoked", "cancelled"])("releases the group tool permit and rechecks after native approval (%s)", async reason => {
+it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slots while waiting for approval (%s)", async reason => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { sender } = setup()
   f.yolo = false
@@ -352,12 +364,17 @@ it.each(["revoked", "cancelled"])("releases the group tool permit and rechecks a
   const inputs = vi.fn(async () => [])
   let valid = true
   const controller = new AbortController()
-  f.confirm.mockImplementationOnce(async () => {
+  const confirm = () => waitForToolApproval({ operation: "code_exec" }, async () => {
+    // Both runtime slots must still be available to other tasks.
+    expect(enterFileTask()).toBe(true)
+    expect(enterFileTask()).toBe(true)
+    leaveFileTask()
+    leaveFileTask()
     const release = await gate.take("read", AbortSignal.timeout(2000))
     valid = false
     if (reason === "cancelled") controller.abort()
     release()
-    return { response: 1 }
+    return true
   })
   const status = await runAdmittedTool(gate, "write", () => executeTask(
     { webContents: sender } as unknown as BrowserWindow,
@@ -368,7 +385,7 @@ it.each(["revoked", "cancelled"])("releases the group tool permit and rechecks a
         program: { title: "check", positions: [1], source: "pass" },
         report: vi.fn(), progress: vi.fn(), snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
       },
-      source: "bot", groupRecipient: "member", confirm: vi.fn(), scope: "test",
+      source: "desktop", confirm, scope: "test",
       signal: controller.signal, inputs, check: vi.fn()
     }
   ), undefined, true)
@@ -377,7 +394,7 @@ it.each(["revoked", "cancelled"])("releases the group tool permit and rechecks a
   expect(inputs).not.toHaveBeenCalled()
   expect(f.run).not.toHaveBeenCalled()
 })
-it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async (setting) => {
+it.each(["yolo", "sandbox"])("revokes queued desktop execution on %s change", async (setting) => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { sender } = setup()
   Object.defineProperty(process, "platform", { value: "win32" })
@@ -398,7 +415,7 @@ it.each(["yolo", "sandbox"])("revokes queued Bot execution on %s change", async 
           program: { title: "check", positions: [1], source: "pass" },
           report: vi.fn(), progress, snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
         },
-        source: "bot", confirm, scope: "test", signal: new AbortController().signal,
+        source: "desktop", confirm, scope: "test", signal: new AbortController().signal,
         inputs, check: vi.fn()
       }
     )
@@ -444,7 +461,14 @@ it("preserves the file picker and save choice under YOLO", async () => {
     })
     .mockResolvedValueOnce({ choices: [{ finish_reason: "stop", message: { content: "done" } }] })
   f.run.mockResolvedValue({ artifacts: [{ ...output, bytes: Buffer.from("test") }] })
-  f.save.mockResolvedValue({ canceled: true })
+  f.save.mockImplementation(async () => {
+    expect(enterFileTask()).toBe(true)
+    try {
+      expect(enterFileTask()).toBe(true)
+      leaveFileTask()
+    } finally { leaveFileTask() }
+    return { canceled: true }
+  })
   expect(await h.invoke("generate")).toContain("已保存 0 份")
   expect(f.run).toHaveBeenCalledOnce()
   expect(f.save).toHaveBeenCalledOnce()

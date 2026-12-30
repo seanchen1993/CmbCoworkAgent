@@ -10,6 +10,7 @@ import type { PreviewFigure, SentDocument, SentDocumentReader } from "../../../.
 import { DocumentFace } from "./DocumentFace"
 
 const FileViewer = lazy(() => import("@/components/tabs/FileViewer").then(module => ({ default: module.FileViewer })))
+const Body = lazy(() => import("./DraftDocumentBody").then(module => ({ default: module.DraftDocumentBody })))
 const Search = lazy(() => import("./DocumentSearch").then(module => ({ default: module.DocumentSearch })))
 
 interface Props {
@@ -67,7 +68,9 @@ function SentContent({ filename, position, figures, read, readDocument }: Props 
       {content &&
         <button type="button" className="self-end px-5 py-2 text-xs text-primary hover:underline"
           onClick={() => setSearching(value => !value)}>{searching ? "返回预览" : "查找正文"}</button>}
-      {document && (searching ? <Search content={content} /> : (
+      {document && (searching ? <Search content={content} /> : document.pdf && !document.preview ? (
+        <Body file={document.file} figures={figures} read={read} pdf={document.pdf} />
+      ) : (
         <div data-draft-document-body className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {(document.preview || content || document.file.fileInfoOnly) && (
             <FileViewer filePath={title} localPreview={document.preview ?? (document.file.fileInfoOnly

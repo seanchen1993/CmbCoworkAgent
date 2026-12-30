@@ -6,14 +6,12 @@ import type { FileAttachment } from "../../../shared/file-attachment"
 import type { FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { QaTurns } from "../components/chat/LegacyAttachmentTurns"
 import {
-  assertBotDocumentSubmission,
   assertLiveDeferredImports,
   listArchiveEntries,
   documentBatchWarning,
   documentTickets,
   releaseQaImports,
-  rememberQaImport,
-  withBotDocumentScope
+  rememberQaImport
 } from "./attachment-qa"
 import { getDraftDocumentTicket, rememberDraftDocument } from "./draft-document-tickets"
 import { detachFileDraft } from "./submitting-file-draft"
@@ -212,71 +210,10 @@ describe("automatic document imports", () => {
     }
   })
 
-  it.each(["bot-private", "bot-group", "bot-new"] as const)(
-    "leaves the deferred ninth %s file to the host and prevents proof recovery", entry => {
-      const api = { attachmentOnDemand: true, disabledAttachmentD41: false, file: { attachmentQa: mockApi() } }
-      vi.stubGlobal("window", { api })
-      const files = Array.from({ length: 9 }, () => {
-        const { file, ticket } = draft({
-          content: "", deferredDocument: true, botDocumentVersion: 2, fairText: true,
-          botInputId: "input-" + crypto.randomUUID(), botInlineReader: "owner", selectionEntry: entry,
-          selection: { entry, text: "auto", figures: [] }
-        })
-        rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry })
-        return file
-      })
-      expect(() => assertBotDocumentSubmission(files, entry)).not.toThrow()
-      // A typed @file need not have appeared in the earlier render.
-      expect(withBotDocumentScope(files, files.slice(0, 8)).every(f => f.selection?.inline)).toBe(true)
-      expect(files.some(file => file.selection?.inline)).toBe(false)
-      expect(() => assertBotDocumentSubmission(structuredClone(files), entry)).toThrow("重新添加")
-      const manual = { ...files[0], selection: { entry, text: "none" as const, figures: [2] } }
-      expect(withBotDocumentScope([manual, ...files.slice(1)]).some(file => file.selection?.inline)).toBe(false)
-      if (entry === "bot-new") {
-        expect(() => assertBotDocumentSubmission(files, "bot-group")).not.toThrow()
-        expect(() => assertBotDocumentSubmission(files, "bot-private")).not.toThrow()
-      } else expect(() => assertBotDocumentSubmission(files, "bot-new")).toThrow("重新添加")
-      api.disabledAttachmentD41 = true
-      expect(() => assertBotDocumentSubmission(files, entry)).toThrow("重新添加")
-      releaseQaImports(files, [])
-      expect(() => assertBotDocumentSubmission(files, entry)).toThrow("重新添加")
-    })
-
-  it.each(["bot-private", "bot-group"] as const)("limits %s to eight live proofs", (entry) => {
-    const docs = Array.from({ length: 9 }, () => {
-      const { file, ticket } = draft({
-        botInputId: crypto.randomUUID(),
-        botInlineReader: "reader-owner",
-        selectionEntry: entry,
-        selection: { entry, text: "auto", figures: [] }
-      })
-      rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry })
-      return file
-    })
-    const sent = withBotDocumentScope(docs)
-    expect(sent.map((file) => !!file.selection?.inline)).toEqual([...Array(8).fill(true), false])
-    expect(docs.every((file) => !file.selection?.inline)).toBe(true)
-    const limited = { ...docs[8], selection: { entry, text: "head" as const, figures: [] } }
-    expect(documentTickets([...docs.slice(0, 8), limited])).toEqual([])
-  })
-
-  it.each(["bot-private", "bot-group"] as const)("grants %s on a send copy only", (entry) => {
-    const { file, ticket } = draft({
-      botInputId: "input-" + crypto.randomUUID(),
-      botInlineReader: "reader-owner",
-      selectionEntry: entry,
-      selection: { entry, text: "auto", figures: [] }
-    })
-    rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry })
-    const granted = withBotDocumentScope([file])
-    expect(granted[0].selection?.inline).toBe(true)
-    expect(documentBatchWarning([file])).toBeUndefined()
-    expect(withBotDocumentScope([file], [])[0].selection).not.toHaveProperty("inline")
-    expect(withBotDocumentScope(granted)[0].selection).not.toHaveProperty("inline")
-    expect(file.selection).not.toHaveProperty("inline")
-    expect(JSON.stringify(granted)).not.toContain(ticket.token)
-    delete file.botInlineReader
-    expect(withBotDocumentScope([file])[0].selection).not.toHaveProperty("inline")
+  it("never registers desktop document grants for Bot uploads", () => {
+    const { file, ticket } = draft()
+    rememberQaImport(file, ticket, { kind: "bot", botId: "a", fairText: true, entry: "bot-private" })
+    expect(documentTickets([file])).toEqual([])
   })
 })
 

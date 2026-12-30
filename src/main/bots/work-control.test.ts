@@ -1,7 +1,3 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
-import { tmpdir } from "node:os"
-import { snapshotBotDeliveryFile } from "./file-copy"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -27,11 +23,10 @@ async function fixture() {
   const injections = new Map<string, { inject: () => boolean; allowed: () => boolean }>()
   const cancelBackgroundCommands = vi.fn(), cancelBackground = vi.fn(), cancelCommands = vi.fn()
   const host = new LocalBotHost(store, {
-    confirmWorkOriginals: async () => true,
     cancelBackgroundCommands, cancelBackground, cancelCommands,
     onAvailable: () => () => {},
     acquire: (_bot, task) => ({
-      release: vi.fn(),
+      release() {},
       steer: async (message, inject, allowed = () => true) => {
         injections.set(message.id, { inject, allowed })
         return true
@@ -400,24 +395,17 @@ describe("user control of Bot work", () => {
 
   it("projects attachment names before truncating a held work instruction", async () => {
     const f = await fixture()
-    const root = await mkdtemp(join(tmpdir(), "held-attachment-"))
-    cleanups.push(() => rm(root, { recursive: true, force: true }))
-    const original = join(root, "Report.txt")
-    const content = "Extracted attachment content. ".repeat(100)
-    await writeFile(original, content)
-    const { attachmentPath: filePath } = await snapshotBotDeliveryFile(root, original, new AbortController().signal, root)
+    const filePath = "/fixture/.bot-deliveries/report/Report.txt"
     const attachment = f.host.retainInputFile(f.bot.id, {
-      filename: "Report.txt", filePath, content,
-      mimeType: "text/plain", size: Buffer.byteLength(content), truncated: false
+      filename: "Report.txt", filePath, content: "Extracted attachment content. ".repeat(100),
+      mimeType: "text/plain", size: 3000, truncated: false
     }, filePath)
     const source = f.host.send({ botId: f.bot.id, requestId: "attach-to-work", inputFileIds: [attachment.botInputId!],
       message: "Review the report" + buildAttachmentMessageParts([attachment]).attachmentModelBlocks })
     await vi.waitFor(() => expect(f.starts).toContain(source.id))
     f.host.recordPreparedInput(source.id, source.id, source.message)
     const instruction = "Review the attached report without changing it."
-    expect(() => f.host.sendWork({ taskId: source.id, callId: "forward", key: "forward" },
-      f.work.id, instruction, undefined, [attachment.botInputId!])).toThrow("用户确认")
-    const held = await f.host.sendWorkWithFiles({ taskId: source.id, callId: "forward", key: "forward" },
+    const held = f.host.sendWork({ taskId: source.id, callId: "forward", key: "forward" },
       f.work.id, instruction, undefined, [attachment.botInputId!])
     expect(held.message.length).toBeGreaterThan(1200)
 

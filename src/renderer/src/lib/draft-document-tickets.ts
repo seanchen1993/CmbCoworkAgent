@@ -98,10 +98,7 @@ export function useDraftDocumentLifetime(
     // The private Bot composer clears before the Host can verify and freeze a
     // submission. Keep the grant through preflight and the durable handoff.
     if (queue?.length) {
-      const pending = new Set(queue.flatMap(item => [
-        ...(item.botInputFileIds ?? []),
-        ...(item.botAttachmentSubmission?.selections?.map(({ inputId }) => inputId) ?? [])
-      ]))
+      const pending = new Set(queue.flatMap(item => item.botInputFileIds ?? []))
       if (pending.size) {
         for (const [key, ticket] of tickets) {
           const inputId = botInputs.get(ticket)

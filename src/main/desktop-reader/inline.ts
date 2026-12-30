@@ -38,7 +38,6 @@ type InlineSource = {
 type Input = {
   threadId: string
   source: "desktop" | "bot"
-  groupRecipient?: string
   modelId: string
   routeFingerprint: string
   vision: boolean
@@ -46,7 +45,6 @@ type Input = {
   incompleteBatch?: boolean
   hasDirectText?: boolean
   /** Host-only current projections. Never restore direct text on follow-up. */
-  botCurrentBatch?: readonly import("../../shared/file-attachment").FileAttachment[]
   files: readonly InlineSource[]
   assertCurrent(): void
 }
@@ -63,8 +61,8 @@ export type InlineRead = {
 
 export interface InlineDocuments extends Omit<Input, "files"> {
   files: readonly Omit<InlineSource, "load">[]
-  fullReview?: boolean
-  reviewQuestion?: string
+  /** A checkpoint can only narrow the current, independently verified directory. */
+  directoryKey?: string
   notice?(message: string): void
   review?(
     signal: AbortSignal,
@@ -152,7 +150,7 @@ export function createSessionDocuments(batches: readonly SessionBatch[]) {
   if (!earlier.length && !latest.files.some(file => file.unscanned)) return createInlineDocuments(latest)
   const checks = new Set(batches.map(batch => batch.assertCurrent))
   const seen = new Set<string>()
-  let position = Math.max(...latest.files.map(file => file.position), latest.currentSlots ?? latest.botCurrentBatch?.length ?? 0)
+  let position = Math.max(...latest.files.map(file => file.position), latest.currentSlots ?? 0)
   const files = batches.flatMap((batch, index) => {
     if (!batch.submission || seen.has(batch.submission) ||
         batch.threadId !== latest.threadId || batch.source !== latest.source ||
@@ -752,8 +750,6 @@ function openDirectory(input: Input): InlineDocuments {
     review,
     incompleteBatch: input.incompleteBatch,
     hasDirectText: input.hasDirectText,
-    botCurrentBatch: input.botCurrentBatch,
-    groupRecipient: input.groupRecipient,
     assertCurrent
   }
 }

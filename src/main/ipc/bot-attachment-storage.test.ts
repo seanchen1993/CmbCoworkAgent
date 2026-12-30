@@ -38,7 +38,6 @@ vi.mock("electron", () => ({
 }))
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => join(fixtures.root, "app") }))
 vi.mock("../storage", () => ({
-  getUserInfo: () => null,
   getDbPath: () => join(fixtures.root, "threads.sqlite"),
   getOpenworkDir: () => join(fixtures.root, "app"),
   getBuiltinRobotSettings: () => ({ enabled: false }),
@@ -128,50 +127,6 @@ beforeAll(async () => {
 afterAll(async () => {
   await db.closeDatabase()
   await rm(fixtures.root, { recursive: true, force: true })
-})
-
-it("uses full live card order for linked and detached Bot documents, never for the pixel gallery", async () => {
-  const { threadIncarnationKey } = await import("../../shared/thread-incarnation")
-  const history = await import("../bots/history-input-projection")
-  const images = await import("../bots/image-import")
-  const handlers = new Map<string, Parameters<IpcMain["handle"]>[1]>()
-  const ipc = { handle: (key: string, handler: Parameters<IpcMain["handle"]>[1]) => handlers.set(key, handler) } as unknown as IpcMain
-  const frame = {}
-  const sender = { mainFrame: frame, isDestroyed: () => false }
-  const window = { webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow
-  const event = { sender, senderFrame: frame } as unknown as IpcMainInvokeEvent
-  const threadId = "linked-document-pixels"
-  const row = db.createThread(threadId, { workspacePath: fixtures.workspace })
-  const request = { threadId, messageId: "mixed", workspacePath: fixtures.workspace,
-    incarnation: threadIncarnationKey(captureThreadIncarnation(row)) }
-  registerWorkspaceFilePreviewHandlers(ipc, () => window)
-  const read = (id: string) => handlers.get("workspace:previewMessageFigures")!(event, request,
-    { kind: "full", ids: [id] })
-  const image = { id: "single", botId: "b", file: { filename: "i.png", mimeType: "image/png", size: 1, filePath: "" } }
-  const doc = { ...image, id: "word", file: { ...image.file, filename: "w.docx" } }
-  const selection = vi.spyOn(history, "historicalMessageImageSelection")
-    .mockReturnValue({ botId: "b", workId: "w", ids: [image.id] })
-  const gallery = vi.spyOn(history, "historicalMessageImageInputs").mockReturnValue([image])
-  const documents = vi.spyOn(history, "historicalMessageDocumentInputs").mockReturnValue([image, doc])
-  const pixels = vi.spyOn(images, "previewBotFigures").mockResolvedValue([])
-  const open = vi.spyOn(images, "previewBotDocument").mockResolvedValue(null)
-  const view = (position: number) => handlers.get("workspace:previewMessageDocument")!(event, request,
-    { position, filename: doc.file.filename })
-  try {
-    await view(1)
-    const lookup = open.mock.calls[0][0]
-    expect(lookup()).toEqual([image, doc])
-    documents.mockReturnValue([])
-    expect(lookup()).toEqual([])
-    await read("single")
-    expect(pixels.mock.calls[0][0]()).toEqual([image])
-    selection.mockReturnValue(undefined)
-    documents.mockReturnValue([doc])
-    await view(0)
-    expect(open.mock.calls[1][0]()).toEqual([doc])
-  } finally {
-    for (const spy of [selection, gallery, documents, pixels, open]) spy.mockRestore()
-  }
 })
 
 async function createFileJobStorage(liveProjects?: Map<string, string>) {
@@ -434,121 +389,6 @@ it("binds Bot file jobs to the workspace and removes only the cancelled selectio
     expect((await pending).filename).toBe("slow-job.txt")
     await invoke("accept", slow)
   } finally { close(); await host.stop(); database.close() }
-})
-
-it.each(["project", "space-work", "desktop-work"])("uses direct inputs outside the private reader scope (%s)", async audience => {
-  const { database, store, host, invoke, files, close } = await createFileJobStorage()
-  const old = process.env.CMB_ATTACHMENT_ON_DEMAND
-  try {
-    process.env.CMB_ATTACHMENT_ON_DEMAND = "1"
-    await mkdir(join(fixtures.root, "app"), { recursive: true })
-    const bot = store.create({ name: "Attachments", color: "#123456", instructions: "", modelRef: null })
-    const project = audience !== "desktop-work"
-    if (project) store.setProjectConfig("reports", bot.id)
-    const config = project ? store.ensureProjectMainThread("reports", () => {}) : undefined
-    const work = audience === "project" ? undefined : {
-      id: "input-work", threadId: "input-" + audience, workspace: { kind: "directory", path: fixtures.workspace },
-      audienceKey: project ? "space:" + config!.spaceId : "desktop", spaceId: config?.spaceId ?? null
-    } as BotWorkItem
-    const threadId = work?.threadId ?? config!.mainThreadId!
-    db.createThread(threadId, { workspacePath: fixtures.workspace, botId: bot.id, botHostId: "local",
-      botWorkId: work?.id, botAudienceKey: work?.audienceKey, botSpaceId: config?.spaceId })
-    if (work) {
-      vi.spyOn(host, "getWork").mockReturnValue(work)
-      vi.spyOn(host, "initializeWorkThread").mockImplementation(() => {})
-      vi.spyOn(host, "retainImageSelection").mockImplementation((_id, _group, _work, inputs) =>
-        inputs.map(({ attachment }) => ({ ...attachment, botInputId: "input-" + crypto.randomUUID() })))
-    }
-    store.attachmentEndpoint = () => ({ modelId: "fixture", capability: "text" })
-    await writeFile(join(fixtures.workspace, "source.txt"), "42")
-    const inspect = await files("attach-workspace", bot.id, threadId, "source.txt", 2000, work?.id, true, 0)
-    expect(inspect.deferredDocument).toBeUndefined()
-    expect(inspect.chars).toBeGreaterThan(0)
-    const scope = { kind: "bot", botId: bot.id, threadId, workId: work?.id, fairText: true, entry: "bot-private" } as const
-    const [ticket] = await invoke("reserve", scope, [
-      { attachmentId: "note", attempt: 1, source: { kind: "bytes", filename: "note.txt", size: 2 } }
-    ], { count: 0, bytes: 0, chars: 0, images: 0 })
-    await invoke("activate", ticket)
-    const result = await invoke("run", ticket, Uint8Array.of(52, 50).buffer, 2000)
-    expect(result).toMatchObject({ content: "42", filePath: "" })
-    expect(result.deferredDocument).toBeUndefined()
-    expect(result.botInlineReader).toBeUndefined()
-    if (work) await invoke("cancel", ticket)
-    else {
-      await invoke("accept", ticket, true)
-      const inputIds = [result.botInputId], userText = "Review"
-      const { initializeDraftSelection } = await import("../../renderer/src/lib/draft-selection")
-      const { botAttachmentSelections } = await import("../../shared/attachment-selection")
-      const selection = botAttachmentSelections([initializeDraftSelection(result, scope)])
-      const recipients = await host.preflightAttachments({
-        botId: bot.id, projectMainThreadId: threadId, inputIds, userText, ...selection
-      })
-      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: result.botInputId }]
-      vi.spyOn(host, "ensureProjectMainThread").mockResolvedValue(config!)
-      const receipt = await host.sendProjectMessage("reports", {
-        botId: bot.id, message: userText, requestId: "project-note", inputFileIds: inputIds,
-        attachmentSubmission: { userText, recipients, parts, ...selection }
-      }, threadId)
-      expect(receipt.origin).not.toHaveProperty("allowedInputFileIds")
-      expect(receipt.origin).not.toHaveProperty("attachmentDelivery.textPlan.selections")
-      const saved = store.getTask(receipt.id).origin
-      if (saved.kind !== "user") throw new Error("Expected a user message")
-      const choices = saved.attachmentDelivery?.textPlan?.selections
-      expect(choices).toHaveLength(1)
-      expect(choices![0].deferredProjection).toBeUndefined()
-    }
-  } finally {
-    if (old === undefined) delete process.env.CMB_ATTACHMENT_ON_DEMAND
-    else process.env.CMB_ATTACHMENT_ON_DEMAND = old
-    close()
-    await host.stop()
-    database.close()
-  }
-})
-
-it("keeps deferred Bot drafts outside the library, even for @file, and discards cancelled private inputs", async () => {
-  const { database, store, host, invoke, close } = await createFileJobStorage()
-  const old = process.env.CMB_ATTACHMENT_ON_DEMAND
-  try {
-    process.env.CMB_ATTACHMENT_ON_DEMAND = "1"
-    await mkdir(join(fixtures.root, "app"), { recursive: true })
-    const bot = store.create({ name: "Private", color: "#123456", instructions: "", modelRef: null })
-    db.createThread(bot.threadId, { workspacePath: fixtures.workspace })
-    const scope = { kind: "bot", botId: bot.id, threadId: bot.threadId, fairText: true, entry: "bot-private" }
-    const budget = { count: 0, bytes: 0, chars: 0, images: 0 }
-    const original = join(fixtures.workspace, "bad.txt")
-    await writeFile(original, "BEFORE")
-    const before = await readdir(fixtures.workspace, { recursive: true })
-    const [draft, info] = await invoke("reserve", scope, [
-      { attachmentId: "source", attempt: 1, source: { kind: "workspace", filePath: "bad.txt" } },
-      { attachmentId: "info", attempt: 1, source: { kind: "bytes", filename: "unknown.bin", size: 6 } }
-    ], budget)
-    await invoke("activate", draft)
-    // The fixture parser rejects bad.txt. Registration must never invoke it.
-    const source = await invoke("run", draft, undefined, 0)
-    expect(source).toMatchObject({ filePath: "", deferredDocument: true, content: "" })
-    await invoke("activate", info)
-    const meta = await invoke("run", info, new TextEncoder().encode("SECRET").buffer)
-    expect(meta).toMatchObject({ size: 6, fileInfoOnly: true, content: "" })
-    const [snapshot, placeholder] = store.inputFiles(bot.id, [source.botInputId, meta.botInputId])
-    expect((await stat(placeholder.file.filePath)).size).toBe(0)
-    expect(snapshot.file.filePath.startsWith(join(fixtures.root, "app", "bot-image-inputs") + sep)).toBe(true)
-    expect(await readdir(fixtures.workspace, { recursive: true })).toEqual(before)
-    await writeFile(original, "AFTER!")
-    expect(await readFile(snapshot.file.filePath, "utf8")).toBe("BEFORE")
-    await invoke("cancel", info)
-    await invoke("cancel", draft)
-    for (const item of [snapshot, placeholder])
-      await expect(stat(item.file.filePath)).rejects.toMatchObject({ code: "ENOENT" })
-    expect(await readFile(original, "utf8")).toBe("AFTER!")
-    await rm(original)
-  } finally {
-    if (old === undefined) delete process.env.CMB_ATTACHMENT_ON_DEMAND
-    else process.env.CMB_ATTACHMENT_ON_DEMAND = old
-    close()
-    await host.stop()
-    database.close()
-  }
 })
 
 it("reopens durable Bot job preparations and retains only adopted inputs or changed physical files", async () => {

@@ -6202,13 +6202,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       throw new Error("当前模型已无法使用文档读取工具，请检查模型后重试。")
   }
   if (options.inlineDocuments && !inline) {
-    const { incompleteReview, unavailableText } = await import("../desktop-reader/review-pages")
-    if (options.inlineDocuments.fullReview) throw new Error(incompleteReview)
+    const { unavailableText } = await import("../desktop-reader/review-pages")
     options.inlineDocuments.notice?.(unavailableText)
   }
   const fileTurn = options.fileTurn
   const fileProgram = fileTurn && fileTurn.modelId === customConfig.ref && fileTurn.threadId === threadId &&
-    !sideConversationLifetime && !isCoordinatorMode && (!managedExecution || (fileTurn.source === "bot" && !!inline)) && !options.agentId &&
+    !sideConversationLifetime && !isCoordinatorMode && !managedExecution && fileTurn.source === "desktop" && !options.agentId &&
     !options.selectedTurnId && !options.worktreeIsolation && !options.botSkillDispatch && !options.botResultReport &&
     !options.botResultReview && !options.canvasContext && !options.filesystemAccess &&
     !["load_workspace_dependencies","run_file_program"].some(name=>runtimeBlockedToolNames.has(name) ||
@@ -8511,8 +8510,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
   const inherited = getSideThreadContext(threadId)
   const attachmentGuides=(inline || fileProgram) && mainSkillSources && sessionAllowedSkillNames?.length!==0
     ? await loadAttachmentSkills(
-      options.inlineDocuments?.fullReview ? options.inlineDocuments.files :
-        options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
+      options.attachmentDelivery ? options.inlineDocuments?.files.filter(file=>!file.batch)??[] : [],
       backend,getSkillsDir(),mainSkillSources,allowedSkillRootDirs,options.onSkillActivated)
     : undefined
   const agent = createDeepAgent({

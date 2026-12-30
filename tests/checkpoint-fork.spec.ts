@@ -19,6 +19,8 @@ import type {
 } from "@langchain/langgraph-checkpoint"
 import { SqlJsSaver } from "../src/main/checkpointer/sqljs-saver"
 import {
+  getForkBoundaryMarker,
+  readInterruptedTurnUserId,
   applyForkReplayMessages,
   buildForkableCheckpointSummary,
   buildVisibleForkableCheckpointList,
@@ -27,6 +29,7 @@ import {
 } from "../src/shared/checkpoint-forkability"
 import {
   buildFilteredThreadValues,
+  checkpointFileContext,
   checkpointHasInterrupt,
   describeCheckpointMessageForkTarget,
   deriveCheckpointTranscriptIndex,
@@ -812,6 +815,51 @@ async function testDamagedHistoricalReplayDoesNotBlockRetention(dir: string): Pr
   } finally {
     await saver.close()
   }
+}
+
+async function testFileContextAfterApprovalRestart(dir: string, prune: boolean): Promise<void> {
+  const file = join(dir, "file-approval-" + prune + ".sqlite")
+  const thread = "file-approval"
+  const cfg = config(thread)
+  const state = Annotation.Root({ messages: Annotation<BaseMessage[]>(), approved: Annotation<string>() })
+  const graph = (saver: SqlJsSaver) => new StateGraph(state)
+    .addNode("step1", () => ({ approved: "" }))
+    .addNode("step2", () => ({ approved: "" }))
+    .addNode("approval", () => ({ approved: interrupt<string>("approve") }))
+    .addConditionalEdges(START, () => prune ? "step1" : "approval", ["step1", "approval"])
+    .addEdge("step1", "step2")
+    .addEdge("step2", "approval")
+    .addEdge("approval", END)
+    .compile({ checkpointer: saver })
+  const key = "1a".repeat(32)
+  const options = { maxRootCheckpoints: 3 } // same limit as the main desktop thread
+  const before = new SqlJsSaver(file, undefined, options)
+  try {
+    await graph(before).invoke({ messages: [new HumanMessage({
+      id: "follow-up", content: "继续", additional_kwargs: { cmb_file_context: key }
+    })] }, cfg)
+    if (prune) {
+      const held = await before.getTuple(cfg)
+      assert(held)
+      const metadata = makeInterruptedForkBoundaryMetadata(held.checkpoint.id) as Record<string, unknown>
+      await before.updateCheckpointMetadata(held.config, old => ({
+        ...old, cmb_fork_boundary: { ...(metadata.cmb_fork_boundary as object), turnUserMessageId: "follow-up" }
+      }) as CheckpointMetadata)
+    }
+  } finally { await before.close() }
+  const after = new SqlJsSaver(file, undefined, options)
+  try {
+    const latest = await after.getTuple(cfg)
+    assert(latest?.pendingWrites?.length)
+    const origin = await after.getForkTurnUserId(thread, latest.checkpoint.id)
+    assert.equal(origin, prune ? undefined : "follow-up")
+    const user = origin ?? readInterruptedTurnUserId(latest.checkpoint, getForkBoundaryMarker(latest))
+    assert(user)
+    assert.equal(checkpointFileContext(latest.checkpoint, user), key)
+    assert.equal(checkpointFileContext(latest.checkpoint, "resume:synthetic"), undefined)
+    const result = await graph(after).invoke(new Command({ resume: "approved" }), cfg)
+    assert.equal(result.approved, "approved")
+  } finally { await after.close() }
 }
 
 async function testDamagedForkOriginDoesNotBlockGraphResume(dir: string): Promise<void> {
@@ -2253,6 +2301,8 @@ async function main(): Promise<void> {
     await testUnusableStopsDoNotDisplaceStableArchive(dir)
     await testLegacyCompletionSurvivesMissingContinuationOrigin(dir)
     await testDamagedHistoricalReplayDoesNotBlockRetention(dir)
+    await testFileContextAfterApprovalRestart(dir, false)
+    await testFileContextAfterApprovalRestart(dir, true)
     await testDamagedForkOriginDoesNotBlockGraphResume(dir)
     await testInlineInterruptedMarkersOnlyDecodeWhenChanged(dir)
     await testLegacyArchiveSurvivesEvictionOfAnOversizedMarker(dir)

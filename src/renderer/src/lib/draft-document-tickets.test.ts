@@ -102,8 +102,7 @@ it("cancels an original read before a remount and ignores stale responses", asyn
   expect(releaseDraftDocument).toHaveBeenCalledExactlyOnceWith(ticket)
 })
 
-it.each(["auto", "none", "tail", { sheet: 1, range: "C2:E4" }, { kind: "search", start: 2, end: 4 }] as const)(
-  "holds a queued Bot passage ticket through preflight for %j", text => {
+it("holds the exact queued Bot input ticket through preflight", () => {
   const releaseDraftDocument = vi.fn().mockResolvedValue(undefined)
   vi.stubGlobal("window", { api: { file: { releaseDraftDocument, previewOriginal: vi.fn() } } })
   const file = (): FileAttachment => ({
@@ -117,11 +116,7 @@ it.each(["auto", "none", "tail", { sheet: 1, range: "C2:E4" }, { kind: "search",
   files.forEach((file, i) => rememberDraftDocument(file, tickets[i]))
   const item: QueuedMessage = {
     id: crypto.randomUUID(), text: "末行", created_at: new Date(), updated_at: new Date(),
-    botAttachmentSubmission: {
-      userText: "末行", recipients: [],
-      selections: [{ inputId: files[1].botInputId!,
-        selection: { entry: "bot-private", text, figures: [] } }]
-    }
+    botInputFileIds: [files[1].botInputId!]
   }
   useDraftDocumentLifetime("bot", files, undefined, [])
   useDraftDocumentLifetime("bot", [], undefined, [item])

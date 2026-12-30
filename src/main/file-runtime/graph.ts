@@ -18,8 +18,7 @@ export type FileTurn = {
   owner: BrowserWindow
   threadId: string
   modelId: string
-  question: string
-  source: "desktop" | "bot"
+  source: "desktop"
   hasInputs: boolean
   check: () => void
   snapshots?: TurnSnapshots
@@ -50,8 +49,7 @@ const denied =
   "文件请求与本轮可用范围不匹配或已失效，请核对位置和当前选区。不要改用 shell 或其他工具重试。"
 
 // Never accept a path, user prompt or delivery address from graph state.
-// Only listed, host-verified originals can be loaded. Desktop history and
-// Bot snapshots each revalidate their own grant when the program runs.
+// Only listed desktop originals can be loaded. Revalidate the grant at execution.
 export function planMaterials(
   turn: FileTurn,
   docs: InlineDocuments | undefined,
@@ -172,7 +170,7 @@ export function fileProgramMiddleware(binding: Binding) {
         const owner = turn.owner.webContents.id
         const status = await executeTask(
           turn.owner,
-          { op: "generate", prompt: turn.question, model: model.ref, id: randomUUID() },
+          { op: "generate", prompt: args.title, model: model.ref, id: randomUUID() },
           () => !turn.owner.isDestroyed() && turn.owner.webContents.id === owner,
           {
             direct: {
@@ -191,7 +189,6 @@ export function fileProgramMiddleware(binding: Binding) {
               budget: (turn.budget ??= { count: 0, bytes: 0 })
             },
             source: turn.source,
-            groupRecipient: docs?.groupRecipient,
             signal,
             check,
             scope:

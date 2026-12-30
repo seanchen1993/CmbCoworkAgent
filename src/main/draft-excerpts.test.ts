@@ -24,17 +24,8 @@ describe("draft excerpt limits", () => {
       fairText: true, entry: "bot-new" })).toBeUndefined()
   })
 
-  it("requires a negotiated, enabled entry on the matching route", () => {
-    const request = { kind: "bot", botId: "a", fairText: true, entry: "bot-private" } as const
-    expect(enabledSelectionEntry(request)).toBe("bot-private")
-    expect(enabledSelectionEntry({ ...request, groupId: "group" })).toBeUndefined()
-    expect(enabledSelectionEntry({ ...request, entry: "project" })).toBeUndefined()
-    expect(enabledSelectionEntry({ ...request, fairText: undefined })).toBeUndefined()
-    vi.stubEnv("CMB_ATTACHMENT_V2_DISABLED", "ordinary, bot-private")
-    expect(enabledSelectionEntry(request)).toBeUndefined()
-    expect(enabledSelectionEntry({ ...request, entry: "bot-new" })).toBe("bot-new")
-    vi.stubEnv("CMB_ATTACHMENT_D41_DISABLED", "1")
-    expect(enabledSelectionEntry({ ...request, entry: "bot-new" })).toBeUndefined()
+  it.each(["bot-private", "bot-group", "bot-new"] as const)("never enables desktop selection for %s", entry => {
+    expect(enabledSelectionEntry({ kind: "bot", botId: "a", fairText: true, entry })).toBeUndefined()
   })
 
   it("keeps 256 maximum-length first and last records, then releases by scope", () => {

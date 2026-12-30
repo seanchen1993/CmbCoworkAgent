@@ -1,4 +1,4 @@
-import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
+import { ToolQueueBusy } from "../agent/tool-admission"
 import { FileAccessError, RuntimeFailure } from "./failure"
 import { resolveSidebarSession } from "../services/sidebar-session"
 import { runtimeCache, TurnSnapshots } from "./trust"
@@ -113,7 +113,7 @@ function offer(sender: Electron.WebContents, name: string, item: Material, check
 
 export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEvent) => boolean) {
   if (runtimeAvailable()) void initDeliveries().catch(() => {})
-  let active: { id: string; controller: AbortController } | undefined
+  const active = new Map<string, { sender: IpcMainInvokeEvent["sender"]; controller: AbortController }>()
   const available = runtimeAvailable
   ipc.handle("file-runtime:download", async (e, id: string) => {
     const expired = "文件已失效，请重新生成"
@@ -154,18 +154,21 @@ export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEven
     if (!trusted(e)) return "当前窗口不可用。"
     const request = action.parse(raw)
     if (request.op === "cancel") {
-      if (active?.id === request.id) active.controller.abort()
+      const task = active.get(request.id)
+      if (task?.sender === e.sender) task.controller.abort()
       return "已请求取消。"
     }
     const win = BrowserWindow.fromWebContents(e.sender)
-    if (active || !win || !available()) return "文件环境不可用或正在使用。"
+    if (!win || !available()) return "文件环境不可用。"
+    if (active.has(request.id)) return "此文件任务正在执行。"
     return executeTask(
       win,
       request,
       () => trusted(e),
       undefined,
       (value) => {
-        active = value
+        if (value) active.set(request.id, { sender: e.sender, controller: value.controller })
+        else active.delete(request.id)
       }
     )
   })
@@ -198,8 +201,7 @@ export async function runtimeGuide() {
 
 export interface BoundTask {
   direct: DirectRun
-  source: "desktop" | "bot"
-  groupRecipient?: string
+  source: "desktop"
   scope: string
   signal: AbortSignal
   check(headers?: Headers): void
@@ -236,29 +238,17 @@ export async function executeTask(
   let stage = "验证任务授权"
   try {
     const checkSession = bindFileSession()
-    // Local desktop and Bot turns share YOLO. A later preference
+    // A later preference
     // change can revoke this grant, but never elevate a task already in flight.
     const canAutoApprove = () =>
       getYoloMode() === true &&
       (process.platform !== "win32" || getWindowsSandboxMode() === "none")
     const autoApproved = canAutoApprove()
     const confirm = async (message: string, detail: string) => {
-      // Group rooms have no per-member ChatContainer to render a thread approval.
-      if (turn && turn.groupRecipient === undefined) return turn.confirm(message, detail, signal)
-      const ask = () => dialog.showMessageBox(win, {
-        type: "question",
-        message: turn ? "群聊 Bot " + JSON.stringify(turn.groupRecipient) + " 申请处理附件" : message,
-        detail: turn ? message + "\n" + detail : detail,
-        buttons: ["取消", "允许"],
-        defaultId: 0,
-        cancelId: 0,
-        signal
-      })
-      if (!turn) return (await ask()).response === 1
-      const decision = await waitForToolApproval({ operation: "code_exec" }, async () => ({
-        type: (await ask()).response === 1 ? "approve" : "reject"
-      }))
-      return decision.type === "approve"
+      if (turn) return turn.confirm(message, detail, signal)
+      return (await dialog.showMessageBox(win, {
+        type: "question", message, detail, buttons: ["取消", "允许"], defaultId: 0, cancelId: 0, signal
+      })).response === 1
     }
     const model = getModelConfigByRef(request.model)
     if (
@@ -326,12 +316,6 @@ export async function executeTask(
     )
       return "已取消。"
     check()
-    turn?.direct.progress("等待文件环境")
-    acquired = await acquireFileTask(signal)
-    if (!acquired) return "文件环境正在更新，请稍后重试。"
-    check()
-    stage = "读取所选文件，请确认文件仍可访问且未被修改"
-    turn?.direct.progress("读取授权输入")
     const picked =
       !turn && select
         ? await dialog.showOpenDialog(win, {
@@ -340,6 +324,13 @@ export async function executeTask(
           })
         : undefined
     if (picked?.canceled) return "已取消。"
+    if (picked) check()
+    turn?.direct.progress("等待文件环境")
+    acquired = await acquireFileTask(signal)
+    if (!acquired) return "文件环境正在更新，请稍后重试。"
+    check()
+    stage = "读取所选文件，请确认文件仍可访问且未被修改"
+    turn?.direct.progress("读取授权输入")
     const inputs = turn
       ? await turn.inputs(signal)
       : select
@@ -349,7 +340,12 @@ export async function executeTask(
     stage = "初始化内置文件运行环境，请检查 B/C 环境和可用资源"
     const deliver = async (key: string, item: import("./session").Material) => {
       check()
-      turn?.direct.progress("等待另存确认")
+      // Standalone delivery starts only after the last model and runtime call.
+      // Saving the in-memory results must not occupy an execution slot.
+      if (acquired) {
+        acquired = false
+        leaveFileTask()
+      }
       stage = "另存文件，请确认目标路径可写且文件不存在"
       const target = await saveTarget(win, key + "." + item.format, item.format)
       if (target.canceled) return false
@@ -367,8 +363,6 @@ export async function executeTask(
       await turn.loadInputSkills?.()
       check()
       turn.direct.progress("校验运行库签名")
-      if (turn.source !== "desktop")
-        return await runDirect(root, turn.direct, inputs, signal, check, deliver)
       const pending: { name: string; item: Material }[] = []
       const status = await runDirect(
         root,

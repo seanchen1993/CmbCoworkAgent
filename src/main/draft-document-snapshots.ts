@@ -6,6 +6,7 @@ interface Entry {
   expires: number
   bytes: number
   snapshot: DraftDocumentSnapshot
+  botInputId?: string
   assertCurrent(): void
 }
 
@@ -28,7 +29,8 @@ export class DraftDocumentSnapshots {
     owner: number,
     ticket: FileJobTicket,
     snapshot: DraftDocumentSnapshot,
-    assertCurrent: () => void
+    assertCurrent: () => void,
+    botInputId?: string
   ) {
     const bytes =
       2 * (snapshot.content.length + (snapshot.visualNotice?.length ?? 0)) +
@@ -46,6 +48,7 @@ export class DraftDocumentSnapshots {
       ticket,
       bytes,
       snapshot,
+      botInputId,
       assertCurrent,
       expires: Date.now() + this.ttl
     })
@@ -59,6 +62,11 @@ export class DraftDocumentSnapshots {
       entry.ticket.attempt === ticket.attempt
       ? entry
       : undefined
+  }
+
+  readBot(owner: number, ticket: FileJobTicket, input: string) {
+    if (!input || this.match(owner, ticket)?.botInputId !== input) return null
+    return this.read(owner, ticket)
   }
 
   read(owner: number, ticket: FileJobTicket) {

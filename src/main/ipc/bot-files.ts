@@ -1,17 +1,11 @@
 import { prepareBotFileJob, recoverUnacceptedBotFileJob } from "../bots/file-job-recovery"
-import { managedRoot, BotImageImportBatch, measureBotDraftImages, previewBotDocument, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, readVerifiedBotInput, withBotImagePreview } from "../bots/image-import"
+import { managedRoot, BotImageImportBatch, measureBotDraftImages, previewBotDocument, previewBotFigures, readBotAttachmentImages, readBotMessageAttachmentImages, readBotMessageImages, readBotImageSelection, withBotImagePreview } from "../bots/image-import"
 import type { BotPreviewScope, PreviewQuery, SentDocumentQuery } from "../../shared/attachment-preview"
 import { decodeChatImage } from "../chat-image-decoder"
-import { botReaderOwner } from "../bots/attachment-delivery"
-import { deferredReaderKey, matchesReader } from "../bots/deferred-plans"
-import { infoOnlyChatFile } from "../chat-document"
-import { isDeferredBotEnabled } from "../draft-excerpts"
-import { getUserInfo } from "../storage"
-import { resolveSidebarSession } from "../services/sidebar-session"
 import { assertChatAttachmentWindow } from "./chat-attachment-window"
 import { fitDocumentExcerpt, registerBotFileJobAdapter } from "../file-jobs"
 
-import { botImageMime, botInputImageCount, storedBotFigureSizes, type BotInputFile } from "../../shared/bots/input-files"
+import { botImageMime, botInputImageCount, storedBotFigureSizes } from "../../shared/bots/input-files"
 
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
@@ -19,7 +13,6 @@ import type { CaptureDraftPreview } from "../file-attachment-parser/protocol"
 import { openStableFileHandle, readStableFileHandleBounded } from "../services/stable-file-handle"
 import {
   attachmentFileByteLimit,
-  chatDocumentMime,
   attachmentFileLimitError,
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_DOCUMENT_BYTES,
@@ -39,7 +32,7 @@ import { botDirectory } from "../bots/paths"
 import { getCmbCoworkAgentDataRoot } from "../app-data-root"
 import type { LocalBotHost } from "../bots/host"
 import { BotError } from "../../shared/bots/contracts"
-import { isDesktopOrSpaceWork, type BotWorkItem } from "../../shared/bots/work"
+import { isDesktopOrSpaceWork } from "../../shared/bots/work"
 import { botImExternalId, type BotImFileScope } from "../../shared/bots/im-channel"
 import { imFileContext, imLibraryPath, parseImFileScope, sendImGroupFile } from "../bots/im-group-files"
 import { botIdentifier } from "../../shared/bots/validation"
@@ -120,18 +113,6 @@ function checkChatSource(filename: string, size: number) {
   if (error) throw new BotError("INVALID_INPUT", error)
 }
 
-// Match the live reader's audience. Project threads and uncontrolled work
-// use their existing direct attachment flow, never a private reader grant.
-function supportsBotReader(projectThread: string | undefined, work?: BotWorkItem | null) {
-  return !projectThread && (!work || (work.audienceKey === "desktop" && !work.source &&
-    !!work.userControl && !work.userControl.stopping))
-}
-
-function deferredMime(filename: string) {
-  const ext = extname(filename).toLowerCase()
-  return chatDocumentMime(ext)
-}
-
 type AttachmentText = Pick<FileAttachment, "fileInfoOnly" | "content" | "mimeType" | "truncated" |
   "embeddedImageCount" | "embeddedImageSources" | "previewImageBytes" | "visualNotice" | "textSource" | "figureAnchors">
 
@@ -161,7 +142,6 @@ async function retainedAttachment(input: {
   signal?: AbortSignal
   lane?: string
   onPreview?: CaptureDraftPreview
-  localExcerpt?: true
 } & ({ readBytes: () => Promise<ArrayBuffer> } | { readText: (maxChars: number) => Promise<AttachmentText> })): Promise<FileAttachment> {
   const privateDocument = input.assertVisualInput && isPagedChatDocument(input.filename)
   const reference = input.privateGroupInput || privateDocument ? "" : retainedAttachmentReference(input.target.id, input.managed)
@@ -187,7 +167,6 @@ async function retainedAttachment(input: {
     else {
       const client = getFileAttachmentParserClient()
       const source = { kind: "bytes" as const, fileName: input.filename, bytes: await input.readBytes(),
-        ...(input.localExcerpt ? { fairText: true as const, localExcerpt: true as const } : {}),
         ...(chatFile ? { chatFile: true as const } : {}) }
       const lane = input.lane ?? "bot-attachment:" + input.owner
       // Always classify a desktop selection, even if the path prefix used up its text budget.
@@ -652,10 +631,7 @@ export function registerBotFileHandlers(
     const projectMainThreadId = !selectedWork && threadId !== owner.threadId ? botIdentifier(threadId) : undefined
     if (projectMainThreadId && !host.projectConfigForThread?.(projectMainThreadId, owner.id))
       throw new BotError("CONFLICT", "文件不属于当前桌面 Bot 会话")
-    const deferredInspection = inspectOnly === true && supportsBotReader(projectMainThreadId, selectedWork) && isDeferredBotEnabled({
-      kind: "bot", botId: owner.id, workId: selectedWork?.id, fairText: true, entry: "bot-private"
-    })
-    if (!deferredInspection) assertCanAttachWithoutText(maxChars, [id], true)
+    assertCanAttachWithoutText(maxChars, [id], true)
     const lease = requireThreadMutationLease(threadId)
     const { bot, workspace, work, validate, storageOwner } = context(hostId, botId, undefined, workId, projectMainThreadId)
     if (inspectOnly === true) return withBotImagePreview(async () => {
@@ -681,11 +657,6 @@ export function registerBotFileHandlers(
         if (mime) {
           validateInspection()
           return { filename, mimeType: mime, size, chars: 0, firstAuthorOffset: null, imageCount: 1, endpoint }
-        }
-        if (deferredInspection) {
-          validateInspection()
-          return { filename, mimeType: deferredMime(filename), size, chars: 0,
-            firstAuthorOffset: null, imageCount: 0, endpoint, deferredDocument: true }
         }
         const managed = usesManagedWorkAttachmentStorage(storageOwner)
         const path = storageOwner ? join(workAttachmentStorage(workspace, storageOwner, false) ?? workspace, ".bot-deliveries",
@@ -880,16 +851,8 @@ export function registerBotFileHandlers(
         (work && !isDesktopOrSpaceWork(work)))
       throw new BotError("CONFLICT", "附件不属于当前桌面 Bot 会话")
     const lease = requireThreadMutationLease(threadId)
-    const readerSupported = supportsBotReader(projectMainThreadId, work)
-    const deferDocuments = readerSupported && isDeferredBotEnabled(scope)
-    const session = deferDocuments && resolveSidebarSession(getUserInfo()).session
-    const readerOwner = deferDocuments || (readerSupported && scope.entry && scope.entry !== "bot-new" && !scope.previewOnly)
-      ? botReaderOwner() : undefined
     const assertOwner = () => {
       desktopWindow(event)
-      if (deferDocuments && (!readerOwner || !isDeferredBotEnabled(scope) ||
-          resolveSidebarSession(getUserInfo()).session !== session))
-        throw new BotError("CONFLICT", "附件授权已变化，请重新添加。")
       const current = validate()
       if (current.archived || current.deleting || !isThreadMutationLeaseCurrent(lease))
         throw new BotError("CONFLICT", "附件所属会话或工作区已变更，请重新选择")
@@ -911,39 +874,7 @@ export function registerBotFileHandlers(
     }
     return {
       receiptOwner: { threadId, workspacePath: workspace, incarnation: lease.incarnation },
-      deferDocuments,
-      releaseBotDraft: id => host.releaseBotDraft(id),
-      botSessionLive() {
-        try { return resolveSidebarSession(getUserInfo()).session === session }
-        catch { return false }
-      },
-      async loadBotPreview(id) {
-        const input = lookupDraftInput(id)
-        const file = input.attachment
-        if (!deferDocuments || !file?.deferredDocument || file.botDocumentVersion !== 2 ||
-            file.selection || file.selectionEntry !== scope.entry || !readerOwner ||
-            !matchesReader(input, readerOwner) || input.id !== id)
-          throw new BotError("CONFLICT", "附件已不属于当前会话")
-        return new Uint8Array(await readVerifiedBotInput(input))
-      },
       assertCurrent: assertOwner,
-      qaRecipient(recipient) {
-        assertOwner()
-        host.assertDesktopReaderReady()
-        const target = recipient ?? bot.id
-        const room = group && host.getGroup(group)
-        const member = host.getBot(target)
-        const current = work && host.getWork(bot.id, work.id)
-        if (member.archived || member.deleting || member.hostId !== "local" ||
-            (room ? room.deleting || !room.memberIds.includes(target) || !room.memberIds.includes(bot.id)
-              : target !== bot.id) ||
-            (current && (!current.userControl || current.userControl.stopping ||
-              current.deletionCommitted || current.deletionPending || current.source ||
-              current.audienceKey !== "desktop" ||
-              (current.conversation && current.conversation.state !== "bound"))))
-          throw new Error("请检查当前 Bot 成员和会话控制权")
-        return { name: member.name }
-      },
       assertPreviewInput(id) {
         if (!id || !lookupDraftInput(id)) throw new BotError("CONFLICT", "附件已不属于当前会话")
       },
@@ -968,7 +899,7 @@ export function registerBotFileHandlers(
           throw new BotError("INVALID_INPUT", "文件引用不属于此 Bot 工作区")
         return { root: workspace, path: await resolveBotWorkspaceFile(workspace, fileId(value)) }
       },
-      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, selectionEntry, onPreview }) {
+      async run({ item, filename: sourceName, bytes, maxLength, signal, assertCurrent, jobToken, textLimitWithImages, fairText, onPreview }) {
         const check = () => { signal.throwIfAborted(); assertCurrent(); assertOwner() }
         check()
         const filename = item.source.kind === "bytes" ? botImportFilename(sourceName) : sourceName
@@ -976,38 +907,26 @@ export function registerBotFileHandlers(
         checkChatSource(filename, bytes.byteLength)
         assertCanAttachWithoutText(maxLength, [filename], true)
         const directImage = !!botImageMime(filename, 1)
-        const deferred = deferDocuments && selectionEntry && !directImage
-        const infoOnly = deferred && infoOnlyChatFile(new Uint8Array(bytes), extname(filename).toLowerCase())
         // Classify before choosing storage. A metadata-only receipt must never create
         // a workspace copy. The parser takes ownership of its transfer buffer.
-        const document = !deferred && !directImage && !isVisualDocumentPath(filename) && !/\.xls$/i.test(filename)
+        const document = !directImage && !isVisualDocumentPath(filename) && !/\.xls$/i.test(filename)
           ? await getFileAttachmentParserClient().parse({
-              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText,
-              ...(selectionEntry ? { localExcerpt: true as const } : {})
+              kind: "bytes", fileName: filename, bytes: bytes.slice(0), chatFile: true, fairText
             }, maxLength, "bot-file-job:" + jobToken, false, signal, onPreview)
           : undefined
         check()
-        // A later selection may narrow the upload. Do not publish a workspace copy first.
-        const privateInput = !!selectionEntry || directImage || !!group ||
-          isPagedChatDocument(filename) || !!document?.fileInfoOnly
+        const privateInput = directImage || !!group || isPagedChatDocument(filename) || !!document?.fileInfoOnly
         const locked = <T>(op: () => Promise<T>): Promise<T> => storageOwner
           ? withThreadMutationLeaseLock(lease, async () => { check(); return op() }) : op()
         const managed = usesManagedWorkAttachmentStorage(storageOwner)
         const storage = privateInput ? await managedRoot(true)
           : await locked(async () => workAttachmentStorage(workspace, storageOwner) ?? workspace)
-        // Keep the existing receipt and recovery transaction, with no original bytes for metadata.
-        const prepared = await prepareBotFileJob(jobToken, storage, name, infoOnly ? new ArrayBuffer(0) : bytes,
+        const prepared = await prepareBotFileJob(jobToken, storage, name, bytes,
           { privateInput, editable: !privateInput && !managed && item.source.kind !== "workspace" }, signal)
         const reference = privateInput ? "" : storageOwner ? prepared.snapshot : item.source.kind === "workspace"
           ? join(workspace, item.source.filePath) : prepared.editableId
         let attachment: FileAttachment
-        if (deferred) {
-          attachment = { filename, filePath: "", size: bytes.byteLength, content: "", truncated: false,
-            textSource: { firstAuthorOffset: null }, ...(infoOnly
-              ? { fileInfoOnly: true, mimeType: "application/octet-stream" }
-              : { mimeType: deferredMime(filename), botDocumentVersion: 2, fairText: true,
-                  selectionEntry, deferredDocument: true, botInlineReader: readerOwner!(deferredReaderKey(prepared.inputId, filename)) }) }
-        } else if (document?.fileInfoOnly) {
+        if (document?.fileInfoOnly) {
           attachment = { ...document, filename, filePath: "" }
         } else if (directImage) {
           check()
@@ -1016,24 +935,17 @@ export function registerBotFileHandlers(
           if (!mimeType) throw new Error("请选择非空且不超过 20 MiB 的 PNG、JPEG 或 WebP 图片")
           const { normalizedBytes } = await decodeChatImage(filename, bytes, undefined, signal)
           attachment = { filename, filePath: "", mimeType, size: prepared.size, content: "", truncated: false,
-            ...(deferDocuments ? { askOnEmpty: true as const } : {}),
             textSource: { firstAuthorOffset: null }, previewImageBytes: [normalizedBytes] }
         } else {
           attachment = await retainedAttachment({
             target: { id: reference, path: prepared.path }, filename, size: prepared.size, maxChars: maxLength,
             owner: event.sender.id, signal, lane: "bot-file-job:" + jobToken, onPreview, managed, privateGroupInput: privateInput || fairText,
-            localExcerpt: selectionEntry ? true : undefined,
             visualOnly: maxLength === 0, assertVisualInput: () => { check(); imageWindow(event) },
             ...(document
               ? { readText: async (budget: number) => fitDocumentExcerpt(document, budget) }
               : { readBytes: async () => bytes })
           })
           if (fairText && !attachment.fileInfoOnly) attachment.fairText = true
-          if (selectionEntry && !attachment.fileInfoOnly) {
-            attachment.selectionEntry = selectionEntry
-            attachment.botDocumentVersion = 1
-            attachment.botInlineReader = readerOwner?.(prepared.inputId)
-          }
           if (textLimitWithImages && attachment.embeddedImageCount) {
             const limit = await textLimitWithImages(attachment.embeddedImageCount)
             const prefix = reference ? retainedAttachmentReference(reference, managed).length : 0
@@ -1042,10 +954,8 @@ export function registerBotFileHandlers(
         }
         return locked(async () => {
           await prepared.publish(check)
-          const file = host.retainImageSelection(bot.id, group, work?.id, [{ attachment, path: prepared.snapshot,
+          return host.retainImageSelection(bot.id, group, work?.id, [{ attachment, path: prepared.snapshot,
             inputId: prepared.inputId }], projectMainThreadId)[0]
-          return file.deferredDocument && selectionEntry
-            ? { ...file, selection: { entry: selectionEntry, text: "auto" as const, figures: [] } } : file
         })
       },
       recoverUnaccepted: job => recoverUnacceptedBotFileJob(job, host),
@@ -1138,26 +1048,17 @@ export function registerBotFileHandlers(
       return images
     })
   }
-  const previewInputs = (files: BotInputFile[]) => {
-    if (files.some(file => file.attachment?.botDocumentVersion === 2)) {
-      const owner = botReaderOwner()
-      if (!owner || files.some(file => file.attachment?.botDocumentVersion === 2 &&
-          !matchesReader(file, owner)))
-        throw new BotError("CONFLICT", "消息附件不属于当前用户")
-    }
-    return files
-  }
   ipcMain.handle("bots:files:preview-document", (event, hostId, scope: BotPreviewScope, query: SentDocumentQuery) => {
     imageWindow(event)
     return previewBotDocument(() => {
       imageWindow(event)
       const host = hostFor(hostId)
       if (scope?.kind === "group-message")
-        return previewInputs(host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId), "document"))
+        return host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId), "document")
       if (scope?.kind !== "message") throw new BotError("INVALID_INPUT", "无效的消息文档预览来源")
       const work = scope.workId === undefined ? undefined : botIdentifier(scope.workId)
-      return previewInputs(host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, "document",
-        scope.projectMainThreadId === undefined ? undefined : botIdentifier(scope.projectMainThreadId)))
+      return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, "document",
+        scope.projectMainThreadId === undefined ? undefined : botIdentifier(scope.projectMainThreadId))
     }, query)
   })
   ipcMain.handle("bots:files:preview-figures", (event, hostId, scope: BotPreviewScope, query: PreviewQuery) => {
@@ -1166,15 +1067,15 @@ export function registerBotFileHandlers(
       imageWindow(event)
       const host = hostFor(hostId)
       if (scope?.kind === "group-message")
-        return previewInputs(host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId)))
+        return host.groupMessageImageInputs(botIdentifier(scope.groupId), botIdentifier(scope.messageId))
       const work = scope?.workId === undefined ? undefined : botIdentifier(scope.workId)
       const project = scope?.projectMainThreadId === undefined ? undefined : botIdentifier(scope.projectMainThreadId)
       if (scope?.kind === "message")
-        return previewInputs(host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, undefined, project))
+        return host.desktopMessagePreviewInputs(botIdentifier(scope.botId), botIdentifier(scope.messageId), work, undefined, project)
       if (scope?.kind !== "draft") throw new BotError("INVALID_INPUT", "无效的附件预览来源")
       const group = scope.groupId === undefined ? undefined : botIdentifier(scope.groupId)
       if (group && work) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
-      return previewInputs([host.desktopAttachmentPreviewInput(botIdentifier(scope.botId), botIdentifier(scope.inputId), group, work, undefined, project)])
+      return [host.desktopAttachmentPreviewInput(botIdentifier(scope.botId), botIdentifier(scope.inputId), group, work, undefined, project)]
     }, query, (file, sizes) => hostFor(hostId).rememberPreviewSizes(file, sizes), scope?.kind === "draft")
   })
   ipcMain.handle("bots:files:read-group-message-images", async (
@@ -1182,7 +1083,7 @@ export function registerBotFileHandlers(
   ) => readImagePreview(event, async () => {
     const host = hostFor(hostId)
     const groupId = botIdentifier(group), messageId = botIdentifier(message)
-    const lookup = () => previewInputs(host.groupMessageImageInputs(groupId, messageId))
+    const lookup = () => host.groupMessageImageInputs(groupId, messageId)
     const files = lookup()
     const images = await readBotMessageImages(files)
     const current = lookup()
@@ -1201,13 +1102,13 @@ export function registerBotFileHandlers(
     if (group && work) throw new BotError("INVALID_INPUT", "工作与群会话不能混用")
     const message = messageId === undefined ? undefined : botIdentifier(messageId)
     if (group && message) throw new BotError("INVALID_INPUT", "请通过群消息预览群图片")
-    const lookup = () => previewInputs([host.desktopAttachmentPreviewInput(bot, inputId, group, work, message)])[0]
+    const lookup = () => host.desktopAttachmentPreviewInput(bot, inputId, group, work, message)
     const file = lookup()
     if (message) {
       if (!botInputImageCount(file)) return []
       return readBotMessageAttachmentImages(() => {
         imageWindow(event)
-        return previewInputs(host.desktopMessagePreviewInputs(bot, message, work))
+        return host.desktopMessagePreviewInputs(bot, message, work)
       }, inputId, (original, sizes) => host.rememberPreviewSizes(original, sizes))
     }
     const images = await readBotAttachmentImages(file, "bot-attachment-preview:" + inputId)

@@ -73,7 +73,7 @@ export function canAwaitFiles(rows: readonly ComposerFileRow[]) {
     rows.every(row => row.state !== "failed" && row.state !== "cancelled")
 }
 
-/** An import can start inside Send (typed @path or a newly bound Bot).
+/** An import can start inside Send (typed @path).
  * Release the submit lock on Stop without discarding the still-running import. */
 export function waitForFilePreparation<T>(pending: Promise<T>, signal: AbortSignal) {
   const stop = Promise.withResolvers<undefined>()
@@ -383,45 +383,6 @@ export class ComposerFileJobs {
     this.patch(id, next)
     await this.start([next])
   }
-  /** Keep the detached excerpt as the only published card until the host accepts
-   * the new private input. The editor anchor survives, the file grant does not. */
-  async pickBotReplacement(old: FileAttachment, maxChars: number, current: () => boolean) {
-    const { scope, context, budget, validate } = this.options()
-    if (scope?.kind !== "bot" || scope.groupId || !old.originalUnavailable || old.botInputId ||
-        !this.live || !current()) return []
-    const api = window.api.file
-    const result = await api.select(scope)
-    if (result.error) throw new Error(result.error)
-    if (result.canceled || !this.live || !current()) return []
-    if (result.files.length !== 1) throw new Error("请为该项重新选择一个文件。")
-    const totals = budget()
-    const remaining = { ...totals, count: Math.max(0, totals.count - 1),
-      bytes: Math.max(0, totals.bytes - old.size), chars: Math.max(0, totals.chars - old.content.length),
-      jobIds: totals.jobIds?.filter(id => id !== fileJobId(old)) }
-    const attachmentId = old.attachmentId ?? crypto.randomUUID()
-    const [ticket] = await api.reserveJobs({ ...scope, ...context?.() }, [{
-      attachmentId, attempt: 1, source: { kind: "selected", ...result.files[0] }
-    }], remaining)
-    let accepted = false
-    try {
-      if (!this.live || !current()) return []
-      await api.activateJob(ticket)
-      const file = await api.runJob(ticket, undefined, scope.fairText ? MAX_ATTACHMENT_TOTAL_CHARS : maxChars, remaining)
-      if (!this.live || !current()) return []
-      validate?.(file)
-      if (!file.botInputId) throw new Error("未能保留所选原文件，原草稿已保留。")
-      const picked = { ...initializeDraftSelection(file, scope), attachmentId }
-      await api.acceptJob(ticket)
-      accepted = true
-      if (!this.live || !current()) return []
-      rememberDraftDocument(picked, ticket)
-      rememberQaImport(picked, ticket, scope)
-      return [picked]
-    } finally {
-      if (!accepted) await api.cancelJob(ticket).catch(() => undefined)
-    }
-  }
-
   add = async (inputs: ComposerFileInput[], mentions?: WorkspaceSubmission, admitted?: (ids: string[]) => unknown) => {
     if (!inputs.length || !this.live || !this.options().scope) { forgetPaste(inputs); return [] }
     const budget = this.options().budget()

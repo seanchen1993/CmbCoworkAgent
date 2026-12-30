@@ -1,7 +1,6 @@
 import { z } from "zod"
 import { parseSheetRange } from "./sheet-range"
 import {
-  MAX_ATTACHMENT_PICKER_FILES,
   MAX_ATTACHMENT_TOTAL_CHARS,
   MAX_CHAT_IMAGE_REFERENCES,
   type FileAttachment
@@ -64,23 +63,4 @@ export const COORDINATOR_SELECTION_ERROR =
 export function hasNarrowedAttachmentSelection(files: readonly Pick<FileAttachment, "selection">[]) {
   return files.some(({ selection }) =>
     selection && selection.text !== "auto" && selection.text !== "all")
-}
-
-export const botAttachmentSelectionsSchema = z.array(z.strictObject({
-  inputId: z.string().regex(/^input-[a-f0-9-]{36}$/),
-  selection: attachmentSelectionSchema
-})).min(1).max(MAX_ATTACHMENT_PICKER_FILES)
-  .refine(values => new Set(values.map(value => value.inputId)).size === values.length)
-
-export type BotAttachmentSelections = z.infer<typeof botAttachmentSelectionsSchema>
-
-export function botAttachmentSelections(files: readonly FileAttachment[]): {
-  selections?: BotAttachmentSelections
-} {
-  const selections = files.flatMap(file => {
-    if (!file.selection) return []
-    if (!file.botInputId) throw new Error("附件选区缺少原始文件，请重新选择")
-    return [{ inputId: file.botInputId, selection: file.selection }]
-  })
-  return selections.length ? { selections } : {}
 }

@@ -1,4 +1,10 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import type { DraftFigureReader } from "./AttachmentImagePreview"
+import { botPreviewFigureId } from "../../../../shared/attachment-preview"
+import { MAX_CHAT_IMAGE_REFERENCES } from "../../../../shared/file-attachment"
+import type { DraftDocumentSnapshot } from "../../../../shared/file-jobs"
+import { withoutOriginalReference } from "../../../../shared/attachment-message-parts"
+import { sharePreviewReads } from "@/lib/load-visible-message-images"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { closeDocumentPanel, useDocumentPortal } from "@/lib/document-preview-panel"
 import { getDraftDocumentTicket, openDraftOriginal } from "@/lib/draft-document-tickets"
@@ -19,6 +25,35 @@ export interface DraftPreviewProps {
 
 interface Props extends DraftPreviewProps {
   file: FileAttachment
+  read: DraftFigureReader
+}
+
+const BotBody = lazy(() => import("./DraftDocumentBody").then(module => ({ default: module.DraftDocumentBody })))
+
+function BotDocumentContent({ file, read }: Props) {
+  const ticket = getDraftDocumentTicket(file)
+  const [snapshot, setSnapshot] = useState<DraftDocumentSnapshot | null>()
+  useEffect(() => {
+    if (!ticket || !file.botInputId) return
+    let live = true
+    void window.api.file.readBotDraftDocument?.(ticket, file.botInputId)
+      .then(value => { if (live) setSnapshot(value) }, () => { if (live) setSnapshot(null) })
+    return () => { live = false }
+  }, [ticket, file.botInputId])
+  const pixels = useMemo(() => sharePreviewReads(query => read(file, query)), [file, read])
+  const figures = useMemo(() => Array.from({
+    length: file.botInputId ? Math.min(MAX_CHAT_IMAGE_REFERENCES, file.embeddedImageCount ?? 0) : 0
+  }, (_, i) => ({
+    id: botPreviewFigureId(file.botInputId!, i), available: true, group: file.filename,
+    filename: file.filename + " · 图片 " + (i + 1), parentAttachmentId: file.botInputId, figureIndex: i
+  })), [file])
+  const text = snapshot ? { ...file, ...snapshot } : withoutOriginalReference(file)
+  return <section data-attachment-preview aria-label={file.filename} className="flex min-h-0 h-full flex-col">
+    <h2 className="truncate border-b px-5 py-3 text-sm font-medium">{readableAttachmentName(file.filename)}</h2>
+    <Suspense fallback={<p role="status">正在读取文档…</p>}>
+      <BotBody file={text} figures={figures} read={pixels} pdf={snapshot?.pdf} />
+    </Suspense>
+  </section>
 }
 
 function DocumentContent({ file, position, scope }: Props) {
@@ -92,6 +127,7 @@ function DocumentContent({ file, position, scope }: Props) {
 
 export function DraftDocumentPreview(props: Props) {
   const { file, scope } = props
+  const Content = file.botInputId || file.originalUnavailable ? BotDocumentContent : DocumentContent
   const { selected, show, target } = useDocumentPortal()
   const displayName = readableAttachmentName(file.filename)
   const open = () => show(props.restoreFocus)
@@ -110,7 +146,7 @@ export function DraftDocumentPreview(props: Props) {
       >
         <DocumentFace filename={displayName} count={0} sent={false} infoOnly={file.fileInfoOnly} />
       </button>
-      {target && createPortal(<DocumentContent key={JSON.stringify([
+      {target && createPortal(<Content key={JSON.stringify([
         getDraftDocumentTicket(file)?.token, file.attachmentId, file.botInputId,
         file.sourceSeal, file.draftTextToken, file.filename, file.size, scope?.kind,
         scope?.kind === "design" ? scope.designSessionId : scope?.kind === "design-draft" ? scope.draftId : scope?.threadId,

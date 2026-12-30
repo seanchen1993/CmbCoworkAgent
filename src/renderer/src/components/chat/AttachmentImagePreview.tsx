@@ -25,5 +25,5 @@ export function AttachmentImagePreview({ attachment, read, ...options }: DraftPr
   }, [attachment, read])
 
   if (image) return <FigurePage key={image.id} figures={image.figures} read={image.pixels} inline={false} tile />
-  return <DraftDocumentPreview file={attachment} {...options} />
+  return <DraftDocumentPreview file={attachment} read={read} {...options} />
 }

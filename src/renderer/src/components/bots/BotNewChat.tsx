@@ -1,7 +1,7 @@
 import { ArrowUp, Loader2, Plus, X } from "lucide-react"
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import type { BotDefinition, BotGroup } from "../../../../shared/bots/contracts"
-import { addNewChatPaste, needsNewChatReview, labelId, replaceNewChatFile, type EditNewChatFiles, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
+import { addNewChatPaste, isNewChatVisualFile, labelId, replaceNewChatFile, type EditNewChatFiles, type NewChatFile, type BotDraftFileTransfer } from "@/lib/bot-new-chat-files"
 import { BotPrivateMentionInput, type BotGroupInputControl } from "./BotGroupMentionInput"
 import { readComposerPaste } from "@/lib/composer-file-jobs"
 import { BotUndoFiles } from "@/lib/bot-undo-files"
@@ -16,7 +16,6 @@ export function BotNewChat({
   bots,
   groups,
   hostId = "local",
-  target,
   recipients,
   draft,
   files,
@@ -33,7 +32,6 @@ export function BotNewChat({
   onClose
 }: {
   hostId?: string
-  target: "bot-private" | "bot-group"
   bots: BotDefinition[]
   groups: BotGroup[]
   recipients: BotChatRecipient[]
@@ -82,7 +80,7 @@ export function BotNewChat({
   }, [transfer])
   const processing = files.some(file => ["waiting", "reading"].includes(transfer.state(file)?.phase ?? ""))
   const blocked = transfer.blocked(files)
-  const reviewAttachments = needsNewChatReview(hostId, files, target)
+  const reviewAttachments = files.some(isNewChatVisualFile)
   const primaryAction = reviewAttachments ? onCommit : onSend
   const selectedIds = useMemo(
     () => recipients.flatMap((recipient) => (recipient.kind === "bot" ? [recipient.id] : [])),
@@ -161,11 +159,7 @@ export function BotNewChat({
         {busy && (
           <span className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 size={16} className="animate-spin" />
-            {transfer.waitingForFiles ? <>
-              文件准备完成后继续，编辑草稿会取消本次操作。
-              <button type="button" className="shrink-0 text-primary hover:underline"
-                onClick={() => transfer.stopWaiting()}>停止等待</button>
-            </> : "正在准备聊天…"}
+            正在准备聊天…
           </span>
         )}
       </div>
@@ -190,7 +184,7 @@ export function BotNewChat({
               >
                 <span className="truncate">{file.name}</span>
                 {transfer.state(file) && <span role="status">{{
-                  waiting: "等待处理", reading: "正在准备", failed: "读取失败", cancelled: "已取消", ready: "已就绪"
+                  waiting: "等待处理", reading: "读取或解析中", failed: "读取失败", cancelled: "已取消", ready: "已就绪"
                 }[transfer.state(file)!.phase]}</span>}
                 {["waiting", "reading"].includes(transfer.state(file)?.phase ?? "") &&
                   <button type="button" aria-label={`取消读取 ${file.name}`} onClick={() => transfer.cancel(file)}>取消</button>}
@@ -205,9 +199,8 @@ export function BotNewChat({
                 <button
                   type="button"
                   aria-label={`移除附件 ${file.name}`}
-                  disabled={busy && !transfer.waitingForFiles}
+                  disabled={busy}
                   onClick={() => {
-                    transfer.stopWaiting()
                     if (!rich || !editor.current?.removeAttachment?.(labelId(file)))
                       onFiles(current => current.filter(item => item !== file))
                   }}

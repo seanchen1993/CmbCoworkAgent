@@ -84,7 +84,7 @@ import {
   saveBotConversationDraft,
   pruneBotConversationDrafts
 } from "@/lib/bot-conversation-draft"
-import { newChatInfoNotice, needsNewChatReview, validateNewChatFiles, newChatFileLabels, rollbackNewChatHandoff,
+import { newChatInfoNotice, isNewChatVisualFile, validateNewChatFiles, newChatFileLabels, rollbackNewChatHandoff,
   pendingNewChatHandoff, finishNewChatHandoff, finishAcceptedNewChatHandoff, remainingNewChatFiles,
   NewChatHandoffPendingError, newChatFileText, rollbackRecordedNewChatHandoff, type NewChatHandoff,
   type NewChatFile } from "@/lib/bot-new-chat-files"
@@ -94,10 +94,7 @@ import {
   type BotChatRecipient
 } from "@/lib/bot-chat-recipients"
 import { attachmentVisualCount } from "../../../../shared/attachment-delivery"
-import { botAttachmentSelections } from "../../../../shared/attachment-selection"
-import { releaseDraftDocuments } from "@/lib/draft-document-tickets"
-import { assertBotDocumentSubmission, withBotDocumentScope } from "@/lib/attachment-qa"
-import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery, reviewBotDocumentDelivery } from "@/lib/attachment-preflight"
+import { authorizeAttachmentDelivery, confirmTextDelivery, describeRecipientDelivery } from "@/lib/attachment-preflight"
 import { BotDraftSender, queueBotChatDraft } from "@/lib/bot-draft-sender"
 import { attachmentV2WriteEnabled, botPreviewFallbackError, legacyLiteralAttachmentError } from "@/lib/attachment-write-rollout"
 import { botPreflightFiles, botSubmissionParts, clearBotEditorLayout, transferBotEditorLayout } from "@/lib/bot-editor-layout"
@@ -137,8 +134,6 @@ import { BotRowMenu } from "./BotRowMenu"
 import { BotConversationList } from "./BotConversationList"
 import { BotBrowserPanel } from "./BotBrowserPanel"
 import { BotFilesPanel } from "./BotFilesPanel"
-import { AttachmentArchive } from "@/components/chat/AttachmentQa"
-import { fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { useBots } from "./use-bots"
 import { useBotReadState } from "./use-bot-read-state"
 import { localBotClient } from "./client"
@@ -217,7 +212,6 @@ function GroupDetails({
   const memoryTrigger = useRef<HTMLButtonElement>(null)
   const members = bots.filter(bot => group.memberIds.includes(bot.id) && !bot.deleting)
   const member = members.find(bot => bot.id === memberId) ?? members[0]
-  const recipients = members.filter(bot => !bot.archived).map(bot => bot.id)
   const returnToDetails = () => {
     setMemoryOpen(false)
     requestAnimationFrame(() => memoryTrigger.current?.focus())
@@ -248,12 +242,6 @@ function GroupDetails({
           </>
         ) : (
           <BotDetailCard label="群聊设置">
-            {client.hostId === "local" && recipients.length > 0 && fairTextEnabled("bot-group") && (
-              <AttachmentArchive
-                scope={{ kind: "bot", entry: "bot-group", fairText: true, groupId: group.id, botId: recipients[0] }}
-                members={recipients}
-              />
-            )}
             <BotDetailRow label="群聊设置" icon={<Settings2 size={16} aria-hidden="true" />}
               description={`${group.memberIds.length} 位 Bot 成员`} onClick={onSettings} />
             {member && <BotDetailRow ref={memoryTrigger} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}
@@ -534,7 +522,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       }
       newChatFileLabels(client.hostId, files)
       newChatFileText(client.hostId, files.length ? (useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft).text : "")
-      newChatTransfer.current.stopWaiting()
       newChatFilesRef.current = files
       updateNewChatDraft({ files })
       newChatTransfer.current.keep(files)
@@ -546,7 +533,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     }
   }
   const editNewChatDraft = (value: string) => {
-    if (newChatDraftRef.current !== value) newChatTransfer.current.stopWaiting()
     newChatDraftRef.current = value
     const current = useBotViewStore.getState().newChatDrafts[client.hostId] ?? initialNewChatDraft
     newChatFileText(client.hostId, current.files.length ? value : "")
@@ -1324,7 +1310,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       throw error
     }
     consumeNewChatFiles(files, handoff)
-    return staged.attachments.some(file => file.deferredDocument) ? undefined : newChatInfoNotice(staged.attachments)
+    return newChatInfoNotice(staged.attachments)
   }
   function consumeTransferredText(record: NewChatHandoff) {
     const text = record.edit?.sourceText
@@ -1370,9 +1356,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     createdChatGroup.current = null
     privateChatRecipient.current = null
   }
-  const soleRecipient = newChatRecipients.length === 1 ? newChatRecipients[0] : undefined
-  const newChatTarget = soleRecipient && (soleRecipient.kind === "new" ||
-    privateChatRecipient.current?.id === soleRecipient.id) ? "bot-private" : "bot-group"
   const selectNewChat = async (
     value: string,
     createdGroup?: BotGroup,
@@ -1386,8 +1369,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
     }
     // Creating a dedicated Bot can finish after its original picker event.
     // Recheck the files before consuming any first-send intent.
-    const target = value === "recipients" ? newChatTarget : value.startsWith("bot:") ? "bot-private" : "bot-group"
-    if (needsNewChatReview(client.hostId, newChatFilesRef.current, target)) send = false
+    if (newChatFilesRef.current.some(isNewChatVisualFile)) send = false
     if (
       value === "recipients" &&
       newChatRecipients.some(
@@ -1399,12 +1381,13 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
       setNewChatError(PENDING_NEW_CHAT_RECIPIENT)
       return
     }
+    const onlyRecipient = newChatRecipients.length === 1 ? newChatRecipients[0] : undefined
     if (
       value === "recipients" &&
-      soleRecipient?.kind === "bot" &&
-      privateChatRecipient.current?.id === soleRecipient.id
+      onlyRecipient?.kind === "bot" &&
+      privateChatRecipient.current?.id === onlyRecipient.id
     ) {
-      value = `bot:${soleRecipient.id}`
+      value = `bot:${onlyRecipient.id}`
       createdBot = privateChatRecipient.current
     }
     if (
@@ -1466,7 +1449,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           clearNewChatDraft()
           const label = (id: string) => (preparedMembers ?? snapshot?.bots)?.find(bot => bot.id === id)?.name ?? id
           await sendGroupDraft(client, group, recipients => confirmTextDelivery(recipients, label), recipients =>
-            { toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")) }, "bot-new", label)
+            { toast.info(recipients.flatMap(recipient => describeRecipientDelivery(recipient, label)).join("\n")) }, "bot-new")
         }
         if (attempt !== newChatAttempt.current) return
         setGroupId(group.id)
@@ -1519,8 +1502,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           const infoNotice = newChatInfoNotice(attachments)
           if (infoNotice && !text.trim() && attachments.every(file => file.fileInfoOnly))
             throw new Error("模型只能看到文件名和大小。请先输入问题，或换成可读取的文件。")
-          const deferred = attachments.some(file => file.deferredDocument)
-          if (!deferred && infoNotice && !await confirmNewChatFiles(infoNotice)) return
+          if (infoNotice && !await confirmNewChatFiles(infoNotice)) return
           if (attempt !== newChatAttempt.current) return
           if (
             threadContext.getThreadState(bot.threadId).queuedMessages.length >=
@@ -1533,14 +1515,11 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           const parts = writeV2 && typeof client.preflightAttachments === "function" ? botSubmissionParts("new:" + client.hostId, text, attachments) : undefined
           const fallbackError = !parts && botPreviewFallbackError(attachments)
           if (fallbackError) throw new Error(fallbackError)
-          assertBotDocumentSubmission(attachments, "bot-new")
-          const selections = botAttachmentSelections(withBotDocumentScope(attachments))
           const delivery = parts || attachments.some(file => file.fileInfoOnly || attachmentVisualCount(file))
             ? await authorizeAttachmentDelivery(allowTextOnly => client.preflightAttachments({
                 botId: bot.id, inputIds: botPreflightFiles(attachments, parts).flatMap(file => file.botInputId ? [file.botInputId] : []),
-                userText: text.trim(), allowTextOnly, ...selections
-              }), recipients => confirmTextDelivery(recipients, () => bot.name), async recipients => {
-                if (deferred) return reviewBotDocumentDelivery(recipients, () => bot.name, true)
+                userText: text.trim(), allowTextOnly
+              }), confirmTextDelivery, recipients => {
                 const partial = recipients.find(recipient => recipient.scope.textPlan?.partial)
                 if (partial) toast.warning(describeRecipientDelivery(partial).join("\n") + "\n可调整附件或切换模型。")
               }) : undefined
@@ -1553,7 +1532,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           let draft: ReturnType<typeof queueBotChatDraft>
           try {
             draft = queueBotChatDraft(actions, parts && !text.trim() ? "📎 附件" : text, attachments,
-              delivery ? { userText: text.trim(), ...(parts ? { parts } : {}), ...selections, ...delivery } : undefined, id)
+              delivery ? { userText: text.trim(), ...(parts ? { parts } : {}), ...delivery } : undefined, id)
             await newChatTransfer.current.accept(handoff)
           } catch (cause) {
             if (handoff && cause instanceof NewChatHandoffPendingError) { setColdHandoff(handoff); throw cause }
@@ -1573,7 +1552,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             },
             () => {}
           ).send(draft)
-          if (!actions.getQueuedMessage(id)) releaseDraftDocuments(attachments, [])
           if (attempt !== newChatAttempt.current) return
         } else {
           const { draftInput, draftAttachments, draftBotMentions } = threadContext.getThreadState(bot.threadId)
@@ -2732,7 +2710,6 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
           ) : newChat ? (
             <BotNewChat
               hostId={client.hostId}
-              target={newChatTarget}
               bots={snapshot?.bots ?? []}
               groups={snapshot?.groups ?? []}
               recipients={newChatRecipients}
