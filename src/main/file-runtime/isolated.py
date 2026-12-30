@@ -92,14 +92,18 @@ def check_office_xml(data):
         # Local formulas, structured references, charts and defined names
         # (including the hidden auto-filter range) do not need recalculation.
         code = re.sub(r'"(?:[^"]|"")*"', '""', value)
-        if re.search(r"(?i)\||\[[^\]]+\][^!(),+*/-]*!|(?<![a-z0-9_])(?:WEBSERVICE|RTD|CALL|"
+        # A table column may be compared with a local sheet. An external
+        # workbook qualifier and its sheet must be part of the same operand.
+        if re.search(r"(?i)\||\[[^\]]+\][\w.]*!|'(?:[^']|'')*\[[^\]]+\](?:[^']|'')*'!|"
+                     r"(?<![a-z0-9_])(?:WEBSERVICE|RTD|CALL|"
                      r"REGISTER(?:\.ID)?|EXEC|EVALUATE|RUN|DDE|HYPERLINK|IMAGE|SQL\.REQUEST|"
                      r"FORMULA(?:\.FILL)?|SET\.NAME|FOPEN|FWRITE|SEND\.KEYS|ON\.TIME)\s*\(", code):
             raise UnsafeOutput(81)
 
     def check_field(value):
-        if re.search(r"(?i)\b(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK|DATABASE|"
-                     r"MACROBUTTON|RD)(?:\s|$)|(?:file|javascript|data|ms-msdt):|\\\\", value):
+        # The command comes first. For example, Link can be a MERGEFIELD name.
+        if re.search(r"(?i)^\s*(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK|DATABASE|"
+                     r"MACROBUTTON|RD)\b|(?:file|javascript|data|ms-msdt):|\\\\", value):
             raise UnsafeOutput(81)
         link = re.match(r'(?i)\s*HYPERLINK\s+"?([^\s"]+)', value)
         if link and link[1].lower() != r"\l" and not safe_link(link[1]):

@@ -582,11 +582,19 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
       "ws.append(['header', 'value'])",
       "ws.append(['link', '=SUM(1,2)'])",
       "ws['A2'].hyperlink = 'https://example.org'",
+      "ws.add_table(openpyxl.worksheet.table.Table(displayName='Items', ref='A1:B2'))",
+      "book.create_sheet('Sheet2')['A1'] = 'link'",
+      "ws['C2'] = '=IF(Items[header]=Sheet2!A1,1,0)'",
       "ws['A1'].font = openpyxl.styles.Font(bold=True)",
       "ws.freeze_panes = 'A2'",
       "ws.auto_filter.ref = 'A1:B2'",
       "book.save(output('xlsx'))",
-      "docx.Document().save(output('docx'))",
+      "from docx.oxml import OxmlElement",
+      "doc = docx.Document()",
+      "field = OxmlElement('w:fldSimple')",
+      "field.set(docx.oxml.ns.qn('w:instr'), 'MERGEFIELD Link')",
+      "doc.add_paragraph()._p.append(field)",
+      "doc.save(output('docx'))",
       "pptx.Presentation().save(output('pptx'))"
     ].join("\n")
     const result = await runFileProgram(runtime, { inputs: [], outputs, source }, signal)

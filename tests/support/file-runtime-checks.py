@@ -57,9 +57,15 @@ class OutputSafety(unittest.TestCase):
     def test_only_dangerous_fields(self):
         scan = checks["check_office_xml"]
         scan(b'<fldSimple instr="PAGE"/>')
+        scan(br'<fldSimple instr="MERGEFIELD Link \* MERGEFORMAT"/>')
+        scan(br'<fldSimple instr="REF Link \h"/>')
+        scan(b'<f>IF(Items[[#This Row],[Name]]=Sheet2!A1,1,0)</f>')
+        scan(b'<f>Items[Name]&amp;Sheet2!A1</f>')
         scan(b'<f>TEXTJOIN("|",1,A2:B4)</f>')
         for xml in [b'<f>cmd|something!A1</f>', b'<f>WEBSER&#86;ICE(A1)</f>',
                     b'<definedName>[1]Sheet1!A1</definedName>',
+                    b"<f>'[rates.xlsx]Last-quarter data'!A1</f>",
+                    b'<fldSimple instr=" LINK Excel.Sheet"/>',
                     b'<p><instrText>DD</instrText><instrText>EAUTO cmd</instrText></p>',
                     b'<Relationship Type="hyperlink" TargetMode="External" Target="file:///a"/>',
                     b'<!DOCTYPE data><data/>']:
