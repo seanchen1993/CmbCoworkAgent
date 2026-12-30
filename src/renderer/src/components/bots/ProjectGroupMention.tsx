@@ -49,7 +49,7 @@ export function useProjectGroupMention(client: BotClient, group: BotImConversati
     })
     if (useBotGroupDrafts.getState().drafts[key]?.storageError) return
     if (move && text) context.getThreadActions(threadId).setDraftInput("")
-    if (text === undefined || (!move && text)) toast.info("已保留原项目草稿，本条只发送群输入框中的内容。")
+    if (text === undefined || (!move && text)) toast.info("已保留原项目草稿，本次只发送当前输入框中的内容。")
   }
 
   function cancel() {

@@ -1481,7 +1481,7 @@ export function createLocalBotRunPort(
             ? createBotCollaborationTools(task.id, getHost, signal, false,
                 isBotMainUserTurn(task) && !task.mockSource && !task.spaceId && !scope?.groupScopeId) : []
           const knowledgeTools = projectIds.length
-            ? [createBotProjectKnowledgeTool(projectIds, false, checkKnowledgeGrant)]
+            ? [createBotProjectKnowledgeTool(projectIds, false, checkKnowledgeGrant, signal)]
             : []
           const mentionSource = mentionScope(task)
           const memberSearch = botInteractionRoutes.members?.supported() === true
@@ -1499,7 +1499,9 @@ export function createLocalBotRunPort(
                 ...createBotScheduleTools(bot, task, getHost, signal)
               ]
             : undefined
-          const memoryEditVersion = simulated ? 0 : memory.editVersion(bot.id)
+          const memoryEditVersion = simulated
+            ? 0
+            : memory.editVersion(bot.id, memoryContext.groupId)
           const groupId = botTaskGroupId(task)
           if (groupId)
             stopQuestionCapture = subscribePendingUserInput((request) => {

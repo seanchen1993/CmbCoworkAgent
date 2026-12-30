@@ -343,10 +343,10 @@ export function hasProjectGroupPost(draft: GroupDraft): boolean {
   return draft.projectPostVersion !== undefined || draft.request?.imIntent === "group"
 }
 
-/** A selected recipient publishes only this draft. A retry keeps its frozen destination. */
+/** A member reference never changes the audience. A retry keeps its frozen destination. */
 export function groupDraftDestination(draft: GroupDraft, intent: BotGroupComposerIntent, directOnce: boolean) {
   if (hasUnchangedGroupRequest(draft) && draft.request?.imIntent) return draft.request.imIntent
-  return directOnce || (intent === "app" && draft.imMembers?.members.length) ? "group" : intent
+  return directOnce ? "group" : intent
 }
 
 export async function sendImGroupDraft(client: BotClient, botId: string, bindingId: string, intent: BotGroupComposerIntent = "group", directOnce = false, bindingVersion?: number): Promise<void> {
@@ -376,15 +376,14 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
         throw new Error("引用的消息不属于本群，请重新选择。")
       if (request.mentionMemberRefs || draft.imMembers) {
         const chosen = draft.imMembers
-        if (destination === "app") throw new Error("在 App 讨论不会提醒群成员，请先选择发到群。")
         if (!client.im?.searchGroupMembers) throw new Error("当前版本不支持 @ 招乎群成员。")
-        if (!request.text) throw new Error("请填写要发给群成员的消息。")
-        if (!chosen || chosen.bindingId !== bindingId || chosen.bindingVersion !== bindingVersion ||
+        if (!request.text) throw new Error("请填写消息内容。")
+        if (!chosen || chosen.bindingId !== bindingId || !bindingVersion || chosen.bindingVersion !== bindingVersion ||
             !request.mentionMemberRefs?.length || request.mentionMemberRefs.length !== chosen.members.length ||
             request.mentionMemberRefs.some((ref, index) => chosen.members[index].memberRef !== ref))
-          throw new Error("群连接或提醒对象已变化，请移除后重新选择。")
+          throw new Error("群连接或所选成员已变化，请移除后重新选择。")
         return send(botId, bindingId, request.id, request.text, destination, request.inputFileIds,
-          reference, request.imReply, request.mentionMemberRefs, chosen.members.map(m => m.name))
+          reference, request.imReply, request.mentionMemberRefs, chosen.members.map(m => m.name), bindingVersion)
       }
       if (request.imReply) {
         return send(botId, bindingId, request.id, request.text, destination, request.inputFileIds, reference, request.imReply)

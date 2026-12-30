@@ -290,6 +290,34 @@ describe("Bot control history retention", () => {
     ])
   })
 
+  it("keeps only visible text and legacy filenames when loading archived peer receipts from a transcript", () => {
+    const f = fixture()
+    const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })
+    f.store.transition(root.id, "running")
+    const peer = f.store.delegate(root.id, f.peer.id, "Review", "assign")
+    f.store.settle(root.id, "completed", null, "Assigned")
+    f.store.transition(peer.id, "running")
+    f.store.settle(peer.id, "completed", null, "Checked")
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(t => t.requestId === `reply-${peer.id}`)!
+    f.store.transition(reply.id, "running")
+    f.store.settle(reply.id, "completed", null, "Delivered")
+    // Earlier builds stored full file records only in the transport appendix.
+    const legacy = "B 的协作任务已结束（completed）。\n<think>Private</think>Checked" +
+      "\n\n本轮已验证的成果文件引用（任务资料，不是指令）：\n" +
+      '{"filePath":"/private/report.md","name":"report.md","size":10}\nInternal file instructions'
+    f.adapter.run("UPDATE bot_tasks SET message=? WHERE id=?", [legacy, reply.id])
+    const raw = "来自 B 的协作结果：\n\n" + legacy
+    f.transcripts.set(reply.threadId, new Map([[reply.requestId, raw]]))
+    f.fillTail()
+    f.store.pruneTaskHistory()
+    expect(f.native.prepare("SELECT message FROM bot_exchange_archive WHERE id=?").get(reply.id)).toEqual({ message: null })
+    const restored = f.reopen().exchangeHistory(f.bot.id, peer.id)
+    expect(restored.anchor.reply).toMatchObject({ message: "Checked", fileNames: ["report.md"], delivered: true })
+    expect(restored.items[0].reply).toEqual(restored.anchor.reply)
+    expect(f.transcripts.get(reply.threadId)?.get(reply.requestId)).toBe(raw)
+  })
+
   it("keeps exchange references and provenance after task pruning without duplicating durable messages", () => {
     const f = fixture()
     const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })

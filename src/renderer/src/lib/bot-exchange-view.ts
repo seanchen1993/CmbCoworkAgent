@@ -13,20 +13,21 @@ export function pendingExchangeLabel({ id, content }: Pick<Message, "id" | "cont
 
 export function exchangeMessages(exchanges: BotExchange[]) {
   return exchanges
-    .flatMap((exchange) => [
+    .flatMap(({ taskId, sender, recipient, message, createdAt, reply }) => [
       {
-        id: `${exchange.taskId}:0`,
-        author: exchange.sender,
-        message: exchange.message,
-        at: exchange.createdAt
+        id: `${taskId}:0`,
+        author: sender,
+        message,
+        at: createdAt
       },
-      ...(exchange.reply
+      ...(reply
         ? [
             {
-              id: `${exchange.taskId}:1`,
-              author: exchange.recipient,
-              message: exchange.reply.message,
-              at: exchange.reply.createdAt
+              id: `${taskId}:1`,
+              author: recipient,
+              message: reply.message,
+              fileNames: reply.fileNames?.filter(name => !reply.message.includes(name)),
+              at: reply.createdAt
             }
           ]
         : [])

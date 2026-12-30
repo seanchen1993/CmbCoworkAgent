@@ -1,6 +1,11 @@
 import type { DocumentTools } from "../shared/model-catalog"
 import type { DecisionModelApi } from "../shared/decision-model"
 import type {
+  StreamHealthCursor,
+  StreamHealthMetric,
+  StreamHealthPage
+} from "../shared/stream-health-metrics"
+import type {
   DesignRequirementPageRequest,
   DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest,
@@ -4955,6 +4960,19 @@ const api = {
       opts?: DashboardOrgScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:advancedFeatures", range, granularity, opts),
+    streamHealthPage: (
+      metric: StreamHealthMetric,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope,
+      cursor?: StreamHealthCursor
+    ): Promise<{ success: boolean; data?: StreamHealthPage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:streamHealthPage", metric, range, scope, cursor),
+    streamHealthTrace: (
+      traceId: string,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
+    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
+      ipcRenderer.invoke("dashboard:streamHealthTrace", traceId, range, scope),
     skillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

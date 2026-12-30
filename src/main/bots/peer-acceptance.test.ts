@@ -203,6 +203,14 @@ it.each(modes)("accepts only the exact, delivered submission of a private handof
           return { state: "completed", result: "Data checked", ...(withFile ? { files: [file] } : {}) }
         }
         reportId = task.id
+        if (withFile) {
+          const exchange = store.exchangeHistory(caller.id, workerId)
+          expect(exchange.anchor.reply).toMatchObject({ message: "Data checked", fileNames: [file.name] })
+          expect(store.getTask(reportId).origin).toMatchObject({
+            replyFiles: [file], replyOutputBindings: { [file.name]: file.filePath }
+          })
+          expect(task.message).toContain(file.attachmentPath)
+        }
         candidate = host.peerCompletionCandidate(reportId)
         if (mode !== "no decision") {
           const complete = createBotWorkTools(task, () => host, signal).find(t => t.name === "bot_work_complete")!

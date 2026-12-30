@@ -86,6 +86,7 @@ const trackEventErrorLogger = new RateLimitedErrorLogger()
 // ─────────────────────────────────────────────────────────
 
 export type EventCategory =
+  | "agent"
   | "bot"
   | "skill"
   | "git"

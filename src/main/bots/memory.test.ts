@@ -440,3 +440,47 @@ describe("Bot private memory", () => {
     await expect(memory.search("bot-a", "sensitive")).rejects.toThrow("格式")
   })
 })
+
+it("a manual edit in one group leaves a private summary valid", () => {
+  const { memory } = setup()
+  const version = memory.editVersion("bot-a")
+  memory.writeInContext("bot-a", { name: "Test", content: "team" }, { groupId: "g" })
+  memory.applySummary("bot-a", version, [
+    {
+      action: "create",
+      type: "user",
+      filename: "user_a.md",
+      name: "name",
+      description: "test",
+      content: "personal"
+    }
+  ])
+  expect(memory.list("bot-a", {}).map((entry) => entry.content.trim())).toEqual(["personal"])
+})
+
+it("moving a memory invalidates summaries in both affected groups only", () => {
+  const { memory } = setup()
+  const initial = memory.write("a", {
+    name: "name",
+    content: "fact",
+    scope: { kind: "group", groupId: "g1" }
+  })
+  const epoch = (group: string) => memory.editVersion("a", group)
+  const before = [epoch("g1"), epoch("g2"), epoch("g3")]
+  const saved = memory.write("a", {
+    ...initial,
+    expectedVersion: initial.version,
+    scope: { kind: "group", groupId: "g2" }
+  })
+  expect(epoch("g1")).toBeGreaterThan(before[0])
+  expect(epoch("g2")).toBeGreaterThan(before[1])
+  expect(epoch("g3")).toBe(before[2])
+  const second = epoch("g2")
+  memory.remove("a", saved.id, saved.version)
+  expect(epoch("g2")).toBeGreaterThan(second)
+  expect(epoch("g3")).toBe(before[2])
+  const shared = memory.write("a", { name: "name", content: "shared", scope: { kind: "shared" } })
+  expect(epoch("g3")).toBeGreaterThan(before[2])
+  expect(memory.editVersion("a")).toEqual(epoch("g3"))
+  memory.remove("a", shared.id, shared.version)
+})

@@ -2,6 +2,11 @@ import type { DocumentTools } from "../shared/model-catalog"
 import type { BotTraceAttribution } from "../shared/bots/telemetry"
 import type { DecisionModelApi } from "../shared/decision-model"
 import type {
+  StreamHealthCursor,
+  StreamHealthMetric,
+  StreamHealthPage
+} from "../shared/stream-health-metrics"
+import type {
   DesignRequirementPageRequest,
   DesignRequirementPageResult,
   DesignRequirementBaselineRecoveryRequest,
@@ -3568,6 +3573,17 @@ interface CustomAPI {
       granularity: "day" | "week" | "month" | "custom",
       opts?: DashboardOrgScope
     ) => Promise<{ success: boolean; data?: unknown; error?: string }>
+    streamHealthPage: (
+      metric: StreamHealthMetric,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope,
+      cursor?: StreamHealthCursor
+    ) => Promise<{ success: boolean; data?: StreamHealthPage; error?: string }>
+    streamHealthTrace: (
+      traceId: string,
+      range: { from: string; to: string },
+      scope?: DashboardOrgScope
+    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
     skillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

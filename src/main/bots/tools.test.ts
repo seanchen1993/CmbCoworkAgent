@@ -12,6 +12,7 @@ import {
   symlink,
   rm
 } from "node:fs/promises"
+import { withFileOperation } from "../agent/file-operation-lock"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { projectBotExecution } from "../../renderer/src/lib/bot-execution-visibility"
@@ -1938,3 +1939,44 @@ describe("Bot schedule tool contract", () => {
     expect(await nested.schedule.invoke({ action: "list" })).toBe("[]")
   })
 })
+
+it.each(["deliver", "return"])(
+  "waits for the other group member's source write before %s",
+  async (mode) => {
+    const workspace = await realpath(await mkdtemp(join(tmpdir(), "group-version-")))
+    const file = join(workspace, "report.md")
+    const { signal } = new AbortController()
+    const capture = vi.fn()
+    const [tool] =
+      mode === "return"
+        ? createBotReturnFileTools(workspace, signal, capture)
+        : createBotDeliveryTools(workspace, signal, capture, undefined, true)
+    const entered = Promise.withResolvers<void>(),
+      release = Promise.withResolvers<void>()
+    const writer = withFileOperation(workspace, file, "write", async () => {
+      await writeFile(file, "partial")
+      entered.resolve()
+      await release.promise
+      await writeFile(file, "final complete version")
+    })
+    await entered.promise
+    const pending = tool.invoke({
+      files: ["report.md"],
+      ...(mode === "deliver" ? { content: "" } : {})
+    })
+    try {
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 60))])
+      expect(capture).not.toHaveBeenCalled()
+      release.resolve()
+      await Promise.all([writer, pending])
+      expect(capture).toHaveBeenCalledOnce()
+      const result = capture.mock.calls[0][0][0]
+      expect(await readFile(result.attachmentPath, "utf8")).toBe("final complete version")
+      expect(result.size).toBe("final complete version".length)
+    } finally {
+      release.resolve()
+      await Promise.allSettled([writer, pending])
+      await rm(workspace, { recursive: true, force: true })
+    }
+  }
+)

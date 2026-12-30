@@ -984,7 +984,7 @@ describe("Zhaohu member mentions", () => {
     useBotGroupDrafts.getState().edit(draftKey, { text: "请检查", imMembers: selected })
     await sendImGroupDraft(client, "bot", "room", "sync", false, 3)
     expect(JSON.parse(values.get("cmb-bot-group-draft-v1:" + draftKey)!)).toMatchObject({ version: 2 })
-    expect(send).toHaveBeenCalledWith("bot", "room", expect.any(String), "请检查", "sync", undefined, undefined, undefined, references, ["李明", "李明"])
+    expect(send).toHaveBeenCalledWith("bot", "room", expect.any(String), "请检查", "sync", undefined, undefined, undefined, references, ["李明", "李明"], 3)
     useBotGroupDrafts.setState({ drafts: {} })
     useBotGroupDrafts.getState().restore(draftKey)
     expect(useBotGroupDrafts.getState().drafts[draftKey].imMembers).toEqual(selected)
@@ -1012,15 +1012,18 @@ describe("Zhaohu member mentions", () => {
     expect(send).toHaveBeenCalledWith("bot", "room", expect.any(String), "核对", "sync")
   })
 
-  it("keeps an explicit one-message publication on retry but never publishes subsequent drafts", async () => {
+  it.each([false, true])("freezes the chosen audience independently of selected members on retry (publish=%s)", async publish => {
     const send = vi.fn().mockRejectedValueOnce(new Error("重试")).mockResolvedValue(undefined)
     const client = clientWith(send)
     const target = imDraftKey(client.hostId, "room", "app")
     useBotGroupDrafts.getState().edit(target, { text: "通知", imMembers: selected })
-    await sendImGroupDraft(client, "bot", "room", "app", false, 3)
-    await sendImGroupDraft(client, "bot", "room", "app", false, 3)
+    await sendImGroupDraft(client, "bot", "room", "app", publish, 3)
+    useBotGroupDrafts.setState({ drafts: {} })
+    useBotGroupDrafts.getState().restore(target)
+    await sendImGroupDraft(client, "bot", "room", "app", !publish, 3)
     expect(send.mock.calls[1]).toEqual(send.mock.calls[0])
-    expect(send.mock.calls[1]).toMatchObject(["bot", "room", expect.any(String), "通知", "group", undefined, undefined, undefined, references, ["李明", "李明"]])
+    expect(send.mock.calls[1]).toEqual(["bot", "room", expect.any(String), "通知", publish ? "group" : "app",
+      undefined, undefined, undefined, references, ["李明", "李明"], 3])
     useBotGroupDrafts.getState().edit(target, { text: "新消息" })
     await sendImGroupDraft(client, "bot", "room", "app", false, 3)
     expect(send.mock.calls[2]).toEqual(["bot", "room", expect.any(String), "新消息", "app"])
