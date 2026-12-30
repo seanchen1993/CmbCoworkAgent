@@ -4188,6 +4188,10 @@ export class LocalBotHost {
     return this.store.peerHandoff(task.id)
   }
 
+  hasPendingPeerDelivery(task: BotTask): boolean {
+    return this.store.hasPendingPeerDelivery(task)
+  }
+
   recordPeerDelivery(taskId: string, files: BotDeliveredFile[], outputBindings?: Record<string, string>, forwardedOutputs?: Record<string, string>): void {
     this.requireRunning()
     const run = this.active.get(taskId)

@@ -772,15 +772,11 @@ export function createLocalBotRunPort(
         task.workId ||
         (state !== "completed" && state !== "failed" && state !== "outcome_unknown")
       ) return
-      let privatePeerResult = false
-      if (
-        task.origin.kind === "bot" && !task.origin.expectsReply &&
-        !task.mockSource && !botTaskGroupId(task)
-      ) {
-        // Nested integrations still owe their caller a private result. Reuse
-        // that owner instead of treating every peer receipt as a user reply.
-        privatePeerResult = !getHost().peerHandoff(task).owned
-      }
+      // Nested handoffs return to their caller. In an App group only a
+      // confirmed public contribution can represent delivery to the user.
+      const peerResult = task.origin.kind === "bot" && !task.origin.expectsReply &&
+        !task.origin.feedbackForTaskId && !task.mockSource && (!botTaskGroupId(task) || publicContribution) &&
+        !getHost().peerHandoff(task).owned
       const privateNotification =
         task.origin.kind === "notification" && !botTaskGroupId(task) ? task.origin : undefined
       const privateCommand =
@@ -789,13 +785,13 @@ export function createLocalBotRunPort(
       const privateReaction = privateNotification?.notificationKind === "reaction"
       if (
         !["user", "group", "schedule", "work_result"].includes(task.origin.kind) &&
-        !privatePeerResult &&
+        !peerResult &&
         !privateCommand &&
         !privateWorkflow &&
         !privateReaction
       )
         return
-      if (privatePeerResult && state === "completed" && !files?.length) {
+      if (peerResult && state === "completed" && !publicContribution && !files?.length) {
         const body = splitBotInlineReasoning(result ?? "").body.trim()
         if (!body || isBotGroupPass(body) || isBotRoutineSilent(body)) return
       }
@@ -816,15 +812,23 @@ export function createLocalBotRunPort(
         isBotRoutineSilent(result)
       )
         return
-      const bot = getHost().getBot(task.botId)
+      // Only defer successful completion banners. Handoff routing, task results,
+      // requests for input and failures keep their own delivery paths.
+      const host = getHost()
+      const needsAttention = state !== "completed" || (privateCommand && privateCommand.commandSucceeded !== true)
+      if (!needsAttention && task.origin.kind !== "work_result") {
+        if (privateWorkflow && privateNotification.rootTaskId && host.peerHandoff(task).owned) return
+        if (host.hasPendingPeerDelivery(task)) return
+      }
+      const bot = host.getBot(task.botId)
       const label =
         task.origin.kind === "work_result"
           ? botWorkResultLabel(task.origin.executionState)
-          : state !== "completed" || (privateCommand && privateCommand.commandSucceeded !== true)
+          : needsAttention
             ? "需要你查看"
             : privateWorkflow
               ? "后台任务有新结果"
-              : privateReaction || privatePeerResult
+              : privateReaction || peerResult
                 ? "有新回复"
                 : "工作已完成"
       notifyIfBackground(`${bot.name} · ${label}`, "返回 Bots 工作区查看结果。")

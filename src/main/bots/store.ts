@@ -275,6 +275,9 @@ function queuedTaskOrder(prefix = ""): string {
 // Keep the original goal fence in the existing column's low bit (including old 0/1 rows).
 const OMIT_ORIGINAL_WORK_GOAL = 1
 const WORK_TITLE_EXPLICITLY_RENAMED = 2
+function delegationRequestPrefix(sourceId: string, routine = false): string {
+  return `${routine ? "delegate-routine" : "delegate"}-${sourceId}-`
+}
 const LAST_WORK_EXECUTION = `FROM bot_tasks t INDEXED BY bot_tasks_work_outcome
   WHERE t.work_id=w.id AND t.injected_into IS NULL ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
 const VISIBLE_BOARD_WORK = `w.detached=0 AND NOT EXISTS (
@@ -10894,7 +10897,8 @@ export class BotStore {
       // A retried tool call may choose a fresh requestKey. One original instruction
       // to one recipient still authorizes just one routine, even across a restart.
       const identity = routineRequest ? targetBotId : key
-      const requestId = `${routineRequest ? "delegate-routine" : "delegate"}-${source.id}-${createHash("sha256").update(identity).digest("hex").slice(0, 24)}`
+      const requestId = delegationRequestPrefix(source.id, !!routineRequest) +
+        createHash("sha256").update(identity).digest("hex").slice(0, 24)
       let rootTaskId = (source.origin.kind === "bot" || source.origin.kind === "notification")
         ? source.origin.rootTaskId ?? source.id : source.id
       const prior = this.rows("SELECT id FROM bot_tasks WHERE request_id=?", [requestId])[0]
@@ -10987,6 +10991,31 @@ export class BotStore {
     // and work dispatched by earlier result turns. Reuse the cancellation ancestry.
     const members = [owner, ...this.taskDescendants(owner.id)]
       .filter(member => !(member.origin.kind === "bot" && member.origin.feedbackForTaskId))
+    return this.hasPendingHandoffMember(task, members)
+  }
+
+  /** Desktop completion belongs to the whole request. Unlike a private handoff,
+   * this includes parallel assignments and rework issued by earlier return turns. */
+  hasPendingPeerDelivery(task: BotTask): boolean {
+    const { origin } = task
+    // A correction keeps the original assignment's root. Look up its sending
+    // turn by the indexed request prefix, then verify the actual feedback link.
+    if (origin.kind === "user" && this.rows(`SELECT 1 FROM bot_tasks
+      WHERE request_id GLOB ? AND json_extract(origin_json,'$.sourceTaskId')=?
+        AND json_extract(origin_json,'$.feedbackForTaskId') IS NOT NULL
+        AND state IN ('queued','running','waiting_user','completed') LIMIT 1`,
+      [delegationRequestPrefix(task.id) + "*", task.id]).length) return true
+    const root = origin.kind === "bot" || origin.kind === "notification" ? origin.rootTaskId ?? task.id : task.id
+    const members = this.rows(`
+      SELECT id,state,json_extract(origin_json,'$.kind') AS kind FROM bot_tasks INDEXED BY bot_tasks_family
+      WHERE COALESCE(json_extract(origin_json,'$.rootTaskId'),id)=?
+        AND json_extract(origin_json,'$.feedbackForTaskId') IS NULL
+        AND (json_extract(origin_json,'$.kind')='bot' OR json_extract(origin_json,'$.notificationKind')='workflow')`,
+      [root]) as { id: string; state: BotTaskState; kind: string }[]
+    return members.some(member => member.kind === "bot") && this.hasPendingHandoffMember(task, members)
+  }
+
+  private hasPendingHandoffMember(task: BotTask, members: Pick<BotTask, "id" | "state">[]): boolean {
     if (members.some(member => member.id !== task.id &&
         ["queued", "running", "waiting_user"].includes(member.state))) return true
     const family = members.map(member => member.id)
