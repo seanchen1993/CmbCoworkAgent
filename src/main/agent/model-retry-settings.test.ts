@@ -146,6 +146,26 @@ describe("managed session model retries", () => {
     expect(send).toHaveBeenCalledOnce()
   })
 
+  it("blocks historical images on revocation before the first generation run", async () => {
+    vi.useRealTimers()
+    const send = vi.fn()
+    vi.stubGlobal("fetch", send)
+    const check = vi.fn(() => { throw new FileAccessError("account") })
+    const model = getModelInstance(
+      { id: "test", model: "test", apiKey: "fixture", baseUrl: "https://fixture.test/v1", inputModalities: ["text", "image"] },
+      undefined, 2, "agent", "isolated", check,
+      { previouslyConfirmed: true, generation: { threadId: "ordinary", turn: { runs: 0 } } }
+    )
+    const result = await model.invoke([
+      { role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }] },
+      { role: "assistant", content: "ok" },
+      { role: "user", content: "continue" }
+    ]).catch((error: unknown) => error)
+    expect(extractErrorDetail(result)).toMatchObject({ status: 403, statusLabel: "文件任务授权已失效" })
+    expect(check).toHaveBeenCalledOnce()
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it("does not suggest changing API keys for local file revocations", () => {
     const reason = new FileAccessError("account").message
     for (const error of [new Error("403 " + reason), { status: 403, error: { message: reason } }]) {

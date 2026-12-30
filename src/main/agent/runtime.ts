@@ -6224,11 +6224,9 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     : validateMediaScope
   // The model ref alone survives edits to the endpoint and credentials.
   const validateImageAccess = options.attachmentDelivery || inline || fileProgram ? (headers: Headers) => {
-    // Offering a tool in text chat does not itself grant access to a file.
-    if (fileProgram?.hasInputs || fileProgram?.runs) {
-      fileProgram.check()
-      validateProgramModel(headers)
-    }
+    // The ordinary fetch path can still replay images from a previous turn.
+    fileProgram?.check()
+    validateProgramModel(headers)
     validateMedia?.()
     inline?.check(headers)
     if (!options.attachmentDelivery) return
