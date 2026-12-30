@@ -194,6 +194,7 @@ ${xlsx ? `from openpyxl import Workbook
 from openpyxl.styles import PatternFill, Border, Side
 book=Workbook()
 sheet=book.active
+sheet.title="Run (2) | O'Brien"
 sheet.append(['code','amount','total'])
 for row in data.itertuples(index=False, name=None): sheet.append(row)
 sheet['C2']='=SUM(B2:B%d)' % sheet.max_row
@@ -339,6 +340,7 @@ book.save(f.output('total'))` : "f.output('total').write_text(json.dumps({'sum':
         if (xlsx) {
           const { default: XLSX } = await import("xlsx")
           const book = XLSX.read(await readFile(dest), { cellStyles: true, bookFiles: true })
+          assert.equal(book.SheetNames[0], "Run (2) | O'Brien")
           const sheet = book.Sheets[book.SheetNames[0]]
           assert.equal(sheet["!autofilter"].ref, "A1:C" + (rows + 1))
           assert.equal(sheet.C2.f, "SUM(B2:B" + (rows + 1) + ")")

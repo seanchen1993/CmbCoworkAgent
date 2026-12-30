@@ -88,13 +88,20 @@ def check_office_xml(data):
     def local(name):
         return name.rsplit("}", 1)[-1].lower()
 
+    def formula_operand(match):
+        # A workbook qualifier is external, whether quoted or not. Excel sheet
+        # names cannot contain brackets. A table column alone has no trailing !.
+        token = match[0]
+        if token.endswith("!") and "[" in token:
+            raise UnsafeOutput(81)
+        return " "
+
     def check_formula(value):
-        # Local formulas, structured references, charts and defined names
-        # (including the hidden auto-filter range) do not need recalculation.
-        code = re.sub(r'"(?:[^"]|"")*"', '""', value)
-        # A table column may be compared with a local sheet. An external
-        # workbook qualifier and its sheet must be part of the same operand.
-        if re.search(r"(?i)\||\[[^\]]+\][\w.]*!|'(?:[^']|'')*\[[^\]]+\](?:[^']|'')*'!|"
+        # Scan strings, quoted sheet qualifiers and table columns together:
+        # punctuation inside one name is not a function call or DDE operator.
+        code = re.sub(r'''"(?:[^"]|"")*"|'(?:[^']|'')*'!|\[[^\[\]]+\](?:[\w.]*!)?''',
+                      formula_operand, value)
+        if re.search(r"(?i)\||"
                      r"(?<![a-z0-9_])(?:WEBSERVICE|RTD|CALL|"
                      r"REGISTER(?:\.ID)?|EXEC|EVALUATE|RUN|DDE|HYPERLINK|IMAGE|SQL\.REQUEST|"
                      r"FORMULA(?:\.FILL)?|SET\.NAME|FOPEN|FWRITE|SEND\.KEYS|ON\.TIME)\s*\(", code):

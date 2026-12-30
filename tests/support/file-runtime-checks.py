@@ -54,6 +54,26 @@ class OutputSafety(unittest.TestCase):
         with self.assertRaises(checks["UnsafeOutput"]):
             checks["check_office"](buf, "xlsx")
 
+    def test_local_names_with_formula_punctuation(self):
+        for title in ("Run (2)", "Image (2)", "East | West", "O'Brien | Report"):
+            with self.subTest(title=title):
+                book = Workbook()
+                sheet = book.active
+                sheet.title = title
+                sheet.append(["label", "value"])
+                sheet.append(["sample", 1])
+                sheet.auto_filter.ref = sheet.dimensions
+                buf = BytesIO()
+                book.save(buf)
+                checks["check_office"](buf, "xlsx")
+        scan = checks["check_office_xml"]
+        scan("<f>SUM(Items[Run (2)],Items[Sales | 2026],'O''Brien | Report'!A1)</f>")
+        for formula in ("RUN('Run (2)'!A1)", "IMAGE(Items[Image (2)])",
+                        "cmd|'topic'!A1", "'[1]O''Brien | Report'!A1",
+                        """SUM('A"B'!A1,WEBSERVICE(A1),'A"B'!A1)"""):
+            with self.subTest(formula=formula), self.assertRaises(checks["UnsafeOutput"]):
+                scan(f"<f>{formula}</f>")
+
     def test_only_dangerous_fields(self):
         scan = checks["check_office_xml"]
         scan(b'<fldSimple instr="PAGE"/>')
