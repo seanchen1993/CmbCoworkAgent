@@ -196,10 +196,10 @@ it("preflights aggregate bytes before loading any original for every file family
     "archive.zip",
     "README"
   ]) {
-    const files = docs.files.map((f) => ({ ...f, name, size: 256 * 1024 ** 2 }))
+    const files = docs.files.map((f) => ({ ...f, name, size: 512 * 1024 ** 2 }))
     expect(() => planMaterials(turn, { ...docs, files }, scope, [1, 2])).not.toThrow()
     files[1].size++
-    expect(() => planMaterials(turn, { ...docs, files }, scope, [1, 2])).toThrow(/512 MiB/)
+    expect(() => planMaterials(turn, { ...docs, files }, scope, [1, 2])).toThrow(/1024 MiB/)
   }
   expect(original).not.toHaveBeenCalled()
 })

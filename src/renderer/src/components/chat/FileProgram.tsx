@@ -1,4 +1,4 @@
-import { FILE_PROGRAM_INPUT_MIB } from "../../../../shared/file-program-limits"
+import { FILE_PROGRAM_INPUT_MIB, FILE_OUTPUT_MIB, FILE_OUTPUT_TOTAL_MIB } from "../../../../shared/file-program-limits"
 import { useEffect, useRef, useState } from "react"
 import { FileCode2 } from "lucide-react"
 
@@ -64,7 +64,8 @@ export function FileProgram({ model }: { model: string }) {
         <h2 className="text-base font-semibold">文件编程</h2>
         <p className="my-3 whitespace-normal text-muted-foreground">
           独立任务，仅使用下方说明和重新选择的整份文件。不会继承聊天记录或附件。每批最多 32
-          个文件，合计不超过 {FILE_PROGRAM_INPUT_MIB} MiB。关闭后清空结果。
+          个文件，合计不超过 {FILE_PROGRAM_INPUT_MIB} MiB。本地输出每份最多 {FILE_OUTPUT_MIB} MiB，
+          累计最多 {FILE_OUTPUT_TOTAL_MIB} MiB。关闭后清空结果。
         </p>
         <textarea
           aria-label="文件任务说明"

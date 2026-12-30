@@ -1,6 +1,6 @@
-import { programSchema as schema, programDescription, previewOutputs } from "./direct"
+import { programSchema as schema, programDescription, previewOutputs, type DirectRun } from "./direct"
 import { runtimeCache, TurnSnapshots } from "./trust"
-import { checkFileInputBytes, FileInputLimitError } from "../../shared/file-program-limits"
+import { checkFileInputBytes, FileInputLimitError, FILE_PREVIEW_MIB } from "../../shared/file-program-limits"
 import { randomUUID } from "node:crypto"
 import { inputFormat, materialFormat } from "./files"
 import type { BrowserWindow } from "electron"
@@ -22,7 +22,7 @@ export type FileTurn = {
   hasInputs: boolean
   check: () => void
   snapshots?: TurnSnapshots
-  budget?: { count: number; bytes: number }
+  budget?: DirectRun["budget"]
   runs?: number
   unavailable?: boolean
 }
@@ -247,7 +247,7 @@ export function fileProgramMiddleware(binding: Binding) {
       description:
         programDescription +
         (binding.preview
-          ? '可看图的原件支持临时预览，例如 outputs=[{key:"page",format:"png"}]。'
+          ? '可看图的原件支持临时预览，每张 ≤' + FILE_PREVIEW_MIB + ' MiB，例如 outputs=[{key:"page",format:"png"}]。'
           : "本轮不能回传临时图片。") +
         (binding.moduleGuide ?? "")
     }

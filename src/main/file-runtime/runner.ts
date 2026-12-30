@@ -1,4 +1,4 @@
-import { FILE_PROGRAM_INPUT_BYTES, FILE_PROGRAM_INPUT_MIB } from "../../shared/file-program-limits"
+import { FILE_PROGRAM_INPUT_BYTES, FILE_PROGRAM_INPUT_MIB, FILE_OUTPUT_MIB, FILE_REPORT_BYTES } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
 import { linuxStartupFailure, runtimeFailure, RuntimeFailure } from "./failure"
 import { runWindowsProgram } from "./windows"
@@ -41,7 +41,7 @@ export type Runtime = {
   readSid?: string
 }
 export type Program = {
-  printLimit?: 49152
+  printLimit?: typeof FILE_REPORT_BYTES
   source: string
   inputs: { as: string; bytes: Uint8Array; format: string }[]
   outputs: { key: string; format: string }[]
@@ -54,18 +54,19 @@ export class ProgramFailure extends Error {}
 
 // Check jobs only inspect outputs. Keep their tighter budget; windows.cs enforces
 // the same deadlines inside the job supervisor, independently of Electron.
-export const sandboxMs = (check: boolean) => check ? 20_000 : 90_000
+export const sandboxMs = (check: boolean) => check ? 60_000 : 300_000
 
 // Only fixed facts from the launcher protocol can reach the model.
 export function sandboxFailure(code: number | null, check: boolean, signal?: NodeJS.Signals | null) {
   const stage = check ? "产物复核" : "脚本执行"
-  const cpu = check ? 15 : 60
+  const cpu = check ? 45 : 240
   const limit = (reason: string) => new ProgramFailure("limit_exceeded · " + stage + reason)
   if (code === 75) return limit("超过 " + sandboxMs(check) / 1000 + " 秒，请缩小单次处理范围")
-  if (code === 76) return limit("累计写入超过 96 MiB，请减少中间文件或输出")
+  if (code === 76) return limit("累计写入超过 384 MiB，请减少中间文件或输出")
   if (code === 72) return limit("内存不足，请分块读取或处理")
   if (code === 74) return limit("的报告超过 65536 字节，请精简 report() 返回值")
-  if (code === 77 || signal === "SIGXFSZ") return limit("写入单个文件超过 8 MiB，请缩小输出")
+  if (code === 77 || signal === "SIGXFSZ") return limit("写入单个文件超过 " + FILE_OUTPUT_MIB + " MiB，请缩小输出")
+  if (code === 79) return limit("的 Office 文件解压后超过 128 MiB，请拆分输出")
   if (code === 78) return limit("临时空间不足，请减少临时文件")
   if (signal === "SIGXCPU") return limit("超过 CPU 时间上限 " + cpu + " 秒，请减少计算量")
   if (code === 0xc0000044 || signal === "SIGKILL")
@@ -197,7 +198,7 @@ async function launch(
     runtime.root,
     "/base",
     "--size",
-    String(64 * mib),
+    String(128 * mib),
     "--tmpfs",
     "/tmp",
     "--chdir",
@@ -443,7 +444,7 @@ export async function runPreparedProgram(
     requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
     requireValid(stat.size <= max, name === "report"
       ? "limit_exceeded · 报告超过 " + max + " 字节，请精简 report() 返回值"
-      : "limit_exceeded · 单个输出超过 8 MiB，请缩小输出")
+      : "limit_exceeded · 单个输出超过 " + FILE_OUTPUT_MIB + " MiB，请缩小输出")
     return readFile(path)
   }
   try {
@@ -476,13 +477,13 @@ export async function runPreparedProgram(
   }
   const artifacts: { key: string; format: string; bytes: Buffer }[] = []
   for (const [i, file] of outputs.entries()) {
-    artifacts.push({ ...request.outputs[i], bytes: await collect(file, 8 * mib) })
+    artifacts.push({ ...request.outputs[i], bytes: await collect(file, FILE_OUTPUT_MIB * mib) })
   }
   if (outputs.length) {
     await writeFile(join(dir, "job"), JSON.stringify({ outputs: job.outputs }))
     await launch(runtime, dir, [], outputs, true, signal)
     for (const [i, file] of outputs.entries()) {
-      requireValid(artifacts[i].bytes.equals(await collect(file, 8 * mib)), "verification_failed")
+      requireValid(artifacts[i].bytes.equals(await collect(file, FILE_OUTPUT_MIB * mib)), "verification_failed")
     }
   }
   requireValid(!signal.aborted, "cancelled")

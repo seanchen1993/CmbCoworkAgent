@@ -83,7 +83,7 @@ async function withinBudget(pid: number, scratch?: string) {
       const stat = await lstat(join(scratch, entry.name))
       if (!stat.isFile() || stat.nlink !== 1) return false
       bytes += stat.size
-      if (bytes > 64 * 1024 ** 2) return false
+      if (bytes > 128 * 1024 ** 2) return false
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
     }
@@ -140,7 +140,7 @@ async function launch(
       pending = true
       try {
         if (!(await withinBudget(child.pid, check ? undefined : scratch)))
-          stop("limit_exceeded · 请检查内存用量和临时文件（内存 1 GiB，临时文件 256 个、64 MiB）")
+          stop("limit_exceeded · 请检查内存用量和临时文件（内存 1 GiB，临时文件 256 个、128 MiB）")
       } catch {
         if (child.exitCode === null && child.signalCode === null) stop("runtime_unavailable")
       } finally {

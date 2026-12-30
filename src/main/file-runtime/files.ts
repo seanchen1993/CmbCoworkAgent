@@ -70,7 +70,7 @@ export async function readSelection(paths: string[], check: () => void): Promise
       let offset = 0
       while (offset < bytes.length) {
         check()
-        const { bytesRead } = await fd.read(bytes, offset, bytes.length - offset, offset)
+        const { bytesRead } = await fd.read(bytes, offset, Math.min(bytes.length - offset, 4 * 1024 ** 2), offset)
         if (!bytesRead) throw Error("file_changed")
         offset += bytesRead
       }

@@ -147,7 +147,7 @@ class WindowsLauncher {
         // 1 GiB committed memory, kill on last handle close.
         var limits = BufferOf(144);
         bool check = mode == "check";
-        Marshal.WriteInt64(limits, (check ? 15L : 60L) * 10000000);
+        Marshal.WriteInt64(limits, (check ? 45L : 240L) * 10000000);
         Marshal.WriteInt32(limits, 16, 0x2000 | 0x100 | 8 | 2);
         Marshal.WriteInt32(limits, 40, 1);
         Marshal.WriteInt64(limits, 112, 1L << 30);
@@ -212,8 +212,8 @@ class WindowsLauncher {
             if (cancelled) return 70;
             // JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION.WriteTransferCount
             Require(QueryInformationJobObject(job,8,stats,96,IntPtr.Zero));
-            if (timer.ElapsedMilliseconds > (check ? 20000 : 90000)) return 75;
-            if (Marshal.ReadInt64(stats,80) > (96L << 20)) return 76;
+            if (timer.ElapsedMilliseconds > (check ? 60000 : 300000)) return 75;
+            if (Marshal.ReadInt64(stats,80) > (384L << 20)) return 76;
             if (status == 0) break;
         }
         int code;

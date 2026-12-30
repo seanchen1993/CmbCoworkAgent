@@ -55,20 +55,21 @@ it.each([
 
 describe("file program boundary", () => {
   it("allows longer jobs and preserves the independent output check budget", () => {
-    expect(sandboxMs(false)).toBe(90_000)
-    expect(sandboxMs(true)).toBe(20_000)
-    expect(sandboxFailure(75, false).message).toContain("脚本执行超过 90 秒")
-    expect(sandboxFailure(75, true).message).toContain("产物复核超过 20 秒")
-    expect(sandboxFailure(null, false, "SIGXCPU").message).toContain("CPU 时间上限 60 秒")
-    expect(sandboxFailure(0xc0000044, true).message).toContain("CPU 上限 15 秒")
-    expect(sandboxFailure(76, false).message).toContain("96 MiB")
-    expect(sandboxFailure(77, false).message).toContain("8 MiB")
+    expect(sandboxMs(false)).toBe(300_000)
+    expect(sandboxMs(true)).toBe(60_000)
+    expect(sandboxFailure(75, false).message).toContain("脚本执行超过 300 秒")
+    expect(sandboxFailure(75, true).message).toContain("产物复核超过 60 秒")
+    expect(sandboxFailure(null, false, "SIGXCPU").message).toContain("CPU 时间上限 240 秒")
+    expect(sandboxFailure(0xc0000044, true).message).toContain("CPU 上限 45 秒")
+    expect(sandboxFailure(76, false).message).toContain("384 MiB")
+    expect(sandboxFailure(77, false).message).toContain("64 MiB")
+    expect(sandboxFailure(79, true).message).toContain("128 MiB")
     expect(sandboxFailure(78, false).message).toContain("临时空间")
     expect(sandboxFailure(71, true).message).toBe("verification_failed")
     expect(sandboxFailure(71, false).message).toBe("missing_module")
     expect(bubblewrapFailure(137, false, null).message).toContain("被系统终止")
-    expect(bubblewrapFailure(152, false, null).message).toContain("CPU 时间上限 60 秒")
-    expect(bubblewrapFailure(153, false, null).message).toContain("8 MiB")
+    expect(bubblewrapFailure(152, false, null).message).toContain("CPU 时间上限 240 秒")
+    expect(bubblewrapFailure(153, false, null).message).toContain("64 MiB")
     expect(sandboxFailure(137, false).message).toBe("program_error")
   })
   it.each([
@@ -83,11 +84,11 @@ describe("file program boundary", () => {
     )
   })
   it("checks combined input bytes including repeated references before staging", async () => {
-    const bytes = Buffer.alloc(17 * 1024 ** 2)
+    const bytes = Buffer.alloc(34 * 1024 ** 2)
     const inputs = Array.from({ length: 31 }, (_, i) => ({ ...input, bytes, as: "in" + i }))
     expect(
       await runFileProgram(runtime, { ...request, inputs }, signal).catch(programErrorCode)
-    ).toContain("limit_exceeded · 输入合计超过 512 MiB")
+    ).toContain("limit_exceeded · 输入合计超过 1024 MiB")
   })
   it("rejects excess before staging", async () => {
     expect(
@@ -147,6 +148,20 @@ it("reclaims only marked dead jobs with private files and the same UID and PID n
   } finally {
     vi.restoreAllMocks()
     await fsp.rm(base, { recursive: true, force: true })
+  }
+})
+
+it("rejects a file over 64 MiB before reading it or starting output verification", async () => {
+  const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-output-limit-"))
+  try {
+    const launch = vi.fn(async () => {
+      await fsp.truncate(resolve(dir, "out0.csv"), 64 * 1024 ** 2 + 1)
+    })
+    await expect(runPreparedProgram(runtime, request, signal, dir, launch, (name) => resolve(dir, name)))
+      .rejects.toThrow("单个输出超过 64 MiB")
+    expect(launch).toHaveBeenCalledOnce()
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -216,10 +231,18 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
         "import time",
         "start, cpu = time.monotonic(), time.process_time()",
         "while time.process_time() - cpu < 16: sum(range(50000))",
-        "time.sleep(max(0, 21 - (time.monotonic() - start)))",
+        "time.sleep(max(0, 92 - (time.monotonic() - start)))",
         "print('finished')"
       ].join("\n"))
       expect(result.report).toBe("finished\n")
+      const large = await runFileProgram(runtime, {
+        ...request,
+        outputs: [{ key: "result", format: "txt" }],
+        source: "output('result').write_bytes(b'x' * (9 * 1024**2))\nreport('PRIVATE' * 10000)"
+      }, signal, leases)
+      expect(large.artifacts[0].bytes.length).toBe(9 * 1024 ** 2)
+      expect(large.report).toContain("未回传")
+      expect(large.report).not.toContain("PRIVATE")
     } finally {
       await leases.dispose()
     }
@@ -253,9 +276,9 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
         "assert all(stat.S_ISCHR(os.fstat(fd).st_mode) for fd in (1,2))",
         "os.write(2, b'bwrap: setting up uid map')",
         "block=b'x'*(8*1024*1024)",
-        "files=[tempfile.TemporaryFile(buffering=0) for i in range(9)]",
-        "for f in files[:8]: assert f.write(block)==len(block)",
-        "try: files[8].write(b'x')",
+        "files=[tempfile.TemporaryFile(buffering=0) for i in range(17)]",
+        "for f in files[:16]: assert f.write(block)==len(block)",
+        "try: files[16].write(b'x')",
         "except OSError as e: assert e.errno==errno.ENOSPC",
         "else: raise AssertionError()",
         "print('capped')"

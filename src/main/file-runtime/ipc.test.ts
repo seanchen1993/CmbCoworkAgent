@@ -437,12 +437,12 @@ it("rejects oversized selections before probing Python or calling a model", asyn
   try {
     const file = join(root, "sensitive.pptx")
     await writeFile(file, "")
-    await truncate(file, 512 * 1024 ** 2 + 1)
+    await truncate(file, 1024 ** 3 + 1)
     const h = setup()
     f.yolo = true
     f.pick.mockResolvedValue({ canceled: false, filePaths: [file] })
     const result = await h.invoke()
-    expect(result).toContain("512 MiB")
+    expect(result).toContain("1024 MiB")
     expect(result).not.toMatch(/sensitive|权限|审批/)
     expect(f.discover).not.toHaveBeenCalled()
     expect(f.send).not.toHaveBeenCalled()
@@ -464,7 +464,7 @@ it("distinguishes preparation errors without leaking paths", async () => {
 
 it("rejects excess outputs without blocking a smaller retry", async () => {
   setup()
-  const budget = { count: 24, bytes: 64 * 1024 ** 2 }
+  const budget = { count: 24, bytes: 256 * 1024 ** 2 }
   const deliver = vi.fn()
   const report = vi.fn()
   const attempt = () =>
@@ -502,13 +502,13 @@ it("rejects excess outputs without blocking a smaller retry", async () => {
   deliver.mockResolvedValueOnce(false)
   expect(await attempt()).toContain("已保存 0 份")
   expect(report).toHaveBeenCalledWith("42")
-  expect(budget).toEqual({ count: 24, bytes: 64 * 1024 ** 2 })
+  expect(budget).toEqual({ count: 24, bytes: 256 * 1024 ** 2 })
 })
 
 it.each([
   ["runtime_unavailable", "停止重试"],
   ["limit_exceeded", "分批处理"],
-  ["limit_exceeded · 脚本执行超过 90 秒", "脚本执行超过 90 秒"],
+  ["limit_exceeded · 脚本执行超过 300 秒", "脚本执行超过 300 秒"],
   ["verification_failed", "未通过复核"],
   ["program_error", "修正后"]
 ])("gives appropriate recovery guidance for %s", async (code, hint) => {
@@ -601,6 +601,32 @@ it("keeps previews out of save dialogs and rejects previews without a visual gra
   expect(deliver).toHaveBeenCalledOnce()
   expect(deliver.mock.calls[0][0]).toBe("final")
   expect(preview).toHaveBeenLastCalledWith(["data:image/png;base64,cGl4ZWxz"])
+})
+
+it("delivers large verified exports without projecting large reports or previews", async () => {
+  setup()
+  const preview = vi.fn(), report = vi.fn(), deliver = vi.fn().mockResolvedValue(true)
+  const bytes = Buffer.alloc(8 * 1024 ** 2 + 1)
+  const page = { key: "preview", format: "png" as const }
+  const saved = { key: "image", format: "png" as const, save: true }
+  const budget = { count: 0, bytes: 0, previewBytes: 0 }
+  const invoke = () => runDirect("root", {
+    program: { positions: [1], title: "images", source: "pass", outputs: [page, saved] },
+    snapshots: new TurnSnapshots(), progress: vi.fn(), report, preview, budget
+  }, [], new AbortController().signal, vi.fn(), deliver)
+  for (const tooLarge of [true, false]) {
+    if (!tooLarge) budget.previewBytes = 64 * 1024 ** 2
+    f.run.mockResolvedValueOnce({
+      report: "SECRET".repeat(9000),
+      artifacts: [{ ...page, bytes: tooLarge ? bytes : Buffer.from("img") }, { ...saved, bytes }]
+    })
+    expect(await invoke()).toContain("未回传 preview")
+    expect(report).toHaveBeenLastCalledWith(expect.stringMatching(/49152/))
+    expect(report.mock.lastCall![0]).not.toContain("SECRET")
+    expect(preview).not.toHaveBeenCalled()
+    expect(deliver).toHaveBeenLastCalledWith("image", expect.objectContaining({ key: "image" }))
+  }
+  expect(deliver).toHaveBeenCalledTimes(2)
 })
 
 it("waits for an explicit desktop download and binds it to the original window", async () => {

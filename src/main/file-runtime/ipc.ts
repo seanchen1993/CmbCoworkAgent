@@ -2,7 +2,7 @@ import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
 import { RuntimeFailure } from "./failure"
 import { runtimeCache, TurnSnapshots } from "./trust"
 import { runDirect, type DirectRun } from "./direct"
-import { FileInputLimitError } from "../../shared/file-program-limits"
+import { FileInputLimitError, FILE_OUTPUT_TOTAL_BYTES, FILE_OUTPUT_TOTAL_MIB } from "../../shared/file-program-limits"
 import { app, BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { isDeepStrictEqual } from "node:util"
 import { isSkillCatalogTopologyMutationBusy } from "../skill-plugin-catalog/topology-mutation-gate"
@@ -71,7 +71,7 @@ function offer(sender: Electron.WebContents, name: string, item: Material) {
   let count = 0
   for (const [token, entry] of [...files].reverse()) {
     bytes += entry.item.bytes.length
-    if (++count > 24 || bytes > 64 * 1024 ** 2) files.delete(token)
+    if (++count > 24 || bytes > FILE_OUTPUT_TOTAL_BYTES) files.delete(token)
   }
   setTimeout(() => {
     files?.delete(id)
@@ -190,7 +190,8 @@ export async function executeTask(
   const controller = new AbortController()
   const signal = AbortSignal.any([
     controller.signal,
-    AbortSignal.timeout(600000),
+    // Allow an export and its isolated PDF rendering pass, including both checks.
+    AbortSignal.timeout(15 * 60_000),
     ...(turn ? [turn.signal] : [])
   ])
   track?.({ id: request.id, controller })
@@ -414,7 +415,7 @@ export async function executeTask(
         : code === "budget"
           ? "文件会话超出模型上下文预算，请缩小任务范围。"
           : code === "output_limit"
-            ? "累计输出超过 64 MiB，请分批生成。"
+            ? "累计输出超过 " + FILE_OUTPUT_TOTAL_MIB + " MiB，请分批生成。"
             : code === "model" || code === "route"
               ? "文件会话的模型请求失败，请检查模型连接与配置。"
               : code === "selection"

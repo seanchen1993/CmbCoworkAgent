@@ -14,8 +14,8 @@ def restrict():
     import resource
     if sys.platform != "darwin":
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
-    for limit, value in [(resource.RLIMIT_CPU, 15 if sys.argv[1] == "check" else 60),
-                         (resource.RLIMIT_FSIZE, 8*1024**2), (resource.RLIMIT_NOFILE, 96),
+    for limit, value in [(resource.RLIMIT_CPU, 45 if sys.argv[1] == "check" else 240),
+                         (resource.RLIMIT_FSIZE, 64*1024**2), (resource.RLIMIT_NOFILE, 96),
                          (resource.RLIMIT_CORE, 0)]:
         resource.setrlimit(limit, (value, value))
     if sys.platform == "darwin":
@@ -69,7 +69,9 @@ def check_office(path, fmt):
         for item in archive.infolist():
             name = item.filename
             total += item.file_size
-            if (len(names) >= 2048 or total > 32*1024**2 or item.flag_bits & 1 or
+            if total > 128*1024**2:
+                sys.exit(79)
+            if (len(names) >= 2048 or item.flag_bits & 1 or
                 name.lower() in names or name.startswith("/") or ".." in name.split("/") or
                 "\\" in name or ":" in name or item.orig_filename != name):
                 raise ValueError()
@@ -166,8 +168,9 @@ def check_delimited(text, delimiter):
     normalized = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", normalized)
     if re.search(r'(?im)^[^\S\n]*(?:"[^\S\n]*)?sep\s*=', normalized) or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
         raise ValueError()
-    for part in re.split(r"[,;\t|\r\n]", normalized):
-        value = re.sub(r'^[\s"]+', '', part).rstrip().rstrip('"').rstrip()
+    # Inspect the same physical fields without allocating a full list for large CSVs.
+    for part in re.finditer(r"[^,;\t|\r\n]+", normalized):
+        value = re.sub(r'^[\s"]+', '', part.group()).rstrip().rstrip('"').rstrip()
         if value.startswith(("=", "+", "-", "@")):
             if not re.fullmatch(r"[+-](?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value):
                 raise ValueError()
@@ -214,7 +217,9 @@ def report(value):
     global reported
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     if len(data) > 65536:
-        raise ReportTooLarge()
+        if not outputs:
+            raise ReportTooLarge()
+        data = json.dumps("报告过大，未回传内容。需要时请单独汇总。").encode()
     (job_dir / "report").write_bytes(data)
     reported = True
 
@@ -265,8 +270,11 @@ if __name__ == "__main__":
         os.write(2, b"\0")
         os.dup2(1, 2)
     if sys.argv[1] == "check":
-        for path in outputs.values():
-            verify(path)
+        try:
+            for path in outputs.values():
+                verify(path)
+        except MemoryError:
+            sys.exit(72)
     else:
         kit = sys.modules["filekit"] = types.ModuleType("filekit")
         kit.inputs = {key: Path(path) for key,path in config["inputs"].items()}

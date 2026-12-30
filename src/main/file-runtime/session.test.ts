@@ -207,7 +207,7 @@ it("accounts for outputs separately when originals exceed 64 MiB", async () => {
 it("retains the total output cap even for small inputs", async () => {
   const outputs = Array.from({ length: 4 }, (_, i) => ({ key: "k" + i, format: "txt" }))
   const host = setup(...["one", "two", "three"].map((id) => call(id, { ...args, outputs })), done)
-  const bytes = Buffer.alloc(8 * 1024 ** 2)
+  const bytes = Buffer.alloc(32 * 1024 ** 2)
   host.run.mockResolvedValue({
     report: 1,
     artifacts: outputs.map((output) => ({ ...output, bytes }))
