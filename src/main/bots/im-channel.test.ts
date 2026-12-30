@@ -529,6 +529,81 @@ describe("IM permit concurrency", () => {
     expect(f.errors).toEqual([])
   })
 
+  it.each([["dm", "desktop"], ["group", "desktop"], ["dm", "card"], ["group", "card"]] as const)(
+    "keeps the original %s main question until the gateway authorizes its %s answer", async (kind, method) => {
+      const publish = vi.fn(async () => ({}))
+      const remote = new ImRemoteUserInputService({
+        getSettings: () => ({ enabled: true }) as never, getThread: () => null,
+        conversations: { getReplyMode: () => "card" } as never,
+        cards: { publish, interactions: { findByRequestRef: () => null }, resolveDetached: vi.fn() } as never
+      })
+      cleanups.push(async () => remote.dispose())
+      let current!: BotTask
+      const answers: string[] = []
+      const f = fixture(async (task, host, signal, waiting) => {
+        current = task
+        const threadId = task.threadId
+        claimLocalThreadRunLease({ threadId, owner: "bot", runId: task.id })
+        const release = botInteractionRoutes.register({
+          threadId, kind, realm: "realm", principalId: "owner", conversationKey: binding.conversationKey!,
+          prefix: "核对", botEventId: "question",
+          isCurrent: () => !signal.aborted && Boolean(host.mockExecution(task))
+        })
+        try {
+          waiting(true)
+          const response = await requestUserInput({
+            threadId, requestId: task.id, allowDeferredRenderer: true, abortSignal: signal,
+            questions: [{ id: "choose", header: "确认", question: "继续吗？",
+              options: [{ label: "继续", description: "继续" }] }]
+          })
+          await host.waitForImWorkPermission(task.id, signal)
+          waiting(false)
+          host.mockExecution(task)
+          answers.push(...Object.keys(response.answers))
+          return { state: "completed", result: "已核对" }
+        } finally {
+          release()
+          releaseLocalThreadRunLease(threadId, "bot", task.id)
+        }
+      }, undefined, () => true, undefined, undefined, 2, undefined, undefined, {
+        pendingUserInput: task => getPendingUserInputForThread(task.threadId)
+      })
+      const service = f.service as unknown as { pump(): Promise<void>; timer: ReturnType<typeof setInterval> }
+      clearInterval(service.timer)
+      Object.assign(f.client, { supportsWorkRestart: () => true, supportsBotCards: () => true })
+      Object.assign(f.steering, { canHoldImWait: () => true })
+      const binding = await f.binding(kind)
+      await f.service.receive(f.event(binding, "question"))
+      await eventually(() => publish.mock.calls.length === 1)
+      await service.pump()
+      expect(f.client.sendAcknowledgement).toHaveBeenCalledWith({
+        type: "waiting_desktop", eventId: "question", leaseId: "lease"
+      })
+      const pending = getPendingUserInputForThread(current.threadId)!
+      expect(current.workId).toBeFalsy()
+      f.service.disconnected()
+      expect(getPendingUserInputForThread(current.threadId)?.requestId).toBe(pending.requestId)
+      expect(f.store.getTask(current.id).state).toBe("waiting_user")
+      expect(() => f.host.mockExecution(current)).toThrow()
+      if (method === "desktop") expect(submitUserInputResponse({
+        requestId: pending.requestId, answers: { choose: { questionId: "choose", type: "other", text: "确认" } }
+      }, { desktopMainFrame: true })).toBe(true)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(answers).toEqual([])
+      await Promise.all([f.service.recoverPendingInteractions(), f.service.recoverPendingInteractions(binding.conversationKey!)])
+      if (method === "card") {
+        const answer = () => remote.resolveCardAnswers({ requestId: pending.requestId, principalId: "owner",
+          conversationKey: binding.conversationKey!, feedback: [{ key: "q0", value: "0" }] })
+        expect(await answer()).toContain("已从招乎提交回答")
+        expect(await answer()).not.toContain("已从招乎提交回答")
+      }
+      await eventually(() => f.store.getTask(current.id).state === "completed")
+      expect(publish).toHaveBeenCalledTimes(1)
+      expect(answers).toEqual(["choose"])
+      expect(f.client.botBindingCommand.mock.calls.filter(([c]) => c.action === "resume_work")).toHaveLength(1)
+      expect(f.errors).toEqual([])
+    })
+
   it("keeps an unrequested permit retryable across disconnect during group activation", async () => {
     const gate = pause()
     let activating = false

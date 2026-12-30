@@ -5870,7 +5870,7 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
-  /** Only a lone root tool can safely stay suspended through a group connection loss. */
+  /** Only a lone root tool can safely stay suspended through an IM connection loss. */
   onBotWaitBatch?(single: boolean): void
   /** A Bot question can be addressed independently of its thread's ordinary replies. */
   addressGroupQuestion?(threadId: string, requestId: string, memberRefs: string[]): () => void
@@ -8458,7 +8458,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
     botTaskRunId: options.botTaskRunId,
-    onBotWaitBatch: options.botTaskRunId ? options.interactionWaitHooks?.onBotWaitBatch : undefined,
+    onBotWaitBatch: options.interactionWaitHooks?.onBotWaitBatch,
     observeTool: options.observeTool,
     observeChildTool: options.observeChildTool,
     observeAgentTool: options.observeAgentTool,

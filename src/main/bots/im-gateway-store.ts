@@ -688,12 +688,14 @@ export class BotImGatewayStore {
   authorizeWaitingWork(id: string, event: StoredBotImEvent): boolean {
     this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution SELECT t.id FROM bot_tasks t
       JOIN bot_im_bindings b ON b.id=json_extract(t.mock_source_json,'$.bindingId') AND b.bot_id=t.bot_id
-      JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
+      LEFT JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
       WHERE t.id=? AND b.id=? AND b.online=1 AND b.revoked=0 AND b.grant_version=?
         AND json_extract(t.mock_source_json,'$.grantVersion')=b.grant_version
-        AND json_extract(t.mock_source_json,'$.eventId')=? AND t.state IN ('queued','waiting_user')
-        AND w.detached=0 AND w.deleting=0 AND w.dispatch_stopped=0 AND w.state='active'
-        AND w.board_epoch=t.claimed_board_epoch`, [id, event.bindingId, event.payload.route.version, event.id])
+        AND json_extract(t.mock_source_json,'$.eventId')=? AND t.injected_into IS NULL
+        AND ((t.work_id IS NULL AND t.id=? AND t.state='waiting_user' AND json_extract(t.origin_json,'$.kind')='mock')
+          OR (t.state IN ('queued','waiting_user') AND w.detached=0 AND w.deleting=0
+              AND w.dispatch_stopped=0 AND w.state='active' AND w.board_epoch=t.claimed_board_epoch))`,
+      [id, event.bindingId, event.payload.route.version, event.id, event.taskId])
     return this.db.getRowsModified() > 0
   }
 

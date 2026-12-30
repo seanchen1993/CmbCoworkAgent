@@ -881,7 +881,9 @@ export class ImRemoteRunner {
       return this.defer(event, "deferred_thread_busy", "Thread is busy before permit acquisition")
     }
 
-    const permit = await this.dependencies.gateway.acquireExecutionPermit(event)
+    // Per-run proof. Never serialize it into an event, a checkpoint or telemetry.
+    const waitKey = randomUUID()
+    const permit = await this.dependencies.gateway.acquireExecutionPermit(event, waitKey)
     if (permit.status !== "granted" || !permit.leaseId || !permit.expiresAt) {
       return this.defer(
         event,
@@ -928,12 +930,52 @@ export class ImRemoteRunner {
       abortExecution(new Error("IM execution permit was revoked"))
     }
     this.activePermitRevocations.set(event.eventId, revokeActivePermit)
+    let singleTool = false
+    let recoverableWait = false
+    let renewal: Promise<{ event: ImEventRecord; sessionId?: string }> | undefined
+    const renew = (latest: ImEventRecord): NonNullable<typeof renewal> => {
+      // Timer and answer may coincide. A second permit RPC for one event would be denied.
+      if (renewal) return renewal
+      const signal = executionAbort.signal
+      renewal = (async () => {
+        const wait = recoverableWait && latest.state === "waiting_desktop"
+          ? { key: waitKey, signal } : undefined
+        let result = await this.dependencies.gateway.renewExecutionPermit(latest, wait).catch(error => {
+          if (error?.reasonCode !== "DESKTOP_OFFLINE" && error?.reasonCode !== "AUTH_REQUIRED") throw error
+          return { status: "denied", reasonCode: error.reasonCode } as ImExecutionPermitResult
+        })
+        signal.throwIfAborted()
+        // A renewal sent while executing may lose its reply just as the wait ACK goes out.
+        // Only a confirmed local wait may retry, and the gateway must still verify its own state.
+        if (!wait && recoverableWait && result.status === "denied" &&
+            (result.reasonCode === "DESKTOP_OFFLINE" || result.reasonCode === "AUTH_REQUIRED")) {
+          const waiting = this.dependencies.eventStore.getEvent(event.eventId)
+          if (waiting?.state === "waiting_desktop") {
+            result = await this.dependencies.gateway.renewExecutionPermit(waiting, { key: waitKey, signal })
+            signal.throwIfAborted()
+          }
+        }
+        if (result.status !== "granted" || !result.leaseId || !result.expiresAt) {
+          revokeActivePermit(result.reasonCode ?? "LEASE_REVOKED")
+          throw new Error("IM execution permit was revoked")
+        }
+        const updated = await this.dependencies.eventStore.renewExecutionPermit({
+          eventId: latest.eventId,
+          leaseId: result.leaseId,
+          expiresAt: result.expiresAt
+        })
+        return { event: updated, sessionId: result.sessionId }
+      })().finally(() => { renewal = undefined })
+      return renewal
+    }
     const interactionWaitHooks: RuntimeInteractionWaitHooks = {
+      onBotWaitBatch: (single) => { singleTool = single },
       onWaitStart: async (interaction) => {
         await serializeInteractionMutation(async () => {
           const key = `${interaction.kind}:${interaction.id}`
           if (activeInteractions.has(key)) return
           activeInteractions.add(key)
+          recoverableWait = singleTool && activeInteractions.size === 1 && interaction.threadId === target.threadId
           if (activeInteractions.size > 1) return
           try {
             const latest = this.dependencies.eventStore.getEvent(event.eventId)
@@ -1014,11 +1056,8 @@ export class ImRemoteRunner {
             // they cannot meet does the most damage — the run is cancelled and
             // the short code they were sent dies with it.
             //
-            // The wait ends on the things that make it pointless rather than
-            // on elapsed time: permit revocation or the desktop going offline
-            // (both abort from the renewal loop), a queue abort, or the user
-            // stopping the run. Until one of those, the thread stays busy and
-            // further IM messages on it defer as THREAD_BUSY.
+            // A lone interaction can wait for a new connection. Stopping the run,
+            // losing the account or a real revocation still cancels it.
           } catch (error) {
             interactionFailure.current = {
               reasonCode: "REMOTE_WAIT_STATE_FAILED",
@@ -1041,29 +1080,32 @@ export class ImRemoteRunner {
             if (!latest || latest.state !== "waiting_desktop") {
               throw new Error("IM event is no longer waiting for desktop interaction")
             }
-            const localLease = getLocalThreadRunLease(target.threadId)
-            if (localLease?.owner !== "im" || localLease.runId !== runId) {
-              throw new Error("Local IM run lease was lost while waiting for desktop")
-            }
-            const renewed = await this.dependencies.gateway.renewExecutionPermit(latest)
-            if (renewed.status !== "granted" || !renewed.leaseId || !renewed.expiresAt) {
-              permitRevokedReason = renewed.reasonCode ?? "LEASE_REVOKED"
-              throw new Error("IM execution permit was revoked while waiting for desktop")
-            }
-            const permitted = await this.dependencies.eventStore.renewExecutionPermit({
-              eventId: latest.eventId,
-              leaseId: renewed.leaseId,
-              expiresAt: renewed.expiresAt
-            })
-            const capability = await this.dependencies.capabilityGuard.evaluate(permitted)
-            if (!capability.allowed) {
-              interactionFailure.current = {
-                reasonCode: capability.reasonCode,
-                message: capability.message
+            const checkLocalLease = (): void => {
+              executionAbort.signal.throwIfAborted()
+              const localLease = getLocalThreadRunLease(target.threadId)
+              if (localLease?.owner !== "im" || localLease.runId !== runId) {
+                throw new Error("Local IM run lease was lost while waiting for desktop")
               }
-              throw new Error(`IM capability changed while waiting: ${capability.reasonCode}`)
             }
-            const resumed = await this.dependencies.eventStore.resumeFromDesktop(permitted.eventId)
+            checkLocalLease()
+            for (;;) {
+              const { event: permitted, sessionId } = await renew(latest)
+              checkLocalLease()
+              const capability = await this.dependencies.capabilityGuard.evaluate(permitted)
+              if (!capability.allowed) {
+                interactionFailure.current = {
+                  reasonCode: capability.reasonCode,
+                  message: capability.message
+                }
+                throw new Error(`IM capability changed while waiting: ${capability.reasonCode}`)
+              }
+              checkLocalLease()
+              if (!recoverableWait ||
+                  this.dependencies.gateway.confirmDesktopResume?.(permitted, sessionId) !== false) break
+              // The connection changed during policy validation. Never release the tool on a stale grant.
+            }
+            recoverableWait = false
+            const resumed = await this.dependencies.eventStore.resumeFromDesktop(latest.eventId)
             await this.dependencies.setThreadLifecycle(resumed, "active").catch((error) => {
               console.warn("[IM] Remote resume lifecycle update failed; execution remains active", {
                 eventId: resumed.eventId,
@@ -1087,42 +1129,14 @@ export class ImRemoteRunner {
         })
       }
     }
-    let renewalInFlight = false
     const renewTimer = setInterval(() => {
-      if (renewalInFlight || executionAbort.signal.aborted) return
-      renewalInFlight = true
+      if (renewal || executionAbort.signal.aborted) return
       const latest = this.dependencies.eventStore.getEvent(event.eventId)
-      if (!latest) {
-        permitRevokedReason = "EVENT_NOT_FOUND"
-        executionAbort.abort(new Error("IM event disappeared"))
-        renewalInFlight = false
-        return
-      }
-      if (latest.state !== "executing" && latest.state !== "waiting_desktop") {
-        renewalInFlight = false
-        return
-      }
-      void this.dependencies.gateway
-        .renewExecutionPermit(latest)
-        .then(async (renewed) => {
-          if (renewed.status !== "granted" || !renewed.leaseId || !renewed.expiresAt) {
-            permitRevokedReason = renewed.reasonCode ?? "LEASE_REVOKED"
-            executionAbort.abort(new Error("IM execution permit was revoked"))
-            return
-          }
-          await this.dependencies.eventStore.renewExecutionPermit({
-            eventId: latest.eventId,
-            leaseId: renewed.leaseId,
-            expiresAt: renewed.expiresAt
-          })
-        })
-        .catch(() => {
-          permitRevokedReason = "DESKTOP_OFFLINE"
-          executionAbort.abort(new Error("IM execution permit renewal failed"))
-        })
-        .finally(() => {
-          renewalInFlight = false
-        })
+      if (!latest) return revokeActivePermit("EVENT_NOT_FOUND")
+      if (latest.state !== "executing" && latest.state !== "waiting_desktop") return
+      void renew(latest).catch(() => {
+        if (!executionAbort.signal.aborted) revokeActivePermit("DESKTOP_OFFLINE")
+      })
     }, this.dependencies.permitRenewIntervalMs)
 
     try {
@@ -1267,6 +1281,7 @@ export class ImRemoteRunner {
         this.activePermitRevocations.delete(event.eventId)
       }
       clearInterval(renewTimer)
+      if (renewal && !executionAbort.signal.aborted) executionAbort.abort()
       queueSignal.removeEventListener("abort", abortFromQueue)
       unregisterInteractionRoute()
       if (!isDesign) releaseLocalThreadRunLease(target.threadId, "im", runId)

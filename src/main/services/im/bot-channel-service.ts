@@ -84,7 +84,7 @@ export class BotImChannelService {
   private nextSync = 0
   private nextGroupSync = 0
   private readonly groupsToSync = new Set<string>()
-  private syncing = false
+  private syncing?: Promise<void>
   private activeUploads = 0
   private checkingReceipts = false
   private epoch = 0
@@ -1215,6 +1215,8 @@ export class BotImChannelService {
           leaseId: receipt.leaseId
         })
         if (!valid(true)) return
+        await this.recoverPendingInteractions(wire.conversationKey)
+        if (!valid(true)) return
         await handleBotImInteractionCommand(payload, principal, receipt.id, () => valid(true))
         if (valid(true) && host.imGateway.settle(receipt, "completed"))
           await this.ackTerminal(host.imGateway.event(receipt.id)!)
@@ -1336,17 +1338,36 @@ export class BotImChannelService {
     // Independent from slow network requests: an expired grant must stop local execution on time.
     for (const event of this.getHost().imGateway.active(undefined, Date.now())) this.cancel(event, true)
   }
+  /** Reauthorize before applying the first answer after WELCOME/SYNC, not at the next timer tick. */
+  async recoverPendingInteractions(conversationKey?: string): Promise<void> {
+    if (!this.workWaits.size) return
+    if (!this.client.supportsBotChannel()) {
+      if (this.client.getStatus().connectionState === "online") this.fenceWorkWaits(false)
+      return
+    }
+    for (const entry of this.workWaits.values()) {
+      if (entry.authorized || (conversationKey && entry.event.payload.event.conversationKey !== conversationKey)) continue
+      await this.syncBindings()
+      return
+    }
+  }
+
   private async syncBindings(): Promise<void> {
+    if (this.syncing) return this.syncing
     const now = Date.now(),
       periodic = now >= this.nextSync
     if (
-      this.syncing ||
       this.stopped ||
       !this.client.supportsBotChannel() ||
       (!periodic && (!this.groupsToSync.size || now < this.nextGroupSync))
     )
       return
-    this.syncing = true
+    const sync = this.refreshBindings(periodic, now)
+    this.syncing = sync
+    try { await sync } finally { if (this.syncing === sync) this.syncing = undefined }
+  }
+
+  private async refreshBindings(periodic: boolean, now: number): Promise<void> {
     try {
       const botIds = periodic
         ? this.getHost().imGateway.botIds(this.realm, this.identity())
@@ -1368,10 +1389,9 @@ export class BotImChannelService {
       }
     } catch (error) {
       this.reportError(error)
-    } finally {
-      this.syncing = false
     }
   }
+
   private fenceWorkWaits(transient: boolean, eventId?: string): void {
     const host = this.getHost()
     for (const [id, entry] of this.workWaits) {
@@ -1488,7 +1508,7 @@ export class BotImChannelService {
           continue
         }
         // The ACK belongs to a whole event, not a single tool. Keep renewing while online.
-        if (tasks?.every(t => t.workId && t.state === "waiting_user") &&
+        if (tasks?.every(t => t.state === "waiting_user") &&
             this.waitingAcks.get(event.id) !== event.leaseId) {
           this.waitingAcks.set(event.id, event.leaseId)
           void this.client.sendAcknowledgement({ type: "waiting_desktop", eventId: event.payload.event.eventId,
@@ -1857,7 +1877,7 @@ export class BotImChannelService {
       this.checkingReceipts = false
     }
   }
-  disconnected(): void {
+  disconnected(permanent = false): void {
     this.epoch++
     this.deliveringWorkPushes.clear()
     this.receiving.clear()
@@ -1878,9 +1898,10 @@ export class BotImChannelService {
       const event = host.imGateway.event(id)
       if (event?.state === "received") this.cancel(event)
     }
+    this.syncing = undefined
     this.waitingAcks.clear()
     if (!this.quitting) {
-      const transient = !this.stopped && !this.client.isReconnectBlocked?.()
+      const transient = !permanent && !this.stopped && !this.client.isReconnectBlocked?.()
       this.fenceWorkWaits(transient)
       for (const event of host.imGateway.active()) this.cancel(event, transient)
     }

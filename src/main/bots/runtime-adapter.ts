@@ -2547,7 +2547,7 @@ export function createLocalBotRunPort(
                 },
                 allowDeferredUserInputRenderer: true,
                 interactionWaitHooks: {
-                  ...(task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal ? {
+                  ...(task.mockSource?.transport === "im" ? {
                     onBotWaitBatch: (single: boolean) => { singleToolWait = single }
                   } : {}),
                   ...(groupMentionTools.length ? {
@@ -2585,7 +2585,7 @@ export function createLocalBotRunPort(
                   },
                   onWaitEnd: async (event) => {
                     // Even a local approval must not release a tool against the previous grant.
-                    if (task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal)
+                    if (task.mockSource?.transport === "im")
                       await host.waitForImWorkPermission(task.id, signal)
                     if (event.kind === "approval") approvalRequestIds.delete(event.id)
                     if (canQueueGroupInput)

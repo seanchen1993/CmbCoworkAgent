@@ -2489,27 +2489,39 @@ export class LocalBotHost {
     this.changed()
     this.wake()
   }
-  /** A lost transport may suspend the exact group question/approval and its queued follow-ups. */
+  /** Keep a live question/approval attached to its exact physical run while its IM grant is rechecked. */
   pauseImWorkWait(id: string, event: StoredBotImEvent): boolean {
     const task = this.store.getTask(id)
     const source = task.mockSource
-    if (!task.workId || task.spaceId || task.injectedInto || source?.transport !== "im" || source.personal ||
-        event.payload.route.kind !== "group" || source.eventId !== event.id || source.bindingId !== event.bindingId ||
+    if (task.injectedInto || source?.transport !== "im" ||
+        source.eventId !== event.id || source.bindingId !== event.bindingId ||
         task.botId !== event.payload.route.botId || source.grantVersion !== event.payload.route.version ||
-        !(task.origin.kind === "work" || isImWorkReply(task))) return false
+        (source.personal && event.payload.route.kind !== "dm")) return false
+    // A directly addressed main conversation has no work ID or task-board question.
+    // Child work has its own receipt under the parent's event. Neither may stand in for a peer.
+    if (task.origin.kind === "mock" ? event.taskId !== id : !(task.origin.kind === "work" && task.workId))
+      return false
+    this.store.im.execution(task, false)
     const run = this.active.get(id)
-    const question = this.store.getPendingWorkUserInput(task.workId)
+    const saved = task.workId ? this.store.getPendingWorkUserInput(task.workId) : undefined
     if (task.state === "queued") {
-      return (isImWorkReply(task) || task.origin.kind === "work" && task.origin.dispatch === "follow_up") &&
-        question?.bindingId === event.bindingId
+      if (!task.workId || !(isImWorkReply(task) || task.origin.kind === "work" && task.origin.dispatch === "follow_up"))
+        return false
+      if (saved?.bindingId === event.bindingId) return true
+      // Personal work and approvals use the live broker rather than a board question.
+      return [...this.active.values()].some(owner => owner.task.workId === task.workId &&
+        owner.task.threadId === task.threadId && owner.task.mockSource?.bindingId === event.bindingId &&
+        owner.task.mockSource?.grantVersion === source.grantVersion && !owner.controller.signal.aborted &&
+        owner.lease.canHoldImWait?.() && this.store.getTask(owner.task.id).state === "waiting_user")
     }
     if (!run || run.controller.signal.aborted || task.state !== "waiting_user" ||
         run.launchedCommands.size || run.steered.size || run.browserHelp) return false
     if (run.imWait) return true
     if (!run.lease.canHoldImWait?.()) return false
-    const matching = question?.taskId === id && question.bindingId === event.bindingId &&
-      question.requestId === this.runtime.pendingUserInput?.(task)?.requestId
-    if (!matching && !run.lease.approvalRequestIds?.size) return false
+    const live = this.runtime.pendingUserInput?.(task)
+    const matching = live && !live.kind && !live.originalGroupSenderOnly && live.threadId === task.threadId &&
+      live.botTaskId === id && (!saved || (saved.taskId === id && saved.requestId === live.requestId))
+    if (!matching && run.lease.approvalRequestIds?.size !== 1) return false
     const { promise, resolve } = Promise.withResolvers<void>()
     run.imWait = { promise, resume: resolve }
     this.changed()
@@ -2527,6 +2539,12 @@ export class LocalBotHost {
     const run = this.active.get(id)
     if (task.state !== "queued" && !(run?.imWait && !run.controller.signal.aborted)) return false
     if (decision === "resume" && this.imGateway.authorizeWaitingWork(id, event)) {
+      // Re-read the thread and native/DM binding after the asynchronous gateway command.
+      try { this.mockExecution(task) } catch {
+        this.imGateway.releaseWaitingWork(id)
+        this.cancel(id)
+        return false
+      }
       if (run?.imWait) {
         const wait = run.imWait
         run.imWait = undefined
