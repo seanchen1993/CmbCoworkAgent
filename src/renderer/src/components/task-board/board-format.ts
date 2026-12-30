@@ -12,7 +12,7 @@ export const BOARD_COLUMNS = BOT_WORK_BOARD_STATUSES
 export const ACTIVE_BOARD_COLUMNS = ["todo", "in_progress", "in_review", "blocked"] as const
 export { BOARD_LABELS, isBoardWorkRunning }
 export const ORIGIN_LABELS: Record<BotWorkOriginKind, string> = {
-  chat: "聊天交办",
+  chat: "Bot 创建",
   manual: "手动创建",
   feature: "特性卡"
 }
