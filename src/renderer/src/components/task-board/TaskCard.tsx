@@ -76,7 +76,7 @@ export function TaskCard({
       >
         <span className={cn("flex flex-wrap items-center gap-1.5", actionCount === 2 ? "pr-14" : actionCount === 1 && "pr-7")}>
           <span className="mr-auto text-xs font-medium tabular-nums text-muted-foreground">{work.taskKey}</span>
-          <Badge variant="secondary">{origin}</Badge>
+          <Badge variant="secondary" className="normal-case">{origin}</Badge>
         </span>
         <span className="mt-2 block break-words text-sm font-medium">{work.title}</span>
         <span title={subtitle} className="mt-1 block truncate text-xs text-muted-foreground">{subtitle}</span>
