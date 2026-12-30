@@ -4,6 +4,7 @@ import { getToolLabel } from "@/lib/tool-labels"
 import { ModelRetryProgress } from "@/components/chat/ModelRetryProgress"
 import type { DesignExecutionEvent, Message } from "./types"
 import { DesignReasoning } from "./DesignReasoning"
+import { QuestionRoundSummary } from "./QuestionRoundSummary"
 
 const MAX_VISIBLE_TOOL_CALLS = 60
 const MAX_VISIBLE_ASSISTANT_TEXT_EVENTS = 80
@@ -523,10 +524,14 @@ export const MessageBubble = memo(function MessageBubble({
     return (
       <div style={{ margin: "6px 0 10px" }}>
         <DesignReasoning id={`design-message:${message.id}`} reasoning={message.reasoning} />
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "color-mix(in srgb, var(--primary) 8%, transparent)", border: "1px solid color-mix(in srgb, var(--primary) 25%, transparent)", borderRadius: 20, fontSize: 13, color: "var(--primary)", fontWeight: 500 }}>
-          <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
-          {message.content}
-        </div>
+        {message.questionRound ? (
+          <QuestionRoundSummary round={message.questionRound} />
+        ) : (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "8px 14px", background: "color-mix(in srgb, var(--primary) 8%, transparent)", border: "1px solid color-mix(in srgb, var(--primary) 25%, transparent)", borderRadius: 20, fontSize: 13, color: "var(--primary)", fontWeight: 500 }}>
+            <span style={{ width: 7, height: 7, borderRadius: "50%", background: "var(--primary)", flexShrink: 0 }} />
+            {message.content}
+          </div>
+        )}
       </div>
     )
   }
@@ -594,7 +599,8 @@ export const MessageBubble = memo(function MessageBubble({
           </span>
         </div>
       )}
-      {isUser && message.tags && message.tags.length > 0 && (
+      {message.questionRound && <QuestionRoundSummary round={message.questionRound} />}
+      {isUser && !message.questionRound && message.tags && message.tags.length > 0 && (
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, flexWrap: "wrap", marginTop: 6 }}>
           {message.tags.map((tag, i) => (
             <span key={i} style={{ padding: "2px 10px", background: "color-mix(in srgb, var(--primary) 10%, transparent)", color: "var(--primary)", borderRadius: 999, fontSize: 11, fontWeight: 500, border: "1px solid color-mix(in srgb, var(--primary) 20%, transparent)" }}>

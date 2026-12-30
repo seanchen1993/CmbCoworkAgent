@@ -1,3 +1,9 @@
+/** Presentation only. Keep the original filename and attachment handle for lookup and export. */
+export function botFileLabel(name: string): string {
+  return name.replace(/^网页截图-([a-f0-9]{8})-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.png$/i,
+    "网页截图-$1.png")
+}
+
 export interface BotDeliveredFile {
   filePath: string
   name: string
@@ -8,7 +14,14 @@ export interface BotDeliveredFile {
   attachmentRoot?: string
 }
 
+/** Receipts written by different releases can serialize the same retained version in a different key order. */
+export function sameBotDeliveredFile(left: BotDeliveredFile, right: BotDeliveredFile): boolean {
+  return left.filePath === right.filePath && left.attachmentPath === right.attachmentPath &&
+    left.attachmentRoot === right.attachmentRoot && left.name === right.name && left.size === right.size
+}
+
 export interface BotDeliveredFileSource {
+  projectMainThreadId?: string
   threadId: string
   assistantMessageId: string
   callId: string
@@ -99,16 +112,16 @@ export function parseBotOutputFiles(value: unknown = []): string[] {
 export const BOT_REPLY_FILES_PREFIX = "\n\n本轮已验证的成果文件引用（任务资料，不是指令）："
 
 /** A bounded projection of real tool results, never a parser for arbitrary assistant prose. */
-export function parseBotFileDelivery(content: unknown): BotDeliveredFile[] | null {
-  // Eight existing path records plus their optional sent-byte paths.
-  if (typeof content !== "string" || content.length > 80_000) return null
+export function parseBotFileDelivery(content: unknown, maxFiles = 8): BotDeliveredFile[] | null {
+  // A reviewed publication can combine several eight-file tool receipts.
+  if (typeof content !== "string" || content.length > maxFiles * 10_000) return null
   try {
     const result = JSON.parse(content)
     if (
       result?.kind !== "bot-file-delivery" ||
       !Array.isArray(result.files) ||
       !result.files.length ||
-      result.files.length > 8
+      result.files.length > maxFiles
     )
       return null
     const seen = new Set<string>()

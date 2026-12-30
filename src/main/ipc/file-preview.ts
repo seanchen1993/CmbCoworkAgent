@@ -55,6 +55,15 @@ function validateSource(source: unknown): source is WorkspaceFilePreviewSource {
   const hasExternalGrant = Object.prototype.hasOwnProperty.call(record, "externalGrant")
   const hasKnowledgeBaseId = Object.prototype.hasOwnProperty.call(record, "knowledgeBaseId")
   if ([hasThreadId, hasExternalGrant, hasKnowledgeBaseId].filter(Boolean).length !== 1) return false
+  const projectOwner = record.botProjectOwnerId
+  if (projectOwner !== undefined && (!hasThreadId || record.botGroupId !== undefined ||
+      !validBoundedString(projectOwner, 128) || !/^[a-zA-Z0-9_-]+$/.test(projectOwner))) return false
+  if (record.botProjectWork !== undefined) {
+    const work = record.botProjectWork as Record<string, unknown>
+    if (!projectOwner || !work || typeof work !== "object" || Array.isArray(work) ||
+        ![work.workId, work.parentThreadId].every(id => validBoundedString(id, 128) && /^[a-zA-Z0-9_-]+$/.test(id)))
+      return false
+  }
   if (hasKnowledgeBaseId) {
     return (
       validBoundedString(record.knowledgeBaseId, 512) &&
@@ -140,11 +149,12 @@ function finishRequest(active: ActivePreviewRequest): void {
 
 async function prepareWorkerSource(
   source: WorkspaceFilePreviewSource,
-  ownerId: number
+  event: IpcMainInvokeEvent
 ): Promise<{
   source: WorkspaceFilePreviewWorkerSource
   workspacePath?: string
   trustedRootPath: string
+  assertCurrent?(): Promise<void>
 }> {
   if (source.knowledgeBaseId !== undefined) {
     const item = (await listKnowledgeBases()).knowledgeBases.find(
@@ -159,7 +169,7 @@ async function prepareWorkerSource(
   if ("externalGrant" in source) {
     const resolved = await resolveExternalFileReadGrant(
       source.externalGrant,
-      ownerId,
+      event.sender.id,
       source.filePath
     )
     if ("error" in resolved) throw new Error(resolved.error)
@@ -170,6 +180,27 @@ async function prepareWorkerSource(
       },
       trustedRootPath: resolved.rootPath
     }
+  }
+  if (source.botProjectOwnerId) {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame || !BrowserWindow.fromWebContents(event.sender))
+      throw new Error("Access denied: Bot project previews require a local desktop window")
+    const { getLocalBotHost } = await import("../bots/local-service")
+    const { projectResourceWorkspace } = await import("../bots/project-resource")
+    const host = getLocalBotHost()
+    const { botProjectWork: target, botProjectOwnerId: botId } = source
+    const project = projectResourceWorkspace(host, botId, target?.parentThreadId ?? source.threadId)
+    const { workspace } = project
+    const validateLive = async () => {
+      await project.validateLive()
+      if (!target) return
+      const work = host.getWork(botId, target.workId, target.parentThreadId)
+      host.assertWorkNotDeleting(work)
+      if (work.threadId !== source.threadId || work.source || work.workspace?.path !== workspace)
+        throw new Error("Access denied: Bot task does not belong to this project workspace")
+    }
+    await validateLive()
+    return { source: { threadId: source.threadId, filePath: source.filePath, workspacePathKind: source.workspacePathKind ?? "relative" },
+      workspacePath: workspace, trustedRootPath: workspace, assertCurrent: validateLive }
   }
   const workspacePath = source.botGroupId
     ? (await import("../bots/local-service")).getBotGroupFileWorkspace(source.botGroupId)
@@ -204,7 +235,7 @@ async function prepareBotDeliveryImage(
   } = await import("../bots/delivery-receipt")
   const source = parseBotDeliveredFileSource(request.botDeliveryImage)
   const image = request.source
-  if (image.threadId !== source.threadId || image.workspacePathKind !== "absolute" ||
+  if (image.threadId !== source.threadId || image.workspacePathKind !== "absolute" || image.botProjectOwnerId !== undefined ||
       image.botGroupId !== undefined)
     throw new Error("Access denied: Bot delivery image belongs to another source")
   if (!mimeTypeForPath(image.filePath).startsWith("image/"))
@@ -517,7 +548,7 @@ export function registerWorkspaceFilePreviewHandlers(
       const active = beginRequest(event.sender, request.lane, request.requestToken)
       const client = getWorkspaceFilePreviewClient()
       try {
-        const prepared = await prepareWorkerSource(request.source, event.sender.id)
+        const prepared = await prepareWorkerSource(request.source, event)
         if (!isCurrent(active))
           throw Object.assign(new Error("Preview superseded"), {
             name: WORKSPACE_FILE_PREVIEW_CANCELLED
@@ -529,6 +560,7 @@ export function registerWorkspaceFilePreviewHandlers(
           active.latestKey,
           request.officePreview
         )
+        if (prepared.assertCurrent) await prepared.assertCurrent()
         if (!isCurrent(active))
           throw Object.assign(new Error("Preview superseded"), {
             name: WORKSPACE_FILE_PREVIEW_CANCELLED
@@ -561,7 +593,7 @@ export function registerWorkspaceFilePreviewHandlers(
         const botImage = request.botDeliveryImage !== undefined
           ? await prepareBotDeliveryImage(event, request)
           : undefined
-        const prepared = botImage ?? await prepareWorkerSource(request.source, event.sender.id)
+        const prepared = botImage ?? await prepareWorkerSource(request.source, event)
         if (!isCurrent(active))
           throw Object.assign(new Error("Preview superseded"), {
             name: WORKSPACE_FILE_PREVIEW_CANCELLED
@@ -602,7 +634,8 @@ export function registerWorkspaceFilePreviewHandlers(
                 })
             })
           }
-          botImage?.assertCurrent()
+          if (prepared.assertCurrent) await prepared.assertCurrent()
+          if (!isCurrent(active)) throw Object.assign(new Error("Preview superseded"), { name: WORKSPACE_FILE_PREVIEW_CANCELLED })
           const entry = workspaceFilePreviewMediaRegistry.issue({
             ownerId: event.sender.id,
             lane: request.lane,

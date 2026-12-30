@@ -2111,6 +2111,22 @@ async function assertWorkflowInspectorResources(page: Page, root: string): Promi
       return bounds.width > 0 && bounds.left >= left && bounds.right <= right
     })
   }), "navigation controls should fit inside the 250 px browser panel")
+  // Exercise the actual menu, download and preload options at both panel widths.
+  await page.evaluate(() => {
+    window.api.browser.captureScreenshot = async (options) => ({
+      success: true,
+      dataUrl: options?.fullPage ? "data:image/png;base64,iVBORw0KGgo=" : undefined
+    })
+  })
+  const captureFromMenu = async () => {
+    await openBrowserMenu()
+    const download = page.waitForEvent("download")
+    await page.getByRole("button", { name: "截取整页", exact: true }).press("Enter")
+    assert.match((await download).suggestedFilename(), /\.png$/)
+    await downloadsEntry.waitFor({ state: "hidden" })
+    await waitBrowserVisible(true)
+  }
+  await captureFromMenu()
   await openBrowserMenu()
   await downloadsEntry.press("Escape")
   await downloadsEntry.waitFor({ state: "hidden" })
@@ -2127,6 +2143,7 @@ async function assertWorkflowInspectorResources(page: Page, root: string): Promi
   await fixture.getByRole("button", { name: "全屏预览", exact: true }).click()
   await waitForPanelWidth(720)
   assert.equal(await readConversationWidth(), conversationWidth)
+  await captureFromMenu()
   await openBrowserMenu()
   await downloadsEntry.click()
   const downloadHistory = page.getByRole("dialog", { name: "下载历史", exact: true })

@@ -9,6 +9,7 @@ export const BOT_MESSAGE_REACTION_LIMIT = 64
 /** The host resolves the real thread; renderer input never supplies a transcript path. */
 export type BotReactionTarget =
   | { kind: "bot"; botId: string; workId?: string }
+  | { kind: "project"; botId: string; projectId: string; threadId: string }
   | { kind: "group"; groupId: string }
 
 export interface BotReactionItem {
@@ -47,6 +48,16 @@ export function parseBotReactionTarget(value: unknown): BotReactionTarget {
       ...(input.workId !== undefined ? { workId: botIdentifier(input.workId) } : {})
     }
   }
+  if (
+    input.kind === "project" &&
+    Object.keys(input).every((key) => ["kind", "botId", "projectId", "threadId"].includes(key))
+  )
+    return {
+      kind: "project",
+      botId: botIdentifier(input.botId),
+      projectId: botIdentifier(input.projectId),
+      threadId: botIdentifier(input.threadId)
+    }
   if (
     input.kind === "group" &&
     Object.keys(input).every((key) => ["kind", "groupId"].includes(key))

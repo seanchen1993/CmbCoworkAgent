@@ -4,7 +4,7 @@ import { initializeDraftSelection } from "./draft-selection"
 import { cleanIpcError } from "./harness-ipc-error"
 import { useLayoutEffect, useMemo, useSyncExternalStore } from "react"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
+import { attachmentFileByteLimit, attachmentFileLimitError, MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS,
   attachmentImages, attachmentSourceBudgetError, isChatImagePath } from "../../../shared/file-attachment"
 import type { FileJobBudget, FileJobItem, FileJobScope, FileJobTicket } from "../../../shared/file-jobs"
 import { FILE_JOB_DRAFT_PREFIX } from "./bot-draft-storage"
@@ -21,12 +21,14 @@ export function browserFileBudgetError(files: readonly { name: string; size: num
   const totalError = attachmentSourceBudgetError(files, existingBytes)
   if (totalError) return totalError
   for (const file of files) {
-    const name = file.name.replace(/[. ]+$/, "")
-    const limit = attachmentFileLimitError(name, file.size)
-    if (limit) return `文件“${file.name}”${limit}`
-    const image = isChatImagePath(name)
+    // Apply both limits to the filename that will be retained on disk.
+    const retainedName = file.name.replace(/[. ]+$/, "")
+    const image = isChatImagePath(retainedName)
     const maxBytes = image ? policy.maxImageBytes : policy.maxDocumentBytes
-    if (file.size > maxBytes) return `文件“${file.name}”${image ? "单张图片" : "单个文档"}不能超过 ${maxBytes / (1024 * 1024)} MiB`
+    const limit = maxBytes < attachmentFileByteLimit(retainedName) && file.size > maxBytes
+      ? `${image ? "单张图片" : "单个文档"}不能超过 ${maxBytes / (1024 * 1024)} MiB`
+      : attachmentFileLimitError(retainedName, file.size)
+    if (limit) return `文件“${file.name}”${limit}`
   }
   return undefined
 }

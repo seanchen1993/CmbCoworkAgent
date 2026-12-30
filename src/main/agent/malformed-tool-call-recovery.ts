@@ -626,13 +626,15 @@ export function repairModelRequestToolCallParity(messages: BaseMessage[]): BaseM
   let pendingCalls: Array<{ id: string; name: string }> = []
   let completedCallIds = new Set<string>()
 
+  const missingFeatureResult = "操作结果未确认，请先调用 bot_feature_read 核实状态。不要自动重发未确认的补充要求。"
   const closePendingRound = (): void => {
     for (const toolCall of pendingCalls) {
       if (completedCallIds.has(toolCall.id)) continue
       changed = true
       repaired.push(
         new ToolMessage({
-          content: `Tool call ${toolCall.name} with id ${toolCall.id} was cancelled - another message came in before it could be completed.`,
+          content: toolCall.name === "bot_feature_update" ? missingFeatureResult :
+            `Tool call ${toolCall.name} with id ${toolCall.id} was cancelled - another message came in before it could be completed.`,
           name: toolCall.name,
           tool_call_id: toolCall.id
         })
@@ -652,7 +654,12 @@ export function repairModelRequestToolCallParity(messages: BaseMessage[]): BaseM
         continue
       }
 
-      repaired.push(message)
+      // DeepAgents can already have filled this gap in beforeAgent. Only change the model view.
+      if (message.name === "bot_feature_update" &&
+          message.content === `Tool call bot_feature_update with id ${message.tool_call_id} was cancelled - another message came in before it could be completed.`) {
+        changed = true
+        repaired.push(new ToolMessage({ ...message, content: missingFeatureResult }))
+      } else repaired.push(message)
       completedCallIds.add(message.tool_call_id)
       continue
     }

@@ -1,3 +1,4 @@
+import { parseCompactCommand } from "../src/shared/context-compaction-events.ts"
 import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PREFIX } from "../src/shared/user-input-transport"
 /**
  * Unit tests for renderer slash-command filtering.
@@ -7,6 +8,7 @@ import { BUILTIN_BROWSER_PROMPT_PREFIX, BUILTIN_BROWSER_NO_SCREENSHOT_PROMPT_PRE
  */
 
 import {
+  BOT_WORK_SLASH_COMMANDS,
   buildSlashPopoverMode,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
@@ -73,8 +75,20 @@ function testRootSlashShowsGoalAboveSkills(): void {
     BUILTIN_BROWSER_COMMAND_ID,
     "built-in browser should be listed after goal"
   )
-  assertEqual(mode.commands.length, 2, "only goal and browser should be general commands")
+  assertEqual(mode.commands[2]?.id, "compact", "context compaction is available after browser")
+  assertEqual(mode.commands.length, 3, "the general commands precede skills")
   assertEqual(mode.skills.length, 3, "skills should still be shown")
+}
+
+function testCompactCommand(): void {
+  const mode = buildSlashPopoverMode({ input: "/压缩", skills, skillSelected: false })
+  if (mode.kind !== "slash") throw new Error("manual compaction should be discoverable")
+  assertEqual(mode.commands[0]?.insertText, "/compact ", "selection allows editing the focus")
+  assertEqual(parseCompactCommand("/compact"), "", "bare command compacts immediately")
+  assertEqual(parseCompactCommand(" /COMPACT   保留接口\n和未完成事项  "), "保留接口\n和未完成事项", "multiline focus")
+  assertEqual(parseCompactCommand("/compactly"), null, "unrelated skill")
+  assertEqual(parseCompactCommand("/compact/logs"), null, "filesystem path")
+  assertEqual(parseCompactCommand("说明 /compact 的用法"), null, "discussion of command")
 }
 
 function testRequirementFilterShowsChineseMappedSkill(): void {
@@ -101,14 +115,14 @@ function testManagedSurfaceKeepsSkillsWithoutDesktopControlCommands(): void {
     input: "/",
     skills,
     skillSelected: false,
-    generalCommands: [BUILTIN_BROWSER_COMMAND]
+    generalCommands: BOT_WORK_SLASH_COMMANDS
   })
   assertEqual(mode.kind, "slash", "managed composer still supports slash selection")
   if (mode.kind !== "slash") return
   assertArrayEqual(
     mode.commands.map((item) => item.id),
-    [BUILTIN_BROWSER_COMMAND_ID],
-    "managed commands must not expose the desktop Goal control plane"
+    ["compact"],
+    "Bot tasks support compaction without desktop Goal or browser commands"
   )
   assertEqual(mode.skills.length, 3, "managed composer retains available skills")
 }
@@ -635,6 +649,7 @@ function testRuntimeComposerStateKeepsHistoryLoadingLocked(): void {
 function main(): void {
   const tests = [
     testRootSlashShowsGoalAboveSkills,
+    testCompactCommand,
     testRequirementFilterShowsChineseMappedSkill,
     testManagedSurfaceKeepsSkillsWithoutDesktopControlCommands,
     testPlainTextKeepsPopoverClosed,

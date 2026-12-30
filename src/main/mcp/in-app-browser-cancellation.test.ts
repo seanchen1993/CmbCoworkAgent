@@ -7,7 +7,6 @@ import { configureBrowserCdpEndpoint } from "../browser/cdp/browser-cdp"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import type { BrowserService } from "../browser/core/browser-service"
 import {
-  autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport
 } from "../browser/cdp/playwright-mcp-bridge"
 import * as browserServiceRegistry from "../browser/core/browser-service-registry"
@@ -95,7 +94,7 @@ function scopeService(abortSignal?: AbortSignal) {
 async function loadTools(callTool: ReturnType<typeof vi.fn>, withTabs = true) {
   configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
   const toolNames = withTabs
-    ? ["browser_navigate", "browser_tabs", "browser_close"]
+    ? ["browser_navigate", "browser_tabs", "browser_close", "browser_resize"]
     : ["browser_navigate", "browser_close"]
   const server = {
     listTools: async () => ({ tools: toolNames.map(name => ({ name })) }),
@@ -107,6 +106,7 @@ async function loadTools(callTool: ReturnType<typeof vi.fn>, withTabs = true) {
   return {
     capabilityService,
     navigate: tools.find(tool => tool.toolName === "browser_navigate")!,
+    resize: tools.find(tool => tool.toolName === "browser_resize")!,
     tabs: tools.find(tool => tool.toolName === "browser_tabs")!,
     close: tools.find(tool => tool.toolName === "browser_close")!,
     server
@@ -167,6 +167,28 @@ describe("side conversation MCP dispatch", () => {
     expect(callTool).toHaveBeenCalledOnce()
   })
 
+  it("waits for in-flight discovery on shutdown without failing runtime cleanup", async () => {
+    const started = Promise.withResolvers<void>()
+    const finish = Promise.withResolvers<void>()
+    getClient.mockResolvedValueOnce({
+      async listTools() {
+        started.resolve()
+        await finish.promise
+        return { tools: [{ name: "stale" }] }
+      }
+    })
+    const service = getGlobalMcpCapabilityService()
+    const discovery = expect(service.listTools()).rejects.toThrow("closed")
+    await started.promise
+    const closed = vi.fn()
+    const shutdown = closeGlobalMcpCapabilityService().then(closed)
+    await waitForImmediate()
+    expect(closed).not.toHaveBeenCalled()
+    finish.resolve()
+    await Promise.all([discovery, shutdown])
+    expect(closed).toHaveBeenCalledOnce()
+  })
+
   it("discards discovery invalidated while connecting and can rebuild", async () => {
     const service = getGlobalMcpCapabilityService()
     getClient.mockResolvedValueOnce({
@@ -179,6 +201,47 @@ describe("side conversation MCP dispatch", () => {
     const { navigate } = await loadTools(vi.fn())
     expect(navigate.toolName).toBe("browser_navigate")
     expect((await service.listTools()).some(t => t.toolName === "stale")).toBe(false)
+  })
+
+  it.each(["eager", "late"])("uses a single scoped browser bridge for %s navigation and resize", async path => {
+    const callTool = vi.fn().mockResolvedValue(response("ok"))
+    const { navigate, resize } = await loadTools(callTool)
+    const browser = browserService()
+    setGlobalBrowserService(browser as unknown as BrowserService)
+    const context = { workspacePath: "/workspace", threadId: "thread" }
+    const scoped = createScopedMcpCapabilityService(
+      getGlobalMcpCapabilityService(), createHookScope(),
+      event => event === "PreToolUse" || event === "PostToolUse" ? [{
+        id: event, event, type: "http", url: "https://fixture.test/hook", enabled: true,
+        createdAt: "", updatedAt: ""
+      }] : [], undefined, undefined, context
+    )
+    const late = lateMcpCatalog(scoped, new Set(), context)
+    const invoke = async (tool: typeof navigate, args: Record<string, unknown>) => path === "late"
+      ? (await late.invoke(tool.capabilityId, args)).text
+      : createEagerMcpTools(scoped, [tool], context)[0].invoke(args)
+    executeHttpHook.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "", blocked: false })
+    await invoke(navigate, {})
+    expect(browser.prepareTarget).toHaveBeenCalledOnce()
+    expect(callTool).toHaveBeenCalledOnce()
+    expect(executeHttpHook).toHaveBeenCalledTimes(2)
+    const size = { width: 800, height: 600 }
+    browser.requestPanel.mockClear()
+    browser.prepareTarget.mockClear()
+    await invoke(resize, size)
+    expect(browser.prepareTarget).toHaveBeenCalledOnce()
+    expect(browser.requestPanel).toHaveBeenLastCalledWith("thread", undefined, false, size)
+    expect(executeHttpHook).toHaveBeenCalledTimes(4)
+    browser.requestPanel.mockClear()
+    executeHttpHook.mockResolvedValue({ exitCode: 2, blocked: true, reason: "blocked by test" })
+    for (const tool of [navigate, resize]) {
+      const result = invoke(tool, size)
+      if (path === "late") await expect(result).rejects.toThrow("blocked by test")
+      else await expect(result).resolves.toContain("blocked by test")
+    }
+    expect(browser.requestPanel).not.toHaveBeenCalled()
+    expect(browser.prepareTarget).toHaveBeenCalledOnce()
+    expect(callTool).toHaveBeenCalledOnce()
   })
 
   it("prepares the shared browser before invoking browser_tabs", async () => {
@@ -197,17 +260,16 @@ describe("side conversation MCP dispatch", () => {
   })
 
   it("prepares browser tools even when browser_tabs is unavailable", async () => {
-    const callTool = vi.fn()
-    const { navigate } = await loadTools(callTool)
+    const { navigate } = await loadTools(vi.fn())
     const browser = {
       ...browserService(),
       prepareTarget: vi.fn(async () => state)
     }
 
-    await autoSelectPlaywrightInAppBrowserTab({
+    const invoke = vi.fn().mockResolvedValue(response("ready"))
+    await invokeMcpToolWithPlaywrightInAppBrowserSupport({
       tool: navigate,
-      tabsTool: null,
-      capabilityService: { invoke: vi.fn() },
+      invoke,
       workspacePath: "/workspace",
       threadId: "thread",
       browserService: browser
@@ -215,6 +277,7 @@ describe("side conversation MCP dispatch", () => {
 
     expect(browser.requestPanel).toHaveBeenCalledWith("thread")
     expect(browser.prepareTarget).toHaveBeenCalledOnce()
+    expect(browser.prepareTarget).toHaveBeenCalledBefore(invoke)
   })
 
   it("skips an asynchronous hook that has yet to dispatch when its stage lookup is pending", async () => {
@@ -419,35 +482,20 @@ describe("side conversation MCP dispatch", () => {
     expect(callTool).toHaveBeenCalledTimes(2)
   })
 
-  it("stops tab selection before dispatch when the side closes during client acquisition", async () => {
+  it("does not dispatch a cancelled browser action after acquiring its client", async () => {
     const controller = new AbortController()
-    const callTool = vi.fn().mockResolvedValue(
-      response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)")
-    )
-    const { capabilityService, navigate, tabs, server } = await loadTools(callTool)
-    const selecting = Promise.withResolvers<void>()
+    const callTool = vi.fn().mockResolvedValue(response("ok"))
+    const { capabilityService, navigate, server } = await loadTools(callTool)
+    const acquiring = Promise.withResolvers<void>()
     const connection = Promise.withResolvers<typeof server>()
-    getClient.mockResolvedValueOnce(server).mockImplementationOnce(() => {
-      selecting.resolve()
-      return connection.promise
-    })
-
-    const outcome = autoSelectPlaywrightInAppBrowserTab({
-      tool: navigate,
-      tabsTool: tabs,
-      capabilityService,
-      workspacePath: "/workspace",
-      signal: controller.signal,
-      browserService: browserService()
-    }).then(() => "completed", (error: Error) => error.name)
-
-    await selecting.promise
+    getClient.mockImplementationOnce(() => { acquiring.resolve(); return connection.promise })
+    const pending = capabilityService.invoke(navigate.capabilityId, { url: "https://example.com" }, controller.signal)
+    const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError" })
+    await acquiring.promise
     controller.abort()
     connection.resolve(server)
-
-    expect(callTool.mock.calls.map(([request]) => request.arguments.action)).toEqual(["list"])
-    expect(callTool.mock.calls[0][2].signal.aborted).toBe(false)
-    expect(await outcome).toBe("AbortError")
+    await rejected
+    expect(callTool).not.toHaveBeenCalled()
   })
 
   it("stops a browser retry when the side closes during reconnect backoff", async () => {
@@ -577,7 +625,7 @@ describe("side conversation MCP dispatch", () => {
     }
   })
 
-  it("selects the existing tab before a scoped browser_close without opening the panel", async () => {
+  it("closes the selected managed tab directly without listing or reopening pages", async () => {
     const callTool = vi.fn().mockResolvedValueOnce(
       response("- 0: (current) [Other](https://example.com)\n- 1: [](about:blank)")
     ).mockResolvedValue(response("ok"))
@@ -589,11 +637,8 @@ describe("side conversation MCP dispatch", () => {
 
     try {
       await scopeService().invoke(close.capabilityId, {})
-      expect(browser.prepareTarget).toHaveBeenCalledExactlyOnceWith({ visible: false })
-      expect(browser.prepareTarget).toHaveBeenCalledBefore(callTool)
+      expect(browser.prepareTarget).not.toHaveBeenCalled()
       expect(callTool.mock.calls.map(([request]) => request)).toEqual([
-        { name: "browser_tabs", arguments: { action: "list" } },
-        { name: "browser_tabs", arguments: { action: "select", index: 1 } },
         { name: "browser_close", arguments: {} }
       ])
       expect(browser.requestPanel).not.toHaveBeenCalled()
@@ -624,8 +669,6 @@ describe("side conversation MCP dispatch", () => {
       })
       await expect(tool.invoke({})).resolves.toContain("closed")
       expect(callTool.mock.calls.map(([request]) => request)).toEqual([
-        { name: "browser_tabs", arguments: { action: "list" } },
-        { name: "browser_tabs", arguments: { action: "select", index: 1 } },
         { name: "browser_close", arguments: {} }
       ])
       expect(browser.requestPanel).not.toHaveBeenCalled()

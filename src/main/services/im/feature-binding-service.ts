@@ -14,6 +14,8 @@ import {
 } from "../../harness-board/service"
 import { getBuiltinRobotSettings } from "../../storage"
 import { FEATURE_GATES } from "../../../shared/feature-gates"
+import { pageBotProjects, type BotProjectPageQuery } from "../../../shared/bots/project-page"
+import type { BotProjectChoice } from "../../../shared/bots/feature"
 import {
   imConversationStateStore,
   type ImConversationStateStore,
@@ -133,25 +135,47 @@ export class ImFeatureBindingService {
     }
   }
 
-  async listRemoteProjects(): Promise<ImRemoteProjectListItem[]> {
-    if (
-      (this.access === "remote" && !settingsAllowFeatures(this.dependencies)) ||
-      !(await this.dependencies.projectModeEnabled())
-    ) {
+  private async projectsEnabled() {
+    return (this.access !== "remote" || settingsAllowFeatures(this.dependencies)) &&
+      await this.dependencies.projectModeEnabled()
+  }
+
+  async projectPage(input: BotProjectPageQuery) {
+    if (!await this.projectsEnabled()) {
+      return pageBotProjects([], input)
+    }
+    const { readBotProjectPageInWorker } = await import("../../harness-board/catalog-client")
+    return readBotProjectPageInWorker(input)
+  }
+
+  async listRemoteProjects(query?: string, picker?: { ids?: string[] }): Promise<BotProjectChoice[]> {
+    if (!await this.projectsEnabled()) {
       return []
     }
-    return (await this.dependencies.listProjects())
+    const needle = query?.trim().toLocaleLowerCase()
+    return (await this.dependencies.listProjects(picker?.ids))
       .filter(
         (project) =>
           project.lifecycle.status === "active" && project.boardCompatibility.compatible === true
       )
-      .map((project) => ({ id: project.projectId, name: project.name.trim() || project.projectId }))
+      .filter(project => !needle || [project.projectId, project.name, project.projectCode,
+        project.projectDir, project.description, project.systemId, project.systemName]
+        .some(value => value?.toLocaleLowerCase().includes(needle)))
+      .map((project) => ({
+        id: project.projectId, name: project.name.trim() || project.projectId,
+        ...(picker && project.projectCode ? { projectCode: project.projectCode } : {})
+      }))
   }
 
-  async listRemoteFeatures(projectId: string): Promise<ImRemoteFeatureListItem[]> {
-    const projects = await this.listRemoteProjects()
-    if (!projects.some((project) => project.id === projectId)) return []
-    return this.readRemoteFeatures(projectId)
+  async listRemoteFeatures(
+    projectId: string, options?: { requireProjectDirectory?: boolean; strict?: boolean }
+  ): Promise<ImRemoteFeatureListItem[]> {
+    const projects = await this.listRemoteProjects(undefined, { ids: [projectId] })
+    if (!projects.some((project) => project.id === projectId)) {
+      if (options?.strict) throw new Error("当前无法读取项目特性目录")
+      return []
+    }
+    return this.readRemoteFeatures(projectId, options?.requireProjectDirectory, options?.strict)
   }
 
   /** Current catalog, not persisted grant snapshots. Read each project only once. */
@@ -160,7 +184,7 @@ export class ImFeatureBindingService {
   ): Promise<Array<{ project: ImRemoteProjectListItem; features: ImRemoteFeatureListItem[] }>> {
     let projects: ImRemoteProjectListItem[]
     try {
-      projects = await this.listRemoteProjects()
+      projects = await this.listRemoteProjects(undefined, projectIds ? { ids: [...projectIds] } : undefined)
     } catch (error) {
       console.warn("[IM] Remote Feature catalog unavailable: project listing failed", error)
       return []
@@ -185,13 +209,15 @@ export class ImFeatureBindingService {
     )
   }
 
-  private async readRemoteFeatures(projectId: string): Promise<ImRemoteFeatureListItem[]> {
+  private async readRemoteFeatures(projectId: string, requireProjectDirectory = false, strict = false): Promise<ImRemoteFeatureListItem[]> {
     const detail = await this.dependencies.getProjectDetail(projectId)
     if (detail.error) {
+      if (strict) throw new Error("项目特性目录读取失败，无法核实运行状态")
       console.warn("[IM] Remote Feature catalog unavailable:", { projectId, reason: detail.error })
       return []
     }
-    if (detail.projectState?.uiKind === "archived") return []
+    if (detail.projectState?.uiKind === "archived" ||
+        (requireProjectDirectory && !existingDirectory(detail.project.projectRootPath))) return []
     return detail.runs.filter(activeFeature).map((run) => ({
       projectId,
       slug: run.slug,
@@ -231,7 +257,7 @@ export class ImFeatureBindingService {
       }
     }
 
-    const project = (await this.dependencies.listProjects()).find(
+    const project = (await this.dependencies.listProjects([projectId])).find(
       (candidate) => candidate.projectId === projectId
     )
     if (

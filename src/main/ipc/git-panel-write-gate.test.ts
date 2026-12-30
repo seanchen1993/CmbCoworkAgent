@@ -298,6 +298,14 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     await expect(
       invoke("workspace:commitWorktree", {
         ...payload,
+        options: { ...payload.options, agentInitiated: true, approvalRequestId: "task-approval" },
+        message,
+        filePaths: ["tracked.txt"]
+      })
+    ).resolves.toMatchObject({ success: false, error: expect.stringContaining("任务的提交预览") })
+    await expect(
+      invoke("workspace:commitWorktree", {
+        ...payload,
         message,
         filePaths: ["tracked.txt"]
       })

@@ -1,4 +1,5 @@
 import type { DocumentTools } from "../shared/model-catalog"
+import type { BotTraceAttribution } from "../shared/bots/telemetry"
 import type { DecisionModelApi } from "../shared/decision-model"
 import type {
   DesignRequirementPageRequest,
@@ -8,13 +9,8 @@ import type {
 } from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
 import type { ImageInputLimits } from "../shared/chat-image-budget"
-import type {
-  SidebarGuard,
-  SidebarIdentity,
-  SidebarQuery,
-  SidebarWrite,
-  SidebarPreferences
-} from "../shared/chat-sidebar"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { ManualCompactionRequest, ManualCompactionResult } from "../shared/context-compaction-events"
 import type { CommitPushAdminApi } from "../shared/dashboard-commit-push"
 import type { DesignCanvasApi } from "../shared/design-canvas"
 import type {
@@ -137,7 +133,7 @@ import type {
   EfficiencyPluginFilter
 } from "../shared/dashboard-efficiency-compute"
 import type { DashboardToolUsageCoverage } from "../shared/dashboard-tool-usage"
-import type { DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
+import type { DashboardBotTracePage, DashboardTraceCursor, DashboardThreadPageRequest, DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
 import type { DashboardKnowledgeCommitRate } from "../shared/dashboard-knowledge-commit-rate"
 import type {
   AppNotification,
@@ -305,6 +301,7 @@ import type {
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
   DashboardOrgScope,
+  DashboardPluginScope,
   DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricProjectsData,
@@ -370,6 +367,7 @@ import type {
   WindowCloseBehavior
 } from "../shared/close-to-tray"
 import type { StartupView } from "../shared/startup-view"
+import type { NewThreadModelPriority } from "../shared/new-thread-model-priority"
 import type {
   AgentRuntimeSettings,
   AgentToolStrategy,
@@ -399,6 +397,8 @@ interface ElectronAPI {
   fileProgram: (id: string, op: "cancel" | "select" | "generate", model: string, prompt: string) => Promise<string>
   getStartupView: () => Promise<StartupView>
   setStartupView: (view: StartupView) => Promise<StartupView>
+  getNewThreadModelPriority: () => Promise<NewThreadModelPriority>
+  setNewThreadModelPriority: (value: NewThreadModelPriority) => Promise<NewThreadModelPriority>
   getGitChangeNoticeEnabled: () => Promise<boolean>
   setGitChangeNoticeEnabled: (enabled: boolean) => Promise<boolean>
   getAgentRuntimeSettings: () => Promise<AgentRuntimeSettings>
@@ -473,7 +473,7 @@ interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-interface DashboardTraceDetail {
+interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string
@@ -534,7 +534,7 @@ interface DashboardTraceDetail {
 }
 
 type DashboardTraceViewMode = "thread" | "trace"
-type DashboardTraceTriggerScope = "active" | "all"
+type DashboardTraceTriggerScope = import("../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 interface DashboardCommitDetail {
   eventId: string
@@ -809,6 +809,7 @@ interface DashboardUncommittedDetailData {
 }
 
 interface DashboardUserDetail {
+  threadCategories?: import("../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -1205,6 +1206,7 @@ interface CustomAPI {
   disabledAttachmentV2Writes?: string
   disabledAttachmentD41?: boolean
   attachmentOnDemand?: boolean
+  userDirectory: import("../shared/user-directory").UserDirectory
   bots: import("../shared/bots/contracts").BotClient
   uiGuides: {
     getState(config: UiGuideConfig): Promise<UiGuideState>
@@ -1392,6 +1394,8 @@ interface CustomAPI {
       guard?: SidebarGuard
     ) => Promise<Thread>
     fork: (params: ThreadForkParams) => Promise<ThreadForkResponse>
+    compact: (request: ManualCompactionRequest) => Promise<ManualCompactionResult>
+    cancelCompaction: (threadId: string, requestId: string) => Promise<void>
     listForkableCheckpoints: (
       threadId: string,
       guard?: SidebarGuard
@@ -1804,6 +1808,7 @@ interface CustomAPI {
       suggestedCommitMessage?: string
       error?: string
     }>
+    onBotWorkGitChanged: (callback: (threadId: string, catalogChanged: boolean) => void) => () => void
     listGitPanelRepositories: (threadId: string) => Promise<GitPanelRepository[]>
     getManualCommitFiles: (
       threadId: string,
@@ -2155,6 +2160,7 @@ interface CustomAPI {
       options?: {
         allowNestedNameDuplicates?: boolean
         origin?: "market" | "local"
+        templateDependency?: { version?: string; skillId?: number; versionId?: number }
         marketplace?: { name: string; id?: string }
       }
     ) => Promise<{
@@ -2176,6 +2182,7 @@ interface CustomAPI {
   }
   mcp: {
     list: () => Promise<McpConnectorConfig[]>
+    listForBots: () => Promise<Pick<McpConnectorConfig, "id" | "name" | "enabled" | "kind">[]>
     create: (config: McpConnectorUpsert) => Promise<{ id: string }>
     update: (config: McpConnectorUpsert & { id: string }) => Promise<{ id: string }>
     delete: (id: string) => Promise<void>
@@ -2562,9 +2569,16 @@ interface CustomAPI {
     storageSet: (id: string, key: string, value: string) => Promise<void>
     storageDelete: (id: string, key: string) => Promise<void>
     storageClear: (id: string) => Promise<void>
-    openView: (id: string, bounds?: Electron.Rectangle) => Promise<{ ok: boolean }>
+    openView: (id: string, options?: { bounds?: Electron.Rectangle; html?: string; width?: number; height?: number; visible?: boolean }) => Promise<{ ok: boolean }>
     closeView: (id: string) => Promise<{ ok: boolean }>
     setModalVisibility: (visible: boolean) => void
+    registerSurfaceHost: (registered?: boolean, hostId?: string) => Promise<{ ok: boolean }>
+    listViews: () => Promise<import("../shared/design-canvas-plugin").CanvasPluginViewState[]>
+    setSurfaceBounds: (pluginId: string, bounds: Electron.Rectangle, hostId?: string) => Promise<{ ok: boolean }>
+    setSurfaceVisibility: (visible: boolean, hostId?: string) => Promise<{ ok: boolean }>
+    setViewVisibility: (pluginId: string, visible: boolean) => Promise<{ ok: boolean }>
+    disposeForCanvas: (hostId?: string) => Promise<{ ok: boolean }>
+    onViewState: (callback: (event: import("../shared/design-canvas-plugin").CanvasPluginViewState) => void) => () => void
     onState: (callback: (event: CanvasPluginStateEvent) => void) => () => void
     onCrash: (callback: (event: unknown) => void) => () => void
     onOpenManager: (callback: () => void) => () => void
@@ -2825,7 +2839,7 @@ interface CustomAPI {
     onChanged: (callback: () => void) => () => void
   }
   userInput: {
-    sendResponse: (response: UserInputResponse) => void
+    sendResponse: (response: UserInputResponse) => Promise<boolean>
     submitResponse: (response: UserInputResponse) => Promise<{ accepted: boolean; code?: string }>
     rebindDesignRequest: (requestId: string, sessionId: string, runId: string) => Promise<UserInputRequest | null>
     getPending: (threadId: string) => Promise<UserInputRequest | null>
@@ -3393,7 +3407,7 @@ interface CustomAPI {
     pluginAggregate: (
       adapterName: string,
       range: { from: string; to: string },
-      scope?: DashboardOrgScope
+      scope?: DashboardPluginScope
     ) => Promise<{ success: boolean; data?: DashboardPluginAggregate; error?: string }>
     projectModeFeatureCommits: (
       projectId: string,
@@ -3561,10 +3575,12 @@ interface CustomAPI {
       mode?: DashboardTraceViewMode,
       triggerScope?: DashboardTraceTriggerScope
     ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+    botTraceRelations: (traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]) => Promise<{ success: boolean; data?: DashboardBotTracePage; error?: string }>
     threadTraces: (
       threadId: string,
-      options?: DashboardThreadTraceScope
-    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; error?: string }>
+      options?: DashboardThreadTraceScope,
+      page?: DashboardThreadPageRequest
+    ) => Promise<{ success: boolean; data?: DashboardTraceDetail[]; nextCursor?: DashboardTraceCursor; error?: string }>
     marketSkillRecentTraces: (
       skill: string,
       range: { from: string; to: string },

@@ -358,6 +358,8 @@ try {
   await close()
   await page.locator('[data-draft="0"] [data-file-card]').click()
   await dialog.getByText("第一份报告").waitFor()
+  // The thumbnail is loaded after the report text becomes visible.
+  await dialog.getByRole("button", { name: /预览图片/ }).waitFor()
   await close()
   await page.getByRole("button", { name: "预览文档 notes.txt" }).press("Enter")
   const plain = page.getByRole("region", { name: "notes.txt" })

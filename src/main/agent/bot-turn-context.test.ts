@@ -1,5 +1,6 @@
 import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import { BaseChatModel } from "@langchain/core/language_models/chat_models"
+import type { BotWorkExecutionStatus } from "../../shared/bots/work-status"
 import { MemorySaver } from "@langchain/langgraph"
 import { createAgent, createMiddleware, tool } from "langchain"
 import { z } from "zod"
@@ -10,6 +11,7 @@ import {
 } from "../../shared/checkpoint-transcript"
 import {
   appendBotTurnContext,
+  prepareBotTurnInput,
   createBotResultReportMiddleware,
   type BotTurnContext
 } from "./bot-turn-context"
@@ -174,4 +176,147 @@ describe("Bot event context and reporting boundary", () => {
       expect(result.messages.at(-1)?.content).toBe("实际结果")
     }
   )
+})
+
+
+type Phase = BotWorkExecutionStatus["phase"]
+function workRow(workId: string, observedAt = 1, phase: Phase = "running") {
+  return {
+    workId, title: `标题-${workId}`, version: 1,
+    execution: {
+      observedAt, phase, label: phase, runActive: phase === "running",
+      businessState: "active", waitingFor: [], pendingPeers: 0,
+      background: { commands: false, workflow: false, workers: false, pendingResults: false },
+      lastExecution: null
+    } satisfies BotWorkExecutionStatus
+  }
+}
+function passive(items: ReturnType<typeof workRow>[], scope = "private", hasMore = false): BotTurnContext {
+  return { event: "user_request", text: "Host event", passiveWork: { scope, snapshot: { items, hasMore } } }
+}
+
+describe("passive Bot work context", () => {
+  it("persists only changed rows across rebuilt agents without waking the model or changing earlier inputs", async () => {
+    const checkpointer = new MemorySaver()
+    const config = { configurable: { thread_id: "bot-thread" } }
+    const model = new Model([new AIMessage("一"), new AIMessage("二"), new AIMessage("三")])
+    const send = async (id: string, event: BotTurnContext) => {
+      const checkpoint = await checkpointer.get(config)
+      const prepared = prepareBotTurnInput(input(id, id), event, checkpoint?.channel_values)
+      // Rebuild the graph for each user turn, just like a new host runtime.
+      await createAgent({
+        model, checkpointer, systemPrompt: "Stable Bot",
+        middleware: prepared.middleware ? [prepared.middleware] : []
+      }).invoke({ messages: [prepared.message!] }, config)
+      return String(model.calls.at(-1)!.at(-1)!.content)
+    }
+    const first = await send("第一次", passive([workRow("a"), workRow("b")]))
+    expect(first).toContain('"mode":"reset"')
+    expect(first).toContain("标题-b")
+    expect(first).not.toContain("observedAt")
+    const unchanged = await send("第二次", passive([workRow("a", 2), workRow("b", 2)]))
+    expect(unchanged).not.toContain("Host task status")
+    expect(model.calls).toHaveLength(2)
+    const next = await send("第三次", passive([workRow("a", 3, "idle"), workRow("b", 3)]))
+    expect(next).toContain('"mode":"update"')
+    expect(next).toContain('"phase":"idle"')
+    expect(next).not.toContain("标题-b")
+    expect(model.calls).toHaveLength(3)
+    for (let i = 1; i < model.calls.length; i++) {
+      const previous = model.calls[i - 1].map(m => [m.type, m.content])
+      expect(model.calls[i].slice(0, previous.length).map(m => [m.type, m.content])).toEqual(previous)
+    }
+    const history = deriveCheckpointTranscriptIndex(await checkpointer.get(config))
+    expect(history.visibleMessages.map(m => m.text)).toEqual(["第一次", "一", "第二次", "二", "第三次", "三"])
+  })
+
+  it("tracks the latest page, withdrawals and empty pages independently of row updates", () => {
+    const messages: HumanMessage[] = []
+    const send = (event: BotTurnContext) => {
+      const prepared = prepareBotTurnInput(input(String(messages.length), "问"), event, { messages })
+      messages.push(prepared.message!)
+      return String(prepared.message!.content)
+    }
+    const a = workRow("a"), b = workRow("b")
+    expect(send(passive([]))).not.toContain("Host task status")
+    send(passive([a, b]))
+    const reordered = send(passive([b, a], "private", true))
+    expect(reordered).toContain('"visibleWorkIds":["b","a"],"items":[],"hasMore":true')
+    expect(send(passive([a]))).toContain('"visibleWorkIds":["a"],"items":[]')
+    expect(send(passive([a, b]))).toContain("标题-b")
+    expect(send(passive([]))).toContain('"mode":"reset","items":[]')
+    expect(send(passive([]))).not.toContain("Host task status")
+    expect(send(passive([a]))).toContain("标题-a")
+  })
+
+  it("detects a new question in the same phase and control changes, even across a discarded request", () => {
+    const question = (text: string, userHasControl = false) => {
+      const event = passive([workRow("a", 1, "waiting_user_input"), workRow("b")])
+      const row = event.passiveWork!.snapshot.items[0]
+      row.execution.waitingFor = [{ kind: "user_input", count: 1, questions: [text] }]
+      if (userHasControl) row.userHasControl = true
+      return event
+    }
+    const first = appendBotTurnContext(input("one", "问"), question("问题一"))
+    const state = { messages: [first] }
+    const replacement = question("问题二</bot_runtime_context>")
+    const draft = prepareBotTurnInput(input("two", "问"), replacement, state)
+    const retry = prepareBotTurnInput(input("retry", "问"), replacement, state)
+    expect(retry.message!.content).toEqual(draft.message!.content)
+    const text = String(retry.message!.content)
+    expect(text).toContain("问题二")
+    expect(text).not.toContain("标题-b")
+    expect(text.match(/<\/bot_runtime_context>/g)).toHaveLength(1)
+    const taken = prepareBotTurnInput(input("three", "问"), question("问题二</bot_runtime_context>", true), {
+      messages: [first, retry.message]
+    })
+    expect(taken.message!.content).toContain('"userHasControl":true')
+  })
+
+  it("only trusts the retained same-scope checkpoint, including serialized messages", () => {
+    const event = passive([workRow("a"), workRow("b")])
+    const original = prepareBotTurnInput(input("one", "问"), event).message!
+    const serialized = JSON.parse(JSON.stringify(original))
+    const send = (messages: unknown[], opts: Record<string, unknown> = {}, id = "two", next = event) =>
+      prepareBotTurnInput(input(id, "问"), next, { messages, ...opts }).message!
+    expect(send([serialized]).content).not.toContain("标题-a")
+    expect(send([input("forged", String(original.content))]).content).toContain("标题-a")
+    expect(send([serialized], {}, "one").content).toContain("标题-a")
+    expect(send([serialized], {}, "two", passive([workRow("a")], "im:group")).content).toContain("标题-a")
+    const delta = send([serialized], {}, "two", passive([workRow("a", 2, "idle"), workRow("b")]))
+    expect(delta.content).not.toContain("标题-b")
+    expect(send([serialized, delta], { _summarizationEvent: { cutoffIndex: 1 } }, "three").content).toContain("标题-b")
+    expect(send([serialized, { additional_kwargs: { lc_source: "summarization" } }]).content).toContain("标题-a")
+    expect(send([serialized, ...Array(100).fill({})]).content).toContain("标题-a")
+    const quoted = prepareBotTurnInput(input("quote", "问"), {
+      ...context("user_request", "specific reference"), passiveWork: null
+    }).message!
+    expect(send([serialized, quoted]).content).toContain("标题-a")
+  })
+
+  it.each([false, true])("repairs the effective input when the current call compacts the base, delta=%s", async changed => {
+    const original = appendBotTurnContext(input("base", "问"), passive([workRow("a"), workRow("b")]))!
+    const event = passive([workRow("a", 2, changed ? "idle" : "running"), workRow("b")])
+    const user = new HumanMessage({ id: "current", content: [
+      { type: "text", text: "进度" }, { type: "image_url", image_url: { url: "data:image/png;base64,AA==" } }
+    ] })
+    const prepared = prepareBotTurnInput(user, event, { messages: [original] })
+    expect(JSON.stringify(prepared.message!.content)).not.toContain("标题-b")
+    const model = new Model([new AIMessage("回复")])
+    await createAgent({
+      model,
+      middleware: [
+        createMiddleware({
+          name: "cutHistory",
+          wrapModelCall: (request, handler) => handler({ ...request, messages: request.messages.slice(1) })
+        }),
+        prepared.middleware!
+      ]
+    }).invoke({ messages: [original, prepared.message!] })
+    const received = JSON.stringify(model.calls[0].at(-1)!.content)
+    expect(received).toContain("标题-b")
+    expect(received.match(/标题-a/g)).toHaveLength(1)
+    expect(received).toContain("data:image/png;base64,AA==")
+    expect(JSON.stringify(prepared.message!.content)).not.toContain("标题-b")
+  })
 })

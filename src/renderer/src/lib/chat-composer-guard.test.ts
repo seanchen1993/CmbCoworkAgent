@@ -1,6 +1,7 @@
 import { assertLiveDeferredImports, documentTickets, rememberQaImport } from "./attachment-qa"
 import { cleanIpcError } from "./harness-ipc-error"
 import { attachmentV2WriteEnabled, fairTextEnabled, legacyLiteralAttachmentError } from "./attachment-write-rollout"
+import { compactDraftText, parseCompactCommand } from "../../../shared/context-compaction-events"
 import { releaseDraftText } from "./draft-text"
 import { detachFileDraft } from "./submitting-file-draft"
 import { readFileSync } from "node:fs"
@@ -41,7 +42,12 @@ import {
 import { releaseSubmitInFlightLock, tryAcquireSubmitInFlightLock } from "./submit-in-flight-lock"
 import { appendBtwReferences, readBtwReferences } from "../../../shared/btw-references"
 import { BUILTIN_BROWSER_COMMAND } from "../features/builtin-browser/builtin-browser"
-import { BTW_SLASH_COMMANDS, buildSlashPopoverMode, isGoalSlashCommandInput } from "../features/slash-commands/useSlashCommands"
+import {
+  BOT_WORK_SLASH_COMMANDS,
+  BTW_SLASH_COMMANDS,
+  buildSlashPopoverMode,
+  isGoalSlashCommandInput
+} from "../features/slash-commands/useSlashCommands"
 
 vi.mock("@/components/ui/popover", () => ({
   Popover: ({ children }: { children: React.ReactNode }) => children,
@@ -440,6 +446,7 @@ it.each([
     }) },
     isBtwSubmissionBlocked: () => false,
     currentThreadIdRef: { current: "thread" }, chatViewMountedRef: { current: true }, readOnlyRef: { current: false },
+    parseCompactCommand,
     managedTurnRef: { current: null }, getQueuedMessage: () => current, stream: { submit: send },
     workspacePathRef: { current: "/work" },
     useAppStore: { getState: () => ({ threads: [{ thread_id: "thread" }] }) },
@@ -574,23 +581,25 @@ it.each(["unknown", "running", "rejected", "cancelled", "stale", "offline"] as c
     else expect(bindings.toast.error).not.toHaveBeenCalled()
   })
 
-it.each([false, true])("keeps a restored ordinary /goal draft out of automatic submission (attachment first=%s)", async ordered => {
+it.each([
+  ["/goal", false], ["/goal", true], ["/compact", false], ["/compact", true]
+] as const)("keeps a restored ordinary %s draft out of automatic submission (attachment first=%s)", async (command, ordered) => {
   const bindings = {
     threadId: "thread", managedTurn: null, managedTurnRef: { current: null }, isBtwSubmissionBlocked: () => false,
-    stream: { submit: vi.fn() }, referencedDesignSnapshots, models: [], isGoalSlashCommandInput,
+    stream: { submit: vi.fn() }, referencedDesignSnapshots, models: [], isGoalSlashCommandInput, parseCompactCommand,
     hasNarrowedAttachmentSelection, getQueuedModelContent, deleteQueuedMessage: vi.fn(), setError: vi.fn()
   }
   const script = ts.transpileModule(`const submit = ${findCallback("submitQueuedMessage")};`, {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
   const submit = new Function(...Object.keys(bindings), script + "\nreturn submit")(...Object.values(bindings))
-  const text = ordered ? "/goal 新的目标" : "/goal clear"
+  const text = ordered ? `${command} 新的目标` : `${command} clear`
   const attachmentInputs = ordered ? {
     files: [{ filename: "test.txt", content: "hello", attachmentId: "a" }], userText: text, allowTextOnly: false,
     partsV2: [{ type: "attachment", attachmentId: "a" }, { type: "text", text }]
   } : undefined
   await submit({ id: "restored", text, attachmentInputs })
-  expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining("/goal"))
+  expect(bindings.setError).toHaveBeenCalledWith(expect.stringContaining(command))
   expect(bindings.deleteQueuedMessage).not.toHaveBeenCalled()
   expect(bindings.stream.submit).not.toHaveBeenCalled()
 })
@@ -605,7 +614,7 @@ it.each([[false, 20_000], [true, 20_000], [true, 24_001]] as const)(
   const queued = { id: "long", text: "summary", modelId: "removed", attachmentInputs: inputs }
   const preflight = vi.fn().mockRejectedValue(new Error("当前模型的上下文不足"))
   const bindings = {
-    referencedDesignSnapshots, hasNarrowedAttachmentSelection, cleanIpcError,
+    referencedDesignSnapshots, hasNarrowedAttachmentSelection, cleanIpcError, parseCompactCommand,
     threadId: "thread", workspacePath: "/work", managedTurn: null, managedTurnRef: { current: null },
     isBtwSubmissionBlocked: () => false, stream: { submit: vi.fn() }, currentModel: "small",
     models: [{ id: "small", available: true }], getQueuedMessage: () => queued,
@@ -668,7 +677,7 @@ describe("ordinary selected text routing", () => {
     }
     const preflight = vi.fn().mockResolvedValue({ modelId: "same", routeFingerprint: current })
     const bindings = {
-      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage, isGoalSlashCommandInput, cleanIpcError,
+      referencedDesignSnapshots, requireAttachmentRouteFingerprint, canClaimQueuedMessage, isGoalSlashCommandInput, cleanIpcError, parseCompactCommand,
       COORDINATOR_SELECTION_ERROR, hasNarrowedAttachmentSelection,
       hasQueuedSelectionReferences, SELECTION_REFERENCE_ERROR,
       persistedAgentModeRef: { current: coordinator ? "coordinator" : "normal" },
@@ -759,6 +768,7 @@ function bindQueuedEdit(text: string, sideComposer = true, extra: Record<string,
   }
   visit(source)
   const code = ts.transpileModule(`
+    const parseCompactCommand = ${parseCompactCommand.toString()};
     const message = { id: "queued", text, ...extra };
     const getQueuedMessage = () => message;
     const managedTurn = undefined;
@@ -816,6 +826,14 @@ describe("queued auxiliary edits", () => {
       expect(updated.attachmentInputs.routeFingerprint).toBe("f".repeat(64))
     }
   )
+  it("keeps a manual command out of queue edits", async () => {
+    const edit = bindQueuedEdit("original", false)
+    edit.open()
+    edit.setText("/compact 仅保留测试结论")
+    await edit.save()
+    expect(edit.updateQueuedMessage).not.toHaveBeenCalled()
+    expect(edit.toast.error).toHaveBeenCalledOnce()
+  })
   it("keeps an ordered Bot draft between repeated characters on a suffix edit", async () => {
     const text = { type: "text", text: "aa" }
     const photo = { type: "attachment", attachmentId: "photo" }
@@ -904,7 +922,7 @@ describe("queued auxiliary edits", () => {
     const state: { queueEdit?: typeof draft } = {}
     const bindings = {
       threadId: "thread", isBtwSubmissionBlocked: () => false, hasActiveGoalRunning: false,
-      getQueuedMessage: () => draft, referencedDesignSnapshots: () => ["snapshot"],
+      getQueuedMessage: () => draft, referencedDesignSnapshots: () => ["snapshot"], parseCompactCommand,
       validateDesignDraft: vi.fn().mockResolvedValue(null),
       threadContext: { getThreadState: () => state },
       guidingQueuedMessageIdsRef: { current: new Set() }, updateQueuedMessage: vi.fn()
@@ -998,10 +1016,17 @@ function renderComposer(overrides: Record<string, unknown> = {}): string {
     inputDisabled: false,
     composerControlsDisabled: false,
     firstSideQuestionPending: false,
+    contextCompaction: null,
     contextReminderPending: false,
     readOnly: false,
     input: "",
     inputPlaceholder: "输入消息",
+    compactDraftText,
+    draftInline: undefined,
+    attachments: [],
+    mentionedFiles: [],
+    selectedSkill: null,
+    selectedBuiltinBrowser: false,
     inputRef: { current: null },
     inline: new InlineComposerSession(),
     attachmentV2WriteEnabled, legacyLiteralAttachmentError, compositionDraft: { current: null }, compositionText: null,
@@ -1110,6 +1135,18 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
   const bindings = {
     submissionBlocked: false,
     input: "/btw What changed?",
+    parseCompactCommand,
+    contextCompaction: null,
+    isLoading: false,
+    pendingApproval: null,
+    pendingUserInput: null,
+    approvalQueue: [],
+    queuedMessages: [],
+    activeImageReceipt: null,
+    imageReceiptCheckPending: false,
+    submitInFlightRef: { current: new Set<string>() },
+    currentThreadIdRef: { current: "thread" },
+    toast: { info: vi.fn(), error },
     presentedDelivery: { current: undefined },
     surface: "default",
     desktopBtw: true,
@@ -1117,10 +1154,15 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     workspaceFiles: [],
     loadMoreWorkspaceMentionFiles: vi.fn(),
     inputCaret: 0,
+    botCaret: 0,
+    draftBotMentions: [],
     hasPendingFilePayload: false,
     selectedSkill: null,
     selectedBuiltinBrowser: false,
     draftBotReplyTo: null,
+    draftInline: undefined,
+    compactDraftText,
+    mentionedFiles: [],
     managedTurn: undefined,
     managedTurnRef: { current: undefined },
     attachments: [],
@@ -1143,11 +1185,12 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     enabledSkillsForSlash: [],
     inline: new InlineComposerSession(),
     THREAD_ATTACHMENT_SURFACES, attachmentV2WriteEnabled, legacyLiteralAttachmentError,
-    hasNarrowedAttachmentSelection, SELECTION_REFERENCE_ERROR, toast: { error },
+    hasNarrowedAttachmentSelection, SELECTION_REFERENCE_ERROR,
     fairTextEnabled: () => true, selectionEntry: "ordinary",
     useSlashCommands: (params: Parameters<typeof buildSlashPopoverMode>[0]) => ({ mode: buildSlashPopoverMode(params) }),
     useAtFileMentions: (params: { disabled: boolean }) => params,
     BUILTIN_BROWSER_COMMAND,
+    BOT_WORK_SLASH_COMMANDS,
     BTW_SLASH_COMMANDS,
     isBtwSubmissionBlocked: () => false,
     getSideQuestion: () => undefined,
@@ -1157,6 +1200,8 @@ function bindSideSubmit(overrides: Record<string, unknown>, route: Record<string
     ...overrides
   }
   const predicateNames = [
+    "manualCompactionRunning",
+    "compactDraft",
     "SIDE_COMPOSER_SLASH_COMMANDS",
     "sideComposer",
     "sideParentAvailable",
@@ -1490,6 +1535,23 @@ function bindQueuedReceipt(
   return { ...bindings, drain, reconcile, state }
 }
 
+it("keeps the Bot audience control beside submit inside the native composer", () => {
+  const placements: string[] = []
+  function visit(node: ts.Node) {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "composerSendAction") {
+      const bar = ts.findAncestor(node, parent => ts.isJsxElement(parent) &&
+        parent.openingElement.attributes.properties.some(attr =>
+          ts.isJsxAttribute(attr) && attr.name.getText(source) === "data-composer-actions"))
+      const side = ts.findAncestor(node, ts.isJsxElement)
+      if (bar && side && side !== bar) placements.push(side.getText(source))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  expect(placements).toHaveLength(1)
+  expect(placements[0]).toContain('type="submit"')
+})
+
 it.each([false, true])("resumes the main queue after leaving fullscreen preview (compact: %s)", async compactEnabled => {
   const app = ts.createSourceFile("App.tsx", readFileSync(new URL("../App.tsx", import.meta.url), "utf8"),
     ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
@@ -1710,8 +1772,105 @@ describe("Chat composer rendered decision guards", () => {
       const parent = bindSideSubmit({ input: "/" }, route)
       expect(parent.sideEntryAvailable).toBe(false)
       expect(parent.slashMode).toMatchObject({
-        kind: "slash", commands: [{ id: "goal" }, { id: BUILTIN_BROWSER_COMMAND.id }]
+        kind: "slash", commands: [{ id: "goal" }, { id: BUILTIN_BROWSER_COMMAND.id }, { id: "compact" }]
       })
+    }
+  )
+
+  it("keeps pasted or dropped files out of the text-only command editor", () => {
+    const script = ts.transpileModule(`const guard = ${findCallback("guardCompactTransfer")}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const guard = new Function("toast", "setDragOver", script + "\nreturn guard")({ info: vi.fn() }, vi.fn())
+    for (const key of ["clipboardData", "dataTransfer"]) {
+      const plain = { files: [], items: [], types: ["text/plain"] }
+      const event = { preventDefault: vi.fn(), stopPropagation: vi.fn() }
+      guard({ ...event, [key]: plain })
+      expect(event.preventDefault).not.toHaveBeenCalled()
+      for (const data of [{ files: [{}] }, { items: [{ kind: "file" }] }, { types: ["image/png", "text/plain"] }]) {
+        guard({ ...event, [key]: { ...plain, ...data } })
+      }
+      expect(event.preventDefault).toHaveBeenCalledTimes(3)
+      expect(event.stopPropagation).toHaveBeenCalledTimes(3)
+    }
+  })
+
+  it("shows only editable instructions after selection and hides the command while compressing", () => {
+    const input = "/compact 保留文件名和待办"
+    const ready = renderComposer({ input })
+    expect(ready).toContain("保留文件名和待办")
+    expect(ready).not.toContain("/compact")
+    expect(ready).toContain('aria-disabled="true"')
+    const running = renderComposer({ input, contextCompaction: { phase: "started", manualThreadId: "thread" } })
+    expectAvailability(running, true)
+    expect(running).not.toContain("保留文件名和待办")
+    expect(renderComposer({ input: "/compactly 保留原文" })).toContain("/compactly 保留原文")
+    expect(renderComposer({ input, surface: "bot", managedTurn: {} })).toContain(input)
+  })
+
+  it.each([["/compact", ""], ["/compact 保留文件名和待办", "保留文件名和待办"]])(
+    "routes %s to compaction without submitting a chat turn", async (input, focus) => {
+      const compactContext = vi.fn(async () => "completed")
+      const setInput = vi.fn()
+      const chat = bindSideSubmit({
+        input, compactContext, setInput, threadContext: { getThreadState: () => ({ draftInput: input }) }
+      })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).toHaveBeenCalledExactlyOnceWith(focus)
+      expect(setInput).toHaveBeenCalledExactlyOnceWith("")
+    }
+  )
+
+  it.each(["/compact", "/compact 保留报错原文"])("handles %s locally in the Bot work composer", async input => {
+    const compactContext = vi.fn(async () => "completed")
+    const setInput = vi.fn()
+    const managedTurn = {
+      manualCompactionWorkId: "work-1", submitDraft: vi.fn(),
+      mentionOptions: { filesOnly: true, bots: [], groups: [] }
+    }
+    const surface = "bot"
+    expect(bindSideSubmit({ surface, managedTurn, input: "/" }).slashMode).toMatchObject({
+      kind: "slash", commands: [{ id: "compact" }]
+    })
+    const chat = bindSideSubmit({
+      input, surface, managedTurn, compactContext, setInput,
+      threadContext: { getThreadState: () => ({ draftInput: input }) }
+    })
+    expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+    expect(compactContext).toHaveBeenCalledExactlyOnceWith(input.slice(8).trim(), "work-1")
+    expect(managedTurn.submitDraft).not.toHaveBeenCalled()
+    expect(setInput).toHaveBeenCalledExactlyOnceWith("")
+  })
+
+  it.each([undefined, {}, { ownerConversation: true }, { manualCompactionWorkId: "work-1" },
+    { manualCompactionWorkId: "work-1", ownerConversation: true }])(
+    "does not offer the workbench browser on Bot surfaces: %j", managedTurn => {
+      for (const input of ["/browser", "/内置浏览器", "/网页操作"]) {
+        const { slashMode } = bindSideSubmit({ surface: "bot", managedTurn, input })
+        expect(slashMode).toMatchObject({ kind: "slash", commands: [] })
+      }
+    }
+  )
+
+  it.each([{}, { ownerConversation: true }, { mentionOptions: { bots: [], groups: [] } }])(
+    "keeps /compact out of other Bot composers: %j", async managedTurn => {
+      const compactContext = vi.fn()
+      expect(bindSideSubmit({ surface: "bot", managedTurn, input: "/" }).slashMode)
+        .toMatchObject({ kind: "slash", commands: [] })
+      const chat = bindSideSubmit({ surface: "bot", managedTurn, input: "/compact", compactContext })
+      expect(chat.slashMode).toMatchObject({ kind: "slash", commands: [] })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([{ isLoading: true }, { pendingApproval: {} }, { pendingUserInput: {} }, { queuedMessages: [{}] },
+    { selectedSkill: {} }, { hasPendingFilePayload: true }, { managedTurn: {} }, { surface: "btw" }])(
+    "never sends or queues blocked /compact commands: %j", async guard => {
+      const compactContext = vi.fn()
+      const chat = bindSideSubmit({ input: "/compact 重点保留结论", compactContext, ...guard })
+      expect(await chat.submit({ preventDefault: vi.fn() })).toBeUndefined()
+      expect(compactContext).not.toHaveBeenCalled()
     }
   )
 

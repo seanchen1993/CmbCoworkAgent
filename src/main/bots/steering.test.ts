@@ -43,6 +43,7 @@ function fixture() {
   let waiting!: (value: boolean) => void
   const yieldToUser = vi.fn()
   const dismissQuestion = vi.fn()
+  const skipIntroductionQuestion = vi.fn<NonNullable<BotRunLease["skipIntroductionQuestion"]>>(() => false)
   const acquire = vi.fn<BotRunPort["acquire"]>(() => {
     if (!first) return null
     first = false
@@ -54,6 +55,7 @@ function fixture() {
       steer,
       yieldToUser,
       dismissQuestion,
+      skipIntroductionQuestion,
       release: vi.fn()
     }
   })
@@ -76,6 +78,7 @@ function fixture() {
     onSettled,
     yieldToUser,
     dismissQuestion,
+    skipIntroductionQuestion,
     wait: (value: boolean) => waiting(value)
   }
 }
@@ -262,6 +265,39 @@ async function running(f: ReturnType<typeof fixture>) {
   f.host.onSteeringReady(root.id)
   return root
 }
+
+it("keeps project messages on their own knowledge grant when the same Bot returns as owner", async () => {
+  const f = fixture()
+  const replacement = f.store.create({ name: "Replacement", instructions: "", modelRef: null, color: "#ea2845" })
+  f.store.setProjectConfig("pay", f.bot.id)
+  const threadId = f.store.ensureProjectMainThread("pay", () => {}).mainThreadId!
+  const enqueue = (requestId: string) => f.store.enqueue({ botId: f.bot.id, requestId, message: requestId },
+    { kind: "user" }, undefined, threadId)
+  const old = enqueue("old")
+  f.host.resume()
+  await vi.waitFor(() => expect(f.store.getTask(old.id).state).toBe("running"))
+  const oldQueued = enqueue("old-queued")
+  f.host.onSteeringReady(old.id)
+  expect(f.injections.has(oldQueued.id)).toBe(true)
+
+  f.store.setProjectConfig("pay", replacement.id)
+  f.store.setProjectConfig("pay", f.bot.id)
+  expect(f.store.ensureProjectMainThread("pay", () => {}).mainThreadId).toBe(threadId)
+  const fresh = enqueue("fresh")
+  f.host.onSteeringReady(old.id)
+  expect(f.injections.has(fresh.id)).toBe(false)
+  expect(f.store.injectIntoRun(fresh.id, old.id)).toBe(false)
+  expect(f.store.getTask(fresh.id)).toMatchObject({ state: "queued" })
+
+  f.finish({ state: "completed", result: "Old turn finished" })
+  await vi.waitFor(() => expect(f.store.getTask(old.id).state).toBe("completed"))
+  f.store.transition(fresh.id, "running")
+  expect(f.store.injectIntoRun(oldQueued.id, fresh.id)).toBe(false)
+  expect(f.store.getTask(oldQueued.id).state).toBe("queued")
+  const supplement = enqueue("fresh-supplement")
+  expect(f.store.injectIntoRun(supplement.id, fresh.id)).toBe(true)
+  expect(f.store.getTask(supplement.id).injectedInto).toBe(fresh.id)
+})
 
 describe("independent work uses beta's interactive inbox", () => {
   it.each(["running", "waiting", "cancelled"] as const)(
@@ -671,6 +707,58 @@ describe("Bot messages during a user run", () => {
     f.finish({ state: "completed", result: "Actual result" })
     await vi.waitFor(() => expect(f.store.getTask(child.id).state).toBe("completed"))
     expect(f.acquire).toHaveBeenCalledOnce()
+  })
+  it.each(["text", "skill", "attachment"])("starts the first message as its own turn after skipping the welcome (%s)", async (kind) => {
+    const f = fixture()
+    f.host.introduce(f.bot.id)
+    await vi.waitFor(() => expect(f.acquire).toHaveBeenCalledOnce())
+    const intro = f.acquire.mock.calls[0][1]
+    f.host.onSteeringReady(intro.id)
+    f.wait(true)
+    f.skipIntroductionQuestion.mockImplementation((stillPending) => {
+      expect(stillPending()).toBe(true)
+      f.wait(false)
+      f.finish({ state: "superseded", result: "" })
+      return true
+    })
+    const execute = vi.fn(async () => ({ state: "completed" as const, result: "实际消息已处理" }))
+    f.acquire.mockImplementation((_bot, task) => ({
+      execute: () => {
+        if (kind === "attachment") f.host.acceptDesktopImageInput(task.id)
+        return execute()
+      },
+      release: vi.fn()
+    }))
+    const explicitSkill = kind === "skill" ? { name: "review", path: "/registered/review/SKILL.md" } : undefined
+    const userText = "帮我检查这份报告"
+    let inputFileIds: string[] | undefined
+    let attachmentSubmission
+    if (kind === "attachment") {
+      f.store.attachmentEndpoint = () => ({ modelId: "text", capability: "text" })
+      const file = f.store.retainInputFile(f.bot.id, {
+        filename: "orders.csv", filePath: "", content: "id,count\nA,3", mimeType: "text/csv",
+        size: 12, truncated: false, textSource: { firstAuthorOffset: 0 }
+      }, "/held")
+      inputFileIds = [file.botInputId!]
+      const parts = [{ type: "text" as const, text: userText }, { type: "attachment" as const, attachmentId: file.botInputId! }]
+      attachmentSubmission = { userText, parts, recipients: f.store.preflightAttachments({
+        botId: f.bot.id, targetBotIds: [f.bot.id], userText, inputIds: inputFileIds
+      }) }
+    }
+    const input = await f.host.sendDesktopMessage({
+      botId: f.bot.id, requestId: "first-user", message: userText, explicitSkill, inputFileIds, attachmentSubmission
+    })
+
+    await vi.waitFor(() => expect(f.store.getTask(input.id).state).toBe("completed"))
+    expect(f.store.getTask(intro.id).state).toBe("superseded")
+    expect(f.store.getTask(input.id).injectedInto).toBeUndefined()
+    expect(f.store.getTask(input.id).origin).toMatchObject({
+      kind: "user", ...(explicitSkill ? { explicitSkill } : {}),
+      ...(inputFileIds ? { inputFileIds, attachmentDelivery: expect.any(Object) } : {})
+    })
+    expect(f.skipIntroductionQuestion).toHaveBeenCalledOnce()
+    expect(f.steer).not.toHaveBeenCalled()
+    expect(execute).toHaveBeenCalledOnce()
   })
   it("offers early arrivals when the original runtime is ready without polling", async () => {
     const f = fixture()

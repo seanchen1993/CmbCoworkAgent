@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from "react"
 import type { SkillMetadata } from "@/types"
 import { isGoalClearAlias, splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { BUILTIN_BROWSER_COMMAND } from "../builtin-browser/builtin-browser"
+import { COMPACT_COMMAND_PREFIX } from "../../../../shared/context-compaction-events"
 
 export type SlashCommandItem = {
   id: string
@@ -22,6 +23,19 @@ export type PopoverMode =
       skills: SkillMetadata[]
     }
 
+const COMPACT_COMMAND: SlashCommandItem = {
+  id: "compact",
+  title: "压缩上下文",
+  command: "/compact",
+  usage: "/compact [压缩要求]",
+  description: "整理当前对话，可指定要保留的内容",
+  insertText: COMPACT_COMMAND_PREFIX,
+  keywords: ["compact", "压缩", "上下文", "摘要", "总结"]
+}
+
+// Bot-managed threads use bot_browser. The workbench browser shortcut is desktop-only.
+export const BOT_WORK_SLASH_COMMANDS = [COMPACT_COMMAND]
+
 const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
   {
     id: "goal",
@@ -32,7 +46,8 @@ const GENERAL_SLASH_COMMANDS: SlashCommandItem[] = [
     insertText: "/goal ",
     keywords: ["goal", "目标", "长期任务", "自动续跑", "完成条件"]
   },
-  BUILTIN_BROWSER_COMMAND
+  BUILTIN_BROWSER_COMMAND,
+  COMPACT_COMMAND
 ]
 
 export const BTW_SLASH_COMMANDS: SlashCommandItem[] = [

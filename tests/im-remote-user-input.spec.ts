@@ -117,6 +117,7 @@ async function createContext(
       tag: string
       json: string
       botEventId?: string
+      botBindingRef?: string
       conversationKey?: string
     }>,
     /** When set, a send stays in flight until it resolves. */
@@ -133,6 +134,7 @@ async function createContext(
         tag: string
         content: unknown
         botEventId?: string
+        botBindingRef?: string
         conversationKey?: string
       }) => {
         cardSends.sent += 1
@@ -140,6 +142,7 @@ async function createContext(
           tag: card.tag,
           json: JSON.stringify(card.content),
           botEventId: card.botEventId,
+          botBindingRef: card.botBindingRef,
           conversationKey: card.conversationKey
         })
         if (cardSends.hold) await cardSends.hold
@@ -308,20 +311,29 @@ async function testPromptAndSingleUseOptionAnswer(): Promise<void> {
     assert.equal(context.cardInteractions.list().length, 1)
     assert.equal(context.sendPendingCount(), 0, "nothing was queued to drain")
     const card = context.cardJson()
-    const components: Array<{ type: string; list?: Array<{ content: string }> }> = JSON.parse(card)
+    const components: Array<{
+      type: string
+      list?: Array<{ content: string }>
+      inputControlArray?: Array<{ title: string; optionArray?: Array<{ text: string; value: string }> }>
+    }> = JSON.parse(card)
     const formIndex = components.findIndex((component) => component.type === "interactive")
-    assert.ok(formIndex > 0, "the standard robot sends an answer form below the question")
-    const bodyIndex = components.slice(0, formIndex).findIndex(
-      (component) => component.type === "content" && component.list?.[0]?.content === "导出格式用哪种？"
-    )
-    assert.ok(bodyIndex > 0, "the question title precedes the body")
-    assert.deepEqual(components[bodyIndex - 1].list, [{ type: [1], content: "问题一：格式" }])
-    // The client renders the list as adjacent rich-text spans, with no implicit line break.
-    assert.deepEqual(components[bodyIndex].list?.map((span) => span.content).join("").split("\n"), [
+    assert.ok(formIndex > 0)
+    const body = components.slice(0, formIndex).filter((component) => component.type === "content")
+    const heading = body.findIndex((component) => component.list?.[0]?.content === "问题一：格式")
+    assert.ok(heading >= 0)
+    assert.deepEqual(body[heading].list, [{ type: [1], content: "问题一：格式" }])
+    const selector = components[formIndex].inputControlArray?.[0]
+    assert.equal(selector?.title, "问题一：格式")
+    assert.deepEqual(body[heading + 1].list?.map((span) => span.content).join("").split("\n"), [
       "导出格式用哪种？",
       "1. CSV (Recommended)（兼容性最好。）",
       "2. Excel（保留表格格式。）",
       "3. JSON（便于程序读取。）"
+    ])
+    assert.deepEqual(selector?.optionArray, [
+      { text: "1. CSV (Recommended)", value: "0" },
+      { text: "2. Excel", value: "1" },
+      { text: "3. JSON", value: "2" }
     ])
     assert(!card.includes("A1B2C3"), card)
 
@@ -750,25 +762,38 @@ async function testASwitchDuringTheCardSendStillHandsTheQuestionOver(): Promise<
   }
 }
 
-async function testBotGroupCardRoundtripAndRouteRevocation(): Promise<void> {
+async function testBotGroupCardRoundtripAndRouteRevocation(origin: "group" | "dm"): Promise<void> {
   const context = await createContext()
   let active = true
   const disconnect = botInteractionRoutes.setTransport(() => true)
-  const detach = botInteractionRoutes.register({
+  const group = {
     realm: "gateway-a",
     principalId: ROUTE.principalId,
     conversationKey: "bot-group",
-    kind: "group",
+    kind: "group" as const,
     threadId: "thread-1",
     prefix: "【群任务】",
-    botEventId: "source-event",
-    senderId: "requester",
     isCurrent: () => active
-  })
+  }
+  const source = {
+    ...group,
+    kind: origin,
+    conversationKey: origin === "dm" ? ROUTE.conversationKey : group.conversationKey,
+    botEventId: "source-event",
+    senderId: "requester"
+  }
+  const detach = origin === "group"
+    ? botInteractionRoutes.register(source)
+    : botInteractionRoutes.registerThread(group.threadId, {
+        route: source,
+        forQuestion: () => ({ ...group, botBindingRef: "binding:bot-group:1" })
+      })
   try {
     const request = userInputRequest({ requestId: "bot-question" })
     await context.publish(request)
-    assert.equal(context.cardSends.cards[0].botEventId, "source-event")
+    assert.equal(context.cardSends.sent, 1)
+    assert.equal(context.cardSends.cards[0].botEventId, origin === "group" ? "source-event" : undefined)
+    assert.equal(context.cardSends.cards[0].botBindingRef, origin === "dm" ? "binding:bot-group:1" : undefined)
     assert.equal(context.cardSends.cards[0].conversationKey, "bot-group")
     assert.match(await context.service.resolveAnswer({ ...ROUTE, argument: "A1B2C3 1" }), /不属于/)
     assert.match(
@@ -889,7 +914,8 @@ async function testBotGroupTextAnswerFromAnotherMemberWinsOnce(): Promise<void> 
 }
 
 async function main(): Promise<void> {
-  await testBotGroupCardRoundtripAndRouteRevocation()
+  await testBotGroupCardRoundtripAndRouteRevocation("group")
+  await testBotGroupCardRoundtripAndRouteRevocation("dm")
   await testBotGroupTextAnswerFromAnotherMemberWinsOnce()
   await testAHeldBackQuestionIsResentOnceAsText()
   await testAnAnsweredQuestionIsNotResent()

@@ -6,7 +6,7 @@ import { chromium } from "playwright"
 import type { BotDefinition, UpdateBotInput } from "../src/shared/bots/contracts"
 
 type FixtureWindow = Window & {
-  fixture: { bots: BotDefinition[]; updates: UpdateBotInput[]; fail: boolean }
+  fixture: { bots: BotDefinition[]; updates: UpdateBotInput[]; fail: boolean; actions: unknown[][] }
 }
 
 async function main() {
@@ -18,13 +18,25 @@ async function main() {
 import React, {useState} from "react";
 import {createRoot} from "react-dom/client";
 import {BotMemoryPanel} from "./src/renderer/src/components/bots/BotMemoryPanel";
+import {BotSchedulePanel} from "./src/renderer/src/components/bots/BotSchedulePanel";
 const base={hostId:"local",threadId:"thread",name:"Synthetic Bot",instructions:"Synthetic role",modelRef:null,color:"#123456",archived:false,version:1,createdAt:1,updatedAt:1};
-const f=window.fixture={bots:[{...base,id:"a"},{...base,id:"b",memoryMode:"disabled"}],updates:[],fail:false};
+const f=window.fixture={bots:[{...base,id:"a"},{...base,id:"b",memoryMode:"disabled"}],updates:[],fail:false,actions:[]};
 function App(){
   const [selected,select]=useState(0),[bots,setBots]=useState(f.bots);
+  const [project,setProject]=useState(null),[schedules,setSchedules]=useState([]);
   const [client]=useState(()=>({
     hostId:"local",
-    listMemory:async id=>[{id:"fact",name:"Saved preference "+id,content:"Durable content "+id,version:"v1"}],
+    listMemory:async (id,groupId,thread)=>{
+      if(!thread) return [{id:"fact",name:"Saved preference "+id,content:"Durable content "+id,version:"v1"}];
+      f.actions.push(["list",groupId,thread]);
+      return [{id:"prior",name:"Project "+thread,content:"Previous content",scope:{kind:"group",groupId},version:"v2"}];
+    },
+    writeMemory:async (id,input,thread)=>f.actions.push(["write",input.scope,thread]),
+    saveSchedule:async (id,input,edit,binding)=>{
+      f.actions.push(["save",id,edit?.projectMainThreadId ?? binding?.projectMainThreadId]);
+      setSchedules([{...input,botId:id,id:"routine",timezone:"UTC",nextRunAt:null,version:1}]);
+    },
+    removeSchedule:async (id,version,thread)=>{f.actions.push(["remove",id,thread]);setSchedules([])},
     subscribe:()=>()=>{},
     update:async input=>{
       f.updates.push(input);
@@ -38,7 +50,11 @@ function App(){
     }
   }));
   return <><button onClick={()=>select(selected===0?1:0)}>切换测试 Bot</button>
-    <BotMemoryPanel key={bots[selected].id} bot={bots[selected]} client={client} peers={bots}/>
+    <button onClick={()=>setProject(project==="alpha"?"beta":"alpha")}>切换测试项目</button>
+    <BotMemoryPanel key={project ?? bots[selected].id} bot={bots[selected]} client={client} peers={bots}
+      projectMainThreadId={project ?? undefined} groupId={project?"space:"+project:undefined}/>
+    {project && <BotSchedulePanel key={"routine-"+project} projectMainThreadId={project} botId={bots[selected].id}
+      schedules={schedules} client={client}/>}
   </>;
 }
 createRoot(document.getElementById("root")).render(<App/>);
@@ -60,7 +76,8 @@ createRoot(document.getElementById("root")).render(<App/>);
     const page = await browser.newPage({ viewport: { width: 420, height: 760 } })
     const errors: string[] = []
     page.on("pageerror", (error) => errors.push(error.message))
-    await page.setContent('<div id="root"></div>')
+    await page.route("https://bots.test/**", route => route.fulfill({ body: '<div id="root"></div>', contentType: "text/html" }))
+    await page.goto("https://bots.test/")
     await page.addScriptTag({ content: result.outputFiles[0].text })
     const setting = page.getByRole("switch", { name: "Bot 长期记忆" })
     await setting.waitFor()
@@ -103,6 +120,34 @@ createRoot(document.getElementById("root")).render(<App/>);
     await page.getByRole("button", { name: "切换测试 Bot" }).click()
     await page.getByText("Saved preference b", { exact: true }).waitFor()
     assert.equal(await setting.isChecked(), false)
+    await page.setViewportSize({ width: 340, height: 640 })
+    const switchProject = page.getByRole("button", { name: "切换测试项目" })
+    await switchProject.click()
+    await page.getByText("Project alpha", { exact: true }).waitFor()
+    await page.getByRole("button", { name: "添加记忆" }).click()
+    assert.equal(await page.getByRole("combobox", { name: "记忆使用范围" }).innerText(), "项目内")
+    await page.getByLabel("名称").fill("Alpha preference")
+    await page.getByLabel("内容").fill("Project preference")
+    await page.getByRole("button", { name: "保存" }).click()
+    await page.getByText("Project alpha", { exact: true }).waitFor()
+    await page.getByRole("button", { name: "创建例行任务" }).click()
+    const dialog = page.getByRole("dialog")
+    await dialog.getByLabel("名称").fill("Alpha schedule")
+    await dialog.getByLabel("工作内容").fill("Review updates")
+    await dialog.getByRole("button", { name: "保存" }).click()
+    await page.getByRole("button", { name: "暂停例行任务" }).click()
+    await page.getByRole("button", { name: "编辑例行任务" }).click()
+    await dialog.getByRole("button", { name: "删除", exact: true }).click()
+    await dialog.getByRole("button", { name: "确认删除" }).click()
+    await switchProject.click()
+    await page.getByText("Project beta", { exact: true }).waitFor()
+    assert.equal(await page.getByText("Project alpha", { exact: true }).count(), 0)
+    const actions = await page.evaluate(() => (window as FixtureWindow).fixture.actions)
+    assert.deepEqual(actions.filter(([name]) => name !== "list"), [
+      ["write", { kind: "group", groupId: "space:alpha" }, "alpha"],
+      ["save", "b", "alpha"], ["save", "b", "alpha"], ["remove", "routine", "alpha"]
+    ])
+    assert.deepEqual(actions.at(-1), ["list", "space:beta", "beta"])
     assert.deepEqual(errors, [])
     console.log(
       "Bot memory settings: default on, toggling, isolation, retained entries and failed save passed"

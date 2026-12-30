@@ -2,6 +2,7 @@ import { createHash } from "crypto"
 import { existsSync, readFileSync, writeFileSync } from "fs"
 import { join } from "path"
 import { getOpenworkDir } from "../storage"
+import { isBotRuntime } from "../bots/template-scope"
 import type { McpCapabilityTool, McpInvocationResult } from "./capability-types"
 import { getMcpErrorMessage, getUsefulMcpResultData } from "./result-utils"
 
@@ -214,7 +215,8 @@ export function recordSuccessfulToolExample(
   tool: McpCapabilityTool,
   result: McpInvocationResult
 ): void {
-  if (result.isError) return
+  // The global example cache contains real result values and has no Bot or audience boundary.
+  if (result.isError || isBotRuntime()) return
 
   const store = loadStore()
   store.entries[tool.capabilityId] = {
@@ -228,6 +230,7 @@ export function recordSuccessfulToolExample(
 export function getStoredToolExample(
   tool: Pick<McpCapabilityTool, "capabilityId" | "inputSchema" | "outputSchema">
 ): StoredMcpToolExampleEntry | null {
+  if (isBotRuntime()) return null
   const store = loadStore()
   const entry = store.entries[tool.capabilityId]
   if (!entry) return null

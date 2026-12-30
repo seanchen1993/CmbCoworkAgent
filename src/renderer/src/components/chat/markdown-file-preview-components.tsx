@@ -10,6 +10,7 @@ import {
 } from "@/lib/markdown-file-preview-links"
 import { resolveResourcePreviewPaths } from "@/lib/resource-preview-paths"
 import { useThreadStateSelector } from "@/lib/thread-context"
+import { botFileLabel } from "../../../../shared/bots/file-delivery"
 import { parseBotWorkAttachmentHref } from "../../../../shared/bots/work-history"
 import type { FileInfo } from "@/types"
 import {
@@ -236,20 +237,22 @@ export function useMarkdownFilePreviewComponents({
         // Older answers may contain ephemeral document links.
         if (href.startsWith("#doc-")) return <span>{children}</span>
         if (href.startsWith("#bot-history/") || href.startsWith("#bot-thread-history/") || href.startsWith("#bot-work/")) {
+          const attachment = parseBotWorkAttachmentHref(href)
+          const label = attachment && typeof children === "string" ? botFileLabel(children) : children
           return openHistorySource ? (
             <button
               type="button"
               className="bot-history-citation"
               data-history-source={href}
-              title={parseBotWorkAttachmentHref(href) ? "预览附件" :
+              title={attachment ? (label !== children ? String(children) : "预览附件") :
                 href.startsWith("#bot-work/") ? "查看原任务" : "打开原会话并定位这条消息"}
               onClick={() => openHistorySource(href)}
             >
-              {children}
+              {label}
               <ArrowUpRight size={12} aria-hidden="true" />
             </button>
           ) : (
-            <span>{children}</span>
+            <span>{label}</span>
           )
         }
         const relativeBotFile =

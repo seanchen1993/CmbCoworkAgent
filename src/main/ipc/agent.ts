@@ -23,7 +23,7 @@ import {
   readCommittedCoordinatorNotifications
 } from "../agent/coordinator-notification-delivery"
 import { assertWorkConversationEntry } from "../bots/conversation-link-authority"
-import { appendBotTurnContext } from "../agent/bot-turn-context"
+import { prepareBotTurnInput } from "../agent/bot-turn-context"
 import { providerInputProjection } from "../bots/provider-input-projection"
 import { isPersonalMemoryEnabled } from "../agent/personal-context"
 import { foregroundToolPolicy } from "../agent/foreground-tool-policy"
@@ -96,7 +96,7 @@ import {
   isCoordinatorModeForcedForMetadata,
   isProjectModeAgentTeamEnabled
 } from "../../shared/project-mode-agent-team"
-import { HumanMessage, SystemMessage, type AIMessageChunk, type BaseMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, SystemMessage, type AIMessageChunk, type BaseMessage } from "@langchain/core/messages"
 import {
   getDurableRuntimeTail,
   getForkableReplyId,
@@ -143,6 +143,7 @@ import {
   flushStrict,
   getDb,
   getThreadCore,
+  getThreadMetadataRow,
   hasOrderedThreadGraphTranscriptBoundaries,
   isFirstThreadUserMessage,
   getThreadMessageIdentityContext,
@@ -370,6 +371,7 @@ import {
   isRetryableApiError,
   isRetryableManagedProviderError,
   isEmptyModelResponseError,
+  isModelStreamIdleTimeout,
   isResumableStreamFailure,
   extractErrorDetail,
   getStatusInfo,
@@ -378,6 +380,7 @@ import {
   type ApiErrorSummary
 } from "../agent/failover"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
+import { hasModelOutput } from "../agent/model-response-diagnostics"
 import type { ModelRetryInfo } from "../../shared/model-retry-settings"
 import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { runHooks, type HookContext, type HookResultCallback } from "../hooks/runner"
@@ -494,8 +497,9 @@ import {
   type GoalJudgeDecision,
   type ThreadGoal
 } from "../agent/goals/types"
+import { createBotWorkGitRecorder } from "../services/bot-work-git-repositories"
 import { scheduleAutoInstallGitHooksForPath } from "../services/git-hook-service"
-import { markHarnessProjectSystemConstraintsLoaded } from "../harness-board/service"
+import { markHarnessProjectSystemConstraintsLoaded, readHarnessFeatureMetadata } from "../harness-board/service"
 import {
   handleAutoModeAgentCancelled,
   handleAutoModeAgentTurnEnd,
@@ -529,6 +533,7 @@ import {
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
   resolveHarnessFeatureBindingContext,
+  traceConversationForThread,
   resolveStandardTurnRouting,
   validateExplicitSkillReference,
   type HarnessAgentContext,
@@ -562,6 +567,7 @@ import {
   setCurrentDecisionTurn,
   type AgentRunExecutionContext
 } from "../agent/agent-run-service"
+import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import {
   assertBotModelCheckpoint,
   assertBotTaskContinuationCheckpoint,
@@ -629,6 +635,8 @@ function allowsForcedCoordinatorRequests(metadata: Record<string, unknown>): boo
 
 // Track active runs for cancellation
 const activeRuns = new Map<string, AbortController>()
+// A manual turn may reuse a thread whose metadata still names the previous managed run.
+const managedRunByController = new WeakMap<AbortController, string>()
 // A finished model turn can retain its controller during auto-commit and final delivery.
 const completedForegroundRuns = new WeakSet<AbortController>()
 const desktopImageInvokes = new Map<string, Set<AbortController>>()
@@ -1360,7 +1368,7 @@ function rejectDesktopRunForRemoteReadOnlyThread(
   window: BrowserWindow,
   channel: string
 ): boolean {
-  const metadata = parseStandardThreadMetadata(getThread(threadId)?.metadata).metadata
+  const metadata = parseStandardThreadMetadata(getThreadMetadataRow(threadId)?.metadata).metadata
   const historical = metadata.remoteState === "historical"
   const readOnlyInbox = metadata.targetKind === "inbox" && metadata.remoteReadOnly === true
   if (!historical && !readOnlyInbox) return false
@@ -2009,7 +2017,10 @@ interface TurnState {
   skillHookKeys: Set<string>
   stopContextCollector: StopHookContextCollector
   autoCommitSnapshot?: AgentGitSnapshot | null
+  botWorkGitRecorder?: ReturnType<typeof createBotWorkGitRecorder>
   runToken: string
+  // null records an unmanaged invoke. A restored checkpoint may have no in-memory origin.
+  managedRunId?: string | null
   turnId?: string
   userMessageId?: string
   fileChangeTurnId?: string
@@ -2051,6 +2062,7 @@ function resetTurnStateForNewInvoke(
   delete state.repetition
   delete state.fileChangeTurnId
   delete state.autoCommitSnapshot
+  delete state.botWorkGitRecorder
   clearAdoptionContext(threadId)
 }
 
@@ -2239,6 +2251,22 @@ function getThreadWorkspacePath(threadId: string): string | undefined {
 function startTurnStateRun(state: TurnState, runToken = uuid()): string {
   state.runToken = runToken
   return state.runToken
+}
+
+function registerManagedContinuation(
+  threadId: string,
+  state: TurnState,
+  controller: AbortController,
+  metadata: unknown
+): void {
+  const feature = readHarnessFeatureMetadata(metadata)
+  if (!feature) return
+  pendingNotificationScheduler.suppressAfterStop(threadId, false)
+  const runId = feature.runId
+  if (!runId || (state.managedRunId !== undefined && state.managedRunId !== runId)) return
+  if (!isActiveManagedRunSession(threadId, runId)) return
+  state.managedRunId = runId
+  managedRunByController.set(controller, runId)
 }
 
 function shouldDisposeTurnState(threadId: string, runToken: string): boolean {
@@ -4134,7 +4162,7 @@ async function finalizeAutoCommit({
 async function beginAutoCommitTracking(
   threadId: string,
   workspacePath: string | undefined,
-  options: { reuseSnapshot?: boolean; snapshot?: AgentGitSnapshot | null } = {}
+  options: { reuseSnapshot?: boolean; snapshot?: AgentGitSnapshot | null; botWorkGitRecorder?: TurnState["botWorkGitRecorder"] } = {}
 ): Promise<{
   snapshot: AgentGitSnapshot | null
   onFileMutation?: (filePath: string) => void
@@ -4154,7 +4182,7 @@ async function beginAutoCommitTracking(
     onFileMutation: workspacePath
       ? (filePath: string) => {
           recordAgentTouchedFile(threadId, workspacePath, filePath)
-          scheduleAutoInstallGitHooksForPath(workspacePath, filePath)
+          scheduleAutoInstallGitHooksForPath(workspacePath, filePath, options.botWorkGitRecorder)
         }
       : undefined
   }
@@ -5685,7 +5713,7 @@ export function buildDesktopRunHooks(
   channel: string,
   isActive: () => boolean = () => true,
   managedThreadId: string | undefined,
-  desktopMode: AgentMode | false
+  toolSource: AgentMode | "bot" | false
 ): {
   retryHooks: ModelRetryHooks
   observeTool?: ObserveTool
@@ -5723,8 +5751,11 @@ export function buildDesktopRunHooks(
       })
     }
   }
-  if (!desktopMode || managedThreadId || isManagedTransportWindow(window)) return { retryHooks }
-  if (desktopMode === "coordinator") {
+  // Only the local Bot host can observe its managed transport. Other managed
+  // runs retain retry hooks without receiving desktop or child tool events.
+  if (!toolSource || (toolSource !== "bot" && managedThreadId) ||
+      isManagedTransportWindow(window) !== (toolSource === "bot")) return { retryHooks }
+  if (toolSource === "coordinator") {
     return { retryHooks, desktopAgentPhases: true, openWorkerPhases: workerToolViews.open }
   }
   const observeTool: ObserveTool = call => {
@@ -5735,6 +5766,7 @@ export function buildDesktopRunHooks(
       }
     }
   }
+  if (toolSource === "bot") return { retryHooks, observeTool }
   const observeChildTool: ObserveChildTool = (owner, invocation) => {
     const attempt = candidate.attempt
     return toolPhase => {
@@ -5750,7 +5782,7 @@ export function buildDesktopRunHooks(
   // Workflow mode can also call task directly. Only normal mode observes the main graph.
   return {
     retryHooks,
-    observeTool: desktopMode === "normal" ? observeTool : undefined,
+    observeTool: toolSource === "normal" ? observeTool : undefined,
     observeChildTool,
     desktopAgentPhases: true
   }
@@ -5986,6 +6018,25 @@ interface StreamDisconnectRetryResult<T> {
   stream?: AsyncIterable<T>
 }
 
+// Opening a graph stream only creates the iterator. It can replay checkpoint
+// values and then wait for the model, so keep the timeout notice until a
+// meaningful model output arrives or the resumed stream ends.
+async function* clearRetryOnMessage<T>(stream: AsyncIterable<T>, clear: () => void): AsyncIterable<T> {
+  let pending = true
+  try {
+    for await (const frame of stream) {
+      const message = pending && Array.isArray(frame) && frame[0] === "messages" ? frame[1]?.[0] : undefined
+      if (AIMessage.isInstance(message) && hasModelOutput(message)) {
+        pending = false
+        clear()
+      }
+      yield frame
+    }
+  } finally {
+    if (pending) clear()
+  }
+}
+
 export async function retryStreamAfterDisconnect<T>(
   error: unknown,
   retries: number,
@@ -6004,13 +6055,15 @@ export async function retryStreamAfterDisconnect<T>(
   while (isResumableStreamFailure(retryError) && nextRetries < STREAM_DISCONNECT_MAX_RETRIES) {
     if (abortSignal.aborted || !isActive()) throw retryError
 
-    const emptyResponse = isEmptyModelResponseError(retryError)
+    const idleTimeout = isModelStreamIdleTimeout(retryError)
+    const reason = idleTimeout
+      ? "模型响应超时"
+      : isEmptyModelResponseError(retryError) ? "模型返回空响应" : "流连接中断"
     nextRetries += 1
     const delayMs = streamDisconnectRetryDelay(nextRetries)
     console.warn(
-      `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${emptyResponse ? "returned an empty response" : "stream disconnected"}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
+      `[Agent][Retry] ${label} ${modelId ?? "unknown"} ${reason}; retry ${nextRetries}/${STREAM_DISCONNECT_MAX_RETRIES}`
     )
-    const reason = emptyResponse ? "模型返回空响应" : "流连接中断"
     notifyStreamDisconnectRetry(window, channel, nextRetries, reason, delayMs)
     await new Promise((resolve) => setTimeout(resolve, delayMs))
     if (abortSignal.aborted || !isActive()) throw retryError
@@ -6019,6 +6072,12 @@ export async function retryStreamAfterDisconnect<T>(
       notifyStreamDisconnectRetry(window, channel, nextRetries, reason, 0)
       const stream = await resume()
       if (abortSignal.aborted || !isActive()) throw retryError
+      if (idleTimeout) {
+        const resumed = clearRetryOnMessage(stream, () => {
+          if (isActive() && !abortSignal.aborted) clearStreamDisconnectRetry(window, channel)
+        })
+        return { error: retryError, retries: nextRetries, stream: resumed }
+      }
       clearStreamDisconnectRetry(window, channel)
       return { error: retryError, retries: nextRetries, stream }
     } catch (retryErr) {
@@ -7060,17 +7119,31 @@ export function registerAgentHandlers(
 
   // Handle agent invocation with streaming. The transport-neutral run body is
   // registered here; the IPC listener below is only an adapter into this path.
-  registerActiveAgentRunInspector(hasActiveAgentRun)
+  registerActiveAgentRunInspector(hasActiveAgentRun, (threadId) => {
+    const controller = activeRuns.get(threadId)
+    const preparer = currentRunMessagePreparers.get(threadId)
+    return {
+      canSteer: !!controller && !controller.signal.aborted && !!preparer &&
+        preparer.runToken === getLocalThreadRunLease(threadId)?.runId &&
+        isCurrentRunMessageQueueOwner(threadId, preparer.runToken) && goalManager.get(threadId)?.status !== "active",
+      managedRunId: controller && managedRunByController.get(controller),
+      backgroundShell: LocalSandbox.hasActiveBackgroundTasks(threadId)
+    }
+  })
   // Same abort the Stop button's ordinary path takes; exposed so a caller that
   // only knows "this thread has a background run" can reach it without owning
   // the stream. See cancelActiveAgentRun.
-  registerActiveAgentRunCanceller((threadId) => {
+  registerActiveAgentRunCanceller((threadId, expectedRunId) => {
     const controller = activeRuns.get(threadId)
     if (!controller) return false
-    LocalSandbox.cancelBackgroundTasks(threadId, { threadRunOwner: "desktop" })
     const activeRunToken = turnStates.get(threadId)?.runToken
+    const lease = getLocalThreadRunLease(threadId)
+    if (expectedRunId !== undefined && (lease?.runId !== expectedRunId || activeRunToken !== expectedRunId))
+      return false
+    LocalSandbox.cancelBackgroundTasks(threadId, { threadRunOwner: expectedRunId && lease ? lease.owner : "desktop" })
     if (activeRunToken) flushPendingStreamTranscriptMessages(threadId, activeRunToken)
-    controller.abort()
+    if (expectedRunId === undefined) controller.abort()
+    else stopDesktopRun(controller)
     handleAutoModeAgentCancelled(threadId)
     return true
   })
@@ -7203,7 +7276,8 @@ export function registerAgentHandlers(
       )
       const isBotCheckpointResumeInvoke = resumeCheckpointId !== undefined
       const botTurnContext = runExecutionContext.source === "bot" &&
-        runExecutionContext.botCommunication === true &&
+        (runExecutionContext.botCommunication === true || typeof initialInvokeMetadata.botSpaceId === "string" ||
+          (runExecutionContext.botTurnContext?.event === "task_execution" && typeof initialInvokeMetadata.botWorkId === "string")) &&
         initialInvokeMetadata.botHostId === "local" &&
         typeof initialInvokeMetadata.botId === "string"
         ? runExecutionContext.botTurnContext : undefined
@@ -7784,6 +7858,17 @@ export function registerAgentHandlers(
             if (decisionTurn) decisionTurn.trace = { threadId, runId: nextRunToken }
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
+            const feature = readHarnessFeatureMetadata(latestMetadata)
+            const isSummary = isTrustedCoordinatorNotificationInvoke || isWorkflowNotificationInvoke
+            nextTurnState.managedRunId = null
+            if (feature?.runId && (managedExecution === true ||
+              (isSummary && isActiveManagedRunSession(threadId, feature.runId)))) {
+              nextTurnState.managedRunId = feature.runId
+              managedRunByController.set(nextAbortController, feature.runId)
+            }
+            // Lift a previous Stop only after a new turn owns the thread, never for a summary.
+            if (feature && !isSummary && !isBotInternalTurnInvoke)
+              pendingNotificationScheduler.suppressAfterStop(threadId, false)
             streamChannelByRunController.set(nextAbortController, channel)
             let nextResolveActiveRunSettled: () => void = () => {}
             const nextActiveRunSettledPromise = new Promise<void>((resolve) => {
@@ -8100,11 +8185,13 @@ export function registerAgentHandlers(
         // events are sliceable by stage and by status-within-stage. Best-effort: any
         // failure leaves nodeName/nodeStatus absent (we never report the raw node id).
         let harnessFeatureBinding: HarnessFeatureBindingContext | undefined
+        let conversation: ReturnType<typeof traceConversationForThread>
         let isWorkflowNotificationTrace = false
         try {
           const bindingThread = getThreadCore(threadId)
-          if (bindingThread?.metadata) {
-            const bindingMetadata = JSON.parse(bindingThread.metadata) as Record<string, unknown>
+          if (bindingThread) {
+            const bindingMetadata = JSON.parse(bindingThread.metadata || "{}") as Record<string, unknown>
+            conversation = traceConversationForThread(bindingMetadata)
             harnessFeatureBinding = await resolveHarnessFeatureBindingContext(bindingMetadata)
             isWorkflowNotificationTrace =
               isWorkflowNotificationInvoke &&
@@ -8114,7 +8201,10 @@ export function registerAgentHandlers(
             // mode without applying a workspace default retroactively.
             if (!harnessFeatureBinding && !Object.hasOwn(bindingMetadata, "chatProject")) {
               const mode = chatGenerationMode(threadId, bindingMetadata)
-              if (mode) saveChatBinding(getDb(), threadId, mode, null, true)
+              // Bot work inherits at creation. Reopening older work must not reclassify its history.
+              if (mode && (mode === "project" || !bindingMetadata.botWorkId)) {
+                saveChatBinding(getDb(), threadId, mode, null, true)
+              }
             }
           }
         } catch {
@@ -8134,6 +8224,8 @@ export function registerAgentHandlers(
               harnessFeatureBinding && isFirstThreadUserMessage(threadId, userMessageId)
             ),
             hasExplicitSkill: Boolean(runExecutionContext.trustedExplicitSkill),
+            conversation,
+            botTrace: runExecutionContext.botTrace,
             triggerSource: isInternalNotificationTrace
               ? INTERNAL_NOTIFICATION_TRIGGER_SOURCE
               : "chat",
@@ -8602,7 +8694,7 @@ export function registerAgentHandlers(
         pendingPhysicalStreamRunSetupGuard = undefined
         try {
           // Get workspace path from thread metadata - REQUIRED
-          const thread = getThread(threadId)
+          const thread = getThreadCore(threadId)
           const parsedThreadMetadata = parseStandardThreadMetadata(thread?.metadata, {
             onParseError: () =>
               console.warn("[Agent] Failed to parse thread metadata, using empty object")
@@ -9347,6 +9439,7 @@ export function registerAgentHandlers(
 
           const { approveChatImages, bindBotChatImages, persistMessageDocuments } = await import("../chat-images")
           let approvedImages: SubmittedChatImage[] = []
+          let recalledFrom: string | undefined
           if (imageAdmission?.recovered) {
             effectiveMessage = imageAdmission.recovered.preparedText!
             approvedImages = imageAdmission.recovered.images
@@ -9358,9 +9451,12 @@ export function registerAgentHandlers(
               throw new Error("获准的图片标记丢失或重复，请重新添加")
           } else if (submittedImagePrompt !== undefined && runExecutionContext.prepareBotChatImages) {
             approvedImages = await runExecutionContext.prepareBotChatImages(submittedImagePrompt, abortController.signal)
+            // A verified follow-up reuses an earlier receipt, not the original draft's
+            // inline positions. Bind its markers to the new question after the text.
+            recalledFrom = runExecutionContext.recalledBotImageSource?.()
             for (const ref of approvedImages) {
               const marker = chatImageMarker(ref)
-              if (ref.layoutVersion === 2) {
+              if (ref.layoutVersion === 2 && !recalledFrom) {
                 if (submittedImagePrompt.split(marker).length !== 2 || effectiveMessage.split(marker).length !== 2)
                   throw new Error("已确认的附件位置发生变化，请编辑后重新发送")
                 continue
@@ -9432,7 +9528,7 @@ export function registerAgentHandlers(
           }
           if (runExecutionContext.source === "bot" && approvedImages.length) {
             if (!userMessageId) throw new Error("Bot 图片消息缺少任务标识")
-            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages)
+            const receipt = bindBotChatImages(threadId, userMessageId, message, effectiveMessage, approvedImages, recalledFrom)
             effectiveMessage = receipt.preparedText ?? effectiveMessage
             approvedImages = receipt.images
           }
@@ -9478,7 +9574,12 @@ export function registerAgentHandlers(
             throwIfInvokeAborted()
           }
 
-          const autoCommit = await beginAutoCommitTracking(threadId, workspacePath)
+          const botWorkId = runExecutionContext.source === "bot" && runExecutionContext.botTrace?.botWorkId
+          turnState.botWorkGitRecorder = botWorkId && workspacePath
+            ? createBotWorkGitRecorder(threadId, workspacePath, botWorkId) : undefined
+          const autoCommit = await beginAutoCommitTracking(threadId, workspacePath, {
+            botWorkGitRecorder: turnState.botWorkGitRecorder
+          })
           throwIfInvokeAborted()
           turnState.autoCommitSnapshot = autoCommit.snapshot
 
@@ -9832,12 +9933,17 @@ export function registerAgentHandlers(
                 )
               : new HumanMessage(coordinatorNotificationFields)
             : undefined
+          const botInput = prepareBotTurnInput(
+            userHumanMessage,
+            botTurnContext && botPreparedSystemPrompt
+              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
+              : botTurnContext,
+            durableRuntimeTail.checkpointTuple?.checkpoint.channel_values
+          )
           const humanMessages: BaseMessage[] = [
             ...durableRuntimeTail.messages,
             coordinatorNotificationInput,
-            appendBotTurnContext(userHumanMessage, botTurnContext && botPreparedSystemPrompt
-              ? { ...botTurnContext, text: `${botTurnContext.text}\n\n${botPreparedSystemPrompt}` }
-              : botTurnContext)
+            botInput.message
           ].filter((message): message is BaseMessage => message !== undefined)
           let currentTurnUserMessageForEvidence =
             coordinatorNotificationHumanMessage ?? effectiveMessage
@@ -9848,7 +9954,8 @@ export function registerAgentHandlers(
             })
           }
           const streamConfig = {
-            configurable: { thread_id: threadId },
+            configurable: { thread_id: threadId,
+              ...(runExecutionContext.projectHistoryOwner ? { bot_project_history_owner: runExecutionContext.projectHistoryOwner } : {}) },
             signal: abortController.signal,
             streamMode: DESKTOP_AGENT_STREAM_MODES,
             // Centralized product budget (agent-runtime-limits). Hardcoding it
@@ -9998,6 +10105,7 @@ export function registerAgentHandlers(
           )
           const invokeRuntimeFactory = prepareStandardThreadRuntimeFactory({
             source: runExecutionContext.source,
+            botRunWorkId: runExecutionContext.botRunWorkId,
             designAccess: invokeDesignAccess,
             runLease: {
               owner: runExecutionContext.localRunLease?.owner ?? "desktop",
@@ -10007,6 +10115,8 @@ export function registerAgentHandlers(
               subagentLifecycle: subagentLifecycle.callbacks,
               repetitionRun,
               threadId,
+              ...(botInput.middleware ? { mainMiddleware: [botInput.middleware] } : {}),
+              projectGroupHistory: runExecutionContext.projectGroupHistory,
               attachmentDelivery: frozenAttachment,
               inlineDocuments, fileTurn,
               botHistory: {
@@ -10023,8 +10133,10 @@ export function registerAgentHandlers(
               chatImageMessageScope: allowDesktopImages ? {
                 source: "desktop", messageId: frozenAttachment || approvedImages.length ? userMessageId : undefined
               } :
-                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages) ? {
+                runExecutionContext.source === "bot" && (frozenAttachment || approvedImages.length || resumingBotImages || runExecutionContext.botImageViewer) ? {
                   messageId: resumingBotImages ? botResumeMessageId : userMessageId,
+                  viewer: runExecutionContext.botImageViewer,
+                  submitted: !!approvedImages.length || resumingBotImages,
                   validateAccess: runExecutionContext.validateBotChatImageAccess
                 } : undefined,
               validateChatDocument: allowDesktopImages ? runExecutionContext.validateChatDocument : undefined,
@@ -10037,7 +10149,7 @@ export function registerAgentHandlers(
               currentRunMessageQueueOwnerToken: runToken,
               onPrimaryModelRequestState:
                 runExecutionContext.source === "bot" && runExecutionContext.onModelRequestState
-                  ? (active) =>
+                  ? (active, checkpointId) =>
                       runExecutionContext.onModelRequestState!(
                         active
                           ? () => {
@@ -10050,7 +10162,7 @@ export function registerAgentHandlers(
                               abortController.abort()
                               return true
                             }
-                          : undefined
+                          : undefined, checkpointId
                       )
                   : undefined,
               workspacePath,
@@ -10074,6 +10186,8 @@ export function registerAgentHandlers(
                 ? [runExecutionContext.extraSystemPrompt, botPreparedSystemPrompt].filter(Boolean).join("\n\n")
                 : runExecutionContext.extraSystemPrompt,
               botCommunication: runExecutionContext.source === "bot" && runExecutionContext.botCommunication,
+              botCollaboration: botTurnContext?.event === "collaboration",
+              botTaskExecution: botTurnContext?.event === "task_execution",
               botResultReport: botTurnContext?.event === "task_result",
               botResultReview: botTurnContext?.event === "task_result_review",
               botSkillDispatch: !!botSkillDispatch,
@@ -10096,7 +10210,9 @@ export function registerAgentHandlers(
                 channel,
                 () => isPhysicalStreamRunActive(threadId, runToken, abortController.signal),
                 harnessAgentContext.managedExecution ? threadId : undefined,
-                runExecutionContext.source === "desktop" && metadata.botHostId !== "local" && effectiveAgentMode
+                runExecutionContext.source === "bot" && metadata.botHostId === "local" && effectiveAgentMode === "normal"
+                  ? "bot"
+                  : runExecutionContext.source === "desktop" && metadata.botHostId !== "local" && effectiveAgentMode
               ),
               onHookResult,
               onFailureFuseNotice,
@@ -12571,6 +12687,7 @@ export function registerAgentHandlers(
             }
             const nextAbortController = new AbortController()
             activeRuns.set(threadId, nextAbortController)
+            registerManagedContinuation(threadId, nextTurnState, nextAbortController, latestMetadata)
             streamChannelByRunController.set(nextAbortController, channel)
             let nextResolveResumeRunSettled: () => void = () => {}
             const nextResumeRunSettledPromise = new Promise<void>((resolve) => {
@@ -12674,6 +12791,7 @@ export function registerAgentHandlers(
         const boundaryGoalActiveWindowId = boundaryGoal?.activeWindowId ?? null
         const autoCommitSetup = await awaitResumeSetup(() =>
           beginAutoCommitTracking(threadId, workspacePath, {
+            botWorkGitRecorder: turnState.botWorkGitRecorder,
             reuseSnapshot: turnState.autoCommitSnapshot !== undefined,
             snapshot: turnState.autoCommitSnapshot
           })
@@ -13827,6 +13945,7 @@ export function registerAgentHandlers(
           }
           const nextAbortController = new AbortController()
           activeRuns.set(threadId, nextAbortController)
+          registerManagedContinuation(threadId, nextTurnState, nextAbortController, metadata)
           streamChannelByRunController.set(nextAbortController, channel)
           let nextResolveInterruptRunSettled: () => void = () => {}
           const nextInterruptRunSettledPromise = new Promise<void>((resolve) => {
@@ -13920,6 +14039,7 @@ export function registerAgentHandlers(
       let interruptedForkBoundary: PhysicalAgentRunSettlementOptions["interruptedForkBoundary"]
       const autoCommitSetup = await awaitInterruptSetup(() =>
         beginAutoCommitTracking(threadId, workspacePath, {
+          botWorkGitRecorder: turnState.botWorkGitRecorder,
           reuseSnapshot: turnState.autoCommitSnapshot !== undefined,
           snapshot: turnState.autoCommitSnapshot
         })

@@ -1,5 +1,6 @@
+import { botWorkReferenceSchema, type BotWorkReference } from "../../../shared/bots/work-reference"
 import { recordToolPhase, type LiveToolPhases } from "./live-tool-phases"
-import type { ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
+import type { ToolInvocation, ToolDisplayPhase, ToolPhase } from "../../../shared/tool-phase"
 import { reportSlowUpdate, reportWindowFault } from "./window-health"
 import { invalidateSidebarRow } from "./chat-sidebar-events"
 import type { DesignComposerHandoff, DesignComposerHandoffs } from "./design-attachment-handoff"
@@ -59,7 +60,10 @@ import { isBotMessageReply } from "../../../shared/bots/message-reply"
 import type { MentionedWorkspaceFile } from "@/features/mentions/atFileAttachments"
 import {
   CONTEXT_COMPACTION_EVENT_TYPE,
+  compactionAnchors,
+  isCompactionAnchor,
   parseContextCompactionLifecycleEvent,
+  type ManualCompactionResult,
   type ContextCompactionLifecycleEvent
 } from "../../../shared/context-compaction-events"
 import { resolveHydratedThreadModel } from "../../../shared/thread-model-selection"
@@ -803,7 +807,7 @@ export interface ThreadState {
   subagentInternalLogs: SubagentInternalLogEntry[]
   toolCallStates: Record<string, ToolCallState>
   liveToolPhases?: LiveToolPhases
-  childToolPhases?: ReadonlyMap<string, LiveToolPhases>
+  childToolPhases?: ReadonlyMap<string, LiveToolPhases<ToolPhase>>
   pendingApprovals: HITLRequest[]
   pendingApproval: HITLRequest | null
   approvalQueue: HITLRequest[]
@@ -824,6 +828,7 @@ export interface ThreadState {
   draftInline?: import("./inline-composer").InlineDraft
   pendingDesignHandoffs?: DesignComposerHandoffs
   draftPromptHistoryCursor?: PromptHistoryCursor
+  draftBotWorkReference?: BotWorkReference | null
   draftBotReplyTo?: BotMessageReply | null
   draftBotMentions?: BotMessageMention[]
   /** Managed Bot composer attachments survive navigation; no binary data is retained here. */
@@ -861,6 +866,8 @@ export interface ThreadState {
   modelRetry: ModelRetryState | null
   /** Ephemeral foreground context-compaction status shown in the chat transcript. */
   contextCompaction: ContextCompactionLifecycleEvent | null
+  /** Persisted UI markers, kept separate from transcript messages and agent input. */
+  compactionAnchors?: string[]
   /** Live dynamic workflow run (workflow mode), built from workflow_progress events. */
   workflowRun: WorkflowRunView | null
 }
@@ -1025,6 +1032,7 @@ interface StreamData {
 type DraftFilesUpdate<T> = T[] | ((previous: T[]) => T[])
 
 export interface ThreadActions {
+  compactContext: (instructions: string, botWorkId?: string) => Promise<ManualCompactionResult>
   appendMessage: (message: Message) => void
   syncDurableTranscript: (requiredMessageIds?: string[], canApply?: () => boolean) => Promise<boolean>
   removeLocalMessage: (messageId: string) => void
@@ -1092,6 +1100,9 @@ export interface ThreadActions {
   setDesignHandoff: (snapshotId: string, handoff?: DesignComposerHandoff) => void
   setDraftInput: (input: string, cursor?: PromptHistoryCursor, attachments?: FileAttachment[], inline?: ThreadState["draftInline"]) => void
   setDraftBotInput: (input: string, mentions: BotMessageMention[]) => void
+  setDraftBotWorkReference: (reference: BotWorkReference | null, contents?: Pick<ThreadState,
+    "draftInput" | "draftAttachments" | "draftBotReplyTo" | "draftBotMentions" | "draftMentionedWorkspaceFiles" |
+    "draftSkill" | "draftBuiltinBrowser">) => void
   setDraftBotReplyTo: (reply: BotMessageReply | null) => void
   setDraftAttachments: (update: DraftFilesUpdate<FileAttachment>) => void
   setDraftMentionedWorkspaceFiles: (update: DraftFilesUpdate<MentionedWorkspaceFile>) => void
@@ -1162,6 +1173,8 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
   const createdAt = item.created_at ? new Date(item.created_at) : new Date()
   const updatedAt = item.updated_at ? new Date(item.updated_at) : createdAt
   const handoffRequestedAt = item.handoffRequestedAt ? new Date(item.handoffRequestedAt) : null
+  const reference = item.botWorkReference && botWorkReferenceSchema.safeParse(item.botWorkReference)
+  if (reference && !reference.success) return null
   const skillTarget = item.botSkillTarget
   const validSkillTarget = skillTarget && (
     skillTarget.kind === "main" ||
@@ -1199,6 +1212,7 @@ function normalizeQueuedMessage(raw: unknown): QueuedMessage | null {
     skillName: typeof item.skillName === "string" ? item.skillName : undefined,
     ...(item.botExplicitSkill && typeof item.botExplicitSkill.name === "string" &&
       typeof item.botExplicitSkill.path === "string" ? { botExplicitSkill: item.botExplicitSkill } : {}),
+    ...(reference?.success ? { botWorkReference: reference.data } : {}),
     ...(validSkillTarget ? { botSkillTarget: skillTarget } : {}),
     builtinBrowser: item.builtinBrowser === true,
     modelId: typeof item.modelId === "string" ? item.modelId : undefined,
@@ -1733,7 +1747,7 @@ const ThreadContext = createContext<ThreadContextValue | null>(null)
 // Custom event types from the stream
 interface CustomEventData {
   invocation?: ToolInvocation
-  toolPhase?: ToolPhase
+  toolPhase?: ToolDisplayPhase
   startedTask?: { id: string; parent: string }
   runId?: string
   userMessageId?: string
@@ -2370,6 +2384,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         return
       }
       let nextState = { ...current, ...updates }
+      // A managed Bot may end while its host is still settling, or without a
+      // foreground stream update. Never reuse the previous batch on a new run.
+      if (updates.scheduledTaskLoading === false) nextState.liveToolPhases = undefined
       if (updates.queuedMessages && nextState.queueEdit &&
           !updates.queuedMessages.some(item => item.id === nextState.queueEdit?.id)) {
         nextState.queueEdit = undefined
@@ -3300,7 +3317,9 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
 
   const clearRunningContextCompactionForStoppedStream = useCallback(
     (threadId: string) => {
-      if (threadStatesRef.current[threadId]?.contextCompaction?.phase !== "started") return
+      const current = threadStatesRef.current[threadId]?.contextCompaction
+      // A late idle snapshot from the previous stream does not own a standalone /compact.
+      if (current?.phase !== "started" || current.manualThreadId) return
       updateThreadState(threadId, () => ({ contextCompaction: null }))
     },
     [updateThreadState]
@@ -3343,8 +3362,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       if (isThreadRetired(threadId)) return
       const previousStreamData = streamDataRef.current[threadId]
       const live = threadStatesRef.current[threadId]
-      if (!data.isLoading && (live?.liveToolPhases || live?.childToolPhases)) {
-        updateThreadState(threadId, () => ({ liveToolPhases: undefined, childToolPhases: undefined }))
+      if (!data.isLoading && (live?.childToolPhases || (live?.liveToolPhases && !live.scheduledTaskLoading))) {
+        updateThreadState(threadId, state => ({
+          ...(!state.scheduledTaskLoading && { liveToolPhases: undefined }),
+          childToolPhases: undefined
+        }))
       }
       const wasLoading = previousStreamData?.isLoading === true
       const accumulator = getOrCreateLiveStreamAccumulator(threadId)
@@ -4577,6 +4599,41 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
     [notifyStreamSubscribers, updateThreadState]
   )
 
+  const showCompaction = useCallback((threadId: string, compaction: ContextCompactionLifecycleEvent) => {
+    if (compaction.phase !== "started" &&
+        threadStatesRef.current[threadId]?.contextCompaction?.id !== compaction.id && compaction.manualThreadId) return
+    const existingTimer = contextCompactionDismissTimersRef.current[threadId]
+    if (existingTimer !== undefined) {
+      window.clearTimeout(existingTimer)
+      delete contextCompactionDismissTimersRef.current[threadId]
+    }
+
+    updateThreadState(threadId, (prev) => {
+      const current = prev.contextCompaction
+      if (
+        compaction.phase !== "started" &&
+        current?.phase === "started" &&
+        current.id !== compaction.id
+      ) {
+        return {}
+      }
+      return { contextCompaction: compaction }
+    })
+
+    if (compaction.phase !== "started") {
+      const dismissMs =
+        compaction.phase === "completed"
+          ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
+          : CONTEXT_COMPACTION_FAILED_DISMISS_MS
+      contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
+        delete contextCompactionDismissTimersRef.current[threadId]
+        updateThreadState(threadId, (prev) =>
+          prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
+        )
+      }, dismissMs)
+    }
+  }, [updateThreadState])
+
   // Handle custom events from ThreadStreamHolder (interrupts, workspace updates, etc.)
   const handleCustomEvent = useCallback(
     (threadId: string, data: CustomEventData) => {
@@ -4619,7 +4676,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         }
         case "child_tool_phase": {
           const { invocation, toolPhase, subagentId } = data
-          if (invocation && toolPhase && subagentId) {
+          if (invocation && toolPhase && toolPhase !== "returned" && toolPhase !== "failed" && subagentId) {
             updateThreadState(threadId, state => {
               const childToolPhases = new Map(state.childToolPhases)
               childToolPhases.set(subagentId, recordToolPhase(childToolPhases.get(subagentId), invocation, toolPhase))
@@ -5047,36 +5104,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const compaction = parseContextCompactionLifecycleEvent(data.compaction)
           if (!compaction) break
 
-          const existingTimer = contextCompactionDismissTimersRef.current[threadId]
-          if (existingTimer !== undefined) {
-            window.clearTimeout(existingTimer)
-            delete contextCompactionDismissTimersRef.current[threadId]
-          }
-
-          updateThreadState(threadId, (prev) => {
-            const current = prev.contextCompaction
-            if (
-              compaction.phase !== "started" &&
-              current?.phase === "started" &&
-              current.id !== compaction.id
-            ) {
-              return {}
-            }
-            return { contextCompaction: compaction }
-          })
-
-          if (compaction.phase !== "started") {
-            const dismissMs =
-              compaction.phase === "completed"
-                ? CONTEXT_COMPACTION_COMPLETE_DISMISS_MS
-                : CONTEXT_COMPACTION_FAILED_DISMISS_MS
-            contextCompactionDismissTimersRef.current[threadId] = window.setTimeout(() => {
-              delete contextCompactionDismissTimersRef.current[threadId]
-              updateThreadState(threadId, (prev) =>
-                prev.contextCompaction?.id === compaction.id ? { contextCompaction: null } : {}
-              )
-            }, dismissMs)
-          }
+          showCompaction(threadId, compaction)
           break
         }
         case "error_detail":
@@ -5491,6 +5519,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       recordCompactTurnOutcome,
       refreshGoalUi,
       scheduleCoordinatorNotificationTurn,
+      showCompaction,
       updateThreadState
     ]
   )
@@ -5502,6 +5531,38 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       }
 
       const actions: ThreadActions = {
+        compactContext: async (instructions, botWorkId) => {
+          const state = threadStatesRef.current[threadId]
+          if (!state || state.contextCompaction?.phase === "started") return "cancelled"
+          const run = { id: crypto.randomUUID(), manualThreadId: threadId, startedAt: Date.now() }
+          const afterMessageId = state.messages.findLast(message => messageHasVisibleRow(message))?.id
+          showCompaction(threadId, { ...run, phase: "started" })
+          try {
+            const result = await window.api.threads.compact({
+              threadId, requestId: run.id, modelId: botWorkId ? "" : state.currentModel, botWorkId, instructions, afterMessageId
+            })
+            if (threadStatesRef.current[threadId]?.contextCompaction?.id !== run.id) return "cancelled"
+            if (result === "completed") {
+              // The last provider usage describes the raw input before compression.
+              if (isCompactionAnchor(afterMessageId)) {
+                updateThreadState(threadId, prev => ({
+                  tokenUsage: null,
+                  contextCompaction: null,
+                  compactionAnchors: compactionAnchors(prev.compactionAnchors, afterMessageId)
+                }))
+              } else {
+                updateThreadState(threadId, () => ({ tokenUsage: null }))
+                showCompaction(threadId, { ...run, phase: "completed", finishedAt: Date.now() })
+              }
+            } else {
+              updateThreadState(threadId, () => ({ contextCompaction: null }))
+            }
+            return result
+          } catch (error) {
+            showCompaction(threadId, { ...run, phase: "failed", finishedAt: Date.now() })
+            throw error
+          }
+        },
         syncDurableTranscript: async (requiredMessageIds: string[] = [], canApply?: () => boolean) => {
           if (canApply && !canApply()) return false
           const seq = durableTranscriptSyncGateRef.current.begin(threadId)
@@ -6537,6 +6598,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           const selected = parseBotMessageMentions(input, mentions)
           updateThreadState(threadId, () => ({ draftInput: input, draftPromptHistoryCursor: undefined, draftBotMentions: selected }))
         },
+        setDraftBotWorkReference: (draftBotWorkReference, contents) => {
+          // Listeners persist synchronously. Never publish a new target with the previous payload.
+          updateThreadState(threadId, () => ({ draftBotWorkReference, ...(contents && {
+            ...contents, draftPromptHistoryCursor: undefined
+          }) }))
+        },
         setDraftBotReplyTo: (draftBotReplyTo) => {
           updateThreadState(threadId, () => ({ draftBotReplyTo }))
         },
@@ -6575,6 +6642,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       recordCompactTurnOutcome,
       rememberDurableMessageIds,
       refreshGoalUi,
+      showCompaction,
       updateThreadState
     ]
   )
@@ -7057,6 +7125,11 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           )
           persistedMessageTimeOrder = getMessageTimeOrder(thread.thread_values)
           const metadata = thread.metadata || {}
+          if (Array.isArray(metadata.compactionAnchors)) {
+            updateThreadState(threadId, previous => ({
+              compactionAnchors: compactionAnchors(metadata.compactionAnchors, ...(previous.compactionAnchors ?? []))
+            }))
+          }
           actions.setGitContext(getGitContextFromMetadata(metadata))
           if (metadata.workspacePath) {
             const workspacePath = metadata.workspacePath as string
@@ -7763,6 +7836,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         // Cleanup can send a final done after an error, so never reset on done.
         updateThreadState(threadId, () => ({
           scheduledTaskLoading: true,
+          liveToolPhases: undefined,
           ...(event.internalNotificationTurn ? {} : { error: null, errorDetail: null })
         }))
         return
@@ -8406,9 +8480,15 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
         )
         if (!isCurrentListenerEpoch()) return
         cancelledApprovalRequestIds.add(data.requestId)
-        updateThreadState(threadId, (state) => ({
-          ...removePendingApprovalByRequestId(state, data.requestId)
-        }))
+        updateThreadState(threadId, (state) => {
+          const commit = state.pendingApprovals.find(request =>
+            request.operation === "git_commit" && getPendingApprovalId(request) === data.requestId)
+          return {
+            ...removePendingApprovalByRequestId(state, data.requestId),
+            ...(commit?.tool_call.id ? { toolCallStates: upsertToolCallState(state.toolCallStates,
+              commit.tool_call.id, { status: data.decision === "approve" ? "completed" : "rejected" }) } : {})
+          }
+        })
       })
       const cleanupTimeout = window.api.sandbox.onApprovalTimeout(threadId, (data) => {
         console.warn(
@@ -8521,9 +8601,12 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           )
         })
 
+      // A newer request wins. A cancellation invalidates only the matching restore reply.
+      let cancelledDuringRestore: Set<string> | undefined = new Set()
       const cleanupUserInput = window.api.userInput.onRequest(threadId, (request) => {
         console.log(`[ThreadProvider] User input request for thread ${threadId}:`, request)
         if (!isCurrentListenerEpoch()) return
+        cancelledDuringRestore = undefined
         updateThreadState(threadId, (state) => pendingUserInputPatch(state, request))
       })
       const cleanupUserInputCancel = window.api.userInput.onCancel(threadId, (data) => {
@@ -8531,6 +8614,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
           `[ThreadProvider] User input cancelled for thread ${threadId}: requestId=${data.requestId}`
         )
         if (!isCurrentListenerEpoch()) return
+        cancelledDuringRestore?.add(data.requestId)
         updateThreadState(threadId, (state) => {
           if (state.pendingUserInput?.requestId !== data.requestId) return {}
           return pendingUserInputPatch(state, null)
@@ -8540,7 +8624,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
       void window.api.userInput
         .getPending(threadId)
         .then((request) => {
-          if (!request || !isCurrentListenerEpoch()) return
+          if (!request || !cancelledDuringRestore || cancelledDuringRestore.has(request.requestId) || !isCurrentListenerEpoch()) return
           updateThreadState(threadId, (state) => pendingUserInputPatch(state, request))
         })
         .catch((error) => {
@@ -8549,6 +8633,7 @@ export function ThreadProvider({ children }: { children: ReactNode }) {
             error
           )
         })
+        .finally(() => { cancelledDuringRestore = undefined })
     },
     [
       loadThreadHistory,

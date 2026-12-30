@@ -48,6 +48,8 @@ export interface PackageSizeLimits {
   maxFileBytes: number
   maxTotalBytes: number
   maxHtmlBytes: number
+  maxEntries?: number
+  validatePath?: (name: string) => unknown
 }
 
 export const DEFAULT_PACKAGE_SIZE_LIMITS: PackageSizeLimits = {
@@ -206,7 +208,7 @@ export async function visitZipStreaming(
           return
         }
         activeZip = zipfile
-        if (zipfile.entryCount > limits.maxFiles * (options?.strict ? 1 : 2)) {
+        if (zipfile.entryCount > (limits.maxEntries ?? limits.maxFiles * (options?.strict ? 1 : 2))) {
           fail(new Error("压缩包文件数量过多"))
           return
         }
@@ -227,6 +229,7 @@ export async function visitZipStreaming(
 
             const normalizedSlash = rawName.replace(/\\/g, "/")
             const isDirectory = normalizedSlash.endsWith("/")
+            limits.validatePath?.(isDirectory ? normalizedSlash.slice(0, -1) : normalizedSlash)
             if (normalizedSlash === "./" || (!options?.strict && shouldSkipPackageRelativePath(normalizedSlash))) {
               if (!settled) zipfile.readEntry()
               return

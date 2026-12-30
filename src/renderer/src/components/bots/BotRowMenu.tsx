@@ -5,6 +5,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Share2,
   Trash2,
   Eye,
   EyeOff,
@@ -40,6 +41,7 @@ export function BotRowMenu({
   children,
   onPin,
   onRename,
+  onShareTemplate,
   onArchive,
   onDelete,
   onCopy,
@@ -70,6 +72,7 @@ export function BotRowMenu({
   onNewSection(): void
   onPin(): void
   onRename(trigger: HTMLElement | null): void
+  onShareTemplate?(trigger: HTMLElement | null): void
   onArchive?(): void
   onDelete(trigger: HTMLElement | null): void
   onCopy(): void
@@ -174,6 +177,18 @@ export function BotRowMenu({
             <ContextMenuItem onSelect={onVisibility}>
               {hidden ? <Eye /> : <EyeOff />}
               {hidden ? "显示在侧边栏" : "从侧边栏隐藏"}
+            </ContextMenuItem>
+          )}
+          {onShareTemplate && (
+            <ContextMenuItem
+              disabled={bot.deleting}
+              onSelect={() => {
+                inlineFocus.current = true
+                onShareTemplate(trigger.current)
+              }}
+            >
+              <Share2 />
+              分享到Bots市场
             </ContextMenuItem>
           )}
           {onArchive && (

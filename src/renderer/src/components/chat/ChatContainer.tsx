@@ -1,3 +1,4 @@
+import { isBotSkill } from "../../../../shared/bots/skill-selection"
 import { releaseDraftDocuments, useDraftDocumentLifetime } from "@/lib/draft-document-tickets"
 import { detachFileDraft } from "@/lib/submitting-file-draft"
 import { AttachmentArchive } from "./AttachmentQa"
@@ -63,7 +64,7 @@ import { AttachmentReceipt, MessageImageGallery } from "./MessageImageGallery"
 import type { SnapshotRef } from "../../../../shared/design-capability"
 import { DesignAttachmentChips } from "./DesignAttachmentChips"
 import { QueuedMessageActions } from "./QueuedMessageActions"
-import { projectBotExecution } from "@/lib/bot-execution-visibility"
+import { orderWorkDeliveryRows, projectBotExecution } from "@/lib/bot-execution-visibility"
 import { botMessageHasEntranceBody } from "@/lib/bot-message-entrance"
 import { isMainBotQuestionCall, pendingBotQuestionCallId } from "@/lib/bot-question-history"
 import ReactMarkdown, { type Components } from "react-markdown"
@@ -92,6 +93,7 @@ import {
   FilePenLine,
   Plus,
   Loader2,
+  Minimize2,
   Flag,
   CheckCircle2,
   PauseCircle,
@@ -214,7 +216,6 @@ import type {
   UserInputResponse
 } from "@/types"
 import {
-  CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD,
   ChatMessageVirtualList,
   getChatHistoryAnchorTop,
   shouldVirtualizeChatMessageList,
@@ -236,7 +237,7 @@ import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-
 import { WelcomeSkills } from "./WelcomeSkills"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
-import { AgentGitCommitDialog, type AgentCommitOutcome } from "./AgentGitCommitDialog"
+import { AgentGitCommitDialog } from "./AgentGitCommitDialog"
 import { ContextReminderController, isContextReminderPending } from "./ContextReminderController"
 import { YoloEnableConfirmDialog } from "@/components/YoloEnableConfirmDialog"
 import { uploadChatData } from "@/api"
@@ -255,6 +256,7 @@ import {
   shouldRemoveBuiltinBrowserChipWithBackspace
 } from "@/features/builtin-browser/chat-integration"
 import {
+  BOT_WORK_SLASH_COMMANDS,
   BTW_SLASH_COMMANDS,
   findInlineSlashQuery,
   isBareGoalSlashCommandInput,
@@ -290,6 +292,7 @@ import { DraftAttachmentCard } from "./AttachmentCard"
 import { DEFAULT_IM_CHANNEL_ID } from "../../../../shared/im-gateway-contract"
 import { GOAL_USER_EVENT_MESSAGE_ID_PREFIX } from "../../../../shared/goal-events"
 import { findThreadMessageGapTailStart } from "@/lib/thread-message-pages"
+import { COMPACT_COMMAND_PREFIX, compactDraftText, parseCompactCommand } from "../../../../shared/context-compaction-events"
 import { splitGoalTransportPayload } from "../../../../shared/goal-slash"
 import { preparePromptHistory } from "@/lib/prompt-history"
 import { THREAD_ATTACHMENT_SURFACES, canAwaitFiles, waitForComposerFiles, waitForFilePreparation, browserFileBudgetError, draftFigureBudget, fileJobId, holdsFileJob, matchesDraftJob, orderedComposerFileRows, readComposerPaste, useComposerFileJobs, workspaceCandidateInput, type ComposerFileInput } from "@/lib/composer-file-jobs"
@@ -1077,12 +1080,19 @@ const BotPrivateMentionInput = React.lazy(() => import("@/components/bots/BotGro
   .then((module) => ({ default: module.BotPrivateMentionInput })))
 
 export interface ManagedChatTurn {
+  independentWork?: boolean
+  activeWorkRequestId?: string
+  manualCompactionWorkId?: string
   fileJobScope?: Extract<FileJobScope, { kind: "bot" }>
   fileDraftSaveError?: () => string | null
   /** Host-selected Bot skills; null/omitted keeps the ordinary catalog. */
+  templateSkills?: Array<{name:string;path:string}>
   allowedSkillNames?: string[] | null
   /** Optional Bot task ownership UI; ordinary conversations have neither slot nor styling. */
   composerHeader?: React.ReactNode
+  composerAction?: React.ReactNode
+  composerSendAction?: React.ReactNode
+  workReference?: import("../../../../shared/bots/work-reference").BotWorkReference
   userOwnsComposer?: boolean
   controlColor?: string
   /** Bot-owned task details keep the original draft while hiding all compose controls. */
@@ -1093,6 +1103,8 @@ export interface ManagedChatTurn {
   mentionOptions?: { bots: BotDefinition[]; groups: readonly import("../../../../shared/bots/im-channel").BotGroupTarget[]; filesOnly?: boolean }
   /** Trusted local task: preserve the Thread's configuration; its model control lives in the task header. */
   ownerConversation?: boolean
+  /** A linked task can also be opened inside Bots, where the composer stays compact. */
+  inChatMode?: boolean
   /** A trusted external work stays text-only even when opened on the desktop. */
   textOnlyReason?: string
   /** Host-owned file selection; returns references to files retained in its workspace. */
@@ -1121,6 +1133,7 @@ export interface ManagedChatTurn {
   maxPendingDrafts?: number
   submit: NonNullable<ReturnType<typeof useThreadStream>["stream"]>["submit"]
   cancel(): Promise<void>
+  /** A background stop control remains available without putting the composer in foreground loading state. */
   stopLabel?: string
   busy: boolean
   /** Detached work may be busy while the inbox can immediately handle another message. */
@@ -1907,7 +1920,8 @@ export function ChatContainer({
   const readOnly = historyOnly || Boolean(resolvedReadOnlyReason)
   const composerReadOnly = historyOnly || Boolean(managedTurn?.composerReadOnlyReason)
   const showBotTaskComposerControls =
-    managedTurn?.ownerConversation === true && managedTurn.userOwnsComposer === true
+    managedTurn?.inChatMode === true && managedTurn.ownerConversation === true && managedTurn.userOwnsComposer === true
+  const showComposerEnvironment = surface !== "btw" && (surface !== "bot" || showBotTaskComposerControls)
   const managedTurnRef = useRef(managedTurn)
   managedTurnRef.current = managedTurn
   const historyOnlyRef = useRef(historyOnly)
@@ -2039,10 +2053,14 @@ export function ChatContainer({
   )
   const skills = useMemo(() => {
     const allowed = managedTurn?.allowedSkillNames
-    if (allowed == null) return catalogSkills
+    const scoped = managedTurn?.templateSkills?.length
+      ? [...catalogSkills.filter(s=>!managedTurn.templateSkills!.some(t=>t.name===s.name)),...managedTurn.templateSkills.map(s=>({...s,description:"Bot 模板技能",version:"",source:"user" as const}))]
+      : catalogSkills
+    const available = surface === "bot" ? scoped.filter(isBotSkill) : scoped
+    if (allowed == null) return available
     const names = new Set(allowed)
-    return catalogSkills.filter((skill) => names.has(skill.name))
-  }, [catalogSkills, managedTurn?.allowedSkillNames])
+    return available.filter((skill) => names.has(skill.name))
+  }, [catalogSkills, managedTurn?.allowedSkillNames, managedTurn?.templateSkills, surface])
   const [skillsLoading, setSkillsLoading] = useState(initialSkillCatalogState.loading)
   const [skillsHarnessProjectId, setSkillsHarnessProjectId] = useState<string | null>(
     initialSkillCatalogState.resolvedProjectId
@@ -2093,10 +2111,10 @@ export function ChatContainer({
   const openingCommitSettingsRef = useRef(false)
   const [composerEnvironmentRailCollapsed, setComposerEnvironmentRailCollapsed] = useState(false)
   const remoteAccess = useThreadRemoteAccess(
-    visible && !composerReadOnly && surface !== "btw" ? currentThread : null
+    visible && !composerReadOnly && showComposerEnvironment ? currentThread : null
   )
   const showYoloBadge = yoloMode || yoloModeLoadFailed
-  const composerRightClearanceClass = composerEnvironmentRailCollapsed
+  const composerRightClearanceClass = showComposerEnvironment && composerEnvironmentRailCollapsed
     ? showYoloBadge && remoteAccess?.enabled
       ? "pr-32"
       : showYoloBadge || remoteAccess?.enabled
@@ -2559,6 +2577,7 @@ export function ChatContainer({
     harnessAgentmdLoadStatus,
     currentModel,
     draftInput: input,
+    draftInline,
     pendingDesignHandoffs,
     setDesignHandoff,
     draftPromptHistoryCursor,
@@ -2586,13 +2605,14 @@ export function ChatContainer({
     scheduledTaskId,
     modelRetry,
     contextCompaction,
+    compactionAnchors,
+    compactContext,
     activeTurnStartTime,
     setToolCallState,
     setTodos,
     clearPendingApprovals,
     removePendingApproval,
     setPendingApproval,
-    setPendingUserInput,
     setUserInputDraft,
     setActiveTurnStartTime,
     clearFinishedWorkflowRun,
@@ -3009,7 +3029,15 @@ export function ChatContainer({
   const selectionEntry = fairText && surface !== "requirement-session" ? writeEntry : undefined
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
+  const manualCompactionRunning = !!contextCompaction?.manualThreadId && contextCompaction.phase === "started"
+  const compactDraft = surface !== "btw" && (!(managedTurn || surface === "bot") || managedTurn?.manualCompactionWorkId) &&
+    !selectedSkill && !selectedBuiltinBrowser && !draftBotReplyTo && !attachments.length && !mentionedFiles.length &&
+    !draftInline?.parts.some(part => part.type !== "text") ? compactDraftText(input) : null
+  const editorInput = manualCompactionRunning ? "" : compactDraft ?? input
+  const compactTextOnly = compactDraft !== null || manualCompactionRunning
   const inlineEnabled = desktopImageSurface && !managedUpload
+  // Keep draft persistence subscribed while editing the plain-text command argument.
+  const editInlineParts = inlineEnabled && compactDraft === null
   const setInput = useCallback<typeof writeInput>((value, cursor, files, layout) => {
     const next = inlineEnabled && !layout && !files
       ? inline.replaceText(threadContext.getThreadState(threadId).draftInput, value)
@@ -3154,7 +3182,20 @@ export function ChatContainer({
   })
   const totalPendingFileCount = attachments.length + mentionedFiles.length + fileJobs.rows.filter(row => row.state !== "ready").length
   const hasPendingFilePayload = totalPendingFileCount > 0
+  // The editor shows only the command argument. File insertion must never replace
+  // the full draft with that visible text, even on the rich Bot editor.
+  const guardCompactTransfer = (event: React.ClipboardEvent | React.DragEvent) => {
+    const data = "clipboardData" in event ? event.clipboardData : event.dataTransfer
+    if (!data.files.length && !Array.from(data.items).some(item => item.kind === "file") &&
+        !data.types.some(type => type.startsWith("image/") || type.startsWith("application/x-cmb-")) &&
+        data.types.includes("text/plain")) return
+    event.preventDefault()
+    event.stopPropagation()
+    setDragOver(false)
+    toast.info("压缩要求只支持文字。")
+  }
   const handleAttachmentInputs = async (inputs: ComposerFileInput[], range?: { start: number; end: number }) => {
+    if (compactTextOnly) return
     try {
       clearError()
       await fileJobs.add(inputs, undefined, inlineEnabled ? ids => {
@@ -3173,6 +3214,7 @@ export function ChatContainer({
     ) => {
       if (managedAttachmentPendingRef.current || attachmentLoading) return
       const originalDraft = replacement ? threadContext.getThreadState(threadId) : undefined
+      const originalTopic = managedTurnRef.current?.workReference
       const originalAttachments = originalDraft?.draftAttachments ?? attachmentsRef.current
       if (replacement && !originalAttachments.includes(replacement)) return
       const existingAttachments = replacement
@@ -3195,6 +3237,10 @@ export function ChatContainer({
       try {
         const files = await collect(replacement ? 1 : maxFiles, Math.max(0, maxChars))
         if (!chatViewMountedRef.current) return
+        if (originalTopic !== managedTurnRef.current?.workReference) {
+          if (files.length) setError("引用已变化，请在目标任务中重新添加文件。")
+          return
+        }
         if (replacement && (currentThreadIdRef.current !== threadId ||
           !managedTurnRef.current?.attachFiles || managedTurnRef.current.composerReadOnlyReason)) return
         if (normalizeWorkspacePathKey(workspacePathRef.current) !== originalWorkspace) {
@@ -3338,10 +3384,10 @@ export function ChatContainer({
     e.preventDefault()
     e.stopPropagation()
     // Only show drag indicator if dragging files (not text)
-    if (e.dataTransfer.types.includes("Files")) {
+    if (!compactTextOnly && e.dataTransfer.types.includes("Files")) {
       setDragOver(true)
     }
-  }, [])
+  }, [compactTextOnly])
 
   const handleDragLeave = useCallback((e: React.DragEvent) => {
     e.preventDefault()
@@ -3727,6 +3773,7 @@ export function ChatContainer({
       | (Record<string, unknown> & {
           id?: string
           operation?: string
+          _orchestratorRequestId?: string
           suggestedCommitMessage?: string
           suggestedCommitFilePaths?: string[]
           suggestedCommitFileBasePath?: string
@@ -3743,65 +3790,20 @@ export function ChatContainer({
     return approval?.operation === "git_commit" ? approval : null
   }, [pendingApproval])
 
-  // The renderer already performed the commit via commitWorktree; resolve the agent's
-  // approval with the outcome so the orchestrator returns the result to the agent.
-  const handleAgentCommitCommitted = useCallback(
-    (outcome: AgentCommitOutcome): void => {
-      if (!pendingApproval) return
-      const approvalRecord = pendingApproval as unknown as Record<string, unknown>
-      // Use only the orchestrator's request id — it is the key the main process resolves on.
-      // No fallback: if it is missing the back-end invariant is broken, and silently
-      // substituting another id could ACK the wrong request after the commit already ran.
-      const requestId = approvalRecord._orchestratorRequestId as string | undefined
-      const toolCallId = pendingApproval.tool_call?.id || ""
-      if (!requestId) {
-        console.error("[AgentGitCommit] missing _orchestratorRequestId after commit", {
-          approvalId: pendingApproval.id,
-          toolCallId
-        })
-        setToolCallState(toolCallId, {
-          status: "failed",
-          reason: "提交已执行，但审批回执缺少 requestId，无法通知 Agent。"
-        })
-        return
-      }
-      window.api.sandbox.sendApprovalDecision({
-        requestId,
-        type: "approve",
-        tool_call_id: toolCallId,
-        commitResult: outcome
-      })
-      setToolCallState(toolCallId, { status: "running" })
-      removePendingApproval(pendingApproval.id)
-    },
-    [pendingApproval, setToolCallState, removePendingApproval]
-  )
-
-  const handleAgentCommitCancel = useCallback((): void => {
-    if (!pendingApproval) return
-    const approvalRecord = pendingApproval as unknown as Record<string, unknown>
-    // Only the orchestrator's request id is a valid resolve key — see the commit path above.
-    const requestId = approvalRecord._orchestratorRequestId as string | undefined
-    const toolCallId = pendingApproval.tool_call?.id || ""
-    if (!requestId) {
-      console.error("[AgentGitCommit] missing _orchestratorRequestId while cancelling", {
-        approvalId: pendingApproval.id,
-        toolCallId
-      })
-      setToolCallState(toolCallId, {
-        status: "failed",
-        reason: "取消提交时缺少 requestId，无法通知 Agent。"
-      })
-      return
-    }
+  // Actual commits settle in the main process. The form can also close without writing.
+  const closeAgentCommit = useCallback((emptySelectionError?: string): void => {
+    const requestId = agentCommitApproval?._orchestratorRequestId
+    if (!pendingApproval || !requestId) return
+    const toolCallId = pendingApproval.tool_call.id
     window.api.sandbox.sendApprovalDecision({
       requestId,
-      type: "reject",
-      tool_call_id: toolCallId
+      type: emptySelectionError ? "approve" : "reject",
+      tool_call_id: toolCallId,
+      ...(emptySelectionError ? { commitResult: { success: false, error: emptySelectionError } } : {})
     })
-    setToolCallState(toolCallId, { status: "rejected" })
+    setToolCallState(toolCallId, { status: emptySelectionError ? "running" : "rejected" })
     removePendingApproval(pendingApproval.id)
-  }, [pendingApproval, setToolCallState, removePendingApproval])
+  }, [agentCommitApproval, pendingApproval, setToolCallState, removePendingApproval])
 
   const handleUserInputSubmit = useCallback(
     (response: UserInputResponse): void => {
@@ -3810,11 +3812,13 @@ export function ChatContainer({
         threadContext.getThreadState(threadId).pendingUserInput?.requestId !== response.requestId
       )
         return
-      window.api.userInput.sendResponse(response)
-      setPendingUserInput(null)
-      setUserInputDialogLayout(null)
+      // A successful submission broadcasts the matching cancellation to every open view.
+      void window.api.userInput.sendResponse(response).then(accepted => {
+        if (!accepted && threadContext.getThreadState(threadId).pendingUserInput?.requestId === response.requestId)
+          toast.error("未能提交回答，请重试。")
+      }).catch(() => toast.error("未能提交回答，请重试。"))
     },
-    [setPendingUserInput, surface, threadContext, threadId]
+    [surface, threadContext, threadId]
   )
 
   const agentValues = stream?.values as AgentStreamValues | undefined
@@ -4033,7 +4037,7 @@ export function ChatContainer({
     surface === "bot" &&
     !readOnly &&
     !composerReadOnly &&
-    managedTurn?.canReplyToQuestionsInComposer === true &&
+    !managedTurn?.workReference && managedTurn?.canReplyToQuestionsInComposer === true &&
     pendingUserInput?.questions.length === 1 &&
     inlineQuestion?.isMain === true
   const presentInlineQuestion = useCallback(
@@ -4151,13 +4155,16 @@ export function ChatContainer({
     for (const [id, outcome] of compactTurnOutcomes ?? []) outcomes.set(id, outcome)
     return outcomes
   }, [compactEnabled, compactTurnOutcomes, profileCompactStops, restoredCompactStops, threadId])
+  // A Bot may reveal its execution mid-turn. Retain the latest phases but
+  // keep the ordinary folded transcript and activity indicator unchanged.
+  const displayPhases = surface === "bot" && !showExecutionDetails ? undefined : liveToolPhases
   const { toolCallDisplayStates, pendingApprovalToolCallKeys, completedTodoKeys, deliveredFileKeys } =
     threadProjectionRuntime.projectToolCallDisplayState({
       messages: toolDerivationMessages,
       projectionVersion: toolDerivationProjection.version,
       toolResults,
       toolCallStates,
-      liveToolPhases,
+      liveToolPhases: displayPhases,
       pendingApproval: presentedApproval,
       compactEnabled,
       isLoading,
@@ -4178,7 +4185,7 @@ export function ChatContainer({
         }> = []
 
         // Never apply live phases to an older occurrence of a reused tool ID.
-        const batch = isLoading && liveToolPhases
+        const batch = isLoading && displayPhases
         const parent = batch && toolDerivationMessages.findLast(message =>
           message.role === "assistant" && Boolean(message.tool_calls?.length))
         const slots = batch && parent && matchesToolBatch(batch, parent) ? batch.slots : undefined
@@ -4203,14 +4210,16 @@ export function ChatContainer({
             }
             const observed = message === parent && toolCall.name !== "task"
               ? slots?.get(index) : undefined
+            const observedPhase = observed?.id === toolCall.id ? observed.phase : undefined
+            const settled = observedPhase === "returned" || observedPhase === "failed"
             orderedToolCalls.push({
-              phase: observed?.id === toolCall.id ? observed.phase : undefined,
+              phase: settled ? undefined : observedPhase,
               key,
               call: toolCall,
               beforeGap: compactToolTailStart !== undefined && messageIndex < compactToolTailStart,
               historicalStatus: message.legacy_checkpoint_tool_outcomes?.find((outcome) =>
                 outcome.assistantId === message.id && outcome.slot === index && outcome.callId === toolCall.id
-              )?.status
+              )?.status ?? (settled ? observedPhase : undefined)
             })
           })
         }
@@ -4303,9 +4312,9 @@ export function ChatContainer({
       }
     })
 
-  const { hiddenMessages: foldedMessageIds, foldedTools } = useMemo(
+  const { hiddenMessages: foldedMessageIds, foldedTools, deliveryRows } = useMemo(
     () =>
-      surface === "bot" && !showExecutionDetails
+      surface === "bot"
         ? projectBotExecution(
             replayAliases.size ? displayMessages.filter((message) => !replayAliases.has(message.id)) : displayMessages,
             isLoading,
@@ -4313,9 +4322,9 @@ export function ChatContainer({
             inlineQuestionCallId,
             toolCallDisplayStates,
             desktopWorkId,
-            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys }
+            { results: toolResults, approvalKeys: pendingApprovalToolCallKeys, showExecutionDetails }
           )
-        : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>() },
+        : { hiddenMessages: new Set<string>(), foldedTools: new Set<string>(), deliveryRows: new Set<string>() },
     [
       surface,
       showExecutionDetails,
@@ -4339,18 +4348,28 @@ export function ChatContainer({
     orderedDynamicIndexes: orderedDynamicVisibleMessageIndexes,
     dynamicVersion: dynamicVisibilityProjection.version
   })
+  const activeWorkRequestId = presentedApproval || pendingUserInput ? undefined : managedTurn?.activeWorkRequestId
   const visibleMessageIndexes = useMemo(
-    () =>
-      hiddenMessageIds.size || replayAliases.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
+    () => {
+      const visible = hiddenMessageIds.size || replayAliases.size || (!searchExpandsExecutionDetails && foldedMessageIds.size)
         ? unfilteredVisibleMessageIndexes.filter(
             (index) =>
               !hiddenMessageIds.has(displayMessages[index].id) &&
               !replayAliases.has(displayMessages[index].id) &&
               (searchExpandsExecutionDetails || !foldedMessageIds.has(displayMessages[index].id))
           )
-        : unfilteredVisibleMessageIndexes,
+        : unfilteredVisibleMessageIndexes
+      return managedTurn?.independentWork && deliveryRows.size
+        ? orderWorkDeliveryRows(displayMessages, visible, deliveryRows, foldedTools, activeWorkRequestId, historyGapMessageIndex)
+        : visible
+    },
     [
       unfilteredVisibleMessageIndexes,
+      managedTurn?.independentWork,
+      deliveryRows,
+      foldedTools,
+      activeWorkRequestId,
+      historyGapMessageIndex,
       hiddenMessageIds,
       replayAliases,
       foldedMessageIds,
@@ -5521,7 +5540,10 @@ export function ChatContainer({
   }, [navigation, navigationReady, historyRestorationFailed, historyRestorationPending, retryHistoryRestoration])
 
   const revealDurableMessage = useCallback(
-    async (match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">): Promise<string | void> => {
+    async (
+      match: Pick<DurableChatSearchMatch, "messageId" | "ordinal" | "externalNavigation">,
+      withWorkReference = false
+    ): Promise<string | void> => {
       const request = match.externalNavigation
       if (request) {
         if (!isCurrentThreadSearchNavigation(request.id)) throw new Error("Search navigation superseded")
@@ -5534,14 +5556,18 @@ export function ChatContainer({
       }
       const revealGeneration = durableMessageWindowGenerationRef.current + 1
       durableMessageWindowGenerationRef.current = revealGeneration
-      clearPendingChatSessionAnchor()
-      setPendingDurableRevealMessageId(match.messageId)
-      dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
-      pendingBottomScrollEffectRef.current = null
-      if (bottomScrollFrameRef.current !== null) {
-        cancelAnimationFrame(bottomScrollFrameRef.current)
-        bottomScrollFrameRef.current = null
+      const startReveal = (id: string) => {
+        clearPendingChatSessionAnchor()
+        setPendingDurableRevealMessageId(id)
+        dispatchChatScrollEvent({ type: "USER_DETACH", source: "user-input" })
+        pendingBottomScrollEffectRef.current = null
+        if (bottomScrollFrameRef.current !== null) {
+          cancelAnimationFrame(bottomScrollFrameRef.current)
+          bottomScrollFrameRef.current = null
+        }
       }
+      // A missing source should leave the quoted task and scroll position alone.
+      if (!withWorkReference) startReveal(match.messageId)
       const loaded = await loadMessageWindowAround(match, request ? async (residentMessageIds) => {
         const resolved = await window.api.threads.searchTargetWindow({
           ...request.result, target: request.target, navigationTicketId: request.navigationTicketId, residentMessageIds
@@ -5557,7 +5583,7 @@ export function ChatContainer({
         if (resolved.status !== "resolved") return null
         if (request.onProjectAccessResolved) confirmedProjectTargetAccess.current = request.id
         return resolved
-      } : undefined, setPendingDurableRevealMessageId)
+      } : undefined, withWorkReference ? startReveal : setPendingDurableRevealMessageId)
       if (
         !chatViewMountedRef.current ||
         durableMessageWindowGenerationRef.current !== revealGeneration
@@ -5753,7 +5779,7 @@ export function ChatContainer({
     invalidateDurableMessageReveal, scrollParent, trackTranscriptScroll])
 
   const scrollToMessageById = useCallback(
-    (messageId: string, virtualBehavior: "smooth" | "auto" = "smooth"): void => {
+    (messageId: string, behavior?: "smooth" | "auto"): void => {
       const index = getRenderedIndex(messageId)
       if (index === undefined) return
       cancelWidthAnchorRef.current?.(true)
@@ -5768,11 +5794,11 @@ export function ChatContainer({
         const targetRect = targetElement.getBoundingClientRect()
         viewport.scrollTo({
           top: Math.max(0, viewport.scrollTop + targetRect.top - viewportRect.top - topInset - 8),
-          behavior: "smooth"
+          behavior: behavior ?? "smooth"
         })
         return
       }
-      virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: virtualBehavior, offset: -topInset })
+      virtuosoRef.current?.scrollToIndex({ index, align: "start", behavior: behavior ?? "auto", offset: -topInset })
     },
     [cancelActiveSearchNavigation, dispatchChatScrollEvent, getViewport, invalidateDurableMessageReveal, getRenderedId, getRenderedIndex]
   )
@@ -5826,9 +5852,9 @@ export function ChatContainer({
     sourceNavigationRef.current = { revealSourceBody, scrollToMessageById }
   }, [revealSourceBody, scrollToMessageById])
   const jumpToBotReply = useCallback(
-    (reply: Pick<BotMessageReply, "id" | "ordinal">) => {
+    (reply: Pick<BotMessageReply, "id" | "ordinal">, withWorkReference = false) => {
       invalidateDurableMessageReveal()
-      const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal })
+      const revealed = revealDurableMessage({ messageId: reply.id, ordinal: reply.ordinal }, withWorkReference)
       const generation = durableMessageWindowGenerationRef.current
       void revealed
         .then(async (loaded) => {
@@ -5839,11 +5865,12 @@ export function ChatContainer({
           const id = loaded ?? reply.id
           // A Bot history link can target progress text inside a folded ordinary conversation.
           if (sourceNavigationRef.current.revealSourceBody(id)) await waitForTranscriptCommit()
-          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, "auto")
+          // Adding a task reference resizes the composer and can interrupt a smooth scroll.
+          if (isCurrent()) sourceNavigationRef.current.scrollToMessageById(id, withWorkReference ? "auto" : undefined)
         })
         .catch((error) => {
           if (
-            chatViewMountedRef.current &&
+            !withWorkReference && chatViewMountedRef.current &&
             generation === durableMessageWindowGenerationRef.current
           )
             toast.error(error instanceof Error ? error.message : "无法定位原消息")
@@ -5861,22 +5888,26 @@ export function ChatContainer({
     )
       return
     useChatSourceNavigation.getState().clear()
-    jumpToBotReply({ id: historySourceTarget.messageId, ordinal: historySourceTarget.ordinal })
+    const { messageId, ordinal, withWorkReference } = historySourceTarget
+    jumpToBotReply({ id: messageId, ordinal }, withWorkReference)
   }, [historySourceTarget, threadId, historyLoading, scrollParent, jumpToBotReply])
+  const replyInComposer = !historyOnly && allowUserInputInReadOnly ? replySource?.replyInComposer : undefined
   const botReplyActions = useMemo(
     () =>
       surface !== "bot" || !replySource
         ? null
         : {
-            canReply: !readOnly && !composerReadOnly,
+            canReply: Boolean(replyInComposer) || (!readOnly && !composerReadOnly),
             editReady: replySource.editReady,
             quoteFor: replySource.quoteFor,
+            workTopicFor: replySource.workTopicFor,
             setDraftReply: (reply) => {
               if (managedTurnRef.current?.composerReadOnlyReason) return
               setDraftBotReplyTo(reply)
             },
             jump: jumpToBotReply,
             reply: (messageId: string) => {
+              if (replyInComposer) return replyInComposer(messageId)
               if (readOnly || managedTurnRef.current?.composerReadOnlyReason) return
               const selection = ++replySelection.current
               void replySource
@@ -5897,7 +5928,7 @@ export function ChatContainer({
                 })
             }
           },
-    [surface, replySource, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
+    [surface, replySource, replyInComposer, jumpToBotReply, readOnly, composerReadOnly, setDraftBotReplyTo]
   )
   const handleScrollToQuestion = useCallback((): void => {
     cancelWidthAnchorRef.current?.(true)
@@ -6677,7 +6708,7 @@ export function ChatContainer({
     [sideComposer, input, inputCaret]
   )
   const slash = useSlashCommands({
-    input: managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
+    input: manualCompactionRunning || managedTurn?.textOnlyReason || composerReadOnly || promptHistory.browsing ? "" :
       sideComposer ? sideSlash?.query ?? "" : input,
     skills: managedTurn?.textOnlyReason || composerReadOnly ? [] : enabledSkillsForSlash,
     skillSelected: selectedSkill !== null,
@@ -6685,8 +6716,8 @@ export function ChatContainer({
     showEmptyResults: !sideComposer,
     generalCommands: managedTurn?.textOnlyReason
       ? []
-      : managedTurn
-        ? [BUILTIN_BROWSER_COMMAND]
+      : managedTurn || surface === "bot"
+        ? managedTurn?.manualCompactionWorkId ? BOT_WORK_SLASH_COMMANDS : []
         : surface === "btw" ? SIDE_COMPOSER_SLASH_COMMANDS : btwAvailable ? BTW_SLASH_COMMANDS : undefined
   })
   const loadMoreWorkspaceMentionFiles = useCallback(
@@ -6900,7 +6931,7 @@ export function ChatContainer({
     loadMoreWorkspaceFiles: loadMoreWorkspaceMentionFiles,
     // A side command checks its @ paths before creating a tab. The parent picker
     // would instead claim them as parent attachments when Enter is pressed.
-    disabled: composerReadOnly || promptHistory.browsing || Boolean(managedTurn?.textOnlyReason) ||
+    disabled: compactDraft !== null || composerReadOnly || promptHistory.browsing || Boolean(managedTurn?.textOnlyReason) ||
       isBtwInput || slash.mode.kind === "slash" || !workspacePath ||
       Boolean(managedTurn?.mentionOptions && draftBotMentions?.some((item) => botCaret > item.start && botCaret <= item.end))
   })
@@ -6944,6 +6975,7 @@ export function ChatContainer({
   // 项目已删除时，会话仅可查看历史：禁用输入框与编辑器控件。
   const sideRestoring = sideComposer && (historyRestorationPending || historyRestorationFailed)
   const effectiveInputDisabled =
+    manualCompactionRunning ||
     (managedTurn ? historyLoading : inputDisabled) ||
     firstSideQuestionPending ||
     sideRestoring ||
@@ -6952,8 +6984,8 @@ export function ChatContainer({
     composerReadOnly ||
     bizRetryPending
   const effectiveComposerControlsDisabled =
-    composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
-  const attachDisabled = Boolean(managedTurn?.textOnlyReason) ||
+    manualCompactionRunning || composerControlsDisabled || firstSideQuestionPending || sideRestoring || contextReminderPending || readOnly || composerReadOnly || bizRetryPending
+  const attachDisabled = compactDraft !== null || Boolean(managedTurn?.textOnlyReason) ||
     (managedTurn?.attachFiles
       ? effectiveInputDisabled
       : effectiveComposerControlsDisabled) ||
@@ -6976,6 +7008,8 @@ export function ChatContainer({
     return () => cancelAnimationFrame(frame)
   }, [composerReadOnly, managedTurn?.controlFocusRequest, historyLoading])
   const inputPlaceholder = useMemo(() => {
+    if (manualCompactionRunning) return ""
+    if (compactDraft !== null) return "希望保留哪些内容？（选填）"
     if (managedTurn)
       return botQuestionUsesComposer ? "输入你的回答，或聊点别的" : managedTurn.placeholder
     if (bizRetryPending) return "请在决策入口操作"
@@ -7002,7 +7036,7 @@ export function ChatContainer({
     }
     return "输入新问题，或用 /goal <目标> 开始新的长期任务"
   }, [
-    sideComposer, threadMessages.length, bizRetryPending,
+    sideComposer, threadMessages.length, bizRetryPending, compactDraft, manualCompactionRunning,
     contextReminderPending,
     managedTurn,
     botQuestionUsesComposer,
@@ -7338,7 +7372,8 @@ export function ChatContainer({
       requestAnimationFrame(() => {
         const textarea = botInputRef.current ?? inputRef.current
         if (!textarea) return
-        const cursor = nextInput.length
+        const cursor = command.id === "compact" ? 0 : nextInput.length
+        if (command.id === "compact") textarea.focus()
         textarea.setSelectionRange(cursor, cursor)
       })
     },
@@ -7758,6 +7793,41 @@ export function ChatContainer({
     if (legacyError) { setError(legacyError); return }
     const designReferences = referencedDesignSnapshots(trimmedInput)
     const keepDesignDraft = designReferences.length > 0
+    if (manualCompactionRunning) return
+    const compactInstructions = parseCompactCommand(trimmedInput)
+    if (compactInstructions !== null) {
+      if (readOnly || composerReadOnly || historyLoading || contextReminderPending) return
+      const botWorkId = managedTurn?.manualCompactionWorkId
+      if (surface === "btw" || ((managedTurn || surface === "bot") && !botWorkId)) {
+        toast.info("此会话暂不支持手动压缩。")
+        return
+      }
+      if (isLoading || pendingApproval || pendingUserInput || approvalQueue.length || queuedMessages.length ||
+          imageReceiptCheckPending || activeImageReceipt || submitInFlightRef.current.has(threadId)) {
+        toast.info("请等当前任务和队列处理完后再压缩。")
+        return
+      }
+      if (hasPendingFilePayload || selectedSkill || selectedBuiltinBrowser || keepDesignDraft || draftBotReplyTo ||
+          submissionParts?.some(part => part.type !== "text")) {
+        toast.info("压缩要求只支持文字，请先移除附件、引用或已选功能。")
+        return
+      }
+      try {
+        const result = botWorkId
+          ? await compactContext(compactInstructions, botWorkId)
+          : await compactContext(compactInstructions)
+        if ((result === "completed" || result === "empty") && threadContext.getThreadState(threadId).draftInput === input)
+          setInput("")
+        if (result === "empty" && currentThreadIdRef.current === threadId)
+          toast.info("没有新的对话内容需要压缩。")
+      } catch (error) {
+        if (currentThreadIdRef.current === threadId)
+          toast.error(error instanceof Error
+            ? error.message.replace(/^Error invoking remote method 'threads:compact': (?:Error: )?/, "")
+            : "无法压缩上下文，请稍后重试。")
+      }
+      return
+    }
     if (!defaultText && isBtwInput) {
       void openSideQuestion(trimmedInput.replace(/^\/(?:btw|side)\s*/i, ""))
       return
@@ -8530,6 +8600,7 @@ export function ChatContainer({
           ? { contextLabel: "requirement-workbench" as const }
           : {}),
         ...(selectedBotMentions.length ? { botMentions: parseBotMessageMentions(userText, selectedBotMentions) } : {}),
+        ...(managedTurn?.workReference ? { botWorkReference: managedTurn.workReference } : {}),
         ...(replyForSubmission ? { botReplyTo: replyForSubmission } : {}),
         attachmentModelBlocks,
         ...(deliveryPlan ? surface === "bot"
@@ -8609,6 +8680,10 @@ export function ChatContainer({
         // Preparation can span a control handoff. Keep the original composer
         // untouched if the task became managed again while reading attachments.
         if (managedTurnRef.current?.composerReadOnlyReason) return
+        if (managedTurn.workReference !== managedTurnRef.current?.workReference) {
+          setError("引用的任务已变化，请核对后发送。")
+          return
+        }
         const validationError = managedTurn.validateDraft?.(composedDraft)
         if (validationError) {
           setError(validationError)
@@ -8623,6 +8698,8 @@ export function ChatContainer({
           setError(storageError)
           return
         }
+        if (composedDraft.botWorkReference)
+          threadContext.getThreadActions(threadId).setDraftBotWorkReference(null)
         clearClaimedDraft()
         // The Host, rather than the native queue pump, serializes execution.
         // Dispatch now even during an approval or another Bot task.
@@ -9065,6 +9142,10 @@ export function ChatContainer({
       toast.message("发送结果待确认，请先重试核对回执，不能修改原消息。")
       return
     }
+    if ((!managedTurn || managedTurn.manualCompactionWorkId) && parseCompactCommand(editingQueueText) !== null) {
+      toast.error("请在会话空闲时从主输入框发送 /compact。")
+      return
+    }
     if (guidingQueuedMessageIdsRef.current.has(message.id)) {
       toast.message("该消息正在提交引导，请稍后再编辑")
       return
@@ -9354,6 +9435,10 @@ export function ChatContainer({
       const current = getQueuedMessage(message.id)
       if (!current || current.handoffRequestedAt || current.botExplicitSkill || current.imageDelivery ||
           current.attachmentInputs || current.botAttachmentSubmission || current.chatImages?.length) return
+      if (parseCompactCommand(current.text) !== null) {
+        toast.info("请在会话空闲时从主输入框发送 /compact。")
+        return
+      }
       const ids = referencedDesignSnapshots(current.text)
       if (ids.length) {
         const problem = await validateDesignDraft(threadId, ids)
@@ -9466,13 +9551,22 @@ export function ChatContainer({
     async (queued: QueuedMessage): Promise<false | void> => {
       if (isBtwSubmissionBlocked(threadId) || managedTurnRef.current?.composerReadOnlyReason) return
       if (managedTurn?.submitDraft) {
+        if (managedTurn.manualCompactionWorkId && !queued.handoffRequestedAt &&
+            parseCompactCommand(queued.text) !== null) {
+          toast.info("请在任务空闲时从主输入框发送 /compact。")
+          return
+        }
         await managedTurn.submitDraft(queued)
         return
       }
-      if (queued.botHandoffTarget || queued.botExplicitSkill || queued.botAttachmentSubmission) {
+      if (queued.botHandoffTarget || queued.botExplicitSkill || queued.botWorkReference || queued.botAttachmentSubmission) {
         setError(
           "此草稿曾交给 Bot 任务，请先核对原任务记录。不要重复发送；确认后可删除旧草稿并明确发送新消息。"
         )
+        return
+      }
+      if (!queued.imageDelivery?.frozen && parseCompactCommand(queued.attachmentInputs?.userText ?? queued.text) !== null) {
+        setError("排队消息已保留，请从主输入框发送 /compact 命令。")
         return
       }
       if (!stream) return
@@ -10356,7 +10450,7 @@ export function ChatContainer({
 
     // Slash popover nav takes over keys while open.
     if (slash.mode.kind === "slash") {
-      if (e.key === "Enter" && !e.shiftKey && isBareGoalSlashCommandInput(input)) {
+      if (e.key === "Enter" && !e.shiftKey && (isBareGoalSlashCommandInput(input) || parseCompactCommand(input) === "")) {
         e.preventDefault()
         const form = (e.target as HTMLElement).closest("form")
         form?.requestSubmit()
@@ -10425,7 +10519,12 @@ export function ChatContainer({
       }
     }
 
-    if (promptHistory.navigate("nativeEvent" in e ? e.nativeEvent : e)) return
+    if (e.key === "Backspace" && compactDraft === "") {
+      e.preventDefault()
+      setInput("")
+      return
+    }
+    if (compactDraft === null && promptHistory.navigate("nativeEvent" in e ? e.nativeEvent : e)) return
 
     // Backspace at start of empty input removes the selected skill/browser chip.
     // Skip while IME is composing — there Backspace edits the pinyin buffer,
@@ -11047,6 +11146,17 @@ export function ChatContainer({
       const skillParsed = controls?.skill === false ? null : parseSkillUseBlock(original)
       // Bot sends keep the selected skill in their Host-verified origin instead
       // of the visible body. Ordinary chats retain their existing marker path.
+      if (surface === "bot" && replySource?.workTopicFor) {
+        const ref = replySource.workTopicFor(message.id)?.reference ?? null
+        const draft = threadContext.getThreadState(threadId)
+        if (draft.draftBotWorkReference?.workId !== ref?.workId &&
+            (draft.draftInput || draft.draftAttachments.length || draft.draftMentionedWorkspaceFiles.length ||
+             draft.draftBotReplyTo || draft.draftSkill || draft.draftBuiltinBrowser)) {
+          toast.info("切换任务前，请先处理当前草稿。")
+          return
+        }
+        threadContext.getThreadActions(threadId).setDraftBotWorkReference(ref)
+      }
       const originSkill = replySource?.skillFor?.(message.id) ?? (surface === "default" ? message.botHistoryInputOrigin?.explicitSkill : undefined)
       if (surface === "default" && message.botHistoryInputOrigin?.replyTo) setDraftBotReplyTo(null)
       const bodyAfterSkill = skillParsed ? skillParsed.rest : original
@@ -11107,6 +11217,8 @@ export function ChatContainer({
       setSelectedBuiltinBrowser,
       skills,
       replySource,
+      threadContext,
+      threadId,
       surface,
       setDraftBotReplyTo,
       setSelectedSkill
@@ -11484,7 +11596,7 @@ export function ChatContainer({
       data-chat-message-footer
       className="space-y-4 pt-4 pb-4"
     >
-      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} />}
+      {contextCompaction && <ContextCompactionCard compaction={contextCompaction} surface={surface === "bot" ? "bot" : "chat"} />}
       {modelRetry &&
         !retryInLoadingSlot &&
         (modelRetry.retryKind === "completion_gate" || modelRetry.retryKind === "repetition" ? (
@@ -11493,7 +11605,7 @@ export function ChatContainer({
             <span>{modelRetry.reason}</span>
           </div>
         ) : (
-          <ModelRetryProgress retry={modelRetry} />
+          <ModelRetryProgress retry={modelRetry} surface={surface === "bot" ? "bot" : "chat"} />
         ))}
       {surface === "bot" && canAnswerUserInput && (
         <UserInputRequestDialog
@@ -11725,6 +11837,7 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
+      data-work-results={managedTurn?.independentWork && !showExecutionDetails || undefined}
       data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
         surface === "harness-feature-session") && !readOnly && !managedTurn &&
         !restoredBotDraft && Boolean(currentThread) && !currentThread?.metadata?.botId &&
@@ -11822,6 +11935,26 @@ export function ChatContainer({
         onCancelDurableReveal={invalidateDurableMessageReveal}
         recomputeKey={searchRecomputeKey}
       />
+
+      {visible && !historyOnly && agentCommitApproval?._orchestratorRequestId && (
+        <AgentGitCommitDialog
+          key={agentCommitApproval._orchestratorRequestId}
+          requestId={agentCommitApproval._orchestratorRequestId}
+          open={!showCustomizeView}
+          independentWork={managedTurn?.independentWork}
+          threadId={threadId}
+          workspacePath={workspacePath}
+          suggestedMessage={agentCommitApproval.suggestedCommitMessage}
+          suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
+          suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
+          suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
+          commitBindingVersion={agentCommitApproval.commitBindingVersion}
+          reviewReason={typeof agentCommitApproval.reason === "string" ? agentCommitApproval.reason : undefined}
+          suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
+          suggestedFileSelectionSource={agentCommitApproval.suggestedCommitFileSelectionSource}
+          onDismiss={closeAgentCommit}
+        />
+      )}
 
       {/* Skill creation confirmation dialog */}
       <SkillCreateConfirmDialog
@@ -11973,22 +12106,6 @@ export function ChatContainer({
         />
       )}
       {nuxDialog}
-      {renderedIndexes.length > CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD && (
-        <TooltipProvider delayDuration={180}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                role="img"
-                aria-label="虚拟列表已启用"
-                className="pointer-events-auto absolute right-4 top-4 z-20 block size-2.5 rounded-full bg-emerald-500 ring-2 ring-background shadow-[0_0_0_1px_rgb(16_185_129/0.3)]"
-              />
-            </TooltipTrigger>
-            <TooltipContent side="left" sideOffset={8}>
-              虚拟列表已启用
-            </TooltipContent>
-          </Tooltip>
-        </TooltipProvider>
-      )}
 
       <ChatScrollNavigator
         sideComposer={sideComposer}
@@ -12059,6 +12176,7 @@ export function ChatContainer({
                     <ChatUserImagePresentationContext.Provider value={presentUserImages}>
                     <ChatToolPresentationContext.Provider value={presentInlineQuestion}>
                       <ChatMessageVirtualList
+                        compactionAnchors={compactionAnchors}
                         turnFileMode={surface === "default" || surface === "btw"
                           ? (readOnly ? "readonly" : "editable")
                           : undefined}
@@ -12773,6 +12891,7 @@ export function ChatContainer({
                                     </button>
                                   ) : <CornerDownRight className="size-4 shrink-0 text-muted-foreground/70" />}
                                   <div className="min-w-0 flex-1 truncate text-sm text-foreground/80">
+                                    {queued.botWorkReference && <span className="font-medium">「{queued.botWorkReference.title}」</span>}
                                     {sideQueuePreviews?.get(queued.id) ?? getQueuedPreview(queued)}
                                   </div>
                                   {canRemoveReferences && (
@@ -12859,7 +12978,7 @@ export function ChatContainer({
                                               : "queued"
                                         : undefined
                                     }
-                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && managedTurn?.chooseSkillTarget
+                                    onChooseSkillTarget={queued.botExplicitSkill && !queued.botSkillTarget && !queued.handoffRequestedAt && !queued.botHandoffTarget && !queued.botWorkReference && managedTurn?.chooseSkillTarget
                                       ? () => managedTurn.chooseSkillTarget!(queued) : undefined}
                                     onEdit={() => startEditingQueuedMessage(queued)}
                                     onDelete={() => handleDeleteQueuedMessage(queued)}
@@ -12874,10 +12993,9 @@ export function ChatContainer({
                   )}
                   {managedTurn?.composerHeader}
                   {/* Composer environment rail, visually tucked behind the primary input card. */}
-                  {!sideComposer && (
+                  {showComposerEnvironment && (
                   <div
                     data-composer-environment
-                    data-bot-user-control={showBotTaskComposerControls || undefined}
                     aria-hidden={composerEnvironmentRailCollapsed}
                     className={cn(
                       "relative z-0 mx-3 -mb-4 flex min-w-0 items-center gap-1 rounded-t-[28px] bg-background-interactive pb-[13px] pl-3 pr-2 pt-[5px]",
@@ -13049,7 +13167,7 @@ export function ChatContainer({
                       data-side-composer={sideComposer || undefined}
                       data-bot-composer={managedTurn ? true : undefined}
                       data-bot-owner-composer={managedTurn?.ownerConversation ? true : undefined}
-                      data-bot-user-control={managedTurn?.userOwnsComposer || undefined}
+                      data-bot-user-control={showBotTaskComposerControls || undefined}
                       style={managedTurn?.controlColor ? { borderColor: managedTurn.userOwnsComposer ? managedTurn.controlColor : undefined } : undefined}
                       className={cn(
                         "relative flex-1 min-w-0 flex flex-col rounded-[28px] border border-border/80 shadow-sm transition-colors duration-300",
@@ -13061,11 +13179,13 @@ export function ChatContainer({
                             : "bg-background-elevated",
                         dragOver && "border-primary"
                       )}
+                      onDropCapture={compactTextOnly ? guardCompactTransfer : undefined}
+                      onPasteCapture={compactTextOnly ? guardCompactTransfer : undefined}
                       onDrop={handleDrop}
                       onDragOver={handleDragOver}
                       onDragLeave={handleDragLeave}
                     >
-                      {composerEnvironmentRailCollapsed && !sideComposer && (
+                      {showComposerEnvironment && composerEnvironmentRailCollapsed && (
                         <TooltipProvider delayDuration={180}>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -13124,14 +13244,17 @@ export function ChatContainer({
                           </span>)}
                         </div>
                       )}
-                      {selectedBuiltinBrowser && (
+                      {(selectedBuiltinBrowser || (compactDraft !== null && !manualCompactionRunning)) && (
                         <div
                           className={cn(
                             "flex items-center gap-1.5 px-3 pt-2.5",
                             composerRightClearanceClass
                           )}
                         >
-                          <BuiltinBrowserChip onRemove={() => setSelectedBuiltinBrowser(false)} />
+                          {selectedBuiltinBrowser
+                            ? <BuiltinBrowserChip onRemove={() => setSelectedBuiltinBrowser(false)} />
+                            : <SkillChip label="压缩上下文" icon={<Minimize2 className="size-3.5" />}
+                                removeLabel="移除压缩命令" onRemove={() => setInput(compactDraft ?? "")} />}
                         </div>
                       )}
                       {appleIntelligenceGlowEnabled && glowVisible && !pendingUserInput && (
@@ -13256,12 +13379,12 @@ export function ChatContainer({
                             if (row) fileJobs.remove(id)
                             return row?.filename }}
                           pendingRestored={(id, name) => fileJobs.controller.restoreUnready(id, name)}
-                          text={input}
+                          text={editorInput}
                           mentions={managedTurn.mentionOptions.filesOnly ? [] : draftBotMentions ?? []}
                           members={managedTurn.mentionOptions.bots}
                           inputRef={botInputRef}
                           placeholder={draftBotReplyTo ? "回复…" : inputPlaceholder}
-                          onEdit={({ text, mentions }) => setDraftBotInput(text, mentions)}
+                          onEdit={({ text, mentions }) => setDraftBotInput(compactDraft === null ? text : COMPACT_COMMAND_PREFIX + text, mentions)}
                           onCancelReply={() => {
                             if (!draftBotReplyTo) return false
                             setDraftBotReplyTo(null)
@@ -13300,18 +13423,19 @@ export function ChatContainer({
                       <textarea
                         ref={inputRef}
                         aria-label={surface === "btw" ? "辅助对话输入框" : undefined}
-                        title={inlineEnabled && inline.current(input).parts.some(part => part.type === "paste")
+                        title={editInlineParts && inline.current(input).parts.some(part => part.type === "paste")
                           ? "双击折叠文本，或将光标移入后按 Alt+Enter 展开全文" : undefined}
-                        value={inlineEnabled && compositionDraft.current?.session === inline ? compositionText ?? input : input}
+                        value={editInlineParts && compositionDraft.current?.session === inline ? compositionText ?? editorInput : editorInput}
                         onBlur={promptHistory.cancelPending}
                         onSelect={e => {
                           if (sideComposer) setSideSelectionEnd(e.currentTarget.selectionStart)
-                          if (inlineEnabled) inline.rememberSelection(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)
+                          if (editInlineParts) inline.rememberSelection(e.currentTarget.value, e.currentTarget.selectionStart, e.currentTarget.selectionEnd)
                         }}
                         onChange={(e) => {
                           if (sideComposer) setSideSelectionEnd(e.target.selectionStart)
                           promptHistory.cancelPending()
-                          if (!inlineEnabled) setInput(e.target.value)
+                          if (compactDraft !== null) setInput(COMPACT_COMMAND_PREFIX + e.target.value)
+                          else if (!editInlineParts) setInput(e.target.value)
                           else if (isComposingRef.current) setCompositionText(e.target.value)
                           else if (e.target.value === input) return
                           else {
@@ -13320,7 +13444,7 @@ export function ChatContainer({
                           }
                         }}
                         onBeforeInput={event => {
-                          if (!inlineEnabled || isComposingRef.current) return
+                          if (!editInlineParts || isComposingRef.current) return
                           const data = (event.nativeEvent as InputEvent).data
                           if (!data) return
                           const el = event.currentTarget
@@ -13330,18 +13454,19 @@ export function ChatContainer({
                             [{ type: "text", text: data }]), old)
                         }}
                         onCopy={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           event.clipboardData.setData("text/plain", inline.copied(el.value, el.selectionStart, el.selectionEnd))
                           event.preventDefault()
                         }}
                         onPaste={event => {
+                          if (compactTextOnly) return
                           if (managedTurn?.textOnlyReason) {
                             if (event.clipboardData.files.length) setError(managedTurn.textOnlyReason)
                             return
                           }
                           if (!fileJobScope) return
-                          const moved = inlineEnabled && inline.takeCut(event.clipboardData.getData("application/x-cmb-composer-cut"),
+                          const moved = editInlineParts && inline.takeCut(event.clipboardData.getData("application/x-cmb-composer-cut"),
                             id => (retainedInlineFiles.has(id) || retainedInlineJobs.has(id)) &&
                               !attachmentsRef.current.some(file => file.attachmentId === id) &&
                               !inline.current(event.currentTarget.value).parts.some(part => part.type === "attachment" && part.attachmentId === id))
@@ -13352,7 +13477,7 @@ export function ChatContainer({
                             return
                           }
                           const el = event.currentTarget
-                          if (inlineEnabled && el.selectionStart !== el.selectionEnd &&
+                          if (editInlineParts && el.selectionStart !== el.selectionEnd &&
                               (event.clipboardData.files.length || event.clipboardData.types.some(t => t.startsWith("image/"))) &&
                               fileJobs.controller.snapshot().some(job => job.state === "saving" &&
                                 inlineRanges(inline.current(el.value).parts).some(row => row.part.type === "attachment" &&
@@ -13363,11 +13488,11 @@ export function ChatContainer({
                           }
                           const paste = readComposerPaste(event.clipboardData, event.nativeEvent.isTrusted)
                           const pasted = paste.text
-                          const fold = inlineEnabled && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
-                          const editingInline = inlineEnabled && Boolean(pasted && inline.semanticParts(el.value))
+                          const fold = editInlineParts && pasted.length > 1000 && pasteCharacterCount(pasted) > 1000
+                          const editingInline = editInlineParts && Boolean(pasted && inline.semanticParts(el.value))
                           if (!paste.handled && !fold && !editingInline) return
                           event.preventDefault()
-                          if (inlineEnabled && pasted) {
+                          if (editInlineParts && pasted) {
                             const start = el.selectionStart, end = el.selectionEnd
                             const insert = (ids: string[]) => {
                               const old = inline.current(el.value)
@@ -13398,7 +13523,7 @@ export function ChatContainer({
                             setError(error instanceof Error ? error.message : "读取剪贴板失败"))
                         }}
                         onCut={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           const old = inline.current(el.value)
                           const token = inline.cutToken(el.value, el.selectionStart, el.selectionEnd)
@@ -13408,7 +13533,7 @@ export function ChatContainer({
                           applyInline(inline.edit(el.value, el.selectionStart, el.selectionEnd, [], true), old)
                         }}
                         onDoubleClick={event => {
-                          if (!inlineEnabled) return
+                          if (!editInlineParts) return
                           const el = event.currentTarget
                           const old = inline.current(el.value)
                           const row = inlineRanges(old.parts).find(row => row.part.type === "paste" &&
@@ -13419,7 +13544,7 @@ export function ChatContainer({
                         onCompositionStart={(event) => {
                           promptHistory.cancelPending()
                           isComposingRef.current = true
-                          if (inlineEnabled) compositionDraft.current = { session: inline,
+                          if (editInlineParts) compositionDraft.current = { session: inline,
                             value: event.currentTarget.value, draft: inline.current(event.currentTarget.value),
                             start: event.currentTarget.selectionStart, end: event.currentTarget.selectionEnd }
                         }}
@@ -13440,7 +13565,7 @@ export function ChatContainer({
                           }
                         }}
                         onKeyDown={event => {
-                          if (inlineEnabled && !isComposingRef.current && event.altKey && event.key === "Enter") {
+                          if (editInlineParts && !isComposingRef.current && event.altKey && event.key === "Enter") {
                             const el = event.currentTarget, old = inline.current(el.value)
                             const row = inlineRanges(old.parts).find(item => item.part.type === "paste" &&
                               item.start <= el.selectionStart && item.end >= el.selectionEnd)
@@ -13450,7 +13575,7 @@ export function ChatContainer({
                               return
                             }
                           }
-                          if (inlineEnabled && !isComposingRef.current && (event.ctrlKey || event.metaKey) &&
+                          if (editInlineParts && !isComposingRef.current && (event.ctrlKey || event.metaKey) &&
                             !event.altKey && ["z", "y"].includes(event.key.toLowerCase())) {
                             const old = inline.current(event.currentTarget.value)
                             const next = inline.undo(event.currentTarget.value, event.shiftKey || event.key.toLowerCase() === "y")
@@ -13513,12 +13638,13 @@ export function ChatContainer({
                             onClick={() => void handleAttachClick()}
                           />
                           )}
+                          {!effectiveInputDisabled && managedTurn?.composerAction}
                           {sideComposer && (
                             <span title="沿用现有全局审批设置" className="inline-flex h-7 items-center gap-1.5 px-1.5 text-xs text-muted-foreground">
                               <Hand className="size-4" />{yoloModeLoaded ? (yoloMode ? "自动批准" : "变更前确认") : "审批设置"}
                             </span>
                           )}
-                          {!sideComposer && (surface !== "bot" || showBotTaskComposerControls) && !managedTurn?.textOnlyReason && (
+                          {showComposerEnvironment && !managedTurn?.textOnlyReason && (
                             <SandboxModeSwitcher onOpenSettings={handleOpenSandboxSettings} />
                           )}
                           {surface === "default" && !sideComposer && !managedTurn && !composerReadOnly && currentModel && (
@@ -13528,8 +13654,9 @@ export function ChatContainer({
                         </div>
                         <div className={cn("ml-auto flex items-center justify-end gap-1.5", sideComposer ? "min-w-0 max-w-[65%]" : "shrink-0")}>
                           {sideComposer && <ModelSwitcher threadId={threadId} triggerRef={modelTrigger} />}
+                          {!effectiveInputDisabled && managedTurn?.composerSendAction}
                           <BackgroundShellStopButton key={threadId} threadId={threadId} />
-                          {isLoading ? (
+                          {isLoading || managedTurn?.stopLabel ? (
                             <>
                               {((managedTurn &&
                                 (surface !== "bot" || input.trim() || totalPendingFileCount > 0)) ||
@@ -13598,7 +13725,7 @@ export function ChatContainer({
                                     !selectedSkill &&
                                     !selectedBuiltinBrowser) ||
                                   (slash.mode.kind === "slash" && !isBtwInput &&
-                                    !isBareGoalSlashCommandInput(input))
+                                    !isBareGoalSlashCommandInput(input) && parseCompactCommand(input) !== "")
                                 }
                                 title={!stream ? "会话准备中，请稍后发送" : undefined}
                                 className="flex size-8 shrink-0 items-center justify-center rounded-full bg-button text-button-foreground transition-colors hover:bg-button/90 disabled:cursor-not-allowed disabled:opacity-40"
@@ -13612,30 +13739,7 @@ export function ChatContainer({
 
                     </div>
                     {/* Keep the upward-opening request panel outside the composer's clipped shell. */}
-                    {surface !== "bot" && <>
-                      {agentCommitApproval && <AgentGitCommitDialog
-                        key={agentCommitApproval.id}
-                        // 提交审批通过 Portal 显示，跟随会话可见性，切回后继续处理。
-                        open={visible && !showCustomizeView}
-                        threadId={threadId}
-                        workspacePath={workspacePath}
-                        suggestedMessage={agentCommitApproval.suggestedCommitMessage}
-                        suggestedFilePaths={agentCommitApproval.suggestedCommitFilePaths}
-                        suggestedFileBasePath={agentCommitApproval.suggestedCommitFileBasePath}
-                        suggestedGitWorktreePath={agentCommitApproval.suggestedGitWorktreePath}
-                        commitBindingVersion={agentCommitApproval.commitBindingVersion}
-                        reviewReason={
-                          typeof agentCommitApproval.reason === "string"
-                            ? agentCommitApproval.reason
-                            : undefined
-                        }
-                        suggestedGitRepositories={agentCommitApproval.suggestedGitRepositories}
-                        suggestedFileSelectionSource={
-                          agentCommitApproval.suggestedCommitFileSelectionSource
-                        }
-                        onCommitted={handleAgentCommitCommitted}
-                        onCancel={handleAgentCommitCancel}
-                      />}
+                    {surface !== "bot" && (
                       <UserInputRequestDialog
                         request={pendingUserInput}
                         draft={userInputDraft}
@@ -13648,7 +13752,7 @@ export function ChatContainer({
                         onLayoutChange={handleUserInputDialogLayoutChange}
                         ownsEscape={surface === "default" || surface === "btw" ? ownsEscape : undefined}
                       />
-                    </>}
+                    )}
                   </div>
                 </div>
               </form>

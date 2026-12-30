@@ -29,6 +29,7 @@
  *   Retention: 14 days / 100 MB hard cap.
  */
 
+import { BOT_TRACE_FIELDS, type BotTraceAttribution } from "../../shared/bots/telemetry"
 import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
 import { appendFile, lstat, readdir, readFile, stat, unlink, rename } from "fs/promises"
 import { existsSync, mkdirSync } from "fs"
@@ -328,6 +329,7 @@ const INTERNAL_WORKFLOW_SCRIPT_PATTERN = /(?:^|\/)\.cmbdevclaw\/workflows\/.+\.w
 // ─────────────────────────────────────────────────────────
 
 export interface AdoptionContext extends Partial<TraceObservabilityContext> {
+  botTrace?: BotTraceAttribution
   traceId?: string
   modelId?: string
   modelName?: string
@@ -501,9 +503,10 @@ type GenIndexObservabilityColumns = Pick<
   | "workflow_agent_index"
   | "workflow_phase"
   | "workflow_agent_label"
+  | "bot_trace_json"
 >
 
-type AdoptionObservabilityEventProperties = {
+type AdoptionObservabilityEventProperties = Partial<BotTraceAttribution> & {
   observabilitySchemaVersion?: number
   traceKind?: string
   executionMode?: string
@@ -853,6 +856,23 @@ function hasObservabilityContext(ctx: AdoptionContext): boolean {
   )
 }
 
+// Only the existing trace identifiers may cross the telemetry boundary. Never derive
+// them from the current thread at commit time: it may have changed ownership.
+function botAttribution(value: unknown): Partial<BotTraceAttribution> {
+  if (!value || typeof value !== "object") return {}
+  const source = value as Record<string, unknown>
+  if (typeof source.botId !== "string" || !source.botId) return {}
+  return Object.fromEntries(BOT_TRACE_FIELDS.flatMap(key =>
+    typeof source[key] === "string" && source[key] ? [[key, source[key]]] : []
+  ))
+}
+
+function storedBotAttribution(row: GenIndexRow): Partial<BotTraceAttribution> {
+  if (!row.bot_trace_json) return {}
+  try { return botAttribution(JSON.parse(row.bot_trace_json)) }
+  catch { return {} }
+}
+
 function buildObservabilityEventProperties(
   ctx: AdoptionContext,
   threadId: string | null | undefined
@@ -860,8 +880,9 @@ function buildObservabilityEventProperties(
   // Even without a trace context (evicted entry, write outside a traced run),
   // a known threadId must still yield rootThreadId: dashboard aggregations key
   // on properties.rootThreadId and ES terms aggs silently drop docs missing it.
-  if (!hasObservabilityContext(ctx) && !threadId) return {}
+  if (!hasObservabilityContext(ctx) && !threadId && !ctx.botTrace) return {}
   return {
+    ...botAttribution(ctx.botTrace),
     observabilitySchemaVersion:
       ctx.observabilitySchemaVersion ?? TRACE_OBSERVABILITY_SCHEMA_VERSION,
     traceKind: ctx.traceKind ?? "root",
@@ -895,6 +916,7 @@ function buildGenIndexObservabilityColumns(
 ): GenIndexObservabilityColumns {
   const props = buildObservabilityEventProperties(ctx, threadId)
   return {
+    bot_trace_json: ctx.botTrace ? JSON.stringify(botAttribution(ctx.botTrace)) : null,
     observability_schema_version: props.observabilitySchemaVersion ?? null,
     trace_kind: props.traceKind ?? null,
     execution_mode: props.executionMode ?? null,
@@ -940,8 +962,9 @@ function buildPendingObservabilityEventProperties(
 ): AdoptionObservabilityEventProperties {
   // Same rootThreadId guarantee as buildObservabilityEventProperties: adopt
   // events from gens recorded without a trace context must stay aggregable.
-  if (!hasPendingObservabilityContext(pending) && !pending.thread_id) return {}
+  if (!hasPendingObservabilityContext(pending) && !pending.thread_id && !pending.bot_trace_json) return {}
   return {
+    ...storedBotAttribution(pending),
     observabilitySchemaVersion:
       pending.observability_schema_version ?? TRACE_OBSERVABILITY_SCHEMA_VERSION,
     traceKind: pending.trace_kind ?? "root",
@@ -1025,6 +1048,7 @@ function snapshotContext(threadId: string): AdoptionContext {
   const ctx = getContext(threadId)
   return {
     ...ctx,
+    ...(ctx.botTrace ? { botTrace: { ...ctx.botTrace } } : {}),
     ...(ctx.usedSkills ? { usedSkills: [...ctx.usedSkills] } : {}),
     ...(ctx.skillSource ? { skillSource: [...ctx.skillSource] } : {})
   }
@@ -1791,11 +1815,19 @@ interface CommitFileRollup {
   effectiveGeneratedLineCount: number
   adoptedLineCount: number
   genEventIds: string[]
+  bot?: Partial<BotTraceAttribution>
+}
+
+function mergeFileAttribution(target: Partial<BotTraceAttribution>, source: Partial<BotTraceAttribution>) {
+  const sameBot = target.botId && target.botId === source.botId
+  for (const key of BOT_TRACE_FIELDS) {
+    if (!sameBot || target[key] !== source[key]) delete target[key]
+  }
 }
 
 function addToCommitFileRollup(
   rollup: CommitFileRollup,
-  genEventId: string,
+  pending: GenIndexRow,
   counts: { generated: number; effective: number; adopted: number | null }
 ): void {
   // Mirrors the dashboard's per-commit sums, which skip adopt events without
@@ -1804,7 +1836,11 @@ function addToCommitFileRollup(
   rollup.generatedLineCount += counts.generated
   rollup.effectiveGeneratedLineCount += counts.effective
   rollup.adoptedLineCount += counts.adopted
-  rollup.genEventIds.push(genEventId)
+  // A file can contain changes from different tasks or even different Bots.
+  // Only retain fields shared by all sources, keeping per-generation credit intact.
+  if (!rollup.genEventIds.length) rollup.bot = storedBotAttribution(pending)
+  else if (rollup.bot) mergeFileAttribution(rollup.bot, storedBotAttribution(pending))
+  rollup.genEventIds.push(pending.event_id)
 }
 
 /** Hash → how many copies of that line the measurement consumed as adopted. */
@@ -1848,6 +1884,7 @@ function buildCommitFileEvent(args: {
       ? countAddedNonBlankLines(committedLines, fileDiff.addedRanges)
       : 0
   return buildEvent("code_commit_file", "code_adoption", {
+    ...rollup.bot,
     schemaVersion: 1,
     commitSha,
     filePath: relPath,
@@ -2133,7 +2170,7 @@ async function buildMeasurementsForFile(
               localTraceRelPath
             )
           )
-          addToCommitFileRollup(rollup, pending.event_id, {
+          addToCommitFileRollup(rollup, pending, {
             generated: storedHashes.length,
             effective: 0,
             adopted: 0
@@ -2268,7 +2305,7 @@ async function buildMeasurementsForFile(
             }
           : {})
       })
-      addToCommitFileRollup(rollup, pending.event_id, {
+      addToCommitFileRollup(rollup, pending, {
         generated: generatedLineCount,
         effective: effectiveLineCount,
         adopted: adoptedLineCount
@@ -3132,6 +3169,9 @@ async function transferFileOwnership(args: {
     original.properties.ownershipRevision = Number(original.properties.ownershipRevision ?? 0) + 1
     file.properties.ownershipRevision = Number(file.properties.ownershipRevision ?? 0) + 1
     setPositions(file.properties, positions)
+    const sourceBot = botAttribution(original.properties)
+    if (!(targetProps.genEventIds as string[]).length) Object.assign(targetProps, sourceBot)
+    else mergeFileAttribution(targetProps, sourceBot)
     adjustCounts(targetProps, moved.length)
     ;(targetProps.genEventIds as string[]).push(row.gen_event_id)
     const fromBlob = packLocalJson(source.lines)

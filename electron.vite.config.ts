@@ -6,6 +6,7 @@ import { defineConfig } from "electron-vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
+import { generatePlaywrightMcpCatalog } from "./src/main/build/playwright-mcp-catalog"
 import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
 import { createDesignVectorPreviewVitePlugin } from "./scripts/design-vector-preview-runtime-plugin"
@@ -144,9 +145,7 @@ export default defineConfig(({ command }) => ({
       },
       lib: {
         entry: {
-          index: "src/main/bootstrap.ts",
-          application: "src/main/index.ts",
-          "bot-browser-host": "src/main/bots/browser-host-entry.ts",
+          index: "src/main/index.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
           "git-push-terminal-preload": "src/main/services/git-push-terminal-preload.ts",
           "git-push-terminal-host": "src/main/services/git-push-terminal-host.ts",
@@ -162,7 +161,10 @@ export default defineConfig(({ command }) => ({
       },
       rollupOptions: {
         external: ["electron", "node-pty"],
-        plugins: [copyResources()]
+        plugins: [
+          { name: "bundled-playwright-mcp-catalog", buildStart: generatePlaywrightMcpCatalog },
+          copyResources()
+        ]
       }
     }
   },
@@ -202,7 +204,13 @@ export default defineConfig(({ command }) => ({
         "@renderer": resolve("src/renderer/src")
       }
     },
-    plugins: [optionalMmjModule(), createDesignVectorPreviewVitePlugin(), virtuosoResizeAnchor(), react(), tailwindcss()],
+    plugins: [
+      { name: "dev-zhaohu", apply: "serve", async configureServer(server) {
+        if (process.env.NODE_ENV_ELECTRON_VITE === "development" && process.env.npm_lifecycle_event !== "dev:real-im" && process.env.CMB_DEV_ZHAOHU !== "real")
+          await (await import("./scripts/dev-zhaohu")).configureDevZhaohu(server)
+      } },
+      optionalMmjModule(), createDesignVectorPreviewVitePlugin(), virtuosoResizeAnchor(), react(), tailwindcss()
+    ],
     server: {
       host: "127.0.0.1",
       fs: {

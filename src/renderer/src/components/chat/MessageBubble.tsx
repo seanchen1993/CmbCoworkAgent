@@ -28,6 +28,7 @@ import { openToolFilePreview } from "@/lib/resource-preview-events"
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChatReplyActionsContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatActivityPresentationContext,
@@ -44,9 +45,11 @@ import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
-import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
+import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
+  CornerDownRight,
   Reply,
+  Share2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -435,6 +438,7 @@ function MessageBubbleImpl({
   const foldedToolCalls = useContext(ChatFoldedToolCallsContext)
   const presentTool = useContext(ChatToolPresentationContext)
   const presentMessage = useContext(ChatMessagePresentationContext)
+  const shareBotReply = useContext(ChatShareBotReplyContext)
   const presentUserImages = useContext(ChatUserImagePresentationContext)
   const presentUserText = useContext(ChatUserTextPresentationContext)
   const [collapsedTools, setCollapsedTools] = useState<Set<string>>(new Set())
@@ -1002,6 +1006,7 @@ function MessageBubbleImpl({
     )
 
   if (isUser) {
+    const topic = replyActions?.workTopicFor?.(message.id)
     const names = userText?.names
     const presentationMedia = presentUserImages?.(message, names, controls?.fileInfoPositions)
     const media = presentationMedia?.gallery ?? (names && <PlainAttachmentCards names={names} infoPositions={controls?.fileInfoPositions} />)
@@ -1010,6 +1015,14 @@ function MessageBubbleImpl({
     return withReplyMenu(
       <div data-message-bubble="user" className="group flex justify-end overflow-hidden py-4">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end gap-1">
+          {topic && (
+            <button type="button" className="bot-message-work-topic"
+              title={topic.reference.title} aria-label={`预览引用任务：${topic.reference.title}`}
+              onClick={event => topic.open(event.currentTarget)}>
+              <CornerDownRight size={14} aria-hidden="true" />
+              <span>{topic.reference.title}</span>
+            </button>
+          )}
           {media && <div data-message-attachments className="flex max-w-full flex-col items-end gap-2">{media}</div>}
           {!cardsOnly && <div
             data-message-body
@@ -1215,6 +1228,11 @@ function MessageBubbleImpl({
             >
               {copySuccess ? <Check className="size-3" /> : <Copy className="size-3" />}
             </button>
+            {shareBotReply && content && plainTextForCopy.trim() && !message.subagent_tool_call_id && !message.is_error &&
+              (!isStreaming || message.ordinal !== undefined) && (
+              <button type="button" aria-label="发到群" title="发到群" className="rounded p-1 hover:bg-accent"
+                onClick={() => shareBotReply(message.id)}><Share2 className="size-3" /></button>
+            )}
             {canForkFromMessage && (
               <button
                 type="button"
@@ -1246,7 +1264,11 @@ function MessageBubbleImpl({
   }
 
   return withReplyMenu(
-    <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
+    <div
+      data-message-bubble="assistant"
+      data-file-only={hasDeliveredFiles && !content && message.tool_calls?.every(call => call.name === "bot_deliver_files") || undefined}
+      className="group overflow-hidden space-y-1.5"
+    >
       {shouldShowMessageHead && !compact?.hideAssistantHead && (
         <div data-message-meta className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4">
           <CmbDevClawLogo className="size-5 shrink-0 object-contain" />
@@ -1399,6 +1421,7 @@ function MessageBubbleImpl({
                 )
               }
 
+              if (showExecutionDetails && foldedToolCalls.has(toolId)) return null
               const presented =
                 presentation === "bot" &&
                 !showExecutionDetails &&
@@ -1427,15 +1450,12 @@ function MessageBubbleImpl({
                   </React.Fragment>
                 )
 
-              if (presentation === "bot" && !showExecutionDetails && foldedToolCalls.has(toolId)) return null
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                (isBotExecutionTool(resolvedToolCall, result) ||
-                  resolvedToolCall.name === "bot_deliver_files") &&
-                (inferredStatus === "failed" || inferredStatus === "interrupted")
-              )
+              // Compact Bot chat shows product cards above and only unresolved
+              // user-facing actions below. Never fall back to a raw tool error.
+              if (presentation === "bot" && !showExecutionDetails) {
+                if (foldedToolCalls.has(toolId) || (inferredStatus !== "failed" && inferredStatus !== "interrupted")) return null
+                const label = botExecutionIssueLabel(resolvedToolCall)
+                if (!label) return null
                 return (
                   <div key={toolId} className="bot-execution-issue">
                     <button
@@ -1445,7 +1465,7 @@ function MessageBubbleImpl({
                       onClick={() => toggleToolExpansion(toolId, isHtmlTool)}
                     >
                       <Info size={14} aria-hidden="true" />
-                      <span>{botExecutionIssueLabel(resolvedToolCall, inferredStatus === "interrupted")}</span>
+                      <span>{label}</span>
                       {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       <span className="sr-only">查看执行详情</span>
                     </button>
@@ -1461,23 +1481,7 @@ function MessageBubbleImpl({
                     )}
                   </div>
                 )
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                isBotExecutionTool(resolvedToolCall, result) &&
-                  (inferredStatus === "running" ||
-                    inferredStatus === "completed" ||
-                    inferredStatus === "queued" ||
-                    inferredStatus === "awaiting_approval")
-              )
-                return null
-
-              // Bot chat has explicit product cards above; unknown tool families
-              // must never fall back to the developer transcript UI. Full details
-              // remain available through the existing execution-process toggle.
-              if (presentation === "bot" && !showExecutionDetails)
-                return null
+              }
 
               if (resolvedToolCall.name === "run_file_program") {
                 return <FileProgramStep key={toolId} threadId={threadId} call={resolvedToolCall}
@@ -1579,9 +1583,8 @@ function MessageBubbleImpl({
                             : statusMeta.className
                         }`}
                       >
-                        {presentation === "bot"
-                          ? BOT_TOOL_STATUS_LABELS[inferredStatus]
-                          : toolPhaseLabel(toolState) ?? statusMeta.label}
+                        {toolPhaseLabel(toolState) ??
+                          (presentation === "bot" ? BOT_TOOL_STATUS_LABELS[inferredStatus] : statusMeta.label)}
                       </div>}
                     </div>
                   </div>

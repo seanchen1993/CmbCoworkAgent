@@ -1,5 +1,8 @@
 import type { DashboardKnowledgeCommitRateUnavailableReason } from "./dashboard-knowledge-commit-rate"
 
+/** 知识沉淀运营概览调用知识库服务时，每次 HTTP 请求的默认超时时间。 */
+export const KNOWLEDGE_API_TIMEOUT_MS = 120_000
+
 export interface KnowledgeDistributionItem {
   name: string
   value: number

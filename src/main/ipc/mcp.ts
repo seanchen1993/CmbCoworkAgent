@@ -1,4 +1,5 @@
 import { IpcMain } from "electron"
+import { botConnectorChoices } from "../bots/mcp-scope"
 import { MultiServerMCPClient } from "@langchain/mcp-adapters"
 import type { Connection } from "@langchain/mcp-adapters"
 import {
@@ -133,6 +134,7 @@ export function registerMcpHandlers(ipcMain: IpcMain): void {
   ipcMain.handle("mcp:list", async (): Promise<McpConnectorConfig[]> => {
     return getMcpConnectors()
   })
+  ipcMain.handle("mcp:listForBots", () => botConnectorChoices(getMcpConnectors()))
 
   ipcMain.handle(
     "mcp:previewImport",

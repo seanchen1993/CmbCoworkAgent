@@ -78,6 +78,14 @@ export interface BotMockEventReceipt {
   reason: string | null
 }
 export interface BotMockOutbox {
+  mentionMemberRefs?: string[]
+  /** Only new, explicit Bot posts opt in. Previously queued payloads keep their wire identity. */
+  nativeAt?: true
+  /** Display aliases matched to this reply's selected references, never used for routing. */
+  replyLabels?: string[]
+  mentionText?: string
+  mentionOriginEventId?: string
+  fromApp?: true
   id: string
   botId: string
   bindingId: string
@@ -88,6 +96,8 @@ export interface BotMockOutbox {
   progress?: number
   reasonCode?: string
   retryRequested?: boolean
+  /** Frozen wire plan and gateway progress. Only a definite rejection allows a manual retry. */
+  textRetry?: BotGroupTextRetry
   receiptVersion?: number
   files?: import("./file-delivery").BotDeliveredFile[]
   workId?: string
@@ -95,8 +105,24 @@ export interface BotMockOutbox {
   state: "pending" | "sending" | "sent" | "accepted" | "unknown" | "blocked" | "failed"
   createdAt: number
 }
+export interface BotGroupTextRetry {
+  /** Number of reminder batches accepted before the primary reply in a combined report. */
+  mentionOffset?: number
+  /** Index in this attempt's frozen body. A new manual retry starts its own sequence. */
+  segmentOffset?: number
+  firstSegmentAccepted?: true
+  /** A native @ followed by a separately segmented body, or one text delivery. */
+  mentionLayout?: "lead" | "text"
+  attempt: number
+  segments: string[]
+}
 export interface BotMockFeedEntry {
+  mentionError?: string
+  mentionLabels?: string[]
+  /** A desktop user sent this message to the group through its Bot. */
+  fromApp?: true
   retrying?: true
+  canRetryText?: boolean
   files?: import("./file-delivery").BotDeliveredFile[]
   threadId?: string
   delivery?: BotFileDeliveryStatus

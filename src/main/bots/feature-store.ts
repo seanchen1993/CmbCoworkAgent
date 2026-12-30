@@ -1,28 +1,39 @@
-import { createHash, randomUUID } from "node:crypto"
-import type { BotFeatureFollow, BotFeatureTarget, BotFeatureTask } from "../../shared/bots/feature"
+import { createHash } from "node:crypto"
+import { BotError } from "../../shared/bots/contracts"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 
 export interface FeatureScope {
   botId: string
   audience: string
 }
-export interface FeatureTaskQuery {
-  query?: string
-  before?: number
-  limit?: number
-  followId?: string
-  followIds?: string[]
-  attentionOnly?: boolean
-  liveIds?: string[]
+export const WORK_FEATURE_OWNER_PREFIX = "work:"
+export function workFeatureOwnerId(workId: string): string {
+  return `${WORK_FEATURE_OWNER_PREFIX}${workId}`
 }
-export interface FeatureOwner extends FeatureScope, BotFeatureFollow {}
-export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt"
+export function parseWorkFeatureOwnerId(id: string): string | null {
+  return id.startsWith(WORK_FEATURE_OWNER_PREFIX) ? id.slice(WORK_FEATURE_OWNER_PREFIX.length) || null : null
+}
+export function isActiveFeatureConstraint(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(
+    "UNIQUE constraint failed: bot_work_items.entity_type, bot_work_items.entity_id, bot_work_items.feature_slug")
+}
+export interface FeatureOwner extends FeatureScope {
+  id: string
+  workId: string
+  spaceId: string | null
+  projectId: string
+  slug: string
+  projectName: string
+  title: string
+}
+export type FeatureOperation = "session" | "continue" | "manage" | "stop" | "interrupt" | "schedule" | "cancel_schedule"
 export interface FeatureReceipt {
   id: string
   followId: string
   taskId: string
   action: FeatureOperation
   state: "starting" | "active" | "finished" | "failed"
+  terminalPhase?: "stopped" | null
   threadId?: string
   runId?: string
   error?: string
@@ -34,16 +45,13 @@ interface SessionClaim {
   incarnation: string
   nodeId?: string
 }
-const followColumns =
-  "id, bot_id AS botId, audience, project_id AS projectId, slug, project_name AS projectName, title"
 const operationColumns =
-  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, decision_id AS decisionId"
+  "id, follow_id AS followId, task_id AS taskId, action, state, thread_id AS threadId, run_id AS runId, error, terminal_phase AS terminalPhase, decision_id AS decisionId"
 
 export class BotFeatureStore {
   constructor(
     private db: NativeSqliteAdapter,
     private rows: Rows,
-    private transaction: <T>(body: () => T) => T,
     private changed: () => void,
     private now = Date.now
   ) {
@@ -66,131 +74,28 @@ export class BotFeatureStore {
       for (const [name, definition] of Object.entries(columns))
         if (!existing.has(name)) db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`)
     }
-    extend("bot_feature_follows", {
-      state: "TEXT NOT NULL DEFAULT 'active'",
-      version: "INTEGER NOT NULL DEFAULT 1",
-      updated_at: "INTEGER NOT NULL DEFAULT 0"
-    })
     extend("bot_feature_ops", {
       decision_id: "TEXT",
       decision_thread: "TEXT",
       terminal_phase: "TEXT"
     })
-    db.run(`CREATE INDEX IF NOT EXISTS bot_feature_directory ON bot_feature_follows(bot_id,audience);
-      CREATE INDEX IF NOT EXISTS bot_feature_ops_history ON bot_feature_ops(follow_id) WHERE action IN ('manage','session','continue');
+    db.run(`CREATE INDEX IF NOT EXISTS bot_feature_ops_history ON bot_feature_ops(follow_id) WHERE action IN ('manage','session','continue');
       CREATE INDEX IF NOT EXISTS bot_feature_ops_active ON bot_feature_ops(follow_id) WHERE action IN ('manage','session','continue') AND state IN ('starting','active');
       CREATE INDEX IF NOT EXISTS bot_feature_ops_decision ON bot_feature_ops(follow_id) WHERE action IN ('manage','session','continue') AND decision_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS bot_feature_ops_active_decision ON bot_feature_ops(follow_id) WHERE action IN ('manage','session','continue') AND decision_id IS NOT NULL AND state IN ('starting','active');`)
   }
-  linkedSlugs(scope: FeatureScope, projectId: string): Set<string> {
-    return new Set(this.rows("SELECT slug FROM bot_feature_follows WHERE bot_id=? AND audience=? AND project_id=?",
-      [scope.botId, scope.audience, projectId]).map(row => String(row.slug)))
-  }
-  follow(scope: FeatureScope, feature: Omit<BotFeatureFollow, "id">): FeatureOwner {
-    this.db.run(
-      `INSERT INTO bot_feature_follows(id,bot_id,audience,project_id,slug,project_name,title,updated_at) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(bot_id,audience,project_id,slug) DO UPDATE SET title=excluded.title,project_name=excluded.project_name
-      WHERE title<>excluded.title OR project_name<>excluded.project_name`,
-      [
-        randomUUID(),
-        scope.botId,
-        scope.audience,
-        feature.projectId,
-        feature.slug,
-        feature.projectName,
-        feature.title,
-        this.now()
-      ]
-    )
-    if (this.db.getRowsModified()) this.changed()
-    return this.find(scope, feature.projectId, feature.slug)!
-  }
-  find(scope: FeatureScope, projectId: string, slug: string): FeatureOwner | undefined {
-    return this.rows(
-      `SELECT ${followColumns} FROM bot_feature_follows WHERE bot_id=? AND audience=? AND project_id=? AND slug=?`,
-      [scope.botId, scope.audience, projectId, slug]
-    )[0] as unknown as FeatureOwner | undefined
-  }
-  list(scope: FeatureScope): BotFeatureFollow[] {
-    return this.rows(
-      "SELECT id,project_id AS projectId,slug,project_name AS projectName,title FROM bot_feature_follows WHERE bot_id=? AND audience=? ORDER BY title,id",
-      [scope.botId, scope.audience]
-    ) as unknown as BotFeatureFollow[]
-  }
-  targets(feature?: Pick<BotFeatureFollow, "projectId" | "slug">): BotFeatureTarget[] {
-    // Look up each conversation's follow by the existing (bot, audience, project, slug)
-    // unique key. The project picker needs neither transcripts nor a full Bot snapshot.
-    const rows = this.rows(
-      `WITH conversations(bot_id, audience, group_id, group_name) AS (
-        SELECT id, 'desktop', NULL, NULL FROM bots
-        UNION ALL
-        SELECT r.bot_id, 'im:' || r.id, r.id,
-          COALESCE(NULLIF(json_extract(r.binding_json,'$.peerLabel'), ''), '招乎群聊')
-        FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id AND b.bot_id=r.bot_id
-        WHERE b.kind='group' AND b.revoked=0 AND json_extract(r.binding_json,'$.state')='active'
-      )
-      SELECT bot.id AS botId, bot.name AS botName, bot.color, bot.shape, c.group_id AS groupId,
-        COALESCE(c.group_name, bot.name) AS label, f.id IS NOT NULL AS linked,
-        CASE WHEN bot.archived THEN 'archived' END AS unavailable
-      FROM conversations c JOIN bots bot ON bot.id=c.bot_id
-      LEFT JOIN bot_feature_follows f ON f.bot_id=c.bot_id AND f.audience=c.audience
-        AND f.project_id=? AND f.slug=?
-      WHERE bot.deleting=0 AND (f.id IS NOT NULL OR bot.archived=0)
-      ORDER BY f.rowid DESC, label COLLATE NOCASE, bot.id, c.audience`,
-      [feature?.projectId ?? null, feature?.slug ?? null]
-    )
-    return rows.map((row) => ({
-      botId: String(row.botId),
-      botName: String(row.botName),
-      color: String(row.color),
-      shape: row.shape as BotFeatureTarget["shape"],
-      ...(row.groupId ? { groupId: String(row.groupId) } : {}),
-      label: String(row.label),
-      linked: Boolean(row.linked),
-      ...(row.unavailable
-        ? { unavailable: row.unavailable as BotFeatureTarget["unavailable"] }
-        : {})
-    }))
-  }
   owner(id: string, scope?: FeatureScope): FeatureOwner {
-    const row = this.rows(`SELECT ${followColumns} FROM bot_feature_follows WHERE id=?`, [
-      id
-    ])[0] as unknown as FeatureOwner | undefined
+    const workId = parseWorkFeatureOwnerId(id)
+    const row = workId ? this.rows(`SELECT bot_id AS botId, audience_key AS audience, space_id AS spaceId,
+      entity_id AS projectId, entity_id AS projectName, feature_slug AS slug, title
+      FROM bot_work_items WHERE id=? AND detached=0 AND deleting=0
+      AND entity_type='harness_project' AND entity_id IS NOT NULL AND feature_slug IS NOT NULL`, [workId])[0] : undefined
     if (!row || (scope && (row.botId !== scope.botId || row.audience !== scope.audience)))
-      throw new Error("当前对话未跟进此 Feature")
-    return row
-  }
-  /** Only small indexed Bot records: listing tasks never reads project files, messages or run logs. */
-  taskRows(
-    scope: FeatureScope,
-    { query = "", before = Number.MAX_SAFE_INTEGER, limit = -1, followId, followIds, attentionOnly, liveIds = [] }: FeatureTaskQuery = {}
-  ) {
-    return this.rows(
-      `SELECT f.rowid AS ordinal,f.id,f.project_id AS projectId,f.slug,f.project_name AS projectName,f.title,
-      f.state,f.version,f.updated_at AS updatedAt,o.decision_thread AS attentionThreadId,
-      CASE WHEN f.state='completed' THEN 'completed' WHEN o.decision_id IS NOT NULL THEN 'decision'
-        WHEN o.state IN ('starting','active') THEN CASE WHEN o.action='manage' THEN 'managed' ELSE 'running' END
-        WHEN o.terminal_phase IS NOT NULL THEN o.terminal_phase WHEN o.state='failed' THEN 'failed'
-        WHEN o.state='finished' THEN 'replied' WHEN EXISTS(SELECT 1 FROM bot_feature_sessions s WHERE s.follow_id=f.id) THEN 'linked'
-        ELSE 'following' END AS phase
-      FROM bot_feature_follows f LEFT JOIN bot_feature_ops o ON o.id=COALESCE(
-        (SELECT id FROM bot_feature_ops WHERE follow_id=f.id AND action IN ('manage','session','continue') AND decision_id IS NOT NULL AND state IN ('starting','active') ORDER BY rowid DESC LIMIT 1),
-        (SELECT id FROM bot_feature_ops WHERE follow_id=f.id AND action IN ('manage','session','continue') AND decision_id IS NOT NULL ORDER BY rowid DESC LIMIT 1),
-        (SELECT id FROM bot_feature_ops WHERE follow_id=f.id AND action IN ('manage','session','continue') AND state IN ('starting','active') ORDER BY rowid DESC LIMIT 1),
-        (SELECT id FROM bot_feature_ops WHERE follow_id=f.id AND action IN ('manage','session','continue') ORDER BY rowid DESC LIMIT 1))
-      WHERE f.bot_id=? AND f.audience=? ${followId ? "AND f.id=?" : ""}
-      ${followIds ? `AND f.id IN (${followIds.map(() => "?").join(",")})` : ""}
-      ${attentionOnly ? `AND f.state='active' AND f.id IN (
-        SELECT follow_id FROM bot_feature_ops WHERE action IN ('manage','session','continue') AND state IN ('starting','active')
-        UNION SELECT follow_id FROM bot_feature_ops WHERE action IN ('manage','session','continue') AND decision_id IS NOT NULL
-        ${liveIds.length ? `UNION SELECT id FROM bot_feature_follows WHERE id IN (${liveIds.map(() => "?").join(",")})` : ""})` : ""}
-      AND f.rowid<? AND (?='' OR instr(lower(f.title||' '||f.project_name||' '||f.slug),lower(?))>0)
-      ORDER BY f.rowid DESC LIMIT ?`,
-      [scope.botId, scope.audience, ...(followId ? [followId] : []), ...(followIds ?? []), ...(attentionOnly ? liveIds : []), before, query, query, limit]
-    ) as unknown as (Omit<BotFeatureTask, "kind"> & { ordinal: number })[]
+      throw new BotError("NOT_FOUND", "当前任务未关联此 Feature")
+    return { ...row, id, workId } as FeatureOwner
   }
   private touch(id: string) {
-    this.db.run("UPDATE bot_feature_follows SET updated_at=? WHERE id=?", [this.now(), id])
+    this.db.run("UPDATE bot_work_items SET updated_at=? WHERE id=?", [this.now(), parseWorkFeatureOwnerId(id)])
     this.changed()
   }
   setDecision(op: FeatureReceipt, id: string, threadId: string, pending: boolean) {
@@ -206,36 +111,14 @@ export class BotFeatureStore {
       )
     if (this.db.getRowsModified()) this.touch(op.followId)
   }
-  lifecycle(owner: FeatureOwner, action: "complete" | "reopen", version: number) {
-    const next = action === "complete" ? "completed" : "active"
-    const current = this.rows("SELECT state,version FROM bot_feature_follows WHERE id=?", [
-      owner.id
-    ])[0]
-    if (current.state === next && Number(current.version) === version + 1) return
-    if (current.version !== version || current.state === next)
-      throw new Error("任务状态已变化，请刷新后重试")
-    if (
-      action === "complete" &&
-      this.rows(
-        "SELECT 1 FROM bot_feature_ops WHERE follow_id=? AND state IN ('starting','active') LIMIT 1",
-        [owner.id]
-      ).length
-    )
-      throw new Error("任务仍在执行，请先处理当前会话或停止托管")
-    this.db.run("UPDATE bot_feature_follows SET state=?,version=version+1 WHERE id=?", [
-      next,
-      owner.id
-    ])
-    this.touch(owner.id)
-  }
-  private followState(id: string) {
-    const follow = this.rows("SELECT state FROM bot_feature_follows WHERE id=?", [id])[0]
-    if (!follow) throw new Error("当前对话未跟进此 Feature")
-    return follow.state
+  private workCancelled(id: string) {
+    const { workId } = this.owner(id)
+    const status = this.rows("SELECT board_status FROM bot_work_items WHERE id=?", [workId])[0].board_status
+    return status === "cancelled"
   }
   addSession(owner: FeatureOwner, threadId: string, incarnation: string, nodeId?: string) {
-    if (this.followState(owner.id) === "completed")
-      throw new Error("这项任务已确认完成，请先选择继续处理")
+    if (this.workCancelled(owner.id))
+      throw new Error("任务已取消，无法操控特性")
     this.db.run(
       `INSERT INTO bot_feature_sessions VALUES(?,?,?,?)
       ON CONFLICT(thread_id) DO UPDATE SET node_id=COALESCE(excluded.node_id,node_id)
@@ -269,6 +152,9 @@ export class BotFeatureStore {
     }
     return result
   }
+  requestId(taskId: string, key: string) {
+    return createHash("sha256").update(JSON.stringify([taskId, key])).digest("hex")
+  }
   begin(
     owner: FeatureOwner,
     taskId: string,
@@ -276,19 +162,17 @@ export class BotFeatureStore {
     action: FeatureOperation,
     input: unknown
   ) {
-    const id = createHash("sha256")
-      .update(JSON.stringify([taskId, key]))
-      .digest("hex")
+    const id = this.requestId(taskId, key)
     const hash = createHash("sha256")
       .update(JSON.stringify([owner.id, action, input]))
       .digest("hex")
     if (
-      this.followState(owner.id) === "completed" &&
+      this.workCancelled(owner.id) &&
       action !== "stop" &&
       action !== "interrupt" &&
       !this.rows("SELECT 1 FROM bot_feature_ops WHERE id=?", [id]).length
     )
-      throw new Error("这项任务已确认完成，请先选择继续处理")
+      throw new Error("任务已取消，无法操控特性")
     this.db.run(
       "INSERT OR IGNORE INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES(?,?,?,?,?,'starting')",
       [id, owner.id, taskId, action, hash]
@@ -319,6 +203,13 @@ export class BotFeatureStore {
     if (!this.db.getRowsModified()) throw new Error("Feature 操作已结束")
     this.touch(this.receipt(id).followId)
   }
+  // Preserve the initial session on retries even after management switches stages.
+  recordStartSession(id: string, runId: string, threadId: string) {
+    this.db.run(
+      "UPDATE bot_feature_ops SET thread_id=? WHERE id=? AND run_id=? AND thread_id IS NULL",
+      [threadId, id, runId]
+    )
+  }
   finish(id: string, error?: string, terminalPhase?: "stopped") {
     this.db.run(
       "UPDATE bot_feature_ops SET state=?,error=?,terminal_phase=?,decision_id=NULL,decision_thread=NULL WHERE id=? AND state IN ('starting','active')",
@@ -344,37 +235,22 @@ export class BotFeatureStore {
       `SELECT ${operationColumns} FROM bot_feature_ops WHERE state IN ('starting','active')`
     ) as unknown as FeatureReceipt[]
   }
-  followedProjects(): string[] {
-    return this.rows("SELECT DISTINCT project_id FROM bot_feature_follows").map((row) =>
-      String(row.project_id)
-    )
+  activeFeatureProjects(): string[] {
+    return this.rows(`SELECT DISTINCT entity_id FROM bot_work_items WHERE entity_type='harness_project'
+      AND entity_id IS NOT NULL AND feature_slug IS NOT NULL AND detached=0 AND deleting=0
+      AND board_status IN ('todo','in_progress','in_review','blocked')`).map(row => String(row.entity_id))
   }
-  removeMissingFeatures(projectId: string, retained: ReadonlySet<string>): FeatureOwner[] {
-    const follows = this.rows(
-      `SELECT ${followColumns} FROM bot_feature_follows WHERE project_id=?`,
-      [projectId]
-    ) as unknown as FeatureOwner[]
-    const removed = follows.filter((f) => !retained.has(f.slug))
-    if (removed.length)
-      this.transaction(() => {
-        this.deleteFollows("SELECT value FROM json_each(?)", [
-          JSON.stringify(removed.map((f) => f.id))
-        ])
-        this.changed()
-      })
-    return removed
+  hasActiveFeatureOps(workId: string): boolean {
+    return this.rows("SELECT 1 FROM bot_feature_ops WHERE follow_id=? AND state IN ('starting','active') LIMIT 1",
+      [workFeatureOwnerId(workId)]).length > 0
   }
-  deleteScope(botId: string, audience?: string) {
-    const where =
-      "SELECT id FROM bot_feature_follows WHERE bot_id=?" +
-      (audience === undefined ? "" : " AND audience=?")
-    const args = audience === undefined ? [botId] : [botId, audience]
-    this.deleteFollows(where, args)
+  deleteWorkFeatureData(workId: string) {
+    const ownerId = workFeatureOwnerId(workId)
+    this.db.run("DELETE FROM bot_feature_sessions WHERE follow_id=?", [ownerId])
+    this.db.run("DELETE FROM bot_feature_ops WHERE follow_id=?", [ownerId])
   }
-  private deleteFollows(where: string, args: string[]) {
-    // The native project thread outlives the Bot. Keep its exclusive claim so its
-    // history cannot become an ordinary Feature session for another conversation.
-    this.db.run(`DELETE FROM bot_feature_ops WHERE follow_id IN (${where})`, args)
-    this.db.run("DELETE FROM bot_feature_follows WHERE id IN (" + where + ")", args)
+  deleteBotFeatureData(botId: string) {
+    this.db.run("DELETE FROM bot_feature_sessions WHERE follow_id IN (SELECT 'work:'||id FROM bot_work_items WHERE bot_id=?)", [botId])
+    this.db.run("DELETE FROM bot_feature_ops WHERE follow_id IN (SELECT 'work:'||id FROM bot_work_items WHERE bot_id=?)", [botId])
   }
 }

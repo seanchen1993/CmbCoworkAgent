@@ -56,6 +56,16 @@ function fixture() {
 }
 
 describe("Bot control history retention", () => {
+  it("retains a reservation source only while its schedule exists", () => {
+    const f = fixture()
+    const source = f.complete("scheduled")
+    f.adapter.run("INSERT INTO bot_feature_ops(id,follow_id,task_id,action,fingerprint,state) VALUES('op','work:1',?,'schedule','key','finished')", [source.id])
+    f.fillTail()
+    expect(f.store.pruneTaskHistory(["op"])).toBe(0)
+    expect(f.store.getTask(source.id).state).toBe("completed")
+    expect(f.store.pruneTaskHistory([])).toBe(1)
+  })
+
   it.each([false, true])("forgets unconsumed preparation when a fresh dispatch is denied (rewritten=%s)", rewrite => {
     const f = fixture()
     const original = f.store.enqueue({ botId: f.bot.id, requestId: "prepare-again", message: "Build report" })
@@ -251,6 +261,35 @@ describe("Bot control history retention", () => {
     ])
     expect(f.reopen().messageOrigins(f.peer.id, [continuation])).toEqual([])
   })
+  it("resolves a promoted peer's original message after archiving and reopening", () => {
+    const f = fixture()
+    const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Check" })
+    f.store.transition(root.id, "running")
+    const peer = f.store.delegate(root.id, f.peer.id, "Check the report", "check")
+    f.store.settle(root.id, "completed", null, "Assigned")
+    f.store.transition(peer.id, "running")
+    const worker = f.store.promoteCollaboration(peer.id, { parentThreadId: peer.threadId, title: "Check", goal: "Review" })
+    f.store.transition(worker.id, "running")
+    f.store.settle(worker.id, "completed", null, "Checked")
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(t => t.requestId === `reply-${peer.id}`)!
+    f.store.transition(reply.id, "running")
+    f.store.settle(reply.id, "completed", null, "Delivered")
+    f.fillTail()
+    f.store.pruneTaskHistory()
+    expect(f.native.prepare("SELECT id FROM bot_exchange_archive WHERE id=?").get(peer.id)).toBeDefined()
+    const reopened = f.reopen()
+    expect(reopened.messageOrigins(f.peer.id, [peer.requestId])).toEqual([
+      { id: peer.id, requestId: peer.requestId, origin: peer.origin, state: "completed" }
+    ])
+    expect(reopened.exchangeHistory(f.peer.id, peer.id).anchor).toMatchObject({
+      message: "Check the report", reply: { message: "Checked", delivered: true }
+    })
+    expect(reopened.messageOrigins(f.bot.id, [peer.requestId, reply.requestId])).toMatchObject([
+      { id: reply.id, origin: { kind: "bot", expectsReply: false } }
+    ])
+  })
+
   it("keeps exchange references and provenance after task pruning without duplicating durable messages", () => {
     const f = fixture()
     const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })
@@ -349,6 +388,29 @@ describe("Bot control history retention", () => {
     expect(f.native.prepare("SELECT COUNT(*) AS n FROM bot_task_receipts").get()?.n).toBe(0)
   })
 
+  it("retains interrupted review inputs until the review closes", () => {
+    const f = fixture()
+    const authority = f.complete("review-authority")
+    const source = f.complete("review-source")
+    const execution = f.complete("review-execution")
+    const unrelated = f.complete("unrelated")
+    const { work } = f.store.createWork({
+      botId: f.bot.id, operationId: "review", title: "Review", goal: "Check the result"
+    })
+    const setReview = f.native.prepare("UPDATE bot_work_items SET work_review_json=? WHERE id=?")
+    setReview.run(JSON.stringify({
+      phase: "interrupted", authorityTaskId: authority.id,
+      sourceTaskIds: [source.id], executionIds: [execution.id]
+    }), work.id)
+    f.fillTail()
+    expect(f.store.pruneTaskHistory()).toBe(1)
+    expect(() => f.store.getTask(unrelated.id)).toThrow("不存在")
+    for (const retained of [authority, source, execution])
+      expect(f.store.getTask(retained.id).state).toBe("completed")
+    setReview.run(null, work.id)
+    expect(f.store.pruneTaskHistory()).toBe(3)
+  })
+
   it("looks up settlements only for a bounded expired page and advances past retained results", () => {
     const f = fixture()
     const works = Array.from({ length: 100 }, (_, i) => {
@@ -383,7 +445,7 @@ describe("Bot control history retention", () => {
 
     const run = f.adapter.run.bind(f.adapter)
     const fault = vi.spyOn(f.adapter, "run").mockImplementation((sql, args) => {
-      if (sql === "DELETE FROM bot_tasks WHERE id=?") throw new Error("disk failure")
+      if (sql.startsWith("DELETE FROM bot_tasks WHERE id IN")) throw new Error("disk failure")
       return run(sql, args)
     })
     try {
@@ -484,7 +546,7 @@ describe("Bot control history retention", () => {
     f.fillTail()
     const run = f.adapter.run.bind(f.adapter)
     const fault = vi.spyOn(f.adapter, "run").mockImplementation((sql, args) => {
-      if (sql === "DELETE FROM bot_tasks WHERE id=?") throw new Error("disk failure")
+      if (sql.startsWith("DELETE FROM bot_tasks WHERE id IN")) throw new Error("disk failure")
       return run(sql, args)
     })
     expect(() => f.store.pruneTaskHistory()).toThrow("disk failure")

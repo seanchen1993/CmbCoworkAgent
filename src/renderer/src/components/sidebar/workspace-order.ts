@@ -1,3 +1,5 @@
+import { readWorkspaceSort } from "./workspace-sort"
+
 export const WORKSPACE_ORDER_KEY = "threads:workspaceOrder:v1"
 const MAX_LENGTH = 512 * 1024
 
@@ -49,6 +51,7 @@ export function commitWorkspaceOrder(
     if (value && value.length > MAX_LENGTH) return "工作区顺序超过本地长度限制，未保存"
     if (
       localStorage.getItem(WORKSPACE_ORDER_KEY) !== expected ||
+      readWorkspaceSort() !== "manual" ||
       localStorage.getItem("threads:pinnedProjects") !== pinsRaw
     ) {
       return "工作区置顶或顺序已变化，请重新操作"

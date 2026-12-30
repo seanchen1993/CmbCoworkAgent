@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto"
-import { botTaskAcceptsUserInput, type BotTask } from "../../shared/bots/contracts"
+import { botTaskAcceptsUserInput, botTaskAudience, isSpaceGroupRequest, type BotTask } from "../../shared/bots/contracts"
+import { mentionScope } from "./zhaohu-group-context"
+import { isWorkQuestion } from "./work-update-policy"
 import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 
 export type BotStoppedTaskContext =
@@ -27,27 +29,88 @@ function isNarrowedTurn(task: BotTask) {
   return "attachmentDelivery" in task.origin && botHasNarrowedInput(task.origin.attachmentDelivery)
 }
 
+export function isImWorkReply(task: BotTask): boolean {
+  return Boolean(task.workId && task.origin.kind === "mock" && task.mockSource?.transport === "im")
+}
+
+export function isWorkUserRevision(task: BotTask): boolean {
+  if (!task.workId) return false
+  return (
+    task.origin.kind === "user" ||
+    isImWorkReply(task) ||
+    (task.origin.kind === "work" && task.origin.dispatch === "follow_up")
+  )
+}
+
+/** Only accepted user input, never collaborator feedback, owns the next group reply. */
+export function isImGroupReplyInput(task: BotTask): boolean {
+  return (task.origin.kind === "user" || isWorkUserRevision(task)) && !!mentionScope(task)
+}
+
+/** Separate IM events and locally selected skills normally keep their own turn. */
+export function needsPendingCommitToSteer(source: BotTask, incoming: BotTask): boolean {
+  return Boolean(
+    (incoming.origin.kind === "user" && incoming.origin.explicitSkill) ||
+    isImWorkReply(incoming) ||
+    (incoming.mockSource?.transport === "im" &&
+      incoming.mockSource.eventId !== source.mockSource?.eventId)
+  )
+}
+
+/** A forwarded instruction carries its own IM event receipt, even in the same group. */
+function sameSteeringSource(source: BotTask, incoming: BotTask): boolean {
+  // Project work can receive both desktop and group instructions on the same thread.
+  // A different audience must be admitted separately with its own connector grants.
+  if (isSpaceGroupRequest(source) !== isSpaceGroupRequest(incoming)) return false
+  // A queued private turn cannot borrow an older instruction's group after rebinding.
+  const prior = source.origin.projectMentionGroup
+  const nextGroup = incoming.origin.projectMentionGroup
+  if (prior?.bindingId !== nextGroup?.bindingId || prior?.grantVersion !== nextGroup?.grantVersion ||
+      source.origin.appGroupGrantVersion !== incoming.origin.appGroupGrantVersion) return false
+  const original = source.mockSource
+  const next = incoming.mockSource
+  if (!original || !next) return original === next &&
+    source.origin.appGroupBindingId === incoming.origin.appGroupBindingId &&
+    JSON.stringify(source.origin.groupReplySource) === JSON.stringify(incoming.origin.groupReplySource)
+  if (original.transport === "im" && next.transport === "im" && isWorkUserRevision(incoming)) {
+    return (
+      original.bindingId === next.bindingId &&
+      original.grantVersion === next.grantVersion &&
+      original.conversationId === next.conversationId &&
+      original.audienceKey === next.audienceKey &&
+      original.personal === next.personal &&
+      botTaskAudience(source) === botTaskAudience(incoming)
+    )
+  }
+  return JSON.stringify(original) === JSON.stringify(next)
+}
+
 /** Direct or host-forwarded user input may join only its own conversation Runtime. */
 export function canSteerBotTask(source: BotTask, incoming: BotTask): boolean {
+  // A question must not inherit another execution's ability to revise the delivery.
+  if (isWorkQuestion(source) || isWorkQuestion(incoming)) return false
   // Selected skills need their own destination decision. Do not inject them into
   // an old inline run, or inject unrelated input into the short dispatch turn.
   // Independent task corrections still use the existing safe-boundary queue.
   // Incoming messages can contain room activity or historical quotes. Queue
   // them separately, including when only the active turn is narrowed.
   if (isNarrowedTurn(source) || isNarrowedTurn(incoming)) return false
+  // A quoted topic belongs to exactly one parent turn. Mixing its instructions
+  // with another user's prompt would lose or inherit the wrong task identity.
+  if ((source.origin.kind === "user" && source.origin.workReference) ||
+      (incoming.origin.kind === "user" && incoming.origin.workReference)) return false
   if (selectedMainBotSkill(source) || selectedMainBotSkill(incoming)) return false
   if (
     source.botId !== incoming.botId ||
-    // Sharing a transcript does not let remote input join a locally privileged run.
-    Boolean(source.mockSource) !== Boolean(incoming.mockSource) ||
-    (source.mockSource &&
-      JSON.stringify(source.mockSource) !== JSON.stringify(incoming.mockSource)) ||
     source.threadId !== incoming.threadId ||
-    source.workId !== incoming.workId
+    source.workId !== incoming.workId ||
+    !sameSteeringSource(source, incoming) ||
+    (source.workId && source.claimedBoardEpoch != null && incoming.claimedBoardEpoch != null &&
+      source.claimedBoardEpoch !== incoming.claimedBoardEpoch)
   )
     return false
-  if (incoming.origin.kind === "user" || (incoming.origin.kind === "work" && incoming.workId))
-    return botTaskAcceptsUserInput(source)
+  if (incoming.origin.kind === "user" || (incoming.origin.kind === "work" && incoming.workId) || isImWorkReply(incoming))
+    return botTaskAcceptsUserInput(source) || isImWorkReply(source)
   return (
     source.origin.kind === "group" &&
     incoming.origin.kind === "group" &&

@@ -1,4 +1,65 @@
 import { assertRemoteImEventV1, type RemoteImEventV1 } from "../im-gateway-contract"
+import type { BotImMessageReply } from "./message-reply"
+
+/** Persisted in the Bot control database. A channel grant identifies a request, not this scope. */
+export interface BotThreadContext {
+  threadId: string
+  revision: number
+  /** Stable memory/work scope. Remains after disconnecting or replacing a grant. */
+  groupScopeId?: string
+  groupLabel?: string
+  connected?: boolean
+  nativeConversationId?: string
+  incarnation?: string
+  /** Earlier legacy history contains both private and group messages. */
+  privateHistoryAfter?: number
+  /** The native task predates the channel switch and retains its original metadata. */
+  nativeWorkAudience?: "desktop" | `im:${string}`
+  /** Original native thread metadata only. Never a delivery route or execution grant. */
+  nativeWorkSource?: import("./mock-channel").BotMockSource
+  mode?: "independent" | "reuse_bot_thread" | "connect_current"
+}
+export function usesBotMainThread(mode: unknown): mode is "connect_current" | "reuse_bot_thread" {
+  return mode === "connect_current" || mode === "reuse_bot_thread"
+}
+
+/** Local to this Bot binding. The gateway does not interpret publication preferences. */
+export type BotGroupPublicationMode = "key_updates" | "sync_conversation" | "manual"
+/** Only migrated bindings may retain the old combination of chat on and progress off. */
+export type BotChannelMode = BotGroupPublicationMode | "conversation_only"
+export type BotGroupComposerIntent = "group" | "app" | "sync"
+export type BotGroupDeliveryState = "queued" | "accepted" | "unknown" | "blocked" | "failed"
+
+export type BotGroupContextSelection =
+  | { mode: "connect_current" }
+  | { mode: "independent"; includeWorkspaceFiles?: true }
+  | {
+      mode: "copy_private_history" | "copy_tasks"
+      workIds: string[]
+      /** Previous clients requested a directory snapshot. Preserve that choice on retry. */
+      includeTaskWorkspaces?: true
+      /** The group task uses the original user-selected directory, with its own execution identity. */
+      useOriginalTaskWorkspaces?: true
+      /** An independent opt-in to the private Bot's full workspace. */
+      includeWorkspaceFiles?: true
+    }
+  /** Read compatibility for binding commands issued before groups got their own chats. */
+  | { mode: "reuse_bot_thread" }
+  | { mode: "reconnect"; previousBindingId: string }
+  | { mode: "space_connect"; spaceId: string; projectId: string; replaceBindingId?: string }
+
+const appGroupMessageHeading = "来自 App 的消息\n"
+export const DM_GROUP_MESSAGE_PREFIX = "来自招乎私聊的消息\n---\n"
+export const APP_GROUP_MESSAGE_PREFIX = appGroupMessageHeading + "---\n"
+const legacyAppGroupMessagePrefix = appGroupMessageHeading + "\n"
+
+/** The outbox retains the original wire text, including the separator used when queued. */
+export function appGroupMessageBody(text: string): string {
+  if (text.startsWith(DM_GROUP_MESSAGE_PREFIX)) return text.slice(DM_GROUP_MESSAGE_PREFIX.length)
+  if (text.startsWith(APP_GROUP_MESSAGE_PREFIX)) return text.slice(APP_GROUP_MESSAGE_PREFIX.length)
+  if (text.startsWith(legacyAppGroupMessagePrefix)) return text.slice(legacyAppGroupMessagePrefix.length)
+  return text
+}
 
 /** Negotiated separately from the existing personal IM/project protocol. */
 export const BOT_IM_EXTENSION = "bot-channel-v1"
@@ -14,7 +75,14 @@ export interface BotImEvent {
   event: RemoteImEventV1
   route: BotImRoute
 }
+/** Local DM destination. Never sent to the gateway. */
+export interface BotDmGroupTarget {
+  id: string
+  version: number
+}
+
 export interface BotImBinding {
+  dmGroup?: BotDmGroupTarget
   id: string
   botId: string
   kind: "dm" | "group"
@@ -28,6 +96,13 @@ export interface BotImBinding {
   peerLabel?: string
   /** App-only import failure; never part of the gateway protocol. */
   localError?: string
+  spaceProjectId?: string
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
+  /** Older imports with a work count always included private history. */
+  copiedPrivateHistory?: boolean
+  copiedWorkCount?: number
+  /** Local receipt for the one-time workspace copy. Counts visible working files from the selected directories, excluding retained deliveries. */
+  copiedWorkspaceFileCount?: number
   /** App-only receipt of automatic replacement, not a gateway protocol field. */
   replacedBindingId?: string
 }
@@ -40,7 +115,10 @@ export function botImCardRoute(binding: Pick<BotImBinding, "id" | "kind" | "vers
 }
 
 export type BotImCommand =
-  | { action: "create"; botId: string; kind: "dm" | "group"; label: string }
+  | { action: "resume_work"; bindingId: string; expectedVersion: number; eventId: string }
+  | { action: "create"; botId: string; kind: "dm" | "group"; label: string; provision?: true }
+  | { action: "create_group"; bindingId: string; expectedVersion: number; groupName: string
+      members: import("./im-create-group").ZhaohuGroupMember[] }
   | { action: "list"; botId: string; before?: string }
   | { action: "revoke"; bindingId: string; expectedVersion: number }
 export interface BotImBindingPage {
@@ -50,11 +128,21 @@ export interface BotImBindingPage {
 
 /** Local read model only: no gateway credentials or private account identifiers. */
 export interface BotImConversation {
+  /** Invalidates visible author labels only when this group's directory changed. */
+  memberRevision?: number
   id: string
   botId: string
   bindingId: string
-  /** Native execution thread, present after the first admitted group message. */
+  bindingVersion?: number
+  publicationMode?: BotChannelMode
+  showPublicationUpgrade?: boolean
+  ownerDm?: { connected: boolean }
+  /** Local stable scope. The visible binding id still identifies this entrance. */
+  groupScopeId?: string
+  spaceProjectId?: string
+  /** Native execution thread after the local route becomes ready. */
   threadId?: string
+  contextMode?: "independent" | "reuse_bot_thread" | "connect_current"
   title: string
   state: "active" | "revoked"
   connected: boolean
@@ -167,15 +255,75 @@ export interface BotImReplacement {
   version: number
 }
 
+export interface BotQuestionGroupShare {
+  groupName: string
+  mentionNames?: string[]
+  state: "ready" | "sent" | "unconfirmed"
+}
+
+export type BotImNotificationKind = "featureProgress" | "featureReply"
+export type BotImNotificationSettings = Record<BotImNotificationKind, Record<"group" | "dm", boolean>> & { attention: "group" | "dm" }
+
+/** The local route, not the wire binding ID. Pins an explicit share to one group and grant. */
+export interface BotImFileScope {
+  botId: string
+  bindingId: string
+  bindingVersion: number
+  threadId: string
+}
+
+export type BotImFileSource =
+  | { kind: "library"; fileId: string; modifiedAt: string; size: number }
+  | { kind: "delivery"; assistantMessageId: string; callId: string; fileIndex: number }
+
+export function imFileScope(group: BotImConversation): BotImFileScope | undefined {
+  if (group.state !== "active" || group.spaceProjectId || !group.threadId ||
+      group.bindingVersion === undefined || (group.contextMode && group.contextMode !== "independent")) return
+  return { botId: group.botId, bindingId: group.id, bindingVersion: group.bindingVersion, threadId: group.threadId }
+}
+
 export interface BotImClient {
+  movePersonal?(current: Pick<BotImBinding, "id" | "version" | "botId" | "spaceProjectId" | "dmGroup">,
+    group?: BotDmGroupTarget, projectId?: string): Promise<void>
+  listGroupFiles?(scope: BotImFileScope, cursor?: string): Promise<import("./contracts").BotFilePage>
+  importGroupFiles?(scope: BotImFileScope): Promise<string[]>
+  previewGroupFile?(scope: BotImFileScope, fileId: string): Promise<{ filePath: string; grant: string }>
+  exportGroupFile?(scope: BotImFileScope, fileId: string): Promise<boolean>
+  sendGroupFile?(scope: BotImFileScope, source: BotImFileSource): Promise<import("./mock-channel").BotFileDeliveryStatus>
+  groupFileStatuses?(scope: BotImFileScope, files: Array<{ filePath: string; attachmentPath: string }>, callId: string):
+    Promise<import("./mock-channel").BotFileDeliveryStatus[]>
+  getNotificationSettings(): Promise<BotImNotificationSettings>
+  setNotification(
+    kind: BotImNotificationKind | "attention",
+    channel: "group" | "dm",
+    enabled: boolean
+  ): Promise<BotImNotificationSettings>
+  createGroup?(input: import("./im-create-group").CreateZhaohuGroupInput): Promise<import("./im-create-group").CreateZhaohuGroupResult>
+  searchGroupMembers?(bindingId: string, keyword: string, offset?: number, businessRole?: string): Promise<import("./im-mentions").BotImGroupMemberPage>
+  /** Older hosts return just this member's roles. Newer hosts include filters across the whole binding. */
+  setMemberRoles?(bindingId: string, bindingVersion: number, memberRef: string, roles: string[]):
+    Promise<{ businessRoles: string[]; availableRoles: string[] } | string[]>
+  groupSpeakers?(bindingId: string, bindingVersion: number, ids: string[]): Promise<Record<string, import("./im-mentions").BotImSpeaker>>
+  questionGroupShare?(taskId: string, requestId: string, send: boolean): Promise<BotQuestionGroupShare | null>
   fileStatuses?(
     botId: string,
     threadId: string,
     callId: string
   ): Promise<import("./mock-channel").BotFileDeliveryStatus[]>
-  retryFile?(botId: string, id: string): Promise<void>
+  retryFile?(botId: string, id: string, bindingId?: string): Promise<void>
+  retryGroupText?(botId: string, bindingId: string, receiptId: string): Promise<void>
+  exportDeliveredFile?(botId: string, bindingId: string, receiptId: string, snapshot: string): Promise<boolean>
   /** Local save of a retained group artifact, scoped by the host's binding ID. */
   exportFile?(botId: string, conversationId: string, fileId: string, workId?: string, suggestedName?: string): Promise<boolean>
+  attachFiles?(botId: string, bindingId: string, count: number, chars: number): Promise<import("../file-attachment").FileAttachment[]>
+  messageReply?(botId: string, bindingId: string, messageId: string): Promise<BotImMessageReply>
+  sendConversation?(botId: string, bindingId: string, requestId: string, text: string, intent?: BotGroupComposerIntent, inputFileIds?: string[], workReference?: import("./work-reference").BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]): Promise<void>
+  setPublicationMode?(botId: string, bindingId: string, mode: BotGroupPublicationMode): Promise<void>
+  dismissPublicationUpgrade?(botId: string, bindingId: string): Promise<void>
+  stageDetails?(botId: string, source: BotGroupStageSource): Promise<BotStageShareDetails>
+  shareStage?(botId: string, source: BotGroupStageSource, bindingId: string, version: number, fingerprint: string): Promise<BotGroupDeliveryState>
+  shareDetails?(botId: string, workId: string, messageId: string): Promise<{ summary: string; files: string[]; groupScopeId?: string; replyBinding?: { id: string; version: number } }>
+  shareWorkResult?(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): Promise<BotGroupDeliveryState>
   stopConversation(botId: string, conversationId: string): Promise<void>
   conversationWorks?(
     botId: string,
@@ -194,16 +342,31 @@ export interface BotImClient {
     bindingId: string,
     before?: string
   ): Promise<{ items: import("./mock-channel").BotMockFeedEntry[]; before: string | null }>
-  status(): Promise<{ connected: boolean; available: boolean; scope?: string }>
+  status(): Promise<{
+    connected: boolean
+    available: boolean
+    groupCreation?: boolean
+    groupCreationUnavailableReason?: import("./im-create-group").GroupCreationUnavailableReason
+    scope?: string
+    /** Desktop account + gateway independent of temporary WebSocket disconnections. */
+    accountScope?: string
+    simulatorUrl?: string
+  }>
+  /** The local conversation identifies the original group and account, including for a reconnect receipt. */
+  conversationBinding(botId: string, conversationId: string, receiptId?: string): Promise<BotImBinding | null>
   list(botId: string, before?: string): Promise<BotImBindingPage>
   replacementTargets?(kind: "dm" | "group"): Promise<BotImBinding[]>
   create(
     botId: string,
     kind: "dm" | "group",
     operationId: string,
-    replace?: BotImReplacement
-  ): Promise<BotImBinding>
-  revoke(botId: string, bindingId: string, version: number): Promise<BotImBinding>
+    // DM: null explicitly requires no existing route. Undefined keeps older callers compatible.
+    replace?: BotImReplacement | null,
+    selection?: BotGroupContextSelection,
+    conversationId?: string,
+    dmGroup?: BotDmGroupTarget
+  ): Promise<BotImBinding | { kind: "dm_conflict"; message: string }>
+  revoke(botId: string, bindingId: string, version: number, conversationId?: string): Promise<BotImBinding>
   /** Remove an inactive record from this device's configuration list, retaining history. */
   remove(botId: string, bindingId: string): Promise<void>
 }
@@ -221,11 +384,27 @@ export function botImBrowserScope(
   return executorId === botId ? audience : `${audience}--${executorId}`
 }
 
-/** Metadata for selecting a destination, never its conversation history. */
+/** Private-chat group references only select App groups this Bot belongs to. */
 export interface BotGroupTarget {
   id: string
-  source: "app" | "zhaohu"
+  source: "app"
   name: string
   description: string
   available: boolean
+}
+
+
+export interface BotGroupStageSource {
+  threadId: string
+  messageId: string
+  workId?: string
+}
+
+export interface BotStageShareDetails {
+  /** Only a published result can be sent with attachment indexes via shareWorkResult. */
+  workResult?: { workId: string; messageId: string; files: string[] }
+  summary: string
+  fingerprint: string
+  groupScopeId?: string
+  replyBinding?: { id: string; version: number }
 }

@@ -7,6 +7,7 @@
  */
 import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import type { Subagent } from "../types"
+import { sameToolBatch, type ToolInvocation } from "../../shared/tool-phase"
 import { extractVisibleReasoning, mergeStreamingReasoning } from "../../shared/model-reasoning"
 import { buildSubagentTaskInvocationIdentity } from "../../shared/subagent-invocation-identity"
 import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
@@ -368,6 +369,9 @@ export class StreamConverter {
   private valuesIdlessParentOccurrence = 0
   private subagentSpawnCounter = 0
   private taskUuidToSubagentId = new Map<string, string>()
+  // Only the current main graph batch. A tools: namespace alone cannot
+  // distinguish its live results from an executing child graph.
+  private mainTools?: { batch: ToolInvocation; calls: Map<string, ToolInvocation> }
   // Owning subagent id for the chunk currently being processed (backend-stamped).
   private currentSubagentOwnerHint?: string
   private accumulatedToolCalls = new Map<string, AccumulatedToolCall>()
@@ -383,8 +387,18 @@ export class StreamConverter {
     private readonly valuesTurnUserMessageId?: string
   ) {}
 
+  observeMainTool(call: ToolInvocation): void {
+    if (!sameToolBatch(this.mainTools?.batch, call)) {
+      this.mainTools = { batch: call, calls: new Map() }
+    }
+    if (call.callId && call.checkpointNs && /^tools:[^|:]+$/.test(call.checkpointNs)) {
+      this.mainTools?.calls.set(call.checkpointNs, call)
+    }
+  }
+
   /** Share the values conversion contract without replaying completed tool/subagent effects. */
   resetStreamAttempt(data: Record<string, unknown>): Record<string, unknown> {
+    this.mainTools = undefined
     const discarded = new Set(
       Array.isArray(data.discardedMessageIds)
         ? data.discardedMessageIds.filter((id): id is string => typeof id === "string")
@@ -472,6 +486,18 @@ export class StreamConverter {
       className.includes("Tool") && typeof kwargs.tool_call_id === "string"
         ? kwargs.tool_call_id
         : undefined
+    // An early main-graph result may arrive while a sibling still runs.
+    // Publish only a display hint. The values snapshot owns the actual
+    // response, including Bot product cards and delivery side effects.
+    const invocation = ns && !ownerHint && className === "ToolMessage"
+      ? this.mainTools?.calls.get(ns) : undefined
+    if (ns && invocation && invocation.callId === messageToolCallId &&
+        !this.taskUuidToSubagentId.has(ns.slice("tools:".length))) {
+      this.mainTools?.calls.delete(ns)
+      return [{ type: "custom", data: {
+        type: "tool_phase", invocation, toolPhase: isToolMessageError(kwargs) ? "failed" : "returned"
+      } }]
+    }
     const isKnownParentTaskResult =
       !!messageToolCallId &&
       !ownerHint &&

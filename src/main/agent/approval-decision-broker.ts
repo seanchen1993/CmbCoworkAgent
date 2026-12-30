@@ -27,6 +27,7 @@ export type ApprovalBrokerDecisionResult =
         | "APPROVAL_NOT_FOUND"
         | "APPROVAL_DECISION_INVALID"
         | "APPROVAL_TOOL_CALL_MISMATCH"
+        | "APPROVAL_COMMIT_IN_PROGRESS"
         | "REMOTE_APPROVAL_DECISION_UNSUPPORTED"
         | "REMOTE_APPROVAL_TYPE_NOT_ALLOWED"
     }
@@ -47,6 +48,7 @@ export class ApprovalDecisionBroker {
   getDesktopRecipient: () => Pick<WebContents, "id" | "send"> | null = () => null
 
   private readonly pending = new Map<string, ApprovalBrokerRegistration>()
+  private readonly committing = new Map<string, { skipOnFailure?: () => boolean }>()
   private readonly pendingListeners = new Set<PendingListener>()
   private readonly removedListeners = new Set<RemovedListener>()
 
@@ -68,6 +70,7 @@ export class ApprovalDecisionBroker {
 
   unregister(requestId: string): void {
     if (!this.pending.delete(requestId)) return
+    this.committing.delete(requestId)
     for (const listener of this.removedListeners) {
       try {
         listener(requestId)
@@ -96,6 +99,68 @@ export class ApprovalDecisionBroker {
     return () => this.removedListeners.delete(listener)
   }
 
+  /** Claim the exact desktop form before Git can stage or write anything. */
+  claimGitCommit(threadId: string, requestId: string) {
+    const entry = this.pending.get(requestId)
+    if (
+      !entry ||
+      entry.threadId !== threadId ||
+      entry.request.operation !== "git_commit" ||
+      this.committing.has(requestId)
+    )
+      return null
+    const claim: { skipOnFailure?: () => boolean } = {}
+    this.committing.set(requestId, claim)
+    return {
+      isCurrent: () => this.committing.get(requestId) === claim,
+      complete: (commitMessage: string) => {
+        if (this.committing.get(requestId) !== claim) return
+        this.settle(entry, {
+          type: "approve",
+          tool_call_id: entry.request.tool_call.id,
+          commitResult: { success: true, commitMessage }
+        })
+      },
+      release: () => {
+        if (this.committing.get(requestId) !== claim) return
+        this.committing.delete(requestId)
+        if (claim.skipOnFailure?.()) this.skipPendingGitCommit(entry)
+      }
+    }
+  }
+
+  /** A new instruction can decline an unconfirmed commit, never authorize one. */
+  skipGitCommitForInput(threadId: string, requestId: string, stillPending: () => boolean): void {
+    const entry = this.pending.get(requestId)
+    if (
+      !entry ||
+      entry.threadId !== threadId ||
+      entry.runtimeThreadId !== threadId ||
+      entry.request.operation !== "git_commit" ||
+      !stillPending()
+    )
+      return
+    const claim = this.committing.get(requestId)
+    if (claim) claim.skipOnFailure = stillPending
+    else this.skipPendingGitCommit(entry)
+  }
+
+  private skipPendingGitCommit(entry: ApprovalBrokerRegistration): void {
+    this.settle(entry, {
+      type: "reject",
+      tool_call_id: entry.request.tool_call.id,
+      commitResult: {
+        success: false,
+        error: "已收到这项任务的新要求，本次未提交。请按最新要求继续。"
+      }
+    })
+  }
+
+  private settle(entry: ApprovalBrokerRegistration, decision: ApprovalDecision): void {
+    this.unregister(entry.request.id)
+    entry.resolve(decision)
+  }
+
   decide(input: {
     source: ApprovalDecisionSource
     requestId: string
@@ -106,6 +171,8 @@ export class ApprovalDecisionBroker {
     if (registration.desktopOwnerId !== undefined && (input.source.kind !== "desktop" ||
       registration.desktopOwnerId !== input.source.webContentsId))
       return { accepted:false,reasonCode:"APPROVAL_NOT_FOUND" }
+    if (this.committing.has(input.requestId))
+      return { accepted: false, reasonCode: "APPROVAL_COMMIT_IN_PROGRESS" }
     const decision = input.decision
     if (!decision || !DESKTOP_DECISION_TYPES.has(decision.type)) {
       return { accepted: false, reasonCode: "APPROVAL_DECISION_INVALID" }
@@ -129,8 +196,7 @@ export class ApprovalDecisionBroker {
     // Consume ownership before invoking the resolver. Runtime resolvers normally
     // unregister themselves as part of resolveOnce, but the broker must remain
     // single-shot even when another transport registers a simpler resolver.
-    this.unregister(input.requestId)
-    registration.resolve(decision)
+    this.settle(registration, decision)
     return {
       accepted: true,
       request: registration.request,

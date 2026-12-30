@@ -1,6 +1,7 @@
-import { FileModelError, getModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import { FileModelError, getModelFetchError, MODEL_STREAM_IDLE_TIMEOUT, type FetchErrorInfo } from "../models/model-fetch-error"
 import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
+import { MODEL_STREAM_IDLE_TIMEOUT_MS } from "../../shared/model-retry-settings"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
 
 // ─── PR-12 / PR-17 — minimal API error classifier ─────────────────────────────
@@ -90,6 +91,7 @@ const NETWORK_CODES = new Set([
 const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout", "request timed out"]
 
 const STREAM_DISCONNECT_CODES = new Set([
+  MODEL_STREAM_IDLE_TIMEOUT,
   "ECONNRESET",
   "EPIPE",
   "ETIMEDOUT",
@@ -215,6 +217,10 @@ export function isEmptyModelResponseError(error: unknown): boolean {
 }
 
 export const MODEL_FETCH_RETRIES_EXHAUSTED = "MODEL_FETCH_RETRIES_EXHAUSTED"
+
+export function isModelStreamIdleTimeout(error: unknown): boolean {
+  return findErrorWithCode(error, MODEL_STREAM_IDLE_TIMEOUT) !== null
+}
 
 /**
  * Stream failures that can be recovered by re-running the current model from
@@ -613,6 +619,15 @@ export function extractErrorDetail(
   const network = findErrorWithCode(error, MODEL_FETCH_RETRIES_EXHAUSTED)
   if (network instanceof FileModelError) {
     return { code: "network_error", statusLabel: "模型连接失败", reason: network.message }
+  }
+  if (!fetchDetail?.status && isModelStreamIdleTimeout(error) && isResumableStreamFailure(error)) {
+    return {
+      code: "network_error",
+      statusLabel: "模型响应超时",
+      hint: "请稍后重试或更换模型。",
+      reason: `模型连接已建立，但连续 ${MODEL_STREAM_IDLE_TIMEOUT_MS / 1000} 秒没有新输出。`,
+      providerMessage: cleanProviderMessage(error)
+    }
   }
   if (!fetchDetail?.status && isEmptyModelResponseError(error)) {
     return {

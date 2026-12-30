@@ -78,7 +78,7 @@ test("runtime allows parallel task subagent spawns", () => {
 })
 
 test("subagents share resource admission after task orchestration bypasses the gate", () => {
-  const subagentSection = sectionBetween(runtimeSource, "const subagentMiddleware: any[] = [", "const generalPurposeSubagent =")
+  const subagentSection = sectionBetween(runtimeSource, "const createSubagentMiddleware = (): any[] => [", "const generalPurposeSubagent =")
   const mainAgentSection = runtimeSource.includes("const agentOptions = {")
     ? sectionBetween(runtimeSource, "const agentOptions = {", "const agent = createAgent(")
     : sectionBetween(runtimeSource, "return createAgent({", "createSubAgentMiddleware({")
@@ -88,6 +88,10 @@ test("subagents share resource admission after task orchestration bypasses the g
     /const subagentToolConcurrencyMiddleware =\s*createGradedToolConcurrencyMiddleware\(\s*toolConcurrencyQueueId,\s*shellMonitors,\s*\{[^}]*botBrowserToolsOwnFileLock/,
     "parent and children must coordinate unknown writes in the same resource queue"
   )
+  for (const middleware of ["gradedToolConcurrencyMiddleware", "subagentToolConcurrencyMiddleware"]) {
+    const construction = sectionBetween(runtimeSource, `const ${middleware} = createGradedToolConcurrencyMiddleware(`, "\n  )")
+    assert.match(construction, /\bbotTaskRunId\b/, "parent and child share the same Bot task budget")
+  }
   assert.match(
     subagentSection,
     /subagentToolConcurrencyMiddleware/,

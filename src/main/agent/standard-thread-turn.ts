@@ -1,3 +1,7 @@
+import { templateSkills, templateSkillFilter } from "../bots/template-scope"
+import { botContextBudgetForRun } from "../bots/context-budget"
+import type { TraceConversation } from "./trace/types"
+import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
 import { declaredImageCapability, isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
 import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
@@ -23,8 +27,7 @@ import {
   getDisabledSkillDirs,
   getEnabledPluginSkillSourceMetadata,
   getEnabledSkillsSources,
-  getGlobalRoutingMode,
-  getStoredBotContextBudget
+  getGlobalRoutingMode
 } from "../storage"
 import {
   isSkillVisibleForProjectMode,
@@ -191,6 +194,14 @@ async function resolveHarnessCurrentStageForContext(
     harnessNodeName: currentStage.nodeName,
     ...(currentStage.nodeStatus ? { harnessNodeStatus: currentStage.nodeStatus } : {})
   }
+}
+
+export function traceConversationForThread(metadata: unknown): TraceConversation | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined
+  const route = getProjectThreadSearchRoute(metadata)
+  if (route && route.kind !== "ordinary") return { mode: "project", projectId: route.projectId }
+  if ("harnessProjectSession" in metadata || "harnessFeature" in metadata) return undefined
+  return { mode: "chat" }
 }
 
 export async function resolveHarnessFeatureBindingContext(
@@ -395,12 +406,12 @@ async function buildSkillLifecycleRegistryForHooks(
   allowedSkillNames?: readonly string[]
 ): Promise<SkillLifecycleRegistry | null> {
   if (allowedSkillNames?.length === 0) return null
-  const rootSources = await getEnabledSkillsSources()
+  const rootSources = [...await getEnabledSkillsSources(), ...templateSkills()]
   const pluginSources = getEnabledPluginSkillSourceMetadata().filter(
     (source) => !visibilityScope || isSkillVisibleForProjectMode(source, visibilityScope)
   )
   const sources = [...rootSources, ...pluginSources]
-  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames) : null
+  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames, templateSkillFilter()) : null
 }
 
 export async function validateExplicitSkillReference(
@@ -418,10 +429,9 @@ export async function validateExplicitSkillReference(
 /** Resolve names within the current Bot catalog; only the host supplies the installation path. */
 export async function resolveNamedBotSkill(input: { name: string } | { name?: string; request: string; original?: string },
   allowedSkillNames?: readonly string[]) {
+  const name = "request" in input ? requestedBotSkill(input.request, input.name) : input.name
+  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, name)
   const registry = await buildSkillLifecycleRegistryForHooks({ projectMode: false }, allowedSkillNames)
-  const names = "request" in input ? registry?.names() ?? [] : []
-  const name = "request" in input ? requestedBotSkill(input.request, names, input.name) : input.name
-  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, names, name)
   const matches = registry?.exactNameMatches(name).filter(skill => !isDisabledSkillMatch(skill)) ?? []
   if (matches.length !== 1) throw new Error(matches.length
     ? `存在多个同名技能「${name}」，请先确认唯一的安装项。`
@@ -966,6 +976,7 @@ export interface RemoteTurnPolicy {
 
 export interface StandardThreadRuntimeFactoryInput {
   source: StandardTurnSource
+  botRunWorkId?: string
   runLease: { owner: LocalThreadRunOwner; runId: string }
   baseOptions:
     | Omit<CreateAgentRuntimeOptions, "modelId">
@@ -1037,7 +1048,7 @@ export function prepareStandardThreadRuntimeFactory(
   input: StandardThreadRuntimeFactoryInput
 ): PreparedThreadRuntimeFactory {
   // Snapshot once per run so a file edit cannot change the budget during model failover.
-  const botContextBudget = input.source === "bot" ? getStoredBotContextBudget() : undefined
+  const botContextBudget = input.source === "bot" ? botContextBudgetForRun(input.botRunWorkId) : undefined
   const optionsForModel = (modelId?: string): CreateAgentRuntimeOptions => {
     const callerOptions =
       typeof input.baseOptions === "function" ? input.baseOptions() : input.baseOptions
@@ -1050,6 +1061,7 @@ export function prepareStandardThreadRuntimeFactory(
         input.remotePolicy
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
+      botTaskRunId: input.source === "bot" ? input.runLease.runId : undefined,
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
       fileTurn: callerOptions.fileTurn?.source === input.source && callerOptions.fileTurn.threadId === callerOptions.threadId &&
         !callerOptions.selectedTurnId && callerOptions.fileTurn.modelId === modelId ? callerOptions.fileTurn : undefined,

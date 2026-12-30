@@ -1,5 +1,7 @@
 /** Only constructed locally with safe descriptions, never upstream response text. */
 export class FileModelError extends Error {}
+// Distinguish a stalled HTTP 200 stream from user cancellation and pre-header timeouts.
+export const MODEL_STREAM_IDLE_TIMEOUT = "MODEL_STREAM_IDLE_TIMEOUT"
 
 /** Raw error response captured at the fetch layer, before the SDK parses it. */
 export interface FetchErrorInfo {

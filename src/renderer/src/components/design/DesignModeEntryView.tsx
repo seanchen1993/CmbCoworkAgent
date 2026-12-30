@@ -3,6 +3,7 @@ import { useAppStore } from "@/lib/store"
 import { ResizeHandle } from "@/components/ui/resizable"
 import { DesignSidebar } from "./DesignSidebar"
 import { DesignWorkspaceShell } from "./DesignWorkspaceShell"
+import { DesignCanvasCreateProvider } from "./DesignCanvasCreateContext"
 import { useDesignWorkspaceShell } from "./use-design-workspace-shell"
 import { useDesignWorkspaceController } from "./use-design-workspace-controller"
 
@@ -55,44 +56,46 @@ export function DesignModeEntryView({
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 overflow-hidden bg-grid-subtle">
-      {!collapsed && (
-        <>
-          <div data-app-route-control className="shrink-0" style={{ width }}>
-            <DesignSidebar
-              directory={workspace.directory}
-              query={query}
-              setQuery={(value) => useDesignWorkspaceController.setState({ searchQuery: value })}
-              sidebarWidth={width}
-              sidebarCollapsed={collapsed}
+    <DesignCanvasCreateProvider>
+      <div className="relative flex min-h-0 flex-1 overflow-hidden bg-grid-subtle">
+        {!collapsed && (
+          <>
+            <div data-app-route-control className="shrink-0" style={{ width }}>
+              <DesignSidebar
+                directory={workspace.directory}
+                query={query}
+                setQuery={(value) => useDesignWorkspaceController.setState({ searchQuery: value })}
+                sidebarWidth={width}
+                sidebarCollapsed={collapsed}
+              />
+            </div>
+            <ResizeHandle
+              label="调整设计侧栏宽度"
+              value={width}
+              min={sidebarWidth === undefined ? MIN_SIDEBAR_WIDTH : 200}
+              max={MAX_SIDEBAR_WIDTH}
+              onDragStart={() => {
+                localStartWidth.current = width
+              }}
+              onDrag={resize}
+              onReset={() => setWidth(DEFAULT_SIDEBAR_WIDTH)}
+              onKeyDown={(event) => {
+                const next = {
+                  ArrowLeft: width - 20,
+                  ArrowRight: width + 20,
+                  Home: MIN_SIDEBAR_WIDTH,
+                  End: MAX_SIDEBAR_WIDTH,
+                  Enter: DEFAULT_SIDEBAR_WIDTH
+                }[event.key]
+                if (next === undefined) return
+                event.preventDefault()
+                setWidth(next)
+              }}
             />
-          </div>
-          <ResizeHandle
-            label="调整设计侧栏宽度"
-            value={width}
-            min={sidebarWidth === undefined ? MIN_SIDEBAR_WIDTH : 200}
-            max={MAX_SIDEBAR_WIDTH}
-            onDragStart={() => {
-              localStartWidth.current = width
-            }}
-            onDrag={resize}
-            onReset={() => setWidth(DEFAULT_SIDEBAR_WIDTH)}
-            onKeyDown={(event) => {
-              const next = {
-                ArrowLeft: width - 20,
-                ArrowRight: width + 20,
-                Home: MIN_SIDEBAR_WIDTH,
-                End: MAX_SIDEBAR_WIDTH,
-                Enter: DEFAULT_SIDEBAR_WIDTH
-              }[event.key]
-              if (next === undefined) return
-              event.preventDefault()
-              setWidth(next)
-            }}
-          />
-        </>
-      )}
-      <DesignWorkspaceShell workspace={workspace} />
-    </div>
+          </>
+        )}
+        <DesignWorkspaceShell workspace={workspace} />
+      </div>
+    </DesignCanvasCreateProvider>
   )
 }

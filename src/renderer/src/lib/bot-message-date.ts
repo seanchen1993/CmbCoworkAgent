@@ -6,6 +6,11 @@ export function botMessageDate(message: Message, previous?: Message | null): str
   const current = getCreatedTime(message)
   if (current === null || message.role === "tool") return null
   const before = previous ? getCreatedTime(previous) : null
+  // The task reply can be displayed before its earlier delivery receipt.
+  // Keep the receipt's timestamp intact without starting a second conversation section.
+  if (before !== null && current < before && previous?.role === "assistant" &&
+      message.role === "assistant" && message.tool_calls?.some(call => call.name === "bot_deliver_files"))
+    return null
   return botSessionDate(current, before)
 }
 

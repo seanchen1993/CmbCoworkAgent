@@ -168,6 +168,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
     a.pendingDeviceViewport?.width === b.pendingDeviceViewport?.width &&
     a.pendingDeviceViewport?.height === b.pendingDeviceViewport?.height &&
     (a.error ?? "") === (b.error ?? "") &&
+    a.consoleEpoch === b.consoleEpoch && a.consoleCount === b.consoleCount &&
     a.consoleEntries.length === b.consoleEntries.length &&
     getLastConsoleEntryId(a.consoleEntries) === getLastConsoleEntryId(b.consoleEntries)
   )
@@ -513,6 +514,31 @@ export function BrowserPanel({
   }, [reportBrowserError])
 
   useEffect(() => {
+    return window.api.browser.onConsoleBatch?.((batch) => {
+      setState(current => {
+        if (current.consoleEpoch !== batch.epoch) return current
+        const entries = batch.expanded
+          ? [...new Map([...current.consoleEntries, ...batch.entries].map(entry => [entry.id, entry])).values()].slice(-batch.count)
+          : batch.entries
+        return { ...current, consoleEntries: entries, consoleCount: batch.count }
+      })
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!state.created || !window.api.browser.setConsoleExpanded) return
+    let cancelled = false
+    void window.api.browser.setConsoleExpanded(viewportIdRef.current, consoleOpen).then(next => {
+      if (!cancelled) setState(current =>
+        current.consoleEpoch === next.consoleEpoch
+          ? { ...current, consoleEntries: next.consoleEntries, consoleCount: next.consoleCount }
+          : current
+      )
+    }).catch(error => console.warn("无法同步浏览器控制台", error))
+    return () => { cancelled = true }
+  }, [consoleOpen, state.created])
+
+  useEffect(() => {
     const unsubscribe = window.api.browser.onState((nextState) => {
       applyBrowserState(nextState)
       applyPendingDeviceViewport(nextState.pendingDeviceViewport)
@@ -622,7 +648,7 @@ export function BrowserPanel({
     }
 
     window.api.browser
-      .attach({ workspacePath, visible: false, viewportId: viewportIdRef.current })
+      .attach({ workspacePath, visible: false, deferBlank: true, viewportId: viewportIdRef.current })
       .then((nextState) => {
         if (cancelled) return
         applyBrowserState(nextState)
@@ -826,6 +852,7 @@ export function BrowserPanel({
       const nextState = await window.api.browser.attach({
         workspacePath,
         visible: false,
+        deferBlank: true,
         viewportId: viewportIdRef.current
       })
       applyBrowserState(nextState)
@@ -849,10 +876,10 @@ export function BrowserPanel({
     workspacePath
   ])
 
-  const captureScreenshot = useCallback(async () => {
+  const captureScreenshot = useCallback(async (fullPage = false) => {
     setIsCapturing(true)
     try {
-      const result = await window.api.browser.captureScreenshot()
+      const result = await window.api.browser.captureScreenshot({ fullPage })
       if (!result.success) {
         reportBrowserError(result.error || "截图失败")
         return
@@ -985,8 +1012,8 @@ export function BrowserPanel({
     [applyBrowserState, reportBrowserError, state.created]
   )
 
-  const consoleCount = state.consoleEntries.length
-  const latestConsoleEntry = consoleCount > 0 ? state.consoleEntries[consoleCount - 1] : null
+  const consoleCount = state.consoleCount ?? state.consoleEntries.length
+  const latestConsoleEntry = state.consoleEntries.at(-1)
   const visibleError = panelError || state.error
   const consoleToggleTitle = latestConsoleEntry ? `控制台 (${consoleCount})` : "控制台"
   const browserProfileImportDisabled =
@@ -1017,6 +1044,8 @@ export function BrowserPanel({
               browserCreated={state.created}
               compact={compact}
               zoomFactor={state.zoomFactor}
+              isCapturing={isCapturing}
+              onCaptureFullPage={() => void captureScreenshot(true)}
               onZoomChange={(zoomFactor) => void updateBrowserZoom(zoomFactor)}
             />
             {deviceToolbarToggle}
@@ -1258,8 +1287,8 @@ export function BrowserPanel({
             }
             popoverContent="截图"
             aria-label="截图"
-            disabled={isCapturing || !state.created}
-            onClick={captureScreenshot}
+            disabled={isCapturing || !state.created || showBrowserWelcome}
+            onClick={() => void captureScreenshot()}
           />
           <IconPopoverButton
             className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}

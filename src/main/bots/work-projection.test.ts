@@ -2,6 +2,8 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "./store"
+import { botTaskAudience } from "../../shared/bots/contracts"
+import { workTitleCandidates } from "./work-recall"
 
 const databases: NativeSqliteAdapter[] = []
 afterEach(() => databases.splice(0).forEach((database) => database.close()))
@@ -44,18 +46,178 @@ function fixture() {
 }
 
 function addPrivateHistory(f: ReturnType<typeof fixture>, count: number) {
-  for (let index = 0; index < count; index++) {
-    const task = f.store.enqueue({
-      botId: f.other.id,
-      requestId: `unrelated-private-${index}`,
-      message: "Unrelated private task"
-    })
-    f.store.transition(task.id, "running")
-    f.store.settle(task.id, "completed", null, "Unrelated result")
-  }
+  f.db.run(`WITH RECURSIVE history(n) AS (
+      SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<?
+    )
+    INSERT INTO bot_tasks(id,bot_id,thread_id,request_id,message,state,origin_json,created_at,updated_at)
+    SELECT 'unrelated-'||n,?,?,'unrelated-private-'||n,'Unrelated private task','completed',
+      '{"kind":"user"}',n,n FROM history`, [count, f.other.id, f.other.threadId])
 }
 
 describe("work activity projection query boundaries", () => {
+  it("keeps repeated checks off the front page without changing the board's latest check", () => {
+    const { db, store, owner, works } = fixture()
+    const { id, boardEpoch } = store.getBoardWork(works[0].work.id)
+    const check = (checkedAt: number, status: "waiting_external" | "unchanged" | "progressed",
+      summary: string, waitingOn?: string) => {
+      expect(store.transitionBoardStatusWithCas(id, boardEpoch, "in_progress", "in_progress", {
+        actor: "bot", lastCheck: { status, checkedAt, summary, waitingOn }
+      })).toBe(true)
+    }
+    const page = (s: BotStore) => s.workActivityPage(owner.id, "desktop").items.map(item => item.id)
+    const before = page(store)
+    const activity = store.getWork(owner.id, id).activity
+    check(10_000, "unchanged", "暂无变化")
+    expect(page(store)).toEqual(before)
+    check(11_000, "waiting_external", "等待审批", "财务审批")
+    expect(page(store)[0]).toBe(id)
+    db.run("UPDATE bot_activity SET updated_at=12000 WHERE kind='work' AND id=?", [works[1].work.id])
+    for (let i = 0; i < 6; i++) check(13_000 + i, "waiting_external", "仍在等待审批", "财务审批")
+    expect(store.getBoardWork(id).lastCheck).toMatchObject({ checkedAt: 13_005, summary: "仍在等待审批" })
+    expect(store.getBoardWork(id)).not.toHaveProperty("recentProgress")
+    const modelRow = store.listWorks(owner.id, undefined, "Work 0", "desktop", "model").items.find(row => row.id === id)
+    expect(modelRow).toBeDefined()
+    expect(modelRow).not.toHaveProperty("recentProgress")
+    expect(store.getWork(owner.id, id).activity).toEqual(activity)
+    expect(page(store).slice(0, 2)).toEqual([works[1].work.id, id])
+    check(14_000, "unchanged", "没有新结果")
+    const reopened = new BotStore(db)
+    expect(reopened.getBoardWork(id).lastCheck?.checkedAt).toBe(14_000)
+    expect(reopened.getWork(owner.id, id).recentProgress).toMatchObject({ checkedAt: 11_000, summary: "等待审批" })
+    expect(page(reopened).slice(0, 2)).toEqual([works[1].work.id, id])
+    check(15_000, "progressed", "审批已通过")
+    check(16_000, "progressed", "审批已通过")
+    expect(page(store)[0]).toBe(id)
+    expect(store.workSummaries(owner.id, [id])[0].recentProgress?.checkedAt).toBe(15_000)
+    expect(store.getBoardWork(id).lastCheck?.checkedAt).toBe(16_000)
+    check(17_000, "waiting_external", "等待复核", "财务复核")
+    check(18_000, "waiting_external", "等待复核", "合规复核")
+    expect(store.getWork(owner.id, id).recentProgress).toEqual({
+      status: "waiting_external", summary: "等待复核", checkedAt: 18_000
+    })
+  })
+
+  it("keeps the current group on work summaries even when the task has no IM source", () => {
+    const { db, store, owner, works } = fixture()
+    const { work } = works[0]
+    const context = {
+      threadId: work.threadId, projectId: null, revision: 1,
+      mode: "connect_current", groupScopeId: "pay", nativeConversationId: "original-group"
+    }
+    db.run("UPDATE bot_work_items SET audience_key=?, thread_context_json=? WHERE id=?", [
+      "im:pay", JSON.stringify(context), work.id
+    ])
+    db.run("UPDATE bot_activity SET attention_version=seen_version+1 WHERE kind='work' AND id=?", [work.id])
+
+    const page = store.listWorks(owner.id, undefined, "", "im:pay")
+    for (const rows of [
+      page.items, page.priority,
+      store.workSummaries(owner.id, [work.id]),
+      store.workActivityPage(owner.id, "im:pay").items
+    ]) {
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({ id: work.id, threadContext: { groupScopeId: "pay" } })
+      expect(rows[0].source).toBeUndefined()
+    }
+    expect(store.workActivityPage(owner.id, "im:other").items).toEqual([])
+  })
+
+  it("keeps group ownership on both live and completed task previews without an IM grant", () => {
+    const { db, store, owner, works } = fixture()
+    const { work, task } = works[0]
+    const reply = store.enqueue({ botId: owner.id, requestId: "chat", message: "Follow up" })
+    for (const row of [task, reply]) {
+      db.run("UPDATE bot_tasks SET thread_context_json=? WHERE id=?", [
+        JSON.stringify({
+          threadId: row.threadId, projectId: null, revision: 1, mode: "connect_current",
+          groupScopeId: "pay", nativeConversationId: "original-group"
+        }), row.id
+      ])
+    }
+    const previews = new Map(store.recentTasks(true).map(item => [item.id, item]))
+    expect(previews.get(task.id)?.threadId).toBe(work.threadId)
+    expect(previews.get(reply.id)?.threadId).toBe(owner.threadId)
+    for (const row of [task, reply]) {
+      const preview = previews.get(row.id)!
+      expect(preview.mockSource).toBeUndefined()
+      expect(botTaskAudience(preview)).toBe("im:pay")
+    }
+    expect(botTaskAudience(previews.get(works[1].task.id)!)).toBe("desktop")
+  })
+
+  it("pages by activity and ordinal across the directory boundary and keeps cursors scoped", () => {
+    const { db, store, owner, other, works } = fixture()
+    const ids = works.map(({ work }) => work.id)
+    db.run("UPDATE bot_activity SET updated_at=2000 WHERE kind='work'")
+    db.run("UPDATE bot_activity SET updated_at=5000 WHERE kind='work' AND id=?", [ids[0]])
+    db.run("UPDATE bot_work_items SET audience_key='im:other' WHERE id=?", [ids[1]])
+    db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [ids[2]])
+    db.run("UPDATE bot_work_items SET closed_at=4000 WHERE id=?", [ids[3]])
+    db.run("UPDATE bot_work_items SET last_check_json=? WHERE id=?", [JSON.stringify({ checkedAt: 3000 }), ids[4]])
+    const page = (cursor?: string) => store.workActivityPage(owner.id, "desktop", cursor)
+    const first = page()
+    const second = page(first.nextCursor!)
+    const third = page(second.nextCursor!)
+    expect(first.items).toHaveLength(15)
+    expect([...first.items, ...second.items, ...third.items].map(row => row.id))
+      .toEqual([ids[0], ids[3], ids[4], ...ids.slice(5).reverse()])
+    expect(third.nextCursor).toBeNull()
+    expect(() => store.workActivityPage(other.id, "desktop", first.nextCursor!)).toThrow("游标无效")
+    expect(() => store.workActivityPage(owner.id, "im:other", first.nextCursor!)).toThrow("游标无效")
+    expect(() => page("broken")).toThrow("游标无效")
+  })
+
+  it("suggests the three most recently dispatched private works, including stopped runs but excluding drafts and other scopes", () => {
+    const { db, store, owner, other, works } = fixture()
+    const create = (operationId: string, botId = owner.id) =>
+      store.createWork({ botId, operationId, title: "同名任务", goal: "继续处理" })
+    const recent = create("ran-then-stopped")
+    store.transition(recent.task.id, "running")
+    store.transition(recent.task.id, "cancelled")
+    const oldest = works[8].work
+    const again = store.enqueue({ botId: owner.id, workId: oldest.id, requestId: "ran-again", message: "继续" })
+    store.transition(again.id, "running")
+    store.settle(again.id, "completed", null, "完成")
+    const newest = create("active")
+    store.transition(newest.task.id, "running")
+    const neverRan = create("never-started")
+    store.transition(create("withdrawn").task.id, "cancelled")
+    const outside = create("another-bot", other.id)
+    store.transition(outside.task.id, "running")
+    db.run("UPDATE bot_work_items SET updated_at=9999999 WHERE id=?", [neverRan.work.id])
+    expect(store.recentWorksForGroupImport(owner)).toEqual([newest.work.id, oldest.id, recent.work.id])
+    expect(store.recentWorksForGroupImport(other)).toEqual([outside.work.id])
+    expect(store.recentWorksForGroupImport({ ...owner, threadContext: {
+      threadId: owner.threadId, revision: 1, mode: "reuse_bot_thread"
+    } })).toEqual([])
+    db.run("UPDATE bot_work_items SET audience_key='im:other-group' WHERE id=?", [newest.work.id])
+    db.run("UPDATE bot_work_items SET thread_context_json=? WHERE id=?", [JSON.stringify({ groupScopeId: "legacy-group" }), oldest.id])
+    db.run("UPDATE bot_work_items SET detached=1 WHERE id=?", [recent.work.id])
+    const eligible = store.recentWorksForGroupImport(owner)
+    expect(eligible).toHaveLength(3)
+    expect(eligible).not.toContain(newest.work.id)
+    expect(eligible).not.toContain(oldest.id)
+    expect(eligible).not.toContain(recent.work.id)
+    db.run("INSERT INTO bot_work_commands(command_id,fingerprint,receipt) VALUES (?,?,?)",
+      ["work-delete:" + eligible[0], "pending", JSON.stringify({ phase: "stopping" })])
+    expect(store.recentWorksForGroupImport(owner)).not.toContain(eligible[0])
+    db.run("UPDATE bot_work_items SET last_run_at=-9999999999 WHERE bot_id=?", [owner.id])
+    expect(store.recentWorksForGroupImport(owner)).toEqual([])
+  })
+
+  it("backfills recent executions on upgrade without selecting a previously queued task", () => {
+    const { db, store, owner } = fixture()
+    const queued = store.createWork({ botId: owner.id, operationId: "pending", title: "新任务", goal: "待处理" })
+    const expected = store.recentWorksForGroupImport(owner)
+    // Simulate an existing desktop database created before last_run_at was introduced.
+    db.run("DROP INDEX bot_work_private_runs")
+    db.run("ALTER TABLE bot_work_items DROP COLUMN last_run_at")
+    const upgraded = new BotStore(db, () => 100_000)
+    const ids = upgraded.recentWorksForGroupImport(owner)
+    expect(ids).toEqual(expected)
+    expect(ids).not.toContain(queued.work.id)
+  })
+
   it("seeks the existing family index for list, detail and summaries despite unrelated private history", () => {
     const f = fixture()
     addPrivateHistory(f, 2000)
@@ -130,7 +292,10 @@ describe("work activity projection query boundaries", () => {
        OR EXISTS(SELECT 1 FROM bot_workflow_refs r WHERE r.retired_at IS NULL AND r.source_task_id IN (
          SELECT wf_owner.id FROM bot_tasks wf_owner WHERE wf_owner.work_id=w.id OR json_extract(wf_owner.origin_json,'$.rootWorkId')=+w.id
        ))) AS background_busy`
-      const priorSql = sql.replace((f.store as any).workActivityProjection(), priorProjection)
+      // Detail reads include the timeline receipt. Replace the matching projection in each query.
+      const priorSql = sql
+        .replace((f.store as any).workActivityProjection("detail"), priorProjection)
+        .replace((f.store as any).workActivityProjection("display"), priorProjection)
       expect(priorSql).not.toBe(sql)
       const before = f.db.exec(priorSql, bindings)[0]
       const after = f.db.exec(sql, bindings)[0]
@@ -231,4 +396,71 @@ describe("work activity projection query boundaries", () => {
     expect(current.lastExecution?.error).toHaveLength(1000)
     expect(JSON.stringify(current.lastExecution)).not.toContain("Large output")
   })
+})
+
+
+it("recalls old titles by scoped index, bounds duplicate names, and keeps directory cursors stable", () => {
+  const { db, store, owner, other, works } = fixture()
+  db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+    INSERT INTO bot_work_items (id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,state,created_at,updated_at)
+    SELECT 'bulk-'||i,?, 'bulk-thread-'||i,?, '归档任务 '||i, '', 'desktop','completed',i+2000,i+2000 FROM n`, [owner.id, owner.threadId])
+  const setup = (n: number, title: string, audience = "desktop", botId = owner.id) =>
+    db.run("UPDATE bot_work_items SET title=?,audience_key=?,bot_id=? WHERE id=?", [title, audience, botId, "bulk-" + n])
+  setup(1, "支付对账")
+  setup(2, "支付对账", "im:group-a")
+  setup(3, "支付对账", "im:group-b")
+  setup(4, "支付对账", "desktop", other.id)
+  setup(5, "支付对账")
+  setup(6, "支付对账")
+  setup(7, "支付对账")
+  db.run("UPDATE bot_work_items SET detached=1 WHERE id='bulk-5'")
+  db.run("UPDATE bot_work_items SET omit_result_title=1 WHERE id='bulk-6'")
+  db.run("INSERT INTO bot_work_commands(command_id,fingerprint,receipt) VALUES('work-delete:bulk-7','f','{\"phase\":\"prepared\"}')")
+  for (let i = 10; i < 110; i++) setup(i, "结算网关回归")
+  const run = (input: string, audience = "desktop") => store.namedWorksForModel(owner.id, audience, workTitleCandidates(input))
+  const queries: Array<Parameters<NativeSqliteAdapter["prepare"]>> = []
+  const prepare = db.prepare.bind(db)
+  const observe = vi.spyOn(db, "prepare").mockImplementation((sql, args) => {
+    queries.push([sql, args])
+    return prepare(sql, args)
+  })
+  const samples: number[] = []
+  try {
+    expect(run("接着做支付对账，检查昨天的差异")).toMatchObject({
+      items: [{ workId: "bulk-1", title: "支付对账", businessState: "completed" }], hasMore: false
+    })
+    expect(run("继续「支付对账」","im:group-a").items.map(item => item.workId)).toEqual(["bulk-2"])
+    expect(run("继续《支付对账》","im:group-b").items.map(item => item.workId)).toEqual(["bulk-3"])
+    expect(run("给我写一封欢迎邮件").items).toEqual([])
+    const duplicates = run("继续结算网关回归")
+    expect(duplicates.items).toHaveLength(4)
+    expect(duplicates.hasMore).toBe(true)
+    expect(run("继续 Work 36").items.map(item => item.workId)).toEqual([works[36].work.id])
+    expect(workTitleCandidates("非常长的需求说明".repeat(300) + "继续「支付对账」")).toContain("支付对账")
+    expect(workTitleCandidates("测试工作 ".repeat(500)).length).toBeLessThanOrEqual(192)
+
+    const first = store.listWorks(owner.id, undefined, "", "desktop")
+    db.run("UPDATE bot_work_items SET updated_at=999999 WHERE id='bulk-1'")
+    expect(store.recentWorksForModel(owner.id, "desktop").items[0].id).toBe("bulk-1")
+    expect(store.listWorks(owner.id, first.nextCursor!, "", "desktop").items.some(w => first.items.some(v => v.id === w.id))).toBe(false)
+    expect(store.listWorks(owner.id, undefined, "回归 网关", "desktop", "model").items).toHaveLength(40)
+    const exact = queries.find(([sql]) => sql.includes("FROM json_each(?) term"))!
+    const recent = queries.find(([sql]) => sql.includes("ORDER BY w.updated_at DESC,w.ordinal DESC LIMIT"))!
+    for (const [query, index] of [[exact, "bot_work_named"], [recent, "bot_work_recent"]] as const) {
+      const details = db.exec("EXPLAIN QUERY PLAN " + query[0], query[1])[0].values.map(row => String(row[3]))
+      expect(details.filter(detail => detail.includes(index)), index + " | " + details.filter(detail => /^(?:SEARCH|SCAN) [wx] /u.test(detail)).join(", ")).not.toHaveLength(0)
+      if (index === "bot_work_named") {
+        expect(details.some(detail => /^SCAN (x|w)( |$)/u.test(detail))).toBe(false)
+        expect(details.some(detail => detail.includes("title=?"))).toBe(true)
+      }
+    }
+  } finally { observe.mockRestore() }
+  for (let i = 0; i < 120; i++) {
+    const started = performance.now()
+    run(i % 2 ? "继续处理支付对账，把昨天的差异分开列" : "继续「结算网关回归」，整理回归结果")
+    samples.push(performance.now() - started)
+  }
+  samples.sort((a, b) => a-b)
+  console.info("Scoped title recall | 10,000 historical tasks + 45 existing | 120 warm samples | p50 "+
+    samples[60].toFixed(2)+" ms | p95 "+samples[114].toFixed(2)+" ms")
 })

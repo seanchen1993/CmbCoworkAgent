@@ -1,3 +1,4 @@
+import { BotClientRegistry } from "../../../shared/bots/client-registry"
 import { useAttachmentConfirmation } from "./attachment-confirmation"
 import { createHash, webcrypto } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
@@ -535,7 +536,7 @@ describe("Bot sends through the original durable draft queue", () => {
     expect(f.draft()).toBe(original)
     expect(f.client.send).not.toHaveBeenCalled()
   })
-  it("binds picker references to the durable inbox, including lost-response reconciliation after reload", async () => {
+  it.each(["reconcile", "discard"])("preserves the accepted attachment task after a lost response and reload (%s)", async action => {
     const f = fixture()
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     try {
@@ -558,11 +559,22 @@ describe("Bot sends through the original durable draft queue", () => {
       await sender().send(f.draft())
       expect(f.draft().botInputFileIds).toEqual([attachment.botInputId])
       f.reload()
-      await sender().reconcile([f.draft()])
+      if (action === "discard") {
+        client.requestReceipts.mockRejectedValue(new Error("Still offline"))
+        await sender().discard(f.draft())
+      } else {
+        await sender().reconcile([f.draft()])
+      }
+      f.reload()
       expect(f.draft()).toBeUndefined()
       expect(client.send).toHaveBeenCalledTimes(1)
       expect(store.recentTasks()).toHaveLength(1)
-      expect(store.recentTasks()[0].origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      const [task] = store.recentTasks()
+      expect(task.state).toBe("queued")
+      expect(task.origin).toMatchObject({ inputFileIds: [attachment.botInputId] })
+      store.transition(task.id, "running")
+      store.settle(task.id, "completed", null, "已处理附件。")
+      expect(store.getTask(task.id).state).toBe("completed")
     } finally { db.close() }
   })
 
@@ -850,6 +862,24 @@ describe("Bot sends through the original durable draft queue", () => {
       db.close()
     }
   })
+  it("reconciles a lost project send receipt through the registered client without resending", async () => {
+    const f = fixture()
+    const registry = new BotClientRegistry()
+    registry.register({ ...f.client, hostId: "local" } as unknown as BotClient)
+    const client = registry.get("local")
+    const draft = f.draft()
+    f.client.send.mockImplementationOnce(async () => {
+      f.client.requestReceipts.mockResolvedValue([{ requestId: draft.id, state: "accepted" }])
+      throw new Error("Response lost")
+    })
+    const sender = new BotDraftSender(client, "bot-1", f.queue, f.report, f.changed,
+      () => 2000, undefined, undefined, input => client.send(input, "pay"))
+    await sender.send(draft)
+    expect(f.client.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: draft.id }), "pay")
+    expect(f.client.requestReceipts).toHaveBeenCalled()
+    expect(f.draft()).toBeUndefined()
+  })
+
   it("reconciles a committed request whose transport response was lost without resending or flattening attachments", async () => {
     const f = fixture()
     const original = f.draft()
@@ -1007,4 +1037,38 @@ it("keeps a rejected image draft editable under a fresh request identity", async
   expect(after.text).toBe(before.text)
   expect(after.handoffRequestedAt).toBeUndefined()
   expect(f.report).toHaveBeenCalledWith(expect.stringContaining("没有可用视觉模型"))
+})
+
+it("rechecks project user quotes in the original project, rejecting foreign task references", async () => {
+  const f = fixture()
+  const reply = { id: "old", ordinal: 2, role: "user" as const, text: "项目要求" }
+  const messageReply = vi.fn().mockResolvedValue(reply)
+  const sender = new BotDraftSender({ ...f.client, messageReply }, "bot-1", f.queue, f.report, f.changed,
+    Date.now, undefined, undefined, undefined, "project")
+  f.patch({ botReplyTo: reply, botWorkReference: { botId: "bot-1", workId: "w", threadId: "t", parentThreadId: "other", title: "检查" } })
+  await sender.send(f.draft())
+  expect(messageReply).not.toHaveBeenCalled()
+  expect(f.client.send).not.toHaveBeenCalled()
+  f.patch({ botWorkReference: undefined })
+  await sender.send(f.draft())
+  expect(messageReply).toHaveBeenCalledExactlyOnceWith("bot-1", reply.id, undefined, "project")
+  expect(f.client.send).toHaveBeenCalledWith(expect.objectContaining({ replyToId: reply.id }))
+})
+
+it("retries a main-composer task reference with the original destination after reload", async () => {
+  const f = fixture()
+  const ref = { botId: "bot-1", workId: "w", threadId: "work-thread", parentThreadId: "main", title: "检查" }
+  f.patch({ botWorkReference: ref })
+  f.client.send.mockRejectedValueOnce(new Error("lost")).mockImplementationOnce(async input =>
+    ({ ...input, threadId: ref.parentThreadId, origin: { kind: "user", workReference: ref }, state: "queued" }) as BotTask)
+  await f.sender().send(f.draft())
+  f.reload()
+  expect(f.draft().botWorkReference).toEqual(ref)
+  expect(f.draft().botHandoffTarget).toBeUndefined()
+  await f.sender().send(f.draft())
+  expect(f.client.send).toHaveBeenCalledTimes(2)
+  expect(f.client.send.mock.calls[1][0]).toMatchObject({ workReference: ref, requestId: "request-1" })
+  expect(f.client.send.mock.calls[1][0].workId).toBeUndefined()
+  expect(f.client.requestReceipts).toHaveBeenCalledWith("bot-1", expect.any(Array))
+  expect(f.draft()).toBeUndefined()
 })

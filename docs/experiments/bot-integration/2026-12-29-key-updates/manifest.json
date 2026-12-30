@@ -1,0 +1,31 @@
+{
+  "capturedAt": "2026-12-29T06:05:12.854Z",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "commit": "d47df3dd43f80a5c3ac152db2eff428d57118e98",
+  "dirty": true,
+  "sourceFilesAtArchive": {
+    "src/main/bots/store.ts": "8dfe178433938a3c97f124a24da598a979ba2c77dd18c3c86eca1ed02db4697c",
+    "src/main/bots/work-tools.ts": "55a57744b426420796ba8ba06545f0f70ecad6e2169d84d205073edae65a13c9",
+    "src/main/bots/zhaohu-group-context.ts": "033079849a4b2c1fc033f778f843e3214a41125df5c1569fe4c0dc0e3f269d1e",
+    "src/main/bots/host.ts": "58552f1d03d146d55192aa6a03e59a5cd87fc6ef3446ba56fd96c9d861aef3d8",
+    "src/main/bots/mock-channel-store.ts": "f191198206f860dde18cfad602a123de6d5e83a1f174935fba77281c2f8d1611",
+    "src/main/bots/runtime-adapter.ts": "7ab82c22f03547140a4adf5a1758455efb59288581f714d8deee236adea0a974",
+    "src/main/bots/work-result-settlement.ts": "d4b49a57d8536fef0488c737226313f812e044d8cc1d5d41c31084b3a6a5393f",
+    "src/main/agent/tools/user-input-tool.ts": "d2b935304e113ace85037215374578679c4dad9b4581822278e0818fd7b0e0cf",
+    "src/main/services/im/bot-channel-service.ts": "37021437c04e3cd45112d29d18fa488e3d8f9a98dbbacb2c1fa8626a99504ffa",
+    "scripts/dev-zhaohu.ts": "d7bd01547ab4f1631a8344352c451292e9931dd7c6709a32417c4fabb0d92b32",
+    "tests/bots-publication-modes-real-app.spec.ts": "03ee01f8a11ce09f3da8aab2e81ab50a5b462f593f47e670d50a651e1fb9a4b3",
+    "tests/bots-work-update-real-app.spec.ts": "665f3800d1e2fd56a9271076da23c7f4dec3d70fb9d7a11d299bb4a4ae280b77"
+  },
+  "counts": {
+    "ECONNRESET": 4,
+    "200": 120,
+    "turns": 23,
+    "ended": 20,
+    "endedWithWindow": 19,
+    "group": 27,
+    "dm": 31,
+    "workReports": 15,
+    "outside": 0
+  }
+}

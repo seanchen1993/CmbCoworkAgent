@@ -26,6 +26,19 @@ vi.mock("../../services/heartbeat", () => ({
 vi.mock("../runtime", () => ({ getCheckpointer: vi.fn() }))
 
 import { createSchedulerTool } from "./scheduler-tool"
+import { upsertScheduledTask } from "../../storage"
+
+it("records the creating conversation's model without pinning the reminder to it", async () => {
+  const modelId = "builtin:maodou-ultra"
+  const scheduler = createSchedulerTool({ workspacePath: "/workspace", modelId })
+  await scheduler.invoke({
+    action: "create", taskType: "reminder", name: "每日提醒", prompt: "查看进展",
+    frequency: "daily", runAtTime: "09:00"
+  })
+  expect(upsertScheduledTask).toHaveBeenCalledWith(expect.objectContaining({
+    modelId, modelSource: "conversation"
+  }))
+})
 
 describe("scheduler heartbeat wake", () => {
   beforeEach(() => {
