@@ -86,24 +86,28 @@ describe("M3 Feature 看板入口", () => {
     }
   })
 
-  it("F05 特性卡在待办和进行中可编辑跟进要求，不提供手动改名和结单操作", () => {
+  it.each([
+    ["todo", "todo"],
+    ["todo", "done"],
+    ["in_progress", "done"],
+    ["done", "done"]
+  ] as const)("F05 看板状态 %s、特性状态 %s 时展示对应的跟进与托管操作", (boardStatus, featureStatus) => {
     const featureSnapshot: BotWorkFeatureSnapshot = { projectId: "p", slug: "linked", stageName: "设计",
-      featureStatus: "done", updatedAt: 2, attentions: [] }
-    for (const boardStatus of ["todo", "in_progress", "done"] as const) {
-      const work = boardWork({ projectId: "p", featureSlug: "linked", boardStatus, featureSnapshot })
-      const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp }))
-      expect(card).toContain(">设计<")
-      expect(card).not.toContain("设计 · ")
-      expect(card.includes("已完成")).toBe(boardStatus !== "done")
-      const drawer = renderToStaticMarkup(createElement(TaskDetailDrawer, {
-        client, work, onChanged: noOp, onClose: noOp, onOpenWorkThread
-      }))
-      expect(drawer).toContain("跟进要求")
-      expect(drawer).toContain(work.goal)
-      expect(drawer).not.toMatch(/data-task-field="title"|重新打开|标记完成|取消任务/)
-      expect(drawer.includes('aria-label="更多任务操作"')).toBe(boardStatus !== "done")
-      if (boardStatus === "todo") expect(drawer).toContain("开始托管")
-    }
+      featureStatus, updatedAt: 2, attentions: [], sessions: [] }
+    const work = boardWork({ projectId: "p", taskOriginKind: "feature", featureSlug: "linked", boardStatus, featureSnapshot })
+    const card = renderToStaticMarkup(createElement(TaskCard, { work, onOpen: noOp }))
+    expect(card).toContain(">设计<")
+    expect(card).not.toContain("设计 · ")
+    expect(card.includes("已完成")).toBe(featureStatus === "done" && boardStatus !== "done")
+    const drawer = renderToStaticMarkup(createElement(TaskDetailDrawer, {
+      client, work, onChanged: noOp, onClose: noOp, onOpenWorkThread
+    }))
+    expect(drawer).toContain("跟进要求")
+    expect(drawer).toContain(work.goal)
+    expect(drawer).not.toMatch(/data-task-field="title"|重新打开|标记完成|取消任务/)
+    expect(drawer.includes('aria-label="更多任务操作"')).toBe(boardStatus !== "done")
+    if (featureStatus === "done") expect(drawer).not.toMatch(/开始托管|继续托管|重试托管/)
+    else expect(drawer).toContain("开始托管")
   })
 
   it("特性卡在对应看板列中不重复显示阶段名称和进行中状态，异常或告警状态保留标签", () => {
