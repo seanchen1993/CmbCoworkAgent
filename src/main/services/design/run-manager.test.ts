@@ -281,6 +281,90 @@ describe("background design conversations", () => {
     await Promise.resolve()
     h.finishes.get("generate")?.()
   })
+
+  it("attaches a complete question round to the current prompt without truncating user tags", () => {
+    const h = harness()
+    h.create()
+    const questions = [
+      { id: "direction", type: "direction-cards" as const, label: "方向", options: ["dashboard"], cards: [{ id: "dashboard", label: "数据看板", mood: "", references: [], palette: [], displayFont: "", bodyFont: "" }] },
+      { id: "rules", type: "chips" as const, label: "规则", options: ["required", "submit"], multi: true },
+      { id: "note", type: "textarea" as const, label: "备注" }
+    ]
+    h.manager.patch("ds_a", {
+      brief: { ...pendingBrief },
+      generationState: "questions_ready",
+      questions,
+      answers: { direction: "dashboard", rules: ["required", "submit"], note: "保留提示" },
+      messages: [
+        { id: "brief", role: "user", content: "制作一个面板" },
+        { id: "prompt", role: "questions-prompt", content: "请补充相关问题 →" }
+      ]
+    })
+
+    const snapshot = h.manager.start(
+      { requestId: "confirm", designSessionId: "ds_a", kind: "agent", prompt: "生成页面" },
+      false,
+      {
+        confirmation: {
+          sessionId: "ds_a",
+          requestId: "confirm",
+          expectedBriefId: "brief",
+          expectedBriefRevision: 0,
+          skip: false
+        }
+      }
+    )
+    const prompt = snapshot.state.messages.find((message) => message.id === "prompt")
+    expect(prompt).toMatchObject({
+      role: "questions-prompt",
+      questionRound: {
+        id: "brief",
+        skipped: false,
+        answers: { direction: "dashboard", rules: ["required", "submit"], note: "保留提示" }
+      }
+    })
+    expect(prompt?.questionRound?.questions).toEqual(questions)
+    expect(prompt?.tags).toBeUndefined()
+    const reopened = new DesignRunManager(h.store, h.deps).get("ds_a")
+    expect(reopened.state.messages.find((message) => message.id === "prompt")?.questionRound).toEqual(
+      prompt?.questionRound
+    )
+  })
+
+  it("converts a replaced streaming questions placeholder into a skipped round", async () => {
+    const h = harness()
+    h.create()
+    h.manager.start(
+      { requestId: "questions", designSessionId: "ds_a", kind: "questions", prompt: pendingBrief.prompt },
+      true,
+      { brief: { ...pendingBrief } }
+    )
+    await Promise.resolve()
+    h.emitters.get("questions")!({
+      type: "question",
+      question: { id: "scope", type: "text", label: "范围" }
+    })
+    const snapshot = h.manager.start(
+      { requestId: "skip", designSessionId: "ds_a", kind: "agent", prompt: "生成页面" },
+      false,
+      {
+        confirmation: {
+          sessionId: "ds_a",
+          requestId: "skip",
+          expectedBriefId: "brief",
+          expectedBriefRevision: 0,
+          skip: true
+        }
+      }
+    )
+    const skippedPrompt = snapshot.state.messages.find((message) => message.questionRound?.skipped)
+    expect(skippedPrompt).toMatchObject({
+      role: "questions-prompt",
+      isStreaming: false,
+      content: "已跳过剩余问题。"
+    })
+    expect(skippedPrompt?.questionRound?.answers).toEqual({})
+  })
   it("persists a rename across later edits and in-flight generation without changing artifact history", async () => {
     const h = harness()
     h.create()

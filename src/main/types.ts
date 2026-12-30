@@ -691,6 +691,8 @@ export interface ScheduledTask {
   prompt: string
   taskType: ScheduledTaskType // "action" = agent 执行操作, "reminder" = 暖心提醒
   modelId: string | null
+  /** Older schedules lack provenance and retain the global routing policy. */
+  modelSource?: "user" | "conversation"
   workDir: string | null
   imDeliveryContext: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency
@@ -713,6 +715,7 @@ export interface ScheduledTaskUpsert {
   prompt: string
   taskType?: ScheduledTaskType
   modelId: string | null
+  modelSource?: ScheduledTask["modelSource"]
   workDir: string | null
   imDeliveryContext?: ScheduledTaskImDeliveryContext | null
   frequency: ScheduledTaskFrequency
@@ -862,6 +865,7 @@ export interface PluginManifest {
 }
 
 export interface PluginMetadata {
+  artifactDigest?: string
   id: string
   name: string
   version: string
@@ -1271,6 +1275,10 @@ export interface UserInputQuestion {
 }
 
 export interface UserInputRequest {
+  /** Physical Bot run that owned this thread when the request was registered. */
+  botTaskId?: string
+  /** This decision must be confirmed by its requester in the original IM group. */
+  originalGroupSenderOnly?: true
   requestId: string
   threadId: string
   /** A host-created, desktop-only choice bound to one Bot conversation operation. */
@@ -1282,6 +1290,8 @@ export interface UserInputRequest {
 }
 
 export type UserInputAnswer =
+  /** A blank field in a submitted question card. A wholly skipped request uses ignored. */
+  | { type: "skipped"; questionId: string }
   | {
       type: "options"
       questionId: string

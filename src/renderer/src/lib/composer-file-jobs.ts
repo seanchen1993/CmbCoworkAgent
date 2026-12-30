@@ -18,10 +18,13 @@ export function browserFileBudgetError(files: readonly { name: string; size: num
   const totalError = attachmentSourceBudgetError(files, existingBytes)
   if (totalError) return totalError
   for (const file of files) {
-    const image = isChatImagePath(file.name)
-    const limit = file.size > (image ? policy.maxImageBytes : policy.maxDocumentBytes)
-      ? `${image ? "单张图片" : "单个文档"}不能超过 ${image ? policy.maxImageBytes / (1024 * 1024) : policy.maxDocumentBytes / (1024 * 1024)} MiB`
-      : attachmentFileLimitError(file.name.replace(/[. ]+$/, ""), file.size)
+    // Apply both limits to the filename that will be retained on disk.
+    const retainedName = file.name.replace(/[. ]+$/, "")
+    const image = isChatImagePath(retainedName)
+    const maxBytes = image ? policy.maxImageBytes : policy.maxDocumentBytes
+    const limit = file.size > maxBytes
+      ? `${image ? "单张图片" : "单个文档"}不能超过 ${maxBytes / (1024 * 1024)} MiB`
+      : attachmentFileLimitError(retainedName, file.size)
     if (limit) return `文件“${file.name}”${limit}`
   }
   return undefined

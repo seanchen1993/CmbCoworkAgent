@@ -145,6 +145,7 @@ import { createManagedHarnessSession } from "./auto-mode-action-executor"
 import {
   handleAutoModeAgentCancelled,
   handleAutoModeAgentTurnEnd,
+  isActiveManagedRunSession,
   startManagedRun,
   stopManagedRun,
   validateManagedRunStart
@@ -278,6 +279,31 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 describe("start managed mode with an existing session", () => {
+  it("closes only the cancelled Bot stream after cleanup, including when its session is reused", async () => {
+    let finish!: () => void
+    const completion = new Promise<void>(resolve => { finish = resolve })
+    dependencies.botTurn.mockImplementation(async (_id, request, _delivery, _context, startStream) => {
+      startStream()
+      return { threadId: request.threadId, completion }
+    })
+    const run = await startManagedRun(
+      { projectId: "project", featureId: "feature", existingThreadId: "origin", workspacePath: root, delivery },
+      { operationId: "b".repeat(64), authorize: vi.fn(), created: vi.fn() }
+    )
+    const [, request, , context] = dependencies.botTurn.mock.calls[0]
+    const source = { threadId: "project-main" }
+    expect(await stopManagedRun(run, vi.fn(), source)).toBe(true)
+    context.onRunCancelled()
+    const channel = `agent:stream:origin:request:${request.streamRequestId}`
+    expect(dependencies.send).not.toHaveBeenCalledWith(channel, { type: "done" })
+    await start()
+    finish()
+    await completion
+    expect(dependencies.send).toHaveBeenCalledWith(channel, { type: "done" })
+    expect(dependencies.send.mock.calls.filter(([, event]) => event.type === "done")).toHaveLength(1)
+    expect(dependencies.botChanged).toHaveBeenCalledWith(expect.objectContaining({ status: "cancelled" }), source)
+  })
+
   it("durably claims a Bot-owned run before submission and transfers the same origin to its next project session", async () => {
     const operationId = "b".repeat(64)
     const claimed = vi.fn()
@@ -285,6 +311,8 @@ describe("start managed mode with an existing session", () => {
       async (id, request, _delivery, _context, startStream) => {
         startStream()
         expect(id).toBe(operationId)
+        if (request.threadId === "origin")
+          expect(request.message).toContain("请继续实现\n\n补充测试用例")
         expect(claimed).toHaveBeenCalledTimes(1)
         return { threadId: request.threadId, completion: Promise.resolve() }
       }
@@ -295,6 +323,7 @@ describe("start managed mode with an existing session", () => {
         featureId: "feature",
         existingThreadId: "origin",
         workspacePath: root,
+        initialUserMessage: "补充测试用例",
         delivery
       },
       { operationId, authorize: vi.fn(), created: claimed }
@@ -379,6 +408,19 @@ describe("start managed mode with an existing session", () => {
       expect(metadata().model).toBe("original-model")
     }
   )
+
+  it("verifies the expected managed run and its current session together", async () => {
+    const run = await start()
+    expect(isActiveManagedRunSession("origin", run.runId)).toBe(true)
+    expect(isActiveManagedRunSession("origin", "old-run")).toBe(false)
+    dependencies.threads.set("previous", {
+      ...dependencies.threads.get("origin")!,
+      thread_id: "previous"
+    })
+    expect(isActiveManagedRunSession("previous", run.runId)).toBe(false)
+    await stopManagedRun(run)
+    expect(isActiveManagedRunSession("origin", run.runId)).toBe(false)
+  })
 
   it("uses Ultra for an existing session only while its managed run is active", async () => {
     dependencies.startAgent.mockImplementationOnce(async (request) => {
@@ -788,38 +830,12 @@ describe("start managed mode with an existing session", () => {
     ).rejects.toThrow("已有运行中的托管 Run")
   })
 
-  it("uses the reserved workspace for an existing session and clears the replaced workspace context", async () => {
-    updateOrigin({
-      metadata: JSON.stringify({
-        ...metadata(),
-        workspacePath: tmpdir(),
-        isWorktree: true,
-        gitRoot: tmpdir(),
-        worktreeBranch: "other",
-        llmModifiedFiles: ["other.txt"],
-        gitContext: { workspacePath: tmpdir() }
-      })
-    })
-    dependencies.startAgent.mockImplementationOnce(
-      async (request, _delivery, context: AgentRunExecutionContext) => {
-        const current = metadata()
-        expect(current.workspacePath).toBe(root)
-        expect(current.isWorktree).toBeUndefined()
-        expect(current.gitRoot).toBeUndefined()
-        expect(current.worktreeBranch).toBeUndefined()
-        expect(current.llmModifiedFiles).toBeUndefined()
-        expect(current.gitContext).toBeUndefined()
-        expect(
-          context.verifyResolvedThread?.({ workspacePath: root, metadata: current })
-        ).toBeNull()
-        return { threadId: request.threadId, completion: Promise.resolve() }
-      }
-    )
-    const run = await start({ scheduledStartId: "reservation", workspacePath: root })
-    expect(run.status).toBe("running")
-    expect(run.workspacePath).toBe(root)
+  it("rejects a moved scheduled session without rebinding its workspace", async () => {
+    updateOrigin({ metadata: JSON.stringify({ ...metadata(), workspacePath: tmpdir(), isWorktree: true }) })
+    await expect(start({ scheduledStartId: "reservation", workspacePath: root })).rejects.toThrow("工作区已变化")
+    expect(metadata()).toMatchObject({ workspacePath: tmpdir(), isWorktree: true })
+    expect(dependencies.startAgent).not.toHaveBeenCalled()
     expect(dependencies.createThread).not.toHaveBeenCalled()
-    expect(dependencies.workflowBusy).toHaveBeenCalledWith("origin", root)
   })
 
   it("does not fall back to the current workspace if the reserved directory no longer exists", async () => {
@@ -833,14 +849,10 @@ describe("start managed mode with an existing session", () => {
     expect(dependencies.startAgent).not.toHaveBeenCalled()
   })
 
-  it("keeps the original workspace when the reserved workspace has background workflow work", async () => {
-    updateOrigin({ metadata: JSON.stringify({ ...metadata(), workspacePath: tmpdir() }) })
-    dependencies.workflowBusy.mockImplementation(
-      async (_threadId: string, workspace: string) => workspace === root
-    )
+  it("starts a scheduled session when its workspace is unchanged", async () => {
     const run = await start({ scheduledStartId: "reservation", workspacePath: root })
-    expect(run.status).toBe("failed")
-    expect(metadata().workspacePath).toBe(tmpdir())
-    expect(dependencies.startAgent).not.toHaveBeenCalled()
+    expect(run.status).toBe("running")
+    expect(run.workspacePath).toBe(root)
+    expect(dependencies.startAgent).toHaveBeenCalledTimes(1)
   })
 })

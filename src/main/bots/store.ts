@@ -1,3 +1,26 @@
+import { nextImDeliveryOrder, observeImDeliveryOrder } from "../services/im/delivery-order"
+import type { BotGroupMention } from "../../shared/bots/im-mentions"
+import type { BotWorkReference } from "../../shared/bots/work-reference"
+import type { BotBoardFeatureCutoverNotice } from "../../shared/bots/work"
+import {
+  MANUAL_TASK_CHECK_PREFIX,
+  parseBotWorkFollowup,
+  type BotTaskReminder,
+  type BotWorkFollowupInput,
+  type BotWorkFollowupResult
+} from "./task-wakeup"
+import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
+import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
+import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
+import { dispatchedWorkDelivery, mergeWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
+import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
+import { collaborationTurn, type CollaborationExecution } from "./collaboration-turn"
+import { DEFAULT_FEATURE_GOAL, GROUP_IMPORT_RECENT_WORK, isDesktopOrSpaceWork, supportsBotWorkReactions, canReactToBotWork, isLocalBotWork, botWorkInputBlockedReason, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
+import type {
+  BotBoardActor, BotBoardTimeline, BotBoardWorkItem, BotBoardWorkMeta, BotWorkBoardProjection, BotSpaceEntityType,
+  BotBoardWorkSummary, BotProjectConfig, BotWorkBlockedInfo, BotWorkBoardStatus,
+  BotWorkLastCheck, BotWorkReviewInfo, CreateBotDraftWorkInput
+} from "../../shared/bots/work"
 import {
   DEFAULT_ATTACHMENT_TOTAL_CHARS,
   MAX_ATTACHMENT_TOTAL_CHARS,
@@ -7,10 +30,8 @@ import {
   attachmentFileLimitError,
   attachmentSourceBudgetError
 } from "../../shared/file-attachment"
-import { admittedWorkDelivery } from "./work-result-settlement"
-import { isLocalBotWork, matchesBotWorkAudience, type BotWorkDispatchSource } from "../../shared/bots/work"
 import { BotWorkInvalidations } from "./work-invalidation"
-import { pageBotWorkInputs, type BotWorkInput, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
+import { pageBotWorkInputs, type BotWorkInput, WorkImageSelectionRequired, WORK_ASSIGNMENT_PREFIX, WORK_ASSIGNMENT_SOURCE } from "./work-input"
 import { parseSkillUseBlock } from "../agent/skill-lifecycle/marker"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { AgentRunTerminal } from "../agent/agent-run-service"
@@ -24,6 +45,7 @@ import { selectedMainBotSkill } from "../agent/bot-skill-dispatch"
 import { MAX_MODEL_REQUEST_IMAGE_BYTES } from "../../shared/chat-image-budget"
 import { botPreviewBudget, BOT_INPUT_FILE_ID_PATTERN, botInputImageCount, hasBotInputImages, parseBotInputFileIds, type BotInputFile } from "../../shared/bots/input-files"
 import type { FileAttachment } from "../../shared/file-attachment"
+import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import { buildAttachmentMessageParts } from "../../shared/attachment-message-parts"
 import { assertBotParts, assertFrozenBotRecipients, assertPreparedBotExcerpts, botDeliveryPlan, botSkillAttachmentLabel, canReadGroupOriginal, frozenBotInputs, groupAttachmentQuestion, textBotFileBlock } from "./attachment-delivery"
 import { botTaskParts, botV2InputIds, compileBotParts, compileTransferredBotPart } from "./input-images"
@@ -37,8 +59,16 @@ import {
   restrictBotOriginal
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
-import { BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
-import { BotFeatureStore } from "./feature-store"
+import { groupTurnFacts, isOwnerGroupAssignment, mentionScope, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
+import { groupTaskExternalDirectory } from "./paths"
+import { readStageReply } from "./stage-publication"
+import { getThreadCore } from "../db"
+import type { BotGroupStageSource, BotStageShareDetails, BotImFileScope } from "../../shared/bots/im-channel"
+import { verifiedWorkResultThread } from "./work-result-thread"
+import { botTraceParent } from "./trace-attribution"
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
+import { botChannelSql, BotTelemetryStore, type BotTelemetryContext } from "./telemetry-store"
+import { BotFeatureStore, isActiveFeatureConstraint } from "./feature-store"
 import { BotWorkConversationJournal, OMIT_DERIVED_WORK_TITLE } from "./conversation-link-store"
 import { localWorkConversationRef, readWorkConversationRecord } from "./conversation-link-validation"
 import { verifyWorkConversationThread, verifyWorkDeletionThread } from "./conversation-link-authority"
@@ -59,13 +89,26 @@ import type {
 import type { BotMockSource } from "../../shared/bots/mock-channel"
 import type { BotSkillSelection } from "../../shared/bots/skill-selection"
 import type { WorkflowRunReference } from "../agent/workflow/run-manager"
+import { BotThreadContexts, readBotThreadContext, type BotGroupCopiedWork } from "./thread-context"
 import { BotMockChannelStore } from "./mock-channel-store"
 import { assertBotMockText, parseBotChannelSource } from "./mock-channel-validation"
 import { attachmentDisplayBlock, cleanUserAttachmentContentForDisplay, type DisplayControls } from "../../shared/user-attachment-display"
 import { createHash, randomUUID } from "node:crypto"
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path"
 import type { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
-import type { UserInputRequest } from "../types"
+import type { UserInputRequest, UserInputResponse } from "../types"
+import { formatHookDateTime } from "../../shared/hook-time"
+import type { BotSpaceImChannel } from "../../shared/bots/work"
+import type { StoredBotImBinding } from "./im-gateway-store"
+import { botAttentionTarget, botChannelMode, botChannelPolicy, botWorkTargetAllowed } from "../../shared/bots/channel-policy"
+import type {
+  BotImBinding,
+  BotDmGroupTarget,
+  BotImNotificationKind,
+  BotImNotificationSettings
+} from "../../shared/bots/im-channel"
+import { WORK_IM_MILESTONES, workImMilestoneText, workImPushId, type WorkImMilestone, type WorkImPush } from "./work-im-sync"
+import { validWorkUserInputResponse, workUserInputFromRow, type WorkUserInput } from "./work-user-input"
 import type {
   BackgroundCommandStart,
   BackgroundCommandResult
@@ -73,11 +116,15 @@ import type {
 import {
   botIdentifier,
   parseCreateBot,
+  parseSchedule,
+  parseBotConnectorIds,
   parseBotSkillNames,
   parseBotRequestChecks,
   parseGroupMessage,
   parseGroup,
-  parseSendBotMessage
+  parseSendBotMessage,
+  parseBoardWakeupSave,
+  parseBoardWakeupDelete
 } from "../../shared/bots/validation"
 import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { redactAndTruncateSensitiveText } from "../log-redaction"
@@ -125,8 +172,9 @@ import {
   type GroupDiscussion
 } from "./group-discussion"
 import { createBotAppearance } from "../../shared/bots/appearance"
-import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, type BotStoppedTaskContext } from "./continuation"
+import { canDeferBotTask, canSteerBotTask, canDeliverBotFeedback, isImGroupReplyInput, type BotStoppedTaskContext } from "./continuation"
 import { namesWorkForDeletion, type BotDesktopOperationBinding, type BotDesktopOperationQuery, type BotDesktopOperationTarget } from "./desktop-operation"
+import type { WorkBrowserTab } from "./browser-page-release"
 import { botContinuationTaskId } from "../../shared/bots/task-continuation"
 import { botWorkResultLabel, type BotWorkResultOrigin } from "../../shared/bots/work-result"
 import type { BotWorkResultDecision, BotWorkResultReviewAlternative, BotWorkResultServiceAssessment } from "./work-result-review"
@@ -135,7 +183,8 @@ import {
   BOT_WORK_RESULT_REPAIR_LIMIT,
   BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT,
   BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT,
-  BOT_WORK_RESULT_INTERRUPTED_ATTACHMENT_LIMIT,
+  canAddressWorkResult,
+  requestedWorkFiles,
   BOT_WORK_RESULT_SERVICE_LIMIT,
   BOT_WORK_RESULT_COMMAND_EVIDENCE_BASE,
   BOT_WORK_RESULT_COMMAND_EVIDENCE_EXTRA,
@@ -147,7 +196,9 @@ import {
   type BotWorkResultCommandReference,
   type BotWorkResultExecutionEvidence,
   type BotWorkResultPublication,
+  type BotWorkAcceptance,
   type BotWorkResultPublicationChoice,
+  type BotWorkResultSource,
   describeUnavailableWorkService,
   type BotWorkResultReviewCommit,
   type BotWorkResultReviewRecord,
@@ -156,6 +207,8 @@ import {
 } from "./work-result-settlement"
 import {
   BOT_MESSAGE_REPLY_END,
+  type BotImMessageReply,
+  formatBotMessageReply,
   botAttachmentReceiptStatus,
   isBotMessageReply,
   parseBotMessageReply,
@@ -166,11 +219,15 @@ import {
   parseBotOutputFiles,
   parseBotFileDelivery,
   mergeBotDeliveryFiles,
+  sameBotDeliveredFile,
   type BotDeliveredFile
 } from "../../shared/bots/file-delivery"
 import {
   BotError,
   botTaskGroupId,
+  botGroupMemberThread,
+  botGroupTaskThread,
+  isBotGroupMemberThread,
   botTaskWorkFamily,
   botTaskStateLabel,
   usesBotAttachmentLayout,
@@ -179,6 +236,7 @@ import {
   type BotRequestCheck,
   type BotRequestReceipt,
   type BotDefinition,
+  type BotWorkspaceCatalog,
   type BotTask,
   type BotExchange,
   type BotExchangePage,
@@ -191,6 +249,7 @@ import {
   type BotTaskOrigin,
   type BotSchedule,
   type BotScheduleInput,
+  type BotTaskWakeup,
   type BotScheduleEditInput,
   type BotDesktopWorkScheduleBinding,
   type BotGroup,
@@ -216,15 +275,47 @@ function queuedTaskOrder(prefix = ""): string {
 // Keep the original goal fence in the existing column's low bit (including old 0/1 rows).
 const OMIT_ORIGINAL_WORK_GOAL = 1
 const WORK_TITLE_EXPLICITLY_RENAMED = 2
+const LAST_WORK_EXECUTION = `FROM bot_tasks t INDEXED BY bot_tasks_work_outcome
+  WHERE t.work_id=w.id AND t.injected_into IS NULL ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
+const VISIBLE_BOARD_WORK = `w.detached=0 AND NOT EXISTS (
+  SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id
+)`
+// Paused plans still reserve a slot. A fired one-shot is history unless its
+// occurrence is still queued, running or waiting for a reply (checked below).
+const RESERVED_SCHEDULE = `(json_extract(payload,'$.frequency') IS NOT 'once'
+  OR json_extract(payload,'$.enabled') IS NOT 0 OR json_extract(payload,'$.lastTriggeredAt') IS NULL)`
+const BUSY_CHECK_RETRY_MS = 60_000
+export type PendingWorkUpdate = {
+  boardOutcome?: import("../../shared/bots/work").BotWorkOutcomeReport
+  boardComment?: true
+  updateNote?: { key: string; body: string }
+}
+const BOARD_UNREAD = "EXISTS (SELECT 1 FROM bot_work_events e WHERE e.work_id=w.id AND e.unread=1)"
+const BOARD_ATTENTION = `(w.board_status IN ('in_review','blocked') OR ${BOARD_UNREAD} OR
+  (w.board_status IN ('todo','in_progress') AND w.id IN (SELECT value FROM json_each(?))))`
+const BOARD_TASK_ORIGIN = `COALESCE(w.task_origin_kind,CASE WHEN NULLIF(w.feature_slug,'') IS NOT NULL THEN 'feature'
+  WHEN w.completion_policy='review_required' THEN 'manual' ELSE 'chat' END)`
 
 // Host-recorded terminal facts, not model instructions. These turns did not
 // replace the work's result. Missing markers keep legacy history conservative.
-function omittedWorkResult(alias: string): string {
+function silentWorkTurn(alias: string): string {
   return `((${alias}.state='cancelled' AND json_extract(${alias}.origin_json,'$.workInputWithdrawn') IS 1)
     OR (${alias}.state='completed' AND (json_extract(${alias}.origin_json,'$.kind')='schedule'
       OR (json_extract(${alias}.origin_json,'$.kind')='notification'
         AND json_extract(${alias}.origin_json,'$.notificationKind')='command'))
       AND json_extract(${alias}.origin_json,'$.workResultSilent') IS 1))`
+}
+
+// A post-completion chat has its own execution history but cannot replace
+// the accepted delivery. Keep live turns visible for stop and progress controls.
+function omittedWorkResult(alias: string): string {
+  return `((${alias}.bound_board_status IS 'done' AND ${alias}.state NOT IN ('queued','running','waiting_user'))
+    OR ${silentWorkTurn(alias)})`
+}
+
+function assertWorkCanReceiveCallback(source: BotTask): void {
+  if (source.workId && source.boundBoardStatus === "done")
+    throw new BotError("CONFLICT", "如需后台回传或其他 Bot 协作，请先选择「继续处理」。")
 }
 
 function unconfirmedAttachmentResult(origin: BotTaskOrigin): string | undefined {
@@ -262,6 +353,26 @@ const WORK_COMMAND_CALLBACK_IDENTITY = `callback.request_id='notification:'||c.t
   AND json_extract(callback.origin_json,'$.key')=c.id
   AND json_extract(callback.origin_json,'$.rootWorkId')=callback.work_id`
 const LEGACY_WORK_INPUT_ORIGIN = `COALESCE(json_extract(origin_json,'$.kind'),'user') IN ('user','work','mock')`
+// A child can start before its caller moves into a private execution. Scope
+// history by that exact caller without changing the child's execution grants.
+const EXCHANGE_RETURN_WORK = `COALESCE(json_extract(e.origin_json,'$.returnWorkId'),
+  (SELECT p.work_id FROM bot_exchange_records p
+    WHERE p.id=json_extract(e.origin_json,'$.upstreamTaskId')
+      AND p.bot_id=json_extract(e.origin_json,'$.fromBotId')
+      AND p.audience_key='desktop' AND e.audience_key='desktop'
+      AND json_extract(p.origin_json,'$.groupId') IS NULL AND json_extract(e.origin_json,'$.groupId') IS NULL
+      AND json_extract(p.origin_json,'$.collaborationExecution.parentThreadId') IS NOT NULL
+      AND json_extract(p.origin_json,'$.rootTaskId')=json_extract(e.origin_json,'$.rootTaskId')), '')`
+// A delegated turn runs in the recipient's thread. Scope the sender's history by its
+// caller instead. Legacy rows keep either the exact caller or the returned reply.
+const EXCHANGE_PROJECT_THREAD = `COALESCE(json_extract(e.origin_json,'$.returnProjectThreadId'),
+  (SELECT CASE WHEN p.thread_id GLOB 'bot-space-*' THEN p.thread_id ELSE '' END
+     FROM bot_exchange_records p
+    WHERE p.id=COALESCE(json_extract(e.origin_json,'$.upstreamTaskId'),json_extract(e.origin_json,'$.rootTaskId'))
+      AND p.bot_id=json_extract(e.origin_json,'$.fromBotId') AND p.audience_key='desktop'),
+  (SELECT r.thread_id FROM bot_exchange_records r
+    WHERE r.request_id='reply-'||e.id AND r.bot_id=json_extract(e.origin_json,'$.fromBotId')
+      AND r.thread_id GLOB 'bot-space-*' AND r.audience_key='desktop'), '')`
 /** Keep the correlated lookup on each table's own request or root index. */
 function workCallbackExists(where: string): string {
   return `(EXISTS(SELECT 1 FROM bot_tasks callback WHERE ${where}) OR
@@ -271,6 +382,12 @@ function workCallbackExists(where: string): string {
 const PENDING_WORK_COMMAND = "(c.state='accepted' OR (c.pending_notification IS NOT NULL AND c.suppressed=0))"
 const ACTIVE_WORKFLOW_FOR_WORK = "r.retired_at IS NULL AND (p.work_id=? OR json_extract(p.origin_json,'$.rootWorkId')=?)"
 const SEPARATE_WORK_COMMAND_RESULT = `c.notify_on_complete IS NOT 0 AND c.continuation_result_json IS NULL`
+// A stop takes effect when accepted, even while its runtime sources are still recovering.
+// A collaborator can share a thread with unrelated work, so use the task's work family.
+const WORK_CONTROL_STOPPING = `EXISTS (SELECT 1 FROM bot_work_items stopped INDEXED BY bot_work_control_settling
+  WHERE stopped.id=COALESCE(t.work_id,json_extract(t.origin_json,'$.rootWorkId'))
+    AND json_extract(stopped.control_json,'$.settling')=1 AND stopped.detached=0
+    AND json_type(stopped.control_json,'$.stopTaskIds')='array')`
 // Only a priority hint. The commit still verifies the scoped, inspected
 // receipt and the service start time before recording readiness.
 function potentialServiceCheck(alias: "c" | "retained"): string {
@@ -328,9 +445,23 @@ type CommandObservationSource = Pick<BotTask, "id" | "botId" | "threadId" | "wor
 type ScheduledWorkResultCandidate = ScheduledWorkResult & {
   kind: "review" | "execution" | "pending"
 }
+const COMBINE_WAIT_MS = 30_000
+type PendingWorkReport = { workId: string; requestTaskId: string }
 type StoredWorkResultReview = BotWorkResultReviewRecord & {
+  /** Last accepted input and the run it joined. No sender identity or delivery grant is copied. */
+  replyInput?: { taskId: string; executionId: string }
+  combineReadyAt?: number
+  deferredFailureId?: string
+  reportStage?: { kind: "partial"; pending: PendingWorkReport[] } | { kind: "remaining" }
+    | { kind: "failure"; waitForAll: boolean; pending: PendingWorkReport[] }
   previousSettled?: ScheduledWorkResult
+  /** The individual run has settled, but its shared reply still owns delivery. */
+  combinedLeadId?: string
+  /** A timeline reference only. The lead retains the single publication and its sharing authority. */
+  combinedPublicationId?: string
   resultDecisionSuperseded?: boolean
+  boardComment?: { executionId: string; key: string; body: string }
+  boardOutcome?: { executionId: string; summary?: string; status: "ready_for_review" | "waiting_external" | "blocked"; actionHint?: string }
 }
 
 function mergeObservedCommandOutcomes(...outcomes: unknown[]): ObservedCommandOutcome | undefined {
@@ -411,7 +542,7 @@ export interface BotWorkflowReference extends WorkflowRunReference {
   suppressed: boolean
 }
 
-export type BotWorkScheduleCreation = BotDesktopWorkScheduleBinding | {
+export type BotWorkScheduleCreation = (BotDesktopWorkScheduleBinding & { workspace?: BotWorkWorkspace }) | {
   workId?: string
   source: BotConversationToolSource
   explicitSkill?: BotSkillSelection
@@ -480,16 +611,64 @@ function checkDesktopFileLimits(files: readonly BotInputFile[], excerpts?: BotAt
   }
 }
 
+/** Omitted fields preserve existing grants on edit. New Bots start with no grants. */
+function connectorAccess(
+  input: Pick<CreateBotInput, "allowedConnectorIds" | "groupConnectorIds">,
+  current?: BotDefinition
+) {
+  const {
+    allowedConnectorIds: selected = current?.allowedConnectorIds,
+    groupConnectorIds = current?.groupConnectorIds ?? []
+  } = input
+  const allowedConnectorIds = selected === null ? null : parseBotConnectorIds(selected ?? [])
+  const granted = allowedConnectorIds && new Set(allowedConnectorIds)
+  const groupIds = parseBotConnectorIds(groupConnectorIds)
+  return {
+    allowedConnectorIds,
+    groupConnectorIds: granted ? groupIds.filter(id => granted.has(id)) : groupIds
+  }
+}
+
+function onlyRevokesConnectors(bot: BotDefinition, next: ReturnType<typeof connectorAccess>): boolean {
+  const previous = bot.allowedConnectorIds ?? null
+  const groups = bot.groupConnectorIds ?? []
+  const subset = (ids: string[] | null, original: string[] | null) => {
+    if (original === null) return true
+    const granted = new Set(original)
+    return ids !== null && ids.every(id => granted.has(id))
+  }
+  return subset(next.allowedConnectorIds, previous) && subset(next.groupConnectorIds, groups) &&
+    ((next.allowedConnectorIds?.length ?? Infinity) < (previous?.length ?? Infinity) ||
+      next.groupConnectorIds.length < groups.length)
+}
+
+/** Keep the running-task edit guard and the SQL update on the exact same profile fields. */
+function botProfileColumns(input: UpdateBotInput | BotDefinition, bot: BotDefinition) {
+  return [
+    input.name,
+    input.instructions,
+    input.modelRef,
+    input.color,
+    input.shape ?? bot.shape ?? "drop",
+    input.label ?? bot.label ?? "",
+    input.memoryMode ?? bot.memoryMode ?? "enabled",
+    JSON.stringify(input.allowedSkillNames === undefined
+      ? bot.allowedSkillNames ?? null
+      : parseBotSkillNames(input.allowedSkillNames)),
+    input.archived
+  ]
+}
+
 export class BotStore {
   /** The desktop host supplies the same model catalog policy used at dispatch. */
   attachmentEndpoint?: (bot: BotDefinition, work: BotWorkItem | null, hasImages: boolean) => AttachmentEndpoint
-  attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number) => number
-  private checkAttachmentText(bot: BotDefinition, endpoint: AttachmentEndpoint, images: number,
+  attachmentTextBudget?: (endpoint: AttachmentEndpoint, images: number, userTextChars: number, workId: string | undefined) => number
+  private checkAttachmentText(bot: BotDefinition, work: BotWorkItem | null, endpoint: AttachmentEndpoint, images: number,
     files: BotInputFile[], questionChars: number, excerpts?: BotAttachmentPreflight["excerpts"]) {
     const chars = files.reduce((sum, file) => sum + (file.attachment?.content.length ?? 0), 0)
       + (excerpts ?? []).reduce((sum, file) => sum + file.content.length, 0)
     if (chars > 0) {
-      const budget = this.attachmentTextBudget?.(endpoint, images, questionChars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      const budget = this.attachmentTextBudget?.(endpoint, images, questionChars, work?.id) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
       if (chars > Math.min(budget, MAX_ATTACHMENT_TOTAL_CHARS))
         throw new BotError("CONFLICT", `附件正文超过 ${bot.name} 当前模型可用额度，请调整模型或重新选择附件。`)
     }
@@ -512,13 +691,14 @@ export class BotStore {
       // Legacy runtime admission still owns unavailable-model and visual errors.
       endpoint = { modelId: "", capability: "catalog-unavailable" }
     }
-    this.checkAttachmentText(bot, endpoint, images, files, question.length)
+    this.checkAttachmentText(bot, work, endpoint, images, files, question.length)
   }
 
   private planBotAttachments(bot: BotDefinition, work: BotWorkItem | null, files: BotInputFile[],
     userText: string, allowTextOnly?: boolean, excerpts?: BotAttachmentPreflight["excerpts"], displayOnly = false,
-    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText">) {
-    if (excerpts?.length && (!work || work.source || work.audienceKey !== "desktop"))
+    submission?: Pick<import("../../shared/bots/contracts").BotAttachmentSubmission, "parts" | "userText">,
+    frozenDraftChars = MAX_ATTACHMENT_TOTAL_CHARS) {
+    if (excerpts?.length && (!work || !isDesktopOrSpaceWork(work)))
       throw new BotError("CONFLICT", "附件摘要不属于目标工作")
     if (bot.archived || bot.deleting || !this.attachmentEndpoint)
       throw new BotError("CONFLICT", "Bot 或模型不可用，请重新选择")
@@ -531,16 +711,18 @@ export class BotStore {
       // Private mentions are removed for the authored-question check only. Reserve
       // the same space as preflight for the complete text that will go on the wire.
       const chars = submission?.userText.length ?? userText.length
-      const budget = this.attachmentTextBudget?.(endpoint, images, chars) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
-      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts, budget, submission?.parts)
+      const budget = this.attachmentTextBudget?.(endpoint, images, chars, work?.id) ?? DEFAULT_ATTACHMENT_TOTAL_CHARS
+      return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts,
+        Math.min(budget, frozenDraftChars), submission?.parts)
     }
-    this.checkAttachmentText(bot, endpoint, images, files, userText.length, excerpts)
+    this.checkAttachmentText(bot, work, endpoint, images, files, userText.length, excerpts)
     return botDeliveryPlan(bot.id, files, userText, endpoint, allowTextOnly, excerpts)
   }
 
   readonly features: BotFeatureStore
   readonly telemetry: BotTelemetryStore
   readonly conversations: BotWorkConversationJournal
+  readonly contexts: BotThreadContexts
   readonly mock: BotMockChannelStore
   readonly im: BotMockChannelStore
   readonly imGateway: BotImGatewayStore
@@ -576,6 +758,10 @@ export class BotStore {
       db.run(`
       CREATE TABLE IF NOT EXISTS bot_meta (id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
       INSERT OR IGNORE INTO bot_meta VALUES (1, 0);
+      CREATE TABLE IF NOT EXISTS bot_im_notifications (
+        kind TEXT NOT NULL, channel TEXT NOT NULL, enabled INTEGER NOT NULL,
+        PRIMARY KEY (kind, channel)
+      );
       CREATE TABLE IF NOT EXISTS bot_activity (
         kind TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL,
         attention_version INTEGER NOT NULL, seen_version INTEGER NOT NULL,
@@ -592,6 +778,49 @@ export class BotStore {
         id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE,
         message TEXT NOT NULL, state TEXT NOT NULL, error TEXT,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS space_im_channels (
+        space_id TEXT NOT NULL, bot_id TEXT NOT NULL, channel_type TEXT NOT NULL CHECK(channel_type IN ('group','dm')),
+        binding_id TEXT, conversation_key TEXT, sync_enabled INTEGER NOT NULL DEFAULT 1, label TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        PRIMARY KEY(space_id,bot_id,channel_type)
+      );
+      CREATE INDEX IF NOT EXISTS idx_space_im_channels_conv ON space_im_channels(conversation_key)
+        WHERE conversation_key IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_space_im_channels_binding ON space_im_channels(binding_id)
+        WHERE binding_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_space_im_channels_group_binding ON space_im_channels(binding_id)
+        WHERE channel_type='group' AND binding_id IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS bot_work_im_pushes (
+        id TEXT PRIMARY KEY, work_id TEXT NOT NULL, space_id TEXT NOT NULL, bot_id TEXT NOT NULL,
+        channel_type TEXT NOT NULL CHECK(channel_type IN ('group','dm')), binding_id TEXT NOT NULL,
+        milestone TEXT NOT NULL CHECK(milestone IN ('blocked','in_review','done','cancelled')),
+        board_epoch INTEGER NOT NULL, dedupe_key TEXT NOT NULL UNIQUE,
+        status TEXT NOT NULL CHECK(status IN ('pending','sent','revoked','failed')),
+        payload_text TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_work_im_pushes_work ON bot_work_im_pushes(work_id,channel_type,binding_id,status);
+      CREATE TABLE IF NOT EXISTS bot_work_user_inputs (
+        request_id TEXT PRIMARY KEY, work_id TEXT NOT NULL, task_id TEXT NOT NULL,
+        expected_board_epoch INTEGER NOT NULL, binding_id TEXT, payload_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('pending','answered_pending_resume','resumed','revoked')),
+        response_json TEXT, im_progress_json TEXT, created_at INTEGER NOT NULL, resolved_at INTEGER,
+        im_delivery TEXT CHECK(im_delivery IN ('pending','sent','failed'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_bot_work_user_inputs_work_state ON bot_work_user_inputs(work_id,state);
+      -- A question can be answered or revoked before its card acknowledgement.
+      -- Retire only its unsent fallbacks in the same transaction, including other subscribed channels.
+      CREATE TRIGGER IF NOT EXISTS bot_work_question_closed AFTER UPDATE OF state ON bot_work_user_inputs
+      WHEN OLD.state='pending' AND NEW.state!='pending' BEGIN
+        UPDATE bot_work_im_pushes SET status='revoked',updated_at=NEW.resolved_at
+          WHERE work_id=NEW.work_id AND status='pending' AND milestone='blocked'
+            AND board_epoch=NEW.expected_board_epoch
+            AND dedupe_key=(work_id||':'||channel_type||':'||binding_id||':blocked:'||board_epoch||':'||NEW.request_id);
+        UPDATE bot_work_user_inputs SET im_delivery=NULL
+          WHERE request_id=NEW.request_id AND im_delivery='pending';
+      END;
+      CREATE TABLE IF NOT EXISTS bot_work_user_input_im_refs (
+        key TEXT PRIMARY KEY, request_id TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS bot_reply_outbox (task_id TEXT PRIMARY KEY, target_bot_id TEXT NOT NULL, message TEXT NOT NULL, origin_json TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS bot_task_receipts (
@@ -644,9 +873,11 @@ export class BotStore {
         PRIMARY KEY(thread_id,run_id,started_at)
       );
       CREATE INDEX IF NOT EXISTS bot_workflow_refs_source ON bot_workflow_refs(source_task_id);
-      CREATE UNIQUE INDEX IF NOT EXISTS bot_tasks_single_run ON bot_tasks(bot_id)
-        WHERE state IN ('running', 'waiting_user');
     `)
+      if (!this.rows("PRAGMA table_info(bot_work_im_pushes)").some(column => column.name === "queue_seq"))
+        db.run("ALTER TABLE bot_work_im_pushes ADD COLUMN queue_seq INTEGER")
+      db.run("CREATE INDEX IF NOT EXISTS idx_bot_work_im_pending ON bot_work_im_pushes(binding_id,queue_seq) WHERE status='pending'")
+      observeImDeliveryOrder(Number(this.rows("SELECT COALESCE(MAX(queue_seq),0) AS stamp FROM bot_work_im_pushes WHERE status='pending'")[0].stamp))
       const reactionColumns = this.rows("PRAGMA table_info(bot_message_reactions)")
       const reactionActor = reactionColumns.find((column) => column.name === "actor")
       const reactionPrimaryKey = reactionColumns
@@ -679,18 +910,22 @@ export class BotStore {
         db.run("ALTER TABLE bot_tasks ADD COLUMN notification_terminal_json TEXT")
       if (!columns.some((column) => column.name === "continuation_checkpoint_id"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_checkpoint_id TEXT")
+      if (!columns.some(column => column.name === "work_restart_checkpoint"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN work_restart_checkpoint TEXT")
+      // NULL is the existing protocol. Pin the version per execution, never per
+      // conversation: a new request on an old thread uses the new tool.
+      if (!columns.some(column => column.name === "work_update_version"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN work_update_version INTEGER")
+      if (!columns.some(column => column.name === "im_reply_mentions_json"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN im_reply_mentions_json TEXT")
+      if (!columns.some(column => column.name === "pending_work_update_json"))
+        db.run("ALTER TABLE bot_tasks ADD COLUMN pending_work_update_json TEXT")
       if (!columns.some((column) => column.name === "continuation_files_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN continuation_files_json TEXT")
       if (!columns.some((column) => column.name === "delivered_files_json"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN delivered_files_json TEXT")
-      if (!columns.some((column) => column.name === "injected_into")) {
+      if (!columns.some((column) => column.name === "injected_into"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN injected_into TEXT")
-        // One physical graph per Bot. Additional inbox messages consumed by that
-        // graph carry its durable owner instead of claiming a second run slot.
-        db.run("DROP INDEX bot_tasks_single_run")
-        db.run(`CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(bot_id)
-          WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
-      }
       db.run("CREATE INDEX IF NOT EXISTS bot_tasks_injected ON bot_tasks(injected_into,created_at)")
       if (
         !this.rows("PRAGMA table_info(bot_group_messages)").some(
@@ -727,6 +962,8 @@ export class BotStore {
         db.run("ALTER TABLE bots ADD COLUMN shape TEXT NOT NULL DEFAULT 'drop'")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "deleting"))
         db.run("ALTER TABLE bots ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0")
+      if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "template_source_json"))
+        db.run("ALTER TABLE bots ADD COLUMN template_source_json TEXT /* 本机模板安装来源、版本及专属资源 */")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "label"))
         db.run("ALTER TABLE bots ADD COLUMN label TEXT NOT NULL DEFAULT ''")
       if (
@@ -735,6 +972,8 @@ export class BotStore {
         )
       )
         db.run("ALTER TABLE bots ADD COLUMN allowed_skill_names_json TEXT")
+      if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "connector_access_json"))
+        db.run("ALTER TABLE bots ADD COLUMN connector_access_json TEXT")
       if (!this.rows("PRAGMA table_info(bots)").some((column) => column.name === "memory_mode"))
         db.run("ALTER TABLE bots ADD COLUMN memory_mode TEXT NOT NULL DEFAULT 'enabled'")
       else
@@ -795,31 +1034,47 @@ export class BotStore {
         WHERE json_extract(origin_json,'$.feedbackMessageId') IS NOT NULL`)
       if (!columns.some((column) => column.name === "work_id"))
         db.run("ALTER TABLE bot_tasks ADD COLUMN work_id TEXT")
-      if (
-        !this.rows("PRAGMA table_info(bot_task_receipts)").some(
-          (column) => column.name === "work_id"
-        )
-      )
+      const receiptColumns = this.rows("PRAGMA table_info(bot_task_receipts)")
+      if (!receiptColumns.some(column => column.name === "work_id"))
         db.run("ALTER TABLE bot_task_receipts ADD COLUMN work_id TEXT")
+      // Text-only requests need no archive row. Retain their thread identity without retaining their body.
+      if (!receiptColumns.some(column => column.name === "thread_id"))
+        db.run("ALTER TABLE bot_task_receipts ADD COLUMN thread_id TEXT")
+      db.run(`CREATE TABLE IF NOT EXISTS bot_work_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, work_id TEXT NOT NULL, event_key TEXT NOT NULL,
+        kind TEXT NOT NULL, actor TEXT NOT NULL, actor_id TEXT, source_task_id TEXT,
+        body TEXT NOT NULL, from_status TEXT, to_status TEXT, created_at INTEGER NOT NULL,
+        unread INTEGER NOT NULL DEFAULT 0, UNIQUE(work_id,event_key)
+      );
+      CREATE INDEX IF NOT EXISTS bot_work_timeline ON bot_work_events(work_id,id);
+      CREATE INDEX IF NOT EXISTS bot_work_comments ON bot_work_events(work_id,actor,id) WHERE kind='comment';
+      CREATE INDEX IF NOT EXISTS bot_work_unread ON bot_work_events(work_id,id) WHERE unread=1`)
       db.run(`CREATE TABLE IF NOT EXISTS bot_work_items (
         ordinal INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, bot_id TEXT NOT NULL,
         thread_id TEXT UNIQUE NOT NULL, parent_thread_id TEXT NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL,
         audience_key TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'active', version INTEGER NOT NULL DEFAULT 1,
-        initialized INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        initialized INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        last_run_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS bot_work_owner ON bot_work_items(bot_id,audience_key,ordinal);
+      CREATE TABLE IF NOT EXISTS bot_work_browser_tabs (
+        work_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, tabs_json TEXT NOT NULL
+      );
+      CREATE TRIGGER IF NOT EXISTS bot_work_browser_tabs_delete AFTER DELETE ON bot_work_items
+        BEGIN DELETE FROM bot_work_browser_tabs WHERE work_id=OLD.id; END;
       CREATE TABLE IF NOT EXISTS bot_work_commands (
         command_id TEXT PRIMARY KEY, source_task_id TEXT, tool_call_id TEXT, request_key TEXT,
         fingerprint TEXT NOT NULL, receipt TEXT NOT NULL
       );
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_key ON bot_work_commands(source_task_id,request_key) WHERE source_task_id IS NOT NULL;
       CREATE UNIQUE INDEX IF NOT EXISTS bot_work_source_call ON bot_work_commands(source_task_id,tool_call_id) WHERE source_task_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bot_work_im_publication ON bot_work_commands(fingerprint)
+        WHERE command_id GLOB 'im-accept:*';
       CREATE INDEX IF NOT EXISTS bot_tasks_thread_state ON bot_tasks(thread_id,state);
-      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);
-      DROP INDEX IF EXISTS bot_tasks_single_run;
-      CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
+      CREATE INDEX IF NOT EXISTS bot_tasks_work_history ON bot_tasks(work_id,created_at,id);`)
+      this.ensureSchemaDefinition("INDEX", "bot_tasks_single_run", `CREATE UNIQUE INDEX bot_tasks_single_run ON bot_tasks(thread_id,
         CASE WHEN json_extract(origin_json,'$.kind')='work_result' AND json_extract(origin_json,'$.review.phase')='publish'
-          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL;`)
+          THEN 1 ELSE 0 END) WHERE state IN ('running','waiting_user') AND injected_into IS NULL`)
       if (!this.rows("PRAGMA table_info(bot_work_commands)").some(column => column.name === "operation_json"))
         db.run("ALTER TABLE bot_work_commands ADD COLUMN operation_json TEXT")
       if (
@@ -834,8 +1089,28 @@ export class BotStore {
       )
       db.run("CREATE INDEX IF NOT EXISTS bot_tasks_updated ON bot_tasks(updated_at,id)")
       upgradeWorkConversationSchema(db)
+      if (!this.rows("PRAGMA table_info(bot_work_items)").some(column => column.name === "last_run_at")) {
+        db.run("ALTER TABLE bot_work_items ADD COLUMN last_run_at INTEGER")
+        // Older rows have no dispatch timestamp. Use recent execution evidence;
+        // a queued cancellation or preflight failure alone doesn't establish a run.
+        db.run(`UPDATE bot_work_items AS w SET last_run_at=recent.at FROM (
+          SELECT bot_id,thread_id,work_id,MAX(updated_at) AS at FROM bot_tasks
+          WHERE updated_at>=? AND work_id IS NOT NULL AND injected_into IS NULL
+            AND state IN ('running','waiting_user','completed','interrupted','outcome_unknown')
+            AND COALESCE(json_extract(origin_json,'$.kind'),'user') IN ('work','user','schedule')
+            AND json_extract(origin_json,'$.observation') IS NULL AND json_extract(origin_json,'$.fixedReminder') IS NULL
+          GROUP BY bot_id,thread_id,work_id) recent
+          WHERE w.id=recent.work_id AND w.bot_id=recent.bot_id AND w.thread_id=recent.thread_id`,
+          [this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY])
+      }
+      db.run(`CREATE INDEX IF NOT EXISTS bot_work_private_runs ON bot_work_items(bot_id,parent_thread_id,last_run_at DESC,ordinal DESC)
+        WHERE detached=0 AND audience_key='desktop' AND last_run_at IS NOT NULL`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_admission ON bot_tasks(${queuedTaskOrder()}) WHERE state='queued'`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_work_directory ON bot_work_items(bot_id,ordinal) WHERE detached=0;
+        CREATE INDEX IF NOT EXISTS bot_work_recent ON bot_work_items(bot_id,audience_key,updated_at DESC,ordinal DESC) WHERE detached=0;
+        CREATE INDEX IF NOT EXISTS bot_work_named ON bot_work_items(bot_id,audience_key,title COLLATE NOCASE,updated_at DESC,ordinal DESC) WHERE detached=0;
+        CREATE INDEX IF NOT EXISTS bot_tasks_im_work_mentions ON bot_tasks(json_extract(im_reply_mentions_json,'$.bindingId'))
+          WHERE work_id IS NOT NULL AND im_reply_mentions_json IS NOT NULL;
         CREATE INDEX IF NOT EXISTS bot_tasks_work_active ON bot_tasks(work_id,state) WHERE state IN ('queued','running','waiting_user');
         CREATE INDEX IF NOT EXISTS bot_tasks_work_order ON bot_tasks(work_id,created_at) WHERE work_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS bot_tasks_work_outcome ON bot_tasks(work_id,created_at) WHERE work_id IS NOT NULL AND injected_into IS NULL;
@@ -847,6 +1122,8 @@ export class BotStore {
         WHERE detached=0 AND audience_key='desktop'
           AND json_extract(conversation_json,'$.origin')='existing'
           AND json_extract(conversation_json,'$.state')='bound'`)
+      if (!this.rows("PRAGMA table_info(bot_work_user_inputs)").some(c => c.name === "im_progress_json"))
+        db.run("ALTER TABLE bot_work_user_inputs ADD COLUMN im_progress_json TEXT")
       if (!this.rows("PRAGMA table_info(bot_work_items)").some((c) => c.name === "workspace_json"))
         db.run("ALTER TABLE bot_work_items ADD COLUMN workspace_json TEXT")
       if (!this.rows("PRAGMA table_info(bot_work_items)").some((c) => c.name === "omit_result_title"))
@@ -912,6 +1189,8 @@ export class BotStore {
       CREATE INDEX IF NOT EXISTS bot_work_history_thread ON bot_work_items(thread_id);
       CREATE INDEX IF NOT EXISTS bot_exchange_input_history_thread ON bot_exchange_archive(thread_id)
         WHERE input_projection IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS bot_exchange_chat_inputs ON bot_exchange_archive(thread_id,bot_id,created_at)
+        WHERE work_id IS NULL AND json_array_length(origin_json,'$.inputFileIds')>0;
       CREATE INDEX IF NOT EXISTS bot_exchange_approved_work_inputs
         ON bot_exchange_archive(thread_id,work_id,bot_id,created_at)
         WHERE audience_key='desktop' AND state='completed'
@@ -931,11 +1210,10 @@ export class BotStore {
             WHEN started=1 THEN 'unknown' ELSE 'failed' END
           WHERE task_id=NEW.id AND status NOT IN ('succeeded','failed','unknown');
         END;`)
-      db.run(`DROP VIEW IF EXISTS bot_exchange_records;
-        CREATE VIEW bot_exchange_records AS
+      this.ensureSchemaDefinition("VIEW", "bot_exchange_records", `CREATE VIEW bot_exchange_records AS
         SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,COALESCE(json_extract(mock_source_json,'$.audienceKey'),'desktop') AS audience_key FROM bot_tasks
         UNION ALL
-        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive;`)
+        SELECT id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,audience_key FROM bot_exchange_archive`)
       db.run(`CREATE INDEX IF NOT EXISTS bot_tasks_exchange_pair ON bot_tasks(
         min(bot_id,json_extract(origin_json,'$.fromBotId')),
         max(bot_id,json_extract(origin_json,'$.fromBotId')),
@@ -985,10 +1263,18 @@ export class BotStore {
       this.now,
       "im"
     )
+    this.contexts = this.transaction(
+      () =>
+        new BotThreadContexts(
+          db,
+          (sql, args) => this.rows(sql, args),
+          (body) => this.transaction(body),
+          (botId, bindingId, work) => this.installCopiedGroupWork(botId, bindingId, work)
+        )
+    )
     this.features = new BotFeatureStore(
       db,
       (sql, args) => this.rows(sql, args),
-      (body) => this.transaction(body),
       () => this.changed(),
       this.now
     )
@@ -996,6 +1282,27 @@ export class BotStore {
     this.restoreImConversationActivities()
     this.telemetry = new BotTelemetryStore(db, telemetryContext)
     this.workInvalidations = new BotWorkInvalidations(db, sql => this.rows(sql))
+    this.transaction(() => {
+      this.upgradeWorkBoard()
+      this.telemetry.observeEntityBindings()
+      // Previous versions wrote the dedicated-group default on every group,
+      // even projects whose effective settings came from the board.
+      this.workCommand("migration:project-group-sync", "v1", () => {
+        this.db.run(`UPDATE bot_im_bindings SET publication_mode=NULL WHERE publication_mode='key_updates'
+          AND id IN (SELECT binding_id FROM space_im_channels WHERE channel_type='group')`)
+        return true
+      })
+      this.workCommand("migration:binding-sync-policy", "v1", () => this.migrateChannelModes())
+      this.workCommand("migration:repaired-work-board", "v1", () => this.restorePublishedRepairs())
+      this.workCommand("migration:m3-feature-board-cutover", "m3", () => {
+        const cleanedCount = Number(this.rows("SELECT count(*) AS total FROM bot_feature_follows")[0].total)
+        this.db.run(`DELETE FROM bot_feature_ops WHERE substr(follow_id,1,5)<>'work:';
+          DELETE FROM bot_feature_sessions WHERE substr(follow_id,1,5)<>'work:';
+          DELETE FROM bot_feature_follows`)
+        return { cleanedCount, dismissed: false }
+      })
+    })
+    db.enableStatementReuse()
   }
 
   imConversationHistory(botId: string, id: string, before?: string) {
@@ -1008,19 +1315,69 @@ export class BotStore {
     const tasks = this.rows(
       `SELECT * FROM bot_tasks WHERE state IN ('queued','running','waiting_user')
       AND work_id IS NULL AND json_extract(origin_json,'$.rootWorkId') IS NULL
-      AND json_extract(mock_source_json,'$.transport')='im'
-      AND json_extract(mock_source_json,'$.bindingId')=?`,
-      [id]
+      AND ((json_extract(mock_source_json,'$.transport')='im' AND json_extract(mock_source_json,'$.bindingId')=?)
+        OR (bot_id=? AND json_extract(origin_json,'$.kind') IN ('user','mock') AND json_extract(origin_json,'$.appGroupBindingId')=?))`,
+      [id, botId, id]
     ).map((row) => this.task(row))
     const threads = this.rows(
-      "SELECT thread_id FROM bot_im_conversations WHERE binding_id=? AND bot_id=?",
+      "SELECT thread_id FROM bot_im_context_conversations WHERE binding_id=? AND bot_id=?",
       [id, botId]
     ).map((row) => String(row.thread_id))
     return { tasks, threads: [...new Set([...threads, ...tasks.map((task) => task.threadId)])] }
   }
   imConversationWorks(botId: string, id: string, cursor?: string, query?: string) {
     this.requireImGroup(botId, id)
-    return this.listWorks(botId, cursor, query, `im:${id}`)
+    return this.listWorks(
+      botId,
+      cursor,
+      query,
+      `im:${this.contexts.forBinding(botId, id)?.groupScopeId ?? id}`
+    )
+  }
+
+  revokeImChannel(botId: string, id: string, version: number) {
+    this.transaction(() => {
+      const current = this.im.get(botId, id)
+      if (!current.revoked) {
+        if (current.kind === "group" && !this.contexts.intent(id)?.target.spaceConnect)
+          this.retainQueuedGroupResults(botId, id, version)
+        this.im.revoke(botId, id, version)
+      }
+      if (current.kind === "group") {
+        if (this.contexts.intent(id)?.target.spaceConnect) this.releaseSpaceMainGroup(id)
+        else this.contexts.releaseDisconnectedMain(this.getBot(botId))
+      } else {
+        this.db.run("DELETE FROM space_im_channels WHERE channel_type='dm' AND binding_id=?", [id])
+        this.revokeSpaceImPushes("binding_id=?", [id])
+      }
+    })
+  }
+
+  // Older clients queued even the local review and publication under the IM execution grant.
+  // Preserve just those result steps before revoking the group's outstanding execution rights.
+  private retainQueuedGroupResults(botId: string, bindingId: string, version: number) {
+    const queued = this.rows(`SELECT t.* FROM bot_tasks t JOIN bot_work_items w
+      ON w.id=json_extract(t.origin_json,'$.workId') AND w.bot_id=t.bot_id
+      AND w.parent_thread_id=t.thread_id AND w.thread_id=json_extract(t.origin_json,'$.workThreadId')
+      WHERE t.bot_id=? AND t.state='queued' AND t.work_id IS NULL AND w.space_id IS NULL
+      AND json_extract(t.origin_json,'$.kind')='work_result'
+      AND json_extract(t.origin_json,'$.review.phase') IN ('review','publish')
+      AND json_extract(t.mock_source_json,'$.transport')='im'
+      AND json_extract(t.mock_source_json,'$.bindingId')=?
+      AND json_extract(t.mock_source_json,'$.grantVersion')=?`, [botId, bindingId, version])
+    for (const row of queued) {
+      const task = this.task(row)
+      if (!task.mockSource || task.origin.kind !== "work_result") continue
+      const work = this.getWork(botId, task.origin.workId)
+      if (!this.matchesTaskWorkAudience(work, task)) continue
+      this.restoreNativeGroupWork(work, bindingId)
+      const scope = work.threadContext?.groupScopeId ?? bindingId
+      const context = this.contexts.forNewTask(botId, work.parentThreadId, task.threadId)
+      this.db.run(`UPDATE bot_tasks SET origin_json=?,mock_source_json=NULL,
+        thread_context_json=COALESCE(thread_context_json,?) WHERE id=?`,
+        [JSON.stringify({ ...task.origin, appGroupBindingId: scope, groupReplySource: task.mockSource }),
+          context ? JSON.stringify(context) : null, task.id])
+    }
   }
 
   /** Explicit binding revocation ends its execution authority, unlike a temporary permit/connection loss. */
@@ -1045,6 +1402,44 @@ export class BotStore {
     })
   }
 
+  groupSpeakers(botId: string, bindingId: string, version: number, ids: string[]) {
+    const binding = this.requireImGroup(botId, bindingId)
+    if (binding.version !== version || binding.state !== "active" || !this.imGateway.hasMemberDirectory(bindingId, version))
+      throw new BotError("CONFLICT", "群连接已变化，请重新打开群聊。")
+    return readGroupSpeakers(this.rows.bind(this), this.imGateway, botId, { bindingId, version }, ids)
+  }
+
+  /** Select the accepted author independently of the host's frozen delivery destination. */
+  groupTurnContext(task: BotTask): string {
+    const scope = zhaohuGroupScope(task)
+    if (!scope) return ""
+    // A pending App post may have been withdrawn since admission. A sent post
+    // retains its original reply destination even after a publication mode change.
+    const replyToGroup = task.mockSource?.personal
+      ? !!task.origin.groupReplySource && !this.im.withdrawn(task.origin.groupReplySource)
+      : this.im.groupReplyAllowed(task)
+    const origin = task.origin
+    const workId = origin.kind === "work_result" ? origin.workId : task.workId
+    const work = workId && this.rows("SELECT source_json FROM bot_work_items WHERE id=? AND bot_id=? AND space_id IS NULL",
+      [workId, task.botId])[0]
+    const original = work && work.source_json ? JSON.parse(String(work.source_json)) as BotMockSource : undefined
+    if (origin.kind === "work_result") {
+      // An execution can span a mode change. Read actual acknowledgements by
+      // (source_task_id, delivery_kind), scoped to the original group grant.
+      const row = this.rows(`SELECT t.*, (SELECT count(*) FROM bot_im_outbox o
+        WHERE o.source_task_id=t.id AND o.delivery_kind GLOB 'group_update:*'
+          AND o.binding_id=? AND o.grant_version=? AND o.work_id=t.work_id
+          AND o.state IN ('accepted','sent')) AS progress_receipts
+        FROM bot_tasks t WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.work_id=?`,
+        [scope.bindingId, scope.version, origin.executionTaskId, task.botId, origin.workThreadId, origin.workId])[0]
+      const execution = row && this.task(row)
+      const groupResult = replyToGroup || !!(execution && this.workSyncTarget(execution))
+      return groupTurnFacts(task, this.imGateway, groupResult, execution && this.replyInstructionSource(execution), original,
+        row && groupResult ? Number(row.progress_receipts) : undefined)
+    }
+    return groupTurnFacts(task, this.imGateway, replyToGroup || !!this.workSyncTarget(task), this.replyInstructionSource(task), original)
+  }
+
   private requireImGroup(botId: string, id: string) {
     this.getBot(botId)
     const route = this.imGateway.binding(id)
@@ -1053,16 +1448,18 @@ export class BotStore {
     return route.binding
   }
 
-  private desktopWorkGroup(botId: string, bindingId: string) {
+  desktopWorkGroup(botId: string, bindingId: string) {
     const binding = this.requireImGroup(botId, bindingId)
     const group = this.rows(
-      `SELECT c.id, c.thread_id, b.grant_version FROM bot_im_conversations c
+      `SELECT c.id, c.thread_id, b.grant_version FROM bot_im_context_conversations c
        JOIN bot_im_bindings b ON b.id=c.binding_id AND b.bot_id=c.bot_id
        WHERE c.binding_id=? AND c.bot_id=? AND b.kind='group' AND b.revoked=0`,
       [bindingId, botId]
     )[0]
     if (!group || binding.state !== "active" || !binding.conversationKey)
       throw new BotError("CONFLICT", "请先绑定此招乎群，再添加任务")
+    if (binding.version !== Number(group.grant_version))
+      throw new BotError("CONFLICT", "本群连接已变化，请刷新后再操作。")
     return {
       threadId: String(group.thread_id),
       scope: {
@@ -1075,6 +1472,167 @@ export class BotStore {
     }
   }
 
+  private currentGroupTarget(task: BotTask) {
+    const target = mentionScope(task)
+    if (!target) return
+    const { bindingId, version } = target
+    const source = task.mockSource
+    const proof = source?.personal ? task.origin.groupReplySource : source ?? task.origin.groupReplySource
+    if ((source || proof) && !this.im.groupReplyAllowed(task)) return
+    if (proof && this.im.withdrawn(proof)) return
+    try {
+      const bot = this.getBot(task.botId)
+      if (bot.archived || bot.deleting) return
+      const group = this.desktopWorkGroup(task.botId, bindingId)
+      if (group.scope.grantVersion !== version || (proof && proof.conversationId !== group.scope.conversationId)) return
+      if (source?.personal) {
+        const dm = this.personalDestination(source.bindingId, task.botId)
+        const route = this.imGateway.binding(bindingId)
+        if (dm.threadId !== group.threadId || route?.realm !== dm.grant.realm || route.principal !== dm.grant.principal ||
+            (!task.spaceId && (dm.group?.id !== bindingId || dm.group.version !== version))) return
+      }
+      const work = task.workId ? this.getWork(task.botId, task.workId) : undefined
+      if (work && (work.state !== "active" || work.deletionPending || work.deletionCommitted ||
+          work.threadId !== task.threadId || work.featureSlug || work.imOwnerBinding !== undefined)) return
+      if (task.spaceId) {
+        const project = this.spaceImProject(bindingId, task.botId)
+        if (project?.spaceId !== task.spaceId || project.mainThreadId !== group.threadId ||
+            (work && (!work.syncToGroup || work.spaceId !== task.spaceId))) return
+      } else if (!proof) {
+        if (this.contexts.intent(bindingId)?.target.spaceConnect ||
+            !task.threadContext?.groupScopeId || task.threadContext.mode === "reuse_bot_thread" ||
+            this.contexts.forBinding(task.botId, bindingId)?.groupScopeId !== task.threadContext.groupScopeId) return
+      }
+      if ((!proof || task.spaceId) && (work?.parentThreadId ?? task.threadId) !== group.threadId) return
+      return group.scope
+    } catch (error) {
+      if (error instanceof BotError) return
+      throw error
+    }
+  }
+
+  /** An explicit reminder authorizes only its own reply or question. */
+  mentionTarget(task: BotTask) {
+    return this.currentGroupTarget(task)
+  }
+
+  /** Only a validated assignment in this dedicated conversation may opt into
+   * automatic reports. Do not derive a destination from the Bot's other groups. */
+  workSyncTarget(task: BotTask, stage: "progress" | "results" = "results") {
+    if (!isOwnerGroupAssignment(task)) return
+    const target = this.currentGroupTarget(task)
+    if (!target) return
+    const policy = botChannelPolicy(this.imGateway.publicationMode(target.bindingId))
+    return policy[stage] ? target : undefined
+  }
+
+  /** Resolve the owner's local working entrance separately from an IM execution permit. */
+  private appGroup(botId: string, bindingId: string) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    if (bot.archived || bot.deleting || this.contexts.intent(bindingId)?.target.spaceConnect)
+      throw new BotError("CONFLICT", "请返回当前 Bot 的群会话。")
+    const ctx = this.contexts.forBinding(botId, bindingId)
+    if (ctx?.mode === "reuse_bot_thread" || (group.threadId === bot.threadId && ctx?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
+    if (!ctx?.groupScopeId) {
+      // Some pre-context groups only have their native, dedicated IM conversation.
+      this.restoreNativeGroupContext(botId, bindingId, group.threadId)
+    }
+    return group
+  }
+
+  private currentAppPeerGroup(root: Pick<BotTask, "botId" | "origin" | "threadContext">, caller: BotTask): boolean {
+    const bindingId = root.origin.appGroupBindingId
+    const scope = root.threadContext?.groupScopeId
+    if (!bindingId || !scope || caller.origin.appGroupBindingId !== bindingId || caller.threadContext?.groupScopeId !== scope)
+      return false
+    const version = root.origin.appGroupGrantVersion ?? root.origin.groupReplySource?.grantVersion
+    const current = this.rows(`SELECT b.grant_version FROM bot_im_bindings b
+      JOIN bot_im_routes r ON r.id=b.id AND r.bot_id=b.bot_id
+      JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
+      JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=b.bot_id
+      WHERE b.id=? AND b.bot_id=? AND b.revoked=0 AND b.kind='group' AND ctx.scope_id=?
+        AND json_extract(r.binding_json,'$.state')='active' AND json_extract(r.binding_json,'$.version')=b.grant_version`,
+      [bindingId, root.botId, scope])[0]
+    // Older local requests have no version. Their first grant is the only unambiguous one.
+    return !!current && current.grant_version === (version ?? 1)
+  }
+
+  /** A queued receipt from an older App may still name the peer's private thread. */
+  groupPeerCanRun(task: BotTask): boolean {
+    const request = task.origin
+    if (task.mockSource || task.spaceId || botTaskGroupId(task) ||
+        (request.kind !== "bot" && !(request.kind === "notification" && request.notificationKind === "workflow" && request.rootTaskId))) return true
+    const root = this.rows("SELECT bot_id,thread_id,thread_context_json,origin_json FROM bot_tasks WHERE id=?",
+      [request.rootTaskId])[0]
+    const origin = root && JSON.parse(String(root.origin_json)) as BotTaskOrigin
+    if (!origin?.appGroupBindingId) return !task.origin.appGroupBindingId
+    const scope = readBotThreadContext(root.thread_context_json, String(root.thread_id))
+    if (!this.currentAppPeerGroup({ botId: String(root.bot_id), origin, threadContext: scope }, task)) return false
+    if (request.kind === "bot" && request.expectsReply)
+      return task.threadId === `app-peer-${request.rootTaskId}-${task.botId}`
+    const prior = request.kind === "bot" ? request.upstreamTaskId : request.sourceTaskId
+    const caller = prior ? this.rows("SELECT bot_id,thread_id FROM bot_tasks WHERE id=?", [prior])[0] : root
+    return !!caller && caller.bot_id === task.botId && caller.thread_id === task.threadId
+  }
+
+  private restoreNativeGroupContext(botId: string, bindingId: string, threadId: string) {
+    this.db.run(`INSERT OR IGNORE INTO bot_thread_contexts(thread_id,bot_id,mode,scope_id,group_key,group_label)
+      SELECT c.thread_id,b.bot_id,'independent',b.id,b.channel_key,b.label FROM bot_im_bindings b
+      JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
+      JOIN bots bot ON bot.id=b.bot_id WHERE b.id=? AND b.bot_id=? AND b.kind='group'
+      AND c.thread_id=? AND c.thread_id!=bot.thread_id`, [bindingId, botId, threadId])
+  }
+
+  private restoreNativeGroupWork(work: BotWorkItem, bindingId: string) {
+    if (work.threadContext || work.audienceKey !== `im:${bindingId}` || work.spaceId) return
+    this.restoreNativeGroupContext(work.botId, bindingId, work.parentThreadId)
+    const context = this.contexts.forNewTask(work.botId, work.parentThreadId, work.threadId)
+    if (context?.groupScopeId !== bindingId) throw new BotError("CONFLICT", "原任务的群会话已变化。")
+    work.threadContext = context
+    this.db.run("UPDATE bot_work_items SET thread_context_json=? WHERE id=? AND thread_context_json IS NULL",
+      [JSON.stringify(context), work.id])
+  }
+
+  setGroupPublicationMode(botId: string, bindingId: string, mode?: BotGroupPublicationMode) {
+    this.transaction(() => {
+      const project = this.spaceImProject(bindingId, botId)
+      if (project) {
+        if (!project.mainThreadId || this.desktopWorkGroup(botId, bindingId).threadId !== project.mainThreadId)
+          throw new BotError("CONFLICT", "请重新打开项目会话。")
+      } else this.appGroup(botId, bindingId)
+      this.imGateway.setPublicationMode(botId, bindingId, mode)
+      if (mode) {
+        this.im.withdrawOptionalPosts(bindingId, mode)
+        if (!botChannelPolicy(mode).results) this.withdrawTaskProgress(bindingId)
+      }
+    })
+  }
+
+  private pendingGroupReply(work: BotWorkItem): BotMockSource | undefined {
+    const review = this.workResultReview(work.id)
+    const row = review && !["settled", "retired"].includes(review.phase)
+      ? this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?",
+          [review.executionTaskId, work.botId, work.id])[0]
+      : this.rows(`SELECT * FROM bot_tasks INDEXED BY bot_tasks_work_active WHERE work_id=? AND bot_id=? AND state IN ('queued','running','waiting_user')
+          AND (mock_source_json IS NOT NULL OR json_type(origin_json,'$.groupReplySource')='object')
+          ORDER BY created_at DESC,rowid DESC LIMIT 1`, [work.id, work.botId])[0] ??
+        // An active assignment retains its commissioning request. An imported copy
+        // has its own workspace scope, but has no work-start request from any group.
+        this.rows("SELECT * FROM bot_tasks WHERE request_id=? AND bot_id=? AND work_id=? AND mock_source_json IS NOT NULL",
+          [`work-start-${work.id}`, work.botId, work.id])[0]
+    if (row) {
+      const request = this.task(row)
+      const proof = request.mockSource ?? request.origin.groupReplySource
+      if (proof?.transport === "im" && !proof.personal && this.matchesTaskWorkAudience(work, request)) return proof
+    }
+    // These two receipts identify an actual inbound request and survive task pruning.
+    // A copied work only has a desktopWorkId, which cannot by itself authorize a public report.
+    const original = work.source
+    return original?.transport === "im" && !original.personal && (original.eventId || original.desktopMessageId)
+      ? original : undefined
+  }
   /** Upgrade retained groups once, without replaying a message or granting execution. */
   private restoreImConversationActivities(): void {
     this.transaction(() => {
@@ -1110,6 +1668,16 @@ export class BotStore {
     })
   }
 
+  /** Upgrade changed definitions atomically without rebuilding them on every open. */
+  private ensureSchemaDefinition(type: "INDEX" | "VIEW", name: string, sql: string): void {
+    const current = this.rows("SELECT sql FROM sqlite_schema WHERE type=? AND name=?", [
+      type.toLowerCase(), name
+    ])[0]
+    if (current?.sql === sql) return
+    if (current) this.db.run(`DROP ${type} ${name}`)
+    this.db.run(sql)
+  }
+
   private rows(sql: string, args: readonly unknown[] = []): Record<string, unknown>[] {
     const statement = this.db.prepare(sql, args)
     const result: Record<string, unknown>[] = []
@@ -1138,12 +1706,1513 @@ export class BotStore {
   private changed(): void {
     this.db.run("UPDATE bot_meta SET revision=revision+1 WHERE id=1")
   }
+
+  private upgradeWorkBoard(): void {
+    const scheduleColumns = this.rows("PRAGMA table_info(bot_schedules)")
+    if (!scheduleColumns.some(row => row.name === "work_id"))
+      this.db.run("ALTER TABLE bot_schedules ADD COLUMN work_id TEXT")
+    this.db.run(`UPDATE bot_schedules SET work_id=json_extract(payload,'$.workId')
+      WHERE work_id IS NULL AND json_type(payload,'$.workId')='text';
+      CREATE INDEX IF NOT EXISTS bot_schedules_work_id ON bot_schedules(work_id);
+      CREATE INDEX IF NOT EXISTS bot_schedules_reserved ON bot_schedules(id) WHERE ${RESERVED_SCHEDULE}`)
+    this.db.run(`CREATE TABLE IF NOT EXISTS bot_spaces (
+      id TEXT PRIMARY KEY, default_bot_id TEXT, main_thread_id TEXT UNIQUE,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS bot_spaces_bot ON bot_spaces(default_bot_id);
+    CREATE TABLE IF NOT EXISTS bot_space_entities (
+      space_id TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+      PRIMARY KEY (space_id,entity_type,entity_id), UNIQUE (entity_type,entity_id)
+    );
+    CREATE INDEX IF NOT EXISTS bot_space_entities_lookup ON bot_space_entities(entity_type,entity_id)`)
+    const fields = {
+      deleting: "INTEGER NOT NULL DEFAULT 0", task_key: "TEXT", space_id: "TEXT", entity_type: "TEXT", entity_id: "TEXT", task_origin_kind: "TEXT", board_status: "TEXT NOT NULL DEFAULT 'in_progress'",
+      board_epoch: "INTEGER NOT NULL DEFAULT 1", completion_policy: "TEXT NOT NULL DEFAULT 'chat_continuous'",
+      completion_rule_json: "TEXT", last_check_json: "TEXT", recent_progress_json: "TEXT", allowed_skill_names_json: "TEXT", feature_slug: "TEXT",
+      allow_group_input: "INTEGER NOT NULL DEFAULT 0", sync_to_group: "INTEGER NOT NULL DEFAULT 1",
+      im_owner_binding: "TEXT",
+      allow_autonomous_followup: "INTEGER NOT NULL DEFAULT 1", followup_epoch: "INTEGER NOT NULL DEFAULT 1",
+      due_at: "INTEGER", review_info_json: "TEXT", blocked_info_json: "TEXT", closed_at: "INTEGER"
+    }
+    const workColumns = new Set(this.rows("PRAGMA table_info(bot_work_items)").map(row => row.name))
+    for (const [name, ddl] of Object.entries(fields))
+      if (!workColumns.has(name)) this.db.run(`ALTER TABLE bot_work_items ADD COLUMN ${name} ${ddl}`)
+    const taskColumns = new Set(this.rows("PRAGMA table_info(bot_tasks)").map(row => row.name))
+    if (!taskColumns.has("claimed_board_epoch")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN claimed_board_epoch INTEGER")
+    if (!taskColumns.has("claimed_followup_epoch"))
+      this.db.run("ALTER TABLE bot_tasks ADD COLUMN claimed_followup_epoch INTEGER")
+    if (!taskColumns.has("bound_board_status")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN bound_board_status TEXT")
+    if (!taskColumns.has("space_id")) this.db.run("ALTER TABLE bot_tasks ADD COLUMN space_id TEXT")
+    if (!taskColumns.has("project_knowledge_revoked"))
+      this.db.run("ALTER TABLE bot_tasks ADD COLUMN project_knowledge_revoked INTEGER NOT NULL DEFAULT 0")
+    this.db.run(`CREATE INDEX IF NOT EXISTS bot_work_space_board
+        ON bot_work_items(space_id,board_status,updated_at DESC);
+      CREATE INDEX IF NOT EXISTS bot_work_entity_board
+        ON bot_work_items(entity_type,entity_id,board_status,updated_at DESC);
+      CREATE INDEX IF NOT EXISTS bot_work_global_board
+        ON bot_work_items(board_status,updated_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_work_task_key ON bot_work_items(task_key) WHERE task_key IS NOT NULL`)
+    this.backfillWorkBoard()
+    this.db.run(`UPDATE bot_work_items AS w SET task_origin_kind=${BOARD_TASK_ORIGIN} WHERE task_origin_kind IS NULL`)
+    if (!workColumns.has("im_owner_binding")) {
+      // Recover the original audience once, by indexed task IDs. An expired
+      // source is not permission to expose a chat assignment to today's group.
+      this.db.run(`UPDATE bot_work_items AS w SET im_owner_binding=COALESCE((
+        SELECT CASE WHEN json_extract(parent.mock_source_json,'$.personal')=1
+          THEN json_extract(parent.mock_source_json,'$.bindingId')
+          ELSE COALESCE(json_extract(parent.origin_json,'$.appReplyDm.bindingId'),
+            (SELECT binding_id FROM bot_im_outbox WHERE id='im-input-'||parent.id
+              AND bot_id=w.bot_id AND delivery_kind='dm_input')) END
+        FROM bot_exchange_records start JOIN bot_tasks parent ON parent.id=json_extract(start.origin_json,'$.sourceTaskId')
+        WHERE start.request_id='work-start-'||w.id AND start.work_id=w.id
+          AND parent.space_id=w.space_id AND parent.bot_id=w.bot_id), '')
+        WHERE w.space_id IS NOT NULL AND w.task_origin_kind='chat' AND w.feature_slug IS NULL
+          AND NOT EXISTS(SELECT 1 FROM bot_exchange_records start WHERE start.request_id='work-start-'||w.id
+            AND start.work_id=w.id AND json_extract(start.origin_json,'$.projectGroupRequest')=1)`)
+      // Older desktops queued the same question as a progress notice on both channels.
+      this.revokeSpaceImPushes(`milestone='blocked' AND EXISTS (
+        SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=bot_work_im_pushes.work_id
+          AND i.binding_id IS NOT NULL AND i.binding_id<>bot_work_im_pushes.binding_id
+          AND bot_work_im_pushes.dedupe_key=(i.work_id||':'||channel_type||':'||bot_work_im_pushes.binding_id||
+            ':blocked:'||board_epoch||':'||i.request_id))`, [])
+    }
+    this.db.run(`UPDATE bot_work_items AS w SET board_status='in_progress'
+      WHERE board_status='todo' AND initialized=0 AND task_origin_kind='chat'
+      AND EXISTS(SELECT 1 FROM bot_schedules s WHERE s.work_id=w.id AND json_type(s.payload,'$.taskWakeup') IS NULL)`)
+    this.db.run(`UPDATE bot_work_items SET board_status='in_progress',review_info_json=NULL
+      WHERE board_status='in_review' AND json_extract(review_info_json,'$.kind')='local_approval'`)
+    this.db.run(`UPDATE bot_tasks SET claimed_board_epoch=1,
+      bound_board_status=(SELECT w.board_status FROM bot_work_items w
+        WHERE w.id=COALESCE(bot_tasks.work_id,json_extract(bot_tasks.origin_json,'$.workId')))
+      WHERE claimed_board_epoch IS NULL AND state IN ('queued','running','waiting_user')
+      AND EXISTS(SELECT 1 FROM bot_work_items w
+        WHERE w.id=COALESCE(bot_tasks.work_id,json_extract(bot_tasks.origin_json,'$.workId')) AND w.board_epoch=1)`)
+    this.db.run(`UPDATE bot_work_items SET deleting=1 WHERE deleting=0
+      AND EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||bot_work_items.id);
+      CREATE UNIQUE INDEX IF NOT EXISTS bot_work_entity_feature_active
+      ON bot_work_items(entity_type,entity_id,feature_slug)
+      WHERE entity_type IS NOT NULL AND entity_id IS NOT NULL AND feature_slug IS NOT NULL
+        AND board_status IN ('todo','in_progress','in_review','blocked') AND detached=0 AND deleting=0`)
+  }
+
+  private restorePublishedRepairs(): number {
+    // Older repairs inherited "blocked" and could publish but never submit a board outcome.
+    // Reuse the current, acknowledged result projection. A reply alone is not a review request.
+    const rows = this.rows(`SELECT w.*, t.id AS repair_id, ${this.workActivityProjection()}
+      FROM bot_work_items w JOIN bot_tasks t ON t.id=json_extract(w.work_review_json,'$.repairTaskId')
+      WHERE w.board_status='blocked' AND w.state='active' AND w.detached=0 AND w.deleting=0
+        AND w.feature_slug IS NULL AND json_extract(w.blocked_info_json,'$.kind')='execution_failed'
+        AND json_extract(w.work_review_json,'$.executionTaskId')=t.id
+        AND json_extract(w.work_review_json,'$.boardOutcome') IS NULL
+        AND t.work_id=w.id AND t.bot_id=w.bot_id AND t.thread_id=w.thread_id AND t.state='completed'
+        AND t.bound_board_status='blocked' AND t.claimed_board_epoch=w.board_epoch
+        AND t.created_at>=json_extract(w.blocked_info_json,'$.sinceAt')
+        AND json_extract(t.origin_json,'$.kind')='work' AND json_extract(t.origin_json,'$.dispatch')='repair'`)
+    let restored = 0
+    for (const row of rows) {
+      const work = this.work(row)
+      if (work.lastExecution?.taskId !== row.repair_id || work.executionState !== "completed" ||
+          work.userControl || (work.resultConclusion?.kind !== "ready" && work.resultConclusion?.kind !== "reported")) continue
+      if (this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress",
+        { bumpEpoch: true, silent: true })) restored++
+    }
+    return restored
+  }
+
+  /** Older combined deliveries acknowledged only their lead. Repair only exact, still-current local receipts. */
+  restoreCombinedPublications(restoreLinks: (parentThreadId: string, packet: BotWorkResultPublication) => boolean): number {
+    return this.transaction(() => this.workCommand("migration:combined-work-results:v2", "v2", () => {
+      let restored = 0
+      for (const row of this.rows(`SELECT id FROM bot_work_items
+          WHERE detached=0 AND deleting=0 AND state='active' AND source_json IS NULL
+            AND json_extract(work_review_json,'$.phase')='settled'
+            AND json_array_length(work_review_json,'$.combined')>0`)) {
+        const work = this.getBoardWorkIfAttached(String(row.id))
+        if (!work || !isDesktopOrSpaceWork(work) || work.userControl || work.dispatchStopped) continue
+        const packet = this.acknowledgedWorkPacket(work)
+        const review = this.workResultReview(work.id)
+        if (!packet || packet.groupAudience || !review || packet.incarnation !== review.incarnation ||
+            !["reported", "ready"].includes(packet.kind) || packet.workId !== work.id ||
+            packet.requestTaskId !== review.requestTaskId || packet.executionTaskId !== review.executionTaskId) continue
+        if (packet.sources) {
+          // Already linked in the main chat by the first release. Only restore the reverse references.
+          this.applyCombinedWorkOutcomes(work, packet, { timelineOnly: true })
+          continue
+        }
+        const sources = this.combinedResultSources(work, review)
+        if (!sources || sources.length !== 1 + (review.combined?.length ?? 0)) continue
+        const combined = { ...packet, sources }
+        if (!restoreLinks(work.parentThreadId, combined)) continue
+        const publishedAt = work.timelinePublication?.publishedAt ?? work.activity?.updatedAt ?? work.updatedAt
+        this.applyCombinedWorkOutcomes(work, combined, { restoredAt: publishedAt })
+        this.saveCombinedSources(packet.id, sources)
+        for (const table of ["bot_tasks", "bot_exchange_archive"])
+          this.db.run(`UPDATE ${table} SET origin_json=json_set(origin_json,'$.combinedCount',?)
+            WHERE bot_id=? AND thread_id=? AND json_extract(origin_json,'$.kind')='work_result'
+              AND json_extract(origin_json,'$.workId')=? AND json_extract(origin_json,'$.executionTaskId')=?
+              AND json_extract(origin_json,'$.review.requestTaskId')=?`,
+            [sources.length, work.botId, work.parentThreadId, work.id, packet.executionTaskId, packet.requestTaskId])
+        restored++
+      }
+      return restored
+    }))
+  }
+
+  private backfillWorkBoard(): void {
+    if (!this.rows("SELECT 1 FROM bot_work_items WHERE task_key IS NULL LIMIT 1").length) return
+    // Completed work and work without a settled review can be classified without loading a transcript or receipt.
+    this.db.run(`WITH legacy AS MATERIALIZED (
+      SELECT w.ordinal, w.state='completed' AS done, w.updated_at,
+        CASE WHEN w.state!='completed' THEN (SELECT t.state ${LAST_WORK_EXECUTION}) END AS last_state
+      FROM bot_work_items w WHERE w.task_key IS NULL AND
+        (w.state='completed' OR json_extract(w.work_review_json,'$.phase') IS NOT 'settled'))
+      UPDATE bot_work_items AS w SET task_key='TASK-'||w.ordinal, board_epoch=1, completion_policy='chat_continuous',
+        board_status=CASE WHEN legacy.done THEN 'done' WHEN legacy.last_state IN ('interrupted','outcome_unknown')
+          THEN 'blocked' ELSE 'in_progress' END,
+        blocked_info_json=CASE WHEN legacy.last_state IN ('interrupted','outcome_unknown')
+          THEN json_object('kind',legacy.last_state,'reason','请检查已有结果后继续','sinceAt',legacy.updated_at) END,
+        closed_at=CASE WHEN legacy.done THEN legacy.updated_at END
+      FROM legacy WHERE w.ordinal=legacy.ordinal`)
+    // Review receipts take precedence over interruption. Keep the same rules as the live card.
+    let afterOrdinal = 0
+    for (;;) {
+      const rows = this.rows(`SELECT w.*, ${this.workActivityProjection()} FROM bot_work_items w
+        WHERE w.task_key IS NULL AND w.ordinal>? ORDER BY w.ordinal LIMIT 32`, [afterOrdinal])
+      if (!rows.length) break
+      for (const row of rows) {
+        const work = this.work(row)
+        let blocked: BotWorkBlockedInfo | null = null
+        if (work.resultNeedsUser) blocked = {
+          kind: "legacy_needs_user", reason: work.resultNeedsUser,
+          actionHint: "请前往原主会话处理", sinceAt: work.updatedAt
+        }
+        else if (work.lastExecution?.state === "interrupted" || work.lastExecution?.state === "outcome_unknown") blocked = {
+          kind: work.lastExecution.state, reason: "请检查已有结果后继续", sinceAt: work.updatedAt
+        }
+        else if (work.resultConclusion?.kind === "blocked") blocked = {
+          kind: "business", reason: work.resultConclusion.summary, sinceAt: work.updatedAt
+        }
+        this.db.run(`UPDATE bot_work_items SET task_key='TASK-'||ordinal,board_epoch=1,
+          completion_policy='chat_continuous',board_status=?,blocked_info_json=?,closed_at=NULL
+          WHERE id=? AND task_key IS NULL`,
+          [blocked ? "blocked" : "in_progress", blocked ? JSON.stringify(blocked) : null, work.id])
+      }
+      afterOrdinal = Number(rows[rows.length - 1].ordinal)
+    }
+  }
+
   revision(): number {
     return Number(this.rows("SELECT revision FROM bot_meta WHERE id=1")[0].revision)
   }
 
+  private projectConfig(row: Record<string, unknown>): BotProjectConfig {
+    const imChannels = this.spaceImChannels(String(row.id), String(row.default_bot_id))
+    return {
+      ...(imChannels.length ? { imChannels } : {}),
+      spaceId: String(row.id), projectId: String(row.entity_id), defaultBotId: String(row.default_bot_id),
+      mainThreadId: row.main_thread_id == null ? null : String(row.main_thread_id),
+      hasTaskHistory: Boolean(row.has_task_history), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at)
+    }
+  }
+
+  private projectConfigs(where: string, args: Array<string | number | null> = []): BotProjectConfig[] {
+    return this.rows(`SELECT s.*,e.entity_id,
+      EXISTS(SELECT 1 FROM bot_work_items w WHERE w.space_id=s.id) AS has_task_history
+      FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
+      WHERE e.entity_type='harness_project' AND s.default_bot_id IS NOT NULL ${where}
+      ORDER BY e.entity_id`, args).map(row => this.projectConfig(row))
+  }
+
+  listProjectConfigs(): BotProjectConfig[] {
+    return this.projectConfigs("")
+  }
+
+  getProjectConfig(projectId: string): BotProjectConfig | null {
+    return this.projectConfigs("AND e.entity_id=?", [projectId])[0] ?? null
+  }
+
+  projectConfigForThread(threadId: string, botId: string): BotProjectConfig | null {
+    return this.projectConfigs("AND s.main_thread_id=? AND s.default_bot_id=?", [threadId, botId])[0] ?? null
+  }
+
+  /** The workspace stays with the project regardless of where messages are published. */
+  requireProjectThread(botId: string, threadId: string, projectId?: string): BotProjectConfig {
+    const config = this.projectConfigForThread(threadId, botId)
+    if (!config || (projectId !== undefined && config.projectId !== projectId))
+      throw new BotError("CONFLICT", "项目主会话归属已变化，请重新打开项目对话。")
+    return config
+  }
+
+  /** A desktop project draft must never follow a rebind into a new thread or a public group. */
+  requireDesktopProjectThread(botId: string, threadId: string, projectId?: string): BotProjectConfig {
+    const config = this.requireProjectThread(botId, threadId, projectId)
+    if (config.imChannels?.some(channel => channel.channelType === "group" && channel.state === "active" &&
+        channel.bindingId && botChannelPolicy(this.imGateway.publicationMode(channel.bindingId)).conversation))
+      throw new BotError("CONFLICT", "项目已接入招乎群，请在群消息输入框确认后发送。")
+    return config
+  }
+
+  spaceImChannels(spaceId: string, botId: string): BotSpaceImChannel[] {
+    return this.rows(`SELECT c.*,r.binding_json,b.online,b.revoked,b.publication_mode FROM space_im_channels c
+      LEFT JOIN bot_im_routes r ON r.id=c.binding_id LEFT JOIN bot_im_bindings b ON b.id=c.binding_id
+      WHERE c.space_id=? AND c.bot_id=? ORDER BY c.channel_type DESC`, [spaceId, botId]).map(row => {
+      const binding = row.binding_json ? JSON.parse(String(row.binding_json)) as BotImBinding : undefined
+      return {
+        spaceId, botId, channelType: row.channel_type as BotSpaceImChannel["channelType"],
+        bindingId: row.binding_id == null ? null : String(row.binding_id),
+        ...(binding ? { externalBindingId: binding.id, bindingVersion: binding.version } : {}),
+        publicationMode: botChannelMode(row.channel_type === "group" ? "group" : "dm", row.publication_mode),
+        conversationKey: row.conversation_key == null ? null : String(row.conversation_key),
+        syncEnabled: Boolean(row.sync_enabled), label: binding?.peerLabel ?? (row.label == null ? null : String(row.label)),
+        state: row.revoked ? "revoked" : binding?.state, connected: Boolean(row.online) && !row.revoked,
+        createdAt: Number(row.created_at), updatedAt: Number(row.updated_at)
+      }
+    })
+  }
+
+  spaceGroupHistoryRequests(botId: string, bindingId: string, ids: readonly string[]): Set<string> {
+    const args = [botId, bindingId, JSON.stringify(ids)]
+    const rows = this.rows(`SELECT request_id FROM bot_tasks WHERE bot_id=?
+      AND (json_extract(mock_source_json,'$.bindingId')=? OR EXISTS (
+        SELECT 1 FROM bot_im_outbox post WHERE post.id=json_extract(bot_tasks.origin_json,'$.groupReplySource.desktopMessageId')
+          AND post.binding_id=? AND post.source_task_id=bot_tasks.id AND post.delivery_kind='app_sync'
+          AND post.state IN ('sent','accepted')))
+      AND request_id IN (SELECT value FROM json_each(?))
+      UNION SELECT request_id FROM bot_task_receipts WHERE bot_id=?
+      AND json_extract(mock_source_json,'$.bindingId')=? AND request_id IN (SELECT value FROM json_each(?))`,
+      [botId, bindingId, bindingId, JSON.stringify(ids), ...args])
+    return new Set(rows.map(row => String(row.request_id)))
+  }
+
+  spaceImTargets(spaceId: string, botId: string): StoredBotImBinding[] {
+    return this.spaceImChannels(spaceId, botId).flatMap(channel => {
+      if (!channel.syncEnabled || !channel.bindingId || channel.state !== "active" || !channel.conversationKey) return []
+      const grant = channel.channelType === "dm" ? this.imGateway.personalGrant(botId) : this.imGateway.binding(channel.bindingId)
+      return grant?.id === channel.bindingId && grant.binding.conversationKey === channel.conversationKey ? [grant] : []
+    })
+  }
+
+  hasSpaceImGroupConversation(botId: string, conversationKey: string): boolean {
+    return this.rows(`SELECT 1 FROM space_im_channels WHERE channel_type='group' AND bot_id=? AND conversation_key=?`,
+      [botId, conversationKey]).length > 0
+  }
+
+  spaceImProject(bindingId: string, botId: string): BotProjectConfig | null {
+    return this.projectConfigs(`AND EXISTS(SELECT 1 FROM space_im_channels c WHERE c.space_id=s.id
+      AND c.bot_id=? AND c.bot_id=s.default_bot_id AND c.binding_id=? AND c.sync_enabled=1)`,
+      [botId, bindingId])[0] ?? null
+  }
+
+  requireDmGroup(botId: string, group: BotDmGroupTarget, realm: string, principal: string) {
+    const route = this.imGateway.binding(group.id)
+    if (!route || route.realm !== realm || route.principal !== principal ||
+        route.binding.version !== group.version || route.binding.botId !== botId ||
+        route.binding.kind !== "group" || route.binding.state !== "active")
+      throw new BotError("CONFLICT", "群接入已变化，请在 App 中重新选择私聊会话。")
+    const target = this.appGroup(botId, group.id)
+    if (target.threadId === this.getBot(botId).threadId ||
+        this.contexts.forBinding(botId, group.id)?.mode !== "independent")
+      throw new BotError("CONFLICT", "请选择当前 Bot 的群专属会话。")
+    return target
+  }
+
+  private personalDestination(bindingId: string, botId: string) {
+    const group = this.imGateway.dmGroup(bindingId)
+    const project = this.spaceImProject(bindingId, botId)
+    const grant = this.imGateway.personalBinding(botId, Number.MAX_SAFE_INTEGER, project?.spaceId, group?.id)
+    if (grant?.id !== bindingId || (project && !project.mainThreadId))
+      throw new BotError("CONFLICT", "私聊接入已变化，请在 App 中重新选择会话。")
+    const target = group && this.requireDmGroup(botId, group, grant.realm, grant.principal)
+    return { group, target, project, grant, threadId: target?.threadId ?? project?.mainThreadId ?? this.getBot(botId).threadId }
+  }
+
+  personalThread(bindingId: string, botId: string) {
+    return this.personalDestination(bindingId, botId).threadId
+  }
+
+  /** Route the owner's authenticated message to its App thread. The DM stays
+   * the execution proof. A public copy needs its own frozen publication grant. */
+  personalInput(botId: string, source: BotMockSource, origin: BotTaskOrigin, text: string) {
+    const { group, project, target, grant, threadId } = this.personalDestination(source.bindingId, botId)
+    const groupId = group?.id ?? project?.imChannels?.find(channel =>
+      channel.channelType === "group" && channel.syncEnabled && channel.state === "active")?.bindingId
+    const scoped = group ? { ...origin, appGroupBindingId: group.id, appGroupGrantVersion: group.version } : origin
+    if (!groupId || !botChannelPolicy(this.imGateway.publicationMode(groupId)).conversation) return scoped
+    const destination = this.imGateway.binding(groupId)
+    if (!destination || destination.realm !== grant.realm || destination.principal !== grant.principal) return scoped
+    const delivery = target ?? this.desktopWorkGroup(botId, groupId)
+    if (delivery.threadId !== threadId || !source.eventId) throw new BotError("CONFLICT", "招乎群与私聊会话不一致。")
+    const proof = this.reserveGroupPost(delivery.scope, `dm-sync:${source.bindingId}`, source.eventId,
+      createHash("sha256").update(text).digest("hex"))
+    return { ...scoped, groupReplySource: proof }
+  }
+
+  activatePersonalIm(route: StoredBotImBinding, install: () => void) {
+    this.transaction(() => {
+      const target = this.imGateway.projectDmIntent(route.id)
+      if (target) {
+        const config = this.requireProjectConfig(target.projectId)
+        if (target.spaceId !== config.spaceId || route.binding.botId !== config.defaultBotId || !config.mainThreadId)
+          throw new BotError("CONFLICT", "项目或负责 Bot 已变化，请重新绑定私聊。")
+        this.upsertSpaceImChannel(config.spaceId, route)
+        this.imGateway.clearProjectDmIntent(route.id)
+      }
+      install()
+    })
+  }
+
+  movePersonal(current: Pick<BotImBinding, "id" | "version" | "botId" | "spaceProjectId" | "dmGroup">,
+    group?: BotDmGroupTarget, projectId?: string) {
+    return this.transaction(() => {
+      const grant = this.imGateway.personalGrant(current.botId)
+      if (grant?.binding.id !== current.id || grant.binding.version !== current.version || !grant.binding.conversationKey)
+        throw new BotError("CONFLICT", "本人私聊已换绑，请重新打开消息渠道。")
+      const previous = this.spaceImProject(grant.id, current.botId)
+      const old = this.imGateway.dmGroup(grant.id)
+      if (previous?.projectId !== current.spaceProjectId || old?.id !== current.dmGroup?.id ||
+          old?.version !== current.dmGroup?.version || (group && projectId))
+        throw new BotError("CONFLICT", "私聊接入目标已变化，请刷新后确认。")
+      if (group) this.requireDmGroup(current.botId, group, grant.realm, grant.principal)
+      const project = projectId ? this.requireProjectConfig(projectId) : undefined
+      if (project && (!project.mainThreadId || project.defaultBotId !== current.botId))
+        throw new BotError("CONFLICT", "项目或负责 Bot 已变化，请重新绑定私聊。")
+      this.retargetPersonal(grant, group, project?.spaceId)
+      return grant.id
+    })
+  }
+
+  private retargetPersonal(grant: StoredBotImBinding, group?: BotDmGroupTarget, spaceId?: string) {
+    // An event between receipt and admission still belongs to the previous
+    // conversation. Never re-interpret it after switching a live DM.
+    if (this.rows(`SELECT 1 FROM bot_im_ingress WHERE binding_id=? AND task_id IS NULL
+      AND state IN ('staged','received','active') LIMIT 1`, [grant.id]).length)
+      throw new BotError("CONFLICT", "正在接收私聊消息，请稍后再切换。")
+    this.db.run("DELETE FROM space_im_channels WHERE channel_type='dm' AND binding_id=?", [grant.id])
+    this.imGateway.setDmGroup(grant.id, group)
+    this.db.run(`UPDATE bot_im_outbox SET state='blocked',reason_code='app_sync_disabled'
+      WHERE binding_id=? AND state='pending' AND attempts=0`, [grant.id])
+    this.revokeSpaceImPushes("binding_id=?", [grant.id])
+    if (spaceId) this.upsertSpaceImChannel(spaceId, grant)
+    this.db.run("UPDATE bot_im_personal_links SET activated_at=? WHERE binding_id=?", [this.now(), grant.id])
+    this.changed()
+  }
+
+  setSpaceImDmSync(projectId: string, enabled: boolean): BotProjectConfig {
+    return this.transaction(() => {
+      const config = this.requireProjectConfig(projectId)
+      const { spaceId, defaultBotId } = config
+      const grant = this.imGateway.personalGrant(defaultBotId)
+      if (!grant?.binding.conversationKey)
+        throw new BotError("CONFLICT", "该 Bot 尚未接入本人招乎私聊，请先在弹窗中完成私聊绑定。")
+      const previous = this.spaceImProject(grant.id, defaultBotId)
+      if (enabled ? previous?.spaceId === spaceId : previous?.spaceId !== spaceId) return config
+      if (enabled && !config.mainThreadId) throw new BotError("CONFLICT", "请先打开项目会话。")
+      this.retargetPersonal(grant, undefined, enabled ? spaceId : undefined)
+      return this.requireProjectConfig(projectId)
+    })
+  }
+
+  private upsertSpaceImChannel(spaceId: string, route: StoredBotImBinding): void {
+    const { binding, id } = route
+    const now = this.now()
+    this.db.run(`INSERT INTO space_im_channels
+      (space_id,bot_id,channel_type,binding_id,conversation_key,sync_enabled,label,created_at,updated_at)
+      VALUES(?,?,?,?,?,1,?,?,?) ON CONFLICT(space_id,bot_id,channel_type) DO UPDATE SET
+      binding_id=excluded.binding_id,conversation_key=excluded.conversation_key,sync_enabled=1,
+      label=excluded.label,updated_at=excluded.updated_at`,
+      [spaceId, binding.botId, binding.kind, id, binding.conversationKey, binding.peerLabel ?? binding.label, now, now])
+  }
+
+  linkSpaceImGroup(spaceId: string, route: StoredBotImBinding): void {
+    this.transaction(() => {
+      const { binding, id } = route
+      if (binding.kind !== "group" || binding.state !== "active" || !binding.conversationKey ||
+          !this.rows("SELECT 1 FROM bot_spaces WHERE id=?", [spaceId]).length)
+        throw new BotError("CONFLICT", "项目群接入无效。")
+      if (this.rows(`SELECT 1 FROM space_im_channels WHERE channel_type='group'
+        AND conversation_key=? AND space_id<>?`, [binding.conversationKey, spaceId]).length)
+        throw new BotError("CONFLICT", "该招乎群已绑定到其他项目，同一群聊不能跨项目共用。")
+      if (this.rows(`SELECT 1 FROM space_im_channels WHERE channel_type='group'
+        AND space_id=? AND bot_id=? AND binding_id<>?`, [spaceId, binding.botId, id]).length)
+        throw new BotError("CONFLICT", "请先解除这个项目的原群接入。")
+      this.upsertSpaceImChannel(spaceId, route)
+      this.changed()
+    })
+  }
+
+  activateSpaceImGroup(route: StoredBotImBinding, install: () => void): string | undefined {
+    return this.transaction(() => {
+      const { binding, id } = route
+      const intent = this.contexts.intent(id)
+      const target = intent?.target.spaceConnect
+      if (!target || intent.botId !== binding.botId || binding.kind !== "group" ||
+          binding.state !== "active" || !binding.conversationKey)
+        throw new BotError("CONFLICT", "未找到有效的项目群接入意图。")
+      const config = this.requireProjectConfig(target.projectId)
+      if (config.spaceId !== target.spaceId || config.defaultBotId !== binding.botId ||
+          config.mainThreadId !== intent.target.threadId)
+        throw new BotError("CONFLICT", "项目或负责 Bot 已变化，请重新接入招乎群。")
+      const current = config.imChannels?.find(channel => channel.channelType === "group")
+      if (current?.bindingId === id) {
+        install()
+        return
+      }
+      if (intent.ready || (current?.bindingId ?? undefined) !== target.replaceBindingId)
+        throw new BotError("CONFLICT", "项目群接入已变化，请刷新后重试。")
+      if (this.rows(`SELECT 1 FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
+        WHERE r.bot_id=? AND b.kind='group' AND b.revoked=0
+        AND json_extract(r.binding_json,'$.conversationKey')=? AND r.id IS NOT ?
+        AND NOT EXISTS(SELECT 1 FROM space_im_channels c WHERE c.binding_id=r.id AND c.channel_type='group')`,
+        [binding.botId, binding.conversationKey, current?.bindingId ?? null]).length)
+        throw new BotError("CONFLICT", "该招乎群已接到此 Bot 的普通群对话，请先解除原接入。")
+      if (current?.bindingId) {
+        const prior = this.im.get(binding.botId, current.bindingId)
+        this.revokeImChannel(binding.botId, current.bindingId, prior.grantVersion)
+      }
+      this.linkSpaceImGroup(config.spaceId, route)
+      install()
+      this.contexts.activateSpaceGroup(id)
+      return current?.bindingId ?? undefined
+    })
+  }
+
+  private releaseSpaceMainGroup(bindingId: string): void {
+    this.db.run("DELETE FROM space_im_channels WHERE channel_type='group' AND binding_id=?", [bindingId])
+    this.revokeSpaceImPushes("binding_id=?", [bindingId])
+    this.contexts.detachSpaceGroup(bindingId)
+  }
+
+  /** Preserve each live binding's effective settings once, including chat without progress.
+   * Only projects and groups sharing the main thread inherited the group chat switch. */
+  private migrateChannelModes() {
+    const legacy = { appChat: false, taskProgress: true }
+    for (const { kind, channel, enabled } of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications")) {
+      if ((kind === "appChat" || kind === "taskProgress") && channel === "group")
+        legacy[kind] = Boolean(enabled)
+    }
+    const bindings = this.rows(`SELECT b.id,b.publication_mode,ctx.mode,sc.space_id
+      FROM bot_im_bindings b LEFT JOIN bot_im_context_conversations c ON c.binding_id=b.id AND c.bot_id=b.bot_id
+      LEFT JOIN bot_thread_contexts ctx ON ctx.thread_id=c.thread_id AND ctx.bot_id=c.bot_id
+      LEFT JOIN space_im_channels sc ON sc.binding_id=b.id AND sc.channel_type='group'
+      WHERE b.revoked=0 AND b.kind='group'`)
+    for (const row of bindings) {
+      const previous = botChannelPolicy(botChannelMode("group", row.publication_mode))
+      const inherits = row.mode === "connect_current" || (row.space_id && row.publication_mode == null)
+      const chat = inherits ? legacy.appChat : previous.conversation
+      const results = legacy.taskProgress && (previous.results || (row.mode === "connect_current" && chat))
+      const mode = chat ? results ? "sync_conversation" : "conversation_only" : results ? "key_updates" : "manual"
+      if (row.publication_mode !== mode)
+        this.db.run("UPDATE bot_im_bindings SET publication_mode=? WHERE id=?", [mode, row.id])
+    }
+    return true
+  }
+
+  private withdrawTaskProgress(bindingId: string) {
+    this.revokeSpaceImPushes(`binding_id=? AND EXISTS (
+      SELECT 1 FROM bot_work_items w WHERE w.id=bot_work_im_pushes.work_id AND w.feature_slug IS NULL)`, [bindingId])
+  }
+
+  getImNotificationSettings(): BotImNotificationSettings {
+    const settings: BotImNotificationSettings = {
+      attention: "group",
+      featureProgress: { group: true, dm: true },
+      featureReply: { group: false, dm: false }
+    }
+    for (const row of this.rows("SELECT kind,channel,enabled FROM bot_im_notifications")) {
+      if (row.kind === "attention") {
+        settings.attention = row.channel === "dm" ? "dm" : "group"
+        continue
+      }
+      if (row.kind === "featureProgress" || row.kind === "featureReply")
+        settings[row.kind][row.channel as "group" | "dm"] = Boolean(row.enabled)
+    }
+    return settings
+  }
+
+  setImNotification(kind: BotImNotificationKind | "attention", channel: "group" | "dm", enabled: boolean) {
+    this.transaction(() => {
+      if (kind === "attention") {
+        if (!enabled) throw new BotError("INVALID_INPUT", "请选择待办优先渠道")
+        this.db.run("DELETE FROM bot_im_notifications WHERE kind='attention'")
+      }
+      this.db.run(
+        "INSERT OR REPLACE INTO bot_im_notifications(kind,channel,enabled) VALUES(?,?,?)",
+        [kind, channel, Number(enabled)]
+      )
+    })
+    this.changed()
+    return this.getImNotificationSettings()
+  }
+
+  private workImChannels(work: BotBoardWorkItem) {
+    if (!work.featureSlug && !work.syncToGroup) return
+    if (work.featureSlug) return this.getImNotificationSettings().featureProgress
+    const routes = work.spaceId ? this.spaceImChannels(work.spaceId, work.botId) : []
+    const group = routes.find(r => r.channelType === "group")
+    // Project board milestones are separate from conversational work updates.
+    return { group: botChannelPolicy(group?.publicationMode).results, dm: true }
+  }
+
+  workImRoute(push: WorkImPush): StoredBotImBinding | undefined {
+    const work = this.getBoardWorkIfAttached(push.workId)
+    if (!work || work.spaceId !== push.spaceId || work.botId !== push.botId ||
+        work.deletionPending || work.deletionCommitted) return
+    const channels = this.workImChannels(work)
+    if (!channels) return
+    return this.spaceImTargets(push.spaceId, push.botId).find(
+      (route) => route.id === push.bindingId && channels[route.binding.kind] &&
+        botWorkTargetAllowed(work.imOwnerBinding, route)
+    )
+  }
+
+  pendingWorkImPushes(realm: string, principal: string, busy: readonly string[], channelKey?: string): WorkImPush[] {
+    // Rank only ready destinations, before LIMIT. Several projects can share a single personal conversation.
+    return this.rows(`WITH heads AS (
+      SELECT p.rowid AS seq, COALESCE(p.queue_seq,p.created_at*1024) AS stamp, ROW_NUMBER() OVER (
+        PARTITION BY b.channel_key ORDER BY COALESCE(p.queue_seq,p.created_at*1024),p.rowid
+      ) AS position
+      FROM bot_work_im_pushes p
+      JOIN bot_im_routes r ON r.id=p.binding_id AND r.realm=? AND r.principal=?
+      JOIN bot_im_bindings b ON b.id=r.id AND b.online=1 AND b.revoked=0
+      JOIN bots bot ON bot.id=p.bot_id AND bot.archived=0 AND bot.deleting=0
+      WHERE p.status='pending' AND json_extract(r.binding_json,'$.state')='active'
+        ${channelKey ? "AND b.channel_key=?" : ""}
+        AND b.grant_version=json_extract(r.binding_json,'$.version')
+        ${busy.length ? "AND json_extract(r.binding_json,'$.conversationKey') NOT IN (SELECT value FROM json_each(?))" : ""}
+        -- A fallback awaiting its own question card is not a deliverable queue head.
+        AND (p.milestone!='blocked' OR NOT EXISTS (
+          SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=p.work_id AND i.state='pending'
+            AND i.binding_id=p.binding_id AND i.im_delivery='pending'
+            AND p.dedupe_key=(p.work_id||':'||p.channel_type||':'||p.binding_id||':blocked:'||p.board_epoch||':'||i.request_id)
+        ))
+    )
+    SELECT p.*,h.stamp FROM heads h JOIN bot_work_im_pushes p ON p.rowid=h.seq WHERE h.position=1
+      ORDER BY h.stamp,p.rowid LIMIT 30`, [
+        realm, principal, ...(channelKey ? [channelKey] : []), ...(busy.length ? [JSON.stringify(busy)] : [])
+      ]).map(row => ({
+      deliveryOrder: Number(row.stamp),
+      id: String(row.id), workId: String(row.work_id), spaceId: String(row.space_id),
+      botId: String(row.bot_id), bindingId: String(row.binding_id), text: String(row.payload_text)
+    }))
+  }
+
+  claimWorkImPush(id: string): boolean {
+    // A claim survives a crash. An uncertain external submission must never be replayed.
+    this.db.run("UPDATE bot_work_im_pushes SET status='failed',updated_at=? WHERE id=? AND status='pending'", [this.now(), id])
+    return this.db.getRowsModified() === 1
+  }
+
+  settleWorkImPush(id: string, state: "sent" | "revoked"): void {
+    this.db.run("UPDATE bot_work_im_pushes SET status=?,updated_at=? WHERE id=? AND status=?",
+      [state, this.now(), id, state === "sent" ? "failed" : "pending"])
+  }
+
+  private queueWorkImPushes(workId: string, milestone: WorkImMilestone): void {
+    const work = this.getBoardWorkIfAttached(workId)
+    if (!work?.spaceId || (work.featureSlug && milestone !== "done")) return
+    const channels = this.workImChannels(work)
+    if (!channels) return
+    const projectName = work.workspace?.kind === "project" ? work.workspace.projectName : work.projectId ?? "项目"
+    const qualifier = milestone === "blocked" ? work.blockedInfo?.requestId ?? work.blockedInfo?.kind ?? "" : ""
+    const targets = this.spaceImTargets(work.spaceId, work.botId)
+    const question = milestone === "blocked" && work.blockedInfo?.kind === "user_input"
+    // This notice is the card's fallback. It must never reveal the question on a second channel.
+    const questionBinding = question && (
+      (work.blockedInfo?.requestId && this.getWorkUserInputByRequestId(work.blockedInfo.requestId)?.bindingId) ||
+      botAttentionTarget(targets, this.getImNotificationSettings().attention, work.imOwnerBinding)?.id
+    )
+    for (const route of targets) {
+      if (question && route.id !== questionBinding) continue
+      const kind = route.binding.kind
+      if (!channels[kind] || !botWorkTargetAllowed(work.imOwnerBinding, route)) continue
+      if (milestone === "cancelled" && !this.rows(`SELECT 1 FROM bot_work_im_pushes
+        WHERE work_id=? AND channel_type=? AND binding_id=? AND status='sent' LIMIT 1`, [workId, kind, route.id]).length) continue
+      const key = [workId, kind, route.id, milestone, work.boardEpoch, qualifier].join(":")
+      const text = workImMilestoneText(work, milestone, kind === "dm" ? projectName : undefined)
+      const now = this.now()
+      this.db.run(`INSERT OR IGNORE INTO bot_work_im_pushes
+        (id,work_id,space_id,bot_id,channel_type,binding_id,milestone,board_epoch,dedupe_key,status,payload_text,created_at,updated_at,queue_seq)
+        VALUES(?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)`,
+        [workImPushId(key), workId, work.spaceId, work.botId, kind, route.id, milestone, work.boardEpoch, key, text, now, now, nextImDeliveryOrder()])
+    }
+  }
+
+  private revokeSpaceImPushes(where: string, args: string[]): void {
+    this.db.run(`UPDATE bot_work_im_pushes SET status='revoked',updated_at=? WHERE status='pending' AND ${where}`,
+      [this.now(), ...args])
+  }
+
+  /** A result can outlive the request and even a complete unbind/rebind cycle. */
+  private currentProjectMainSource(taskId: string, botId: string, threadId: string): boolean {
+    return !!this.rows(`SELECT 1 FROM bot_tasks t JOIN bot_spaces s
+      ON s.id=t.space_id AND s.main_thread_id=t.thread_id AND s.default_bot_id=t.bot_id
+      WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.work_id IS NULL AND t.project_knowledge_revoked=0`,
+      [taskId, botId, threadId])[0]
+  }
+
+  spaceProjectIds(spaceId: string): string[] {
+    return this.rows(`SELECT entity_id FROM bot_space_entities
+      WHERE space_id=? AND entity_type='harness_project' ORDER BY entity_id`, [spaceId]).map(row => String(row.entity_id))
+  }
+
+  /** Authorize the physical thread of this live request, including independent project work. */
+  projectKnowledgeIds(taskId: string, projectId?: string): string[] {
+    return this.rows(`SELECT e.entity_id FROM bot_tasks t
+      JOIN bot_spaces s ON s.id=t.space_id AND s.default_bot_id=t.bot_id
+      JOIN bot_space_entities e ON e.space_id=s.id AND e.entity_type='harness_project'
+      WHERE t.id=? AND t.project_knowledge_revoked=0 AND t.state IN ('running','waiting_user')
+        AND (t.mock_source_json IS NULL OR EXISTS (SELECT 1 FROM space_im_channels c
+          WHERE c.space_id=t.space_id AND c.bot_id=t.bot_id AND c.sync_enabled=1
+          AND c.binding_id=json_extract(t.mock_source_json,'$.bindingId')))
+        AND json_extract(t.thread_context_json,'$.groupScopeId') IS NULL AND json_extract(t.origin_json,'$.groupId') IS NULL
+        AND ((t.work_id IS NULL AND t.thread_id=s.main_thread_id) OR EXISTS (
+          SELECT 1 FROM bot_work_items w WHERE w.id=t.work_id AND w.bot_id=t.bot_id
+            AND w.space_id=s.id AND w.thread_id=t.thread_id AND w.parent_thread_id=s.main_thread_id
+            AND w.audience_key='space:'||s.id AND ${VISIBLE_BOARD_WORK}
+            AND (w.conversation_json IS NULL OR json_extract(w.conversation_json,'$.state')='bound')))
+        ${projectId === undefined ? "" : "AND e.entity_id=?"} ORDER BY e.entity_id`,
+      projectId === undefined ? [taskId] : [taskId, projectId])
+      .map(row => String(row.entity_id))
+  }
+
+  private setEntityBot(entityType: BotSpaceEntityType, entityId: string, botId: string | null): void {
+    this.transaction(() => {
+      const current = this.rows(`SELECT s.* FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
+        WHERE e.entity_type=? AND e.entity_id=?`, [entityType, entityId])[0]
+      if ((current?.default_bot_id ?? null) === botId) return
+      if (current && this.rows("SELECT 1 FROM bot_work_items WHERE space_id=? LIMIT 1", [String(current.id)]).length)
+        throw new BotError("CONFLICT", "该项目已有任务历史，一期暂不支持更换或解除负责 Bot")
+      if (botId !== null && this.getBot(botId).deleting) throw new BotError("CONFLICT", "Bot 正在删除")
+      const now = this.now()
+      if (current) {
+        if (typeof current.default_bot_id === "string") {
+          const oldBotId = current.default_bot_id
+          const oldGroup = this.spaceImChannels(String(current.id), oldBotId).find(item => item.channelType === "group")
+          if (oldGroup?.bindingId) {
+            const prior = this.im.get(oldBotId, oldGroup.bindingId)
+            this.revokeImChannel(oldBotId, oldGroup.bindingId, prior.grantVersion)
+          }
+          this.db.run(`UPDATE space_im_channels SET sync_enabled=0,updated_at=?
+            WHERE space_id=? AND bot_id=? AND channel_type='dm'`, [now, String(current.id), oldBotId])
+          this.revokeSpaceImPushes("space_id=? AND bot_id=? AND channel_type='dm'", [String(current.id), oldBotId])
+        }
+        // A later rebind to the same Bot reopens the same physical main thread. Old requests
+        // and their outstanding callbacks must not regain the previous assignment's access.
+        if (current.main_thread_id) this.db.run(`UPDATE bot_tasks SET project_knowledge_revoked=1
+          WHERE thread_id=? AND project_knowledge_revoked=0 AND space_id=? AND bot_id=?`,
+          [String(current.main_thread_id), String(current.id), String(current.default_bot_id)])
+        this.db.run("UPDATE bot_spaces SET default_bot_id=?,main_thread_id=NULL,updated_at=? WHERE id=?",
+          [botId, now, String(current.id)])
+      } else {
+        const spaceId = randomUUID()
+        this.db.run("INSERT INTO bot_spaces(id,default_bot_id,created_at,updated_at) VALUES(?,?,?,?)",
+          [spaceId, botId, now, now])
+        this.db.run("INSERT INTO bot_space_entities(space_id,entity_type,entity_id,created_at) VALUES(?,?,?,?)",
+          [spaceId, entityType, entityId, now])
+      }
+      this.changed()
+    })
+  }
+
+  setProjectConfig(projectId: string, botId: string | null): BotProjectConfig | null {
+    this.setEntityBot("harness_project", projectId, botId)
+    return this.getProjectConfig(projectId)
+  }
+
+  requireProjectConfig(projectId: string): BotProjectConfig {
+    const config = this.getProjectConfig(projectId)
+    if (!config) throw new BotError("CONFLICT", "请先为该项目绑定负责 Bot")
+    this.requireBoardBot(config.defaultBotId)
+    return config
+  }
+
+  projectMainThreadId(config: BotProjectConfig): string {
+    const key = createHash("sha256").update(`${config.spaceId}:${config.defaultBotId}`).digest("hex").slice(0, 16)
+    return `bot-space-${key}`
+  }
+
+  ensureProjectMainThread(
+    projectId: string, prepare: (config: BotProjectConfig) => void
+  ): BotProjectConfig {
+    return this.transaction(() => {
+      const config = this.requireProjectConfig(projectId)
+      if (!config.mainThreadId) {
+        this.db.run("UPDATE bot_spaces SET main_thread_id=?,updated_at=? WHERE id=?",
+          [this.projectMainThreadId(config), this.now(), config.spaceId])
+        this.changed()
+      }
+      const updated = this.requireProjectConfig(projectId)
+      prepare(updated)
+      return updated
+    })
+  }
+
+  private requireBoardBot(botId: string): BotDefinition {
+    const bot = this.getBot(botId)
+    if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "请先恢复 Bot")
+    return bot
+  }
+
+  private assertBotHasNoSpaceHistory(botId: string): void {
+    if (this.rows("SELECT 1 FROM bot_spaces WHERE default_bot_id=? LIMIT 1", [botId]).length ||
+        this.rows("SELECT 1 FROM bot_work_items WHERE bot_id=? AND space_id IS NOT NULL LIMIT 1", [botId]).length)
+      throw new BotError("CONFLICT", "该 Bot 仍绑定项目或拥有项目任务历史，请先解绑或处理相关项目后再删除")
+  }
+
+  getWorkBrowserTabs(scope: string): WorkBrowserTab[] | undefined {
+    const [workId, botId] = scope.slice(5).split("--")
+    const row = this.rows("SELECT tabs_json FROM bot_work_browser_tabs WHERE work_id=? AND bot_id=?", [workId, botId])[0]
+    return row ? JSON.parse(String(row.tabs_json)) : undefined
+  }
+
+  setWorkBrowserTabs(scope: string, tabs: WorkBrowserTab[]): void {
+    const [workId, botId] = scope.slice(5).split("--")
+    if (!tabs.length) {
+      this.db.run("DELETE FROM bot_work_browser_tabs WHERE work_id=? AND bot_id=?", [workId, botId])
+      return
+    }
+    this.db.run(`INSERT INTO bot_work_browser_tabs(work_id,bot_id,tabs_json)
+      SELECT id,bot_id,? FROM bot_work_items WHERE id=? AND bot_id=? AND detached=0 AND deleting=0
+      ON CONFLICT(work_id) DO UPDATE SET tabs_json=excluded.tabs_json WHERE bot_work_browser_tabs.bot_id=excluded.bot_id`,
+      [JSON.stringify(tabs), workId, botId])
+    if (!this.db.getRowsModified()) throw new BotError("CONFLICT", "任务已变化，无法保存网页标签")
+  }
+
+  getBoardWork(workId: string): BotBoardWorkItem {
+    const work = this.getBoardWorkIfAttached(workId)
+    if (!work) throw new BotError("NOT_FOUND", "任务不存在")
+    return work
+  }
+
+  boardWorkOrdinal(workId: string): number {
+    return Number(this.rows("SELECT ordinal FROM bot_work_items WHERE id=?", [workId])[0].ordinal)
+  }
+
+  boardSettlementWork(workId: string, botId: string): BotBoardWorkItem | undefined {
+    const work = this.getBoardWorkIfAttached(workId)
+    return work?.botId === botId ? work : undefined
+  }
+
+  // Check a pending submission reminder without fetching activity, publications or history.
+  workUpdateBoard(workId: string) {
+    return this.rows(`SELECT w.id,w.bot_id AS botId,w.board_epoch AS boardEpoch,w.board_status AS boardStatus,
+      w.feature_slug AS featureSlug,w.completion_policy AS completionPolicy FROM bot_work_items w
+      WHERE w.id=? AND w.deleting=0 AND ${VISIBLE_BOARD_WORK}`, [workId])[0] as
+        Pick<BotBoardWorkItem, "id" | "botId" | "boardEpoch" | "boardStatus" | "featureSlug" | "completionPolicy"> | undefined
+  }
+
+  private getBoardWorkIfAttached(workId: string): BotBoardWorkItem | undefined {
+    const row = this.rows("SELECT bot_id FROM bot_work_items WHERE id=? AND detached=0", [workId])[0]
+    return row ? this.readWork(String(row.bot_id), workId) : undefined
+  }
+
+  private assertBoardNotCancelled(work: BotWorkItem): void {
+    if (work.boardStatus === "cancelled")
+      throw new BotError("CONFLICT", "任务已取消，无法通过追问或继续重新开启")
+  }
+
+  assertBoardDraftStarted(work: BotWorkItem): void {
+    if (work.boardStatus === "todo")
+      throw new BotError("CONFLICT", "请先从看板启动任务")
+  }
+
+  hasRunningBoardWork(workId: string): boolean {
+    return this.rows("SELECT 1 FROM bot_tasks WHERE work_id=? AND state IN ('running','waiting_user') LIMIT 1", [workId]).length > 0
+  }
+
+  boardCommandReceipt<T>(id: string, payload: unknown): T | undefined {
+    return this.workCommandReceipt(`board:${id}`, JSON.stringify(payload))
+  }
+
+  boardCommand<T>(id: string, payload: unknown, action: () => T): T {
+    return this.transaction(() => this.workCommand(`board:${id}`, JSON.stringify(payload), action))
+  }
+
+  featureCutoverNotice(): BotBoardFeatureCutoverNotice {
+    return this.workCommandReceipt<BotBoardFeatureCutoverNotice>("migration:m3-feature-board-cutover", "m3")!
+  }
+
+  dismissFeatureCutoverNotice(): void {
+    this.db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.dismissed',json('true')) WHERE command_id=?",
+      ["migration:m3-feature-board-cutover"])
+    this.changed()
+  }
+
+  private readonly activeFeatureWhere = `w.entity_type IS NOT NULL AND w.entity_type='harness_project' AND w.entity_id IS NOT NULL AND w.feature_slug IS NOT NULL
+    AND w.board_status IN ('todo','in_progress','in_review','blocked') AND w.detached=0 AND w.deleting=0`
+
+  activeFeatureWork(projectId: string, slug: string): BotBoardWorkItem | undefined {
+    const work = this.rows(`SELECT w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere}
+      AND w.entity_id=? AND w.feature_slug=?`, [projectId, slug])[0]
+    return work ? this.getBoardWork(String(work.id)) : undefined
+  }
+
+  activeFeatureWorkMap(projectId: string): Map<string, string> {
+    return new Map(this.rows(`SELECT w.feature_slug,w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere} AND w.entity_id=?`,
+      [projectId]).map(row => [String(row.feature_slug), String(row.id)]))
+  }
+
+  listActiveFeatureWorks(projectId?: string): BotBoardWorkItem[] {
+    return this.rows(`SELECT w.id FROM bot_work_items w INDEXED BY bot_work_entity_feature_active WHERE ${this.activeFeatureWhere}${projectId ? " AND w.entity_id=?" : ""}`,
+      projectId ? [projectId] : []).map(row => this.getBoardWork(String(row.id)))
+  }
+
+  featureWorkId(projectId: string, slug: string): string | null {
+    const row = this.rows(`SELECT id FROM bot_work_items WHERE entity_type='harness_project' AND entity_id=? AND feature_slug=?
+      AND detached=0 AND deleting=0 ORDER BY state='active' DESC, ordinal DESC LIMIT 1`, [projectId, slug])[0]
+    return row ? String(row.id) : null
+  }
+
+  workFeatureOwner(workId: string): BotBoardWorkItem | undefined {
+    const row = this.rows(`SELECT id FROM bot_work_items WHERE id=? AND detached=0 AND deleting=0
+      AND entity_type='harness_project' AND entity_id IS NOT NULL AND feature_slug IS NOT NULL`, [workId])[0]
+    return row ? this.getBoardWork(workId) : undefined
+  }
+
+  insertBoardDraft(input: CreateBotDraftWorkInput, workspace?: BotWorkWorkspace, projectCode?: string): BotBoardWorkItem {
+    const project = input.projectId ? this.requireProjectConfig(input.projectId) : undefined
+    if (input.featureSlug && !project) throw new BotError("INVALID_INPUT", "Feature 任务必须关联项目")
+    const bot = this.requireBoardBot(project?.defaultBotId ?? input.botId ?? "")
+    if (project && (!project.mainThreadId || (input.botId && input.botId !== bot.id)))
+      throw new BotError("CONFLICT", "项目主会话或负责 Bot 不匹配")
+    const id = randomUUID()
+    this.insertWorkItem(id, bot.id, project?.mainThreadId ?? bot.threadId, input.title, input.goal,
+      undefined, workspace, { spaceId: project?.spaceId, projectId: project?.projectId, projectCode, status: "todo",
+        syncToGroup: input.syncToGroup, featureSlug: input.featureSlug })
+    return this.getBoardWork(id)
+  }
+
+  ensureFeatureWork(
+    projectId: string,
+    slug: string,
+    title: string,
+    workspace?: BotWorkWorkspace,
+    projectCode?: string
+  ): BotBoardWorkItem {
+    return this.transaction(() => {
+      const linked = this.featureWorkId(projectId, slug)
+      if (linked) return this.getBoardWork(linked)
+      const project = this.requireProjectConfig(projectId)
+      const bot = this.requireBoardBot(project.defaultBotId)
+      if (!project.mainThreadId) throw new BotError("CONFLICT", "项目主会话尚未就绪")
+      const id = randomUUID()
+      const displayTitle = (title.trim() || slug).slice(0, 160)
+      try {
+        this.insertWorkItem(id, bot.id, project.mainThreadId, displayTitle,
+          DEFAULT_FEATURE_GOAL, undefined, workspace,
+          { spaceId: project.spaceId, projectId, projectCode, featureSlug: slug,
+            status: "todo" })
+        this.changed()
+        return this.getBoardWork(id)
+      } catch (error) {
+        if (!isActiveFeatureConstraint(error)) throw error
+        const raced = this.activeFeatureWork(projectId, slug)
+        if (!raced) throw error
+        return raced
+      }
+    })
+  }
+
+  updateBoardMetadata(work: BotBoardWorkItem, meta: BotBoardWorkMeta): BotBoardWorkItem {
+    if (work.featureSlug && meta.syncToGroup !== undefined)
+      throw new BotError("INVALID_INPUT", "特性通知由招乎通知设置统一管理")
+    const fields = {
+      title: meta.title, goal: meta.goal,
+      sync_to_group: meta.syncToGroup === undefined ? undefined : Number(meta.syncToGroup)
+    }
+    const values = Object.entries(fields).filter(([, value]) => value !== undefined)
+    if (!values.length) return work
+    this.db.run(`UPDATE bot_work_items SET ${values.map(([key]) => `${key}=?`).join(",")},
+      version=version+1,updated_at=? WHERE id=? AND version=?`,
+      [...values.map(([, value]) => value), this.now(), work.id, work.version])
+    if (!this.db.getRowsModified()) throw new BotError("CONFLICT", "工作状态已变化，请刷新")
+    if (meta.syncToGroup === false) this.revokeSpaceImPushes("work_id=?", [work.id])
+    this.changed()
+    return this.getBoardWork(work.id)
+  }
+
+  markBoardRead(workId: string, throughEventId: number): boolean {
+    if (!Number.isSafeInteger(throughEventId) || throughEventId <= 0)
+      throw new BotError("INVALID_INPUT", "事件编号无效")
+    return this.transaction(() => {
+      this.assertWorkNotDeleting(this.getBoardWork(workId))
+      // Only the latest handoff can be unread. A stale acknowledgement must not clear a newer one.
+      this.db.run("UPDATE bot_work_events SET unread=0 WHERE work_id=? AND id=? AND unread=1", [workId, throughEventId])
+      if (!this.db.getRowsModified()) return false
+      this.workInvalidations.mark(workId)
+      this.changed()
+      return true
+    })
+  }
+
+  saveBoardAttachments(taskId: string, attachments: NonNullable<BotBoardWorkItem["attachments"]>): void {
+    const record = { kind: "bot-file-delivery", files: attachments.map(item => item.file),
+      sources: attachments.map(item => item.source) }
+    this.db.run("UPDATE bot_tasks SET delivered_files_json=? WHERE id=? AND state='completed'",
+      [JSON.stringify(record), taskId])
+  }
+
+  private boardDelivery(work: BotBoardWorkItem, raw: unknown) {
+    const files = parseBotFileDelivery(raw, work.taskOriginKind === "chat" ? BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT : undefined)
+    if (!files) return []
+    const { sources } = JSON.parse(String(raw))
+    if (!Array.isArray(sources) || sources.length !== files.length) return []
+    const projectScope = work.spaceId ? { projectMainThreadId: work.parentThreadId } : {}
+    return files.map((file, i) => ({ file, source: { ...sources[i], ...projectScope } }))
+  }
+
+  private publishedBoardAttachments(work: BotBoardWorkItem, packet: BotWorkResultPublication) {
+    const projectScope = work.spaceId ? { projectMainThreadId: work.parentThreadId } : {}
+    return packet.attachments.flatMap(({ owner, assistantMessageId, file, fileIndex, callId }) =>
+      (!owner || (owner.workId === work.id && owner.threadId === work.threadId)) && assistantMessageId && file.attachmentPath
+        ? [{ file, source: { threadId: work.threadId, assistantMessageId, fileIndex, callId, ...projectScope } }] : [])
+  }
+
+  boardAttachments(work: BotBoardWorkItem): BotBoardWorkItem["attachments"] {
+    if (work.deletionPending || work.deletionCommitted || work.featureSlug || work.source) return
+    const rows = this.rows(`SELECT delivered_files_json FROM bot_tasks WHERE work_id=? AND thread_id=?
+      AND state='completed' AND delivered_files_json IS NOT NULL AND json_type(delivered_files_json,'$.sources')='array'
+      ORDER BY rowid DESC`, [work.id, work.threadId])
+    const attachments = rows.flatMap(row => this.boardDelivery(work, row.delivered_files_json))
+    if (work.taskOriginKind === "manual") return rows.length ? attachments : undefined
+    const packet = this.acknowledgedWorkPacket(work)
+    if (packet) attachments.push(...this.publishedBoardAttachments(work, packet))
+    if (!packet && !rows.length) return
+    const seen = new Set<string>()
+    return attachments.filter(({ source }) => {
+      const key = JSON.stringify([source.threadId, source.callId, source.fileIndex])
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }
+
+  boardEventCursor(): number {
+    return Number(this.rows("SELECT max(id) AS id FROM bot_work_events")[0].id ?? 0)
+  }
+
+  boardHandoffsSince(cursor: number) {
+    return this.rows(`SELECT e.id,e.work_id,e.to_status,e.body,w.task_key,w.title,w.thread_id
+      FROM bot_work_events e JOIN bot_work_items w ON w.id=e.work_id
+      WHERE e.id>? AND e.unread=1 AND ${VISIBLE_BOARD_WORK} ORDER BY e.id`, [cursor]).map(row => ({
+      eventId: Number(row.id), workId: String(row.work_id), threadId: String(row.thread_id),
+      taskKey: String(row.task_key), title: String(row.title), status: row.to_status as WorkImMilestone,
+      summary: String(row.body)
+    }))
+  }
+
+  boardTimeline(workId: string, beforeId?: number): BotBoardTimeline {
+    const work = this.getBoardWork(workId)
+    this.assertWorkNotDeleting(work)
+    if (beforeId !== undefined && (!Number.isSafeInteger(beforeId) || beforeId <= 0))
+      throw new BotError("INVALID_INPUT", "时间线位置无效")
+    // Check later comments across page boundaries so each delivery appears exactly once.
+    const rows = this.rows(`SELECT e.id,e.kind,e.actor,e.body,e.created_at AS createdAt,e.from_status AS fromStatus,
+      e.to_status AS toStatus,t.delivered_files_json FROM bot_work_events e
+      LEFT JOIN bot_tasks t ON e.kind='comment' AND e.actor='bot' AND t.id=e.source_task_id
+        AND t.work_id=e.work_id AND t.thread_id=? AND t.state='completed' AND t.delivered_files_json IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_work_events newer WHERE newer.work_id=e.work_id
+          AND newer.kind='comment' AND newer.actor='bot' AND newer.source_task_id=e.source_task_id AND newer.id>e.id)
+      WHERE e.work_id=? AND e.id<? ORDER BY e.id DESC LIMIT 51`,
+      [work.threadId, workId, beforeId ?? Number.MAX_SAFE_INTEGER])
+    const items = rows.slice(0, 50).reverse().map(({ delivered_files_json, ...event }) => {
+      const attachments = !work.source && !work.featureSlug && delivered_files_json
+        ? this.boardDelivery(work, delivered_files_json) : undefined
+      return attachments?.length ? { ...event, attachments } : event
+    }) as unknown as BotBoardTimeline["items"]
+    const conclusion = work.resultConclusion?.detail ?? work.resultConclusion?.summary
+    const [count] = this.rows(`SELECT count(*) AS n,
+      count(*) FILTER (WHERE actor='bot' AND body=?) AS hasResultComment
+      FROM bot_work_events WHERE work_id=? AND kind='comment'`, [conclusion ?? null, workId])
+    return { items, beforeId: rows.length > 50 ? items[0].id : null, commentCount: Number(count.n),
+      ...(count.hasResultComment ? { hasResultComment: true } : {}) }
+  }
+
+  recordBoardComment(workId: string, actor: "user" | "bot", key: string, body: string, taskId?: string, createdAt?: number): void {
+    const old = this.rows("SELECT body FROM bot_work_events WHERE work_id=? AND event_key=?", [workId, key])[0]
+    if (old) {
+      if (old.body !== body) throw new BotError("CONFLICT", "评论请求标识已用于不同内容")
+      return
+    }
+    this.db.run(`INSERT INTO bot_work_events(work_id,event_key,kind,actor,actor_id,source_task_id,body,created_at)
+      SELECT id,?,'comment',?,CASE WHEN ?='bot' THEN bot_id END,?,?,? FROM bot_work_items WHERE id=?`,
+      [key, actor, actor, taskId ?? null, body, createdAt ?? this.now(), workId])
+    this.workInvalidations.mark(workId)
+    this.changed()
+  }
+
+  addBoardBotComment(work: BotBoardWorkItem, task: BotTask, requestKey: string, body: string): void {
+    const key = `bot:${task.id}:${requestKey}`
+    const review = this.workResultReview(work.id)
+    if (this.workResultReviewActiveForExecution(task.id)) {
+      if (!review || review.phase !== "executing" || (review.repairTaskId ?? review.executionTaskId) !== task.id)
+        throw new BotError("CONFLICT", "任务交付已变化")
+      const prior = review.boardComment
+      if (prior && prior.executionId === task.id && prior.key === key && prior.body !== body)
+        throw new BotError("CONFLICT", "评论请求标识已用于不同内容")
+      this.saveWorkResultReview(work.id, { ...review, boardComment: { executionId: task.id, key, body } })
+      return
+    }
+    if ((task.origin.kind === "work" || task.origin.kind === "schedule") && task.origin.delivery?.confirmBeforeSending)
+      throw new BotError("CONFLICT", "交付尚需确认，不能直接发布评论")
+    this.recordBoardComment(work.id, "bot", key, body, task.id)
+  }
+
+  private recordBoardStatus(workId: string, from: BotWorkBoardStatus, to: BotWorkBoardStatus,
+    actor: BotBoardActor, body = "", silent = false, createdAt?: number): void {
+    if (from === to) return
+    const unread = actor !== "user" && !silent && Object.hasOwn(WORK_IM_MILESTONES, to)
+    this.db.run("UPDATE bot_work_events SET unread=0 WHERE work_id=? AND unread=1", [workId])
+    this.db.run(`INSERT INTO bot_work_events(work_id,event_key,kind,actor,actor_id,body,from_status,to_status,created_at,unread)
+      SELECT id,'status:'||version,'status',?,CASE WHEN ?='bot' THEN bot_id END,?,?,?,?,?
+      FROM bot_work_items WHERE id=?`, [actor, actor, body, from, to, createdAt ?? this.now(), Number(unread), workId])
+  }
+
+  /** Called in settleRun's transaction after the execution has stopped. The
+   * review owns publication of the note just as it owns the returned files. */
+  recordWorkUpdateNote(task: BotTask, note: NonNullable<PendingWorkUpdate["updateNote"]>, reviewPending: boolean): void {
+    if (!task.workId) return
+    const key = `bot:${task.id}:${note.key}`
+    if (reviewPending) {
+      const review = this.workResultReview(task.workId)
+      if (review?.executionTaskId === task.id && review.phase === "waiting")
+        this.saveWorkResultReview(task.workId, { ...review, boardComment: { executionId: task.id, key, body: note.body } })
+      return
+    }
+    if ((task.origin.kind === "work" || task.origin.kind === "schedule") && task.origin.delivery?.confirmBeforeSending)
+      return
+    this.recordBoardComment(task.workId, "bot", key, note.body, task.id)
+  }
+
+  transitionBoardStatusWithCas(
+    workId: string, epoch: number, from: BotWorkBoardStatus, to: BotWorkBoardStatus,
+    options: { bumpEpoch?: boolean; lastCheck?: BotWorkLastCheck; review?: BotWorkReviewInfo;
+      blocked?: BotWorkBlockedInfo; clearDispatchStop?: boolean; silent?: boolean; actor?: BotBoardActor; restoredAt?: number } = {}
+  ): boolean {
+    return this.transaction(() => {
+      const closed = to === "done" || to === "cancelled"
+      const now = options.restoredAt ?? this.now()
+      this.db.run(`UPDATE bot_work_items SET board_status=?,board_epoch=board_epoch+?,state=?,closed_at=?,
+        review_info_json=?,blocked_info_json=?,last_check_json=COALESCE(?,last_check_json),
+        recent_progress_json=COALESCE(?,recent_progress_json),
+        dispatch_stopped=CASE WHEN ?='cancelled' THEN 1 WHEN ? THEN 0 ELSE dispatch_stopped END,updated_at=?,version=version+1
+        WHERE id=? AND board_epoch=? AND board_status=? AND detached=0`,
+        [to, Number(Boolean(options.bumpEpoch)), closed ? "completed" : "active", closed ? now : null,
+          options.review ? JSON.stringify(options.review) : null, options.blocked ? JSON.stringify(options.blocked) : null,
+          options.lastCheck ? JSON.stringify(options.lastCheck) : null,
+          options.lastCheck ? this.recentProgressUpdate(workId, options.lastCheck) : null,
+          to, Number(Boolean(options.clearDispatchStop)),
+          now, workId, epoch, from])
+      if (!this.db.getRowsModified()) return false
+      this.recordBoardStatus(workId, from, to, options.actor ?? "system",
+        options.blocked?.reason ?? options.review?.summary ?? options.lastCheck?.summary, options.silent, options.restoredAt)
+      if (closed) {
+        this.revokeWorkUserInputs(workId)
+        this.pauseBoardSchedules(workId, to)
+        if (to === "cancelled") this.revokeSpaceImPushes("work_id=? AND milestone IN ('blocked','in_review')", [workId])
+      }
+      if (!options.silent && Object.hasOwn(WORK_IM_MILESTONES, to) &&
+          (from !== to || (to === "blocked" && options.blocked?.kind === "user_input")))
+        this.queueWorkImPushes(workId, to as WorkImMilestone)
+      this.changed()
+      return true
+    })
+  }
+
+  getWorkUserInputByRequestId(requestId: string): WorkUserInput | undefined {
+    const row = this.rows("SELECT * FROM bot_work_user_inputs WHERE request_id=?", [requestId])[0]
+    return row && workUserInputFromRow(row)
+  }
+
+  getPendingWorkUserInput(workId: string): WorkUserInput | undefined {
+    const row = this.rows(`SELECT i.* FROM bot_work_user_inputs i JOIN bot_work_items w ON w.id=i.work_id
+      WHERE i.work_id=? AND i.state='pending' AND i.expected_board_epoch=w.board_epoch
+      AND w.deleting=0 AND w.detached=0 AND w.board_status='blocked'
+      AND json_extract(w.blocked_info_json,'$.requestId')=i.request_id
+      ORDER BY i.created_at DESC LIMIT 1`, [workId])[0]
+    return row && workUserInputFromRow(row)
+  }
+
+  /** The paused turn belongs to its question or its single post-restart continuation. */
+  retainedGroupWorkQuestion(task: BotTask): boolean {
+    const source = mentionScope(task)
+    if (!task.workId || task.spaceId || !source) return false
+    return this.rows(`SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=? AND i.task_id=? AND i.binding_id=?
+      AND (i.state IN ('pending','answered_pending_resume') OR (i.state='resumed' AND EXISTS
+        (SELECT 1 FROM bot_tasks t WHERE t.request_id='work-input-resume-'||i.request_id AND t.work_id=i.work_id)))
+      LIMIT 1`, [task.workId, task.id, source.bindingId]).length > 0
+  }
+
+  recordWorkUserInput(input: {
+    requestId: string; workId: string; taskId: string; expectedBoardEpoch: number
+    bindingId?: string; payload: UserInputRequest
+  }): boolean {
+    return this.transaction(() => {
+      const work = this.getBoardWorkIfAttached(input.workId)
+      if (!work || work.deletionPending || work.deletionCommitted || work.boardEpoch !== input.expectedBoardEpoch ||
+          !["in_progress", "blocked"].includes(work.boardStatus)) return false
+      const prior = this.getWorkUserInputByRequestId(input.requestId)
+      if (prior) return prior.state === "pending" && prior.workId === input.workId && prior.taskId === input.taskId
+      const now = this.now()
+      const payload = { ...input.payload, createdAt: formatHookDateTime(input.payload.createdAt) ?? formatHookDateTime(now) }
+      this.db.run(`INSERT INTO bot_work_user_inputs
+        (request_id,work_id,task_id,expected_board_epoch,binding_id,payload_json,state,created_at,im_delivery)
+        VALUES(?,?,?,?,?,?,'pending',?,?)`, [input.requestId, work.id, input.taskId, work.boardEpoch,
+        input.bindingId ?? null, JSON.stringify(payload), now, input.bindingId ? "pending" : null])
+      return this.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, "blocked", {
+        blocked: {
+          kind: "user_input", requestId: input.requestId, sinceAt: now,
+          reason: input.payload.questions[0]?.question.slice(0, 500) || "等待你的回答",
+          actionHint: "请在任务详情或招乎中回复问题"
+        }
+      })
+    })
+  }
+
+  workUserInputForImReference(reference: { code: string } | { cardTag: string }): WorkUserInput | undefined {
+    const row = this.rows(`SELECT i.* FROM bot_work_user_input_im_refs r JOIN bot_work_user_inputs i
+      ON i.request_id=r.request_id WHERE r.key=?`, [this.workUserInputImReferenceKey(reference)])[0]
+    return row && workUserInputFromRow(row)
+  }
+
+  reserveWorkUserInputImReference(requestId: string, reference: { code: string } | { cardTag: string }, answers?: UserInputResponse["answers"]): void {
+    this.transaction(() => {
+      this.db.run(`INSERT OR IGNORE INTO bot_work_user_input_im_refs(key,request_id)
+      SELECT ?,request_id FROM bot_work_user_inputs WHERE request_id=? AND state='pending' AND binding_id IS NOT NULL`,
+      [this.workUserInputImReferenceKey(reference), requestId])
+      if ("code" in reference && answers && this.db.getRowsModified())
+        this.db.run("UPDATE bot_work_user_inputs SET im_progress_json=? WHERE request_id=?",
+          [JSON.stringify({ code: reference.code, answers }), requestId])
+    })
+  }
+
+  private workUserInputImReferenceKey(reference: { code: string } | { cardTag: string }): string {
+    return "code" in reference ? `code:${reference.code}`
+      : `card:${createHash("sha256").update(reference.cardTag).digest("hex")}`
+  }
+
+  finishWorkUserInputDelivery(requestId: string, bindingId: string, delivered: boolean): void {
+    this.transaction(() => {
+      const input = this.getWorkUserInputByRequestId(requestId)
+      if (input?.bindingId !== bindingId || input.state !== "pending") return
+      this.db.run("UPDATE bot_work_user_inputs SET im_delivery=? WHERE request_id=? AND im_delivery='pending'",
+        [delivered ? "sent" : "failed", requestId])
+      if (!this.db.getRowsModified()) return
+      // The fallback enters the shared FIFO only when it becomes deliverable.
+      // Reusing its reservation time could place it ahead of a reply already waiting on this channel.
+      this.db.run(`UPDATE bot_work_im_pushes SET status=?,queue_seq=COALESCE(?,queue_seq),updated_at=?
+        WHERE work_id=? AND binding_id=? AND milestone='blocked' AND status='pending'
+        AND dedupe_key=(work_id||':'||channel_type||':'||binding_id||':blocked:'||board_epoch||':'||?)`,
+        [delivered ? "sent" : "pending", delivered ? null : nextImDeliveryOrder(),
+          this.now(), input.workId, bindingId, requestId])
+    })
+  }
+
+  parkDesktopQuestion(workId: string, taskId: string): boolean {
+    return this.transaction(() => {
+      const input = this.getPendingWorkUserInput(workId)
+      if (input?.taskId !== taskId || this.getTask(taskId).state !== "waiting_user") return false
+      this.db.run("UPDATE bot_work_user_inputs SET im_progress_json=NULL WHERE request_id=?", [input.requestId])
+      this.transition(taskId, "interrupted", "招乎未能恢复执行权限，请在桌面任务详情中继续回答。")
+      return true
+    })
+  }
+
+  resolveLiveWorkUserInput(response: UserInputResponse): boolean {
+    return this.transaction(() => {
+      const input = this.getWorkUserInputByRequestId(response.requestId)
+      if (!input || input.state !== "pending") return false
+      const work = this.getBoardWorkIfAttached(input.workId)
+      if (!work || work.deletionPending || work.deletionCommitted || work.boardEpoch !== input.expectedBoardEpoch ||
+          work.boardStatus !== "blocked" || work.blockedInfo?.requestId !== input.requestId) return false
+      this.saveWorkUserInputResponse(input, response, "resumed")
+      this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress")
+      return true
+    })
+  }
+
+  answerWorkUserInputAfterRestart(workId: string, taskId: string, response: UserInputResponse): void {
+    this.transaction(() => {
+      const input = this.getPendingWorkUserInput(workId)
+      if (!input || input.requestId !== response.requestId || input.taskId !== taskId)
+        throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
+      if (!validWorkUserInputResponse(input.request, response))
+        throw new BotError("INVALID_INPUT", "请检查问题的答案后重新提交。")
+      this.saveWorkUserInputResponse(input, response, "answered_pending_resume")
+      this.enqueueWorkUserInputResume(input, response)
+    })
+  }
+
+  private saveWorkUserInputResponse(input: WorkUserInput, response: UserInputResponse, state: "resumed" | "answered_pending_resume"): void {
+    const now = this.now()
+    this.db.run(`UPDATE bot_work_user_inputs SET state=?,response_json=?,resolved_at=?
+      WHERE request_id=? AND state='pending'`, [state,
+      JSON.stringify({ ...response, submittedAt: formatHookDateTime(now) }), now, response.requestId])
+    if (input.bindingId) this.im.closeGroupInteraction(input.taskId, input.requestId)
+  }
+
+  private enqueueWorkUserInputResume(input: WorkUserInput, response: UserInputResponse): void {
+    const work = this.getBoardWorkIfAttached(input.workId)
+    const requestId = `work-input-resume-${input.requestId}`
+    const enqueued = this.rows("SELECT work_id FROM bot_tasks WHERE request_id=?", [requestId])[0]
+    if (enqueued?.work_id === input.workId) {
+      this.finishWorkUserInputResume(input.requestId)
+      return
+    }
+    if (!work || work.deletionPending || work.deletionCommitted ||
+        !((work.boardStatus === "blocked" && work.boardEpoch === input.expectedBoardEpoch &&
+          work.blockedInfo?.requestId === input.requestId) ||
+          (work.boardStatus === "in_progress" && work.boardEpoch === input.expectedBoardEpoch + 1)))
+      throw new BotError("CONFLICT", "任务状态已变化，该问题已失效。")
+    let groupOrigin: Pick<BotTaskOrigin, "appGroupBindingId" | "appGroupGrantVersion" | "groupReplySource"> | undefined
+    const binding = input.bindingId && !work.spaceId ? this.imGateway.binding(input.bindingId)?.binding : undefined
+    const nativeGroup = !work.spaceId && (binding?.kind === "group" || work.threadContext?.groupScopeId)
+    const row = (work.spaceId || (input.bindingId && nativeGroup)) && this.rows(
+      "SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
+      [input.taskId, work.botId, work.id, work.threadId])[0]
+    const original = row ? this.task(row) : undefined
+    if (nativeGroup && input.bindingId) {
+      this.restoreNativeGroupWork(work, input.bindingId)
+      const context = this.contexts.forBinding(work.botId, input.bindingId)
+      const target = original && this.mentionTarget(original)
+      if (!original || target?.bindingId !== input.bindingId || binding?.state !== "active" ||
+          binding.version !== target.grantVersion || !context?.connected ||
+          context.groupScopeId !== work.threadContext?.groupScopeId) {
+        this.revokeWorkUserInputs(work.id, input.requestId)
+        this.noteWorkActivity(work.id, "原群连接已变化，请在 App 的原任务中继续处理。", true, undefined)
+        return
+      }
+      // Answering a single addressed question cannot convert the private assignment into a group reply.
+      const proof = original.mockSource ?? original.origin.groupReplySource
+      groupOrigin = proof && !proof.personal
+        ? { appGroupBindingId: context.groupScopeId, groupReplySource: proof }
+        : { appGroupBindingId: target.bindingId, appGroupGrantVersion: target.grantVersion }
+    }
+    if (work.boardStatus === "blocked")
+      this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", {
+        bumpEpoch: true, clearDispatchStop: true
+      })
+    const saved = this.getWorkUserInputByRequestId(input.requestId)?.response ?? response
+    const groupRequest = this.rows(`SELECT 1 FROM bot_tasks WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1
+      UNION ALL SELECT 1 FROM bot_exchange_archive WHERE id=? AND json_extract(origin_json,'$.projectGroupRequest')=1 LIMIT 1`,
+      [input.taskId, input.taskId]).length > 0
+    // Project questions can be answered on a different channel. Only the original
+    // task's still-valid group can receive the final reminder, never the answer route.
+    const paused = original && (groupOrigin || (work.spaceId && this.mentionTarget(original))) ? original : undefined
+    const held = paused && this.groupQuestionDelivery(work.id, paused)
+    const resumed = this.enqueue({ botId: work.botId, workId: work.id, requestId, message: "用户已回答重启前的任务提问。" },
+      { kind: "work", sourceTaskId: input.taskId, ...groupOrigin,
+        ...(held ? { delivery: held.delivery } : {}),
+        ...(groupRequest ? { projectGroupRequest: true } : {}),
+        resumedUserInput: { requestId: input.requestId, payload: input.request, response: saved } })
+    if (paused) this.im.resumeReplyMentions(paused, resumed)
+    if (held?.review) {
+      // The answer continues the existing instruction. Keep its author, evidence
+      // boundaries and repair budget. Only the physical execution changes.
+      const review = held.review
+      this.db.run("UPDATE bot_tasks SET work_review_request_id=? WHERE id=?", [review.requestTaskId, resumed.id])
+      this.saveWorkResultReview(work.id, {
+        ...review, delivery: held.delivery,
+        ...(review.repairTaskId ? { repairTaskId: resumed.id } : { executionTaskId: resumed.id }),
+        ...(review.inputExecutionTaskId === input.taskId ? { inputExecutionTaskId: resumed.id } : {}),
+        executionIds: [...new Set([...review.executionIds, input.taskId, resumed.id])]
+      })
+    }
+    this.finishWorkUserInputResume(input.requestId)
+  }
+
+  /** A restart cannot turn a held dispatch into a direct group reply. Preserve
+   * its restriction even if the worker never entered a parent review. */
+  private groupQuestionDelivery(workId: string, paused: BotTask) {
+    const review = this.workResultReview(workId)
+    const owned = review && this.currentWorkReviewScope(paused, review) ? review : undefined
+    const origin = paused.origin
+    const assigned = origin.kind === "work" || origin.kind === "schedule" ? origin.delivery :
+      origin.kind === "user" && origin.groupReplySource ? review?.delivery : undefined
+    const delivery = mergeWorkDelivery(assigned, owned?.delivery)
+    if (!delivery.confirmBeforeSending && !delivery.review) return
+    const active = owned?.phase === "executing" && (owned.repairTaskId ?? owned.executionTaskId) === paused.id &&
+      owned.redirectedExecutionTaskId !== paused.id
+    return { delivery, review: active ? owned : undefined }
+  }
+
+  private finishWorkUserInputResume(requestId: string): void {
+    this.db.run("UPDATE bot_work_user_inputs SET state='resumed' WHERE request_id=? AND state='answered_pending_resume'",
+      [requestId])
+  }
+
+  private revokeWorkUserInputs(workId: string, requestId?: string): void {
+    this.db.run(`UPDATE bot_work_user_inputs SET state='revoked',resolved_at=? WHERE work_id=?
+      AND state IN ('pending','answered_pending_resume') AND (? IS NULL OR request_id=?)`,
+      [this.now(), workId, requestId ?? null, requestId ?? null])
+  }
+
+  cleanupBoardWorkBeforeDeletion(workId: string): void {
+    this.transaction(() => {
+      this.pauseBoardSchedules(workId, "cancelled")
+      this.revokeWorkUserInputs(workId)
+      this.revokeSpaceImPushes("work_id=?", [workId])
+      this.changed()
+    })
+  }
+
+  private pauseBoardSchedules(workId: string, scope: "done" | "cancelled" | "taskWakeup"): void {
+    const where = scope === "taskWakeup"
+      ? "work_id=? AND json_type(payload,'$.taskWakeup')='object'"
+      : `work_id=? OR (work_id IS NULL AND json_extract(payload,'$.workMonitor.workId')=?
+          AND (?='cancelled' OR json_extract(payload,'$.workMonitor.mode') IS NOT 'until_work_completed'))`
+    this.db.run(`UPDATE bot_schedules SET payload=json_set(payload,'$.enabled',json('false'),'$.nextRunAt',NULL,
+      '$.version',json_extract(payload,'$.version')+1)
+      WHERE json_extract(payload,'$.enabled')=1 AND (${where})`,
+      scope === "taskWakeup" ? [workId] : [workId, workId, scope])
+    this.cancelUnstartedScheduleTasks(scope === "taskWakeup" ? "taskWakeup" : "work_id", workId)
+  }
+
+  boardRunningIdentity(workId: string): { id: string; projectId: string | null } | undefined {
+    const row = this.rows(`SELECT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id FROM bot_work_items w
+      WHERE w.id=? AND w.board_status='in_progress' AND ${VISIBLE_BOARD_WORK}`, [workId])[0]
+    return row && { id: workId, projectId: row.project_id == null ? null : String(row.project_id) }
+  }
+
+  boardTimestamp(): number { return this.now() }
+
+  cancelBoardQueue(work: BotBoardWorkItem): void {
+    this.retireWorkResultReview(work.id)
+    this.cancelUnpublishedWorkResults(work)
+    for (const task of this.pendingWorkFamily(work.botId, work.id))
+      if (task.state === "queued") this.transition(task.id, "cancelled", "任务已取消")
+  }
+
+  boardWorkPending(work: BotWorkItem, excludeTaskId?: string): boolean {
+    return ["executing", "waiting", "checking"].includes(work.resultReviewState ?? "") ||
+      this.pendingWorkFamily(work.botId, work.id).some(task => task.id !== excludeTaskId) ||
+      this.rows(`SELECT 1 FROM bot_commands c LEFT JOIN bot_tasks t ON t.id=c.source_task_id
+        WHERE ${PENDING_WORK_COMMAND} AND (c.thread_id=? OR json_extract(t.origin_json,'$.rootWorkId')=?) LIMIT 1`,
+        [work.threadId, work.id]).length > 0 ||
+      this.rows(`SELECT 1 FROM bot_reply_outbox WHERE blocked=0 AND task_id!=COALESCE(?,'')
+        AND (json_extract(origin_json,'$.rootWorkId')=? OR json_extract(origin_json,'$.returnWorkId')=?) LIMIT 1`,
+        [excludeTaskId ?? null, work.id, work.id]).length > 0
+  }
+
+  beginBoardRevision(task: BotTask, work: BotBoardWorkItem, summary: string): void {
+    this.transaction(() => {
+      if (!this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress", {
+        bumpEpoch: true, clearDispatchStop: true, actor: "bot",
+        lastCheck: { status: "progressed", summary, checkedAt: this.now() }
+      })) throw new BotError("CONFLICT", "任务已变化，无法开始修改")
+      this.db.run(`UPDATE bot_tasks SET bound_board_status='in_progress',claimed_board_epoch=?
+        WHERE id=? AND work_id=? AND claimed_board_epoch=? AND bound_board_status='in_review'`,
+        [work.boardEpoch + 1, task.id, work.id, work.boardEpoch])
+      if (!this.db.getRowsModified()) throw new BotError("CONFLICT", "原任务回合已失效")
+    })
+  }
+
+  recordBoardReviewIntent(task: BotTask, status: NonNullable<StoredWorkResultReview["boardOutcome"]>["status"],
+    summary?: string, actionHint?: string): void {
+    if (!task.workId) return
+    const review = this.workResultReview(task.workId)
+    if (review?.executionTaskId === task.id)
+      this.saveWorkResultReview(task.workId, { ...review, boardOutcome: { executionId: task.id, status, summary, actionHint } })
+  }
+
+  boardPageRows(
+    scope: { kind: "active" | "history" | "project" | "unassigned" | "running" | "attention";
+      projectIds: readonly string[]; projectId?: string; runningIds: readonly string[];
+      approvalIds?: readonly string[]; projectPrefixes?: ReadonlyMap<string, string> },
+    statuses: readonly BotWorkBoardStatus[], limit: number, search = "", before?: [number, number]
+  ): Array<{ summary: BotBoardWorkSummary; ordinal: number }> {
+    const { sql, args } = this.boardScope(scope)
+    const searchFilter = search ? `AND (instr(lower(w.title),lower(?))>0 OR
+      instr(lower((CASE WHEN w.entity_id IS NULL THEN 'TASK' ELSE COALESCE(
+        (SELECT value FROM json_each(?) WHERE key=w.entity_id),'PROJ') END)||'-'||w.ordinal),lower(?))>0)` : ""
+    const rows = this.rows(`WITH page AS MATERIALIZED (SELECT w.* FROM bot_work_items w
+      WHERE ${VISIBLE_BOARD_WORK} AND w.board_status IN (${statuses.map(() => "?").join(",")}) AND ${sql}
+      ${searchFilter}
+      ${before ? "AND (w.updated_at,w.ordinal)<(?,?)" : ""}
+      ORDER BY w.updated_at DESC,w.ordinal DESC LIMIT ?)
+      SELECT w.*, ${this.workActivityProjection()} FROM page w ORDER BY w.updated_at DESC,w.ordinal DESC`,
+      [...statuses, ...args, ...(search ? [search, JSON.stringify(Object.fromEntries(scope.projectPrefixes ?? [])), search] : []),
+        ...(before ?? []), limit])
+    return rows.map(row => ({ summary: this.workSummary(row), ordinal: Number(row.ordinal) }))
+  }
+
+  private boardScope(scope: Parameters<BotStore["boardPageRows"]>[0]): { sql: string; args: unknown[] } {
+    const activeProject = "w.entity_type='harness_project' AND w.entity_id IN (SELECT value FROM json_each(?))"
+    const projects = JSON.stringify(scope.projectIds)
+    const active = `(w.space_id IS NULL OR (${activeProject}))`
+    switch (scope.kind) {
+      case "active": return { sql: active, args: [projects] }
+      case "history": return {
+        sql: `w.space_id IS NOT NULL AND NOT (${activeProject})${scope.projectId ? " AND w.entity_type='harness_project' AND w.entity_id=?" : ""}`,
+        args: [projects, ...(scope.projectId ? [scope.projectId] : [])]
+      }
+      case "project": return {
+        sql: `w.space_id=(SELECT e.space_id FROM bot_space_entities e JOIN bot_spaces s ON s.id=e.space_id
+          WHERE e.entity_type='harness_project' AND e.entity_id=? AND s.default_bot_id IS NOT NULL)`, args: [scope.projectId!]
+      }
+      case "unassigned": return { sql: "w.space_id IS NULL", args: [] }
+      case "running": return { sql: `${active} AND w.id IN (SELECT value FROM json_each(?))`,
+        args: [projects, JSON.stringify(scope.runningIds)] }
+      case "attention": return { sql: `${active} AND ${BOARD_ATTENTION}`,
+        args: [projects, JSON.stringify(scope.approvalIds ?? [])] }
+    }
+  }
+
+  boardProjectActiveCount(projectId: string): number {
+    const scope = this.boardScope({ kind: "project", projectId, projectIds: [], runningIds: [] })
+    return Number(this.rows(`SELECT count(*) AS total FROM bot_work_items w WHERE ${scope.sql}
+      AND ${VISIBLE_BOARD_WORK} AND w.board_status IN ('todo','in_progress','in_review','blocked')`, scope.args)[0].total)
+  }
+
+  boardAttentionProjects(approvalIds: readonly string[]): Array<string | null> {
+    return this.rows(`SELECT DISTINCT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id
+      FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK} AND (w.space_id IS NULL OR w.entity_type='harness_project')
+      AND ${BOARD_ATTENTION}`, [JSON.stringify(approvalIds)])
+      .map(row => row.project_id == null ? null : String(row.project_id))
+  }
+
+  boardProjectPreviews(projectIds: readonly string[]) {
+    const previews = new Map<string, Array<{ summary: BotBoardWorkSummary; ordinal: number }>>()
+    if (!projectIds.length) return previews
+    // Seek five rows per expanded project. Only those rows need the activity projection.
+    const rows = this.rows(`WITH page AS MATERIALIZED (
+      SELECT e.entity_id AS preview_project, w.* FROM bot_space_entities e
+      JOIN bot_spaces s ON s.id=e.space_id
+      JOIN bot_work_items w ON w.rowid IN (
+        SELECT v.rowid FROM bot_work_items v WHERE v.space_id=e.space_id
+          AND ${VISIBLE_BOARD_WORK.replaceAll("w.", "v.")} AND v.board_status IN ('todo','in_progress','in_review','blocked')
+        ORDER BY v.updated_at DESC,v.ordinal DESC LIMIT 5)
+      WHERE e.entity_type='harness_project' AND e.entity_id IN (SELECT value FROM json_each(?))
+        AND s.default_bot_id IS NOT NULL)
+      SELECT w.*, ${this.workActivityProjection()} FROM page w ORDER BY w.updated_at DESC,w.ordinal DESC`, [JSON.stringify(projectIds)])
+    for (const row of rows) {
+      const id = String(row.preview_project)
+      const entries = previews.get(id) ?? []
+      entries.push({ summary: this.workSummary(row), ordinal: Number(row.ordinal) })
+      previews.set(id, entries)
+    }
+    return previews
+  }
+
+  boardActiveCounts(approvalIds: readonly string[] = []): Array<{ projectId: string | null; active: number; attention: number }> {
+    return this.rows(`SELECT CASE WHEN w.entity_type='harness_project' THEN w.entity_id END AS project_id,
+      sum(w.board_status IN ('todo','in_progress','in_review','blocked')) AS active, sum(${BOARD_ATTENTION}) AS attention
+      FROM bot_work_items w WHERE ${VISIBLE_BOARD_WORK}
+        AND (w.board_status IN ('todo','in_progress','in_review','blocked') OR ${BOARD_UNREAD})
+      GROUP BY CASE WHEN w.entity_type='harness_project' THEN w.entity_id END`, [JSON.stringify(approvalIds)]).map(row => ({
+      projectId: row.project_id == null ? null : String(row.project_id),
+      active: Number(row.active), attention: Number(row.attention)
+    }))
+  }
+
+  boardHistoryProjectIds(): string[] {
+    return this.rows(`SELECT DISTINCT w.entity_id AS project_id FROM bot_work_items w
+      WHERE w.entity_type='harness_project' AND ${VISIBLE_BOARD_WORK}`)
+      .map(row => String(row.project_id))
+  }
+
   private noteActivity(
-    kind: "bot" | "group" | "work-bot" | "im",
+    kind: "bot" | "group" | "work-bot" | "im" | "project",
     id: string,
     preview: string,
     attention: boolean,
@@ -1175,13 +3244,57 @@ export class BotStore {
     return [speaker ? `${speaker}：` : "", line].join("").replace(/\s+/g, " ").slice(0, 600)
   }
 
-  private noteWorkActivity(workId: string, preview: string, attention: boolean): void {
-    const row = this.rows("SELECT bot_id,source_json FROM bot_work_items WHERE id=?", [workId])[0]
+  // The board records every check. Keep one separate, bounded summary for the Bots
+  // list and its cursor, including after a restart or an unchanged check.
+  private recentProgressUpdate(workId: string, check: BotWorkLastCheck): string | null {
+    const row = this.rows(`SELECT recent_progress_json,last_check_json FROM bot_work_items WHERE id=?`, [workId])[0]
+    if (!row) return null
+    const compact = (item: BotWorkLastCheck) => ({
+      checkedAt: item.checkedAt, status: item.status,
+      summary: this.activityPreview(splitBotInlineReasoning(item.summary ?? "").body),
+      waitingOn: item.waitingOn?.trim()
+    })
+    // Existing work may only have a last check. Capture it before it is overwritten.
+    const previous = row.recent_progress_json
+      ? JSON.parse(String(row.recent_progress_json)) as BotWorkLastCheck
+      : row.last_check_json ? compact(JSON.parse(String(row.last_check_json))) : undefined
+    const next = compact(check)
+    const repeated = previous?.status === next.status && previous.waitingOn === next.waitingOn &&
+      (next.status === "waiting_external" || next.summary === previous.summary)
+    if (next.status !== "unchanged" && next.summary && !repeated) return JSON.stringify(next)
+    if (!row.recent_progress_json && previous?.summary && previous.status !== "unchanged")
+      return JSON.stringify(previous)
+    return null
+  }
+
+  private addRecentProgress(work: BotWorkSummary, row: Record<string, unknown>): void {
+    if (!row.recent_progress_json || work.deletionPending || work.deletionCommitted) return
+    const { checkedAt, status, summary } = JSON.parse(String(row.recent_progress_json)) as BotWorkLastCheck
+    work.recentProgress = { checkedAt, status, summary }
+  }
+
+  private noteWorkActivity(
+    workId: string,
+    preview: string,
+    attention: boolean,
+    requestSource: BotTask["mockSource"]
+  ): void {
+    const row = this.rows(
+      `SELECT bot_id,source_json,json_extract(thread_context_json,'$.mode') AS mode
+      FROM bot_work_items WHERE id=?`,
+      [workId]
+    )[0]
     if (!row) throw new BotError("NOT_FOUND", "工作活动目标不存在")
-    const source =
-      row.source_json == null ? null : parseBotChannelSource(JSON.parse(String(row.source_json)))
+    const shared = usesBotMainThread(row.mode)
+    const source = shared
+      ? requestSource
+      : row.source_json == null
+        ? null
+        : parseBotChannelSource(JSON.parse(String(row.source_json)))
     if (source?.transport === "im" && !source.personal)
       this.noteActivity("im", source.bindingId, preview, attention)
+    // A shared Thread is visible at both entrances. Only the requesting entrance receives attention.
+    const unread = attention && !(shared && source?.transport === "im" && !source.personal)
     // Task activity versions share the Bot clock for overview and bulk-read acknowledgements.
     this.noteActivity("work-bot", String(row.bot_id), preview, false)
     const clock = this.rows(
@@ -1196,10 +3309,10 @@ export class BotStore {
       [
         workId,
         clock.version,
-        attention ? clock.version : 0,
+        unread ? clock.version : 0,
         clock.updated_at,
         clock.preview,
-        attention ? 1 : 0
+        unread ? 1 : 0
       ]
     )
     this.changed()
@@ -1248,6 +3361,14 @@ export class BotStore {
       this.changed()
     })
   }
+  projectConversationActivity(): Map<string, BotConversationActivity> {
+    return new Map(this.rows(`SELECT a.* FROM bot_activity a JOIN bot_spaces s ON s.main_thread_id=a.id
+      WHERE a.kind='project' AND s.default_bot_id IS NOT NULL`).map(row => [String(row.id), {
+      kind: "project", id: String(row.id), version: Number(row.version), updatedAt: Number(row.updated_at),
+      preview: String(row.preview), unread: Number(row.attention_version) > Number(row.seen_version)
+    }]))
+  }
+
   activities(): BotConversationActivity[] {
     return this.rows("SELECT * FROM bot_activity WHERE kind IN ('bot','group')").map((row) => ({
       kind: row.kind as "bot" | "group",
@@ -1262,13 +3383,8 @@ export class BotStore {
   hasUnread(): boolean {
     return this.rows(`SELECT 1 FROM bot_activity a
       WHERE a.kind IN ('bot','group') AND a.attention_version>a.seen_version
-      UNION ALL SELECT 1 FROM bot_activity a JOIN bot_work_items w ON w.id=a.id
-      JOIN bot_activity clock ON clock.kind='work-bot' AND clock.id=w.bot_id
-      JOIN bots b ON b.id=w.bot_id
-      WHERE a.kind='work' AND a.attention_version>a.seen_version AND w.detached=0
-        AND a.attention_version>clock.seen_version
-        AND (COALESCE(json_extract(w.source_json,'$.transport'),'')!='im'
-          OR json_extract(w.source_json,'$.personal')=1)
+      UNION ALL SELECT 1 FROM bot_activity a JOIN bot_spaces s ON s.main_thread_id=a.id
+        WHERE a.kind='project' AND a.attention_version>a.seen_version
       UNION ALL SELECT 1 FROM bot_activity a JOIN bot_im_routes r ON r.id=a.id
       JOIN bot_im_bindings g ON g.id=r.id JOIN bots b ON b.id=r.bot_id
       WHERE a.kind='im' AND a.attention_version>a.seen_version AND g.kind='group'
@@ -1292,7 +3408,7 @@ export class BotStore {
   }
 
   markRead(kind: BotReadKind, id: string, throughVersion: number): void {
-    if (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot")
+    if (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot" && kind !== "project")
       throw new BotError("INVALID_INPUT", "会话类型无效")
     if (!Number.isSafeInteger(throughVersion) || throughVersion < 1)
       throw new BotError("INVALID_INPUT", "已读位置无效")
@@ -1303,6 +3419,9 @@ export class BotStore {
       if (!route || route.binding.kind !== "group")
         throw new BotError("NOT_FOUND", "招乎群会话不存在")
       this.getBot(route.binding.botId)
+    } else if (kind === "project") {
+      if (!this.rows("SELECT 1 FROM bot_spaces WHERE main_thread_id=?", [id]).length)
+        throw new BotError("NOT_FOUND", "项目主对话不存在")
     } else if (!this.rows("SELECT id FROM bot_work_items WHERE id=?", [id]).length)
       throw new BotError("NOT_FOUND", "工作会话不存在")
     this.transaction(() => {
@@ -1322,6 +3441,8 @@ export class BotStore {
     return {
       id: String(row.id),
       hostId: LOCAL_BOT_HOST_ID,
+      ...(row.template_source_json ? { templateSource: JSON.parse(String(row.template_source_json)) } : {}),
+      threadContext: this.contexts.get(String(row.id), String(row.thread_id)),
       threadId: String(row.thread_id),
       name: String(row.name),
       instructions: String(row.instructions),
@@ -1331,6 +3452,10 @@ export class BotStore {
         row.allowed_skill_names_json == null
           ? null
           : parseBotSkillNames(JSON.parse(String(row.allowed_skill_names_json))),
+      // Existing Bots keep all enabled connectors privately. IM groups require explicit grants.
+      ...(row.connector_access_json == null
+        ? { allowedConnectorIds: null, groupConnectorIds: [] }
+        : connectorAccess(JSON.parse(String(row.connector_access_json)))),
       color: String(row.color),
       shape: row.shape as BotDefinition["shape"],
       label: String(row.label ?? ""),
@@ -1350,8 +3475,16 @@ export class BotStore {
       botId: String(row.bot_id),
       threadId: String(row.thread_id),
       requestId: String(row.request_id),
+      ...(row.thread_context_json
+        ? { threadContext: readBotThreadContext(row.thread_context_json, String(row.thread_id)) }
+        : {}),
       ...(row.injected_into == null ? {} : { injectedInto: String(row.injected_into) }),
       ...(row.work_id == null ? {} : { workId: String(row.work_id) }),
+      ...(row.space_id == null ? {} : { spaceId: String(row.space_id) }),
+      ...(row.claimed_board_epoch == null ? {} : { claimedBoardEpoch: Number(row.claimed_board_epoch) }),
+      ...(row.claimed_followup_epoch == null ? {} : { claimedFollowupEpoch: Number(row.claimed_followup_epoch) }),
+      ...(row.work_id != null && row.work_update_version === null ? { legacyWorkUpdates: true as const } : {}),
+      ...(row.bound_board_status == null ? {} : { boundBoardStatus: row.bound_board_status as BotWorkBoardStatus }),
       ...(row.mock_source_json == null
         ? {}
         : { mockSource: parseBotChannelSource(JSON.parse(String(row.mock_source_json))) }),
@@ -1365,23 +3498,30 @@ export class BotStore {
     }
   }
 
-  private work(row: Record<string, unknown>): BotWorkItem {
+  private work(row: Record<string, unknown>, includeResultDetail = false): BotBoardWorkItem {
     const control: WorkControlRecord | undefined = row.control_json == null
       ? undefined : JSON.parse(String(row.control_json))
     const published = typeof row.result_conclusion === "string" && !row.deletion_phase
-      ? JSON.parse(row.result_conclusion) as { kind: "reported" | "ready" | "blocked" | "needs_user"; summary: string; messageId: string;
-          backgroundServicesOnly?: number; unavailableDependency?: "reported" | "current" }
+      ? JSON.parse(row.result_conclusion) as { kind: "reported" | "ready" | "blocked" | "needs_user"; summary: string; messageId: string; publishedAt?: number;
+          combinedCount?: number; sibling?: number; backgroundServicesOnly?: number; unavailableDependency?: "reported" | "current" }
       : undefined
-    const current = published?.unavailableDependency === "current"
+    const current = published?.sibling ? undefined : published?.unavailableDependency === "current"
       ? { ...published, summary: describeUnavailableWorkService(published).summary }
       : published
-    const conclusion = !control?.user || current?.kind === "needs_user" || current?.unavailableDependency
+    const conclusion = row.state === "active" && (!control?.user || current?.kind === "needs_user" || current?.unavailableDependency)
       ? current : undefined
+    const resultPreview = conclusion ? this.activityPreview(conclusion.summary) : ""
+    const resultDetail = includeResultDetail && published && published.summary !== resultPreview
+      ? { detail: published.summary } : {}
     return {
       id: String(row.id),
+      ...this.boardProjection(row),
       botId: String(row.bot_id),
       threadId: String(row.thread_id),
       parentThreadId: String(row.parent_thread_id),
+      ...(row.thread_context_json
+        ? { threadContext: readBotThreadContext(row.thread_context_json, String(row.thread_id)) }
+        : {}),
       title: String(row.title),
       goal: String(row.goal),
       audienceKey: String(row.audience_key),
@@ -1391,13 +3531,18 @@ export class BotStore {
         row.deletion_phase ? { deletionPending: true } : {}),
       ...(["executing", "waiting", "checking", "interrupted"].includes(String(row.result_review_state))
         ? { resultReviewState: row.result_review_state as BotWorkItem["resultReviewState"] } : {}),
+      ...(row.combining_results ? { combiningResults: true } : {}),
+      ...(published?.publishedAt && !control?.user && (conclusion || published.sibling || row.board_status === "done")
+        ? { timelinePublication: { messageId: published.messageId, publishedAt: published.publishedAt,
+          summary: this.activityPreview(published.summary),
+          ...(published.combinedCount ? { combinedCount: published.combinedCount } : {}) } } : {}),
       ...(conclusion ? { resultPublicationId: conclusion.messageId } : {}),
       ...(conclusion?.kind === "needs_user"
-        ? { resultNeedsUser: this.activityPreview(conclusion.summary) || "请在主对话查看需要确认的事项。" }
+        ? { resultNeedsUser: resultPreview || "请在主对话查看需要确认的事项。" }
         : conclusion?.unavailableDependency ? { resultConclusion: {
             kind: "blocked" as const, unavailableDependency: true as const,
-            summary: this.activityPreview(conclusion.summary) } }
-        : conclusion ? { resultConclusion: { kind: conclusion.kind, summary: this.activityPreview(conclusion.summary),
+            summary: resultPreview, ...resultDetail } }
+        : conclusion ? { resultConclusion: { kind: conclusion.kind, summary: resultPreview, ...resultDetail,
             ...(conclusion.kind === "ready" && conclusion.backgroundServicesOnly === 1
               ? { backgroundServicesOnly: true as const } : {}) } } : {}),
       ...(control?.user ? { userControl: { settling: control.settling, heldInputs: Number(row.held_inputs ?? control.heldTaskIds.length),
@@ -1438,8 +3583,39 @@ export class BotStore {
         : {})
     }
   }
+
+  private boardProjection(row: Record<string, unknown>): BotWorkBoardProjection {
+    const json = <T>(key: string): T | null => row[key] == null ? null : JSON.parse(String(row[key])) as T
+    return {
+      taskKey: String(row.task_key ?? `TASK-${row.ordinal}`),
+      spaceId: row.space_id == null ? null : String(row.space_id),
+      entityType: row.entity_type == null ? null : String(row.entity_type),
+      entityId: row.entity_id == null ? null : String(row.entity_id),
+      projectId: row.entity_type === "harness_project" && row.entity_id != null ? String(row.entity_id) : null,
+      ...(row.latest_comment ? { latestComment: JSON.parse(String(row.latest_comment)) } : {}),
+      ...(row.unread_event_id ? { unreadEventId: Number(row.unread_event_id) } : {}),
+      boardStatus: (row.board_status ?? "in_progress") as BotWorkBoardStatus,
+      boardEpoch: Number(row.board_epoch ?? 1),
+      taskOriginKind: (row.task_origin_kind ?? (row.feature_slug ? "feature"
+        : row.completion_policy === "review_required" ? "manual" : "chat")) as BotWorkBoardProjection["taskOriginKind"],
+      completionPolicy: (row.completion_policy ?? "chat_continuous") as BotWorkBoardProjection["completionPolicy"],
+      completionRule: json("completion_rule_json"),
+      lastCheck: json("last_check_json"),
+      allowedSkillNames: json("allowed_skill_names_json"),
+      featureSlug: row.feature_slug == null ? null : String(row.feature_slug),
+      allowGroupInput: Boolean(row.allow_group_input),
+      syncToGroup: Boolean(row.sync_to_group),
+      ...(row.im_owner_binding == null ? {} : { imOwnerBinding: String(row.im_owner_binding) }),
+      allowAutonomousFollowup: Boolean(row.allow_autonomous_followup ?? 1),
+      followupEpoch: Number(row.followup_epoch ?? 1),
+      dueAt: row.due_at == null ? null : Number(row.due_at),
+      reviewInfo: json("review_info_json"),
+      blockedInfo: json("blocked_info_json"),
+      closedAt: row.closed_at == null ? null : Number(row.closed_at)
+    }
+  }
   /** Bounded metadata projection; no transcript or command output enters the directory. */
-  private workActivityProjection(view: "display" | "model" = "display"): string {
+  private workActivityProjection(view: "display" | "detail" | "model" = "display"): string {
     const preview = "(SELECT preview FROM bot_activity a WHERE a.kind='work' AND a.id=w.id)"
     const backgroundCommand = `${PENDING_WORK_COMMAND}
       AND (c.thread_id=w.thread_id OR json_extract(p.origin_json,'$.rootWorkId')=w.id)`
@@ -1465,19 +3641,34 @@ export class BotStore {
           AND c.bot_id=t.bot_id AND c.thread_id=t.thread_id
           AND t.request_id='notification:'||t.thread_id||':command:'||c.id)) END END`
     const finalPublicationId = `'work-result-publication-' || ${reviewRequest} || '-' || ${reviewExecution} || '-final'`
+    // Only a detail read can follow a shared receipt. Lists, tools and new sends still use the task's own ID.
+    const sharedPublicationId = `COALESCE(json_extract(w.work_review_json,'$.combinedPublicationId'),${finalPublicationId})`
+    const detailPublicationId = view === "detail" ? sharedPublicationId : finalPublicationId
     const preparedPublication = `COALESCE((SELECT prepared.receipt FROM bot_work_commands prepared
       WHERE prepared.command_id='prepared-publication:' || publication.fingerprint
       AND prepared.fingerprint=publication.fingerprint),publication.receipt)`
     // The card may distinguish a retained service from blocking work. Only the
     // exact acknowledged publication establishes that the current result is ready.
     // Unary + removes TEXT affinity without converting the ID, enabling the existing family index.
-    return `json_extract(w.work_review_json,'$.phase') AS result_review_state,
+    return `CASE WHEN json_extract(w.work_review_json,'$.phase')='settled'
+        AND (json_extract(w.work_review_json,'$.combinedLeadId') IS NOT NULL OR EXISTS (
+          SELECT 1 FROM bot_work_commands link JOIN bot_im_outbox delivery
+            ON delivery.id=substr(link.command_id,length('im-accept:')+1)
+          WHERE link.command_id GLOB 'im-accept:*' AND link.fingerprint=${sharedPublicationId}
+            AND delivery.bot_id=w.bot_id AND (delivery.state IN ('pending','sending') OR
+              (delivery.state='accepted' AND delivery.file_delivery_id IS NOT NULL))
+        )) THEN 'checking'
+        ELSE json_extract(w.work_review_json,'$.phase') END AS result_review_state,
+      json_extract(w.work_review_json,'$.delivery.review')='combine' AS combining_results,
       (SELECT json_extract(deletion.receipt,'$.phase') FROM bot_work_commands deletion
         WHERE deletion.command_id='work-delete:'||w.id) AS deletion_phase,
       CASE WHEN json_extract(w.control_json,'$.user')=1 THEN
       (SELECT COUNT(*) FROM json_each(w.control_json,'$.heldTaskIds') held JOIN bot_tasks input ON input.id=held.value WHERE input.state='queued')
       ELSE 0 END AS held_inputs,
       (SELECT version FROM bot_activity a WHERE a.kind='work' AND a.id=w.id) AS activity_version,
+      (SELECT max(id) FROM bot_work_events WHERE work_id=w.id AND unread=1) AS unread_event_id,
+      (SELECT json_object('summary',substr(body,1,300),'createdAt',created_at) FROM bot_work_events
+        WHERE work_id=w.id AND kind='comment' AND actor='bot' ORDER BY id DESC LIMIT 1) AS latest_comment,
       (SELECT attention_version FROM bot_activity a WHERE a.kind='work' AND a.id=w.id) AS attention_version,
       (SELECT seen_version FROM bot_activity a WHERE a.kind='work' AND a.id=w.id) AS seen_version,
       (SELECT updated_at FROM bot_activity a WHERE a.kind='work' AND a.id=w.id) AS activity_at,
@@ -1515,8 +3706,7 @@ export class BotStore {
       ORDER BY CASE t.state WHEN 'waiting_user' THEN 0 WHEN 'running' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
       t.created_at DESC,t.rowid DESC LIMIT 1) END AS execution_state,
       (SELECT json_object('taskId',t.id,'state',t.state,'updatedAt',t.updated_at,'error',substr(t.error,1,1000))
-        FROM bot_tasks t INDEXED BY bot_tasks_work_outcome WHERE t.work_id=w.id AND t.injected_into IS NULL
-        ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1) AS last_execution,
+        ${LAST_WORK_EXECUTION}) AS last_execution,
       (SELECT COUNT(*) FROM bot_tasks p WHERE json_extract(p.origin_json,'$.rootWorkId')=+w.id
         AND p.work_id IS NULL AND p.state IN ('queued','running','waiting_user')) AS pending_peers,
       (EXISTS(SELECT 1 FROM bot_commands c WHERE c.thread_id=w.thread_id
@@ -1531,12 +3721,24 @@ export class BotStore {
          UNION SELECT json_extract(wf_owner.origin_json,'$.rootWorkId') FROM bot_workflow_refs r CROSS JOIN bot_tasks wf_owner ON wf_owner.id=r.source_task_id
            WHERE r.retired_at IS NULL AND json_extract(wf_owner.origin_json,'$.rootWorkId') IS NOT NULL
        )) AS background_busy
-      ${view === "model" ? "" : `, CASE WHEN w.state='active' AND w.dispatch_stopped=0 AND w.detached=0
-        AND ((w.source_json IS NULL AND w.audience_key='desktop') OR json_extract(w.source_json,'$.transport')='im')
+      ${view === "model" ? "" : `, CASE WHEN (w.state='active'${view === "detail" ? " OR w.board_status='done'" : ""})
+        AND w.dispatch_stopped=0 AND w.detached=0
+        AND ((w.source_json IS NULL AND (w.audience_key='desktop' OR w.audience_key='space:'||w.space_id))
+          OR json_extract(w.source_json,'$.transport')='im')
         AND json_extract(w.work_review_json,'$.phase')='settled'
         AND json_extract(w.work_review_json,'$.resultDecisionSuperseded') IS NOT 1
         THEN (SELECT json_object('kind',json_extract(${preparedPublication},'$.kind'),'messageId',COALESCE(json_extract(${preparedPublication},'$.responseMessageId'),publication.fingerprint),
           'summary',json_extract(${preparedPublication},'$.summary'),
+          ${view === "detail" ? `'combinedCount',json_array_length(publication.receipt,'$.sources'),
+          'sibling',json_extract(publication.receipt,'$.workId')<>w.id,
+          'publishedAt',(SELECT r.updated_at FROM bot_exchange_records r
+            WHERE r.request_id=publication.fingerprint AND r.bot_id=w.bot_id AND r.thread_id=w.parent_thread_id
+              AND r.state='completed' AND (r.audience_key=w.audience_key OR (
+                r.audience_key='desktop' AND json_extract(r.origin_json,'$.kind')='work_result'
+                AND json_extract(r.origin_json,'$.groupReplySource.audienceKey')=w.audience_key
+                AND json_extract(r.origin_json,'$.groupReplySource.bindingId')=json_extract(publication.receipt,'$.groupAudience.scopeId')
+                AND w.audience_key='im:'||json_extract(publication.receipt,'$.groupAudience.scopeId')
+              )) LIMIT 1),` : ""}
           'unavailableDependency',CASE WHEN json_extract(${preparedPublication},'$.unavailableDependency')=1 THEN 'reported'
             WHEN EXISTS (
             SELECT 1 FROM json_each(${preparedPublication},'$.serviceIds') dependency WHERE NOT EXISTS (
@@ -1563,19 +3765,31 @@ export class BotStore {
             THEN 1 END) FROM bot_work_commands publication
           JOIN bot_work_commands ack ON ack.command_id='published:' || publication.fingerprint
             AND ack.fingerprint=publication.fingerprint AND ack.receipt='true'
-          WHERE publication.command_id='publication:' || (${finalPublicationId})
+          WHERE publication.command_id='publication:' || (${detailPublicationId})
           AND publication.command_id='publication:' || publication.fingerprint
           AND json_extract(publication.receipt,'$.id')=publication.fingerprint
           AND json_extract(${preparedPublication},'$.kind') IN ('reported','needs_user','ready','blocked')
           AND json_extract(publication.receipt,'$.botId')=w.bot_id
-          AND json_extract(publication.receipt,'$.workId')=w.id
+          AND ((json_extract(publication.receipt,'$.workId')=w.id
           AND json_extract(publication.receipt,'$.workThreadId')=w.thread_id
-          AND json_extract(publication.receipt,'$.incarnation')=json_extract(w.work_review_json,'$.incarnation')
+          AND json_extract(publication.receipt,'$.incarnation')=json_extract(w.work_review_json,'$.incarnation'))
+          ${view === "detail" ? `OR (publication.fingerprint=json_extract(w.work_review_json,'$.combinedPublicationId')
+            AND json_extract(${preparedPublication},'$.kind') IN ('reported','ready','blocked')
+            AND EXISTS (SELECT 1 FROM json_each(publication.receipt,'$.sources') member
+              WHERE json_extract(member.value,'$.workId')=w.id AND json_extract(member.value,'$.workThreadId')=w.thread_id
+                AND json_extract(member.value,'$.incarnation')=json_extract(w.work_review_json,'$.incarnation')
+                AND json_extract(member.value,'$.requestTaskId')=${reviewRequest}
+                AND json_extract(member.value,'$.executionTaskId')=${reviewExecution}))` : ""})
           AND (json_extract(${preparedPublication},'$.kind')='needs_user' OR (
             EXISTS (SELECT 1 FROM bot_tasks execution WHERE execution.id=${reviewExecution})
             AND NOT EXISTS (
             SELECT 1 FROM bot_tasks execution JOIN bot_tasks newer ON newer.work_id=w.id
               AND newer.rowid>execution.rowid AND newer.state NOT IN ('queued','running','waiting_user')
+              AND NOT (newer.bound_board_status IS 'in_review' AND (
+                (w.board_status='in_review' AND newer.claimed_board_epoch IS w.board_epoch)
+                ${view === "detail" ? `OR (w.board_status='done' AND json_extract(newer.origin_json,'$.kind')='user'
+                  AND newer.claimed_board_epoch IS w.board_epoch-1)` : ""}
+              ))
               AND newer.injected_into IS NULL
               AND NOT ${omittedWorkResult("newer")}
             WHERE execution.id=${reviewExecution}
@@ -1617,14 +3831,20 @@ export class BotStore {
         ) THEN 'result_ready' ELSE 'running' END END AS ready_service_state`}`
   }
   getWork(botId: string, workId: string): BotWorkItem {
+    return this.readWork(botId, workId, true)
+  }
+
+  private workDetailSql?: string
+
+  private readWork(botId: string, workId: string, includeRecentProgress = false): BotBoardWorkItem {
     this.getBot(botId)
-    const row = this.rows(
-      `SELECT w.*, ${this.workActivityProjection()}
-      FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`,
-      [botId, workId]
-    )[0]
+    this.workDetailSql ??= `SELECT w.*, ${this.workActivityProjection("detail")}
+      FROM bot_work_items w WHERE w.bot_id=? AND w.id=?`
+    const row = this.rows(this.workDetailSql, [botId, workId])[0]
     if (!row) throw new BotError("NOT_FOUND", "工作不属于当前 Bot")
-    return this.work(row)
+    const work = this.work(row, true)
+    if (includeRecentProgress) this.addRecentProgress(work, row)
+    return work
   }
   workForThread(botId: string, threadId: string): BotWorkItem | null {
     const row = this.rows(
@@ -1655,7 +3875,17 @@ export class BotStore {
       ...(typeof row.workspace_path === "string" ? { workspace: { path: row.workspace_path } } : {})
     }
   }
-  desktopDeliveryWorks(threadId: string): BotHistoryOwner[] {
+  desktopDeliveryWorks(threadId: string, projectMainThreadId?: string): BotHistoryOwner[] {
+    if (projectMainThreadId) {
+      const rows = this.rows(`SELECT w.id,w.bot_id FROM bot_work_items w
+        JOIN bot_spaces s ON s.id=w.space_id AND s.default_bot_id=w.bot_id AND s.main_thread_id=w.parent_thread_id
+        JOIN bots b ON b.id=w.bot_id AND b.deleting=0
+        WHERE w.thread_id=? AND w.parent_thread_id=? AND w.audience_key='space:'||s.id
+          AND w.source_json IS NULL AND w.detached=0
+          AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id)`,
+        [threadId, projectMainThreadId])
+      return rows.map(row => this.getWork(String(row.bot_id), String(row.id)))
+    }
     const rows = this.rows(
       `SELECT w.id,w.bot_id,w.thread_id,w.conversation_json,json_extract(w.workspace_json,'$.path') AS workspace_path,
         NULL AS ref_json,NULL AS origin,w.omit_result_title,w.title,w.initialized
@@ -1705,27 +3935,30 @@ export class BotStore {
       ])
     })
   }
-  private workSummary(row: Record<string, unknown>): BotWorkSummary {
-    const summary: BotWorkSummary & Partial<Pick<BotWorkItem, "goal" | "audienceKey" | "threadInitialized">> =
+  private workSummary(row: Record<string, unknown>, includeRecentProgress = false): BotBoardWorkSummary {
+    const summary: BotBoardWorkSummary & Partial<Pick<BotWorkItem, "goal" | "audienceKey" | "threadInitialized">> =
       this.work(row)
     delete summary.goal
     delete summary.audienceKey
-    delete summary.threadInitialized
+    if (!summary.spaceId) delete summary.threadInitialized
+    if (includeRecentProgress) this.addRecentProgress(summary, row)
     return summary
   }
-  workSummaries(botId: string, workIds: string[], allowMissing?: true) {
+  workSummaries(botId: string, workIds: string[], allowMissing?: true, projectMainThreadId?: string) {
     this.getBot(botId)
     if (workIds.length > 40 || new Set(workIds).size !== workIds.length)
       throw new BotError("INVALID_INPUT", "工作摘要批次无效")
     if (!workIds.length) return []
+    const project = projectMainThreadId ? this.requireProjectThread(botId, projectMainThreadId) : undefined
     const rows = this.rows(
-      `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,w.title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
-      ${this.workActivityProjection()} FROM bot_work_items w WHERE w.bot_id=? AND w.id IN (${workIds.map(() => "?").join(",")})`,
-      [botId, ...workIds]
+      `SELECT w.*,
+      ${this.workActivityProjection()} FROM bot_work_items w WHERE w.bot_id=? AND w.id IN (${workIds.map(() => "?").join(",")})
+      ${project ? "AND w.space_id=? AND w.parent_thread_id=? AND w.audience_key='space:'||w.space_id" : ""}`,
+      [botId, ...workIds, ...(project ? [project.spaceId, project.mainThreadId] : [])]
     )
     if (!allowMissing && rows.length !== workIds.length)
       throw new BotError("NOT_FOUND", "工作摘要不属于当前 Bot")
-    return rows.map((row) => this.workSummary(row))
+    return rows.map((row) => this.workSummary(row, true))
   }
   /** The durable binding itself is the notice; replaying a link never duplicates it. */
   associatedWorks(botId: string, view: "display" | "model" = "display") {
@@ -1742,13 +3975,14 @@ export class BotStore {
       items: rows.slice(0, 8).map((r) => ({
         workId: String(r.id),
         title: view === "model" ? projectedWorkTitle(String(r.title), Number(r.omit_result_title)) : String(r.title),
-        goal: String(r.goal),
+        goal: view === "model" && (Number(r.omit_result_title) & OMIT_ORIGINAL_WORK_GOAL) !== 0 ? "" : String(r.goal),
         createdAt: Number(r.created_at)
       })),
       hasMore: rows.length > 8
     }
   }
-  listWorks(botId: string, cursor?: string, query = "", audience?: string, pageSizeOrView: number | "display" | "model" = 40, view: "display" | "model" = "display"): BotWorkPage {
+  listWorks(botId: string, cursor?: string, query = "", scope?: string | BotTask, pageSizeOrView: number | "display" | "model" = 40, view: "display" | "model" = "display"): BotWorkPage {
+    const audience = typeof scope === "object" ? botTaskAudience(scope) : scope
     const pageSize = typeof pageSizeOrView === "number" ? pageSizeOrView : 40
     if (typeof pageSizeOrView !== "number") view = pageSizeOrView
     this.getBot(botId)
@@ -1775,38 +4009,119 @@ export class BotStore {
         throw new BotError("INVALID_INPUT", "工作分页游标无效")
       }
     }
-    const title = view === "model" ? `CASE WHEN (w.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})!=0 AND (w.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})=0 THEN '原任务' ELSE w.title END` : "w.title"
+    const { items, priority, lastOrdinal } = this.workDirectoryRows(botId, scope, query, before, pageSize, view, false)
+    return { items, priority, nextCursor: lastOrdinal === null ? null :
+      Buffer.from(JSON.stringify([botId, query, audience ?? null, lastOrdinal])).toString("base64url") }
+  }
+
+  // Activity order differs from directory creation order. Select just the keys
+  // in this audience before projecting any execution or result metadata.
+  workActivityPage(botId: string, audience: string, cursor?: string): BotWorkPage {
+    const size = 15
+    let time = Number.MAX_SAFE_INTEGER, ordinal = Number.MAX_SAFE_INTEGER
+    if (cursor !== undefined) {
+      try {
+        const key = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"))
+        if (!Array.isArray(key) || key.length !== 4 || key[0] !== botId || key[1] !== audience ||
+            !Number.isSafeInteger(key[2]) || !Number.isSafeInteger(key[3]) || key[3] < 1) throw Error()
+        time = key[2]
+        ordinal = key[3]
+      } catch {
+        throw new BotError("INVALID_INPUT", "最近活动游标无效")
+      }
+    }
     const rows = this.rows(
-      `SELECT w.ordinal,w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
+      `SELECT w.id,w.ordinal,COALESCE(w.closed_at,
+          MAX(a.updated_at,COALESCE(json_extract(w.recent_progress_json,'$.checkedAt'),
+            CASE WHEN json_extract(w.last_check_json,'$.status') IS NOT 'unchanged'
+                 THEN json_extract(w.last_check_json,'$.checkedAt') END,0))) AS activity_at
+       FROM bot_work_items w JOIN bot_activity a ON a.kind='work' AND a.id=w.id
+       WHERE w.bot_id=? AND w.audience_key=? AND w.detached=0 AND w.space_id IS ?
+         AND (activity_at,w.ordinal)<(?,?)
+       ORDER BY activity_at DESC,w.ordinal DESC LIMIT ?`,
+      [botId, audience, audience.startsWith("space:") ? audience.slice("space:".length) : null, time, ordinal, size + 1]
+    )
+    const ids = rows.slice(0, size).map(row => String(row.id))
+    const summaries = new Map(this.workSummaries(botId, ids).map(work => [work.id, work]))
+    const last = rows[size - 1]
+    return {
+      items: ids.map(id => summaries.get(id)!),
+      priority: [],
+      nextCursor: rows.length > size
+        ? Buffer.from(JSON.stringify([botId, audience, last.activity_at, last.ordinal])).toString("base64url")
+        : null
+    }
+  }
+
+  recentWorksForModel(botId: string, scope: string | BotTask) {
+    const { items, priority, lastOrdinal } = this.workDirectoryRows(botId, scope, "", Number.MAX_SAFE_INTEGER, 8, "model", true)
+    return { items, priority, hasMore: lastOrdinal !== null }
+  }
+
+  private workDirectoryRows(botId: string, scope: string | BotTask | undefined, query: string, before: number,
+    pageSize: number, view: "display" | "model", recent: boolean) {
+    const audience = typeof scope === "object" ? botTaskAudience(scope) : scope
+    const title = view === "model" ? `CASE WHEN (w.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})!=0 AND (w.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})=0 THEN '原任务' ELSE w.title END` : "w.title"
+    // Apply before LIMIT to both the regular and the priority list.
+    const ordinaryWork = (view === "model" ? "AND w.feature_slug IS NULL" : "") +
+      (typeof scope === "object" && isSpaceGroupRequest(scope) ? " AND w.im_owner_binding IS NULL" : "")
+    const words = [...new Set(query.trim().split(/\s+/u).filter(Boolean))]
+    const filter = words.map(() => `AND instr(lower(${title}),lower(?))>0`).join(" ")
+    const order = recent ? "w.updated_at DESC,w.ordinal DESC" : "w.ordinal DESC"
+    const rows = this.rows(
+      `SELECT w.*,${title} AS title,
       ${this.workActivityProjection(view)}
-      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.ordinal<? AND (?='' OR instr(lower(${title}),lower(?))>0) ORDER BY w.ordinal DESC LIMIT ?`,
-      [botId, ...(audience === undefined ? [] : [audience]), before, query, query, pageSize + 1]
+      FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? ${audience === undefined ? "" : "AND w.audience_key=?"} ${recent ? "" : "AND w.ordinal<?"} ${ordinaryWork} ${filter} ORDER BY ${order} LIMIT ?`,
+      [botId, ...(audience === undefined ? [] : [audience]), ...(recent ? [] : [before]), ...words, pageSize + 1]
     )
     // Command-first CROSS JOINs below prevent SQLite from scanning all task/work
     // history to enumerate command owners. Keep every active/pending receipt;
     // x.detached=0 also matches the outer filter and enables the live-thread index.
     return {
-      items: rows.slice(0, pageSize).map((row) => this.workSummary(row)),
+      items: rows.slice(0, pageSize).map((row) => this.workSummary(row, view === "display")),
       priority: this.rows(
-        `SELECT w.id,w.bot_id,w.thread_id,w.parent_thread_id,${title} AS title,w.state,w.dispatch_stopped,w.control_json,w.version,w.created_at,w.updated_at,w.source_json,w.conversation_json,w.workspace_json,
+        `SELECT w.*,${title} AS title,
         ${this.workActivityProjection(view)} FROM bot_work_items w WHERE w.detached=0 AND w.bot_id=? AND 1=1 ${audience === undefined ? "" : "AND w.audience_key=?"} AND w.state='active'
-        AND (?='' OR instr(lower(${title}),lower(?))>0) AND w.id IN (
+        ${ordinaryWork} ${filter} AND w.id IN (
           SELECT work_id FROM bot_tasks WHERE work_id IS NOT NULL AND state IN ('queued','running','waiting_user')
           UNION SELECT json_extract(origin_json,'$.rootWorkId') FROM bot_tasks WHERE state IN ('queued','running','waiting_user') AND json_extract(origin_json,'$.rootWorkId') IS NOT NULL
           UNION SELECT a.id FROM bot_activity a WHERE a.kind='work' AND a.attention_version>a.seen_version
           UNION SELECT x.id FROM bot_commands c CROSS JOIN bot_work_items x ON x.thread_id=c.thread_id WHERE ${PENDING_WORK_COMMAND}
           UNION SELECT json_extract(t.origin_json,'$.rootWorkId') FROM bot_commands c CROSS JOIN bot_tasks t ON t.id=c.source_task_id WHERE ${PENDING_WORK_COMMAND})
         ORDER BY CASE execution_state WHEN 'waiting_user' THEN 0 WHEN 'running' THEN 1 ELSE 2 END,w.updated_at DESC,w.ordinal DESC LIMIT 6`,
-        [botId, ...(audience === undefined ? [] : [audience]), query, query]
-      ).map((row) => this.workSummary(row)),
-      nextCursor:
-        rows.length > pageSize
-          ? Buffer.from(
-              JSON.stringify([botId, query, audience ?? null, Number(rows[pageSize - 1].ordinal)])
-            ).toString("base64url")
-          : null
+        [botId, ...(audience === undefined ? [] : [audience]), ...words]
+      ).map((row) => this.workSummary(row, view === "display")),
+      lastOrdinal: rows.length > pageSize ? Number(rows[pageSize - 1].ordinal) : null
     }
   }
+  /** Bound each name separately, including names reused by many tasks. */
+  namedWorksForModel(botId: string, scope: string | BotTask, names: string[]) {
+    if (!names.length) return { items: [], hasMore: false }
+    const audience = typeof scope === "object" ? botTaskAudience(scope) : scope
+    const space = audience.startsWith("space:")
+    const rows = this.rows(
+      `SELECT w.id,w.title,w.state,w.version,w.updated_at
+       FROM json_each(?) term CROSS JOIN bot_work_items w
+       WHERE w.ordinal IN (
+         SELECT x.ordinal FROM bot_work_items x
+         WHERE ${space ? "x.space_id=?" : "x.bot_id=? AND x.audience_key=?"} AND x.detached=0 AND x.feature_slug IS NULL AND x.title COLLATE NOCASE=term.value
+           ${typeof scope === "object" && isSpaceGroupRequest(scope) ? "AND x.im_owner_binding IS NULL" : ""}
+           AND ((x.omit_result_title & ${OMIT_ORIGINAL_WORK_GOAL | OMIT_DERIVED_WORK_TITLE})=0 OR (x.omit_result_title & ${WORK_TITLE_EXPLICITLY_RENAMED})!=0)
+           AND NOT EXISTS (SELECT 1 FROM bot_work_commands c WHERE c.command_id='work-delete:'||x.id
+             AND json_extract(c.receipt,'$.phase') IS NOT NULL)
+         ORDER BY x.updated_at DESC,x.ordinal DESC LIMIT 5)
+       ORDER BY CAST(term.key AS INTEGER),w.updated_at DESC,w.ordinal DESC LIMIT 5`,
+      [JSON.stringify(names), ...(space ? [audience.slice("space:".length)] : [botId, audience])]
+    )
+    return {
+      items: rows.slice(0, 4).map(row => ({
+        workId: String(row.id), title: String(row.title), businessState: String(row.state),
+        version: Number(row.version), updatedAt: Number(row.updated_at)
+      })),
+      hasMore: rows.length > 4
+    }
+  }
+
   /** Older model tool receipts may still contain the original title and goal. */
   projectWorkForModel<T extends Pick<BotWorkItem, "id" | "botId" | "title"> & Partial<Pick<BotWorkItem, "goal" | "activity">>>(work: T): T {
     const row = this.rows("SELECT title,omit_result_title FROM bot_work_items WHERE id=? AND bot_id=?", [work.id, work.botId])[0]
@@ -1845,7 +4160,8 @@ export class BotStore {
     if (task.workId || bot.archived || bot.deleting || botTaskGroupId(task)) return false
     const source = task.mockSource
     if (source && (source.transport !== "im" || !["mock", "user"].includes(task.origin.kind))) return false
-    return task.threadId === (source ? this.im.thread(source) : bot.threadId) && this.hasWorkUserRequest(task.id)
+    return (task.threadId === (source ? this.im.thread(source) : bot.threadId) ||
+      (!source && !!this.projectConfigForThread(task.threadId, bot.id))) && this.hasWorkUserRequest(task.id)
   }
 
   /** A recovery reference belongs to the exact desktop user submission, including a consumed steer. */
@@ -1857,7 +4173,7 @@ export class BotStore {
     const requestId = this.injectedUserRequestId(task) ?? (task.origin.kind === "user" ? task.id : undefined)
     if (!requestId) return undefined
     const request = this.getTask(requestId)
-    if (request.botId !== bot.id || request.threadId !== bot.threadId || request.workId || request.mockSource ||
+    if (request.botId !== bot.id || request.threadId !== task.threadId || request.workId || request.mockSource ||
         request.origin.kind !== "user" || !this.preparedReviewInput(request.id)?.trim()) return undefined
     return { ...target, requestTaskId: request.id }
   }
@@ -1867,9 +4183,14 @@ export class BotStore {
     if (!binding) return
     const request = this.getTask(binding.requestTaskId)
     const admitted = this.preparedReviewInput(request.id, request.mockSource?.transport === "im")
-    if (request.botId !== work.botId || (request.mockSource?.audienceKey ?? "desktop") !== work.audienceKey ||
-        !admitted || !namesWorkForDeletion(request.message, work.title) ||
-        !namesWorkForDeletion(admitted, work.title)) return
+    if (
+      request.botId !== work.botId ||
+      botTaskAudience(request) !== work.audienceKey ||
+      !admitted ||
+      !namesWorkForDeletion(request.message, work.title) ||
+      !namesWorkForDeletion(admitted, work.title)
+    )
+      return
     const duplicate = this.rows(`SELECT 1 FROM bot_work_items
       WHERE bot_id=? AND audience_key=? AND detached=0 AND title=? COLLATE NOCASE AND id<>? LIMIT 1`,
       [work.botId, work.audienceKey, work.title, work.id])
@@ -1890,28 +4211,39 @@ export class BotStore {
       FROM bot_tasks t JOIN bot_work_commands c ON c.source_task_id=t.id
       JOIN bot_tasks u ON u.id=json_extract(c.operation_json,'$.requestTaskId')
       WHERE t.bot_id=? AND t.thread_id=? AND t.work_id IS NULL
-        AND COALESCE(json_extract(t.mock_source_json,'$.audienceKey'),'desktop')=?
+        AND COALESCE(json_extract(t.mock_source_json,'$.audienceKey'),'space:'||t.space_id,'desktop')=?
         AND u.bot_id=t.bot_id AND u.thread_id=t.thread_id AND u.work_id IS NULL
         AND (u.id=t.id OR u.injected_into=t.id)
         AND json_extract(u.origin_json,'$.kind') IN ('user','mock') AND u.work_review_prepared=1
         AND json_extract(c.operation_json,'$.kind')=?
         AND (? IS NULL OR json_extract(c.operation_json,'$.targetId')=?)
         AND (? IS NULL OR u.request_id=?) AND (? IS NULL OR c.command_id=?)
-      ORDER BY u.rowid DESC,c.rowid DESC LIMIT 13`, [
-      bot.id, task.threadId, task.mockSource?.audienceKey ?? "desktop", query.kind,
-      query.targetId ?? null, query.targetId ?? null,
-      query.sourceRequestId ?? null, query.sourceRequestId ?? null,
-      query.receiptId ?? null, query.receiptId ?? null
-    ])
+      ORDER BY u.rowid DESC,c.rowid DESC LIMIT 13`,
+      [
+        bot.id,
+        task.threadId,
+        botTaskAudience(task),
+        query.kind,
+        query.targetId ?? null,
+        query.targetId ?? null,
+        query.sourceRequestId ?? null,
+        query.sourceRequestId ?? null,
+        query.receiptId ?? null,
+        query.receiptId ?? null
+      ]
+    )
     if (query.receiptId && !rows.length)
       throw new BotError("NOT_FOUND", "原操作回执不可用，未重新执行。")
     return {
       items: rows.slice(0, 12).map(row => {
         const binding = JSON.parse(String(row.operation_json)) as BotDesktopOperationBinding
         return {
-          receiptId: String(row.command_id), kind: binding.kind, targetId: binding.targetId,
-          sourceRequestId: String(row.request_id), sourceCreatedAt: Number(row.created_at),
-          ...this.desktopOperationStatus(bot.id, binding, row, task.mockSource?.audienceKey ?? "desktop")
+          receiptId: String(row.command_id),
+          kind: binding.kind,
+          targetId: binding.targetId,
+          sourceRequestId: String(row.request_id),
+          sourceCreatedAt: Number(row.created_at),
+          ...this.desktopOperationStatus(bot.id, binding, row, botTaskAudience(task))
         }
       }),
       hasMore: rows.length > 12
@@ -2021,9 +4353,10 @@ export class BotStore {
             work.version !== version || work.conversation?.state === "detached")
           throw new BotError("CONFLICT", "任务身份或版本已变化，请重新确认。")
         this.db.run(
-          "UPDATE bot_work_items SET state='completed',dispatch_stopped=1,version=version+1,updated_at=? WHERE id=?",
+          "UPDATE bot_work_items SET state='completed',dispatch_stopped=1,deleting=1,version=version+1,updated_at=? WHERE id=?",
           [this.now(), workId]
         )
+        this.revokeWorkUserInputs(workId)
         this.workCommand(commandId, fingerprint, () => record)
       }
       // Older create dispatches cloned input IDs without recording their work.
@@ -2052,7 +4385,9 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务删除阶段已变化，请核对原回执。")
       const next = { ...latest, phase }
       if (phase === "deleted") {
+        this.features.deleteWorkFeatureData(record.workId)
         clearBotWorkInputHistory(this.db, record)
+        this.db.run("DELETE FROM bot_work_events WHERE work_id=?", [record.workId])
         this.db.run("UPDATE bot_work_items SET detached=1,goal='',updated_at=? WHERE id=?", [this.now(), record.workId])
         // Transfers own separate receipts in the receiving work. Main-chat inputs
         // have no workId, even when an explicit skill uses them in this work.
@@ -2083,22 +4418,32 @@ export class BotStore {
     const desktopGroup = input.imConversationId
       ? this.desktopWorkGroup(bot.id, input.imConversationId)
       : undefined
-    let sourceThread = desktopGroup?.threadId ?? bot.threadId
+    if (input.projectMainThreadId) {
+      if (source || desktopGroup || input.workspace?.kind !== "project")
+        throw new BotError("INVALID_INPUT", "请选择当前项目内的任务。")
+      if (input.explicitSkill) this.requireDesktopProjectThread(bot.id, input.projectMainThreadId, input.workspace.projectId)
+      else this.requireProjectThread(bot.id, input.projectMainThreadId, input.workspace.projectId)
+    }
+    let sourceThread = input.projectMainThreadId ?? desktopGroup?.threadId ?? bot.threadId
     let mockSource: BotMockSource | undefined
     if (source) {
       const task = this.getTask(source.taskId)
       if (
         task.botId !== bot.id ||
-        task.workId ||
+        (task.workId && !task.spaceId) ||
         botTaskGroupId(task) ||
-        !this.hasWorkUserRequest(task.id) ||
+        !(task.spaceId && task.workId && (task.origin.kind === "work" || task.origin.kind === "user")) &&
+          !this.hasWorkUserRequest(task.id) ||
         !ACTIVE_STATES.includes(task.state as (typeof ACTIVE_STATES)[number]) ||
         !source.callId ||
         !source.key
       )
         throw new BotError("CONFLICT", "只能从当前主对话的用户交办创建工作")
-      sourceThread = task.threadId
+      sourceThread = task.spaceId && task.workId ? this.getWork(bot.id, task.workId).parentThreadId : task.threadId
       mockSource = task.mockSource
+      if (!mockSource && sourceThread.startsWith("bot-space-") &&
+          !this.projectConfigForThread(sourceThread, bot.id))
+        throw new BotError("CONFLICT", "项目主会话归属已变化")
     }
     if (mockSource && mockSource.transport !== "im" && input.workspace)
       throw new BotError("CONFLICT", "模拟渠道不能选择本机工作目录或项目")
@@ -2133,7 +4478,9 @@ export class BotStore {
       ...(source?.delivery ? [{ delivery: source.delivery }] : []),
       ...(source?.namedSkill ? [{ namedSkill: source.namedSkill }] : []),
       ...(input.workspace ? [input.workspace] : []),
+      ...(input.featureSlug ? [{ featureSlug: input.featureSlug }] : []),
       ...(input.imConversationId ? [input.imConversationId] : []),
+      ...(input.projectMainThreadId ? [{ projectMainThreadId: input.projectMainThreadId }] : []),
       ...(input.inputFileIds?.length ? [{ inputFileIds: parseBotInputFileIds(input.inputFileIds) }] : []),
       ...(input.explicitSkill ? [[input.explicitSkill.name, input.explicitSkill.path]] : []),
       ...(input.attachmentSubmission ? [canonicalBotMessageInput("", undefined, undefined, undefined, input.attachmentSubmission)] : [])
@@ -2150,7 +4497,7 @@ export class BotStore {
     return { bot, sourceThread, mockSource, desktopGroup, ids, mentions, fingerprint, commandId }
   }
   /** Only acknowledged packets for an already audience-authorized work can be described as published. */
-  publishedWorkDelivery(work: BotWorkSummary) {
+  private acknowledgedWorkPacket(work: BotWorkSummary) {
     if (!work.resultPublicationId || work.deletionPending || work.deletionCommitted) return undefined
     const review = this.workResultReview(work.id)
     if (!review) return undefined
@@ -2160,6 +4507,213 @@ export class BotStore {
       this.workCommandReceipt<BotWorkResultPublication>(`publication:${id}`, id)
     if (!packet || packet.botId !== work.botId || packet.workThreadId !== work.threadId ||
         (packet.responseMessageId ?? packet.id) !== work.resultPublicationId) return undefined
+    return packet
+  }
+  isCurrentWorkResult(work: BotWorkSummary,
+    packet: Pick<BotWorkResultPublication, "id" | "requestTaskId" | "executionTaskId" | "incarnation">): boolean {
+    const review = this.workResultReview(work.id)
+    if (work.lastExecution?.state !== "completed" || review?.phase !== "settled" ||
+        review.requestTaskId !== packet.requestTaskId || review.executionTaskId !== packet.executionTaskId ||
+        review.incarnation !== packet.incarnation || (review.boardOutcome?.executionId === packet.executionTaskId &&
+          review.boardOutcome.status === "waiting_external")) return false
+    if (work.lastExecution.taskId === packet.executionTaskId) return true
+    // Approval runs on this same work after execution. Only the confirmed, exact packet counts.
+    const last = this.getTask(work.lastExecution.taskId)
+    return last.requestId === `confirm:${packet.id}` && last.botId === work.botId && last.threadId === work.threadId &&
+      last.workId === work.id && last.origin.kind === "work_result" && last.origin.review?.phase === "confirm" &&
+      last.origin.executionTaskId === packet.executionTaskId && this.workCommandReceipt<boolean>(`confirmed:${packet.id}`, packet.id) === true
+  }
+  private shareableResult(botId: string, workId: string, messageId: string) {
+    const work = this.getWork(botId, workId)
+    if (work.spaceId || work.deletionPending || work.deletionCommitted || !isLocalBotWork(work) ||
+        (work.conversation && work.conversation.state !== "bound"))
+      throw new BotError("CONFLICT", "任务会话已变化，请重新选择结果。")
+    const savedId = messageId.startsWith("work-result-publication-") ? messageId
+      : this.workCommandReceipt<string>(`group-report:${work.id}:${messageId}`, work.id)
+    const packet = savedId && this.workCommandReceipt<boolean>(`published:${savedId}`, savedId)
+      ? this.workCommandReceipt<BotWorkResultPublication>(`prepared-publication:${savedId}`, savedId) ??
+        this.workCommandReceipt<BotWorkResultPublication>(`publication:${savedId}`, savedId)
+      : this.acknowledgedWorkPacket(work)
+    if (!packet || packet.workId !== work.id || packet.botId !== botId || packet.workThreadId !== work.threadId ||
+        packet.incarnation !== this.workResultReview(work.id)?.incarnation || (packet.responseMessageId !== messageId && packet.id !== messageId))
+      throw new BotError("CONFLICT", "请选择原任务中已经确认的结果。")
+    let audience = packet.groupAudience
+    if (!audience) {
+      // Older saved results can outlive both the execution and a connect_current binding.
+      const receipt = this.rows(`SELECT audience_key FROM bot_exchange_records WHERE id=? AND bot_id=? AND work_id=? AND thread_id=? LIMIT 1`,
+        [packet.executionTaskId, botId, work.id, work.threadId])[0]
+      const original = String(receipt?.audience_key ?? "")
+      const scopeId = original.startsWith("im:") ? original.slice(3) :
+        work.threadContext?.groupScopeId ?? (work.source?.personal ? undefined : work.source?.bindingId)
+      if (scopeId) audience = { scopeId }
+    }
+    return { work, packet, audience }
+  }
+  shareDetails(botId: string, workId: string, messageId: string) {
+    return this.resultSharePreview(this.shareableResult(botId, workId, messageId))
+  }
+  private resultSharePreview({ work, packet, audience }: ReturnType<BotStore["shareableResult"]>) {
+    return { summary: this.groupReportText(packet), files: groupAttachmentLabels(packet.attachments, work.workspace?.path),
+      groupScopeId: audience?.scopeId, ...(audience?.reply ? { replyBinding: { id: audience.reply.bindingId, version: audience.reply.grantVersion } } : {}) }
+  }
+  retryImGroupText(botId: string, bindingId: string, receiptId: string): void {
+    const group = this.appGroup(botId, bindingId)
+    this.im.retryGroupText(botId, bindingId, group.scope.grantVersion, receiptId)
+  }
+  shareWorkResult(botId: string, workId: string, messageId: string, bindingId: string, attachmentIndexes?: number[], expectedVersion?: number): BotGroupDeliveryState {
+    return this.transaction(() => {
+      const { work, packet, audience } = this.shareableResult(botId, workId, messageId)
+      const group = this.appGroup(botId, bindingId)
+      if (expectedVersion !== undefined && expectedVersion !== group.scope.grantVersion)
+        throw new BotError("CONFLICT", "群连接已变化，请重新选择要发送的群。")
+      const groupScope = this.contexts.forBinding(botId, bindingId)?.groupScopeId ?? bindingId
+      const scope = audience?.scopeId
+      if ((scope && scope !== groupScope) || (!scope && work.audienceKey !== "desktop"))
+        throw new BotError("CONFLICT", "这份结果无法从当前对话发到所选群。")
+      if (audience?.reply && (audience.reply.bindingId !== bindingId || audience.reply.grantVersion !== group.scope.grantVersion))
+        throw new BotError("CONFLICT", "原群的绑定已变化，结果已保存在 App。")
+      if (attachmentIndexes !== undefined && (!Array.isArray(attachmentIndexes) || attachmentIndexes.length > packet.attachments.length ||
+          attachmentIndexes.some(i => !Number.isInteger(i) || i < 0 || i >= packet.attachments.length)))
+        throw new BotError("INVALID_INPUT", "请从这份结果里选择附件。")
+      const selected = new Set(attachmentIndexes)
+      const attachments = attachmentIndexes === undefined ? packet.attachments : packet.attachments.filter((_, i) => selected.has(i))
+      for (const item of attachments) {
+        if (!item.owner) continue
+        const sibling = this.getWork(botId, item.owner.workId)
+        if (sibling.threadId !== item.owner.threadId || sibling.parentThreadId !== work.parentThreadId ||
+            sibling.audienceKey !== work.audienceKey || sibling.deletionPending || sibling.deletionCommitted ||
+            verifiedWorkResultThread(sibling).incarnation !== item.owner.incarnation)
+          throw new BotError("CONFLICT", "关联成果的原会话已变化，请重新选择要发送的附件。")
+      }
+      return this.im.publishGroupPacket({ ...packet, attachments },
+        { kind: "share", source: group.scope, publicWorkId: scope ? work.id : null }, this.groupReportText(packet))
+    })
+  }
+
+  private stageMessage(botId: string, source: BotGroupStageSource) {
+    const bot = this.getBot(botId)
+    if (bot.deleting || bot.archived) throw new BotError("CONFLICT", "此 Bot 当前不能分享回复。")
+    const work = source.workId ? this.getWork(botId, source.workId) : undefined
+    const thread = getThreadCore(source.threadId)
+    if (!thread || (work && (work.threadId !== source.threadId || work.spaceId || work.deletionPending ||
+        work.deletionCommitted || !isLocalBotWork(work))))
+      throw new BotError("CONFLICT", "请从原对话中选择要分享的回复。")
+    const meta = work ? verifiedWorkResultThread(work).metadata : JSON.parse(thread.metadata || "{}")
+    if (!work && (meta.botHostId !== "local" || meta.botId !== botId || meta.botGroupId || meta.botWorkId || meta.botSpaceId))
+      throw new BotError("CONFLICT", "这条回复不属于当前 Bot 对话。")
+    const workspace = typeof meta.workspacePath === "string" ? meta.workspacePath : undefined
+    const stage = readStageReply(source.threadId, source.messageId, workspace)
+    const receipt = this.rows(`SELECT r.id,r.audience_key,r.origin_json,t.mock_source_json FROM bot_exchange_records r
+      LEFT JOIN bot_tasks t ON t.id=r.id WHERE r.bot_id=? AND r.thread_id=? AND r.request_id=? AND r.work_id IS ? LIMIT 1`,
+      [botId,source.threadId,stage.requestId,source.workId ?? null])[0]
+    if (!receipt) throw new BotError("CONFLICT", "找不到这条回复的原始任务。")
+    const origin = JSON.parse(String(receipt.origin_json)) as BotTaskOrigin
+    // A result can be attached to a normal parent reply, written as a separate
+    // publication, or opened from the worker's final message. Never use the
+    // latest summary as a substitute for the particular message selected.
+    if (origin.kind === "work_result") {
+      if (work || !origin.review || origin.review.phase === "confirm")
+        throw new BotError("CONFLICT", "请先在原任务确认这次交付。")
+      const result = this.shareableResult(botId, origin.workId, source.messageId)
+      if (result.work.parentThreadId !== source.threadId || result.packet.workThreadId !== origin.workThreadId ||
+          result.packet.executionTaskId !== origin.executionTaskId || result.packet.requestTaskId !== origin.review.requestTaskId)
+        throw new BotError("CONFLICT", "这条消息与原任务结果不匹配，请重新选择。")
+      return { result, fingerprint: stage.fingerprint }
+    }
+    const published = work && this.acknowledgedWorkPacket(work)
+    if (published && (published.finalMessageId === source.messageId || published.responseMessageId === source.messageId))
+      return { result: this.shareableResult(botId, published.workId, published.id), fingerprint: stage.fingerprint }
+    const delivery = origin.kind === "work" ? origin.delivery : undefined
+    const review = work && this.workResultReview(work.id)
+    if ((origin.kind === "work" && origin.dispatch === "repair") ||
+        delivery?.confirmBeforeSending || delivery?.review || review?.delivery?.confirmBeforeSending || review?.delivery?.review)
+      throw new BotError("CONFLICT", "这项交付需要使用原任务的结果确认与分享。")
+    if (origin.kind !== "user" && origin.kind !== "mock" && origin.kind !== "work")
+      throw new BotError("CONFLICT", "请选择和 Bot 交流时收到的回复。")
+    const proof: BotMockSource | undefined = origin.groupReplySource ??
+      (receipt.mock_source_json ? JSON.parse(String(receipt.mock_source_json)) : undefined)
+    if (proof && proof.transport !== "im") throw new BotError("CONFLICT", "这条回复无法发到招乎群。")
+    const binding = (proof && !proof.personal ? proof.bindingId : origin.appGroupBindingId) ??
+      (origin.kind === "mock" && String(receipt.audience_key).startsWith("im:") ? origin.bindingId : undefined)
+    const originalAudience = String(receipt.audience_key)
+    const originalGroup = originalAudience.startsWith("im:") ? originalAudience.slice(3) : undefined
+    const currentScope = work ? work.threadContext?.groupScopeId ?? (work.source?.personal ? undefined : work.source?.bindingId)
+      : bot.threadContext?.groupScopeId
+    const groupScopeId = binding ? this.contexts.forBinding(botId, binding)?.groupScopeId ?? binding : originalGroup ?? currentScope
+    if (!work && source.threadId !== bot.threadId && (!binding || this.appGroup(botId, binding).threadId !== source.threadId))
+      throw new BotError("CONFLICT", "该群对话的连接已变化。")
+    let replyBinding: BotStageShareDetails["replyBinding"]
+    if (binding) {
+      let version = proof && !proof.personal ? proof.grantVersion : origin.appGroupGrantVersion
+      if (version === undefined) {
+        if (this.im.get(botId, binding).grantVersion !== 1)
+          throw new BotError("CONFLICT", "原群已重新接入，无法确认这条旧回复的接收群。")
+        version = 1
+      }
+      replyBinding = { id: binding, version }
+    }
+    return { ...stage, taskId: String(receipt.id), groupScopeId, replyBinding, workspace }
+  }
+
+  /** The physical turn fixes the only group that may answer this question. */
+  questionGroupTarget(task: BotTask) {
+    if (task.spaceId || !["user", "mock", "work"].includes(task.origin.kind)) return null
+    const proof = task.mockSource ?? task.origin.groupReplySource
+    if (proof && (proof.transport !== "im" || proof.personal)) return null
+    const bindingId = task.origin.appGroupBindingId ?? proof?.bindingId
+    if (!bindingId || (proof && proof.bindingId !== bindingId)) return null
+    const version = task.origin.appGroupGrantVersion ?? proof?.grantVersion ?? 1
+    const target = this.imGateway.binding(bindingId)
+    if (!target?.binding.conversationKey || target.binding.version !== version ||
+        (proof && proof.grantVersion !== version)) return null
+    try {
+      const group = this.appGroup(task.botId, bindingId)
+      const work = task.workId ? this.getWork(task.botId, task.workId) : undefined
+      if (work && (work.spaceId || work.state !== "active" || work.deletionPending || work.deletionCommitted ||
+          work.threadId !== task.threadId || !isLocalBotWork(work))) return null
+      if ((work?.parentThreadId ?? task.threadId) !== group.threadId) return null
+      return { ...target, conversationKey: target.binding.conversationKey, title: work?.title || this.getBot(task.botId).name }
+    } catch (error) {
+      if (error instanceof BotError) return null
+      throw error
+    }
+  }
+
+  stageDetails(botId: string, source: BotGroupStageSource): BotStageShareDetails {
+    const stage = this.stageMessage(botId, source)
+    if (stage.result) {
+      const { files, ...preview } = this.resultSharePreview(stage.result)
+      const { workId, id } = stage.result.packet
+      return { ...preview, fingerprint: stage.fingerprint, workResult: { workId, messageId: id, files } }
+    }
+    const { summary, fingerprint, groupScopeId, replyBinding } = stage
+    return { summary, fingerprint, groupScopeId, replyBinding }
+  }
+
+  shareStage(botId: string, source: BotGroupStageSource, bindingId: string, version: number, fingerprint: string) {
+    return this.transaction(() => {
+      const stage = this.stageMessage(botId, source)
+      if (stage.result) throw new BotError("CONFLICT", "这条回复已有任务结果，请重新打开分享窗口。")
+      if (stage.fingerprint !== fingerprint) throw new BotError("CONFLICT", "回复已更新，请重新预览后再发送。")
+      const group = this.appGroup(botId, bindingId)
+      const scope = this.contexts.forBinding(botId, bindingId)?.groupScopeId ?? bindingId
+      if (version !== group.scope.grantVersion || (stage.groupScopeId && stage.groupScopeId !== scope) ||
+          (stage.replyBinding && (stage.replyBinding.id !== bindingId || stage.replyBinding.version !== version)))
+        throw new BotError("CONFLICT", "原群的连接已变化，请重新选择目标群。")
+      return this.im.publishStage(botId, group.scope, source, stage)
+    })
+  }
+
+  private groupReportText(packet: BotWorkResultPublication) {
+    const summary = packet.responseMessageId ? normalWorkResultSummary(packet.summary, packet.workId, packet) : packet.summary
+    return packet.moreAttachments
+      ? `${summary}\n\n${workResultMoreAttachmentsLabel(packet.moreAttachments.count)}。请在 App 中打开原任务。`
+      : summary
+  }
+
+  publishedWorkDelivery(work: BotWorkSummary) {
+    const packet = this.acknowledgedWorkPacket(work)
+    if (!packet) return undefined
     const batches = new Map<string, ReturnType<typeof this.im.fileStatuses>>()
     const files = packet.attachments.slice(0, 8).map(item => {
       const thread = item.owner?.threadId ?? work.threadId
@@ -2174,6 +4728,104 @@ export class BotStore {
     })
     return { summary: (work.resultConclusion?.summary ?? packet.summary).slice(0, 400), files, fileCount: packet.attachments.length }
   }
+  groupImportCandidates(bot: BotDefinition, input: { ids: string[] } | {
+    since: number; limit: number; before?: { lastRunAt: number; ordinal: number }
+  }) {
+    if (!("ids" in input) && usesBotMainThread(bot.threadContext?.mode)) return []
+    if ("ids" in input && !input.ids.length) return []
+    const candidates = `WITH candidates AS NOT MATERIALIZED (
+      SELECT w.id,w.workspace_json,w.conversation_json,w.last_run_at,w.ordinal FROM bot_work_items w
+      WHERE w.bot_id=? AND w.parent_thread_id=? AND w.audience_key='desktop' AND w.detached=0
+        AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
+        AND COALESCE(json_extract(w.workspace_json,'$.kind'),'')!='project'
+        AND NOT EXISTS (SELECT 1 FROM bot_work_commands d WHERE d.command_id='work-delete:'||w.id))`
+    const args: Array<string | number> = [bot.id, bot.threadId]
+    let query: string
+    if ("ids" in input) {
+      query = `SELECT * FROM candidates WHERE id IN (${input.ids.map(() => "?").join(",")})`
+      args.push(...input.ids)
+    } else {
+      // Separate the tie from earlier runs so SQLite can seek on the ordinal as well as the time.
+      query = "SELECT * FROM candidates WHERE last_run_at>=?"
+      if (input.before) {
+        query = `SELECT * FROM candidates WHERE last_run_at=? AND ordinal<?
+          UNION ALL SELECT * FROM candidates WHERE last_run_at<? AND last_run_at>=?`
+        args.push(input.before.lastRunAt, input.before.ordinal, input.before.lastRunAt)
+      }
+      query += " ORDER BY last_run_at DESC,ordinal DESC LIMIT ?"
+      args.push(input.since, input.limit)
+    }
+    return this.rows(`${candidates} ${query}`, args).map(row => ({
+      id: String(row.id), linked: row.conversation_json != null,
+      lastRunAt: Number(row.last_run_at), ordinal: Number(row.ordinal),
+      workspace: row.workspace_json ? JSON.parse(String(row.workspace_json)) as BotWorkWorkspace : undefined
+    }))
+  }
+  *recentGroupImportPages(bot: BotDefinition, limit = 12) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 40) throw new BotError("INVALID_INPUT", "任务分页数量无效")
+    const since = this.now() - GROUP_IMPORT_RECENT_WORK.days * DAY
+    let before: { lastRunAt: number; ordinal: number } | undefined
+    for (;;) {
+      const page = this.groupImportCandidates(bot, { since, limit, before })
+      if (page.length) yield page
+      if (page.length < limit) return
+      before = page[page.length - 1]
+    }
+  }
+  recentWorksForGroupImport(bot: BotDefinition): string[] {
+    const first = this.recentGroupImportPages(bot, GROUP_IMPORT_RECENT_WORK.limit).next()
+    return first.done ? [] : first.value.map(row => row.id)
+  }
+  /** Resolve only live private tasks. A copied task receives fresh control, schedule and delivery ownership. */
+  privateWorkForGroup(bot: BotDefinition, id: string) {
+    const work = this.getWork(bot.id, id)
+    if (work.parentThreadId !== bot.threadId || work.audienceKey !== "desktop" ||
+        work.threadContext?.groupScopeId || work.deletionPending || work.deletionCommitted ||
+        !this.rows("SELECT 1 FROM bot_work_items WHERE id=? AND detached=0", [id]).length)
+      throw new BotError("CONFLICT", "只能带入这个 Bot 私聊里现有的任务。")
+    return work
+  }
+  captureGroupWork(bot: BotDefinition, id: string, directories: "deliverables" | "snapshot" | "reference"): BotGroupCopiedWork {
+    const work = this.privateWorkForGroup(bot, id)
+    const packet = this.acknowledgedWorkPacket(work)
+    const start = "work-start-" + id
+    const admitted = this.inputProjections(bot.id, work.threadId, [start], [id], "reply").get(start)
+    const goal = typeof admitted === "string" ? cleanUserAttachmentContentForDisplay(admitted) :
+      admitted === null ? undefined : this.workPromptGoal(bot.id, id)
+    // Combined reviews may mention another task. Only this task's selected formal files travel.
+    const retained = packet?.attachments.filter(item => !item.owner || item.owner.workId === work.id).map(item => item.file)
+    const sourceWorkspace = directories !== "deliverables" && work.conversation
+      ? verifiedWorkResultThread(work).workspacePath
+      : work.workspace?.path
+    // A saved default is still the Bot's private workspace if the App data directory was moved.
+    const usesDefault = work.workspace?.kind === "default" && sourceWorkspace === work.workspace.path
+    const copy: BotGroupCopiedWork = {
+      id: randomUUID(), title: work.title, goal: goal || work.title,
+      completed: work.state === "completed",
+      ...(packet ? { progress: work.resultConclusion?.unavailableDependency ? work.resultConclusion.summary : packet.summary } : {})
+    }
+    if (directories === "reference" && sourceWorkspace && !usesDefault && groupTaskExternalDirectory(bot.id, sourceWorkspace)) {
+      const target = work.workspace?.kind === "project" ? work.workspace : { kind: "directory" as const }
+      copy.workspaceReference = { ...target, path: sourceWorkspace, originalGroupTaskDirectory: true }
+      return copy
+    }
+    if (retained?.length) {
+      copy.retained = retained
+      copy.retainedWorkspace = sourceWorkspace
+    }
+    if (directories === "snapshot" && sourceWorkspace && !usesDefault) copy.sourceWorkspace = sourceWorkspace
+    return copy
+  }
+  private installCopiedGroupWork(botId: string, bindingId: string, work: BotGroupCopiedWork) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const id = work.id
+    const goal = [work.goal, work.progress && "此前已确认的进展：" + work.progress,
+      work.files?.length && "已带入的交付物：" + work.files.join("、")].filter(Boolean).join("\n\n")
+    this.insertWorkItem(id, botId, group.threadId, work.title, goal, { ...group.scope, desktopWorkId: id },
+      work.workspaceReference ?? (work.workspace ? { kind: "directory", path: work.workspace } : undefined))
+    if (work.completed) this.db.run("UPDATE bot_work_items SET state='completed',board_status='done',closed_at=? WHERE id=?",
+      [this.now(), id])
+  }
   workCreationReceipt(
     input: CreateBotWorkInput,
     source?: BotWorkDispatchSource
@@ -2183,18 +4835,47 @@ export class BotStore {
   }
   /** Allocate the conversation without starting a turn (routines start only when due). */
   private insertWorkItem(id: string, botId: string, parentThreadId: string, title: string, goal: string,
-    source?: BotMockSource, workspace?: BotWorkWorkspace): void {
+    source?: BotMockSource, workspace?: BotWorkWorkspace,
+    board?: { spaceId?: string; projectId?: string; projectCode?: string; status?: "todo"; routine?: boolean; syncToGroup?: boolean; imOwnerBinding?: string; featureSlug?: string | null; botReview?: boolean }): void {
     const now = this.now()
+    const context = this.contexts.forNewTask(botId, parentThreadId, `bot-work-${id}`)
     this.db.run(
-      "INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,source_json,workspace_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-      [id, botId, `bot-work-${id}`, parentThreadId, title, goal, source?.audienceKey ?? "desktop", now, now,
-        source && !source.personal ? JSON.stringify(source) : null, workspace ? JSON.stringify(workspace) : null]
+      `INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,created_at,updated_at,
+        source_json,workspace_json,thread_context_json,space_id,entity_type,entity_id,board_status,completion_policy,task_origin_kind,sync_to_group,im_owner_binding,feature_slug,initialized)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, botId, `bot-work-${id}`, parentThreadId, title, goal,
+        botTaskAudience({ spaceId: board?.spaceId, threadContext: context, mockSource: source }), now, now,
+        source && !source.personal ? JSON.stringify(source) : null, workspace ? JSON.stringify(workspace) : null,
+        context ? JSON.stringify(context) : null, board?.spaceId ?? null,
+        board?.projectId ? "harness_project" : null, board?.projectId ?? null, board?.status ?? "in_progress",
+        board?.routine ? "chat_continuous" : board?.botReview && !board.status && !board.featureSlug ? "bot_review" : "review_required",
+        board?.featureSlug ? "feature" : board?.status === "todo" ? "manual" : "chat",
+        Number(board?.syncToGroup ?? true), board?.imOwnerBinding ?? null, board?.featureSlug ?? null, 0]
     )
+    const prefix = board?.projectId ? board.projectCode?.replace(/[^a-z0-9]/gi, "").toUpperCase().slice(0, 8) || "PROJ" : "TASK"
+    this.db.run("UPDATE bot_work_items SET task_key=?||'-'||ordinal WHERE id=?", [prefix, id])
   }
+  private projectWorkOwner(botId: string, spaceId: string, source?: BotTask) {
+    if (source?.workId) return this.getWork(botId, source.workId).imOwnerBinding
+    if (source?.mockSource?.personal) {
+      // A reserved group copy restricts reads immediately, but only a confirmed
+      // copy may make work public. Freeze the decision when the work is created.
+      const post = source.origin.groupReplySource
+      if (!post?.desktopMessageId || !this.rows(
+        "SELECT 1 FROM bot_im_outbox WHERE id=? AND bot_id=? AND source_task_id=? AND binding_id=? AND grant_version=? AND delivery_kind='app_sync' AND state IN ('sent','accepted')",
+        [post.desktopMessageId, botId, source.id, post.bindingId, post.grantVersion]
+      ).length) return source.mockSource.bindingId
+      return undefined
+    }
+    if (source && isSpaceGroupRequest(source)) return undefined
+    return this.imGateway.personalBinding(botId, source?.createdAt ?? this.now(), spaceId)?.id ?? ""
+  }
+
   createWork(
     input: CreateBotWorkInput,
     source?: BotWorkDispatchSource,
-    workspace?: BotWorkWorkspace
+    workspace?: BotWorkWorkspace,
+    projectCode?: string
   ): BotWorkReceipt {
     return this.transaction(() => {
       const { bot, sourceThread, mockSource: inboundSource, desktopGroup, ids, mentions, fingerprint, commandId } =
@@ -2203,17 +4884,21 @@ export class BotStore {
         commandId,
         fingerprint,
         () => {
-          const id = randomUUID()
-          const mockSource = desktopGroup ? { ...desktopGroup.scope, desktopWorkId: id } : inboundSource
+          let id: string = randomUUID()
+          const sourceTask = source && this.getTask(source.taskId)
+          if (sourceTask) this.assertVisualHandoffSelection(sourceTask, input.inputFileIds)
+          const mockSource = desktopGroup ? { ...desktopGroup.scope, desktopWorkId: id }
+            : sourceTask?.spaceId ? undefined : inboundSource
           if (
             (input.workspace && !workspace) ||
             (mockSource && mockSource.transport !== "im" && workspace)
           )
             throw new BotError("CONFLICT", "工作区尚未由本机服务解析，未创建任务")
+          const referenceThread = source ? this.getTask(source.taskId).threadId : sourceThread
           const context = ids.length
-            ? (this.readContext?.(sourceThread, ids) ??
+            ? (this.readContext?.(referenceThread, ids) ??
               ids
-                .map((id) => this.readReply?.(sourceThread, id))
+                .map((id) => this.readReply?.(referenceThread, id))
                 .filter((m): m is BotMessageReply => !!m))
             : []
           if (
@@ -2229,7 +4914,7 @@ export class BotStore {
               JSON.stringify(context)
             : ""
           const desktopFiles = !source && input.explicitSkill
-            ? this.desktopInputFiles(bot.id, input.inputFileIds ?? [])
+            ? this.desktopInputFiles(bot.id, input.inputFileIds ?? [], undefined, undefined, input.projectMainThreadId)
             : []
           if (desktopFiles.some(file => !file.attachment))
             throw new BotError("INVALID_INPUT", "原草稿附件已不可用，请重新选择")
@@ -2237,8 +4922,47 @@ export class BotStore {
           // A desktop skill draft carries its quote from the main chat, not
           // from the task being created. Validate only fresh operations here.
           const quote = !source && input.explicitSkill ? parseBotMessageReply(goal) : null
-          if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id)
-          this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace)
+          if (quote) this.assertMessageReply(bot.id, goal, quote.reply.id, undefined, undefined, input.projectMainThreadId)
+          const project = input.featureSlug && workspace?.kind === "project"
+            ? this.requireProjectConfig(workspace.projectId)
+            : !mockSource ? this.projectConfigForThread(sourceThread, bot.id) : null
+          if (input.projectMainThreadId && (!project || workspace?.kind !== "project" || workspace.projectId !== project.projectId))
+            throw new BotError("CONFLICT", "项目任务工作目录已变化，请重新打开项目对话。")
+          if (input.featureSlug && (!sourceTask || sourceTask.workId || !project ||
+              sourceTask.spaceId !== project.spaceId || project.defaultBotId !== bot.id))
+            throw new BotError("CONFLICT", "请在所属项目的主对话交办 Feature")
+          const lookup = () => input.featureSlug && project
+            ? this.activeFeatureWork(project.projectId, input.featureSlug) : undefined
+          let existing = lookup()
+          if (!existing) {
+            try {
+              this.insertWorkItem(id, bot.id, sourceThread, input.title.trim(), goal, mockSource, workspace, {
+                botReview: !!sourceTask && !sourceTask.workId && !source?.delivery?.requireUserReview,
+                // A sidebar assignment is local. It is not permission to publish to a project group.
+                ...(input.projectMainThreadId && !input.explicitSkill ? { syncToGroup: false, imOwnerBinding: "" } : {}),
+                ...(project && !input.featureSlug && (sourceTask || input.explicitSkill)
+                  ? { imOwnerBinding: this.projectWorkOwner(bot.id, project.spaceId, sourceTask) } : {}),
+                ...(project && { spaceId: project.spaceId, projectId: workspace?.kind === "project" ? workspace.projectId : project.projectId,
+                  projectCode, featureSlug: input.featureSlug })
+              })
+            } catch (error) {
+              if (!input.featureSlug || !isActiveFeatureConstraint(error)) throw error
+              existing = lookup()
+              if (!existing) throw error
+            }
+          }
+          if (existing) {
+            id = existing.id
+            if (existing.botId !== bot.id || existing.spaceId !== project?.spaceId || existing.userControl)
+              throw new BotError("CONFLICT", "当前任务无法接收派发")
+            if (existing.boardStatus === "blocked" && existing.blockedInfo?.kind === "browser")
+              throw new BotError("CONFLICT", "请先完成或跳过浏览器接管")
+            const resume = existing.boardStatus === "in_review" ||
+              (existing.boardStatus === "blocked" && existing.blockedInfo?.kind !== "user_input")
+            if (resume || existing.boardStatus === "todo" || (existing.boardStatus === "in_progress" && existing.dispatchStopped))
+              this.transitionBoardStatusWithCas(id, existing.boardEpoch, existing.boardStatus, "in_progress",
+                { bumpEpoch: resume, clearDispatchStop: true })
+          }
           const attachments = source
             ? this.forwardedInput(source.taskId, input.inputFileIds, id)
             : { text: input.attachmentSubmission?.parts ? "" : buildAttachmentMessageParts(desktopFiles.map(file => file.attachment!)).attachmentModelBlocks,
@@ -2248,7 +4972,7 @@ export class BotStore {
           parseSendBotMessage({ botId: bot.id, requestId: input.operationId, message })
           const task = this.enqueue(
             {
-              botId: bot.id, workId: id, requestId: `work-start-${id}`, message,
+              botId: bot.id, workId: id, requestId: existing && existing.boardStatus !== "todo" ? `feature-dispatch-${createHash("sha256").update(JSON.stringify([source!.taskId, source!.key])).digest("hex")}` : `work-start-${id}`, message,
               attachmentSubmission: input.attachmentSubmission,
               ...(input.explicitSkill ? { explicitSkill: input.explicitSkill, skillDraftFromMain: true,
                 inputFileIds: attachments.ids, ...(mentions.length ? { mentions } : {}) } : {})
@@ -2257,8 +4981,9 @@ export class BotStore {
               ? {
                   kind: "work",
                   sourceTaskId: source.taskId,
-                  ...(source.delivery ? { delivery: source.delivery } : {}),
-                  dispatch: "create",
+                  ...(sourceTask && isSpaceGroupRequest(sourceTask) ? { projectGroupRequest: true as const } : {}),
+                  ...(source.delivery ? { delivery: dispatchedWorkDelivery(source.delivery) } : {}),
+                  dispatch: existing && existing.boardStatus !== "todo" ? "follow_up" : "create",
                   ...(attachments.attachmentDelivery ? { attachmentDelivery: attachments.attachmentDelivery } : {}),
                   ...(attachments.attachmentParts ? { attachmentParts: attachments.attachmentParts } : {}),
                   ...(attachments.ids.length ? { inputFileIds: attachments.ids } : {}),
@@ -2269,7 +4994,7 @@ export class BotStore {
               : { kind: "user" },
             mockSource
           )
-          return { work: this.getWork(bot.id, id), task }
+          return { work: this.getWork(bot.id, id), task, ...(existing ? { reused: true } : {}) }
         },
         source,
         receipt => ({ kind: "work_create", targetId: receipt.work.id })
@@ -2281,6 +5006,8 @@ export class BotStore {
     workId: string, message: string, expectedVersion?: number, inputFileIds: readonly string[] = []
   ) {
     const task = this.getTask(source.taskId)
+    if (task.workId === workId && task.boundBoardStatus === "done")
+      throw new BotError("CONFLICT", "请在当前任务中直接回复，重新开启请使用「继续处理」。")
     if (
       !this.hasWorkUserRequest(task.id) ||
       !ACTIVE_STATES.includes(task.state as (typeof ACTIVE_STATES)[number]) ||
@@ -2322,6 +5049,7 @@ export class BotStore {
 
   private assertWorkSendAvailable(task: BotTask, work: BotWorkItem, expectedVersion?: number): void {
     this.assertWorkNotDeleting(work)
+    this.assertBoardNotCancelled(work)
     if (work.dispatchStopped && work.conversation?.origin === "existing" && (task.mockSource || task.workId))
       throw new BotError("CONFLICT", "请在桌面主对话中继续已停止的原普通会话")
     if (work.dispatchStopped && expectedVersion === undefined)
@@ -2334,13 +5062,29 @@ export class BotStore {
       throw new BotError("CONFLICT", "工作已完成。如需修改，请使用当前任务版本发送补充要求。")
     if (work.userControl)
       throw new BotError("CONFLICT", "任务由用户接管，归还控制权后才能继续自动派工")
+    // Compare actual user submissions across the two threads, not completion times,
+    // model response order, or the work version (which changes for ordinary progress).
+    // The last injected input of this parent turn can itself be a newer correction.
+    // Merely re-reading the latest version never renews an old user request.
+    if (!task.workId && this.rows(`
+      SELECT 1 FROM bot_tasks d
+      WHERE d.work_id=? AND d.bot_id=? AND d.thread_id=? AND d.mock_source_json IS NULL
+        AND d.rowid > (SELECT MAX(rowid) FROM bot_tasks
+          WHERE id=? OR (injected_into=? AND state='running' AND json_extract(origin_json,'$.kind')='user'))
+        AND json_extract(d.origin_json,'$.kind')='user'
+        AND json_extract(d.origin_json,'$.questionOnly') IS NOT 1
+        AND json_extract(d.origin_json,'$.keepBlocked') IS NOT 1
+        AND d.request_id<>? AND (d.state IN ('queued','running','waiting_user') OR
+          (d.work_review_prepared=1 AND d.state NOT IN ('cancelled','superseded')))
+      LIMIT 1`, [work.id, work.botId, work.threadId, task.id, task.id, `work-start-${work.id}`])[0])
+      throw new WorkInputChanged()
   }
   sendWork(
     source: BotWorkDispatchSource,
     workId: string,
     message: string,
     expectedVersion?: number,
-    inputFileIds: readonly string[] = [],
+    inputFileIds?: readonly string[],
     pinnedInputs?: ReadonlyMap<string, string>
   ): BotTask {
     return this.transaction(() => {
@@ -2350,13 +5094,20 @@ export class BotStore {
         fingerprint,
         () => {
           this.assertWorkSendAvailable(task, work, expectedVersion)
+          this.assertVisualHandoffSelection(task, inputFileIds)
+          if (task.spaceId && work.boardStatus === "todo")
+            this.transitionBoardStatusWithCas(work.id, work.boardEpoch!, "todo", "in_progress")
           if (expectedVersion !== undefined && (work.state === "completed" || work.dispatchStopped)) {
             // Reopening and accepting this user-authorized instruction share
             // the existing transaction and receipt. Failed enqueue rolls both back.
             this.db.run(
-              "UPDATE bot_work_items SET state='active',dispatch_stopped=0,version=version+1,updated_at=? WHERE id=?",
+              `UPDATE bot_work_items SET state='active',dispatch_stopped=0,
+                board_epoch=board_epoch+(board_status='done'),
+                board_status=CASE WHEN board_status='done' THEN 'in_progress' ELSE board_status END,
+                closed_at=NULL,version=version+1,updated_at=? WHERE id=?`,
               [this.now(), workId]
             )
+            if (work.boardStatus === "done") this.recordBoardStatus(workId, "done", "in_progress", "user")
             this.changed()
           }
           const attachments = this.forwardedInput(task.id, inputFileIds, workId, pinnedInputs)
@@ -2374,7 +5125,8 @@ export class BotStore {
             {
               kind: "work",
               sourceTaskId: task.id,
-              ...(source.delivery ? { delivery: source.delivery } : {}),
+              ...(isSpaceGroupRequest(task) ? { projectGroupRequest: true as const } : {}),
+              ...(source.delivery ? { delivery: dispatchedWorkDelivery(source.delivery) } : {}),
               dispatch: "follow_up",
               ...(attachments.attachmentDelivery ? { attachmentDelivery: attachments.attachmentDelivery } : {}),
               ...(attachments.attachmentParts ? { attachmentParts: attachments.attachmentParts } : {}),
@@ -2383,7 +5135,7 @@ export class BotStore {
               sourceContext: { version: 1, references: [], ...(source.namedSkill ? { namedSkill: source.namedSkill } : {}),
                 ...(assignment !== note ? { routingNoteLength: note.length } : {}) }
             },
-            task.mockSource
+            task.spaceId ? undefined : task.mockSource
           )
         },
         source,
@@ -2505,7 +5257,9 @@ export class BotStore {
       const bot = this.getBot(input.botId)
       const work = this.getWork(input.botId, input.workId)
       this.assertWorkNotDeleting(work)
-      if (bot.archived || bot.deleting || work.source || work.audienceKey !== "desktop" ||
+      this.assertBoardDraftStarted(work)
+      this.assertBoardNotCancelled(work)
+      if (bot.archived || bot.deleting || work.source || !isLocalBotWork(work) ||
           (work.conversation && work.conversation.state !== "bound"))
         throw new BotError("CONFLICT", "任务当前不可切换控制权")
       if (!Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 1 ||
@@ -2515,9 +5269,18 @@ export class BotStore {
         input.botId, input.workId, input.expectedVersion, input.action,
         ...(input.confirmedTaskIds?.length ? [[...input.confirmedTaskIds].sort()] : [])
       ])).digest("hex")
+      const controlOperation = () => this.rows(
+        "SELECT json_extract(control_json,'$.operationId') AS token FROM bot_work_items WHERE id=?", [work.id]
+      )[0]?.token as string | undefined
       const receipt = this.workCommand(`control:${input.operationId}`, fingerprint, () => {
         if (work.version !== input.expectedVersion)
           throw new BotError("CONFLICT", "任务已变化，请刷新后重试")
+        if (work.userControl?.stopping) {
+          if (input.action === "return")
+            throw new BotError("CONFLICT", "正在停止原任务，请等停止完成后再归还控制权。")
+          // A fresh retry joins the accepted stop. Keep its frozen sources and cleanup identity.
+          if (input.action === "stop_and_take") return { version: work.version, stopOperationId: controlOperation() }
+        }
         if (input.action === "return" && work.userControl) {
           if (!work.userControl.settling && this.isHeldWorkReviewRepair(work.id, this.workResultReview(work.id)) &&
               this.rows(`SELECT 1 FROM bot_tasks t WHERE work_id=? AND bot_id=? AND thread_id=?
@@ -2561,9 +5324,8 @@ export class BotStore {
       })
       const current = this.getWork(bot.id, work.id)
       // Replayed UI requests must not reclaim control after a later return/take.
-      const token = this.rows("SELECT json_extract(control_json,'$.operationId') AS token FROM bot_work_items WHERE id=?", [work.id])[0]?.token
       if (current.version !== receipt.version &&
-          !(input.action !== "return" && token === input.operationId))
+          !(input.action !== "return" && controlOperation() === (receipt.stopOperationId ?? input.operationId)))
         throw new BotError("CONFLICT", "原控制权请求已处理，状态后来已变化；请刷新")
       return current
     })
@@ -2596,11 +5358,27 @@ export class BotStore {
     return [...ids].filter(id => !heldIds.includes(id))
   }
 
-  workControlStops(): Array<{ operationId: string; taskIds: string[] }> {
-    return this.rows(`SELECT control_json FROM bot_work_items INDEXED BY bot_work_control_settling
-      WHERE json_extract(control_json,'$.settling')=1 AND detached=0`).flatMap(row => {
-      const control = JSON.parse(String(row.control_json)) as WorkControlRecord
-      return control.stopTaskIds ? [{ operationId: control.operationId, taskIds: control.stopTaskIds }] : []
+  workControlStops(): Array<{ operationId: string; threadId: string; taskIds: string[]; sourceThreads: string[] }> {
+    // Recovery and the outbox can add new family receipts, including approval requests.
+    // Match admission's family scope. Only the held inbox is exempt from cancellation.
+    return this.rows(`SELECT thread_id,json_extract(control_json,'$.operationId') AS operation_id,
+      json_extract(control_json,'$.heldTaskIds') AS held,
+      (SELECT json_group_array(json_array(id,thread_id)) FROM (
+        SELECT t.id,t.thread_id FROM json_each(w.control_json,'$.stopTaskIds') s JOIN bot_tasks t ON t.id=s.value
+        UNION ALL
+        SELECT t.id,t.thread_id FROM bot_tasks t
+          WHERE (t.work_id=w.id OR json_extract(t.origin_json,'$.rootWorkId')=+w.id)
+            AND t.state IN ('queued','running','waiting_user')
+      )) AS sources
+      FROM bot_work_items w INDEXED BY bot_work_control_settling
+      WHERE json_extract(control_json,'$.settling')=1 AND detached=0
+        AND json_type(control_json,'$.stopTaskIds')='array'`).map(row => {
+      const sources = new Map<string, string>(JSON.parse(String(row.sources)))
+      for (const id of JSON.parse(String(row.held)) as string[]) sources.delete(id)
+      return {
+        operationId: String(row.operation_id), threadId: String(row.thread_id),
+        taskIds: [...sources.keys()], sourceThreads: [...new Set(sources.values())]
+      }
     })
   }
 
@@ -2609,7 +5387,7 @@ export class BotStore {
     const work = this.getWork(botId, workId)
     const bot = this.getBot(botId)
     this.assertWorkNotDeleting(work)
-    if (bot.archived || bot.deleting || work.source || work.audienceKey !== "desktop" ||
+    if (bot.archived || bot.deleting || work.source || !isLocalBotWork(work) ||
         (work.conversation && work.conversation.state !== "bound") ||
         !work.userControl)
       throw new BotError("CONFLICT", "请先获取控制权再核对待办")
@@ -2631,21 +5409,25 @@ export class BotStore {
 
   /** A stable token protects preparations that span a take/return, even within one event loop. */
   workDispatchToken(taskId: string): string | null {
-    const row = this.rows(`SELECT w.control_json,json_extract(t.origin_json,'$.kind') AS kind FROM bot_tasks t
-      LEFT JOIN bot_work_items w ON w.id=t.work_id WHERE t.id=? AND t.state='queued'`, [taskId])[0]
+    const row = this.rows(`SELECT w.control_json,w.board_status,json_extract(w.blocked_info_json,'$.kind') AS blocked_kind,
+      json_extract(t.origin_json,'$.kind') AS kind FROM bot_tasks t
+      LEFT JOIN bot_work_items w ON w.id=t.work_id WHERE t.id=? AND t.state='queued'
+        AND NOT ${WORK_CONTROL_STOPPING}`, [taskId])[0]
     if (!row) return null
     if (!["user", "work", "schedule"].includes(String(row.kind))) return "settlement"
+    if (row.kind !== "schedule" && row.board_status === "blocked" && row.blocked_kind === "user_input") return null
     if (row.control_json == null) return "bot"
     const control = JSON.parse(String(row.control_json)) as WorkControlRecord
     return control.heldTaskIds.includes(taskId) ? null : control.operationId
   }
 
   /** Check the existing task/process/outbox records, never assume a finished turn means idle. */
-  finishWorkControlHandoffs(activeThreads: ReadonlySet<string>): boolean {
+  finishWorkControlHandoffs(activeThreads: ReadonlySet<string>, recovered?: (threadId: string) => boolean): boolean {
     return this.transaction(() => {
       let changed = false
       for (const row of this.rows(`SELECT id,bot_id,thread_id,control_json FROM bot_work_items
         INDEXED BY bot_work_control_settling WHERE json_extract(control_json,'$.settling')=1 AND detached=0`)) {
+        if (recovered && !recovered(String(row.thread_id))) continue
         const work = this.getWork(String(row.bot_id), String(row.id))
         const control = JSON.parse(String(row.control_json)) as WorkControlRecord
         const review = this.workResultReview(work.id)
@@ -2657,8 +5439,9 @@ export class BotStore {
             family.some(task => !control.heldTaskIds.includes(task.id) &&
               (task.state !== "queued" || task.id !== deferredRepairId)) ||
             this.rows(`SELECT 1 FROM bot_reply_outbox WHERE blocked=0 AND
-              (json_extract(origin_json,'$.rootWorkId')=? OR json_extract(origin_json,'$.returnWorkId')=?) LIMIT 1`,
-              [work.id, work.id]).length) continue
+              (json_extract(origin_json,'$.rootWorkId')=? OR json_extract(origin_json,'$.returnWorkId')=?
+                OR (json_extract(origin_json,'$.workId')=? AND json_extract(origin_json,'$.review.phase')='confirm')) LIMIT 1`,
+              [work.id, work.id, control.stopTaskIds ? work.id : null]).length) continue
         // A review can have started to verify a service that stopped during
         // the same read-only turn. Ordinary takeovers still withdraw a review.
         if (!control.stopTaskIds && review?.phase === "checking" && review.reviewTaskId &&
@@ -2739,6 +5522,7 @@ export class BotStore {
     return this.transaction(() => {
       const work = this.getWork(botId, workId)
       this.assertWorkNotDeleting(work)
+      if (work.boardStatus === "cancelled") return work
       if (work.conversation && work.conversation.state !== "bound")
         throw new BotError("CONFLICT", "任务会话尚未就绪或已解除关联。")
       if (!work.dispatchStopped) {
@@ -2748,8 +5532,11 @@ export class BotStore {
         )
         this.changed()
       }
+      if (work.featureSlug) this.pauseBoardSchedules(workId, "taskWakeup")
       this.retireWorkResultReview(workId)
       this.cancelUnpublishedWorkResults(work)
+      if (work.combiningResults && (work.resultReviewState === "checking" || work.resultReviewState === "waiting"))
+        this.noteWorkActivity(work.id, "已停止，成果保留在原任务中", false, work.source)
       return this.getWork(botId, workId)
     })
   }
@@ -2822,6 +5609,7 @@ export class BotStore {
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "请先恢复 Bot")
       const work = this.getWork(botId, workId)
       this.assertWorkNotDeleting(work)
+      this.assertBoardNotCancelled(work)
       if (work.conversation && work.conversation.state !== "bound")
         throw new BotError("CONFLICT", "任务会话尚未就绪或已解除关联。")
       const sourceTask = source && this.getTask(source.taskId)
@@ -2838,6 +5626,9 @@ export class BotStore {
         source ? `tool:${source.taskId}:${source.callId}` : `lifecycle:${operationId}`,
         fingerprint,
         () => {
+          if (work.featureSlug) throw new BotError("CONFLICT", "特性卡状态由项目模式管理")
+          if (action === "complete" && (work.boardStatus === "blocked" || work.boardStatus === "todo"))
+            throw new BotError("CONFLICT", "请先在任务详情处理当前状态")
           if (action === "complete" && (backgroundBusy || work.backgroundBusy ||
               ["executing", "waiting", "checking"].includes(work.resultReviewState ?? "")))
             throw new BotError("CONFLICT", "后台工作或待处理结果仍未结束，请处理后再完成工作")
@@ -2846,8 +5637,12 @@ export class BotStore {
           if (
             action === "complete" &&
             (this.rows(
-              `SELECT id FROM bot_tasks WHERE (work_id=? OR json_extract(origin_json,'$.rootWorkId')=?) AND state IN ('queued','running','waiting_user') LIMIT 1`,
-              [workId, workId]
+              `SELECT id FROM bot_tasks WHERE (work_id=? OR json_extract(origin_json,'$.rootWorkId')=?)
+                AND state IN ('queued','running','waiting_user')
+                AND NOT (state='queued' AND work_id IS ? AND continuation_checkpoint_id IS NULL AND injected_into IS NULL
+                  AND json_extract(origin_json,'$.kind') IS 'schedule' AND json_type(origin_json,'$.taskWakeup') IS 'object')
+                LIMIT 1`,
+              [workId, workId, workId]
             ).length ||
               this.rows(
                 `SELECT c.id FROM bot_commands c LEFT JOIN bot_tasks t ON t.id=c.source_task_id WHERE ${PENDING_WORK_COMMAND} AND (c.thread_id=? OR json_extract(t.origin_json,'$.rootWorkId')=?) LIMIT 1`,
@@ -2864,9 +5659,21 @@ export class BotStore {
           const lifecycleChanged = work.state !== state || (action === "continue" && work.dispatchStopped)
           if (lifecycleChanged) {
             this.db.run(
-              "UPDATE bot_work_items SET state=?,dispatch_stopped=?,version=version+1,updated_at=? WHERE id=?",
-              [state, action === "continue" ? 0 : Number(Boolean(work.dispatchStopped)), this.now(), workId]
+              `UPDATE bot_work_items SET state=?,dispatch_stopped=?,version=version+1,updated_at=?,
+                board_status=?,board_epoch=board_epoch+?,closed_at=?
+                ${work.state !== state ? ",review_info_json=NULL,blocked_info_json=NULL" : ""} WHERE id=?`,
+              [state, action === "continue" ? 0 : Number(Boolean(work.dispatchStopped)), this.now(),
+                action === "complete" ? "done" : work.boardStatus === "done" ? "in_progress" : work.boardStatus,
+                Number(work.state !== state), action === "complete" ? this.now() : null, workId]
             )
+            if (work.boardStatus) this.recordBoardStatus(work.id, work.boardStatus,
+              action === "complete" ? "done" : work.boardStatus === "done" ? "in_progress" : work.boardStatus, "user")
+            // Legacy observations still report chat-side completion on their next run.
+            if (action === "complete") {
+              this.revokeWorkUserInputs(workId)
+              this.pauseBoardSchedules(workId, "taskWakeup")
+              this.queueWorkImPushes(workId, "done")
+            }
             this.changed()
           }
           const resumedReview = action === "continue" && sourceTask && !sourceTask.mockSource && !sourceTask.workId &&
@@ -2886,6 +5693,31 @@ export class BotStore {
     })
   }
 
+  workspaceCatalog(): BotWorkspaceCatalog {
+    const bots = this.rows("SELECT id,name,color,shape FROM bots ORDER BY updated_at DESC,id")
+    const groups = this.rows(
+      `SELECT r.id,r.bot_id,json_extract(r.binding_json,'$.peerLabel') AS title
+       FROM bot_im_routes r JOIN bot_im_bindings b ON b.id=r.id
+       JOIN bots bot ON bot.id=r.bot_id WHERE b.kind='group'`
+    )
+    return {
+      bots: bots.map(row => ({
+        id: String(row.id), name: String(row.name), color: String(row.color),
+        shape: row.shape as BotDefinition["shape"]
+      })),
+      imConversations: groups.map(row => ({
+        id: String(row.id), botId: String(row.bot_id), title: String(row.title || "招乎群聊")
+      }))
+    }
+  }
+
+  boardBotProfiles() {
+    return this.rows("SELECT id,name,color,shape,archived,deleting FROM bots ORDER BY updated_at DESC,id").map(row => ({
+      id: String(row.id), name: String(row.name), color: String(row.color), shape: row.shape as BotDefinition["shape"],
+      archived: Boolean(row.archived), deleting: Boolean(row.deleting)
+    }))
+  }
+
   listBots(): BotDefinition[] {
     return this.rows("SELECT * FROM bots ORDER BY updated_at DESC, id").map((row) => this.bot(row))
   }
@@ -2899,6 +5731,21 @@ export class BotStore {
     return this.insertBot(input, randomUUID())
   }
 
+  installTemplate(id: string, input: CreateBotInput, source: NonNullable<BotDefinition["templateSource"]>, routines: BotScheduleInput[]) {
+    return this.transaction(() => {
+      if (this.rows("SELECT 1 FROM bots WHERE id=?", [id]).length) {
+        const existing = this.getBot(id)
+        if (existing.templateSource?.digest !== source.digest || existing.deleting)
+          throw new BotError("CONFLICT", "这次安装已改变，请重新打开模板")
+        return existing
+      }
+      this.insertBot(parseCreateBot(input), id)
+      this.db.run("UPDATE bots SET template_source_json=? WHERE id=?", [JSON.stringify(source), id])
+      for (const routine of routines) this.saveSchedule(id, parseSchedule({ ...routine, enabled: false }), null)
+      return this.getBot(id)
+    })
+  }
+
   private insertBot(input: CreateBotInput, id: string): BotDefinition {
     return this.transaction(() => {
       if (Number(this.rows("SELECT COUNT(*) AS n FROM bots")[0].n) >= 200) {
@@ -2906,8 +5753,8 @@ export class BotStore {
       }
       const now = this.now()
       this.db.run(
-        `INSERT INTO bots (id, thread_id, name, instructions, model_ref, color, shape, label, memory_mode, allowed_skill_names_json, created_at, updated_at, introduction_pending)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+        `INSERT INTO bots (id, thread_id, name, instructions, model_ref, color, shape, label, memory_mode, allowed_skill_names_json, connector_access_json, created_at, updated_at, introduction_pending)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
         [
           id,
           randomUUID(),
@@ -2921,6 +5768,7 @@ export class BotStore {
           input.allowedSkillNames == null
             ? null
             : JSON.stringify(parseBotSkillNames(input.allowedSkillNames)),
+          JSON.stringify(connectorAccess(input)),
           now,
           now
         ]
@@ -2943,6 +5791,8 @@ export class BotStore {
       if (owner.archived || owner.deleting) throw new BotError("CONFLICT", "Bot 已归档或正在删除")
       const input = parseCreateBot({
         ...profile,
+        allowedConnectorIds: [],
+        groupConnectorIds: [],
         modelRef: owner.modelRef,
         color: owner.color,
         shape: owner.shape
@@ -2987,13 +5837,17 @@ export class BotStore {
       if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
       if (bot.version !== input.expectedVersion)
         throw new BotError("CONFLICT", "Bot 已被修改，请刷新后重试")
+      const profile = botProfileColumns(input, bot)
+      const connectors = connectorAccess(input, bot)
       if (
         this.rows(
           "SELECT id FROM bot_tasks WHERE bot_id=? AND state IN ('running','waiting_user') LIMIT 1",
           [bot.id]
         ).length
       ) {
-        throw new BotError("CONFLICT", "请先停止当前任务，再修改 Bot")
+        const current = botProfileColumns(bot, bot)
+        if (profile.some((value, index) => value !== current[index]) || !onlyRevokesConnectors(bot, connectors))
+          throw new BotError("CONFLICT", "请先停止当前任务，再修改 Bot")
       }
       if (
         input.archived &&
@@ -3009,25 +5863,9 @@ export class BotStore {
       ))
         throw new BotError("CONFLICT", "请先停止关联协作和后台任务并等待退出，再归档 Bot")
       this.db.run(
-        `UPDATE bots SET name=?, instructions=?, model_ref=?, color=?, shape=?, label=?, memory_mode=?, allowed_skill_names_json=?, archived=?,
+        `UPDATE bots SET name=?, instructions=?, model_ref=?, color=?, shape=?, label=?, memory_mode=?, allowed_skill_names_json=?, archived=?, connector_access_json=?,
         version=version+1, updated_at=? WHERE id=?`,
-        [
-          input.name,
-          input.instructions,
-          input.modelRef,
-          input.color,
-          input.shape ?? bot.shape ?? "drop",
-          input.label ?? bot.label ?? "",
-          input.memoryMode ?? bot.memoryMode ?? "enabled",
-          JSON.stringify(
-            input.allowedSkillNames === undefined
-              ? bot.allowedSkillNames ?? null
-              : parseBotSkillNames(input.allowedSkillNames)
-          ),
-          input.archived,
-          this.now(),
-          bot.id
-        ]
+        [...profile, JSON.stringify(connectors), this.now(), bot.id]
       )
       if (input.archived) {
         this.assertOwnedWorkPeersIdle(bot.id)
@@ -3062,7 +5900,6 @@ export class BotStore {
     })
   }
 
-  /** A user-authorized turn updates profile fields, never model, ownership or lifecycle. */
   updateOwnProfile(taskId: string, patch: { name?: string; instructions?: string }): BotDefinition {
     return this.transaction(() => {
       const task = this.getTask(taskId)
@@ -3159,8 +5996,10 @@ export class BotStore {
     const work = this.assertWorkAudience(task, task.workId)
     const source = this.getTask(task.origin.sourceTaskId)
     if (source.workId) this.assertWorkAudience(source, source.workId)
-    if (source.botId !== task.botId || (!source.workId && source.threadId !== work.parentThreadId) ||
-        (source.mockSource?.audienceKey ?? "desktop") !== work.audienceKey)
+    if (
+      source.botId !== task.botId || (!source.workId && source.threadId !== work.parentThreadId) ||
+      botTaskAudience(source) !== work.audienceKey
+    )
       throw new BotError("CONFLICT", "交办来源不属于当前任务会话")
     const ids = task.origin.sourceMessageIds ?? []
     const originals = new Map<string, BotWorkInput>()
@@ -3221,6 +6060,14 @@ export class BotStore {
 
   hasWorkUserRequest(taskId: string): boolean {
     const task = this.getTask(taskId)
+    if (!task.mockSource && task.origin.appGroupBindingId && task.workId) {
+      const work = this.getWork(task.botId, task.workId)
+      const scope = work.threadContext?.groupScopeId
+      return task.state === "running" && (task.origin.kind === "user" || task.origin.kind === "work") &&
+        work.threadId === task.threadId && !work.spaceId && this.matchesTaskWorkAudience(work, task) &&
+        !!scope && scope === task.threadContext?.groupScopeId && (scope === task.origin.appGroupBindingId ||
+          this.contexts.forBinding(task.botId, task.origin.appGroupBindingId)?.groupScopeId === scope)
+    }
     if (!task.mockSource) return this.hasDirectUserRequest(taskId)
     this.external(task.mockSource).execution(task)
     return (
@@ -3230,10 +6077,43 @@ export class BotStore {
         (task.mockSource.transport === "im" && task.origin.kind === "work"))
     )
   }
+  private matchesTaskWorkAudience(work: BotWorkItem, task: BotTask): boolean {
+    const source = task.mockSource
+    const spaceGrant = task.spaceId && source?.transport === "im"
+      ? this.spaceImProject(source.bindingId, task.botId) : null
+    return matchesBotWorkAudience(work, spaceGrant && spaceGrant.spaceId === task.spaceId ? undefined : source,
+      task.threadContext, task.spaceId)
+  }
+
+  // Disk-local settlement may finish a previously authorized request after connect_current
+  // releases the work to the desktop. Execution, repair and new requests use the live audience.
+  private matchesWorkResultAudience(work: BotWorkItem, task: BotTask): boolean {
+    if (this.matchesTaskWorkAudience(work, task)) return true
+    const source = task.mockSource ?? task.origin.groupReplySource
+    if (work.spaceId || task.spaceId || work.botId !== task.botId || source?.transport !== "im" || source.personal)
+      return false
+    try {
+      this.im.validateSource(source, work.botId, false)
+      const binding = this.im.get(work.botId, source.bindingId)
+      return binding.revoked || binding.grantVersion !== source.grantVersion
+    } catch { return false }
+  }
+
+  private taskWorkAudience(task: BotTask): string {
+    return botTaskAudience(task)
+  }
+
   assertWorkAudience(task: BotTask, workId: string): BotWorkItem {
-    const work = this.getWork(task.botId, workId)
-    if (work.audienceKey !== (task.mockSource?.audienceKey ?? "desktop") ||
-        (task.mockSource?.transport === "im" && !task.mockSource.personal && !matchesBotWorkAudience(work, task.mockSource)))
+    const ref = task.origin.kind === "user" ? task.origin.workReference : undefined
+    if (ref && workId !== ref.workId)
+      throw new BotError("CONFLICT", "选择的任务与本次引用不一致。")
+    const work = ref
+      ? this.referencedWork(task.botId, ref, task.origin.appGroupBindingId ?? task.mockSource?.bindingId,
+          task.spaceId ? task.threadId : undefined)
+      : this.getWork(task.botId, workId)
+    if (work.audienceKey !== this.taskWorkAudience(task) ||
+        (work.imOwnerBinding !== undefined && isSpaceGroupRequest(task)) ||
+        ((task.spaceId || task.mockSource?.transport === "im" && !task.mockSource.personal) && !this.matchesTaskWorkAudience(work, task)))
       throw new BotError("CONFLICT", "工作不属于当前会话受众")
     if (task.mockSource) this.external(task.mockSource).execution(task)
     return work
@@ -3263,8 +6143,11 @@ export class BotStore {
   }
 
   private commandProfileSource(task: BotTask): BotTask | null {
+    return task.state === "running" ? this.commandRequestSource(task) : null
+  }
+
+  private commandRequestSource(task: BotTask): BotTask | null {
     if (
-      task.state !== "running" ||
       task.origin.kind !== "notification" ||
       task.origin.notificationKind !== "command" ||
       task.requestId !== `notification:${task.threadId}:command:${task.origin.key}`
@@ -3347,6 +6230,7 @@ export class BotStore {
   beginDeletion(id: string, expectedVersion: number): string[] {
     return this.transaction(() => {
       const bot = this.getBot(id)
+      this.assertBotHasNoSpaceHistory(id)
       if (this.rows(
         `SELECT 1 FROM bot_work_commands WHERE command_id GLOB 'work-delete:*'
           AND json_extract(receipt,'$.botId')=? AND json_extract(receipt,'$.phase')!='deleted' LIMIT 1`,
@@ -3452,6 +6336,7 @@ export class BotStore {
   finishDeletion(id: string, deletedThreadIds?: readonly string[]): void {
     this.transaction(() => {
       if (!this.getBot(id).deleting) throw new BotError("CONFLICT", "尚未开始删除 Bot")
+      this.assertBotHasNoSpaceHistory(id)
       // Production passes only the exact threads whose cleanup completed. Preserve
       // admitted/detached user conversations even after their Bot is removed.
       const preserved = new Set(
@@ -3478,7 +6363,7 @@ export class BotStore {
         "DELETE FROM bot_reply_outbox WHERE task_id IN (SELECT id FROM bot_tasks WHERE bot_id=?)",
         [id]
       )
-      this.features.deleteScope(id)
+      this.features.deleteBotFeatureData(id)
       this.imGateway.removeBot(id)
       this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id IN (SELECT id FROM bot_tasks WHERE bot_id=?)", [id])
       this.archivePreservedThreadHistory(id)
@@ -3503,9 +6388,11 @@ export class BotStore {
         [id]
       )
       this.db.run("DELETE FROM bot_activity WHERE kind='work-bot' AND id=?", [id])
+      this.db.run("DELETE FROM bot_work_events WHERE work_id IN (SELECT id FROM bot_work_items WHERE bot_id=?)", [id])
       this.db.run("DELETE FROM bot_work_items WHERE bot_id=?", [id])
       this.mock.removeBot(id)
       this.im.removeBot(id)
+      this.contexts.removeBot(id)
       this.db.run("DELETE FROM bots WHERE id=?", [id])
       this.db.run("DELETE FROM bot_activity WHERE kind='bot' AND id=?", [id])
       this.changed()
@@ -3583,12 +6470,32 @@ export class BotStore {
         AND ${where}`, args)
   }
 
-  messageReply(botId: string, messageId: string, workId?: string, legacyDesktopQuote = false): BotMessageReply {
+  imMessageReply(botId: string, bindingId: string, messageId: string): BotImMessageReply {
+    const group = this.desktopWorkGroup(botId, bindingId)
     const bot = this.getBot(botId)
-    const work = workId ? this.getWork(botId, workId) : undefined
-    const threadId = work?.threadId ?? bot.threadId
+    if (bot.archived || bot.deleting || (group.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "本群连接已变化，请重新打开对话。")
+    return {
+      bindingId, bindingVersion: group.scope.grantVersion, threadId: group.threadId,
+      reply: this.readMessageReply(botId, group.threadId, messageId)
+    }
+  }
+
+  messageReply(botId: string, messageId: string, workId?: string, legacyDesktopQuote = false, projectMainThreadId?: string): BotMessageReply {
+    const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
-    const desktopWork = work && !work.source && work.audienceKey === "desktop"
+    if (projectMainThreadId !== undefined) {
+      if (workId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+      this.requireDesktopProjectThread(botId, projectMainThreadId)
+      return this.readMessageReply(botId, projectMainThreadId, messageId)
+    }
+    const work = workId ? this.getWork(botId, workId) : undefined
+    return this.readMessageReply(botId, work?.threadId ?? bot.threadId, messageId, work, legacyDesktopQuote)
+  }
+
+  private readMessageReply(botId: string, threadId: string, messageId: string, work?: BotWorkItem,
+    legacyDesktopQuote = false): BotMessageReply {
+    const desktopWork = Boolean(work && isDesktopOrSpaceWork(work))
     const source = desktopWork ? this.readReply?.(threadId, messageId, legacyDesktopQuote ? "legacy" : true) :
       this.readReply?.(threadId, messageId)
     if (!source) throw new BotError("NOT_FOUND", "原消息已不可用，无法引用")
@@ -3598,7 +6505,7 @@ export class BotStore {
     if (source.role === "user") {
       const admitted = this.inputProjections(botId, threadId, [messageId], undefined, "reply").get(messageId)
       if (admitted === null) throw new BotError("CONFLICT", "原消息未获准发送，无法引用；请取消回复后发送新内容")
-      const origin = this.messageOrigins(botId, [messageId], undefined, workId, false)[0]?.origin
+      const origin = this.messageOriginsForThread(botId, threadId, [messageId])[0]?.origin
       literal ||= usesBotAttachmentLayout(origin)
       text = this.replyInputBody(admitted ?? text, origin)
     }
@@ -3616,9 +6523,10 @@ export class BotStore {
     return reply
   }
 
-  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string): BotMessageReply {
+  private assertMessageReply(botId: string, message: string, messageId: string, workId?: string, bindingId?: string, projectMainThreadId?: string): BotMessageReply {
     const parsed = parseBotMessageReply(message)
-    const reply = this.messageReply(botId, messageId, workId)
+    const reply = bindingId ? this.imMessageReply(botId, bindingId, messageId).reply :
+      this.messageReply(botId, messageId, workId, false, projectMainThreadId)
     if (!parsed || parsed.reply.id !== reply.id || parsed.reply.ordinal !== reply.ordinal || parsed.reply.role !== reply.role)
       throw new BotError("CONFLICT", "引用与原消息不一致，请重新选择原消息")
     if (parsed.reply.text !== reply.text) {
@@ -3640,6 +6548,10 @@ export class BotStore {
     }
     const bot = this.getBot(target.botId)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除")
+    if (target.kind === "project") {
+      this.requireDesktopProjectThread(bot.id, target.threadId, target.projectId)
+      return { kind: "thread", id: target.threadId, botId: bot.id }
+    }
     const work = target.workId ? this.getWork(bot.id, target.workId) : undefined
     if (
       work &&
@@ -3647,14 +6559,12 @@ export class BotStore {
         work.id,
         bot.id
       ]).length ||
-        work.source ||
-        work.audienceKey !== "desktop" ||
-        (work.conversation && work.conversation.state !== "bound"))
+        !supportsBotWorkReactions(work))
     )
       throw new BotError("CONFLICT", "原任务会话尚未就绪或已解除关联")
     return {
       kind: "thread", id: work?.threadId ?? bot.threadId, botId: bot.id, work,
-      readOnly: Boolean(work && (!work.userControl || work.userControl.stopping))
+      readOnly: Boolean(work && !canReactToBotWork(work))
     }
   }
 
@@ -3695,20 +6605,24 @@ export class BotStore {
           messageIds.flatMap((id) => this.readReply?.(scope.id, id) ?? []))
   }
 
-  /** Model reactions address only the latest real user input of this live private run. */
+  /** Model reactions address only the latest real user input of this live desktop run. */
   reactionUserMessage(taskId: string): string {
+    return this.liveUserReaction(taskId).messageId
+  }
+
+  private liveUserReaction(taskId: string) {
     const task = this.getTask(taskId),
       bot = this.getBot(task.botId)
     if (
       task.state !== "running" ||
       task.mockSource ||
       task.workId ||
-      task.threadId !== bot.threadId ||
+      (!task.spaceId && task.threadId !== bot.threadId) ||
       bot.archived ||
       bot.deleting ||
       (task.origin.kind !== "user" && task.origin.kind !== "introduction")
     )
-      throw new BotError("CONFLICT", "仅当前本机私聊用户消息可以由 Bot 添加反应")
+      throw new BotError("CONFLICT", "仅当前本机主会话用户消息可以由 Bot 添加反应")
     const injectedId = this.injectedUserRequestId(task)
     const source = injectedId ? this.getTask(injectedId) : task
     if (
@@ -3716,11 +6630,19 @@ export class BotStore {
       source.mockSource ||
       source.workId ||
       source.botId !== bot.id ||
-      source.threadId !== bot.threadId
+      source.threadId !== task.threadId ||
+      source.spaceId !== task.spaceId
     )
       throw new BotError("CONFLICT", "当前执行没有可回应的本机用户消息")
     const messageId = parseBotReactionMessageId(source.requestId)
-    const scope = this.reactionScope({ kind: "bot", botId: bot.id })
+    let target: BotReactionTarget = { kind: "bot", botId: bot.id }
+    if (task.spaceId) {
+      const config = this.requireDesktopProjectThread(bot.id, task.threadId)
+      if (!this.currentProjectMainSource(source.id, bot.id, task.threadId))
+        throw new BotError("CONFLICT", "项目主会话归属已变化")
+      target = { kind: "project", botId: bot.id, projectId: config.projectId, threadId: task.threadId }
+    }
+    const scope: ReactionScope = { kind: "thread", id: task.threadId, botId: bot.id }
     if (
       !this.reactionMessages(scope, [messageId]).some(
         (message) =>
@@ -3731,7 +6653,7 @@ export class BotStore {
       )
     )
       throw new BotError("NOT_FOUND", "原用户消息已不可用，无法添加反应")
-    return messageId
+    return { messageId, target }
   }
 
   messageReactions(target: BotReactionTarget, values: string[]): BotMessageReactions {
@@ -3781,17 +6703,10 @@ export class BotStore {
     return this.setActorMessageReaction(target, value, emojiValue, presentValue, "user")
   }
 
-  setBotMessageReaction(taskId: string, emoji: string, present: boolean): BotMessageReactionUpdate {
+  setBotMessageReaction(taskId: string, emoji: string, present: boolean) {
     return this.transaction(() => {
-      const messageId = this.reactionUserMessage(taskId),
-        task = this.getTask(taskId)
-      return this.setActorMessageReaction(
-        { kind: "bot", botId: task.botId },
-        messageId,
-        emoji,
-        present,
-        `bot:${task.botId}`
-      )
+      const { messageId, target } = this.liveUserReaction(taskId)
+      return { ...this.setActorMessageReaction(target, messageId, emoji, present, `bot:${target.botId}`), target }
     })
   }
 
@@ -3808,7 +6723,7 @@ export class BotStore {
     return this.transaction(() => {
       const scope = this.reactionScope(target)
       if (actor === "user" && scope.readOnly)
-        throw new BotError("CONFLICT", "获取任务控制权后才能添加或移除表情。")
+        throw new BotError("CONFLICT", "任务当前不支持修改表情。")
       const roles = this.reactionMessageRoles(scope, [messageId])
       if (!roles.has(messageId) || (actor === "user" && roles.get(messageId) !== "assistant"))
         throw new BotError("NOT_FOUND", "原消息已不可用，无法添加反应")
@@ -3864,7 +6779,9 @@ export class BotStore {
                   text: text || "[Attachment or non-text message]"
                 })
             },
-            { kind: "notification", notificationKind: "reaction", key: messageId }
+            { kind: "notification", notificationKind: "reaction", key: messageId },
+            undefined,
+            target.kind === "project" ? scope.id : undefined
           )
         }
       }
@@ -3938,22 +6855,27 @@ export class BotStore {
   }
 
   /** Called only after the main-process picker/drop handler has retained the selected bytes. */
-  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, inputId?: string): FileAttachment {
+  retainInputFile(botId: string, attachment: FileAttachment, snapshotPath: string, workId?: string, inputId?: string, imScope?: string, projectMainThreadId?: string): FileAttachment {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "Bot 已不可用")
       if (workId) {
         const work = this.getWork(botId, workId)
-        if (work.source || work.audienceKey !== "desktop")
+        if (!isDesktopOrSpaceWork(work))
           throw new BotError("CONFLICT", "此工作不能保留桌面输入附件")
         this.assertWorkNotDeleting(work)
+      }
+      if (projectMainThreadId) {
+        if (workId || imScope) throw new BotError("CONFLICT", "项目附件归属无效")
+        this.requireDesktopProjectThread(botId, projectMainThreadId)
       }
       const id = inputId ?? `input-${randomUUID()}`
       const retained = { ...attachment, botInputId: id }
       const { filename, mimeType, size } = attachment
       this.db.run("INSERT INTO bot_input_files(id,bot_id,payload) VALUES(?,?,?)",
         [id, botId, JSON.stringify({ filename, filePath: snapshotPath, mimeType, size,
-          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}) })])
+          attachment: retained, blockHash: inputAttachmentHash(retained), ...(workId ? { workId } : {}),
+          ...(imScope ? { imScope } : {}), ...(projectMainThreadId ? { projectMainThreadId } : {}) })])
       return retained
     })
   }
@@ -3997,10 +6919,10 @@ export class BotStore {
   }
 
   retainImageSelection(botId: string, groupId: string | undefined, workId: string | undefined,
-    inputs: import("./image-import").PrivateImageInput[]): FileAttachment[] {
+    inputs: import("./image-import").PrivateImageInput[], projectMainThreadId?: string): FileAttachment[] {
     return this.transaction(() => inputs.map(({ attachment, path, inputId }) => groupId
       ? this.retainGroupImage(groupId, attachment, path, inputId)
-      : this.retainInputFile(botId, attachment, path, workId, inputId)))
+      : this.retainInputFile(botId, attachment, path, workId, inputId, undefined, projectMainThreadId)))
   }
 
   retainGroupImage(groupId: string, attachment: FileAttachment, snapshotPath: string, inputId?: string): FileAttachment {
@@ -4112,8 +7034,11 @@ export class BotStore {
   }
 
   /** Only the desktop draft send path may look up the previous owner of a picker ID. */
-  desktopDraftInputFiles(ids: readonly string[]): BotInputFile[] {
-    return this.readInputFiles(ids)
+  desktopDraftInputFiles(ids: readonly string[], projectMainThreadId?: string): BotInputFile[] {
+    const files = this.readInputFiles(ids)
+    if (files.some(file => file.imScope || file.projectMainThreadId !== projectMainThreadId))
+      throw new BotError("CONFLICT", "请选择当前会话的附件。")
+    return files
   }
 
   private readInputFiles(ids: readonly string[], botId?: string): BotInputFile[] {
@@ -4125,13 +7050,17 @@ export class BotStore {
     if (rows.length !== requested.length)
       throw new BotError("INVALID_INPUT", "附件不属于当前 Bot，或原附件已不可用")
     return rows.map(row => {
-      const { attachment, blockHash, workId, ...file } = JSON.parse(String(row.payload))
-      return { id: String(row.id), botId: String(row.bot_id), file, ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
+      const { attachment, blockHash, workId, imScope, projectMainThreadId, ...file } = JSON.parse(String(row.payload))
+      return { id: String(row.id), botId: String(row.bot_id), file, ...(imScope ? { imScope } : {}),
+        ...(projectMainThreadId ? { projectMainThreadId } : {}), ...(attachment ? { attachment, blockHash } : {}), ...(workId ? { workId } : {}) }
     })
   }
 
-  desktopMessageImageInputs(botId: string, messageId: string, workId?: string, purpose?: "document"): BotInputFile[] {
-    const threadId = workId ? this.getWork(botId, workId).threadId : this.getBot(botId).threadId
+  desktopMessageImageInputs(botId: string, messageId: string, workId?: string, purpose?: "document", projectMainThreadId?: string): BotInputFile[] {
+    if (projectMainThreadId && (workId || !this.projectConfigForThread(projectMainThreadId, botId)))
+      throw new BotError("CONFLICT", "项目主会话归属已变化")
+    const work = workId ? this.getWork(botId, workId) : undefined
+    const threadId = work?.threadId ?? projectMainThreadId ?? this.getBot(botId).threadId
     const row = this.rows(`SELECT origin_json FROM bot_exchange_records WHERE bot_id=? AND thread_id=?
       AND work_id IS ? AND request_id=? AND audience_key='desktop'
       AND json_extract(origin_json,'$.kind')='user'
@@ -4142,7 +7071,8 @@ export class BotStore {
     const ids = parseBotInputFileIds(origin.inputFileIds ?? [])
     const visual = new Set(parseBotInputFileIds(origin.visualInputFileIds ?? ids))
     const files = this.inputFiles(botId, purpose === "document" ? ids : ids.filter(id => visual.has(id)))
-    if (files.some(file => file.workId !== workId && !(workId && !file.workId && origin.explicitSkill)))
+    if (files.some(file => file.workId === workId ? file.projectMainThreadId !== projectMainThreadId :
+        !(work && !file.workId && origin.explicitSkill && file.projectMainThreadId === (work.spaceId ? work.parentThreadId : undefined))))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
     const parts = origin.attachmentSubmission?.parts
     if (purpose !== "document") {
@@ -4168,15 +7098,17 @@ export class BotStore {
       [botId, threadId, workId ?? null, messageId, inputId])[0]
     if (!row) throw new BotError("NOT_FOUND", "此消息没有该附件")
     const [file] = this.inputFiles(botId, [inputId])
-    // A skill dispatched from the private composer may retain its original private receipt.
-    if (file.workId !== workId && !(workId && !file.workId && JSON.parse(String(row.origin_json)).explicitSkill))
+    // Earlier direct sends from the parent composer may retain its private attachment receipt.
+    const origin = JSON.parse(String(row.origin_json))
+    if (file.workId !== workId && !(workId && !file.workId && (origin.explicitSkill || origin.referencedFromMain)))
       throw new BotError("INVALID_INPUT", "此附件不属于当前会话")
     return file
   }
 
-  desktopInputFiles(botId: string, ids: readonly string[], workId?: string): BotInputFile[] {
+  desktopInputFiles(botId: string, ids: readonly string[], workId?: string, imScope?: string, projectMainThreadId?: string): BotInputFile[] {
+    if (projectMainThreadId) this.requireDesktopProjectThread(botId, projectMainThreadId)
     const files = this.inputFiles(botId, ids)
-    if (files.some(file => file.workId !== workId))
+    if (files.some(file => file.workId !== workId || file.imScope !== imScope || file.projectMainThreadId !== projectMainThreadId))
       throw new BotError("INVALID_INPUT", "附件不属于此会话的本机输入。")
     return files
   }
@@ -4191,7 +7123,7 @@ export class BotStore {
     const target = this.getWork(botId, workId)
     if (target.threadId !== row.thread_id || target.conversation?.state !== "bound" ||
         target.conversation.ref.kind !== "local_thread" || target.conversation.ref.threadId !== row.thread_id ||
-        !target.userControl || target.userControl.stopping)
+        target.source || !isLocalBotWork(target) || botWorkInputBlockedReason(target))
       throw unavailable()
     this.assertWorkNotDeleting(target)
     verifyWorkConversationThread(target, row, JSON.parse(row.metadata || "{}"))
@@ -4394,16 +7326,28 @@ export class BotStore {
 
   /** Only an actually admitted user change supersedes an older, not-yet-published result. */
   private supersedeUnpublishedWorkResults(task: BotTask, body: string): void {
-    if (!task.workId || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
+    if (!task.workId || task.boundBoardStatus === "done" || isWorkQuestion(task) || !body.trim() || !this.rows(`SELECT 1 FROM bot_tasks input
       WHERE input.id=? AND input.state IN ('running','waiting_user') AND input.work_review_prepared=1
       AND ${this.workReviewUserInputSql("input")}`, [task.id]).length) return
     const work = this.getWork(task.botId, task.workId)
-    if (work.threadId !== task.threadId) return
+    // Only after a direct correction has passed its hooks and joined a run can
+    // it retire an older, still-unconsumed forward. Never release legacy holds.
+    if (!work.userControl && task.origin.kind === "user") {
+      for (const row of this.rows(`SELECT id FROM bot_tasks WHERE work_id=? AND bot_id=? AND thread_id=?
+        AND state='queued' AND rowid<(SELECT rowid FROM bot_tasks WHERE id=?)
+        AND injected_into IS NULL AND mock_source_json IS NULL
+        AND json_extract(origin_json,'$.kind')='work' AND json_extract(origin_json,'$.dispatch')='follow_up'`,
+        [work.id, work.botId, work.threadId, task.id]))
+        this.transition(String(row.id), "cancelled", "已由任务中的新要求替代")
+    }
+    if (work.threadId !== task.threadId || work.boardStatus === "in_review") return
     const prior = this.workResultReview(work.id)
     if (!prior || !this.rows(`SELECT 1 FROM bot_tasks input JOIN bot_tasks original ON original.id=?
       WHERE input.id=? AND input.rowid>original.rowid`,
       [prior.inputExecutionTaskId ?? prior.requestTaskId, task.id]).length) return
-    this.cancelUnpublishedWorkResults(work)
+    this.cancelUnpublishedWorkResults(work, "superseded")
+    if (isImGroupReplyInput(task) && !task.injectedInto)
+      this.im.resetReplyMentions(task, this.replyExecutions(prior))
     // Keep this display decision tied to its result even when old inputs are pruned.
     this.db.run(`UPDATE bot_work_items AS w
       SET work_review_json=json_set(work_review_json,'$.resultDecisionSuperseded',json('true'))
@@ -4500,6 +7444,18 @@ export class BotStore {
     return result
   }
 
+  private assertVisualHandoffSelection(task: BotTask, selected: readonly string[] | undefined): void {
+    // An explicit selection, including [] or documents only, is final. workInputFiles validates each grant.
+    if (task.mockSource || selected !== undefined) return
+    const images = this.inputSources(task).flatMap(source => {
+      const origin = source.origin
+      if (source.mockSource || (origin.kind !== "user" && origin.kind !== "work") || !origin.allowedInputFileIds?.length) return []
+      return this.inputFiles(task.botId, origin.allowedInputFileIds).filter(hasBotInputImages)
+    })
+    if (images.length)
+      throw new WorkImageSelectionRequired(images.map(file => ({ input_id: file.id, filename: file.file.filename })))
+  }
+
   /** Only the current run and its actually injected user inputs can provide files to a dispatch. */
   workInputFiles(taskId: string, ids: readonly string[]): BotInputFile[] {
     const selected = parseBotInputFileIds(ids)
@@ -4545,6 +7501,59 @@ export class BotStore {
       "SELECT id FROM bot_tasks WHERE injected_into=? AND bot_id=? AND thread_id=? AND state='running' ORDER BY created_at,rowid",
       [task.id, task.botId, task.threadId]
     ).map(row => this.getTask(String(row.id)))]
+  }
+
+  /** Resolve only picker grants owned by this conversation, including compacted executions. */
+  previousBotImageInput(task: BotTask, requestId?: string): { requestId: string; files: BotInputFile[] } | undefined {
+    if (task.mockSource || task.threadContext?.groupScopeId || isSpaceGroupRequest(task) ||
+        task.origin.groupReplySource || task.origin.appGroupBindingId ||
+        !(task.origin.kind === "user" || (task.workId && task.origin.kind === "work" && task.origin.dispatch === "follow_up"))) return
+    const owner = task.workId ? this.rows(`SELECT 1 FROM bot_work_items w JOIN bot_tasks current ON current.work_id=w.id
+      WHERE w.id=? AND w.bot_id=? AND w.thread_id=? AND w.audience_key=? AND w.space_id IS ?
+        AND w.detached=0 AND w.deleting=0 AND w.source_json IS NULL
+        AND json_extract(w.thread_context_json,'$.groupScopeId') IS NULL
+        AND (w.conversation_json IS NULL OR json_extract(w.conversation_json,'$.state')='bound')
+        AND current.id=? AND current.work_review_prepared=1 AND current.state IN ('running','waiting_user')`,
+      [task.workId, task.botId, task.threadId, botTaskAudience(task), task.spaceId ?? null, task.id])[0]
+      : this.rows(`SELECT 1 FROM bot_tasks t JOIN bots b ON b.id=t.bot_id
+        WHERE t.id=? AND t.bot_id=? AND t.thread_id=? AND t.space_id IS ? AND t.work_id IS NULL
+          AND t.mock_source_json IS NULL AND t.work_review_prepared=1 AND t.state IN ('running','waiting_user')
+          AND ((t.space_id IS NULL AND t.thread_id=b.thread_id) OR EXISTS (
+            SELECT 1 FROM bot_spaces s WHERE s.id=t.space_id AND s.default_bot_id=b.id AND s.main_thread_id=t.thread_id))`,
+        [task.id, task.botId, task.threadId, task.spaceId ?? null])[0]
+    if (!owner) return
+
+    const args = [task.botId, task.threadId, ...(task.workId ? [task.workId] : [])]
+    const selected = requestId === undefined ? "" : " AND t.request_id=?"
+    const identity = requestId === undefined ? [] : [requestId]
+    const filter = `t.bot_id=? AND t.thread_id=? AND ${task.workId ? "t.work_id=?" : "t.work_id IS NULL"}${selected}
+      AND t.state IN ('completed','failed','cancelled','interrupted','outcome_unknown','superseded')
+      AND json_extract(t.origin_json,'$.kind') IN (${task.workId ? "'user','work'" : "'user'"})
+      AND COALESCE(json_extract(t.origin_json,'$.projectGroupRequest'),0)=0
+      AND json_extract(t.origin_json,'$.groupReplySource') IS NULL
+      AND json_extract(t.origin_json,'$.appGroupBindingId') IS NULL
+      AND COALESCE(json_extract(t.origin_json,'$.imageAdmission'),'accepted')='accepted'
+      AND json_array_length(t.origin_json,'$.inputFileIds')>0
+      AND EXISTS (SELECT 1 FROM json_each(t.origin_json,'$.allowedInputFileIds') grant_id
+        JOIN bot_input_files f ON f.id=grant_id.value AND f.bot_id=t.bot_id
+        WHERE (json_extract(f.payload,'$.attachment.embeddedImageCount')>0 OR
+          json_extract(f.payload,'$.attachment.mimeType') IN ('image/png','image/jpeg','image/webp')))`
+    const live = `SELECT t.request_id,t.origin_json,t.created_at,1 AS live FROM bot_tasks t
+      WHERE ${filter} AND t.mock_source_json IS NULL AND t.space_id IS ?
+        AND json_extract(t.thread_context_json,'$.groupScopeId') IS NULL
+        AND t.rowid<(SELECT rowid FROM bot_tasks WHERE id=?)
+      ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
+    const archived = `SELECT t.request_id,t.origin_json,t.created_at,0 AS live FROM bot_exchange_archive t
+      WHERE ${filter} AND t.audience_key='desktop' AND t.created_at<?
+      ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`
+    const row = this.rows(`SELECT * FROM (${live}) UNION ALL SELECT * FROM (${archived})
+      ORDER BY created_at DESC,live DESC LIMIT 1`,
+      [...args, ...identity, task.spaceId ?? null, task.id, ...args, ...identity, task.createdAt])[0]
+    if (!row) return
+    const origin = JSON.parse(String(row.origin_json))
+    const files = this.inputFiles(task.botId, origin.allowedInputFileIds).filter(file => hasBotInputImages(file) &&
+      (task.workId ? file.workId === task.workId || (!file.workId && origin.explicitSkill) : !file.workId))
+    return files.length ? { requestId: String(row.request_id), files } : undefined
   }
 
   /** Like DSH's trigger/routing-note split, preserve admitted constraints separately from the assignment. */
@@ -4753,20 +7762,142 @@ export class BotStore {
     return { text, ids: attachments.map(file => file.botInputId!), attachmentDelivery: scope }
   }
 
+  /** Only the original parent may discuss a work. Never select by title or resume on admission. */
+  referencedWork(botId: string, ref: BotWorkReference, bindingId?: string, projectMainThreadId?: string): BotWorkItem {
+    const work = this.getWork(botId, ref.workId)
+    if (ref.botId !== botId || work.threadId !== ref.threadId || work.parentThreadId !== ref.parentThreadId ||
+        !isLocalBotWork(work) || work.conversation?.state === "detached" || bindingId !== ref.group?.id)
+      throw new BotError("CONFLICT", "任务所属对话已变化，请重新引用。")
+    this.assertWorkNotDeleting(work)
+    if (projectMainThreadId !== undefined) {
+      const config = this.requireDesktopProjectThread(botId, projectMainThreadId)
+      if (bindingId || work.spaceId !== config.spaceId || work.parentThreadId !== projectMainThreadId)
+        throw new BotError("CONFLICT", "请从任务所属的项目主对话中引用。")
+      return work
+    }
+    if (work.spaceId) throw new BotError("CONFLICT", "请从任务所属的项目主对话中引用。")
+    if (ref.group) {
+      const group = this.appGroup(botId, ref.group.id)
+      const scope = this.contexts.forBinding(botId, ref.group.id)?.groupScopeId ?? ref.group.id
+      if (group.scope.grantVersion !== ref.group.version || group.threadId !== work.parentThreadId ||
+          work.audienceKey !== `im:${scope}`)
+        throw new BotError("CONFLICT", "原群连接已变化，请重新引用任务。")
+      // Legacy dedicated groups can predate thread contexts. A forwarded turn
+      // needs the same stable audience as its newly admitted parent.
+      this.restoreNativeGroupWork(work, scope)
+    } else {
+      const bot = this.getBot(botId)
+      if (work.source || work.audienceKey !== "desktop" || bot.threadContext?.groupScopeId || bot.threadId !== work.parentThreadId)
+        throw new BotError("CONFLICT", "请从任务所属的主对话中引用。")
+    }
+    return work
+  }
+
   enqueue(
     input: SendBotMessageInput,
     origin: BotTaskOrigin = { kind: "user" },
-    mockSource?: BotMockSource
+    mockSource?: BotMockSource,
+    projectThreadId?: string
   ): BotTask {
     return this.transaction(() => {
       const targetWork = input.workId ? this.getWork(input.botId, input.workId) : null
+      if (input.workReference) {
+        if (targetWork || origin.kind !== "user" || input.skillDraftFromMain ||
+            input.supplementRunId || (mockSource && (mockSource.transport !== "im" || !mockSource.desktopMessageId)))
+          throw new BotError("INVALID_INPUT", "请在原主对话中引用任务。")
+        const selected = this.referencedWork(input.botId, input.workReference, origin.appGroupBindingId ?? mockSource?.bindingId, projectThreadId)
+        origin = { ...origin, workReference: { ...input.workReference, title: selected.title } }
+      }
       if (targetWork) this.assertWorkNotDeleting(targetWork)
+      if (targetWork) this.assertBoardNotCancelled(targetWork)
+      if (targetWork) this.assertBoardDraftStarted(targetWork)
       if (targetWork?.conversation && targetWork.conversation.state !== "bound")
         throw new BotError("CONFLICT", "任务会话正在关联或已解除，不能发送；请返回原对话核对。")
-      mockSource = mockSource ?? targetWork?.source
+      // A shared task can be continued from the owner's App. Its original group grant
+      // is only a reply destination for requests actually admitted from that group.
+      if (targetWork?.userControl && origin.kind === "user" && !mockSource && !input.skillDraftFromMain)
+        origin = { ...origin, controlMode: "takeover" }
+      if (!mockSource && targetWork && !targetWork.spaceId && origin.kind === "user" &&
+          (targetWork.threadContext?.groupScopeId || (targetWork.source?.transport === "im" && !targetWork.source.personal))) {
+        const bindingId = targetWork.threadContext?.groupScopeId ?? targetWork.source!.bindingId
+        this.restoreNativeGroupWork(targetWork, bindingId)
+        const current = this.contexts.get(input.botId, targetWork.parentThreadId)
+        if (current?.groupScopeId !== bindingId || !current.connected || current.mode === "reuse_bot_thread")
+          throw new BotError("CONFLICT", "原群已断开，请先在本群招乎连接中恢复接入。")
+        // A restored group keeps its workspace and memory scope, but receives a new
+        // binding. Freeze that live grant for this new local request only.
+        const grant = this.rows(`SELECT id,grant_version FROM bot_im_bindings
+          WHERE id=? AND bot_id=? AND kind='group' AND revoked=0
+          UNION ALL SELECT b.id,b.grant_version FROM bot_group_context_intents i
+          JOIN bot_im_bindings b ON b.id=i.binding_id AND b.bot_id=i.bot_id
+          WHERE i.ready=1 AND json_extract(i.target,'$.threadId')=? AND i.bot_id=? AND b.kind='group' AND b.revoked=0
+          LIMIT 1`, [bindingId, input.botId, targetWork.parentThreadId, input.botId])[0]
+        if (!grant) throw new BotError("CONFLICT", "本群连接已变化，请重新打开任务。")
+        origin = { ...origin, appGroupBindingId: String(grant.id), appGroupGrantVersion: Number(grant.grant_version),
+          groupReplySource: this.pendingGroupReply(targetWork) }
+      }
+      if (mockSource?.personal && targetWork?.threadContext?.groupScopeId && origin.kind === "work") {
+        const group = this.imGateway.dmGroup(mockSource.bindingId)
+        if (!group || this.personalThread(mockSource.bindingId, input.botId) !== targetWork.parentThreadId)
+          throw new BotError("CONFLICT", "私聊与原任务不在同一群会话。")
+        origin = { ...origin, appGroupBindingId: group.id, appGroupGrantVersion: group.version }
+      }
+      let appPeerParent: BotTask | undefined
+      let roomThread: string | undefined
+      // Receipts return to the physical caller, including callers that moved
+      // into an independent execution while a peer or background job ran.
+      if (origin.kind === "bot" && origin.groupId && !origin.expectsReply && !origin.feedbackForTaskId) {
+        const caller = this.getTask(origin.upstreamTaskId ?? origin.rootTaskId)
+        roomThread = this.roomReplyThread(origin, input.botId, caller)
+        if (!roomThread || mockSource || targetWork)
+          throw new BotError("CONFLICT", "协作答复与原群会话不匹配。")
+      }
+      if (!mockSource && "sourceTaskId" in origin && origin.sourceTaskId) {
+        const parent = this.getTask(origin.sourceTaskId)
+        if (origin.kind === "notification" && origin.groupId &&
+            (origin.notificationKind === "command" || origin.notificationKind === "workflow")) {
+          if (parent.botId !== input.botId || botTaskGroupId(parent) !== origin.groupId ||
+              parent.threadId !== botGroupTaskThread(parent) || parent.mockSource || targetWork)
+            throw new BotError("CONFLICT", "后台通知与原群会话不匹配。")
+          roomThread = parent.threadId
+        }
+        if (parent.origin.appGroupBindingId &&
+            (origin.kind === "bot" || (origin.kind === "notification" && origin.notificationKind === "workflow"))) {
+          const outgoing = origin.kind === "bot" && origin.expectsReply
+          if (!parent.threadContext?.groupScopeId ||
+              parent.botId !== (outgoing && origin.kind === "bot" ? origin.fromBotId : input.botId))
+            throw new BotError("CONFLICT", "协作答复与原交办会话不匹配。")
+          appPeerParent = parent
+          origin = { ...origin, appGroupBindingId: parent.origin.appGroupBindingId, appGroupGrantVersion: parent.origin.appGroupGrantVersion,
+            groupReplySource: outgoing ? undefined : parent.origin.groupReplySource }
+        }
+        if (!origin.appGroupBindingId && parent.origin.appGroupBindingId && parent.botId === input.botId) {
+          const scope = parent.threadContext?.groupScopeId ?? parent.origin.appGroupBindingId
+          const continuing = targetWork && origin.kind === "work" && origin.dispatch === "follow_up" &&
+            targetWork.threadContext?.groupScopeId === scope
+          const repairing = origin.kind === "work" && origin.dispatch === "repair" &&
+            parent.origin.kind === "work_result" && parent.origin.workId === targetWork?.id
+          const version = parent.origin.appGroupGrantVersion ??
+            (origin.kind === "work" && targetWork?.threadContext?.mode === "independent" &&
+             parent.origin.groupReplySource?.bindingId === parent.origin.appGroupBindingId
+              ? parent.origin.groupReplySource.grantVersion : undefined)
+          origin = { ...origin, appGroupBindingId: parent.origin.appGroupBindingId, appGroupGrantVersion: version,
+            groupReplySource: continuing ? this.pendingGroupReply(targetWork) : parent.workId || repairing ? parent.origin.groupReplySource : undefined }
+        }
+      }
+      const localGroupThread = appPeerParent
+        ? origin.kind === "bot" && origin.expectsReply ? `app-peer-${origin.rootTaskId}-${input.botId}` : appPeerParent.threadId
+        : !mockSource && !targetWork && origin.kind === "user" && origin.appGroupBindingId
+          ? this.appGroup(input.botId, origin.appGroupBindingId).threadId : undefined
+      if (!mockSource && !origin.appGroupBindingId && targetWork?.source && !usesBotMainThread(targetWork.threadContext?.mode)) {
+        // Legacy work items reuse the original delivery grant even for a fresh desktop input.
+        if (origin.kind === "user" && targetWork.source.transport === "im")
+          origin = { ...origin, traceChannel: "app_private" }
+        mockSource = targetWork.source
+      }
       const explicitSkill = input.explicitSkill
       if (explicitSkill && (origin.kind !== "user" || mockSource ||
-          (targetWork && targetWork.audienceKey !== "desktop")))
+          (targetWork && !isLocalBotWork(targetWork))))
         throw new BotError("INVALID_INPUT", "技能只能由桌面用户明确选择")
       if (input.skillDraftFromMain && (!explicitSkill || !targetWork))
         throw new BotError("INVALID_INPUT", "技能草稿缺少明确的任务目标")
@@ -4788,11 +7919,16 @@ export class BotStore {
       const inputFileIds = parseBotInputFileIds(input.inputFileIds)
       if (origin.kind === "user" && !mockSource && !inputFileIds.length && !input.attachmentSubmission && /<\/?attachment\b/i.test(input.message))
         origin = { ...origin, attachmentLayoutVersion: 2 }
-      if (inputFileIds.length && (origin.kind !== "user" || mockSource ||
-          (targetWork && targetWork.audienceKey !== "desktop")))
+      const desktopGroupBinding = origin.kind === "user" && !targetWork
+        ? origin.appGroupBindingId ?? (mockSource?.transport === "im" && mockSource.desktopMessageId ? mockSource.bindingId : undefined)
+        : undefined
+      if (inputFileIds.length && (origin.kind !== "user" || (mockSource && !desktopGroupBinding) ||
+          (targetWork && !isDesktopOrSpaceWork(targetWork))))
         throw new BotError("INVALID_INPUT", "此附件引用只属于原私聊请求")
       const files = inputFileIds.length
-        ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId) : []
+        ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId,
+            desktopGroupBinding ? this.imAttachmentContext(input.botId, desktopGroupBinding).scope : undefined,
+            input.skillDraftFromMain && targetWork?.spaceId ? targetWork.parentThreadId : projectThreadId) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
         throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
       if (!input.attachmentSubmission) checkDesktopFileLimits(files)
@@ -4809,9 +7945,23 @@ export class BotStore {
         if (mockSource.transport !== "im") assertBotMockText(input.message)
         if (input.replyToId && mockSource.transport !== "im")
           throw new BotError("INVALID_INPUT", "模拟渠道仅支持普通文字，请使用原渠道消息引用")
-        if (targetWork && targetWork.audienceKey !== mockSource.audienceKey)
+        if (
+          targetWork &&
+          targetWork.audienceKey !==
+            botTaskAudience({
+              mockSource,
+              spaceId: origin.kind === "work" && origin.sourceTaskId &&
+                this.getTask(origin.sourceTaskId).spaceId === targetWork.spaceId ? targetWork.spaceId : undefined,
+              threadContext:
+                targetWork.threadContext &&
+                this.contexts.get(input.botId, this.external(mockSource).thread(mockSource))
+            })
+        )
           throw new BotError("CONFLICT", "模拟渠道受众不一致")
-      } else if (origin.kind === "mock" || targetWork?.source)
+      } else if (
+        origin.kind === "mock" ||
+        (targetWork?.source && !targetWork.threadContext?.groupScopeId && !origin.appGroupBindingId)
+      )
         throw new BotError("CONFLICT", "模拟来源证明缺失")
       const prior = this.rows("SELECT * FROM bot_tasks WHERE request_id=?", [input.requestId])[0]
       if (prior) {
@@ -4820,16 +7970,20 @@ export class BotStore {
           ? previousOrigin.replyTo?.id : undefined
         if (
           prior.bot_id !== input.botId ||
+          (origin.kind === "user" && !targetWork && !mockSource &&
+            prior.thread_id !== (localGroupThread ?? projectThreadId ?? this.getBot(input.botId).threadId)) ||
           JSON.stringify(this.task(prior).mockSource) !== JSON.stringify(mockSource) ||
           prior.message !== input.message ||
+          previousOrigin.appGroupBindingId !== origin.appGroupBindingId ||
           previousReply !== input.replyToId ||
-          canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.attachmentSubmission) !==
+          canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.attachmentSubmission, input.workReference) !==
             canonicalBotMessageInput(
               String(prior.message),
               previousOrigin.kind === "user" ? previousOrigin.mentions : undefined,
               previousOrigin.kind === "user" ? previousOrigin.inputFileIds : undefined,
               previousOrigin.kind === "user" ? previousOrigin.explicitSkill : undefined,
-              previousOrigin.kind === "user" ? previousOrigin.attachmentSubmission : undefined
+              previousOrigin.kind === "user" ? previousOrigin.attachmentSubmission : undefined,
+              previousOrigin.kind === "user" ? previousOrigin.workReference : undefined
             ) ||
           (prior.work_id ?? null) !== (input.workId ?? null)
         )
@@ -4851,7 +8005,7 @@ export class BotStore {
           (receipt.work_id ?? null) !== (input.workId ?? null) ||
           receipt.message_hash !==
             createHash("sha256")
-              .update(canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.attachmentSubmission))
+              .update(canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.attachmentSubmission, input.workReference))
               .digest("hex")
         )
           throw new BotError("CONFLICT", "请求标识已用于另一条消息")
@@ -4861,8 +8015,16 @@ export class BotStore {
         )
       }
       const bot = this.getBot(input.botId)
+      const imProject = mockSource?.transport === "im"
+        ? this.spaceImProject(mockSource.bindingId, bot.id) : null
+      if (mockSource?.transport === "im" && this.contexts.intent(mockSource.bindingId)?.target.spaceConnect &&
+          (!imProject || targetWork))
+        throw new BotError("CONFLICT", "项目群接入已变化，请回到当前项目对话。")
+      const project = imProject ?? (projectThreadId ? this.projectConfigForThread(projectThreadId, bot.id) : null)
+      if (projectThreadId && (mockSource || targetWork || !project))
+        throw new BotError("CONFLICT", "项目主会话归属已变化")
       if (bot.archived) throw new BotError("CONFLICT", "请先恢复已归档的 Bot")
-      const work = input.workId ? this.getWork(bot.id, input.workId) : null
+      let work = input.workId ? this.readWork(bot.id, input.workId) : null
       if (!input.attachmentSubmission && files.length) this.checkLegacyText(bot, work, files, input.message)
       if (origin.kind === "work" && work && origin.attachmentDelivery) {
         const source = this.getTask(origin.sourceTaskId)
@@ -4871,7 +8033,8 @@ export class BotStore {
         const scope = source.origin.attachmentDelivery
         // A text-only handoff can omit the parent's visual originals.
         const endpoint = this.attachmentEndpoint?.(bot, work, scope.mode === "images" || scope.omittedImages > 0)
-        if (mockSource || work.audienceKey !== "desktop" || source.botId !== bot.id ||
+        if (mockSource || !isDesktopOrSpaceWork(work) || source.botId !== bot.id ||
+            (source.spaceId ?? null) !== work.spaceId || source.threadId !== work.parentThreadId ||
             source.origin.attachmentTargetTaskId || !source.origin.allowedInputFileIds ||
             endpoint?.modelId !== scope.modelId || (scope.mode === "images" && endpoint.capability !== "vision"))
           throw new BotError("CONFLICT", "目标任务的模型或附件授权与已冻结范围不一致，请核对后重新发送")
@@ -4888,12 +8051,20 @@ export class BotStore {
           ? groupAttachmentQuestion(submission.userText, mentions.filter(m => m.start >= offset)
               .map(m => ({ start: m.start - offset, end: m.end - offset })))
           : submission.userText
+        // Only createWork admits a main-chat skill draft before a work ID was available for
+        // preflight. Preserve its confirmed excerpt without exceeding the new model budget.
+        const frozenDraftChars = input.skillDraftFromMain && input.skillDraftSourceThreadId === undefined && !submission.excerpts?.length
+          ? submission.recipients.find(item => item.botId === bot.id)?.scope.textPlan?.chars : undefined
         const planned = this.planBotAttachments(bot, work, files, question,
-          submission.allowTextOnly, submission.excerpts, false, submission)
+          submission.allowTextOnly, submission.excerpts, false, submission, frozenDraftChars)
         assertFrozenBotRecipients(input.attachmentSubmission, [planned], files, input.message)
         origin = { ...origin, attachmentDelivery: planned.scope, attachmentSubmission: input.attachmentSubmission, imageAdmission: "pending" }
       }
-      if (work?.state === "completed") throw new BotError("CONFLICT", "工作已完成，请先继续处理")
+      // A direct follow-up inherits the closed board status and epoch. It may run
+      // in the original thread without renewing the completed assignment.
+      if (work?.state === "completed" && (origin.kind !== "user" || mockSource ||
+          input.skillDraftFromMain || origin.boardComment || botWorkInputBlockedReason(work)))
+        throw new BotError("CONFLICT", "工作已完成，请先继续处理")
       // Direct user input and existing result settlement keep their original paths.
       // New automatic assignments must not silently undo an explicit work Stop.
       if (work?.dispatchStopped && (origin.kind === "work" || origin.kind === "schedule"))
@@ -4915,6 +8086,12 @@ export class BotStore {
         if (peer.id === bot.id || peer.hostId !== bot.hostId || peer.archived || peer.deleting)
           throw new BotError("CONFLICT", "提及的 Bot 已不可用，请重新选择")
       }
+      const parentTaskId = botTraceParent(origin)
+      if (parentTaskId && !mockSource && !botTaskGroupId({ origin })) {
+        const parent = this.rows(`SELECT ${botChannelSql("bot_tasks")} AS channel FROM bot_tasks WHERE id=?`, [parentTaskId])[0]
+        if (parent?.channel && parent.channel !== "app_private")
+          origin = { ...origin, traceChannel: parent.channel as BotTraceAttribution["botChannel"] }
+      }
       if (origin.kind === "user" && mentions.length) origin = { ...origin, mentions }
       if (origin.kind === "user" && inputFileIds.length) {
         const visualInputFileIds = files.filter(hasBotInputImages).map(file => file.id)
@@ -4924,7 +8101,7 @@ export class BotStore {
       if (input.replyToId !== undefined) {
         if (origin.kind !== "user")
           throw new BotError("INVALID_INPUT", "仅用户消息可以引用私聊历史")
-        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId)
+        const reply = this.assertMessageReply(bot.id, input.message, input.replyToId, input.workId, desktopGroupBinding, projectThreadId)
         // Keep the quote body only in the original transcript payload, not a second history.
         origin = {
           ...origin,
@@ -4936,9 +8113,10 @@ export class BotStore {
         // reply target inside the receiving task. Reuse the original quote body.
         const quote = parseBotMessageReply(input.message)
         if (quote) {
-          const reply = this.assertMessageReply(bot.id, input.message, quote.reply.id)
+          const projectParent = targetWork?.spaceId ? targetWork.parentThreadId : undefined
+          const reply = this.assertMessageReply(bot.id, input.message, quote.reply.id, undefined, undefined, projectParent)
           origin = { ...origin, replyTo: {
-            id: reply.id, ordinal: reply.ordinal, role: reply.role, sourceThreadId: bot.threadId
+            id: reply.id, ordinal: reply.ordinal, role: reply.role, sourceThreadId: projectParent ?? bot.threadId
           } }
         }
       }
@@ -4948,8 +8126,45 @@ export class BotStore {
         throw new BotError("CONFLICT", "待办队列已满，请稍后发送")
       const id = randomUUID(),
         now = this.now()
+      const followUp = origin.kind === "user" || (origin.kind === "work" && origin.dispatch === "follow_up")
+      if (work?.boardStatus === "blocked" && followUp && !(origin.kind === "user" && origin.keepBlocked) &&
+          !this.hasRunningBoardWork(work.id) && !["user_input", "browser"].includes(work.blockedInfo?.kind ?? "")) {
+        this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", { actor: "user", bumpEpoch: true })
+        work = this.readWork(bot.id, work.id)
+      }
+      if (work?.boardStatus === "in_review" && origin.kind === "work" && origin.dispatch === "follow_up") {
+        this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress",
+          { actor: "user", bumpEpoch: true, clearDispatchStop: true })
+        work = this.readWork(bot.id, work.id)
+      }
+      // Project App/DM inputs do not normally have a public reply route. Freeze
+      // their only possible recipient now, never select a replacement at send time.
+      const mentionSpace = project?.spaceId ?? (work?.syncToGroup && work.imOwnerBinding === undefined && !work.featureSlug ? work.spaceId : null)
+      if (mentionSpace && (!mockSource || mockSource.personal) && !origin.groupReplySource &&
+          (origin.kind === "user" || origin.kind === "mock" || origin.kind === "work")) {
+        const group = this.spaceImTargets(mentionSpace, bot.id).find(t => t.binding.kind === "group")
+        if (group) {
+          const parent = origin.kind === "work" && this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND space_id=?",
+            [origin.sourceTaskId, bot.id, mentionSpace])[0]
+          const scope = parent && mentionScope(this.task(parent))
+          if (origin.kind !== "work" || (scope && scope.bindingId === group.id && scope.version === group.binding.version))
+            origin = { ...origin, projectMentionGroup: { bindingId: group.id, grantVersion: group.binding.version } }
+        }
+      }
+      const boardWork = work ?? (origin.kind === "work_result" ? this.getWork(bot.id, origin.workId) : null)
+      const boundStatus = followUp && work?.boardStatus === "blocked" && work.blockedInfo?.kind === "user_input"
+        ? "in_progress" : boardWork?.boardStatus ?? null
+      const continuingExecution = work && origin.kind === "work"
+        ? origin.resumedUserInput ? origin.sourceTaskId
+          : origin.dispatch === "repair" ? this.workResultReview(work.id)?.executionTaskId : undefined
+        : undefined
+      const updateVersion = continuingExecution
+        ? this.rows("SELECT work_update_version FROM bot_tasks WHERE id=? AND work_id=?", [continuingExecution, work!.id])[0]?.work_update_version ?? null
+        : work ? 2 : null
       this.db.run(
-        "INSERT INTO bot_tasks (id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,work_id,mock_source_json) VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?,?)",
+        `INSERT INTO bot_tasks (id,bot_id,request_id,message,state,error,created_at,updated_at,origin_json,thread_id,
+          work_id,mock_source_json,claimed_board_epoch,claimed_followup_epoch,bound_board_status,space_id,work_update_version)
+          VALUES (?, ?, ?, ?, 'queued', NULL, ?, ?, ?, ?, ?,?,?,?,?,?,?)`,
         [
           id,
           bot.id,
@@ -4965,13 +8180,49 @@ export class BotStore {
                 : continuationParent.threadId
               : undefined) ??
             (mockSource ? this.external(mockSource).thread(mockSource) : undefined) ??
-            (botTaskGroupId({ origin })
-              ? `group-${botTaskGroupId({ origin })}-${bot.id}`
-              : bot.threadId),
+            roomThread ?? botGroupTaskThread({ id, botId: bot.id, origin }) ??
+            localGroupThread ?? projectThreadId ?? (boardWork?.spaceId || (origin.kind === "work_result" && boardWork?.threadContext?.groupScopeId) ? boardWork!.parentThreadId : bot.threadId),
           work?.id ?? null,
-          mockSource ? JSON.stringify(mockSource) : null
+          mockSource ? JSON.stringify(mockSource) : null,
+          boardWork?.boardEpoch ?? null,
+          work?.followupEpoch ?? null,
+          boundStatus,
+          boardWork?.spaceId ?? project?.spaceId ?? null,
+          updateVersion
         ]
       )
+      const createdThread = this.rows("SELECT thread_id FROM bot_tasks WHERE id=?", [id])[0]
+      const threadId = String(createdThread.thread_id)
+      const peerScope = appPeerParent?.threadContext ?? continuationParent?.threadContext
+      const context = work ? work.threadContext : peerScope?.groupScopeId && (threadId.startsWith("app-peer-") || threadId.startsWith("im-peer-"))
+        ? { threadId, revision: peerScope.revision, groupScopeId: peerScope.groupScopeId,
+            nativeConversationId: peerScope.nativeConversationId, mode: "independent" as const }
+        : this.contexts.forNewTask(bot.id, threadId, threadId)
+      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
+          (mockSource?.transport !== "im" || mockSource.personal ||
+            this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
+        throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
+      if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
+        throw new BotError("CONFLICT", "请先在招乎接入中解除本群接入，再继续私聊。")
+      if (
+        context?.groupScopeId &&
+        !work &&
+        (origin.kind === "work_result" || origin.kind === "notification" || origin.kind === "bot")
+      ) {
+        const previous =
+          origin.kind === "work_result"
+            ? this.getWork(bot.id, origin.workId).threadContext
+            : origin.sourceTaskId
+              ? this.getTask(origin.sourceTaskId).threadContext
+              : undefined
+        if (previous?.groupScopeId !== context.groupScopeId)
+          throw new BotError("CONFLICT", "原任务属于此前的会话范围，请从原任务查看结果。")
+      }
+      if (context)
+        this.db.run("UPDATE bot_tasks SET thread_context_json=? WHERE id=?", [
+          JSON.stringify(context),
+          id
+        ])
       if (origin.kind === "work" && origin.attachmentDelivery)
         this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentTargetTaskId',?) WHERE id=?",
           [id, origin.sourceTaskId])
@@ -5006,12 +8257,21 @@ export class BotStore {
       ) {
         const reviewProgress = (origin.kind === "work" && origin.dispatch === "repair") ||
           ((origin.kind === "bot" || origin.kind === "notification") && Boolean(this.workResultReviewRequest(this.getTask(id))))
-        this.noteWorkActivity(work.id, reviewProgress ? "正在处理原任务" : this.replyInputBody(input.message, origin), !reviewProgress && origin.kind !== "user")
-      }
-      else if (mockSource?.transport === "im" && !mockSource.personal)
+        this.noteWorkActivity(
+          work.id,
+          reviewProgress ? "正在处理原任务" : this.replyInputBody(input.message, origin),
+          !reviewProgress && origin.kind !== "user",
+          mockSource
+        )
+      } else if (project?.mainThreadId && !(origin.kind === "notification" && origin.notificationKind === "reaction")) {
+        this.noteActivity("project", project.mainThreadId, input.message, origin.kind === "mock")
+      } else if (mockSource?.transport === "im" && !mockSource.personal)
         this.noteActivity("im", mockSource.bindingId, input.message, true)
+      else if ((origin.kind === "user" || origin.kind === "mock") && origin.appGroupBindingId && createdThread.thread_id !== bot.threadId)
+        this.noteActivity("im", origin.appGroupBindingId, input.message, origin.kind === "mock")
       else if (
         !botTaskGroupId({ origin }) &&
+        !projectThreadId &&
         origin.kind !== "schedule" &&
         origin.kind !== "work_result" &&
         !(
@@ -5031,6 +8291,10 @@ export class BotStore {
         )
       const task = this.getTask(id)
       this.recordWorkResultCallbackSource(task)
+      if (origin.kind === "user" && !targetWork && !botTaskGroupId({ origin }) &&
+          (!mockSource || mockSource.desktopMessageId) &&
+          (task.threadId === bot.threadId || task.threadId === project?.mainThreadId || context?.groupScopeId))
+        this.im.captureAppReplyTarget(task)
       return task
     })
   }
@@ -5105,8 +8369,8 @@ export class BotStore {
         : this.getBot(botId).threadId
     return this.rows(
       `SELECT * FROM bot_tasks WHERE bot_id=? AND state IN ('queued','running','waiting_user')
-       AND thread_id=?`,
-      [botId, threadId]
+       AND ${groupId ? "json_extract(origin_json,'$.groupId')=?" : "thread_id=?"}`,
+      [botId, groupId ?? threadId]
     ).map((row) => this.task(row))
   }
 
@@ -5305,10 +8569,13 @@ export class BotStore {
 
   stopConversationPeers(
     botId: string,
-    threadId: string
+    threadId: string,
+    groupId?: string
   ): { tasks: BotTask[]; commandIds: string[]; workflows: BotWorkflowReference[] } {
     return this.stopPeerBranches(this.stoppablePeerOwners().filter(
-      (row) => row.bot_id === botId && row.thread_id === threadId
+      (row) => row.bot_id === botId && (groupId
+        ? isBotGroupMemberThread(String(row.thread_id), groupId, botId)
+        : row.thread_id === threadId)
     ))
   }
 
@@ -5316,8 +8583,23 @@ export class BotStore {
     tasks: string[]; commandIds: string[]; workflows: BotWorkflowReference[]
   } {
     return this.transaction(() => {
-      const isMainTask = (task: BotTask) => !botTaskWorkFamily(task) &&
-        task.origin.kind !== "work_result" && !task.mockSource && !botTaskGroupId(task)
+      // A direct group moves to a history thread on revocation. Its App-only
+      // commands stay on the native main thread and must remain stoppable there.
+      const returnedBindings = new Map<string, boolean>()
+      const isMainTask = (task: BotTask) => {
+        if (botTaskWorkFamily(task) || task.origin.kind === "work_result" || botTaskGroupId(task)) return false
+        const binding = task.origin.appGroupBindingId
+        if (binding) {
+          if (task.mockSource || task.threadContext?.mode !== "connect_current") return false
+          if (!returnedBindings.has(binding)) returnedBindings.set(binding, this.rows(
+            "SELECT 1 FROM bot_im_bindings WHERE bot_id=? AND id=? AND kind='group' AND revoked=1",
+            [botId, binding]
+          ).length > 0)
+          return returnedBindings.get(binding)
+        }
+        return !task.mockSource || (task.mockSource.transport === "im" && task.mockSource.personal === true &&
+          task.mockSource.audienceKey === "desktop")
+      }
       const peers = this.stopPeerBranches(this.stoppablePeerOwners().filter(row =>
         row.bot_id === botId && row.thread_id === threadId && isMainTask(this.getTask(String(row.id)))))
       const commands = this.rows(
@@ -5417,10 +8699,12 @@ export class BotStore {
     })
   }
   /** Read the inbox authority, including compacted receipts, without reading any transcript. */
-  requestReceipts(botId: string, input: BotRequestCheck[], workId?: string): BotRequestReceipt[] {
+  requestReceipts(botId: string, input: BotRequestCheck[], workId?: string, projectMainThreadId?: string): BotRequestReceipt[] {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
     if (workId) this.getWork(botId, workId)
+    if (projectMainThreadId && (workId || !this.projectConfigForThread(projectMainThreadId, botId)))
+      throw new BotError("CONFLICT", "项目消息回执归属已变化。")
     const checks = parseBotRequestChecks(input)
     if (!checks.length) return []
     const placeholders = checks.map(() => "?").join(",")
@@ -5428,8 +8712,8 @@ export class BotStore {
     // A single SQLite read sees task pruning and receipt insertion atomically.
     const rows = this.rows(
       `SELECT request_id,bot_id,COALESCE(json_extract(origin_json,'$.groupId'),'') AS group_id,
-        message,NULL AS message_hash,work_id,origin_json,state FROM bot_tasks WHERE request_id IN (${placeholders})
-       UNION ALL SELECT r.request_id,r.bot_id,COALESCE(r.group_id,''),NULL,r.message_hash,r.work_id,a.origin_json,a.state
+        message,NULL AS message_hash,work_id,origin_json,state,thread_id FROM bot_tasks WHERE request_id IN (${placeholders})
+       UNION ALL SELECT r.request_id,r.bot_id,COALESCE(r.group_id,''),NULL,r.message_hash,r.work_id,a.origin_json,a.state,COALESCE(r.thread_id,a.thread_id)
         FROM bot_task_receipts r LEFT JOIN bot_exchange_archive a ON a.request_id=r.request_id AND a.bot_id=r.bot_id
         WHERE r.request_id IN (${placeholders})`,
       [...ids, ...ids]
@@ -5446,7 +8730,9 @@ export class BotStore {
       if (!matches) return { requestId, state: "absent" }
       const ownsAll = matches.every(
         (row) =>
-          row.bot_id === botId && row.group_id === "" && (row.work_id ?? null) === (workId ?? null)
+          row.bot_id === botId && row.group_id === "" && (row.work_id ?? null) === (workId ?? null) &&
+          (workId !== undefined || (row.thread_id == null ? !projectMainThreadId :
+            row.thread_id === (projectMainThreadId ?? bot.threadId)))
       )
       const sameMessage = matches.some((row) => {
         const origin = row.origin_json
@@ -5462,7 +8748,8 @@ export class BotStore {
                     origin?.kind === "user" ? origin.mentions : undefined,
                     origin?.kind === "user" ? origin.inputFileIds : undefined,
                     origin?.kind === "user" ? origin.explicitSkill : undefined,
-                    origin?.kind === "user" ? origin.attachmentSubmission : undefined
+                    origin?.kind === "user" ? origin.attachmentSubmission : undefined,
+                    origin?.kind === "user" ? origin.workReference : undefined
                   )
                 )
                 .digest("hex") === messageHash
@@ -5489,9 +8776,9 @@ export class BotStore {
   }
 
   /** A durable tombstone rejects late retries without disturbing the active task. */
-  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string): boolean {
+  cancelQueuedImageInput(botId: string, check: BotRequestCheck, workId?: string, projectMainThreadId?: string): boolean {
     return this.transaction(() => {
-      const [receipt] = this.requestReceipts(botId, [check], workId)
+      const [receipt] = this.requestReceipts(botId, [check], workId, projectMainThreadId)
       if (receipt.state === "withdrawn") return true
       if (receipt.state !== "queued") return false
       const row = this.rows(`SELECT id FROM bot_tasks
@@ -5507,11 +8794,19 @@ export class BotStore {
     })
   }
 
-  private exchangeScope(botId: string, groupId?: string, workId?: string, imConversationId?: string) {
+  private exchangeScope(botId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string) {
+    if (projectMainThreadId) {
+      if (groupId || workId || imConversationId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+      this.requireDesktopProjectThread(botId, projectMainThreadId)
+      return { audienceKey: "desktop", threadId: projectMainThreadId }
+    }
     if (imConversationId) {
       if (groupId || workId) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
       this.requireImGroup(botId, imConversationId)
-      const row = this.rows("SELECT thread_id FROM bot_im_conversations WHERE binding_id=? AND bot_id=?", [imConversationId, botId])[0]
+      const row = this.rows(
+        "SELECT thread_id FROM bot_im_context_conversations WHERE binding_id=? AND bot_id=?",
+        [imConversationId, botId]
+      )[0]
       if (!row) throw new BotError("NOT_FOUND", "招乎群会话不存在")
       return { audienceKey: `im:${imConversationId}`, threadId: String(row.thread_id) }
     }
@@ -5540,19 +8835,50 @@ export class BotStore {
     const names = new Map(ids.length ? this.rows(`SELECT id,name FROM bots WHERE id IN (${ids.map(() => "?").join(",")})`, ids)
       .map(row => [String(row.id), String(row.name)]) : [])
     return {
-      items: rows.slice(0, 20).flatMap(row => names.has(String(row.bot_id)) ? [{ taskId: String(row.id),
-        recipient: names.get(String(row.bot_id))!, turnState: String(row.state) as BotTaskState,
-        createdAt: Number(row.created_at) }] : []),
+      items: rows.slice(0, 20).flatMap((row) =>
+        names.has(String(row.bot_id))
+          ? [
+              {
+                taskId: String(row.id),
+                recipient: names.get(String(row.bot_id))!,
+                turnState: String(row.state) as BotTaskState,
+                createdAt: Number(row.created_at)
+              }
+            ]
+          : []
+      ),
       hasMore: rows.length > 20
     }
   }
 
-  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string): BotExchange {
+  exchange(botId: string, taskId: string, groupId?: string, workId?: string, imConversationId?: string, projectMainThreadId?: string): BotExchange {
+    return this.readExchange(botId, taskId, "direct", groupId, workId, imConversationId, projectMainThreadId)
+  }
+
+  private readExchange(botId: string, taskId: string, lookup: "direct" | "anchor" | "history", groupId?: string, workId?: string,
+    imConversationId?: string, projectMainThreadId?: string): BotExchange {
     const viewer = this.getBot(botId)
-    const scope = this.exchangeScope(botId, groupId, workId, imConversationId)
-    const row = this.rows("SELECT * FROM bot_exchange_records WHERE id=?", [taskId])[0]
+    const scope = this.exchangeScope(botId, groupId, workId, imConversationId, projectMainThreadId)
+    const row = this.rows(`SELECT e.*,${EXCHANGE_PROJECT_THREAD} AS project_thread,
+      ${EXCHANGE_RETURN_WORK} AS history_work FROM bot_exchange_records e WHERE e.id=?`, [taskId])[0]
     if (!row) throw new BotError("NOT_FOUND", "任务不存在")
     const task = this.task(row)
+    // A received-message link names the turn that produced the answer. Resolve
+    // only a delivered receipt, then authorize the actual handoff as usual.
+    if (lookup === "anchor" && !viewer.deleting && row.audience_key === scope.audienceKey &&
+        botTaskGroupId(task) === groupId && (
+          (task.origin.kind === "bot" && !task.origin.expectsReply && !task.origin.feedbackForTaskId) ||
+          (task.origin.kind === "notification" && task.origin.notificationKind === "workflow")
+        )) {
+      const { ownerOf, byRequest } = this.exchangeReplyLineage([taskId])
+      const receipt = byRequest.get(`reply-${taskId}`)
+      const owner = ownerOf(taskId)
+      if (owner && owner !== taskId && receipt?.row.bot_id === botId && receipt.row.audience_key === scope.audienceKey &&
+          receipt.origin.kind === "bot" && !receipt.origin.expectsReply && receipt.origin.fromBotId === task.botId &&
+          receipt.origin.groupId === groupId && (receipt.row.thread_id === scope.threadId ||
+            (groupId && isBotGroupMemberThread(String(receipt.row.thread_id), groupId, botId))))
+        return this.readExchange(botId, owner, "history", groupId, workId, imConversationId, projectMainThreadId)
+    }
     if (
       viewer.deleting ||
       row.audience_key !== scope.audienceKey ||
@@ -5561,8 +8887,9 @@ export class BotStore {
       (task.origin.fromBotId !== botId && task.botId !== botId) ||
       botTaskGroupId(task) !== groupId ||
       (task.origin.fromBotId === botId
-        ? (task.origin.returnWorkId ?? null) !== (workId ?? null)
-        : task.threadId !== scope.threadId)
+        ? (lookup === "direct" ? task.origin.returnWorkId ?? "" : row.history_work) !== (workId ?? "") ||
+          row.project_thread !== (projectMainThreadId ?? "")
+        : task.threadId !== scope.threadId && task.origin.collaborationExecution?.parentThreadId !== scope.threadId)
     )
       throw new BotError("NOT_FOUND", "当前会话没有这条协作记录")
     if (groupId) {
@@ -5673,12 +9000,18 @@ export class BotStore {
       .map(row => String(row.request_id))
   }
 
+  projectMessageOrigins(botId: string, messageIds: string[], threadId: string): BotMessageOrigin[] {
+    this.requireDesktopProjectThread(botId, threadId)
+    return this.messageOriginsForThread(botId, threadId, messageIds)
+  }
+
   messageOrigins(
     botId: string,
     messageIds: string[],
     groupId?: string,
     workId?: string,
-    includeHistoricalEdits = true
+    includeHistoricalEdits = true,
+    imConversationId?: string
   ): BotMessageOrigin[] {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("NOT_FOUND", "Bot 正在删除")
@@ -5688,11 +9021,15 @@ export class BotStore {
         throw new BotError("NOT_FOUND", "Bot 不在当前群聊中")
     }
     const work = workId ? this.getWork(botId, workId) : undefined
-    const threadId = work
-      ? work.threadId
-      : groupId
-        ? `group-${groupId}-${botId}`
-        : bot.threadId
+    const threadId = imConversationId
+      ? this.exchangeScope(botId, groupId, workId, imConversationId).threadId
+      : work?.threadId ?? (groupId ? `group-${groupId}-${botId}` : bot.threadId)
+    return this.messageOriginsForThread(botId, threadId, messageIds, groupId, includeHistoricalEdits ? work : undefined)
+  }
+
+  private messageOriginsForThread(
+    botId: string, threadId: string, messageIds: string[], groupId?: string, work?: BotWorkItem
+  ): BotMessageOrigin[] {
     if (!messageIds.length) return []
     if (messageIds.length > 100) throw new BotError("INVALID_INPUT", "消息来源查询过多")
     const aliases = new Map(messageIds.map((id) => [id, botContinuationTaskId(id)]))
@@ -5709,7 +9046,7 @@ export class BotStore {
     const missing = messageIds.filter(id => !byRequest.has(id) && !byId.has(aliases.get(id) ?? ""))
     const inherited = new Map<string, BotMessageOrigin["attachmentDeliveryStatus"]>()
     const link = work?.conversation
-    if (includeHistoricalEdits && missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
+    if (missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
         link?.state === "bound" && link.ref.kind === "local_thread" && link.ref.threadId === threadId &&
         this.conversations.forThread(threadId)?.id === work.id && !this.workDeletionRecord(botId, work.id)) {
       for (const item of this.historicalMessageOrigins(threadId, link.ref.incarnation, missing)) {
@@ -5732,8 +9069,8 @@ export class BotStore {
           origin.kind === "notification" &&
           ["command", "reaction"].includes(origin.notificationKind)
         ) &&
-        !(origin.kind === "user" && (origin.attachmentLayoutVersion === 2 || origin.replyTo || origin.explicitSkill ||
-          origin.mentions?.length || origin.inputFileIds?.length))
+        !(origin.kind === "user" && (origin.workReference || origin.attachmentLayoutVersion === 2 || origin.replyTo || origin.explicitSkill ||
+          origin.mentions?.length || origin.mentionLabels?.length || origin.inputFileIds?.length))
       )
         return []
       const state = row.state as BotTaskState
@@ -5750,22 +9087,25 @@ export class BotStore {
     groupId?: string,
     before?: string,
     workId?: string,
-    imConversationId?: string
+    imConversationId?: string,
+    projectMainThreadId?: string
   ): BotExchangePage {
-    const scope = this.exchangeScope(botId, groupId, workId, imConversationId)
-    const anchor = this.exchange(botId, taskId, groupId, workId, imConversationId)
+    const scope = this.exchangeScope(botId, groupId, workId, imConversationId, projectMainThreadId)
+    const anchor = this.readExchange(botId, taskId, "anchor", groupId, workId, imConversationId, projectMainThreadId)
     const pair = [anchor.sender.id, anchor.recipient.id].sort()
-    const cursor = before ? this.exchange(botId, before, groupId, workId, imConversationId) : undefined
+    const cursor = before ? this.readExchange(botId, before, "history", groupId, workId, imConversationId, projectMainThreadId) : undefined
     if (cursor && [cursor.sender.id, cursor.recipient.id].sort().join(":") !== pair.join(":"))
       throw new BotError("INVALID_INPUT", "交流历史游标不属于当前会话")
     const rows = this.rows(
-      `SELECT id FROM bot_exchange_records
+      `SELECT id FROM bot_exchange_records e
        WHERE json_extract(origin_json,'$.kind')='bot' AND json_extract(origin_json,'$.expectsReply')=1
          AND audience_key=?
          AND min(bot_id,json_extract(origin_json,'$.fromBotId'))=?
          AND max(bot_id,json_extract(origin_json,'$.fromBotId'))=?
          AND COALESCE(json_extract(origin_json,'$.groupId'),'')=?
-         AND ((json_extract(origin_json,'$.fromBotId')=? AND COALESCE(json_extract(origin_json,'$.returnWorkId'),'')=?) OR (bot_id=? AND thread_id=?))
+         AND ((json_extract(origin_json,'$.fromBotId')=? AND ${EXCHANGE_RETURN_WORK}=?
+               AND ${EXCHANGE_PROJECT_THREAD}=?) OR (bot_id=? AND
+                 (thread_id=? OR json_extract(origin_json,'$.collaborationExecution.parentThreadId')=?)))
          ${cursor ? "AND (created_at,id)<(?,?)" : ""}
        ORDER BY created_at DESC,id DESC LIMIT 31`,
       [
@@ -5774,7 +9114,9 @@ export class BotStore {
         groupId ?? "",
         botId,
         workId ?? "",
+        projectMainThreadId ?? "",
         botId,
+        scope.threadId,
         scope.threadId,
         ...(cursor ? [cursor.createdAt, cursor.taskId] : [])
       ]
@@ -5788,8 +9130,7 @@ export class BotStore {
   }
 
   /** Resolve historical integration sources without applying live execution/permission gates. */
-  private exchangeReplySources(ids: string[]): Map<string, string> {
-    const sources = new Map(ids.map(id => [id, id]))
+  private exchangeReplyLineage(ids: string[]) {
     const roots = this.rows(
       `SELECT DISTINCT json_extract(origin_json,'$.rootTaskId') AS root FROM bot_exchange_records WHERE id IN (${ids.map(() => "?").join(",")})`, ids
     ).map(row => String(row.root))
@@ -5798,11 +9139,18 @@ export class BotStore {
        FROM bot_exchange_records WHERE COALESCE(json_extract(origin_json,'$.rootTaskId'),id) IN (${roots.map(() => "?").join(",")})`, roots
     ).map(row => {
       const origin = JSON.parse(String(row.origin_json)) as BotTaskOrigin
-      const scope = JSON.stringify([row.bot_id, row.thread_id, row.work_id, row.audience_key,
+      const scopeFor = (thread: unknown) => JSON.stringify([row.bot_id, thread, row.work_id, row.audience_key,
         "rootTaskId" in origin ? origin.rootTaskId : row.id,
         "groupId" in origin ? origin.groupId : null,
-        "rootWorkId" in origin ? origin.rootWorkId : null])
-      return { row, origin, scope }
+        origin.collaborationExecution ? row.work_id : "rootWorkId" in origin ? origin.rootWorkId : null])
+      // Older room integrations ran on the member thread. This historical alias
+      // applies only to an exact upstream link, never to live reply admission.
+      const member = origin.collaborationExecution?.parentThreadId
+      const previousRoomScope = member && origin.kind === "bot" && origin.expectsReply && origin.groupId &&
+        member === botGroupMemberThread(origin.groupId, String(row.bot_id)) &&
+        row.thread_id === botGroupTaskThread({ id: String(row.id), botId: String(row.bot_id), origin })
+        ? scopeFor(member) : undefined
+      return { row, origin, scope: scopeFor(row.thread_id), previousRoomScope }
     })
     const byId = new Map(records.map(record => [String(record.row.id), record]))
     const byRequest = new Map(records.map(record => [String(record.row.request_id), record]))
@@ -5819,12 +9167,19 @@ export class BotStore {
         const parentId = origin.kind === "bot" ? origin.upstreamTaskId
           : origin.kind === "notification" && origin.notificationKind === "workflow" ? origin.sourceTaskId : undefined
         const parent = parentId ? byId.get(parentId) : undefined
-        if (!parent || parent.scope !== current.scope) break
+        if (!parent || (parent.scope !== current.scope && !(origin.kind === "bot" &&
+            !origin.feedbackForTaskId && parent.previousRoomScope === current.scope))) break
         current = parent
       }
       for (const item of path) owners.set(item, owner)
       return owner
     }
+    return { records, byRequest, owners, ownerOf }
+  }
+
+  private exchangeReplySources(ids: string[]): Map<string, string> {
+    const sources = new Map(ids.map(id => [id, id]))
+    const { records, byRequest, owners, ownerOf } = this.exchangeReplyLineage(ids)
     const candidates = records.filter(record => {
       const owner = ownerOf(String(record.row.id))
       return owner && sources.has(owner)
@@ -5953,7 +9308,7 @@ export class BotStore {
       THEN substr(message,instr(message,${boundary})+length(${boundary}),600)
       ELSE substr(message,1,600) END`
     const projection = previewsOnly
-      ? `id,bot_id,thread_id,work_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,origin_json,mock_source_json`
+      ? `id,bot_id,thread_id,work_id,space_id,request_id,injected_into,${preview} AS message,state,error,created_at,updated_at,origin_json,mock_source_json,thread_context_json`
       : "*"
     return this.rows(
       `SELECT ${projection} FROM bot_tasks WHERE state IN ('queued','running','waiting_user')
@@ -5974,7 +9329,7 @@ export class BotStore {
   }
 
   /** Same terminal/outbox transaction discipline as IM retention; no transcript/checkpoint deletion. */
-  pruneTaskHistory(): number {
+  pruneTaskHistory(scheduledOperationIds: string[] = []): number {
     const batchSize = 100
     const after = this.taskHistoryPruneAfter
     const result = this.transaction(() => {
@@ -5983,6 +9338,10 @@ export class BotStore {
       // Keep the visible tail and every family with live, recent or undelivered work.
       const candidates = this.rows(
         `
+        WITH pending_reviews AS MATERIALIZED (
+          SELECT id,bot_id,thread_id,work_review_json FROM bot_work_items
+          WHERE json_extract(work_review_json,'$.phase') IN ('executing','waiting','checking','interrupted')
+        )
         SELECT t.*,w.id AS observable_work_id FROM bot_tasks t
         LEFT JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
           AND w.detached=0 AND w.audience_key='desktop' AND w.source_json IS NULL
@@ -5993,30 +9352,34 @@ export class BotStore {
             AND worker.state IN ('queued','running','waiting_user'))
           AND NOT EXISTS (SELECT 1 FROM bot_group_discussions d WHERE d.group_id=json_extract(t.origin_json,'$.groupId'))
           AND t.id NOT IN (SELECT id FROM bot_tasks WHERE state NOT IN ('queued','running','waiting_user') ORDER BY updated_at DESC,id DESC LIMIT 100)
-          AND NOT EXISTS (SELECT 1 FROM bot_commands command WHERE command.source_task_id=t.id)
+          AND t.id NOT IN (SELECT source_task_id FROM bot_commands WHERE source_task_id IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM bot_commands command WHERE command.observation_root_task_id=t.id)
           AND NOT EXISTS (
             SELECT 1 FROM bot_workflow_refs wr JOIN bot_tasks owner ON owner.id=wr.source_task_id
             WHERE wr.retired_at IS NULL AND COALESCE(json_extract(owner.origin_json,'$.rootTaskId'),owner.id)=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
           )
-          AND NOT EXISTS (SELECT 1 FROM bot_schedules s WHERE json_extract(s.payload,'$.sourceTaskId')=t.id)
+          AND t.id NOT IN (SELECT json_extract(payload,'$.sourceTaskId') FROM bot_schedules
+            WHERE json_extract(payload,'$.sourceTaskId') IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=t.work_id AND i.task_id=t.id
+            AND i.binding_id IS NOT NULL AND i.state IN ('pending','answered_pending_resume'))
           AND NOT EXISTS (SELECT 1 FROM bot_im_continuations c WHERE c.source_task_id=t.id)
-          AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('received','active') OR ie.needs_ack=1))
+          AND NOT EXISTS (SELECT 1 FROM bot_im_ingress ie WHERE ie.id=json_extract(t.mock_source_json,'$.eventId') AND (ie.state IN ('staged','received','active') OR ie.needs_ack=1))
           AND NOT EXISTS (SELECT 1 FROM bot_im_outbox io WHERE io.source_task_id=t.id AND io.state IN ('pending','sending'))
           AND NOT EXISTS (
             SELECT 1 FROM bot_tasks member
             WHERE COALESCE(json_extract(member.origin_json,'$.rootTaskId'),member.id)=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
               AND (member.state IN ('queued','running','waiting_user') OR member.updated_at >= ?)
           )
-          AND NOT EXISTS (SELECT 1 FROM bot_feature_ops op WHERE op.task_id=t.id AND op.state IN ('starting','active'))
-          AND NOT EXISTS (
-            SELECT 1 FROM bot_reply_outbox reply
-            WHERE reply.task_id=t.id OR json_extract(reply.origin_json,'$.rootTaskId')=COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id)
+          AND NOT EXISTS (SELECT 1 FROM bot_feature_ops op WHERE op.task_id=t.id
+            AND (op.state IN ('starting','active') OR op.id IN (SELECT value FROM json_each(?))))
+          AND NOT EXISTS (SELECT 1 FROM bot_reply_outbox reply WHERE reply.task_id=t.id)
+          AND COALESCE(json_extract(t.origin_json,'$.rootTaskId'),t.id) NOT IN (
+            SELECT json_extract(origin_json,'$.rootTaskId') FROM bot_reply_outbox
+            WHERE json_extract(origin_json,'$.rootTaskId') IS NOT NULL
           )
           AND NOT EXISTS (
-            SELECT 1 FROM bot_work_items w
-            WHERE json_extract(w.work_review_json,'$.phase') IN ('executing','waiting','checking','interrupted')
-            AND (json_extract(w.work_review_json,'$.authorityTaskId')=t.id OR
+            SELECT 1 FROM pending_reviews w
+            WHERE (json_extract(w.work_review_json,'$.authorityTaskId')=t.id OR
               json_extract(w.work_review_json,'$.requestTaskId')=t.work_review_request_id OR
               EXISTS (SELECT 1 FROM json_each(w.work_review_json,'$.sourceTaskIds') s WHERE s.value=t.id) OR
               EXISTS (SELECT 1 FROM json_each(w.work_review_json,'$.executionIds') e WHERE e.value=t.id OR
@@ -6031,7 +9394,7 @@ export class BotStore {
                 json_extract(w.work_review_json,'$.requestTaskId'))=t.id
           )
         ORDER BY t.updated_at,t.id LIMIT ?`,
-        [cutoff, ...(after ?? []), cutoff, batchSize]
+        [cutoff, ...(after ?? []), cutoff, JSON.stringify(scheduledOperationIds), batchSize]
       )
       // Only works with an otherwise removable row need a settlement lookup.
       // Keep their latest observable result for users who start monitoring later.
@@ -6061,10 +9424,12 @@ export class BotStore {
           this.readTranscript?.(thread, ids) ?? new Map<string, string>()
         ])
       )
+      const receiptBindings: unknown[] = []
       for (const row of expired) {
         const task = this.task(row)
         const inputProjection = this.inputProjection(row)
-        if (
+        const speaker = task.origin.kind === "user" || task.origin.kind === "mock" ? zhaohuGroupScope(task) : undefined
+        const retainExchange =
           inputProjection !== undefined ||
           task.origin.kind === "bot" ||
           task.origin.kind === "schedule" ||
@@ -6074,8 +9439,13 @@ export class BotStore {
             (["command", "reaction"].includes(task.origin.notificationKind) ||
               (task.origin.notificationKind === "workflow" && task.origin.rootTaskId && task.origin.sourceTaskId))) ||
           botTaskGroupId(task) ||
-          (task.origin.kind === "user" && (task.origin.replyTo || task.origin.explicitSkill || task.origin.mentions?.length || task.origin.inputFileIds?.length))
-        ) {
+          (task.origin.kind === "user" && (task.origin.workReference || task.origin.replyTo || task.origin.explicitSkill || task.origin.mentions?.length || task.origin.inputFileIds?.length))
+        if (retainExchange || speaker) {
+          // The native transcript keeps the body. An App-only speaker needs just the
+          // admitted group and version. A member's origin already holds its event ID.
+          const origin = !retainExchange && speaker && task.origin.kind === "user"
+            ? JSON.stringify({ kind: "user", appGroupBindingId: speaker.bindingId, appGroupGrantVersion: speaker.version })
+            : row.origin_json
           const original = storedMessages.get(task.threadId)?.get(task.requestId)
           const prefix =
             task.origin.kind === "bot"
@@ -6089,10 +9459,10 @@ export class BotStore {
               row.request_id,
               task.origin.kind !== "bot" || original === prefix + task.message ? null : row.message,
               row.state,
-              row.error,
+              retainExchange ? row.error : null,
               row.created_at,
               row.updated_at,
-              row.origin_json,
+              origin,
               row.thread_id,
               row.work_id,
               task.mockSource?.audienceKey ?? "desktop",
@@ -6100,38 +9470,39 @@ export class BotStore {
             ]
           )
         }
-        this.db.run(
-          "INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json) VALUES (?,?,?,?,?,?,?)",
-          [
-            row.request_id,
-            row.bot_id,
-            botTaskGroupId(this.task(row)) ?? null,
-            createHash("sha256")
-              .update(
-                canonicalBotMessageInput(
-                  String(row.message),
-                  task.origin.kind === "user" ? task.origin.mentions : undefined,
-                  task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
-                  task.origin.kind === "user" ? task.origin.explicitSkill : undefined,
-                  task.origin.kind === "user" ? task.origin.attachmentSubmission : undefined
-                )
-              )
-              .digest("hex"),
-            row.updated_at,
-            row.work_id ?? null,
-            row.mock_source_json ?? null
-          ]
+        receiptBindings.push(
+          row.request_id,
+          row.bot_id,
+          botTaskGroupId(task) ?? null,
+          createHash("sha256").update(canonicalBotMessageInput(
+            String(row.message),
+            task.origin.kind === "user" ? task.origin.mentions : undefined,
+            task.origin.kind === "user" ? task.origin.inputFileIds : undefined,
+            task.origin.kind === "user" ? task.origin.explicitSkill : undefined,
+            task.origin.kind === "user" ? task.origin.attachmentSubmission : undefined,
+            task.origin.kind === "user" ? task.origin.workReference : undefined
+          )).digest("hex"),
+          row.updated_at,
+          row.work_id ?? null,
+          row.mock_source_json ?? null,
+          row.thread_id
         )
-        this.db.run("DELETE FROM bot_im_local_execution WHERE task_id=?", [row.id])
-        this.db.run("DELETE FROM bot_im_continuations WHERE task_id=?", [row.id])
-        this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id=? AND retired_at IS NOT NULL", [row.id])
         if (task.origin.kind === "schedule") {
           const receiptId = task.origin.observation ? `schedule-observation:${task.id}`
             : task.origin.fixedReminder ? `fixed-reminder:${task.id}` : undefined
           if (receiptId)
             this.db.run("DELETE FROM bot_work_commands WHERE command_id=? AND fingerprint=?", [receiptId, receiptId])
         }
-        this.db.run("DELETE FROM bot_tasks WHERE id=?", [row.id])
+      }
+      if (expired.length) {
+        const ids = expired.map(row => row.id)
+        const keys = ids.map(() => "?").join(",")
+        this.db.run(`INSERT OR IGNORE INTO bot_task_receipts(request_id,bot_id,group_id,message_hash,finished_at,work_id,mock_source_json,thread_id)
+          VALUES ${ids.map(() => "(?,?,?,?,?,?,?,?)").join(",")}`, receiptBindings)
+        this.db.run(`DELETE FROM bot_im_local_execution WHERE task_id IN (${keys})`, ids)
+        this.db.run(`DELETE FROM bot_im_continuations WHERE task_id IN (${keys})`, ids)
+        this.db.run(`DELETE FROM bot_workflow_refs WHERE source_task_id IN (${keys}) AND retired_at IS NOT NULL`, ids)
+        this.db.run(`DELETE FROM bot_tasks WHERE id IN (${keys})`, ids)
       }
       const expiredReceipts = `SELECT request_id FROM bot_task_receipts
         WHERE finished_at < ? ORDER BY finished_at LIMIT 1000`
@@ -6158,13 +9529,15 @@ export class BotStore {
 
   notificationThreadIds(botId?: string): string[] {
     const owner = botId === undefined ? "" : " AND b.id=?"
+    // Attached work already contributes its immutable thread ID. Only non-work turns
+    // can add other historical threads, such as a project main or an IM peer handoff.
     return this.rows(
       `SELECT b.thread_id FROM bots b WHERE b.archived=0 AND b.deleting=0${owner}
       UNION SELECT w.thread_id FROM bot_work_items w JOIN bots b ON b.id=w.bot_id WHERE b.archived=0 AND b.deleting=0 AND w.detached=0${owner}
       UNION SELECT c.thread_id FROM bot_mock_conversations c JOIN bots b ON b.id=c.bot_id WHERE b.archived=0 AND b.deleting=0${owner}
-      UNION SELECT c.thread_id FROM bot_im_conversations c JOIN bots b ON b.id=c.bot_id WHERE b.archived=0 AND b.deleting=0${owner}
-      UNION SELECT t.thread_id FROM bot_tasks t JOIN bots b ON b.id=t.bot_id WHERE b.archived=0 AND b.deleting=0 AND
-        (t.work_id IS NULL OR EXISTS(SELECT 1 FROM bot_work_items w WHERE w.id=t.work_id AND w.detached=0))${owner}
+      UNION SELECT c.thread_id FROM bot_im_context_conversations c JOIN bots b ON b.id=c.bot_id WHERE b.archived=0 AND b.deleting=0${owner}
+      UNION SELECT t.thread_id FROM bot_tasks t JOIN bots b ON b.id=t.bot_id WHERE b.archived=0 AND b.deleting=0
+        AND t.work_id IS NULL${owner}
       UNION SELECT 'group-'||g.id||'-'||member.value FROM bot_groups g,
         json_each(g.payload,'$.memberIds') member JOIN bots b ON b.id=member.value
         WHERE b.archived=0 AND b.deleting=0 AND COALESCE(json_extract(g.payload,'$.deleting'),0)=0${owner}`,
@@ -6185,11 +9558,12 @@ export class BotStore {
           THEN 'bot-result-publication:' || ${alias}.thread_id ELSE ${alias}.thread_id END`
       : `${alias}.thread_id`
     const exclusion = excludedThreads.length
-      ? `AND ${lane("t")} NOT IN (${excludedThreads.map(() => "?").join(",")})`
+      ? `AND ${lane("t")} NOT IN (SELECT value FROM json_each(?))`
       : ""
     const row = this.rows(
       `SELECT t.* FROM bot_tasks t INDEXED BY bot_tasks_admission JOIN bots b ON b.id=t.bot_id
       WHERE t.state='queued' AND b.archived=0 AND b.deleting=0 ${exclusion}
+      AND NOT ${WORK_CONTROL_STOPPING}
       AND json_extract(t.origin_json,'$.fixedReminder') IS NULL
       ${allowScheduleObservation ? "" : "AND json_extract(t.origin_json,'$.observation') IS NULL"}
       AND NOT EXISTS (SELECT 1 FROM bot_work_items control,json_each(control.control_json,'$.heldTaskIds') held
@@ -6220,15 +9594,28 @@ export class BotStore {
                 AND json_extract(u.origin_json,'$.kind') IN ('mock','user') AND ${this.im.runnableSql("u")}))
           )
       ))
-      AND (t.work_id IS NULL OR EXISTS(SELECT 1 FROM bot_work_items own WHERE own.id=t.work_id AND own.bot_id=t.bot_id AND own.state='active' AND own.detached=0 AND (own.conversation_json IS NULL OR json_extract(own.conversation_json,'$.state')='bound')))
+      AND (t.work_id IS NULL OR EXISTS(SELECT 1 FROM bot_work_items own
+        WHERE own.id=t.work_id AND own.bot_id=t.bot_id AND own.detached=0
+        AND (own.state='active' OR (
+          own.state='completed' AND own.board_status='done' AND own.dispatch_stopped=0 AND own.deleting=0
+          AND own.source_json IS NULL AND NULLIF(own.feature_slug,'') IS NULL
+          -- Pre-board queues may have a backfilled status and epoch, but no work update version.
+          AND t.work_update_version IS NOT NULL
+          AND t.bound_board_status='done' AND t.claimed_board_epoch=own.board_epoch
+          AND t.mock_source_json IS NULL AND json_extract(t.origin_json,'$.kind')='user'))
+        AND (own.conversation_json IS NULL OR json_extract(own.conversation_json,'$.state')='bound')
+        AND NOT (own.board_status='blocked' AND json_extract(own.blocked_info_json,'$.kind') IS 'user_input'
+          AND json_extract(t.origin_json,'$.kind') IN ('user','work'))))
       AND (json_extract(t.origin_json,'$.rootWorkId') IS NULL OR EXISTS(SELECT 1 FROM bot_work_items root JOIN bots owner ON owner.id=root.bot_id WHERE root.id=json_extract(t.origin_json,'$.rootWorkId') AND root.state='active' AND owner.archived=0 AND owner.deleting=0))
       ${allowWork ? "" : "AND t.work_id IS NULL AND json_extract(t.origin_json,'$.rootWorkId') IS NULL"}
       AND NOT EXISTS (SELECT 1 FROM bot_tasks a WHERE a.thread_id=t.thread_id AND a.state IN ('running','waiting_user') ${independentPublication ? `AND ${lane("a")}=${lane("t")}` : ""} AND NOT (a.injected_into IS NOT NULL AND a.injected_into=t.id AND json_extract(a.origin_json,'$.feedbackForTaskId') IS NOT NULL))
-      AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion') AND EXISTS (
+      AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion')
+        AND json_extract(t.origin_json,'$.collaborationExecution') IS NULL AND EXISTS (
         SELECT 1 FROM bot_tasks turn INDEXED BY bot_tasks_queue JOIN bots member ON member.id=turn.bot_id
         WHERE turn.state IN ('queued','running') AND turn.injected_into IS NULL
         AND json_extract(turn.origin_json,'$.groupId')=json_extract(t.origin_json,'$.groupId')
         AND json_extract(turn.origin_json,'$.kind') IN ('group','discussion')
+        AND json_extract(turn.origin_json,'$.collaborationExecution') IS NULL
         AND NOT (json_extract(t.origin_json,'$.kind') IN ('group','discussion')
           AND json_extract(turn.origin_json,'$.kind')='group'
           AND member.archived=0 AND member.deleting=0
@@ -6252,12 +9639,13 @@ export class BotStore {
           AND c.continuation_result_json IS NOT NULL AND c.state!='accepted'
           AND c.continuation_consumed=0)))
       AND NOT (json_extract(t.origin_json,'$.kind')='discussion'
+        AND json_extract(t.origin_json,'$.collaborationExecution') IS NULL
         AND EXISTS (SELECT 1 FROM bot_group_messages m WHERE m.id=json_extract(t.origin_json,'$.messageId')
           AND m.group_id=json_extract(t.origin_json,'$.groupId') AND m.author_bot_id IS NOT NULL)
         AND NOT EXISTS (SELECT 1 FROM bot_group_discussions d WHERE d.group_id=json_extract(t.origin_json,'$.groupId')
           AND json_extract(d.payload,'$.messageId')=json_extract(t.origin_json,'$.messageId')))
       ORDER BY ${queuedTaskOrder("t.")},t.rowid LIMIT 1`,
-      [...excludedThreads]
+      excludedThreads.length ? [JSON.stringify(excludedThreads)] : []
     )[0]
     if (!row) return null
     const task = this.task(row)
@@ -6265,7 +9653,7 @@ export class BotStore {
     // addressed discussion may also run beside them; later room requests still wait.
     // A waiting member keeps its Bot/thread protected. Peer jobs, replies and
     // detached commands retain their own lifecycle.
-    if (task.origin.kind !== "group") return task
+    if (task.origin.kind !== "group" || task.origin.collaborationExecution) return task
     const anchor = this.rows("SELECT ordinal FROM bot_group_messages WHERE id=? AND group_id=?", [
       task.origin.messageId,
       task.origin.groupId
@@ -6327,10 +9715,17 @@ export class BotStore {
         // Withdrawing an unstarted input is not stopping the previous result.
         this.db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.workInputWithdrawn',json('true')) WHERE id=?", [id])
       }
+      const now = this.now()
+      if (state === "running" && current.state === "queued" && current.workId && !current.injectedInto &&
+          (current.origin.kind === "work" || current.origin.kind === "user" || current.origin.collaborationExecution ||
+            (current.origin.kind === "schedule" && !current.origin.observation && !current.origin.fixedReminder))) {
+        this.db.run("UPDATE bot_work_items SET last_run_at=? WHERE id=? AND bot_id=? AND thread_id=?",
+          [now, current.workId, current.botId, current.threadId])
+      }
       this.db.run("UPDATE bot_tasks SET state=?, error=?, updated_at=? WHERE id=?", [
         state,
         error?.slice(0, 2000) ?? null,
-        this.now(),
+        now,
         id
       ])
 
@@ -6372,14 +9767,108 @@ export class BotStore {
         this.noteActivity("bot", current.botId, botTaskStateLabel(state), true)
       if (!["queued", "running", "waiting_user"].includes(state))
         this.db.run(
-          "UPDATE bot_tasks SET continuation_checkpoint_id=NULL,continuation_files_json=NULL WHERE id=?",
+          "UPDATE bot_tasks SET continuation_checkpoint_id=NULL,continuation_files_json=NULL,work_restart_checkpoint=NULL,pending_work_update_json=NULL WHERE id=?",
           [id]
         )
       const workId = botTaskWorkFamily(current)
       if (state === "waiting_user" && workId)
-        this.noteWorkActivity(workId, "工作正在等待你处理", true)
+        this.noteWorkActivity(workId, "工作正在等待你处理", true, current.mockSource)
       this.changed()
       return this.getTask(id)
+    })
+  }
+
+  /** A command summary can finish before its peer switches threads. Keep the summary
+   * as cancellation/return owner and verify its original desktop request separately. */
+  private privateCollaborationRequest(root: BotTask): BotTask | undefined {
+    const local = (task: BotTask) => !task.mockSource && !task.workId && !task.spaceId &&
+      !task.threadContext?.groupScopeId && !task.origin.appGroupBindingId && !task.origin.groupReplySource &&
+      !botTaskGroupId(task)
+    if (!local(root)) return
+    if (root.origin.kind === "user") return root
+    if (!["running", "waiting_user", "completed"].includes(root.state)) return
+    const source = this.commandRequestSource(root)
+    if (!source || source.origin.kind !== "user" || !local(source)) return
+    const caller = this.getBot(root.botId)
+    if (!caller.archived && !caller.deleting && !caller.threadContext?.groupScopeId &&
+        caller.threadId === root.threadId) return source
+    return undefined
+  }
+
+  /** Transfer the same inbox row at the run boundary. Never send a completion to the caller here. */
+  promoteCollaboration(taskId: string, request: CollaborationExecution): BotTask {
+    return this.transaction(() => {
+      const task = this.getTask(taskId)
+      const bot = this.getBot(task.botId)
+      const room = botTaskGroupId(task)
+      if (task.state !== "running" || task.injectedInto || collaborationTurn(task) !== "assignment" ||
+          task.threadId !== request.parentThreadId || bot.archived || bot.deleting || this.taskRootCancelled(task) ||
+          !request.title.trim() || request.title.length > 120 || !request.goal.trim() || request.goal.length > 4000)
+        throw new BotError("CONFLICT", "原协作请求已变化，未转入独立执行。")
+      const origin = task.origin
+      if (origin.kind === "bot") {
+        const root = this.getTask(origin.rootTaskId)
+        const sender = this.getBot(origin.fromBotId)
+        if (sender.archived || sender.deleting || sender.hostId !== bot.hostId ||
+            root.mockSource || root.spaceId || root.workId || root.origin.appGroupBindingId ||
+            botTaskGroupId(root) !== room || (!room && !this.privateCollaborationRequest(root)))
+          throw new BotError("CONFLICT", "本次协作无法确认原用户交办，未创建独立任务。")
+      }
+      let work: BotWorkItem | undefined
+      if (room) {
+        const group = this.getGroup(room)
+        if (group.deleting || task.threadId !== botGroupTaskThread(task) || !group.memberIds.includes(bot.id) ||
+            (origin.kind === "bot" && !group.memberIds.includes(origin.fromBotId)))
+          throw new BotError("CONFLICT", "群成员或原会话已改变，未转入独立执行。")
+      } else {
+        if (origin.kind !== "bot" || bot.threadId !== task.threadId || bot.threadContext?.groupScopeId)
+          throw new BotError("CONFLICT", "原私聊会话已变化，未创建独立任务。")
+        const id = randomUUID()
+        this.insertWorkItem(id, bot.id, task.threadId, request.title, request.goal, undefined, undefined,
+          { syncToGroup: false, imOwnerBinding: "" })
+        work = this.getWork(bot.id, id)
+        this.workInvalidations.mark(id)
+      }
+      // A consumed correction belongs to the assignment even when it arrived while dispatching.
+      const corrections = this.rows(
+        "SELECT id,message,origin_json FROM bot_tasks WHERE injected_into=? AND thread_id=? AND state='running' ORDER BY rowid",
+        [task.id, task.threadId])
+      const execution = { ...request, ...(corrections.length ? { corrections: corrections.map(row => ({
+        kind: JSON.parse(String(row.origin_json)).kind, message: String(row.message)
+      })) } : {}) }
+      const next = { ...origin, collaborationExecution: execution }
+      const thread = work?.threadId ?? botGroupTaskThread({ ...task, origin: next })
+      if (!thread) throw new BotError("CONFLICT", "未找到协作执行会话。")
+      for (const row of corrections) this.transition(String(row.id), "completed")
+      this.db.run(`UPDATE bot_tasks SET state='queued', thread_id=?, work_id=?, origin_json=?,
+        thread_context_json=?, claimed_board_epoch=?, claimed_followup_epoch=?, bound_board_status=?,
+        work_update_version=?, continuation_checkpoint_id=NULL, work_restart_checkpoint=NULL, updated_at=?
+        WHERE id=? AND thread_id=? AND state='running'`,
+        [thread, work?.id ?? null, JSON.stringify(next), work?.threadContext ? JSON.stringify(work.threadContext) : null,
+          work?.boardEpoch ?? null, work?.followupEpoch ?? null, work?.boardStatus ?? null, work ? 2 : null,
+          this.now(), task.id, task.threadId])
+      if (this.db.getRowsModified() !== 1) throw new BotError("CONFLICT", "协作执行已停止。")
+      // A correction can be accepted between the last model boundary and the lease release.
+      this.db.run(`UPDATE bot_tasks SET thread_id=?, work_id=? WHERE thread_id=? AND state='queued'
+        AND bot_id=? AND json_extract(origin_json,'$.feedbackForTaskId')=?`,
+        [thread, work?.id ?? null, task.threadId, bot.id, task.id])
+      // A child may have returned while this caller still held its main-thread lease.
+      // Move only its queued integration turns. Running children keep their original grants.
+      const workFields = work ? `, work_id=?, thread_context_json=?,
+        claimed_board_epoch=?, claimed_followup_epoch=?, bound_board_status=?, work_update_version=2,
+        origin_json=json_set(origin_json,'$.returnWorkId',?,'$.rootWorkId',?)` : ""
+      this.db.run(`UPDATE bot_tasks SET thread_id=?${workFields}
+        WHERE state='queued' AND thread_id=? AND bot_id=? AND work_id IS NULL AND mock_source_json IS NULL
+        AND continuation_checkpoint_id IS NULL AND json_extract(origin_json,'$.kind')='bot'
+        AND json_extract(origin_json,'$.expectsReply')=0 AND json_extract(origin_json,'$.feedbackForTaskId') IS NULL
+        AND json_extract(origin_json,'$.groupId') IS ? AND json_extract(origin_json,'$.upstreamTaskId') IS ?
+        AND json_extract(origin_json,'$.rootTaskId')=?`,
+        [thread, ...(work ? [work.id, work.threadContext ? JSON.stringify(work.threadContext) : null,
+          work.boardEpoch, work.followupEpoch, work.boardStatus, work.id, work.id] : []),
+          task.threadId, bot.id, room ?? null, origin.kind === "bot" ? task.id : null,
+          origin.kind === "bot" ? origin.rootTaskId : task.id])
+      this.changed()
+      return this.getTask(task.id)
     })
   }
 
@@ -6418,9 +9907,50 @@ export class BotStore {
     })
   }
 
+  /** Save the draft with its execution, not in the transcript. Never replay a
+   * completed tool call to reconstruct it after an interruption. */
+  savePendingWorkUpdate(id: string, update?: PendingWorkUpdate): void {
+    this.db.run("UPDATE bot_tasks SET pending_work_update_json=? WHERE id=? AND work_id IS NOT NULL AND state IN ('running','waiting_user')",
+      [update ? JSON.stringify(update) : null, id])
+  }
+
+  pendingWorkUpdate(id: string, requireCheckpoint = false): PendingWorkUpdate | undefined {
+    const row = this.rows(`SELECT pending_work_update_json FROM bot_tasks WHERE id=? AND work_id IS NOT NULL
+      ${requireCheckpoint ? "AND continuation_checkpoint_id IS NOT NULL" : ""}`, [id])[0]
+    if (!row?.pending_work_update_json) return
+    const { boardOutcome, boardComment, updateNote }: PendingWorkUpdate = JSON.parse(String(row.pending_work_update_json))
+    return { boardOutcome, boardComment, updateNote }
+  }
+
+  /** Set only inside the primary model call. Clear before its response can dispatch tools. */
+  recordWorkModelBoundary(id: string, checkpoint: string | undefined, files: BotDeliveredFile[]): void {
+    if (checkpoint && checkpoint.length > 200) throw new BotError("INVALID_INPUT", "无效的任务检查点")
+    const receipt = files.length ? JSON.stringify({ kind: "bot-file-delivery", files }) : null
+    this.db.run(`UPDATE bot_tasks SET work_restart_checkpoint=?,continuation_files_json=?
+      WHERE id=? AND work_id IS NOT NULL AND state='running' AND injected_into IS NULL`, [checkpoint || null,receipt,id])
+  }
+
+  requeueRestartableWork(id?: string): boolean {
+    this.db.run(`UPDATE bot_tasks AS t SET state='queued',continuation_checkpoint_id=work_restart_checkpoint,
+      error=NULL,updated_at=? WHERE state='running' AND work_restart_checkpoint IS NOT NULL
+      ${id ? "AND id=?" : ""} AND injected_into IS NULL
+      AND json_extract(origin_json,'$.kind') IN ('work','user')
+      AND COALESCE(json_extract(origin_json,'$.dispatch'),'')<>'repair'
+      AND NOT EXISTS(SELECT 1 FROM bot_tasks steer WHERE steer.injected_into=t.id AND steer.state='running')
+      AND NOT EXISTS(SELECT 1 FROM bot_commands cmd WHERE cmd.source_task_id=t.id AND cmd.state='accepted')
+      AND EXISTS(SELECT 1 FROM bot_work_items w JOIN bots b ON b.id=w.bot_id
+        WHERE w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id AND b.archived=0 AND b.deleting=0
+        AND w.detached=0 AND w.deleting=0 AND w.dispatch_stopped=0 AND w.state='active'
+        AND w.board_status IN ('in_progress','in_review') AND w.board_epoch=t.claimed_board_epoch)
+      AND (mock_source_json IS NULL OR (json_extract(mock_source_json,'$.transport')='im'
+        AND EXISTS(SELECT 1 FROM bot_im_bindings b WHERE b.id=json_extract(t.mock_source_json,'$.bindingId')
+          AND b.revoked=0 AND b.grant_version=json_extract(t.mock_source_json,'$.grantVersion'))))`, id ? [this.now(),id] : [this.now()])
+    return this.db.getRowsModified() > 0
+  }
+
   taskCheckpoint(id: string): string | undefined {
     const task = this.getTask(id)
-    if (!canDeferBotTask(task) || !["queued", "running"].includes(task.state)) return
+    if ((!task.workId && !canDeferBotTask(task)) || !["queued", "running"].includes(task.state)) return
     const value = this.rows("SELECT continuation_checkpoint_id FROM bot_tasks WHERE id=?", [id])[0]
       ?.continuation_checkpoint_id
     return typeof value === "string" ? value : undefined
@@ -6440,6 +9970,11 @@ export class BotStore {
     this.transaction(() => {
 
       this.cancelQueuedWorkReactions()
+      this.db.run(`UPDATE bot_work_im_pushes AS p SET status='revoked',updated_at=? WHERE status='pending'
+        AND EXISTS(SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=p.work_id AND i.binding_id=p.binding_id
+          AND i.im_delivery='pending'
+          AND p.dedupe_key=(p.work_id||':'||p.channel_type||':'||p.binding_id||':blocked:'||p.board_epoch||':'||i.request_id))`,
+        [this.now()])
       // An unprepared held repair remains the original pending receipt after a restart.
       this.db.run(`UPDATE bot_tasks AS t SET state='queued',error=NULL,updated_at=?
         WHERE t.state='running' AND t.input_preparation_required=0 AND t.work_review_prepared=0
@@ -6455,7 +9990,8 @@ export class BotStore {
           AND json_extract(origin_json,'$.review.phase')='publish'`, [this.now()])
       // A restart invalidates the admitted IM ingress grant, including work not yet dispatched.
       // Explicit local-user continuations keep their independent authorization.
-      const interrupted = `(state IN (?, ?) OR (state='queued' AND (
+      this.requeueRestartableWork()
+      const interrupted = `(state IN (?, ?) OR (state='queued' AND (work_restart_checkpoint IS NULL OR continuation_checkpoint_id IS NOT work_restart_checkpoint) AND (
         continuation_checkpoint_id IS NOT NULL OR (
           json_extract(mock_source_json,'$.transport')='im'
           AND EXISTS(SELECT 1 FROM bot_im_ingress e
@@ -6477,9 +10013,11 @@ export class BotStore {
              SELECT 1 FROM bot_im_personal_links l WHERE l.bot_id=bot_tasks.bot_id)))`,
         [...ACTIVE_STATES]
       )
+      const boardInterrupted = this.rows(`SELECT DISTINCT work_id,claimed_board_epoch
+        FROM bot_tasks WHERE ${interrupted} AND work_id IS NOT NULL AND injected_into IS NULL`, [...ACTIVE_STATES])
       const reason = "应用已重启。请检查已有结果，再决定是否继续，避免重复执行外部操作。"
       this.db.run(
-        `UPDATE bot_tasks SET state='interrupted', error=?, updated_at=?
+        `UPDATE bot_tasks SET state='interrupted', error=?, updated_at=?, pending_work_update_json=NULL
          WHERE ${interrupted}`,
         [reason, this.now(), ...ACTIVE_STATES]
       )
@@ -6493,6 +10031,7 @@ export class BotStore {
       // never replaying the interrupted work.
       for (const row of awaitingOutcomes) {
         const task = this.getTask(String(row.id))
+        if (this.retainedGroupWorkQuestion(task)) continue
         if (task.origin.kind === "work_result" && task.origin.review) {
           if (task.origin.review.phase === "confirm") {
             this.db.run("UPDATE bot_tasks SET state='queued',error=NULL WHERE id=? AND state='interrupted'", [task.id])
@@ -6512,11 +10051,12 @@ export class BotStore {
         // this already settled. Persist the main-thread IM outcome in this same
         // transaction; the mirror still checks the original binding time/scope.
         const reviewExecution = this.workResultReviewActiveForExecution(task.id)
-        if (!reviewExecution) this.mirrorPersonalResult(task, reason)
+        if (!reviewExecution && !task.origin.collaborationExecution) this.mirrorPersonalResult(task, reason)
         this.cancelQueuedReplyTurns(task)
         if (task.workId) {
-          this.recordWorkResult(task)
-          if (!reviewExecution) this.noteWorkActivity(task.workId, reason, true)
+          if (this.isCollaborationExecution(task)) this.settle(task.id, "interrupted", reason)
+          else this.recordWorkResult(task)
+          if (!reviewExecution) this.noteWorkActivity(task.workId, reason, true, task.mockSource)
           continue
         }
         if (
@@ -6563,10 +10103,10 @@ export class BotStore {
         if (task.mockSource) this.external(task.mockSource).settle(task, "interrupted", interruption)
         if (task.workId) {
           this.recordWorkResult(task)
-          this.noteWorkActivity(task.workId, interruption, true)
+          this.noteWorkActivity(task.workId, interruption, true, task.mockSource)
         } else if (botTaskGroupId(task)) {
           this.noteActivity("group", botTaskGroupId(task)!, interruption, true, this.getBot(task.botId).name)
-        } else if (!task.mockSource) this.noteActivity("bot", task.botId, interruption, true)
+        } else if (!task.mockSource && !task.threadId.startsWith("bot-space-")) this.noteActivity("bot", task.botId, interruption, true)
         if (!this.notificationTerminal(task.id))
           this.recordNotificationTerminal(task.id, { outcome: "unknown", code: "recovery_interrupted" })
       }
@@ -6587,6 +10127,53 @@ export class BotStore {
         )
       this.mock.recover()
       this.im.recover()
+      // Older builds could strand a submitted sibling when a repair was interrupted.
+      // Limit recovery to intact, still-locked groups. Never replay the interrupted worker.
+      for (const row of this.rows(`SELECT id,bot_id,work_review_json FROM bot_work_items
+        WHERE json_extract(work_review_json,'$.combinedLeadId')=id
+          AND (json_extract(work_review_json,'$.phase')='interrupted' OR
+            (json_extract(work_review_json,'$.phase')='settled' AND json_extract(work_review_json,'$.deliveryOnly')=1
+              AND json_extract(work_review_json,'$.outcome.state') IN ('interrupted','outcome_unknown')))`)) {
+        const review = JSON.parse(String(row.work_review_json)) as StoredWorkResultReview
+        // A resumed review can submit a real final reply even if its original
+        // execution was interrupted. Its frozen receipt still owns the group.
+        const id = `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+        if (this.rows("SELECT 1 FROM bot_work_commands WHERE command_id=? AND fingerprint=?", ["publication:" + id, id])[0])
+          continue
+        const lead = this.reviewSettlementTarget(String(row.bot_id), String(row.id))
+        if (!lead) continue
+        this.releaseCombinedSubmissions(lead, review)
+        this.saveWorkResultReview(lead.id, review)
+      }
+      // Older versions settled sibling executions without linking their pending delivery.
+      // Only inspect outstanding turns. Published history is never reopened.
+      for (const row of this.rows(`SELECT DISTINCT request_id,origin_json FROM (
+          SELECT request_id,origin_json FROM bot_tasks WHERE state='queued'
+          UNION ALL SELECT task_id,origin_json FROM bot_reply_outbox WHERE blocked=0)
+          WHERE json_extract(origin_json,'$.kind')='work_result'
+            AND json_extract(origin_json,'$.review.phase') IN ('review','confirm','publish')`)) {
+        const origin = JSON.parse(String(row.origin_json)) as BotWorkResultOrigin
+        const review = this.workResultReview(origin.workId)
+        if (!review?.combined || review.combinedLeadId || review.requestTaskId !== origin.review?.requestTaskId ||
+            review.executionTaskId !== origin.executionTaskId || !["checking", "settled"].includes(review.phase)) continue
+        const id = `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+        // Draft and interruption notices share the execution but never own the final release.
+        if (origin.review.phase === "review") {
+          if (review.phase !== "checking" || row.request_id !== `work-result-review-${review.requestTaskId}-${review.attempts}`) continue
+        } else if (review.phase !== "settled" || (row.request_id !== id &&
+            !(origin.review.phase === "confirm" && row.request_id === "confirm:" + id))) continue
+        if (this.workCommandReceipt<boolean>("published:" + id, id) ||
+            this.workCommandReceipt<boolean>("confirmed:" + id, id) === false) continue
+        this.setCombinedPending(origin.workId, review, true)
+        if (review.phase !== "settled" || !review.combined.length) continue
+        const packet = this.workCommandReceipt<BotWorkResultPublication>("publication:" + id, id)
+        if (!packet || packet.sources || packet.workId !== origin.workId) continue
+        const lead = this.reviewSettlementTarget(packet.botId, packet.workId)
+        if (!lead) continue
+        const sources = this.combinedResultSources(lead, review)
+        if (sources?.length === review.combined.length + 1) this.saveCombinedSources(id, sources)
+        else this.cancelUnpublishedWorkResults(lead)
+      }
       // Older versions queued one fixed reminder per schedule before settling it.
       // Resume those receipts without adding a scan to the normal Host pump.
       const pendingReminders = this.rows(`SELECT t.id FROM bot_tasks t JOIN bots b ON b.id=t.bot_id
@@ -6595,12 +10182,52 @@ export class BotStore {
           AND json_extract(t.origin_json,'$.fixedReminder.kind')='fixed_reminder'
           AND b.archived=0 AND b.deleting=0`)
       for (const row of pendingReminders) this.settleScheduledFixedReminder(String(row.id))
+      for (const row of boardInterrupted) {
+        const work = this.getBoardWorkIfAttached(String(row.work_id))
+        if (!work || work.boardEpoch !== Number(row.claimed_board_epoch)) continue
+        if (this.getPendingWorkUserInput(work.id)) continue
+        const browserLost = work.boardStatus === "blocked" && work.blockedInfo?.kind === "browser"
+        if (work.boardStatus !== "in_progress" && !browserLost) continue
+        const last = this.rows(`SELECT state FROM bot_tasks WHERE work_id=? AND claimed_board_epoch=?
+          AND injected_into IS NULL AND state IN ('interrupted','outcome_unknown')
+          ORDER BY updated_at DESC,rowid DESC LIMIT 1`, [work.id, work.boardEpoch])[0]
+        if (last) this.transitionBoardStatusWithCas(work.id, work.boardEpoch, work.boardStatus, "blocked", {
+          blocked: { kind: browserLost ? "browser_session_lost" : last.state === "outcome_unknown" ? "outcome_unknown" : "interrupted",
+            reason: browserLost ? "应用已重启，原浏览器接管会话已结束" : reason, sinceAt: this.now() }
+        })
+      }
+      for (const row of this.rows("SELECT * FROM bot_work_user_inputs WHERE state='answered_pending_resume'")) {
+        const input = workUserInputFromRow(row)
+        if (!input.response) continue
+        const work = this.getBoardWorkIfAttached(input.workId)
+        if (!work || work.deletionPending || ["done", "cancelled"].includes(work.boardStatus)) {
+          this.revokeWorkUserInputs(input.workId, input.requestId)
+          continue
+        }
+        this.enqueueWorkUserInputResume(input, input.response)
+      }
+      this.db.run(`UPDATE bot_work_items AS w SET blocked_info_json=json_set(blocked_info_json,'$.actionHint',?),
+        version=version+1,updated_at=? WHERE w.board_status='blocked'
+        AND EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=w.id AND i.state='pending'
+          AND i.expected_board_epoch=w.board_epoch AND i.request_id=json_extract(w.blocked_info_json,'$.requestId'))
+        AND json_extract(blocked_info_json,'$.actionHint') IS NOT ? AND ${VISIBLE_BOARD_WORK}`,
+        ["应用已重启，请在桌面任务详情中继续回答", this.now(), "应用已重启，请在桌面任务详情中继续回答"])
+      if (this.db.getRowsModified()) this.changed()
+      this.db.run(`UPDATE bot_work_items AS w SET blocked_info_json=json_object(
+        'kind','interrupted','reason','应用已重启，原提问已失效，请重新发起或继续','sinceAt',?),
+        version=version+1,updated_at=?
+        WHERE w.board_status='blocked' AND json_extract(w.blocked_info_json,'$.kind')='user_input'
+        AND NOT EXISTS (SELECT 1 FROM bot_work_user_inputs i WHERE i.work_id=w.id AND i.state='pending'
+          AND i.expected_board_epoch=w.board_epoch AND i.request_id=json_extract(w.blocked_info_json,'$.requestId'))
+        AND ${VISIBLE_BOARD_WORK}`, [this.now(), this.now()])
+      if (this.db.getRowsModified()) this.changed()
     })
   }
 
   acceptWorkflow(sourceTaskId: string, run: WorkflowRunReference): void {
     this.transaction(() => {
       const source = this.getTask(sourceTaskId), bot = this.getBot(source.botId)
+      assertWorkCanReceiveCallback(source)
       if (!ACTIVE_STATES.includes(source.state as (typeof ACTIVE_STATES)[number]) ||
           source.threadId !== run.threadId || bot.archived || bot.deleting || this.taskRootCancelled(source))
         throw new BotError("CONFLICT", "任务已停止，workflow 未启动")
@@ -6615,6 +10242,11 @@ export class BotStore {
         [run.threadId, run.runId, run.startedAt, source.id, run.workspacePath])
       this.changed()
     })
+  }
+
+  workflowThreadIds(): string[] {
+    return this.rows("SELECT DISTINCT thread_id FROM bot_workflow_refs WHERE retired_at IS NULL")
+      .map(row => String(row.thread_id))
   }
 
   workflowReferences(threadId?: string): BotWorkflowReference[] {
@@ -6668,6 +10300,7 @@ export class BotStore {
   ): void {
     this.transaction(() => {
       const source = this.getTask(sourceTaskId)
+      if (command.notifyOnComplete !== false) assertWorkCanReceiveCallback(source)
       // Only inherited peer handoffs retain workflow-summary commands. Keep the
       // same ownership rule as Runtime before admitting their partial results.
       if (continueSource && source.origin.kind === "notification" &&
@@ -6750,6 +10383,22 @@ export class BotStore {
     return this.rows(`SELECT DISTINCT thread_id FROM bot_commands WHERE state='accepted'${includePending ? " OR (pending_notification IS NOT NULL AND suppressed=0)" : ""}`).map(
       (row) => String(row.thread_id)
     )
+  }
+
+  /** Detached jobs may outlive the active task and even the recent-history window. */
+  groupMemberThreads(groupId: string, botId: string, pending: BotTask[]): string[] {
+    const threads = new Set([botGroupMemberThread(groupId, botId)])
+    for (const task of pending) {
+      if (task.botId === botId && botTaskGroupId(task) === groupId) threads.add(task.threadId)
+    }
+    for (const row of this.rows(
+      `SELECT thread_id FROM bot_commands WHERE group_id=? AND bot_id=?
+         AND (state='accepted' OR (pending_notification IS NOT NULL AND suppressed=0))
+       UNION SELECT r.thread_id FROM bot_workflow_refs r JOIN bot_tasks t ON t.id=r.source_task_id
+         WHERE r.retired_at IS NULL AND json_extract(t.origin_json,'$.groupId')=? AND t.bot_id=? AND t.thread_id=r.thread_id`,
+      [groupId, botId, groupId, botId]
+    )) threads.add(String(row.thread_id))
+    return [...threads].filter(thread => isBotGroupMemberThread(thread, groupId, botId))
   }
 
   hasPendingCommandNotifications(): boolean {
@@ -6975,10 +10624,11 @@ export class BotStore {
         const source = row.source_task_id ? this.getTask(String(row.source_task_id)) : undefined
         if (row.group_id != null)
           this.noteActivity("group", String(row.group_id), "后台任务已停止", false)
-        else if (work) this.noteWorkActivity(work.id, "后台任务已停止", false)
+        else if (work) this.noteWorkActivity(work.id, "后台任务已停止", false, source?.mockSource)
         else if (source?.mockSource?.transport === "im" && !source.mockSource.personal)
           this.noteActivity("im", source.mockSource.bindingId, "后台任务已停止", false)
-        else this.noteActivity("bot", String(row.bot_id), "后台任务已停止", false)
+        else if (!source?.spaceId && !result.threadId.startsWith("bot-space-"))
+          this.noteActivity("bot", String(row.bot_id), "后台任务已停止", false)
       }
       if (row.suppressed || result.cancelled) return
       const output = result.output.slice(-16_000)
@@ -7027,6 +10677,13 @@ export class BotStore {
     const work = this.workForThread(bot.id, String(row.thread_id))
     if (work?.state === "completed") return suppress()
     const source = row.source_task_id ? this.getTask(String(row.source_task_id)) : undefined
+    const independentRoom = groupId && row.thread_id !== botGroupMemberThread(groupId, bot.id)
+    if (independentRoom && (!source || source.botId !== bot.id || botTaskGroupId(source) !== groupId ||
+        source.threadId !== row.thread_id || source.threadId !== botGroupTaskThread(source))) return suppress()
+    const projectThread = source?.spaceId && !source.workId ? source.threadId : undefined
+    if (!work && String(row.thread_id).startsWith("bot-space-") && !projectThread) return suppress()
+    if (source && projectThread && (row.thread_id !== projectThread ||
+        !this.currentProjectMainSource(source.id, bot.id, projectThread))) return suppress()
     if (source?.mockSource) {
       const channel = this.external(source.mockSource)
       const owner = channel.continuationOwner(source)
@@ -7058,7 +10715,11 @@ export class BotStore {
       {
         kind: "notification",
         notificationKind: "command",
-        ...(source && (source.mockSource?.transport === "im" || commandReviewSource) ? { sourceTaskId: source.id } : {}),
+        // Project work and delegated continuations can carry narrower connector
+        // grants than the owning Bot, even without an IM delivery route.
+        ...(source && (source.mockSource?.transport === "im" || commandReviewSource || source.spaceId || independentRoom ||
+          source.origin.kind === "bot" || ("sourceTaskId" in source.origin && source.origin.sourceTaskId))
+          ? { sourceTaskId: source.id } : {}),
         ...(commandReviewSource ? { commandReviewSource: { ...commandReviewSource,
           ...(typeof row.work_review_scope_id === "string" ? { scopeId: row.work_review_scope_id } : {}) } } : {}),
         key: String(row.id),
@@ -7068,7 +10729,8 @@ export class BotStore {
         ...(source && botTaskWorkFamily(source) ? { rootWorkId: botTaskWorkFamily(source) } : {}),
         ...(groupId ? { groupId } : {})
       },
-      source?.mockSource
+      source?.mockSource,
+      projectThread
     )
     this.db.run("UPDATE bot_commands SET pending_notification=NULL WHERE id=?", [row.id])
   }
@@ -7076,6 +10738,8 @@ export class BotStore {
   /** Same original human group instruction, never merely similar peer text. */
   sameGroupAssignment(source: BotTask, target: BotTask): boolean {
     if (source.mockSource || target.mockSource) return false
+    if ([source, target].some(task =>
+      task.origin.collaborationExecution?.corrections?.some(item => item.kind === "group"))) return false
     const root = (task: BotTask): BotTask | undefined => {
       if (task.origin.kind === "group" || task.origin.kind === "discussion") return task
       if (task.origin.kind !== "bot") return undefined
@@ -7106,6 +10770,36 @@ export class BotStore {
          AND message.group_id=? AND message.author_bot_id IS NULL AND message.ordinal>original.ordinal LIMIT 1`,
       [a.origin.messageId, ...owners, a.origin.groupId]
     ).length
+  }
+
+  /** A later direct user turn can correct only its own live, first-hop App handoff. */
+  private privateFeedbackAllowed(sender: BotTask, target: BotTask): boolean {
+    const origin = target.origin
+    if (origin.kind !== "bot" || !origin.expectsReply || origin.fromBotId !== sender.botId ||
+        origin.upstreamTaskId || origin.requestedRoutine || origin.rootWorkId || origin.groupId ||
+        origin.appGroupBindingId || target.mockSource || target.spaceId || target.threadContext?.groupScopeId ||
+        sender.origin.kind !== "user" || sender.mockSource || sender.spaceId || sender.workId ||
+        sender.origin.appGroupBindingId || sender.threadContext?.groupScopeId || sender.origin.workReference) return false
+    const root = this.privateCollaborationRequest(origin.rootTaskId === sender.id ? sender : this.getTask(origin.rootTaskId))
+    const caller = this.getBot(sender.botId), recipient = this.getBot(target.botId)
+    if (caller.archived || caller.deleting || recipient.archived || recipient.deleting ||
+        caller.threadId !== sender.threadId || caller.threadContext?.groupScopeId ||
+        recipient.threadId !== (origin.collaborationExecution?.parentThreadId ?? target.threadId) ||
+        recipient.threadContext?.groupScopeId) return false
+    if (target.workId) {
+      const work = this.getWork(target.botId, target.workId)
+      if (!origin.collaborationExecution || work.userControl || work.dispatchStopped || work.source ||
+          work.state !== "active" || work.threadId !== target.threadId || work.parentThreadId !== recipient.threadId)
+        return false
+    }
+    return !!root && root.threadId === sender.threadId && root.botId === sender.botId
+  }
+
+  canPresentCollaborationInput(botId: string, task: BotTask): boolean {
+    if (task.origin.kind !== "bot" || !task.origin.collaborationExecution || !task.workId ||
+        task.origin.fromBotId !== botId || this.taskRootCancelled(task)) return false
+    const root = this.privateCollaborationRequest(this.getTask(task.origin.rootTaskId))
+    return !!root && this.privateFeedbackAllowed(root, task)
   }
 
   /** Reuse the durable task inbox for a directed public review; no new work. */
@@ -7140,7 +10834,8 @@ export class BotStore {
     key: string,
     outputFiles: string[] = [],
     feedbackForTaskId?: string,
-    feedbackMessageId?: string
+    feedbackMessageId?: string,
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
   ): BotTask {
     const outputs = parseBotOutputFiles(outputFiles)
     return this.transaction(() => {
@@ -7150,8 +10845,12 @@ export class BotStore {
           throw new BotError("CONFLICT", "模拟渠道不能调用本机协作")
         this.im.execution(source)
       }
+      const peer = source.origin.kind === "bot" || (source.origin.kind === "notification" && source.origin.rootTaskId)
+      if (peer ? !this.groupPeerCanRun(source) : source.origin.appGroupBindingId && !this.currentAppPeerGroup(source, source))
+        throw new BotError("CONFLICT", "原群连接已变化，请从当前群重新交办。")
       if (!ACTIVE_STATES.includes(source.state as (typeof ACTIVE_STATES)[number]))
         throw new BotError("CONFLICT", "当前任务已结束，不能继续交办")
+      assertWorkCanReceiveCallback(source)
       if (source.origin.kind === "discussion" && !feedbackForTaskId)
         throw new BotError("CONFLICT", "后续讨论请直接在本群回复，由群轮次交给其他成员")
       if (targetBotId === source.botId) throw new BotError("INVALID_INPUT", "不能向自己交办任务")
@@ -7165,29 +10864,61 @@ export class BotStore {
         )
           throw new BotError("CONFLICT", "群内交办仅限当前群成员")
       }
+      let requestedRoutine: BotScheduleInput | undefined
+      if (routineRequest) {
+        // Only the actual incoming message is evidence. In a group, source.message
+        // also contains prior Bot messages and quoted conversation history.
+        let userText: string | undefined
+        if (source.origin.kind === "group") {
+          const row = this.rows("SELECT text FROM bot_group_messages WHERE id=? AND group_id=? AND author_bot_id IS NULL",
+            [source.origin.messageId, groupId])[0]
+          if (row) userText = String(row.text)
+        } else if ((source.origin.kind === "user" && !source.origin.traceSourceTaskId) ||
+            (source.origin.kind === "mock" && source.mockSource?.transport === "im")) {
+          userText = this.replyInputBody(source.message, source.origin)
+        }
+        if (!this.hasDirectUserRequest(source.id) || source.workId || source.spaceId || feedbackForTaskId || outputs.length ||
+            (source.threadContext?.groupScopeId && !source.mockSource) ||
+            !routineRequest.userQuote.trim() || !userText?.includes(routineRequest.userQuote.trim()))
+          throw new BotError("CONFLICT", "请从用户直接提出定时安排的消息交办，并引用本次请求原文")
+        const target = this.getBot(targetBotId)
+        const named = routineRequest.userQuote.toLowerCase()
+        if (![target.name, target.id].some(value => named.includes(value.toLowerCase())))
+          throw new BotError("CONFLICT", "请引用用户指定执行 Bot 的原始安排")
+        requestedRoutine = parseSchedule(routineRequest.schedule)
+      }
       const depthSource = this.workflowHandoffSource(source)
       if (!depthSource) throw new BotError("CONFLICT", "Workflow 协作来源已失效")
       const depth = feedbackForTaskId ? 1 : depthSource.origin.kind === "bot" ? depthSource.origin.depth + 1 : 1
       if (depth > 4) throw new BotError("CONFLICT", "协作层数已达上限，请汇总进展交由用户决定")
-      const requestId = `delegate-${source.id}-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`
+      // A retried tool call may choose a fresh requestKey. One original instruction
+      // to one recipient still authorizes just one routine, even across a restart.
+      const identity = routineRequest ? targetBotId : key
+      const requestId = `${routineRequest ? "delegate-routine" : "delegate"}-${source.id}-${createHash("sha256").update(identity).digest("hex").slice(0, 24)}`
       let rootTaskId = (source.origin.kind === "bot" || source.origin.kind === "notification")
         ? source.origin.rootTaskId ?? source.id : source.id
       const prior = this.rows("SELECT id FROM bot_tasks WHERE request_id=?", [requestId])[0]
-      if (feedbackForTaskId) {
-        const target = this.getTask(feedbackForTaskId)
+      const feedbackTarget = feedbackForTaskId ? this.getTask(feedbackForTaskId) : undefined
+      if (feedbackTarget) {
+        const target = feedbackTarget
         const targetRoot = target.origin.kind === "bot" ? target.origin.rootTaskId : target.id
-        if (!groupId || source.mockSource || target.mockSource || outputs.length ||
-          target.botId !== targetBotId || !this.sameGroupAssignment(source, target) ||
+        const allowed = groupId ? this.sameGroupAssignment(source, target)
+          : !feedbackMessageId && this.privateFeedbackAllowed(source, target)
+        if (!allowed || source.mockSource || target.mockSource || outputs.length ||
+          target.botId !== targetBotId ||
           botTaskGroupId(target) !== groupId || this.taskRootCancelled(source) ||
           this.taskRootCancelled(target) ||
           !(target.origin.kind === "group" || (target.origin.kind === "bot" && target.origin.expectsReply)) ||
           (!prior && !["queued", "running", "waiting_user"].includes(target.state)))
-          throw new BotError("CONFLICT", "反馈仅能补充当前群同一任务链的未结束任务；不能新增任务或文件要求")
+          throw new BotError("CONFLICT", groupId ? "反馈仅能补充当前群同一任务链的未结束任务；不能新增任务或文件要求"
+            : "只能补充当前私聊已交给该 Bot 且尚未结束的协作，不能新增文件要求。")
         rootTaskId = targetRoot
       }
       if (prior) {
         const previous = this.getTask(String(prior.id))
         const origin = previous.origin
+        if (origin.kind === "bot" && JSON.stringify(origin.requestedRoutine) !== JSON.stringify(requestedRoutine))
+          throw new BotError("CONFLICT", "同一交办的例行安排已改变")
         if ((feedbackForTaskId || (origin.kind === "bot" && origin.feedbackForTaskId)) &&
           (origin.kind !== "bot" || origin.feedbackForTaskId !== feedbackForTaskId ||
           previous.botId !== targetBotId || previous.message !== message))
@@ -7197,6 +10928,12 @@ export class BotStore {
           JSON.stringify(origin.outputFiles ?? []) !== JSON.stringify(outputs)
         )
           throw new BotError("CONFLICT", "同一交办标识的输出文件要求已改变，请使用新的请求标识")
+        if (origin.collaborationExecution) {
+          if (previous.botId !== targetBotId || previous.message !== message || origin.fromBotId !== source.botId ||
+              origin.groupId !== groupId || origin.rootTaskId !== rootTaskId)
+            throw new BotError("CONFLICT", "同一交办标识的内容或目标已改变")
+          return previous
+        }
       }
       const count = Number(
         this.rows(
@@ -7209,14 +10946,16 @@ export class BotStore {
       const workReviewScopeId = !feedbackForTaskId && !groupId && !source.mockSource
         ? this.peerWorkReviewScope(source) : undefined
       const delegated = this.enqueue(
-        { botId: targetBotId, message, requestId },
+        { botId: targetBotId, message, requestId, ...(feedbackTarget?.workId ? { workId: feedbackTarget.workId } : {}) },
         {
           kind: "bot",
           fromBotId: source.botId,
           fromBotName: this.getBot(source.botId).name,
+          ...(requestedRoutine ? { requestedRoutine } : {}),
           rootTaskId,
-          ...(source.mockSource?.transport === "im" ? { sourceTaskId: source.id } : {}),
+          ...(source.mockSource?.transport === "im" || source.origin.appGroupBindingId ? { sourceTaskId: source.id } : {}),
           ...(source.workId ? { returnWorkId: source.workId } : {}),
+          ...(source.spaceId && !source.workId && !source.mockSource ? { returnProjectThreadId: source.threadId } : {}),
           ...(botTaskWorkFamily(source) ? { rootWorkId: botTaskWorkFamily(source) } : {}),
           ...(workReviewScopeId ? { workReviewScopeId } : {}),
           ...(source.origin.kind === "bot" || (source.origin.kind === "notification" && source.origin.rootTaskId)
@@ -7231,6 +10970,10 @@ export class BotStore {
         },
         source.mockSource
       )
+      if (!prior && feedbackTarget?.origin.collaborationExecution && feedbackTarget.threadId === botGroupTaskThread(feedbackTarget)) {
+        this.db.run("UPDATE bot_tasks SET thread_id=? WHERE id=?", [feedbackTarget.threadId, delegated.id])
+        return this.getTask(delegated.id)
+      }
       // Private coordination stays in its task/transcript. Only explicit room
       // messages are public; do not mirror tool arguments into the conversation.
       return delegated
@@ -7278,6 +11021,19 @@ export class BotStore {
     )
       source = this.upstreamReplySource(source.origin, task.botId, task.workId)
     return source?.origin.kind === "bot" && source.origin.expectsReply ? source : null
+  }
+
+  /** This is ownership, not a live grant. Even after Stop revokes the upstream
+   * route, an integration turn must never become a new report to the worker's Bot. */
+  private isCollaborationExecution(task: BotTask): boolean {
+    const origin = task.origin
+    if (origin.collaborationExecution) return true
+    if (!task.workId || origin.kind !== "bot" || origin.expectsReply ||
+        !origin.upstreamTaskId || origin.feedbackForTaskId) return false
+    return this.rows(`SELECT 1 FROM bot_tasks WHERE work_id=? AND bot_id=? AND thread_id=?
+      AND json_extract(origin_json,'$.rootTaskId')=?
+      AND json_extract(origin_json,'$.collaborationExecution') IS NOT NULL LIMIT 1`,
+      [task.workId, task.botId, task.threadId, origin.rootTaskId]).length > 0
   }
 
   /** The original handoff owns output requirements and delivered versions across result turns. */
@@ -7353,6 +11109,17 @@ export class BotStore {
     })
   }
 
+  canShareProjectSteeringGrant(source: BotTask, incoming: BotTask): boolean {
+    if (source.workId || (!source.spaceId && !incoming.spaceId)) return true
+    // Reassigning a project to the same Bot reuses its main thread. A new
+    // request must never borrow a running turn from a previous assignment.
+    return source.spaceId === incoming.spaceId && this.rows(
+      `SELECT 1 FROM bot_tasks a JOIN bot_tasks b ON b.id=?
+       WHERE a.id=? AND a.project_knowledge_revoked=b.project_knowledge_revoked`,
+      [incoming.id, source.id]
+    ).length > 0
+  }
+
   injectIntoRun(id: string, parentId: string): boolean {
     return this.transaction(() => {
       const source = this.getTask(parentId),
@@ -7363,9 +11130,11 @@ export class BotStore {
         const senderTask = sender ? this.getTask(String(sender.id)) : undefined
         const groupId = child.origin.groupId
         const group = groupId && this.groups().find(item => item.id === groupId)
-        if (!senderTask || ["cancelled", "superseded", "interrupted"].includes(senderTask.state) || this.taskRootCancelled(senderTask) ||
-          !this.sameGroupAssignment(senderTask, source) || !group || group.deleting ||
-          !group.memberIds.includes(child.origin.fromBotId) || !group.memberIds.includes(source.botId)) {
+        if (!senderTask || senderTask.botId !== child.origin.fromBotId ||
+          ["cancelled", "superseded", "interrupted"].includes(senderTask.state) || this.taskRootCancelled(senderTask) ||
+          (groupId ? !this.sameGroupAssignment(senderTask, source) || !group || group.deleting ||
+            !group.memberIds.includes(child.origin.fromBotId) || !group.memberIds.includes(source.botId)
+            : !this.privateFeedbackAllowed(senderTask, source))) {
           this.transition(id, "cancelled", "反馈来源已失效，未送达")
           return false
         }
@@ -7378,12 +11147,23 @@ export class BotStore {
         child.state !== "queued"
       )
         throw new BotError("CONFLICT", "补充消息不属于当前执行轮次")
+      if (!this.canShareProjectSteeringGrant(source, child)) return false
       this.db.run(
         "UPDATE bot_tasks SET state='running', injected_into=?, updated_at=? WHERE id=?",
         [parentId, this.now(), id]
       )
+      if (isImGroupReplyInput(child)) {
+        this.im.resetReplyMentions(source)
+        const review = source.workId && this.workResultReview(source.workId)
+        if (source.workId && review && this.currentWorkReviewScope(source, review))
+          this.saveWorkResultReview(source.workId, {
+            ...review, replyInput: { taskId: child.id, executionId: source.id }
+          })
+      }
       const prepared = this.preparedReviewInput(child.id, true)
       if (prepared !== undefined) this.supersedeUnpublishedWorkResults(this.getTask(child.id), prepared)
+      if (source.workId && (child.origin.kind === "user" || child.origin.kind === "work"))
+        this.savePendingWorkUpdate(source.id)
       if (source.workId && !child.mockSource && (child.origin.kind === "user" || child.origin.kind === "work") &&
           this.preparedReviewInput(child.id)?.trim())
         this.refreshWorkReviewForSupplement(source, source.workId, child.id)
@@ -7401,7 +11181,8 @@ export class BotStore {
     files?: BotDeliveredFile[],
     explicitGroupMessages = false,
     runTerminal?: AgentRunTerminal,
-    dispatchAcknowledged = false
+    dispatchAcknowledged = false,
+    board?: { quietCheck: boolean; settle: (source: BotTask) => void }
   ): void {
     this.transaction(() => {
       const source = this.getTask(id)
@@ -7420,8 +11201,9 @@ export class BotStore {
         else this.settle(childId, state, error)
       }
       // Preserve the actual final result as the sidebar preview, not a child's generic status.
-      this.settle(id, state, error, result, files, explicitGroupMessages, runTerminal, dispatchAcknowledged)
+      this.settle(id, state, error, result, files, explicitGroupMessages, runTerminal, dispatchAcknowledged, board?.quietCheck)
       if (runTerminal && source.origin.kind === "notification") this.recordNotificationTerminal(id, runTerminal)
+      board?.settle(source)
     })
   }
 
@@ -7433,7 +11215,8 @@ export class BotStore {
     files?: BotDeliveredFile[],
     explicitGroupMessages = false,
     terminal?: AgentRunTerminal,
-    dispatchAcknowledged = false
+    dispatchAcknowledged = false,
+    quietBoardCheck = false
   ): void {
     this.transaction(() => {
       const priorTask = this.getTask(id)
@@ -7470,8 +11253,24 @@ export class BotStore {
       }
       const body = result ? splitBotInlineReasoning(result).body : undefined
       const silentFinal = isBotRoutineSilent(body)
+      // Legacy terminals share the same release boundary as a reviewed result. Retaining a
+      // worker's file, including a skill's intermediate output, never grants permission to send it.
+      const origin = priorTask.origin
+      const delivery = origin.kind === "work" && origin.dispatch !== "repair" ? origin.delivery
+        : origin.kind === "schedule" && origin.explicitSkill ? origin.delivery : undefined
+      const localWorkDelivery = priorTask.workId && origin.groupReplySource && origin.kind === "user"
+        ? this.workResultReview(priorTask.workId)?.delivery : undefined
+      const held = Boolean(priorTask.workId && (delivery?.confirmBeforeSending || delivery?.review ||
+        localWorkDelivery?.confirmBeforeSending || localWorkDelivery?.review ||
+        (origin.kind === "work" && origin.dispatch === "repair") ||
+        (origin.kind === "user" && origin.controlMode === "takeover" && origin.appGroupBindingId)))
+      const publicFiles = !priorTask.workId ? files
+        : !held && state === "completed" && !inputRejected && !priorTask.injectedInto &&
+          files?.length && delivery?.requiredFiles?.length &&
+          !this.rows("SELECT 1 FROM bot_tasks WHERE injected_into=? LIMIT 1", [id]).length
+          ? requestedWorkFiles(files, delivery.requiredFiles, file => file) : undefined
       const visibleResult =
-        files?.length && silentFinal ? files.map((file) => file.name).join("、") : body
+        publicFiles?.length && silentFinal ? publicFiles.map(file => file.name).join("、") : body
       const task = this.transition(id, state, error)
       if (!alreadySettled) this.recordWorkResultCallbackSource(task)
       if (STOPPED_REPLY_SOURCES.includes(state)) this.cancelQueuedReplyTurns(task)
@@ -7480,12 +11279,14 @@ export class BotStore {
         if (!alreadySettled) this.settlePrivateWorkResult(task)
         return
       }
-      const reviewExecution = !alreadySettled &&
+      if (!alreadySettled && quietBoardCheck && task.workId && this.workResultReviewActiveForExecution(task.id))
+        this.retireWorkResultReview(task.workId)
+      const reviewExecution = !alreadySettled && !quietBoardCheck &&
         this.settleWorkReviewExecution(task, visibleResult, inputRejected, silentFinal)
       if (!alreadySettled && !reviewExecution && task.workId &&
           task.origin.kind === "notification" && task.origin.notificationKind === "command")
         this.recordCommandWorkObservation(task)
-      const silentCompletion =
+      const silentCompletion = quietBoardCheck ||
         (task.origin.kind === "schedule" ||
           (task.origin.kind === "notification" &&
             (task.origin.notificationKind === "reaction" ||
@@ -7516,13 +11317,20 @@ export class BotStore {
           isRetryableApiError(cause) ? "可以稍后重试，详情请在 App 查看。" : undefined
         )
       }
-      if (task.mockSource && !reviewExecution && !alreadySettled && !silentCompletion) {
-        const held = task.origin.kind === "work" && Boolean(task.origin.delivery)
+      const emptyAppReply = !task.workId && !task.mockSource && task.origin.kind === "user" &&
+        task.origin.groupReplySource && !visibleResult?.trim()
+      const quietDelivery = silentCompletion || (state === "completed" && (silentFinal || emptyAppReply) && !publicFiles?.length)
+      const replySource = task.mockSource ?? task.origin.groupReplySource
+      if (replySource && !reviewExecution && !alreadySettled && !quietDelivery) {
         if (!held || ["failed", "interrupted", "outcome_unknown"].includes(state)) {
           const reply = held ? `任务${botTaskStateLabel(state)}，请在原任务查看详情。` : imReplyText
-          this.external(task.mockSource).settle(task, state, reply, held ? undefined : files, dispatchAcknowledged)
+          this.external(replySource).settle(task, state, reply, held ? undefined : publicFiles, dispatchAcknowledged)
         }
       }
+      if (!alreadySettled && !reviewExecution && !held && !quietDelivery && state === "completed" &&
+          !silentFinal && !inputRejected && !dispatchAcknowledged && body?.trim() && (!replySource || replySource.personal) &&
+          mentionScope(task))
+        this.im.publishAddressedReply(task, body)
       const silentDiscussion =
         task.origin.kind === "discussion" &&
         (state === "cancelled" || (state === "completed" && isBotGroupPass(visibleResult)))
@@ -7585,7 +11393,15 @@ export class BotStore {
           (state === "completed" || state === "failed") &&
           this.workResultReviewActiveForExecution(task.injectedInto)
         if (!parentOwnsAttention)
-          this.noteWorkActivity(task.workId, visibleResult || error || botTaskStateLabel(state), true)
+          this.noteWorkActivity(
+            task.workId,
+            visibleResult || error || botTaskStateLabel(state),
+            true,
+            task.mockSource
+          )
+      } else if (task.spaceId && task.threadId.startsWith("bot-space-")) {
+        if (!alreadySettled && !silentCompletion)
+          this.noteActivity("project", task.threadId, visibleResult || error || botTaskStateLabel(state), true)
       } else if (task.mockSource?.transport === "im" && !task.mockSource.personal) {
         if (!alreadySettled && !silentCompletion)
           this.noteActivity(
@@ -7594,7 +11410,10 @@ export class BotStore {
             visibleResult || error || botTaskStateLabel(state),
             true
           )
-      } else if (!groupId && !alreadySettled && !silentCompletion)
+      } else if (task.origin.appGroupBindingId && task.threadId !== this.getBot(task.botId).threadId) {
+        if (!alreadySettled && !silentCompletion)
+          this.noteActivity("im", task.origin.appGroupBindingId, visibleResult || error || botTaskStateLabel(state), true)
+      } else if (!groupId && !alreadySettled && !silentCompletion && !task.threadId.startsWith("bot-space-"))
         this.noteActivity(
           "bot",
           task.botId,
@@ -7606,10 +11425,10 @@ export class BotStore {
         this.recordWorkResult(task, visibleResult, files, !inputRejected && !(priorTask.state === "queued" && state === "failed"))
       if (
         !alreadySettled &&
-        !silentCompletion && !reviewExecution &&
+        !quietDelivery && !reviewExecution && !task.origin.collaborationExecution &&
         ["completed", "failed", "cancelled", "interrupted", "outcome_unknown"].includes(state)
       )
-        this.mirrorPersonalResult(task, imReplyText, files)
+        this.mirrorPersonalResult(task, imReplyText, publicFiles)
       let replyOrigin = task.origin.kind === "bot" ? task.origin : this.workflowHandoffSource(task, state === "interrupted" || state === "cancelled")?.origin
       if (replyOrigin?.kind !== "bot") return
       // A delivered physical turn owns its receipt ID permanently. Later branch
@@ -7698,6 +11517,8 @@ export class BotStore {
           message,
           JSON.stringify({
             ...replyOrigin,
+            collaborationExecution: undefined,
+            requestedRoutine: undefined,
             outputFiles: undefined,
             replyFiles: verifiedFiles,
             replyOutputBindings,
@@ -7726,6 +11547,9 @@ export class BotStore {
   }
 
   private mirrorPersonalResult(task: BotTask, text: string, files?: BotDeliveredFile[]): void {
+    if ((task.threadId.startsWith("bot-space-") || task.spaceId) && (task.origin.kind !== "user" || task.workId)) return
+    if (task.workId && this.rows("SELECT 1 FROM bot_work_items WHERE id=? AND task_origin_kind='manual'", [task.workId]).length)
+      return
     // Internal work belongs to its caller even after recovery bulk-fences the
     // original task. Reuse the recorded workflow source without reviving it.
     const origin = task.origin.kind === "bot" ? task.origin : this.workflowHandoffSource(task, true, true)?.origin
@@ -7755,6 +11579,21 @@ export class BotStore {
       source = parent
     }
     return source
+  }
+
+  /** The caller owns a room return. A stale receipt cannot fall back to its Bot's
+   * current thread or block the admission of other results in the outbox. */
+  private roomReplyThread(
+    origin: Extract<BotTaskOrigin, { kind: "bot" }>, botId: string, caller: BotTask
+  ): string | undefined {
+    const rootId = "rootTaskId" in caller.origin ? caller.origin.rootTaskId ?? caller.id : caller.id
+    if (!origin.groupId || origin.expectsReply || origin.feedbackForTaskId || origin.returnWorkId ||
+        origin.rootWorkId || origin.returnProjectThreadId || origin.appGroupBindingId || origin.groupReplySource ||
+        caller.id !== (origin.upstreamTaskId ?? origin.rootTaskId) || caller.botId !== botId ||
+        botTaskGroupId(caller) !== origin.groupId || rootId !== origin.rootTaskId ||
+        caller.mockSource || caller.workId || caller.spaceId || caller.threadContext?.groupScopeId ||
+        caller.threadId !== botGroupTaskThread(caller)) return
+    return caller.threadId
   }
 
   private upstreamReplySource(
@@ -7795,6 +11634,33 @@ export class BotStore {
     this.changed()
   }
 
+  private saveCombinedSources(id: string, sources: BotWorkResultSource[]): void {
+    this.db.run(`UPDATE bot_work_commands SET receipt=json_set(receipt,'$.sources',json(?))
+      WHERE command_id IN (?,?) AND fingerprint=?`,
+      [JSON.stringify(sources), "publication:" + id, "prepared-publication:" + id, id])
+  }
+
+  /** Only the exact executions in this synthesis can be locked or released together. */
+  private setCombinedPending(leadId: string, review: StoredWorkResultReview, pending: boolean,
+    notice?: string, source?: BotTask["mockSource"]): void {
+    // An empty array is a frozen single-result batch. It still owns a pending
+    // publication until release, rejection, cancellation or delivery failure.
+    if (!review.combined) return
+    for (const ref of [{ workId: leadId, requestTaskId: review.requestTaskId, executionTaskId: review.executionTaskId },
+      ...review.combined]) {
+      const current = this.workResultReview(ref.workId)
+      if (!current || current.requestTaskId !== ref.requestTaskId || current.executionTaskId !== ref.executionTaskId ||
+          (current.combinedLeadId && current.combinedLeadId !== leadId)) continue
+      if (!pending && !current.combinedLeadId) continue
+      if (pending && ref.workId !== leadId && !["waiting", "settled"].includes(current.phase)) continue
+      this.saveWorkResultReview(ref.workId, {
+        ...current, phase: pending && ref.workId !== leadId ? "settled" : current.phase,
+        combinedLeadId: pending ? leadId : undefined
+      })
+      if (notice) this.noteWorkActivity(ref.workId, notice, true, source)
+    }
+  }
+
   private reviewSettlementTarget(botId: string, workId: string): BotWorkItem | undefined {
     const row = this.rows(`SELECT 1 FROM bot_work_items w JOIN bots b ON b.id=w.bot_id
       WHERE w.id=? AND w.bot_id=? AND w.detached=0 AND b.archived=0 AND b.deleting=0`, [workId, botId])[0]
@@ -7804,7 +11670,9 @@ export class BotStore {
         this.workDeletionRecord(botId, workId) ||
         (work.conversation && work.conversation.state !== "bound")) return undefined
     if (work.source) {
-      try { this.im.validateSource(work.source, botId) } catch { return undefined }
+      // Result review belongs to this retained work. Every external operation still checks the live grant.
+      try { this.im.validateSource(work.source, botId, work.source.transport !== "im" || !!work.source.personal || !!work.spaceId) }
+      catch { return undefined }
     }
     return work
   }
@@ -7824,16 +11692,30 @@ export class BotStore {
     return row ? resultContext ? this.replyInputBody(String(row.body), JSON.parse(String(row.origin_json)), true) : String(row.body) : undefined
   }
 
+  /** A revision can outlive its cancelled confirmation. Carry only the unresolved
+   * restrictions, never the old bundle, file selection or grant to publish. */
+  private pendingDeliveryRequirements(review: StoredWorkResultReview) {
+    const delivery = review.delivery
+    if (!delivery?.confirmBeforeSending && !delivery?.requireUserReview) return
+    const id = review.combinedPublicationId ?? `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+    // An interruption/blocker notice isn't approval. Approval of a superseded
+    // draft alone cannot release another version either.
+    if (this.workCommandReceipt<boolean>("published:" + id, id) &&
+        (!delivery.confirmBeforeSending || this.workCommandReceipt<boolean>("confirmed:" + id, id))) return
+    return { confirmBeforeSending: delivery.confirmBeforeSending, requireUserReview: delivery.requireUserReview }
+  }
+
   /** Host opt-in after actual prompt preparation and native thread identity validation. */
   armWorkResultReview(taskId: string, incarnation: string, explicitDesktopExecution = false, unified = false): boolean {
     return this.transaction(() => {
       const task = this.getTask(taskId)
       const personalIm = task.mockSource?.transport === "im" && task.mockSource.personal === true
       const authenticated = unified && task.mockSource?.transport === "im"
-      if (!task.workId || (task.mockSource && !personalIm && !authenticated) || task.state !== "running" || !incarnation ||
+      if (!task.workId || task.boundBoardStatus === "done" || (task.mockSource && !personalIm && !authenticated) || task.state !== "running" || !incarnation ||
           !this.preparedReviewInput(taskId, authenticated || personalIm)?.trim()) return false
       const work = this.reviewSettlementTarget(task.botId, task.workId)
-      if (!work || work.threadId !== task.threadId || !matchesBotWorkAudience(work, task.mockSource)) return false
+      if (!work || work.taskOriginKind === "manual" || work.boardStatus === "in_review" || work.threadId !== task.threadId ||
+          !this.matchesTaskWorkAudience(work, task)) return false
       if (authenticated) this.im.execution(task)
       const prior = this.workResultReview(work.id)
       // While the user owns the composer, their own reply cannot replace
@@ -7859,7 +11741,9 @@ export class BotStore {
       // after the pause retains its normal ability to start a fresh review.
       const continuing = newerInput && prior && ["executing", "waiting", "checking"].includes(prior.phase) &&
         (!prior.deliveryOnly || task.origin.kind === "user") ? prior : undefined
-      if (newerInput && task.origin.kind === "user" && prior?.phase === "interrupted") {
+      const retained = unified && newerInput && prior && !continuing && !isWorkQuestion(task)
+        ? this.pendingDeliveryRequirements(prior) : undefined
+      if (newerInput && task.origin.kind === "user" && prior?.phase === "interrupted" && !retained) {
         // The newer input invalidates the old evidence without resuming its review.
         this.retireWorkResultReview(work.id)
         return false
@@ -7882,18 +11766,16 @@ export class BotStore {
           AND request_id IN (SELECT value FROM json_each(?))
           ORDER BY rowid`, [task.botId, work.parentThreadId, Number(unified), task.origin.sourceTaskId,
           task.origin.sourceTaskId, JSON.stringify(task.origin.sourceMessageIds ?? [])]).map(row => String(row.id))
-        if (!sources.length || sources.some(id => !matchesBotWorkAudience(work, this.getTask(id).mockSource))) return false
+        if (!sources.length || sources.some(id => !this.matchesTaskWorkAudience(work, this.getTask(id)))) return false
         authorityTaskId = sources[sources.length - 1]
         if (sources.length > 1) sourceTaskIds = sources.length > 8 ? [sources[0], ...sources.slice(-7)] : sources
       } else if (task.origin.kind === "schedule") {
         if (!unified || !task.origin.explicitSkill || !task.origin.delivery) return false
       } else if (task.origin.kind !== "user" ||
-          (!continuing && !explicitDesktopExecution && task.requestId !== `work-start-${work.id}`)) return false
-      const instruction = this.preparedReviewInput(authorityTaskId, unified, true)?.trim()
-      if (!instruction) return false
-      const delivery = unified ? admittedWorkDelivery(instruction, {
-        ...continuing?.delivery, ...(task.origin.kind === "work" || task.origin.kind === "schedule" ? task.origin.delivery : undefined)
-      }) : undefined
+          (!continuing && !retained && !explicitDesktopExecution && !task.origin.groupReplySource && task.requestId !== `work-start-${work.id}`)) return false
+      if (!this.preparedReviewInput(authorityTaskId, unified, true)?.trim()) return false
+      const delivery = unified ? mergeWorkDelivery(continuing?.delivery ?? retained,
+        task.origin.kind === "work" || task.origin.kind === "schedule" ? task.origin.delivery : undefined) : undefined
       const recorded = this.rows("SELECT work_review_request_id FROM bot_tasks WHERE id=?", [task.id])[0]?.work_review_request_id
       if (recorded) return prior?.requestTaskId === recorded
       // Keep the latest known settlement when replacing a review. An ordinary
@@ -7906,15 +11788,17 @@ export class BotStore {
         this.cancelQueuedWorkReviewTask(continuing.repairTaskId)
       } else this.retireWorkResultReview(work.id)
       this.db.run("UPDATE bot_tasks SET work_review_request_id=? WHERE id=?", [continuing?.requestTaskId ?? task.id, task.id])
+      const route = task.mockSource ?? task.origin.groupReplySource
+      const replyInput = route?.transport === "im" && !route.personal ? { taskId: task.id, executionId: task.id } : undefined
       this.saveWorkResultReview(work.id, continuing ? {
-        ...continuing, ...(delivery ? { delivery, interimFiles: undefined, selectionReason: undefined } : {}), phase: "executing", repairTaskId: undefined, reviewTaskId: undefined,
+        ...continuing, replyInput, boardOutcome: undefined, boardComment: undefined, ...(delivery ? { delivery, interimFiles: undefined, selectionReason: undefined } : {}), phase: "executing", repairTaskId: undefined, reviewTaskId: undefined,
         inputExecutionTaskId: task.id, executionTaskId: task.id,
         attachmentBoundary: { taskId: task.id, deliveryOffset: 0 },
         commandScopeId: task.id,
         executionIds: [...continuing.executionIds, task.id], outcome: undefined, lastRepairFingerprint: undefined,
         ...(userOwned ? { deliveryOnly: true } : {})
       } : {
-        ...(delivery ? { delivery } : {}), requestTaskId: task.id, authorityTaskId, incarnation, phase: "executing",
+        ...(delivery ? { delivery } : {}), replyInput, requestTaskId: task.id, authorityTaskId, incarnation, phase: "executing",
         ...(sourceTaskIds ? { sourceTaskIds } : {}),
         ...(previousSettled ? { previousSettled } : {}),
         attachmentBoundary: { taskId: task.id, deliveryOffset: 0 },
@@ -7966,6 +11850,61 @@ export class BotStore {
       this.workResultReview(task.workId)?.redirectedExecutionTaskId !== task.id)
   }
 
+  /** A repair or command callback extends the current input. Before replyInput
+   * was recorded, a reviewed input started at the formal attachment boundary. */
+  private replyExecutions(review: StoredWorkResultReview): string[] {
+    const first = review.replyInput?.executionId ?? review.attachmentBoundary?.taskId ?? review.inputExecutionTaskId ?? review.requestTaskId
+    const offset = review.executionIds.indexOf(first)
+    return offset < 0 ? [review.executionTaskId] : review.executionIds.slice(offset)
+  }
+
+  /** The reply route authorizes a destination, never a speaker. Resolve the
+   * admitted user's own IM receipt. App inputs deliberately have no sender. */
+  replyInstructionSource(task: BotTask): BotMockSource | undefined {
+    const route = task.mockSource ?? task.origin.groupReplySource
+    if (!task.workId || route?.transport !== "im" || route.personal) return task.mockSource
+    const review = this.workResultReview(task.workId)
+    if (!review || !this.currentWorkReviewScope(task, review)) return task.mockSource
+    let id = review.replyInput?.taskId
+    if (!id) {
+      // Older reviews still have durable injection receipts. A queued correction
+      // or a peer callback is not user input. Never inherit the original route.
+      const latest = this.rows(`SELECT i.id FROM json_each(?) e
+        JOIN bot_tasks i ON i.injected_into=e.value
+        WHERE i.bot_id=? AND i.work_id=? AND i.thread_id=? AND
+          (json_extract(i.origin_json,'$.kind') IN ('mock','user') OR
+           (json_extract(i.origin_json,'$.kind')='work' AND json_extract(i.origin_json,'$.dispatch')='follow_up'))
+        ORDER BY e.key DESC, i.rowid DESC LIMIT 1`,
+        [JSON.stringify(this.replyExecutions(review)), task.botId, task.workId, task.threadId])[0]
+      id = latest ? String(latest.id) : review.commandScopeId ?? review.inputExecutionTaskId ?? review.requestTaskId
+    }
+    if (id === task.id) return task.mockSource
+    const input = this.rows(`SELECT mock_source_json FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?`,
+      [id, task.botId, task.workId, task.threadId])[0]
+    if (!input?.mock_source_json) return undefined
+    const source: BotMockSource = JSON.parse(String(input.mock_source_json))
+    return source.transport === "im" && !source.personal && source.bindingId === route.bindingId &&
+      source.grantVersion === route.grantVersion && source.conversationId === route.conversationId &&
+      source.audienceKey === route.audienceKey ? source : undefined
+  }
+
+  activeReplyExecutions(task: BotTask): string[] {
+    const review = task.workId && this.workResultReview(task.workId)
+    if (!review || !this.currentWorkReviewScope(task, review)) return [task.id]
+    // An in-flight continuation joins executionIds only when it settles.
+    return [...new Set([...this.replyExecutions(review), task.id])]
+  }
+
+  /** Pre-upgrade receipts had only the final execution. Reconstruct their input only
+   * from a review still identifying that exact result, never from the latest work alone. */
+  publishedReplyExecutions(source: Pick<BotWorkResultPublication,
+    "workId" | "incarnation" | "requestTaskId" | "executionTaskId" | "replyExecutionIds">): string[] {
+    if (source.replyExecutionIds) return source.replyExecutionIds
+    const review = this.workResultReview(source.workId)
+    return review && review.incarnation === source.incarnation && review.requestTaskId === source.requestTaskId &&
+      review.executionTaskId === source.executionTaskId ? this.replyExecutions(review) : [source.executionTaskId]
+  }
+
   private peerWorkReviewScope(task: BotTask): string | undefined {
     if (task.origin.kind === "bot") return task.origin.workReviewScopeId
     if (!task.workId) return undefined
@@ -8009,6 +11948,7 @@ export class BotStore {
     this.saveWorkResultReview(workId, {
       ...review, phase: "executing", reviewTaskId: undefined, repairTaskId,
       commandScopeId: inputTaskId,
+      boardComment: undefined, boardOutcome: undefined,
       attachmentBoundary: { taskId: run.id, deliveryOffset: evidence.deliveries.length }
     })
     if (evidence.foregroundCommands?.length) {
@@ -8022,6 +11962,7 @@ export class BotStore {
     processMessageId?: string
     callId?: string
     files?: BotDeliveredFile[]
+    interim?: boolean
     assistantMessageId?: string
     foregroundCommand?: NonNullable<BotWorkResultExecutionEvidence["foregroundCommands"]>[number]
   }): void {
@@ -8062,9 +12003,12 @@ export class BotStore {
       if (input.callId && input.files?.length) {
         const files = parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files: input.files }))
         if (!files) throw new BotError("INVALID_INPUT", "本轮正式交付的快照引用无效")
-        const incoming = files.map((file, fileIndex) => ({ sourceTaskId: taskId, callId: input.callId!, fileIndex, file }))
+        const incoming = files.map((file, fileIndex): BotWorkResultAttachment => ({
+          sourceTaskId: taskId, callId: input.callId!, fileIndex, file,
+          ...(review?.delivery?.allowInterim ? { deliveryPhase: input.interim ? "interim" : "final" } : {})
+        }))
         const previous = old.deliveries.filter(item => item.callId === input.callId)
-        if (previous.length && JSON.stringify(previous.map(item => item.file)) !== JSON.stringify(files))
+        if (previous.length && (previous.length !== files.length || previous.some((item, index) => !sameBotDeliveredFile(item.file, files[index]))))
           throw new BotError("CONFLICT", "工具调用已记录不同交付版本")
         if (!previous.length) old.deliveries.push(...incoming)
       }
@@ -8093,7 +12037,7 @@ export class BotStore {
       return unavailable
     const row = this.rows(`SELECT t.* FROM bot_tasks t
       WHERE t.bot_id=? AND t.work_id=? AND t.thread_id=? AND t.injected_into IS NULL
-      AND NOT ${omittedWorkResult("t")}
+      AND NOT ${silentWorkTurn("t")}
       ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1`, [botId, workId, work.threadId])[0]
     if (!row || row.mock_source_json || row.state === "queued") return unavailable
     const task = this.task(row)
@@ -8257,6 +12201,7 @@ export class BotStore {
     this.cancelQueuedWorkReviewTask(review.reviewTaskId)
     this.cancelQueuedWorkReviewTask(review.repairTaskId)
     this.saveWorkResultReview(workId, { ...review, phase: "retired" })
+    this.setCombinedPending(workId, review, false, "汇总已停止，成果保留在原任务中")
   }
 
   /** Withdrawing this held repair cancels it and preserves the original delivery together. */
@@ -8305,12 +12250,25 @@ export class BotStore {
       : this.reviewTarget(task.botId, task.origin.workId, true)
     if (!work || !review || review.phase !== "checking" || review.reviewTaskId !== task.id ||
         review.requestTaskId !== task.origin.review.requestTaskId || review.executionTaskId !== task.origin.executionTaskId ||
-        !matchesBotWorkAudience(work, task.mockSource) || work.threadId !== task.origin.workThreadId || work.parentThreadId !== task.threadId || !review.outcome) return undefined
+        !this.matchesWorkResultAudience(work, task) || work.threadId !== task.origin.workThreadId || work.parentThreadId !== task.threadId || !review.outcome) return undefined
     return { task, work, review, outcome: review.outcome }
   }
 
   getWorkResultReview(taskId: string) {
     return this.prepareWorkResultReview(this.getLiveWorkResultReview(taskId))
+  }
+
+  private canAcceptSubmission(work: BotWorkItem, review: StoredWorkResultReview): boolean {
+    return work.completionPolicy === "bot_review" && work.taskOriginKind === "chat" && !work.featureSlug &&
+      work.state === "active" && work.boardStatus === "in_progress" && !work.userControl && !work.dispatchStopped &&
+      !work.deletionPending && !work.deletionCommitted && !review.deliveryOnly && !review.delivery?.requireUserReview &&
+      !review.resultDecisionSuperseded && review.outcome?.state === "completed" &&
+      review.boardOutcome?.executionId === review.executionTaskId && review.boardOutcome.status === "ready_for_review" &&
+      !this.hasWorkFollowup(work.id)
+  }
+
+  private hasWorkFollowup(workId: string): boolean {
+    return !!this.rows("SELECT 1 FROM bot_schedules WHERE work_id=? AND json_extract(payload,'$.enabled')=1 LIMIT 1", [workId])[0]
   }
 
   /** Reuse an admission already read in this synchronous transaction; never cache across awaits. */
@@ -8445,11 +12403,24 @@ export class BotStore {
       }))
     const retained = [...this.retainedWorkReviewAttachments(work, review, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT + 1)]
     const preview = retained.slice(0, BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT)
+    const combined = this.combinedEvidence(work, review)
+    const completionCandidates = [{ work, review }, ...combined].flatMap(({ work, review }) =>
+      this.canAcceptSubmission(work, review)
+        ? [{ workId: work.id, title: work.title, expectedVersion: work.version, executionTaskId: review.executionTaskId }]
+        : [])
+    const combinedFiles = combined.flatMap(member => {
+      const owner = { workId: member.work.id, threadId: member.work.threadId, incarnation: member.review.incarnation }
+      return [...this.retainedWorkReviewAttachments(member.work, member.review)].map(item => ({ ...item, owner }))
+    })
     return {
-      work, delivery: review.delivery, selectionReason: review.selectionReason,
+      work, delivery: review.delivery && { ...review.delivery, requiredFiles: this.reviewRequiredFiles(review) }, selectionReason: review.selectionReason,
       retainedFiles: { names: preview.map(item => item.file.name), hasMore: retained.length > preview.length },
       missingFiles: review.delivery?.requiredFiles?.length ? this.missingWorkResultFiles(work, review) : undefined,
-      combinedResults: this.combinedEvidence(work, review).map(member => ({ title: member.work.title,
+      combinedFiles, completionCandidates,
+      reportStage: review.reportStage && review.reportStage.kind !== "remaining"
+        ? { ...review.reportStage, pending: this.pendingWorkReportStatus(work, review.reportStage.pending) }
+        : review.reportStage,
+      combinedResults: combined.map(member => ({ workId: member.work.id, title: member.work.title,
         state: member.outcome.state, selectionReason: member.review.selectionReason,
         missingFiles: member.review.delivery?.requiredFiles?.length ? this.missingWorkResultFiles(member.work, member.review) : undefined,
         text: member.outcome.text.slice(0, 4000),
@@ -8552,6 +12523,7 @@ export class BotStore {
   canDispatchWorkResultRepair(taskId: string, incarnation?: string): boolean {
     const task = this.getTask(taskId)
     if (task.origin.kind !== "work" || task.origin.dispatch !== "repair" || !task.workId) return false
+    if (task.origin.groupReplySource && !this.im.groupReplyAllowed(task)) return false
     const work = this.reviewTarget(task.botId, task.workId)
     const review = work && this.workResultReview(work.id)
     return Boolean(work && review && !review.deliveryOnly && review.phase === "executing" && review.repairTaskId === task.id &&
@@ -8603,6 +12575,19 @@ export class BotStore {
     return undefined
   }
 
+  private combinedResultSources(work: BotWorkItem, review: BotWorkResultReviewRecord): BotWorkResultSource[] | undefined {
+    if (!review.combined?.length) return
+    const siblings = this.combinedEvidence(work, review)
+    if (!siblings.length) return
+    return [{ work, review }, ...siblings].map(({ work, review }) => ({
+      workId: work.id, workThreadId: work.threadId, title: work.title,
+      incarnation: review.incarnation, requestTaskId: review.requestTaskId, executionTaskId: review.executionTaskId,
+      ...(work.threadContext?.groupScopeId || (work.source?.transport === "im" && !work.source.personal)
+        ? { replyExecutionIds: this.replyExecutions(review) } : {}),
+      finalMessageId: this.workReviewResultMessageId(work.threadId, review)
+    }))
+  }
+
   private queueWorkReviewPublication(
     work: BotWorkItem,
     review: BotWorkResultReviewRecord,
@@ -8613,11 +12598,24 @@ export class BotStore {
     interimCallId?: string
   ): BotWorkResultPublication {
     const finalMessageId = this.workReviewResultMessageId(work.threadId, review)
+    const sources = !interimCallId && (result.kind === "ready" || result.kind === "reported" || result.kind === "blocked")
+      ? this.combinedResultSources(work, review) : undefined
+    const execution = !work.spaceId && this.rows(`SELECT json_extract(thread_context_json,'$.groupScopeId') AS scope,
+      COALESCE(mock_source_json,json_extract(origin_json,'$.groupReplySource')) AS proof
+      FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?`, [review.executionTaskId, work.botId, work.id])[0]
+    const destination: BotMockSource | undefined = execution && execution.proof ? JSON.parse(String(execution.proof)) : undefined
+    const reply = destination?.transport === "im" && !destination.personal ? destination : undefined
+    const scopeId = (execution && execution.scope ? String(execution.scope) : work.threadContext?.groupScopeId) ?? reply?.bindingId
     const publication: BotWorkResultPublication & { alternative?: BotWorkResultPublicationChoice } = {
+      ...(!work.spaceId && scopeId ? { groupAudience: { scopeId,
+        ...(reply ? { reply: { bindingId: reply.bindingId, grantVersion: reply.grantVersion } } : {}) } } : {}),
       id: `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-${interimCallId ? "draft-" +
         createHash("sha256").update(interimCallId).digest("hex") : result.kind === "interrupted" ? "interrupted" : "final"}`,
       botId: work.botId, workId: work.id, workThreadId: work.threadId, incarnation: review.incarnation,
       requestTaskId: review.requestTaskId, executionTaskId: review.executionTaskId,
+      deliveryPhase: interimCallId ? "interim" : "final",
+      ...(reply && !sources && !interimCallId ? { replyExecutionIds: this.replyExecutions(review) } : {}),
+      ...(sources ? { sources } : {}),
       ...(finalMessageId ? { finalMessageId } : {}),
       sourceCreatedAt: this.getTask(review.authorityTaskId).createdAt,
       ...result, ...(review.delivery?.confirmBeforeSending && (result.kind === "interrupted" || result.kind === "blocked")
@@ -8627,20 +12625,25 @@ export class BotStore {
       ...(serviceIds?.length ? { serviceIds } : {}),
       ...(alternative ? { alternative } : {})
     }
-    if (!interimCallId && review.interimFiles?.length) {
+    if (!interimCallId && review.delivery?.allowInterim) {
+      // The original audience has received the drafts. A group receiving
+      // only the final gets the reviewed selection, never a draft-only call.
       const delivered = new Set(review.interimFiles)
-      publication.attachments = publication.attachments.filter(item => !delivered.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
-    }
-    if (review.combined?.length && result.kind !== "blocked" && result.kind !== "interrupted") {
-      for (const member of this.combinedEvidence(work, review)) {
-        if (member.review.selectionReason) continue
-        for (const item of this.retainedWorkReviewAttachments(member.work, member.review))
-          publication.attachments.push({ ...item, owner: { workId: member.work.id, threadId: member.work.threadId,
-            incarnation: member.review.incarnation } })
+      const selected = publication.attachments
+      const newToOwner = (item: BotWorkResultAttachment) =>
+        !delivered.has(JSON.stringify([item.file.filePath, item.file.attachmentPath]))
+      publication.attachments = selected.filter(newToOwner)
+      if (publication.groupAudience && !reply && canAddressWorkResult(publication)) {
+        const groupFiles = selected.filter(item => item.deliveryPhase === "final" ||
+          (item.deliveryPhase === undefined && newToOwner(item)))
+        if (groupFiles.length !== publication.attachments.length ||
+            groupFiles.some((item, index) => item !== publication.attachments[index]))
+          publication.groupSyncAttachments = groupFiles
       }
     }
     const origin: BotWorkResultOrigin = {
       kind: "work_result", workId: work.id, workThreadId: work.threadId, workTitle: "原任务",
+      ...(sources ? { combinedCount: sources.length } : {}),
       executionTaskId: review.executionTaskId, executionState: review.outcome?.state ?? "interrupted",
       review: { requestTaskId: review.requestTaskId, phase: review.delivery?.confirmBeforeSending && result.kind !== "interrupted" && result.kind !== "blocked" ? "confirm" : "publish" }
     }
@@ -8688,41 +12691,37 @@ export class BotStore {
 
   private queueUnverifiedWorkReviewPublication(
     work: BotWorkItem,
-    review: BotWorkResultReviewRecord,
+    review: StoredWorkResultReview,
     kind: "reported" | "blocked" | "interrupted",
     summary: string,
     responseMessageId?: string,
     serviceIds?: string[]
   ) {
-    // The parent supplies the wording. A normal handoff still carries every
-    // current formal file, even when the bounded model input only names a subset.
-    if (responseMessageId && review.delivery) {
-      const attachments = [...this.retainedWorkReviewAttachments(work, review)].reverse()
-      return this.queueWorkReviewPublication(work, review, { kind, summary, attachments }, undefined, responseMessageId, serviceIds)
-    }
-    const attachments: BotWorkResultAttachment[] = []
-    const moreAttachments = this.collectWorkReviewPublicationAttachments(
-      work, review, attachments, responseMessageId ? BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT : BOT_WORK_RESULT_INTERRUPTED_ATTACHMENT_LIMIT)
-    return this.queueWorkReviewPublication(work, review, { kind, summary, attachments, ...(moreAttachments ? { moreAttachments } : {}) }, undefined, responseMessageId, serviceIds)
+    // A fallback about this execution is not a delivery of its siblings.
+    if (kind !== "interrupted" && review.outcome?.state !== "cancelled" && review.combined?.length)
+      this.releaseCombinedSubmissions(work, review, true)
+    return this.queueWorkReviewPublication(work, review, { kind, summary, attachments: [] }, undefined, responseMessageId, serviceIds)
   }
 
-  /** The original task retains any files beyond the publication's own limit. */
-  private collectWorkReviewPublicationAttachments(
-    work: BotWorkItem, review: BotWorkResultReviewRecord, attachments: BotWorkResultAttachment[], limit: number
-  ): BotWorkResultPublication["moreAttachments"] {
-    const selectedPaths = new Set(attachments.map(item => item.file.filePath))
-    let more: BotWorkResultPublication["moreAttachments"]
-    for (const item of this.retainedWorkReviewAttachments(work, review)) {
-      if (selectedPaths.has(item.file.filePath)) continue
-      if (attachments.length < limit) {
-        attachments.push(item)
-      } else {
-        more ??= { count: 0 }
-        more.count++
-        if (item.assistantMessageId) more.messageId ??= item.assistantMessageId
-      }
+  /** A later user instruction supersedes the earlier dispatch's file requirements. */
+  private reviewRequiredFiles(review: BotWorkResultReviewRecord): string[] | undefined {
+    if (!review.commandScopeId || !review.delivery?.requiredFiles?.length) return review.delivery?.requiredFiles
+    const current = this.getTask(review.commandScopeId).origin
+    return current.kind === "work" && current.dispatch === "follow_up" ? current.delivery?.requiredFiles : undefined
+  }
+
+  private dispatchSelectedFiles(work: BotWorkItem, review: BotWorkResultReviewRecord): BotWorkResultAttachment[] {
+    if (review.selectionReason) return []
+    return requestedWorkFiles(this.retainedWorkReviewAttachments(work, review), this.reviewRequiredFiles(review), item => item.file)
+  }
+
+  private defaultWorkResultFiles(work: BotWorkItem, review: StoredWorkResultReview): BotWorkResultAttachment[] {
+    const files = this.dispatchSelectedFiles(work, review)
+    for (const member of this.combinedEvidence(work, review)) {
+      const owner = { workId: member.work.id, threadId: member.work.threadId, incarnation: member.review.incarnation }
+      for (const item of this.dispatchSelectedFiles(member.work, member.review)) files.push({ ...item, owner })
     }
-    return more
+    return files
   }
 
   /** An inspected receipt may justify one service independently of the report. */
@@ -8803,6 +12802,7 @@ export class BotStore {
     const attachments = selected.map(ref => {
       const execution = context.evidence.find(item => item.taskId === ref.sourceTaskId)
       const attachment = execution?.deliveries.find(item => item.callId === ref.callId && item.fileIndex === ref.fileIndex)
+        ?? context.combinedFiles.find(item => item.sourceTaskId === ref.sourceTaskId && item.callId === ref.callId && item.fileIndex === ref.fileIndex)
       if (!attachment?.file.attachmentPath)
         throw new BotError("CONFLICT", "成果附件版本已失效或不属于当前核查")
       return { ...attachment, ...(execution?.finalMessageId ? { finalMessageId: execution.finalMessageId } : {}) }
@@ -8840,7 +12840,7 @@ export class BotStore {
     initialSelection: readonly BotWorkResultAttachmentReference[] = [],
     inspectedCommands: readonly BotWorkResultCommandReference[] = [],
     alternative?: BotWorkResultReviewAlternative,
-    response?: { messageId: string; finalText: string; serviceIds?: string[]; filesSelected?: true },
+    response?: { messageId: string; finalText: string; serviceIds?: string[]; filesSelected?: true; accepted?: BotWorkAcceptance[] },
     reportRejectionInCurrentTurn = false
   ): BotWorkResultReviewCommit {
     return this.transaction(() => {
@@ -8862,6 +12862,12 @@ export class BotStore {
       if (!live || !context || this.workReviewBackground(live.work, live.review) !== "settled")
         throw new BotError("CONFLICT", "原执行或核查资格已变化，请查看原任务")
       const { work, review } = live
+      // A private failure check must not consume the final review's idempotency key.
+      if (review.reportStage?.kind === "failure" && initialDecision?.kind !== "repair" &&
+          (review.reportStage.waitForAll || isBotRoutineSilent(response?.finalText))) {
+        this.deferWorkFailure(work.id, review)
+        return { state: "yielded" }
+      }
       return this.workCommand<BotWorkResultReviewCommit>(key, fingerprint, () => {
         const proofs = alternative
           ? this.validateWorkReviewServices(work, review, context, alternative.decision, inspectedCommands).adopted
@@ -8879,9 +12885,11 @@ export class BotStore {
         const fallback = initialDecision?.kind === "ready" && !assessment?.valid ? usableAlternative : undefined
         const choice = fallback ?? { decision: initialDecision, attachments: initialSelection }
         const missing = context.missingFiles?.join("、")
-        // A missing mandatory receipt is an objective gap, even if prose says that all files were sent.
+        // A missing receipt prevents claiming success. Explaining a failed
+        // execution must not itself launch an unrequested retry.
         const requiresFileRepair = missing && !review.selectionReason && !initialSelection.length &&
-          (!choice.decision || choice.decision.kind === "ready") && ["completed", "failed"].includes(context.outcome.state)
+          (!choice.decision || choice.decision.kind === "ready") &&
+          (context.outcome.state === "completed" || (!response && context.outcome.state === "failed"))
         const decision: BotWorkResultDecision | null = requiresFileRepair
           ? { kind: "repair", evidenceIds: [], gap: `缺少已要求附件的正式留存回执（${missing}）`,
               instruction: `在原授权范围内核对并留存 ${missing}。无法取得文件时说明原因。` }
@@ -8897,18 +12905,27 @@ export class BotStore {
             ...(context.outcome.truncated || context.outcome.text.length > 1600
               ? ["完整结果请查看原任务。"] : [])
           ].join("\n\n")
-          const kind = context.outcome.state === "completed" ? "reported" : "blocked"
-          const attachments = response?.filesSelected ? this.selectedWorkResultAttachments(context, selected) : review.selectionReason ? [] : undefined
-          const moreAttachments = attachments?.length === BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT
-            ? this.collectWorkReviewPublicationAttachments(work, review, attachments, BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT) : undefined
-          const publication = attachments
-            ? this.queueWorkReviewPublication(work, review, { kind, summary, attachments,
-                ...(moreAttachments ? { moreAttachments } : {}) }, undefined, response?.messageId, response?.serviceIds)
-            : this.queueUnverifiedWorkReviewPublication(work, review, kind, summary, response?.messageId, response?.serviceIds)
+          // A failed lead cannot suppress a successful sibling's delivery in the same parent reply.
+          const kind = context.outcome.state === "completed" ||
+            (response && context.combinedResults.some(item => item.state === "completed")) ? "reported" : "blocked"
+          const attachments = response?.filesSelected ? this.selectedWorkResultAttachments(context, selected)
+            : response && kind === "reported" ? this.defaultWorkResultFiles(work, review) : []
+          const accepted = context.completionCandidates.filter(candidate => response?.accepted?.some(item =>
+            item.workId === candidate.workId && item.expectedVersion === candidate.expectedVersion &&
+            item.executionTaskId === candidate.executionTaskId))
+          const publication = this.queueWorkReviewPublication(work, review,
+            { kind, summary, attachments, ...(accepted.length ? { accepted } : {}) }, undefined,
+            response?.messageId, response?.serviceIds)
           this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
           return { state: "publish", publication }
         }
         if (decision.kind === "repair") {
+          if (task.origin.groupReplySource && !this.im.groupReplyAllowed(task)) {
+            const publication = this.queueUnverifiedWorkReviewPublication(work, review, "blocked",
+              "原群连接已变化，已将现有成果保存在原任务。")
+            this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
+            return { state: "publish", publication }
+          }
           if (review.deliveryOnly || context.settlingForServices) {
             if (reportRejectionInCurrentTurn) throw new BotError("CONFLICT", "等待用户接管，不能自动执行补修；请汇报已有成果和未解决的问题。")
             const publication = this.queueUnverifiedWorkReviewPublication(work, review, "blocked",
@@ -8926,6 +12943,15 @@ export class BotStore {
             this.saveWorkResultReview(work.id, { ...review, phase: "settled" })
             return { state: "publish", publication }
           }
+          // Bind the repair to a fresh, writable board epoch before enqueue snapshots it.
+          // Only the failed execution under review can release its own block.
+          if (work.boardStatus === "blocked" && work.blockedInfo?.kind === "execution_failed" &&
+              work.boardEpoch != null && !work.userControl && work.executionState === "failed" &&
+              work.lastExecution?.taskId === review.executionTaskId && context.outcome.state === "failed") {
+            const failed = this.getTask(review.executionTaskId)
+            if (failed.state === "failed" && failed.boundBoardStatus === "in_progress" && failed.claimedBoardEpoch === work.boardEpoch)
+              this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "blocked", "in_progress", { actor: "bot", bumpEpoch: true })
+          }
           const repair = this.enqueue({
             botId: task.botId, workId: work.id, requestId: `work-result-repair-${review.requestTaskId}-${review.repairs + 1}`,
             message: literalWorkAttachments(`补齐原已授权交办中的具体缺口，不改变目标或扩大权限。\n缺口：${decision.gap}\n修订：${decision.instruction}`)
@@ -8933,8 +12959,18 @@ export class BotStore {
             ...(review.delivery ? { delivery: review.delivery } : {}) }, task.mockSource)
           if (task.mockSource) this.im.registerContinuation(repair, task)
           this.db.run("UPDATE bot_tasks SET work_review_request_id=? WHERE id=?", [review.requestTaskId, repair.id])
+          // An all-ready group can become incomplete again. Return only the
+          // still-bound submissions to their original window, without resetting it.
+          if (context.outcome.state === "failed" && review.combined?.length && review.reportStage?.kind !== "partial") {
+            for (const sibling of this.combinedEvidence(work, review)) {
+              if (sibling.review.combinedLeadId !== work.id) continue
+              this.saveWorkResultReview(sibling.work.id, { ...sibling.review, phase: "waiting", combinedLeadId: undefined })
+            }
+            review.combined = undefined
+            review.combinedLeadId = undefined
+          }
           this.saveWorkResultReview(work.id, {
-            ...review, repairs: review.repairs + 1, phase: "executing", repairTaskId: repair.id, reviewTaskId: undefined,
+            ...review, boardOutcome: undefined, boardComment: undefined, repairs: review.repairs + 1, phase: "executing", repairTaskId: repair.id, reviewTaskId: undefined,
             lastRepairFingerprint: attempt
           })
           return { state: "repair", task: repair }
@@ -8943,17 +12979,11 @@ export class BotStore {
           servicesValid: boolean): BotWorkResultPublicationChoice => {
           if (selected.length !== (decision.attachments?.length ?? 0))
             throw new BotError("INVALID_INPUT", "成果附件选择无效")
-          const attachments = this.selectedWorkResultAttachments(context, selected)
-          // An explicit smaller selection can intentionally exclude files. Show
-          // the historical remainder when either publication limit was reached.
-          const moreAttachments = decision.attachments === undefined || attachments.length === BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT
-            ? this.collectWorkReviewPublicationAttachments(work, review, attachments, decision.attachments === undefined
-              ? BOT_WORK_RESULT_DEFAULT_ATTACHMENT_LIMIT : BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT)
-            : undefined
+          const attachments = decision.attachments === undefined && decision.kind === "ready"
+            ? this.defaultWorkResultFiles(work, review) : this.selectedWorkResultAttachments(context, selected)
           const canPublish = servicesValid || decision.kind !== "ready"
           const stoppedDependency = !canPublish && !this.workResultServicesAvailable(work, decision, false)
           return { kind: canPublish ? decision.kind : "blocked", attachments,
-            ...(moreAttachments ? { moreAttachments } : {}),
             summary: !canPublish ? "本轮所需服务已结束、尚无有效就绪证据或未明确选择，已保留的成果请在原任务查看。"
               : servicesValid ? decision.summary : `${decision.summary}\n\n部分原服务仍待核验。`,
             ...(decision.serviceIds ? { serviceIds: decision.serviceIds } : {}),
@@ -8979,12 +13009,13 @@ export class BotStore {
     const review = this.workResultReview(task.workId)
     const id = task.requestId.slice("confirm:".length)
     if (!task.requestId.startsWith("confirm:") || !work || work.threadId !== task.threadId ||
-        !matchesBotWorkAudience(work, task.mockSource) || !review?.delivery?.confirmBeforeSending ||
+        !this.matchesTaskWorkAudience(work, task) || !review?.delivery?.confirmBeforeSending ||
         review.executionTaskId !== task.origin.executionTaskId || review.requestTaskId !== task.origin.review.requestTaskId ||
         this.workCommandReceipt<boolean>(`confirmed:${id}`, id) !== undefined) return undefined
     const publication = this.workCommandReceipt<BotWorkResultPublication>(`publication:${id}`, id)
     return publication?.workId === work.id && publication.incarnation === review.incarnation &&
-      publication.executionTaskId === review.executionTaskId ? publication : undefined
+      publication.executionTaskId === review.executionTaskId && this.combinedSourcesCurrent(work, publication)
+      ? publication : undefined
   }
 
   resolveResultConfirmation(taskId: string, approved: boolean) {
@@ -9000,7 +13031,9 @@ export class BotStore {
           this.db.run("INSERT OR IGNORE INTO bot_reply_outbox(task_id,target_bot_id,message,origin_json) VALUES(?,?,?,?)",
             [packet.id, packet.botId, packet.summary, JSON.stringify(origin)])
         } else {
-          this.noteWorkActivity(packet.workId, "已保留成果，未发送", true)
+          const review = this.workResultReview(packet.workId)
+          if (review?.combined) this.setCombinedPending(packet.workId, review, false, "已保留成果，未发送", task.mockSource)
+          else this.noteWorkActivity(packet.workId, "已保留成果，未发送", true, task.mockSource)
         }
         this.changed()
         return approved
@@ -9015,7 +13048,7 @@ export class BotStore {
       const work = this.reviewTarget(task.botId, task.workId)
       const review = this.workResultReview(task.workId)
       if (!work || !review?.delivery || this.currentWorkReviewScope(task, review) === undefined ||
-          review.phase !== "executing" || !matchesBotWorkAudience(work, task.mockSource))
+          review.phase !== "executing" || !this.matchesTaskWorkAudience(work, task))
         throw new BotError("CONFLICT", "原任务的交付请求已变化。")
       if (disposition.selectionReason) {
         this.saveWorkResultReview(work.id, { ...review, selectionReason: disposition.selectionReason })
@@ -9024,9 +13057,17 @@ export class BotStore {
       if (!disposition.interim || !review.delivery.allowInterim || review.delivery.confirmBeforeSending ||
           review.delivery.review || review.selectionReason)
         throw new BotError("CONFLICT", "本次请求需要保留成果，稍后随最终结果交付。")
+      // A staged call can also be marked after evidence was recorded. Keep
+      // the disposition even when the same draft has already been delivered.
+      const evidence = this.workResultExecutionEvidence(task)
+      const staged = evidence.deliveries.filter(item => item.callId === callId && item.deliveryPhase !== "interim")
+      if (staged.length) {
+        for (const item of staged) item.deliveryPhase = "interim"
+        this.db.run("UPDATE bot_tasks SET work_review_evidence_json=? WHERE id=?", [JSON.stringify(evidence), taskId])
+      }
       const seen = new Set(review.interimFiles)
-      const attachments = this.workResultExecutionEvidence(task).deliveries.filter(item => item.callId === callId &&
-        item.file.attachmentPath && !seen.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
+      const attachments = this.dispatchSelectedFiles(work, review).filter(item => item.sourceTaskId === task.id &&
+        item.callId === callId && !seen.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
       if (!attachments.length) return
       this.queueWorkReviewPublication(work, review, { kind: "reported", summary: "初稿已准备好，供你先看。", attachments },
         undefined, undefined, undefined, callId)
@@ -9035,18 +13076,38 @@ export class BotStore {
     })
   }
 
+  /** A single summary cannot be redacted safely after one of its inputs was withdrawn. */
+  private combinedSourcesCurrent(lead: BotWorkItem, packet: BotWorkResultPublication): boolean {
+    if (!packet.sources?.length && !packet.attachments.some(item => item.owner)) return true
+    for (const source of packet.sources ?? []) {
+      if (source.workId === lead.id) continue
+      const member = this.reviewSettlementTarget(lead.botId, source.workId)
+      const review = member && this.workResultReview(member.id)
+      if (!member || member.threadId !== source.workThreadId || member.parentThreadId !== lead.parentThreadId ||
+          member.audienceKey !== lead.audienceKey || member.spaceId !== lead.spaceId || member.boardStatus === "cancelled" ||
+          !review || review.phase !== "settled" || review.resultDecisionSuperseded || review.incarnation !== source.incarnation ||
+          review.requestTaskId !== source.requestTaskId || review.executionTaskId !== source.executionTaskId) return false
+    }
+    // Pre-upgrade packets only identified other tasks on their attachments.
+    return packet.attachments.every(({ owner }) => !owner || (packet.sources
+      ? packet.sources.some(s => s.workId === owner.workId && s.workThreadId === owner.threadId && s.incarnation === owner.incarnation)
+      : this.reviewSettlementTarget(lead.botId, owner.workId)?.threadId === owner.threadId &&
+        this.workResultReview(owner.workId)?.incarnation === owner.incarnation))
+  }
+
   private workResultPublicationContext(task: BotTask) {
     if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "publish" || task.state !== "running")
       return undefined
     const work = this.workForThread(task.botId, task.origin.workThreadId)
-    if (!work || work.id !== task.origin.workId || !matchesBotWorkAudience(work, task.mockSource) || work.dispatchStopped ||
+    if (!work || work.id !== task.origin.workId || !this.matchesWorkResultAudience(work, task) || work.dispatchStopped ||
+        work.boardStatus === "cancelled" || (task.claimedBoardEpoch != null && work.boardEpoch !== task.claimedBoardEpoch) ||
         this.workDeletionRecord(task.botId, work.id) || work.parentThreadId !== task.threadId ||
         (work.conversation && work.conversation.state !== "bound")) return undefined
     const result = this.workCommandReceipt<BotWorkResultPublication & { alternative?: BotWorkResultPublicationChoice }>(
       `publication:${task.requestId}`, task.requestId)
     if (!result || result.id !== task.requestId || result.botId !== task.botId || result.workId !== work.id ||
         result.workThreadId !== work.threadId || result.executionTaskId !== task.origin.executionTaskId ||
-        result.requestTaskId !== task.origin.review.requestTaskId) return undefined
+        result.requestTaskId !== task.origin.review.requestTaskId || !this.combinedSourcesCurrent(work, result)) return undefined
     return { work, result }
   }
 
@@ -9064,7 +13125,7 @@ export class BotStore {
       let next = publication
       if (!publication.unavailableDependency && !this.workResultServicesAvailable(work, publication)) {
         next = { ...publication, ...describeUnavailableWorkService(publication) }
-        const fallback = alternative && { ...publication, serviceIds: undefined, moreAttachments: undefined, ...alternative }
+        const fallback = alternative && { ...publication, serviceIds: undefined, moreAttachments: undefined, groupSyncAttachments: undefined, ...alternative }
         if (fallback) {
           if (this.workResultServicesAvailable(work, fallback)) next = fallback
           else if (fallback.kind !== "ready") next = { ...fallback, ...describeUnavailableWorkService(fallback) }
@@ -9093,11 +13154,15 @@ export class BotStore {
         AND publication.command_id='publication:' || publication.fingerprint
         AND json_extract(publication.receipt,'$.id')=publication.fingerprint
         AND json_extract(publication.receipt,'$.botId')=?
-        AND json_extract(publication.receipt,'$.workId')=?
-        AND json_extract(publication.receipt,'$.workThreadId')=?
-        AND json_extract(publication.receipt,'$.incarnation')=?
-        AND json_extract(publication.receipt,'$.finalMessageId')=?
-      LIMIT 1`, [input.botId, input.workId, input.workThreadId, input.incarnation, input.finalMessageId])[0])
+        AND ((json_extract(publication.receipt,'$.workId')=?
+          AND json_extract(publication.receipt,'$.workThreadId')=?
+          AND json_extract(publication.receipt,'$.incarnation')=?
+          AND json_extract(publication.receipt,'$.finalMessageId')=?)
+          OR EXISTS (SELECT 1 FROM json_each(publication.receipt,'$.sources') entry
+            WHERE json_extract(entry.value,'$.workId')=? AND json_extract(entry.value,'$.workThreadId')=?
+              AND json_extract(entry.value,'$.incarnation')=? AND json_extract(entry.value,'$.finalMessageId')=?))
+      LIMIT 1`, [input.botId, input.workId, input.workThreadId, input.incarnation, input.finalMessageId,
+        input.workId, input.workThreadId, input.incarnation, input.finalMessageId])[0])
   }
 
   /** Once admitted from the outbox, the same inbox row owns every write retry. */
@@ -9110,7 +13175,12 @@ export class BotStore {
       if (!publication || this.workCommandReceipt<boolean>(`published:${publication.id}`, publication.id)) return false
       const retries = task.origin.review.attempt ?? 0
       if (retries >= BOT_WORK_RESULT_PUBLICATION_RETRY_LIMIT) {
-        this.noteWorkActivity(publication.workId, "原结果投递未确认，请在原任务查看已有成果。", true)
+        this.noteWorkActivity(
+          publication.workId,
+          "原结果投递未确认，请在原任务查看已有成果。",
+          true,
+          task.mockSource
+        )
         return false
       }
       this.db.run(`UPDATE bot_tasks SET state='queued',error=NULL,updated_at=?,
@@ -9121,7 +13191,8 @@ export class BotStore {
   }
 
   private missingWorkResultFiles(work: BotWorkItem, review: BotWorkResultReviewRecord): string[] {
-    const required = new Set(review.delivery?.requiredFiles)
+    const required = new Set(this.reviewRequiredFiles(review))
+    if (!required.size) return []
     for (const item of this.retainedWorkReviewAttachments(work, review)) {
       required.delete(item.file.name)
       if (!required.size) break
@@ -9129,8 +13200,57 @@ export class BotStore {
     return [...required]
   }
 
-  /** Full Stop withdraws pending delivery, independently of the review or execution phase. */
-  private cancelUnpublishedWorkResults(work: BotWorkItem): void {
+  private withdrawCombinedInput(work: BotWorkItem): BotWorkItem {
+    const current = this.workResultReview(work.id)
+    if (!current?.combinedLeadId) return work
+    const lead = current.combinedLeadId === work.id ? work : this.getBoardWorkIfAttached(current.combinedLeadId)
+    const review = lead && this.workResultReview(lead.id)
+    if (!lead || !review?.combined || lead.botId !== work.botId || review.combinedLeadId !== lead.id ||
+        (lead.id !== work.id && !review.combined.some(ref => ref.workId === work.id &&
+          ref.requestTaskId === current.requestTaskId && ref.executionTaskId === current.executionTaskId))) return work
+    if (review.phase === "settled") {
+      // The frozen message and its attachments have one approval and one outbox identity.
+      this.setCombinedPending(lead.id, review, false, "汇总已取消，成果保留在原任务中")
+      return lead
+    }
+    if (work.id === lead.id) return work
+    // Discard an in-flight draft and review only the remaining submissions.
+    this.cancelQueuedWorkReviewTask(review.reviewTaskId)
+    const combined = review.combined.filter(ref => ref.workId !== work.id)
+    this.saveWorkResultReview(work.id, { ...current, combinedLeadId: undefined })
+    this.saveWorkResultReview(lead.id, { ...review, combined, combinedLeadId: combined.length ? lead.id : undefined,
+      phase: review.phase === "checking" ? "waiting" : review.phase, reviewTaskId: undefined })
+    return work
+  }
+
+  /** A newer instruction retires automatic delivery, but the user can still share an approved result. */
+  private cancelUnpublishedWorkResults(target: BotWorkItem, cause: "stop" | "superseded" = "stop"): void {
+    // The App receipt may already exist while the same reply is still queued for IM.
+    const review = this.workResultReview(target.id)
+    // A combined reply belongs to its lead. Cancel the shared text only when
+    // this exact submission was one of the sources frozen into that report.
+    let combinedExecutionId: string | undefined
+    if (review?.combinedPublicationId) {
+      const key = review.combinedPublicationId
+      const packet = this.workCommandReceipt<BotWorkResultPublication>("publication:" + key, key)
+      if (packet?.botId === target.botId && packet.sources?.some(source =>
+          source.workId === target.id && source.requestTaskId === review.requestTaskId && source.executionTaskId === review.executionTaskId))
+        combinedExecutionId = packet.executionTaskId
+    }
+    this.im.withdrawAddressedWorkReplies(target.botId, target.id, combinedExecutionId, cause === "superseded")
+    if (review?.phase === "settled") {
+      const key = review.combinedPublicationId ?? `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+      const row = this.rows(`SELECT receipt FROM bot_work_commands
+        WHERE command_id GLOB 'im-accept:*' AND fingerprint=? LIMIT 1`, [key])[0]
+      if (row) {
+        const ref = JSON.parse(String(row.receipt)) as { botId: string; receipts: string[] }
+        if (ref.botId === target.botId) {
+          this.im.withdrawReportReceipts(target.botId, ref.receipts)
+          this.clearImResult(key)
+        }
+      }
+    }
+    const work = this.withdrawCombinedInput(target)
     this.db.run(`DELETE FROM bot_reply_outbox WHERE target_bot_id=? AND json_extract(origin_json,'$.kind')='work_result'
       AND json_extract(origin_json,'$.review.phase') IN ('confirm','publish')
       AND json_extract(origin_json,'$.workId')=? AND json_extract(origin_json,'$.workThreadId')=?`,
@@ -9147,8 +13267,179 @@ export class BotStore {
     if (changedOutbox || this.db.getRowsModified()) this.changed()
   }
 
-  acknowledgeWorkResultPublication(taskId: string): boolean {
-    return this.transaction(() => {
+  private workResultFileExecution(work: BotWorkItem, item: BotWorkResultAttachment) {
+    const execution = this.getTask(item.sourceTaskId)
+    if (execution.botId !== work.botId || execution.workId !== (item.owner?.workId ?? work.id) ||
+        execution.threadId !== (item.owner?.threadId ?? work.threadId) ||
+        !matchesBotWorkAudience(work, execution.mockSource, execution.threadContext, execution.spaceId))
+      throw new BotError("CONFLICT", "成果附件与原群不一致。")
+    return execution
+  }
+
+  private canCloseAcceptedSubmission(work: BotBoardWorkItem, review: StoredWorkResultReview,
+    packet: BotWorkResultPublication): boolean {
+    const accepted = packet.accepted?.find(item => item.workId === work.id && item.executionTaskId === review.executionTaskId)
+    if (!accepted || !this.canAcceptSubmission(work, review) || packet.unavailableDependency ||
+        !["reported", "ready"].includes(packet.kind) ||
+        review.phase !== "settled" || review.incarnation !== packet.incarnation ||
+        !this.isCurrentWorkResult(work, packet) || this.getPendingWorkUserInput(work.id) ||
+        this.boardWorkPending(work) || work.backgroundBusy || work.pendingPeers) return false
+    // An explicit release approval is the only extra turn permitted after the worker's submission.
+    if (work.version !== accepted.expectedVersion + Number(work.lastExecution?.taskId !== packet.executionTaskId)) return false
+    const leadId = packet.sources?.[0]?.workId ?? packet.workId
+    const files = new Set(packet.attachments.filter(item => (item.owner?.workId ?? leadId) === work.id).map(item => item.file.name))
+    if (review.selectionReason && !files.size) return false
+    return (this.reviewRequiredFiles(review) ?? []).every(name => files.has(name))
+  }
+
+  private closeAcceptedSubmission(work: BotBoardWorkItem, summary: string): boolean {
+    const now = this.now()
+    return this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "done", {
+      actor: "bot", bumpEpoch: true,
+      lastCheck: { status: "progressed", summary, checkedAt: now, lastSuccessAt: now }
+    })
+  }
+
+  private applyPublishedWorkOutcome(work: BotBoardWorkItem, review: StoredWorkResultReview,
+    publication: BotWorkResultPublication, restoredAt?: number, pendingDelivery = false): boolean {
+    if (publication.attachments.length && !work.source && !work.featureSlug) {
+      const attachments = this.publishedBoardAttachments(work, publication)
+      if (attachments.length) this.saveBoardAttachments(publication.executionTaskId, attachments)
+    }
+    const intent = review.boardOutcome
+    const currentIntent = intent?.executionId === publication.executionTaskId ? intent.status : undefined
+    const comment = review.boardComment
+    if (comment?.executionId === publication.executionTaskId &&
+        (publication.kind === "ready" || publication.kind === "reported" ||
+          (publication.kind === "blocked" && currentIntent === "blocked")))
+      this.recordBoardComment(work.id, "bot", comment.key, comment.body, comment.executionId, restoredAt)
+    if (work.boardStatus !== "in_progress") return false
+    if (publication.kind === "interrupted") return false
+    const failedMember = !!publication.sources?.length && review.outcome?.state !== "completed"
+    const rejected = publication.kind === "blocked" || publication.kind === "needs_user" || failedMember
+    const silent = restoredAt !== undefined
+    if (rejected || currentIntent === "blocked") {
+      const reason = failedMember ? work.lastExecution?.error || "本轮未成功，请查看原任务。" :
+        rejected ? publication.summary : intent?.summary ?? publication.summary
+      const sinceAt = restoredAt ?? this.now()
+      if (this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "blocked", {
+        actor: "bot", silent, restoredAt,
+        blocked: { kind: "business", reason, actionHint: rejected ? "请前往原主会话处理" : intent?.actionHint, sinceAt },
+        lastCheck: { status: "failed", summary: reason, checkedAt: sinceAt, lastSuccessAt: work.lastCheck?.lastSuccessAt }
+      }) && !work.deletionPending && !work.deletionCommitted) return true
+    } else if (currentIntent === "ready_for_review") {
+      const summary = intent?.summary ?? publication.summary
+      const sinceAt = restoredAt ?? this.now()
+      if (!silent && work.completionPolicy === "bot_review") {
+        if (this.hasWorkFollowup(work.id)) return false
+        if (this.canCloseAcceptedSubmission(work, review, publication))
+          return !pendingDelivery && this.closeAcceptedSubmission(work, summary)
+      }
+      if (this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "in_review", {
+        actor: "bot", silent, restoredAt, review: { kind: "delivery", summary, sinceAt },
+        lastCheck: { status: "ready_for_review", summary, checkedAt: sinceAt, lastSuccessAt: sinceAt }
+      }) && !work.deletionPending && !work.deletionCommitted) return true
+    }
+    return false
+  }
+
+  /** One confirmed reply, but each member owns its own execution, comment, files and board decision. */
+  private applyCombinedWorkOutcomes(lead: BotWorkItem, packet: BotWorkResultPublication,
+    { destination, restoredAt, timelineOnly, pendingDelivery }: {
+      destination?: BotTask["mockSource"]; restoredAt?: number; timelineOnly?: boolean; pendingDelivery?: boolean
+    }): boolean {
+    if (!packet.sources?.length || !["reported", "ready", "blocked"].includes(packet.kind)) return false
+    let milestone = false
+    for (const source of packet.sources) {
+      if (source.workId === lead.id) continue
+      const work = this.getBoardWorkIfAttached(source.workId)
+      if (!work || work.botId !== lead.botId || work.threadId !== source.workThreadId ||
+          work.parentThreadId !== lead.parentThreadId || work.audienceKey !== lead.audienceKey ||
+          work.spaceId !== lead.spaceId || work.dispatchStopped || work.userControl || work.deletionPending ||
+          work.deletionCommitted || work.boardStatus === "cancelled" ||
+          (work.conversation && work.conversation.state !== "bound")) continue
+      if (restoredAt !== undefined && Math.max(work.updatedAt, work.activity?.updatedAt ?? 0) > restoredAt) continue
+      const review = this.workResultReview(work.id)
+      if (!review || review.phase !== "settled" || review.incarnation !== source.incarnation ||
+          review.requestTaskId !== source.requestTaskId || review.executionTaskId !== source.executionTaskId ||
+          review.resultDecisionSuperseded || !review.outcome) continue
+      // A new user turn or a manual board transition takes precedence over an older summary.
+      const failed = work.boardStatus === "blocked" && work.blockedInfo?.kind === "execution_failed" &&
+        review.outcome.state === "failed" && work.lastExecution?.taskId === source.executionTaskId
+      if (!timelineOnly && (work.state !== "active" || (work.boardStatus !== "in_progress" && !failed) ||
+          !this.rows(`SELECT 1 FROM bot_tasks t WHERE t.id=? AND t.work_id=? AND t.bot_id=? AND t.thread_id=?
+          AND t.claimed_board_epoch=? AND t.bound_board_status='in_progress' AND t.state=?
+          AND NOT EXISTS (SELECT 1 FROM bot_tasks n WHERE n.work_id=t.work_id AND n.rowid>t.rowid
+            AND n.injected_into IS NULL AND json_extract(n.origin_json,'$.kind') IN ('work','user','schedule'))`,
+          [source.executionTaskId, work.id, work.botId, work.threadId, work.boardEpoch, review.outcome.state])[0])) continue
+      this.saveWorkResultReview(work.id, { ...review, combinedPublicationId: packet.id })
+      if (timelineOnly) continue
+      const intent = review.boardOutcome?.executionId === source.executionTaskId ? review.boardOutcome : undefined
+      const summary = failed ? work.blockedInfo!.reason : intent?.summary || "已汇总到主对话"
+      const attachments = packet.attachments.filter(item => item.owner?.workId === work.id &&
+        item.owner.threadId === work.threadId && item.owner.incarnation === source.incarnation)
+      // Older combined fallback packets may describe only the lead's blocker.
+      // Preserve the member's own intent without accepting an undelivered result.
+      const member = { ...packet, ...source, summary, attachments,
+        ...(packet.kind === "blocked" && review.outcome.state === "completed"
+          ? { kind: "reported" as const, accepted: undefined } : {}) }
+      if (restoredAt === undefined) this.noteWorkActivity(work.id, summary, true, destination)
+      else {
+        // Preserve the original delivery time and read state without advancing the Bot's activity clock.
+        this.db.run("UPDATE bot_activity SET preview=?,updated_at=? WHERE kind='work' AND id=? AND updated_at<=?",
+          [this.activityPreview(summary), restoredAt, work.id, restoredAt])
+      }
+      if (this.applyPublishedWorkOutcome(work, review, member, restoredAt, pendingDelivery)) milestone = true
+    }
+    return milestone
+  }
+
+  /** A manual review still needs a revocable link to the unsent text and files. */
+  private trackImResult(packet: BotWorkResultPublication, receipts: string[]): void {
+    if (receipts.length !== packet.attachments.length + 1) return
+    const ref = JSON.stringify({ botId: packet.botId, receipts })
+    for (const id of receipts)
+      this.db.run("INSERT OR IGNORE INTO bot_work_commands(command_id,fingerprint,receipt) VALUES(?,?,?)",
+        ["im-accept:" + id, packet.id, ref])
+  }
+
+  private clearImResult(key: string): void {
+    this.db.run("DELETE FROM bot_work_commands WHERE command_id GLOB 'im-accept:*' AND fingerprint=?", [key])
+  }
+
+  /** Delivery and the corresponding acceptance share a transaction, including after restart. */
+  settleImResult(id: string, settle: () => void): void {
+    this.transaction(() => {
+      settle()
+      const row = this.rows("SELECT fingerprint,receipt FROM bot_work_commands WHERE command_id=?", ["im-accept:" + id])[0]
+      if (!row) return
+      const { receipts, botId } = JSON.parse(String(row.receipt)) as { receipts: string[]; botId: string }
+      if (!this.im.reportReceiptsDelivered(receipts)) return
+      const key = String(row.fingerprint)
+      this.clearImResult(key)
+      if (!this.workCommandReceipt<boolean>("published:" + key, key)) return
+      const packet = this.workCommandReceipt<BotWorkResultPublication>("prepared-publication:" + key, key) ??
+        this.workCommandReceipt<BotWorkResultPublication>("publication:" + key, key)
+      if (!packet || packet.botId !== botId) return
+      for (const item of packet.accepted ?? []) {
+        const source = packet.sources?.find(s => s.workId === item.workId) ?? packet
+        const work = this.getBoardWorkIfAttached(item.workId)
+        const review = work && this.workResultReview(work.id)
+        if (!work || !review || work.botId !== botId || source.workId !== work.id || source.workThreadId !== work.threadId ||
+            review.requestTaskId !== source.requestTaskId || review.executionTaskId !== source.executionTaskId ||
+            (work.id !== packet.workId && review.combinedPublicationId !== key)) continue
+        if (this.canCloseAcceptedSubmission(work, review, { ...packet, ...source }))
+          this.closeAcceptedSubmission(work, review.boardOutcome?.summary ?? packet.summary)
+      }
+    })
+  }
+
+  acknowledgeWorkResultPublication(taskId: string,
+    onPublished?: (packet: BotWorkResultPublication, externalReceipts?: readonly string[]) => void,
+    onBoardMilestone?: () => void): boolean {
+    let notice: { packet: BotWorkResultPublication; receipts?: string[] } | undefined
+    let boardMilestone = false
+    const first = this.transaction(() => {
       const publication = this.getWorkResultPublication(taskId)
       if (!publication) return false
       const key = `published:${publication.id}`
@@ -9169,7 +13460,7 @@ export class BotStore {
           if (source) for (const attachment of publication.attachments) {
             const index = prior.attachments.findIndex(item => item.sourceTaskId === attachment.sourceTaskId &&
               item.callId === attachment.callId && item.fileIndex === attachment.fileIndex &&
-              JSON.stringify(item.file) === JSON.stringify(attachment.file))
+              sameBotDeliveredFile(item.file, attachment.file))
             if (index >= 0) previousFiles.push({ file: attachment.file, outboxId: `im-personal-${source.id}:file:${index}` })
           }
         }
@@ -9178,27 +13469,95 @@ export class BotStore {
         const mirroredText = publication.moreAttachments
           ? `${summary}\n\n${workResultMoreAttachmentsLabel(publication.moreAttachments.count)}。请在 CmbCowork 中打开原任务。`
           : summary
-        if (task.mockSource) {
+        const destination = task.mockSource ?? task.origin.groupReplySource
+        // A withdrawn external route leaves no receipts. Never treat it as an App-only success.
+        if (!destination || (destination.transport === "im" && !task.spaceId))
+          notice = { packet: publication, receipts: destination ? [] : undefined }
+        let activityText = summary
+        this.workCommand(`group-report:${publication.workId}:${publication.responseMessageId ?? publication.id}`, publication.workId, () => publication.id)
+        if (destination?.transport === "im" && !destination.personal && !task.spaceId) {
+          const proof = this.im.validateSource(destination, task.botId, false)
+          if (!this.im.withdrawn(proof)) {
+            if (publication.attachments.length && this.im.groupReplyAllowed(task)) {
+              const work = this.getWork(task.botId, publication.workId)
+              for (const item of publication.attachments) this.workResultFileExecution(work, item)
+            }
+            const state = this.im.publishGroupPacket(publication,
+              { kind: "reply", source: proof, receipts: notice?.receipts }, this.groupReportText(publication))
+            if (state === "blocked") activityText = "原群已解除接入或更换了 Bot，结果保存在 App。"
+            else this.noteActivity("im", proof.bindingId, summary, true)
+          }
+        } else if (task.mockSource) {
           this.im.validateSource(task.mockSource, task.botId)
-          this.im.settle(task, "completed", mirroredText)
+          this.im.settle(task, "completed", mirroredText, undefined, false, notice?.receipts)
           for (const item of publication.attachments) {
-            const execution = this.getTask(item.sourceTaskId)
-            if (execution.workId !== (item.owner?.workId ?? publication.workId) || execution.threadId !== (item.owner?.threadId ?? publication.workThreadId) ||
-                !matchesBotWorkAudience(this.getWork(task.botId, publication.workId), execution.mockSource))
-              throw new BotError("CONFLICT", "成果附件与原群不一致。")
-            this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex)
+            const execution = this.workResultFileExecution(this.getWork(task.botId, publication.workId), item)
+            this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex, notice?.receipts)
           }
           if (!task.mockSource.personal) this.noteActivity("im", task.mockSource.bindingId, summary, true)
-        } else this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, mirroredText,
+        } else if (!task.spaceId) this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, mirroredText,
           publication.attachments.map(attachment => attachment.file), {
             threadId: publication.workThreadId,
             callIds: publication.attachments.map(attachment => attachment.callId), previousFiles
           })
-        if (!task.mockSource || task.mockSource.personal) this.noteActivity("bot", task.botId, summary, true)
-        this.noteWorkActivity(publication.workId, summary, true)
+        if ((!destination || destination.personal) && canAddressWorkResult(publication)) {
+          const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=?",
+            [publication.executionTaskId, task.botId, publication.workId])[0]
+          if (row) {
+            const execution = this.task(row)
+            if (!this.syncOwnerWorkResult(execution, publication))
+              this.im.publishAddressedReply(execution, summary, publication)
+          }
+        }
+        if ((!destination || destination.personal) && !task.spaceId && !task.origin.appGroupBindingId)
+          this.noteActivity("bot", task.botId, summary, true)
+        this.noteWorkActivity(publication.workId, activityText, true, destination)
+        const owner = this.workResultReview(publication.workId)
+        if (owner?.combined && owner.requestTaskId === publication.requestTaskId &&
+            owner.executionTaskId === publication.executionTaskId && publication.id.endsWith("-final"))
+          this.setCombinedPending(publication.workId, owner, false)
+        const work = this.getBoardWorkIfAttached(publication.workId)
+        if (work && task.claimedBoardEpoch === work.boardEpoch && task.boundBoardStatus === work.boardStatus &&
+            publication.id.endsWith("-final")) {
+          const review = this.workResultReview(work.id)
+          if (!review || review.executionTaskId !== publication.executionTaskId ||
+              review.requestTaskId !== publication.requestTaskId || review.phase === "retired") return true
+          const pendingDelivery = !!notice?.receipts && !this.im.reportReceiptsDelivered(notice.receipts)
+          boardMilestone = this.applyPublishedWorkOutcome(work, review, publication, undefined, pendingDelivery)
+          if (this.applyCombinedWorkOutcomes(work, publication, { destination, pendingDelivery })) boardMilestone = true
+          if (pendingDelivery && notice?.receipts) this.trackImResult(publication, notice.receipts)
+        }
         return true
       })
     })
+    if (first && boardMilestone) onBoardMilestone?.()
+    if (first && notice && (!notice.receipts || notice.receipts.length === 1 + notice.packet.attachments.length))
+      onPublished?.(notice.packet, notice.receipts)
+    return first
+  }
+
+  private syncOwnerWorkResult(execution: BotTask, publication: BotWorkResultPublication): boolean {
+    const sync = this.workSyncTarget(execution)
+    if (!sync || publication.groupAudience?.scopeId !== execution.threadContext?.groupScopeId) return false
+    // Unverified fallback notices can contain a worker's raw output.
+    if (publication.kind === "reported" && !publication.responseMessageId &&
+        !this.workCommandReceipt<boolean>(`confirmed:${publication.id}`, publication.id)) return false
+    for (const source of publication.sources ?? []) {
+      const row = this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND work_id=? AND thread_id=?",
+        [source.executionTaskId, execution.botId, source.workId, source.workThreadId])[0]
+      const grant = row && this.workSyncTarget(this.task(row))
+      if (!grant || grant.bindingId !== sync.bindingId || grant.grantVersion !== sync.grantVersion)
+        return false
+    }
+    // Use only the reviewed publication, never input files or the worker's file history.
+    const packet = publication.groupSyncAttachments
+      ? { ...publication, attachments: publication.groupSyncAttachments } : publication
+    if (packet.attachments.length) {
+      const work = this.getWork(execution.botId, packet.workId)
+      for (const item of packet.attachments) this.workResultFileExecution(work, item)
+    }
+    this.im.publishGroupPacket(packet, { kind: "sync", source: sync }, this.groupReportText(packet))
+    return true
   }
 
   private settleWorkReviewExecution(
@@ -9230,7 +13589,7 @@ export class BotStore {
       return true
     }
     if (task.origin.kind === "schedule" && silentFinal && task.state === "completed" &&
-        !review.delivery?.requiredFiles?.length && !this.workResultExecutionEvidence(task).deliveries.length) {
+        !this.reviewRequiredFiles(review)?.length && !this.workResultExecutionEvidence(task).deliveries.length) {
       this.retireWorkResultReview(work.id)
       return false
     }
@@ -9241,7 +13600,8 @@ export class BotStore {
       ? this.workReviewResultMessageId(work.threadId, review)
       : this.workResultExecutionEvidence(task).finalMessageId
     const updated: StoredWorkResultReview = {
-      ...review, phase: "waiting", reviewTaskId: undefined, executionTaskId: task.id,
+      ...review, phase: "waiting", combineReadyAt: undefined, reviewTaskId: undefined, executionTaskId: task.id,
+      ...(review.reportStage?.kind === "failure" && { reportStage: undefined }),
       executionIds: [...new Set([...review.executionIds, task.id])],
       outcome: {
         state: task.state,
@@ -9255,52 +13615,168 @@ export class BotStore {
         attachmentFailure ?? "输入检查未通过，本轮未执行。请查看原任务。")
       updated.phase = "settled"
     } else if (task.state === "interrupted" || task.state === "outcome_unknown") {
+      this.releaseCombinedSubmissions(work, updated)
       this.queueUnverifiedWorkReviewPublication(work, updated, "interrupted", "执行结果未确认，已有成果待核验。请查看原任务。")
       updated.phase = review.deliveryOnly ? "settled" : "interrupted"
     }
     this.saveWorkResultReview(work.id, updated)
-    this.noteWorkActivity(work.id, updated.phase === "waiting" && !review.deliveryOnly ? "等待主 Bot 汇报" : "已有成果待核验", false)
+    this.noteWorkActivity(
+      work.id,
+      updated.phase === "waiting" && !review.deliveryOnly ? "等待主 Bot 汇报" : "已有成果待核验",
+      false,
+      task.mockSource
+    )
     return true
   }
 
+  private deferWorkFailure(workId: string, review: StoredWorkResultReview): void {
+    this.saveWorkResultReview(workId, { ...review, phase: "waiting", reviewTaskId: undefined,
+      deferredFailureId: review.executionTaskId, reportStage: undefined })
+  }
+
   private settlePrivateWorkResult(task: BotTask): void {
-    if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "review") return
+    if (task.origin.kind !== "work_result" || !task.origin.review) return
     const review = this.workResultReview(task.origin.workId)
+    if (task.origin.review.phase !== "review") {
+      if (review?.combinedLeadId !== task.origin.workId || review.requestTaskId !== task.origin.review.requestTaskId ||
+          review.executionTaskId !== task.origin.executionTaskId || review.phase !== "settled") return
+      const id = `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
+      if (task.requestId === "confirm:" + id && this.workCommandReceipt<boolean>("confirmed:" + id, id)) return
+      if (task.requestId === id || task.requestId === "confirm:" + id)
+        this.setCombinedPending(task.origin.workId, review, false, "汇总投递未确认，成果保留在原任务中", task.mockSource)
+      return
+    }
     const work = review?.deliveryOnly
       ? this.reviewSettlementTarget(task.botId, task.origin.workId)
       : this.reviewTarget(task.botId, task.origin.workId, true)
     if (!work || !review || review.phase !== "checking" || review.reviewTaskId !== task.id) return
+    if (review.reportStage?.kind === "failure") return this.deferWorkFailure(work.id, review)
     this.queueUnverifiedWorkReviewPublication(work, review, "interrupted",
       "结果回传中断，已有执行记录和附件仍保留在原任务中。可以查看原任务，或在本对话说「继续处理结果」。")
     this.saveWorkResultReview(work.id, { ...review, phase: "interrupted" })
+    this.setCombinedPending(work.id, review, false, "汇总中断，成果保留在原任务中", task.mockSource)
+  }
+
+  /** A queued review can start late. Only disclose current status, never a later submission's evidence. */
+  private pendingWorkReportStatus(work: BotWorkItem, pending: PendingWorkReport[]) {
+    return pending.flatMap(({ workId, requestTaskId }) => {
+      const other = this.reviewSettlementTarget(work.botId, workId)
+      if (!other || other.parentThreadId !== work.parentThreadId || other.audienceKey !== work.audienceKey) return []
+      const review = this.workResultReview(workId)
+      const execution = review?.requestTaskId === requestTaskId ? review.repairTaskId ?? review.executionTaskId : requestTaskId
+      const state = this.rows("SELECT state FROM bot_tasks WHERE id=? AND work_id=?", [execution, workId])[0]?.state
+      if (!state || ["cancelled", "superseded", "interrupted", "outcome_unknown"].includes(String(state))) return []
+      if (state === "waiting_user" || other.boardStatus === "blocked") return [{ title: other.title, state: "needs_attention" }]
+      if (state === "queued" || state === "running") return [{ title: other.title, state }]
+      return review?.requestTaskId === requestTaskId && review.phase === "waiting"
+        ? [{ title: other.title, state: "awaiting_report" }] : []
+    })
   }
 
   /** Only dispatches admitted from this exact parent turn and user input belong
    * to the same synthesis. The source-command index avoids scanning task history. */
-  private combinedWorkResults(work: BotWorkItem, review: StoredWorkResultReview) {
+  private readCombinedBatch(work: BotWorkItem, review: StoredWorkResultReview) {
+    const members: { work: BotWorkItem; review: StoredWorkResultReview }[] = []
     const original = this.getTask(review.requestTaskId)
-    if (original.origin.kind !== "work") return []
+    if (original.origin.kind !== "work") return null
     const source = this.getTask(original.origin.sourceTaskId)
     if (["queued", "running", "waiting_user"].includes(source.state)) return undefined
+    const batch = createHash("sha256").update(JSON.stringify([
+      source.id, work.botId, work.parentThreadId, work.audienceKey, original.origin.sourceMessageIds
+    ])).digest("hex")
+    const key = "combined-first-report:" + batch
+    const first = this.workCommandReceipt<{ requestIds: string[] }>(key, batch)
+    const firstIds = new Set(first?.requestIds)
+    if (firstIds.has(review.requestTaskId)) return undefined
+    const pending: PendingWorkReport[] = []
+    let waitForAll = false
+    let urgent = false
+    let waitingForFirst = false
+    let reported = !!first
     const rows = this.rows(`SELECT DISTINCT t.* FROM bot_work_commands c JOIN bot_tasks t
       ON t.id=COALESCE(json_extract(c.receipt,'$.task.id'),json_extract(c.receipt,'$.id'))
       WHERE c.source_task_id=? AND t.bot_id=? AND json_extract(t.origin_json,'$.delivery.review')='combine'
       AND json_extract(t.origin_json,'$.sourceTaskId')=? ORDER BY t.rowid`, [source.id, work.botId, source.id])
-    const members: { work: BotWorkItem; review: StoredWorkResultReview; outcome: string }[] = []
     for (const row of rows) {
       const input = this.task(row)
       if (!input.workId || input.origin.kind !== "work" ||
           JSON.stringify(input.origin.sourceMessageIds) !== JSON.stringify(original.origin.sourceMessageIds) ||
-          !matchesBotWorkAudience(work, input.mockSource)) continue
-      if (["queued", "running", "waiting_user"].includes(input.state)) return undefined
+          !this.matchesTaskWorkAudience(work, input)) continue
+      if (firstIds.has(input.id)) {
+        // Keep the follow-up behind a queued or in-flight first review, including a yielded retry.
+        const lead = this.workResultReview(input.workId)
+        waitingForFirst ||= lead?.requestTaskId === input.id && (lead.phase === "waiting" || lead.phase === "checking")
+        continue
+      }
       const other = this.reviewSettlementTarget(work.botId, input.workId)
-      const member = other && this.workResultReview(other.id)
-      if (!other || other.parentThreadId !== work.parentThreadId || !member || member.requestTaskId !== input.id ||
-          member.phase === "retired" || !member.outcome) continue
-      if (member.phase === "executing" || this.workReviewBackground(other, member) === "waiting") return undefined
-      members.push({ work: other, review: member, outcome: member.outcome.text })
+      if (!other || other.parentThreadId !== work.parentThreadId || other.audienceKey !== work.audienceKey) continue
+      const member = this.workResultReview(other.id)
+      // Check the frozen dispatch even if its worker has not yet started.
+      if (input.origin.delivery?.waitForAll !== false || input.origin.delivery?.confirmBeforeSending ||
+          member?.delivery?.confirmBeforeSending || member?.delivery?.waitForAll || member?.deliveryOnly)
+        waitForAll = true
+      const active = ["queued", "running", "waiting_user"].includes(input.state)
+      const checkingFailure = member?.requestTaskId === input.id && member.reportStage?.kind === "failure"
+      if (checkingFailure && member.phase === "settled") reported = true
+      if (active || (member?.requestTaskId === input.id && member.phase === "executing") ||
+          (checkingFailure && member.phase === "checking")) {
+        urgent ||= input.state === "waiting_user" || (other.boardStatus === "blocked" && !checkingFailure)
+        pending.push({ workId: other.id, requestTaskId: input.id })
+        continue
+      }
+      if (!member || member.requestTaskId !== input.id) continue
+      // Interrupted runs own a separate notice. They cannot lead or join a new synthesis.
+      if (member.phase !== "waiting" || !member.outcome) continue
+      if (this.workReviewBackground(other, member) === "waiting" || !this.canQueueWorkResultReviewDuringTake(other, member)) {
+        pending.push({ workId: other.id, requestTaskId: input.id })
+        continue
+      }
+      urgent ||= member.boardOutcome?.status === "blocked"
+      members.push({ work: other, review: member })
     }
-    return members
+    // The continuation tool is bound to the lead execution. A failure can be
+    // handled immediately without freezing siblings or spending the timed report.
+    const failure = members.find(({ review: item }) => item.outcome?.state === "failed" &&
+      item.deferredFailureId !== item.executionTaskId && !item.deliveryOnly)
+    return { members, failure, first, pending, waitForAll, waitingForFirst, reported, urgent, batch, key }
+  }
+
+  private combinedWorkResults(work: BotWorkItem, review: StoredWorkResultReview,
+    groups: Map<string, ReturnType<BotStore["readCombinedBatch"]>>, wakeAt?: (at: number) => void) {
+    const group = groups.get(review.requestTaskId) ?? this.readCombinedBatch(work, review)
+    if (group === null) return { members: [] }
+    if (!group) return undefined
+    const { members, failure, first, pending, waitForAll, waitingForFirst, reported, urgent, batch, key } = group
+    const lead = failure ?? members[0]
+    // The indexed scan can encounter a sibling before the lead. Reserve the
+    // snapshot for the lead alone, so its own input and ownership checks still run.
+    if (!groups.has(review.requestTaskId)) {
+      for (const member of members) groups.set(member.review.requestTaskId, member === lead ? group : null)
+      if (lead && lead.work.id !== work.id) return undefined
+    }
+    if (pending.length && failure) {
+      for (const sibling of members) {
+        if (sibling !== failure) pending.push({ workId: sibling.work.id, requestTaskId: sibling.review.requestTaskId })
+      }
+      return { members: [failure], reportStage: { kind: "failure" as const, waitForAll, pending } }
+    }
+    if (waitingForFirst) return undefined
+    if (!pending.length) return {
+      members: failure ? [failure, ...members.filter(item => item !== failure)] : members,
+      reportStage: reported ? { kind: "remaining" as const } : undefined
+    }
+    if (first || waitForAll || !members.some(item => item.review.outcome?.state === "completed")) return undefined
+    const now = this.now()
+    const deadline = Math.min(...members.map(item => item.review.combineReadyAt ?? now)) + COMBINE_WAIT_MS
+    if (!urgent && now < deadline) {
+      if (review.combineReadyAt === undefined) this.saveWorkResultReview(work.id, { ...review, combineReadyAt: now })
+      wakeAt?.(deadline)
+      return undefined
+    }
+    // Freeze one cut in the same transaction as admission. Later retries, restarts
+    // and even replacement of the first work's review cannot release it twice.
+    this.workCommand(key, batch, () => ({ botId: work.botId, requestIds: members.map(item => item.review.requestTaskId) }))
+    return { members, reportStage: { kind: "partial" as const, pending } }
   }
 
   private combinedEvidence(work: BotWorkItem, review: StoredWorkResultReview) {
@@ -9308,16 +13784,41 @@ export class BotStore {
       const member = this.reviewSettlementTarget(work.botId, ref.workId)
       const result = member && this.workResultReview(member.id)
       if (!member || member.parentThreadId !== work.parentThreadId || member.audienceKey !== work.audienceKey ||
-          result?.requestTaskId !== ref.requestTaskId || result.executionTaskId !== ref.executionTaskId || !result.outcome)
+          result?.phase !== "settled" || result.requestTaskId !== ref.requestTaskId ||
+          result.executionTaskId !== ref.executionTaskId || !result.outcome)
         return []
       return [{ work: member, review: result, outcome: result.outcome }]
     })
   }
 
-  private advanceWorkResultReviews(): void {
+  /** Keep the original batch boundary, including a partial already reserved
+   * for delivery. Only exact, still-bound submissions can be reviewed again. */
+  private releaseCombinedSubmissions(work: BotWorkItem, review: StoredWorkResultReview, pendingNotice = false): void {
+    if (review.combinedLeadId !== work.id) return
+    const [next, ...others] = this.combinedEvidence(work, review).filter(({ work: member, review: sibling }) =>
+      (!member.userControl || sibling.deliveryOnly) && sibling.combinedLeadId === work.id &&
+        !sibling.combinedPublicationId && !sibling.resultDecisionSuperseded)
+    this.setCombinedPending(work.id, review, false)
+    review.combined = []
+    review.combinedLeadId = pendingNotice ? work.id : undefined
+    if (!next) return
+    const remaining: StoredWorkResultReview = {
+      ...next.review, phase: "waiting", combinedLeadId: undefined, reportStage: review.reportStage,
+      delivery: { ...next.review.delivery, confirmBeforeSending: !!(review.delivery?.confirmBeforeSending ||
+        next.review.delivery?.confirmBeforeSending) },
+      combined: others.map(item => ({ workId: item.work.id, requestTaskId: item.review.requestTaskId,
+        executionTaskId: item.review.executionTaskId }))
+    }
+    this.saveWorkResultReview(next.work.id, remaining)
+    this.setCombinedPending(next.work.id, remaining, true)
+  }
+
+  private advanceWorkResultReviews(wakeAt?: (at: number) => void): void {
+    const groups = new Map<string, ReturnType<BotStore["readCombinedBatch"]>>()
     for (const row of this.rows(`SELECT id,bot_id,work_review_json FROM bot_work_items
       WHERE json_extract(work_review_json,'$.phase') IN ('waiting','checking','executing')`)) {
       let review = JSON.parse(String(row.work_review_json)) as StoredWorkResultReview
+      if (groups.get(review.requestTaskId) === null) continue
       if (this.isHeldWorkReviewRepair(String(row.id), review)) continue
       const work = review.deliveryOnly ? this.reviewSettlementTarget(String(row.bot_id), String(row.id)) :
         this.reviewTarget(String(row.bot_id), String(row.id), true)
@@ -9334,18 +13835,21 @@ export class BotStore {
       if (review.phase !== "waiting" || !outcome) continue
       if (!this.canQueueWorkResultReviewDuringTake(work, review)) continue
       const background = this.workReviewBackground(work, review)
-      if (background === "waiting") continue
+      if (background === "waiting" || this.newerWorkReviewUser(work, review)) continue
       if (review.delivery?.review === "combine" && !review.combined) {
-        const members = this.combinedWorkResults(work, review)
-        if (!members || (members.length && members[0].work.id !== work.id)) continue
-        const others = members.slice(1)
-        review = { ...review, combined: others.map(member => ({ workId: member.work.id,
+        const group = this.combinedWorkResults(work, review, groups, wakeAt)
+        if (!group) continue
+        const { members, reportStage } = group
+        review = { ...review, reportStage, combined: reportStage?.kind === "failure" ? undefined : members.slice(1).map(member => ({ workId: member.work.id,
           requestTaskId: member.review.requestTaskId, executionTaskId: member.review.executionTaskId })),
-          delivery: { ...review.delivery, confirmBeforeSending: members.some(item => item.review.delivery?.confirmBeforeSending) } }
+          delivery: { ...review.delivery, confirmBeforeSending: !!review.delivery.confirmBeforeSending ||
+            members.some(item => item.review.delivery?.confirmBeforeSending) } }
         this.saveWorkResultReview(work.id, review)
-        for (const member of others) this.saveWorkResultReview(member.work.id, { ...member.review, phase: "settled" })
       }
-      if (this.newerWorkReviewUser(work, review)) continue
+      if (review.combined && !review.combinedLeadId) {
+        this.setCombinedPending(work.id, review, true)
+        review.combinedLeadId = work.id
+      }
       if (review.deliveryOnly && !review.reviewTaskId) {
         const reported = outcome.state === "completed" && background === "settled" &&
           review.attempts === 0 && review.repairs === 0
@@ -9365,9 +13869,11 @@ export class BotStore {
       }
       const origin: BotWorkResultOrigin = {
         kind: "work_result", workId: work.id, workThreadId: work.threadId, workTitle: "原任务",
+        ...(review.combined?.length ? { combinedCount: 1 + review.combined.length } : {}),
         executionTaskId: review.executionTaskId, executionState: outcome.state,
         review: { requestTaskId: review.requestTaskId, phase: "review", attempt: review.attempts + 1,
-          ...(review.delivery?.confirmBeforeSending ? { previewInWork: true as const } : {}) }
+          ...(review.delivery?.confirmBeforeSending || (review.reportStage?.kind === "failure" && review.reportStage.waitForAll)
+            ? { previewInWork: true as const } : {}) }
       }
       const id = `work-result-review-${review.requestTaskId}-${review.attempts + 1}`
       this.db.run(`INSERT INTO bot_reply_outbox(task_id,target_bot_id,message,origin_json) VALUES (?,?,?,?)
@@ -9547,6 +14053,8 @@ export class BotStore {
 
   /** Share only this turn's outcome; the independent conversation still owns the full transcript. */
   private recordWorkResult(task: BotTask, result?: string, files?: BotDeliveredFile[], includeRequestContext = true): void {
+    // The peer outbox owns this reply, including interruption recovery.
+    if (task.boundBoardStatus === "done" || this.isCollaborationExecution(task)) return
     if (this.settleWorkReviewExecution(task, result, false)) return
     if (
       !task.workId ||
@@ -9562,6 +14070,10 @@ export class BotStore {
       !work ||
       work.id !== task.workId ||
       work.source ||
+      work.taskOriginKind === "manual" ||
+      (task.boundBoardStatus === "in_review" && task.origin.kind === "user") ||
+      isBoardCommentTurn(task) ||
+      work.boardStatus === "cancelled" ||
       this.workDeletionRecord(work.botId, work.id) ||
       (work.conversation && work.conversation.state !== "bound")
     )
@@ -9598,6 +14110,9 @@ export class BotStore {
       ? projectedWorkTitle(work.title, flags) : "原任务"
     const origin: BotWorkResultOrigin = {
       kind: "work_result",
+      ...(task.origin.appGroupBindingId && task.threadContext?.mode === "independent" ? {
+        appGroupBindingId: task.origin.appGroupBindingId, appGroupGrantVersion: task.origin.appGroupGrantVersion
+      } : {}),
       workId: work.id,
       workTitle: title,
       workThreadId: work.threadId,
@@ -9671,6 +14186,14 @@ export class BotStore {
   }
 
   private flushWorkResult(row: Record<string, unknown>, origin: BotWorkResultOrigin): void {
+    const discard = (reason = "汇总未发送，成果保留在原任务中") => {
+      this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
+      if (!origin.review || origin.review.phase === "review") return
+      const pending = this.workResultReview(origin.workId)
+      if (pending?.combinedLeadId === origin.workId && pending.requestTaskId === origin.review.requestTaskId &&
+          pending.executionTaskId === origin.executionTaskId)
+        this.setCombinedPending(origin.workId, pending, false, reason)
+    }
     const bot = this.rows("SELECT archived,deleting FROM bots WHERE id=?", [row.target_bot_id])[0]
     const work = this.rows(
       "SELECT source_json,conversation_json,thread_id,dispatch_stopped FROM bot_work_items WHERE id=? AND bot_id=? AND detached=0",
@@ -9698,8 +14221,7 @@ export class BotStore {
     }
     const binding = origin.review
     if (binding && work.dispatch_stopped) {
-      this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
-      return
+      return discard()
     }
     const review = binding?.phase === "review" ? this.workResultReview(origin.workId) : undefined
     if (binding?.phase === "review") {
@@ -9716,18 +14238,32 @@ export class BotStore {
       }
     }
     const execution = binding ? this.getTask(origin.executionTaskId) : undefined
-    const source = execution?.mockSource
+    let source = execution?.mockSource
+    if (execution?.origin.appGroupBindingId) origin = { ...origin, appGroupBindingId: execution.origin.appGroupBindingId,
+      appGroupGrantVersion: execution.origin.appGroupGrantVersion, groupReplySource: execution.origin.groupReplySource }
     if (binding) {
       const owner = this.getWork(String(row.target_bot_id), origin.workId)
       if (execution?.botId !== owner.botId || execution.workId !== owner.id || execution.threadId !== owner.threadId ||
-          !matchesBotWorkAudience(owner, source)) {
-        this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
-        return
+          !this.matchesWorkResultAudience(owner, execution)) {
+        return discard()
       }
       if (source) {
-        try { this.im.validateSource(source, owner.botId) } catch {
-          this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
-          return
+        const groupReport = source.transport === "im" && !source.personal && !owner.spaceId
+        if (groupReport && (binding.phase !== "confirm" || !this.im.groupReplyAllowed(execution))) {
+          // Reviewing the original work and recording its result are local operations.
+          this.im.validateSource(source, owner.botId, false)
+          if (binding.phase === "confirm") {
+            const reason = "原群无法接收发送确认，成果已保存在 App。"
+            if (!origin.combinedCount) this.noteWorkActivity(owner.id, reason, true, source)
+            return discard(reason)
+          }
+          this.restoreNativeGroupWork(owner, source.bindingId)
+          origin = { ...origin, appGroupBindingId: execution.threadContext?.groupScopeId ?? source.bindingId, groupReplySource: source }
+          source = undefined
+        } else {
+          try { this.im.validateSource(source, owner.botId) } catch {
+            return discard()
+          }
         }
       }
     }
@@ -9764,9 +14300,9 @@ export class BotStore {
     this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [row.task_id])
   }
 
-  flushReplies(): boolean {
+  flushReplies(wakeAt?: (at: number) => void): boolean {
     return this.transaction(() => {
-      this.advanceWorkResultReviews()
+      this.advanceWorkResultReviews(wakeAt)
       const capacity =
         500 - Number(this.rows("SELECT COUNT(*) AS n FROM bot_tasks WHERE state='queued'")[0].n)
       if (capacity <= 0) return false
@@ -9786,7 +14322,10 @@ export class BotStore {
           BotTaskOrigin,
           { kind: "bot" }
         >
-        const root = this.rows("SELECT state FROM bot_tasks WHERE id=?", [origin.rootTaskId])[0]
+        const ownerSql = "SELECT id,state,bot_id,space_id,thread_id,work_id,origin_json,thread_context_json,mock_source_json FROM bot_tasks WHERE id=?"
+        const root = this.rows(ownerSql, [origin.rootTaskId])[0]
+        const rootOrigin = root && JSON.parse(String(root.origin_json)) as BotTaskOrigin
+        const caller = origin.upstreamTaskId ? this.rows(ownerSql, [origin.upstreamTaskId])[0] : root
         const group = origin.groupId
           ? this.groups().find((item) => item.id === origin.groupId)
           : undefined
@@ -9796,10 +14335,19 @@ export class BotStore {
         const departedCancellation = Boolean(cancelledSource && botTaskGroupId(this.task(cancelledSource)) === group?.id)
         const groupAllowed =
           !origin.groupId ||
-          (group &&
+          (group && target && rootOrigin && botTaskGroupId({ origin: rootOrigin }) === group.id &&
+            caller && !caller.mock_source_json && this.roomReplyThread(origin, target.id, this.task(caller)) &&
             !group.deleting &&
-            group.memberIds.includes(target?.id ?? "") &&
+            group.memberIds.includes(target.id) &&
             (group.memberIds.includes(origin.fromBotId) || departedCancellation))
+        // This child was dispatched before its exact caller moved off the private
+        // thread. Resolve only the return hop, then apply the normal ancestry checks.
+        if (target && origin.upstreamTaskId && !origin.groupId && !origin.sourceTaskId &&
+            !origin.returnWorkId && !origin.rootWorkId && !origin.returnProjectThreadId &&
+            caller?.bot_id === target.id && caller.work_id &&
+            this.task(caller).origin.collaborationExecution?.parentThreadId === target.threadId) {
+          origin.returnWorkId = origin.rootWorkId = String(caller.work_id)
+        }
         const work =
           origin.returnWorkId && target
             ? this.rows("SELECT state FROM bot_work_items WHERE id=? AND bot_id=?", [
@@ -9807,12 +14355,29 @@ export class BotStore {
                 target.id
               ])[0]
             : null
+        const appBinding = rootOrigin?.appGroupBindingId
+        // Pending receipts from older Apps only carry the root and the immediate upstream task.
+        if (!origin.sourceTaskId && appBinding) origin.sourceTaskId = origin.upstreamTaskId ?? origin.rootTaskId
         const sourceTask = origin.sourceTaskId
           ? this.rows("SELECT * FROM bot_tasks WHERE id=?", [origin.sourceTaskId])[0]
           : undefined
         const sourceOwner = sourceTask ? this.task(sourceTask) : undefined
         const source = sourceOwner?.mockSource
+        // An upstream receipt resumes the direct caller. Older handoffs already persisted
+        // the root request, so delivery after an upgrade uses the same project thread.
+        const projectThread = !source && !origin.groupId && !origin.returnWorkId && caller?.space_id && !caller.work_id
+          ? String(caller.thread_id) : undefined
         let sourceAllowed = !origin.sourceTaskId || Boolean(sourceOwner)
+        if (appBinding) {
+          const producer = this.rows("SELECT thread_id,thread_context_json FROM bot_tasks WHERE id=? AND bot_id=?",
+            [row.task_id, origin.fromBotId])[0]
+          const producerScope = producer?.thread_context_json &&
+            readBotThreadContext(producer.thread_context_json, String(producer.thread_id))?.groupScopeId
+          const rootContext = root.thread_context_json ? readBotThreadContext(root.thread_context_json, String(root.thread_id)) : undefined
+          sourceAllowed = Boolean(sourceOwner && sourceOwner.botId === target?.id && caller?.id === sourceOwner.id &&
+            producerScope && producerScope === sourceOwner.threadContext?.groupScopeId &&
+            this.currentAppPeerGroup({ botId: String(root.bot_id), origin: rootOrigin, threadContext: rootContext }, sourceOwner))
+        }
         if (source && sourceOwner) {
           const channel = this.external(source)
           try {
@@ -9832,7 +14397,8 @@ export class BotStore {
           !["cancelled", "interrupted"].includes(String(root.state)) &&
           (!origin.upstreamTaskId ||
             this.upstreamReplySource(origin, target.id, origin.returnWorkId)) &&
-          groupAllowed && sourceAllowed
+          groupAllowed && sourceAllowed && (!origin.groupId || !source) &&
+          (!projectThread || this.currentProjectMainSource(String(caller.id), target.id, projectThread))
         )
           this.enqueue(
             {
@@ -9844,7 +14410,8 @@ export class BotStore {
                 : String(row.message)
             },
             departedCancellation ? { ...origin, replyFiles: undefined, outputFiles: undefined } : origin,
-            source
+            source,
+            projectThread
           )
         else {
           // Preserve the result for exchange/history, without automatically running or reopening
@@ -9871,15 +14438,215 @@ export class BotStore {
     })
   }
 
-  schedules(): BotSchedule[] {
-    return this.rows("SELECT payload FROM bot_schedules ORDER BY rowid").map((row) =>
+  templateRoutines(botId:string): BotSchedule[] {
+    return this.rows("SELECT payload FROM bot_schedules WHERE bot_id=? ORDER BY id", [botId])
+      .map(row=>JSON.parse(String(row.payload)) as BotSchedule)
+  }
+  schedules(scope: "all" | "enabled" = "all"): BotSchedule[] {
+    // ORDER BY rowid alone can make SQLite scan every historical one-shot on each timer tick.
+    const source = scope === "enabled"
+      ? `bot_schedules INDEXED BY bot_schedules_reserved WHERE ${RESERVED_SCHEDULE} AND json_extract(payload,'$.enabled')=1`
+      : "bot_schedules"
+    return this.rows(`SELECT payload FROM ${source} ORDER BY rowid`).map((row) =>
       JSON.parse(String(row.payload))
     )
   }
 
+  /** Called inside the save transaction, including when reusing a previous one-shot ID. */
+  private assertScheduleCapacity(): void {
+    const [row] = this.rows(`SELECT count(*) AS total FROM (
+      SELECT id FROM bot_schedules WHERE ${RESERVED_SCHEDULE}
+      UNION
+      SELECT id FROM bot_schedules WHERE id IN (
+        SELECT json_extract(origin_json,'$.scheduleId') FROM bot_tasks
+        WHERE state IN ('queued','running','waiting_user') AND json_extract(origin_json,'$.kind')='schedule'
+      )
+    )`)
+    if (Number(row.total) > BOT_SCHEDULE_LIMIT) throw new BotError("CONFLICT", "例行任务已达上限")
+  }
+
+  private writeSchedule(schedule: BotSchedule): void {
+    this.db.run(`INSERT INTO bot_schedules (id,bot_id,payload,work_id) VALUES (?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,work_id=excluded.work_id`,
+      [schedule.id, schedule.botId, JSON.stringify(schedule), schedule.workId ?? null])
+  }
+
+  listBoardWorkWakeups(workId: string): BotSchedule[] {
+    return this.rows(`SELECT payload FROM bot_schedules WHERE work_id=? AND json_type(payload,'$.taskWakeup')='object'
+      ORDER BY json_extract(payload,'$.enabled') DESC, json_extract(payload,'$.nextRunAt') ASC, id`, [workId])
+      .map(row => JSON.parse(String(row.payload)) as BotSchedule)
+  }
+
+  boardNextWakeups(workIds: readonly string[]): Map<string, { at: number; mode: BotTaskWakeup["mode"] }> {
+    const next = new Map<string, { at: number; mode: BotTaskWakeup["mode"] }>()
+    if (!workIds.length) return next
+    const rows = this.rows(`SELECT work_id, json_extract(payload,'$.nextRunAt') AS next_run_at,
+      json_extract(payload,'$.taskWakeup.mode') AS mode FROM bot_schedules
+      WHERE work_id IN (SELECT value FROM json_each(?)) AND json_extract(payload,'$.enabled')=1
+      AND json_type(payload,'$.taskWakeup')='object' AND json_extract(payload,'$.nextRunAt') IS NOT NULL
+      ORDER BY id`, [JSON.stringify(workIds)])
+    for (const row of rows) {
+      const id = String(row.work_id)
+      const at = Date.parse(String(row.next_run_at))
+      if (Number.isFinite(at) && at < (next.get(id)?.at ?? Infinity))
+        next.set(id, { at, mode: row.mode as BotTaskWakeup["mode"] })
+    }
+    return next
+  }
+
+  private boardWakeupSchedule(workId: string, scheduleId: string, expectedVersion?: number): BotSchedule {
+    const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND work_id=?", [scheduleId, workId])[0]
+    const schedule = row && JSON.parse(String(row.payload)) as BotSchedule
+    if (!schedule?.taskWakeup)
+      throw new BotError("NOT_FOUND", "任务定时计划不存在")
+    if (expectedVersion !== undefined && schedule.version !== expectedVersion)
+      throw new BotError("CONFLICT", "计划已改变，请重新打开后再操作")
+    return schedule
+  }
+
+  private saveTaskWakeup(
+    work: BotBoardWorkItem, input: BotScheduleInput, taskWakeup: BotTaskWakeup, prior?: BotSchedule, now = this.now()
+  ): BotSchedule {
+    const nextRunAt = input.enabled ? computeNextTaskWakeupAt(input, new Date(now)) : null
+    if (input.enabled && !nextRunAt) throw new BotError("INVALID_INPUT", "执行时间必须在未来")
+    const saved: BotSchedule = {
+      ...input, taskWakeup, nextRunAt, timezone: "Asia/Shanghai",
+      id: prior?.id ?? randomUUID(), version: (prior?.version ?? 0) + 1,
+      botId: work.botId, workId: work.id, audienceKey: work.audienceKey,
+      ...(!work.source ? { desktopWork: true } : {})
+    }
+    this.writeSchedule(saved)
+    this.assertScheduleCapacity()
+    if (prior) this.cancelUnstartedScheduleTasks("schedule_id", prior.id)
+    this.changed()
+    return saved
+  }
+
+  saveBoardWorkWakeup(value: unknown): BotSchedule {
+    const { workId, scheduleId, expectedVersion, mode, reason, ...timing } = parseBoardWakeupSave(value)
+    return this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      if (work.featureSlug)
+        throw new BotError("CONFLICT", "特性卡暂不支持定时计划")
+      if (work.boardStatus === "done" || work.boardStatus === "cancelled")
+        throw new BotError("CONFLICT", "已结束的任务不能安排唤醒")
+      const prior = scheduleId ? this.boardWakeupSchedule(workId, scheduleId, expectedVersion) : undefined
+      if (prior?.taskWakeup?.createdBy === "bot") {
+        const saved = this.saveTaskWakeup(work, { ...timing, name: prior.name, message: prior.message }, prior.taskWakeup, prior)
+        this.bumpWorkFollowupEpoch(work.id)
+        return saved
+      }
+      return this.saveTaskWakeup(work, {
+        ...timing, name: "任务定时计划", message: reason || (mode === "remind_only" ? work.title : "定时唤醒检查任务进展")
+      }, { createdBy: "user", mode, kind: timing.frequency === "once" ? "once" : "periodic", reason }, prior)
+    })
+  }
+
+  deleteBoardWorkWakeup(value: unknown): void {
+    const { workId, scheduleId, expectedVersion } = parseBoardWakeupDelete(value)
+    this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      const schedule = this.boardWakeupSchedule(workId, scheduleId, expectedVersion)
+      this.deleteTaskWakeup(scheduleId)
+      if (schedule.taskWakeup?.createdBy === "bot") this.bumpWorkFollowupEpoch(work.id)
+    })
+  }
+
+  private bumpWorkFollowupEpoch(workId: string): void {
+    this.db.run("UPDATE bot_work_items SET followup_epoch=followup_epoch+1 WHERE id=?", [workId])
+  }
+
+  private deleteTaskWakeup(scheduleId: string): void {
+    this.db.run("DELETE FROM bot_schedules WHERE id=?", [scheduleId])
+    this.cancelUnstartedScheduleTasks("schedule_id", scheduleId)
+    this.changed()
+  }
+
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput & { cancel?: false }, now?: number): BotSchedule
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now?: number): BotWorkFollowupResult
+  setBotWorkFollowup(task: BotTask, input: BotWorkFollowupInput, now = this.now()): BotWorkFollowupResult {
+    const workId = task.workId
+    if (!workId) throw new BotError("CONFLICT", "只能为当前任务预约跟进")
+    return this.transaction(() => {
+      const work = this.getBoardWork(workId)
+      this.assertWorkNotDeleting(work)
+      if (work.botId !== task.botId || work.boardEpoch !== task.claimedBoardEpoch)
+        throw new BotError("CONFLICT", "任务状态已变化，无法预约跟进")
+      if (work.boardStatus === "in_review")
+        throw new BotError(
+          "CONFLICT",
+          '当前任务处于审核中。如果用户只是提问，请直接回复评论且不要预约跟进；如果用户明确要求继续执行或安排定时跟进，请先调用 bot_work_update(status="in_progress") 恢复进行中，再调用 bot_work_set_followup。'
+        )
+      if (work.boardStatus !== "in_progress")
+        throw new BotError("CONFLICT", "当前任务未处于进行中，无法预约跟进")
+      if (work.followupEpoch !== task.claimedFollowupEpoch)
+        throw new BotError("CONFLICT", "用户已调整或取消定时跟进，本轮不再覆盖")
+      const plan = parseBotWorkFollowup(input, now)
+      const row = this.rows(`SELECT payload FROM bot_schedules WHERE work_id=?
+        AND json_extract(payload,'$.taskWakeup.createdBy')='bot'
+        AND json_extract(payload,'$.taskWakeup.kind')='bot_followup' LIMIT 1`, [work.id])[0]
+      const prior = row ? JSON.parse(String(row.payload)) as BotSchedule : undefined
+      if (!plan) {
+        if (prior) this.deleteTaskWakeup(prior.id)
+        return { cancelled: true, hadFollowup: Boolean(prior) }
+      }
+      return this.saveTaskWakeup(
+        work,
+        plan,
+        { createdBy: "bot", mode: "check_in", kind: "bot_followup", reason: plan.message },
+        prior,
+        now
+      )
+    })
+  }
+
+  private hasQueuedBoardWork(work: BotBoardWorkItem): boolean {
+    return this.rows("SELECT 1 FROM bot_tasks WHERE thread_id=? AND state='queued' LIMIT 1", [work.threadId]).length > 0
+  }
+
+  private enqueueBoardCheck(
+    work: BotBoardWorkItem, scheduleId: string, requestId: string,
+    taskWakeup: BotTaskWakeup & { scheduledAt: string }, message: string
+  ): BotTask {
+    return this.enqueue({ botId: work.botId, workId: work.id, requestId, message },
+      { kind: "schedule", scheduleId, taskWakeup: { ...taskWakeup, workId: work.id } }, work.source)
+  }
+
+  enqueueBoardCheckNow(work: BotBoardWorkItem, operationId: string): BotTask {
+    if (work.boardStatus !== "in_progress" || work.dispatchStopped)
+      throw new BotError("CONFLICT", "任务需要在进行中且未暂停")
+    this.requireBoardBot(work.botId)
+    if (this.hasRunningBoardWork(work.id) || this.hasQueuedBoardWork(work))
+      throw new BotError("CONFLICT", "任务正在执行或排队，请稍后检查")
+    const reason = "用户手动立即检查"
+    const scheduleId = `${MANUAL_TASK_CHECK_PREFIX}${work.id}:${operationId}`
+    return this.enqueueBoardCheck(work, scheduleId, scheduleId, {
+      createdBy: "user", mode: "check_in", kind: "once", reason, scheduledAt: new Date(this.now()).toISOString()
+    }, reason)
+  }
+
   schedulesWithPendingOccurrences(): BotSchedule[] {
-    const schedules = this.schedules()
-    const oneShots = new Map(schedules.filter(schedule => schedule.desktopWork && schedule.workId &&
+    // A task plan belongs to its original conversation, even if the Bot has since
+    // changed channels. Resolve titles for all pages without opening each task.
+    const all = this.schedules()
+    const ids = all.flatMap(item => item.taskWakeup && item.workId ? [item.workId] : [])
+    const owners = new Map((ids.length ? this.rows(`SELECT id,bot_id,audience_key,title,board_status
+      FROM bot_work_items WHERE id IN (SELECT value FROM json_each(?))
+        AND (space_id IS NULL OR audience_key='space:'||space_id)
+        AND detached=0 AND deleting=0 AND (conversation_json IS NULL OR json_extract(conversation_json,'$.state')='bound')`,
+      [JSON.stringify(ids)]) : []).map(row => [String(row.id), row]))
+    const schedules = all.filter(schedule => {
+      if (!schedule.taskWakeup) return true
+      const owner = schedule.workId && owners.get(schedule.workId)
+      if (!owner || owner.bot_id !== schedule.botId || owner.audience_key !== (schedule.audienceKey ?? "desktop"))
+        return false
+      schedule.workTitle = String(owner.title)
+      if (owner.board_status === "done" || owner.board_status === "cancelled") schedule.workUnavailable = true
+      return true
+    })
+    const oneShots = new Map(schedules.filter(schedule => !schedule.taskWakeup && schedule.desktopWork && schedule.workId &&
       schedule.frequency === "once" && !schedule.enabled && schedule.lastTriggeredAt)
       .map(schedule => [schedule.id, schedule]))
     if (!oneShots.size) return schedules
@@ -9903,8 +14670,12 @@ export class BotStore {
     return work
   }
 
-  private requireDesktopWorkScheduleTarget(bot: BotDefinition, workId: string): void {
-    const work = this.scopedScheduleWork(bot, workId)
+  private requireDesktopWorkScheduleTarget(
+    bot: BotDefinition,
+    workId: string,
+    audience = "desktop"
+  ): void {
+    const work = this.scopedScheduleWork(bot, workId, audience)
     if (work.state !== "active") throw new BotError("CONFLICT", "原任务已完成，无法安排执行")
     if (work.dispatchStopped) throw new BotError("CONFLICT", "原任务已停止，请先明确继续原任务")
   }
@@ -10039,7 +14810,7 @@ export class BotStore {
             AND (c.continuation_result_json IS NULL OR c.state IN ('accepted','cancelled'))) OR
           ${WITHDRAWN_WORK_PEER_RESULT} OR ${PENDING_OBSERVED_EXECUTION}) AS launcher_without_result
         FROM bot_tasks t WHERE bot_id=? AND work_id=? AND thread_id=? AND ${OBSERVABLE_WORK_RESULT}
-        AND t.state!='cancelled'
+        AND t.state!='cancelled' AND t.bound_board_status IS NOT 'done'
         ${before.length ? "AND (t.updated_at,t.rowid)<(?,?)" : ""}
         ORDER BY updated_at DESC,rowid DESC LIMIT ?`, [work.botId, work.id, work.threadId, ...before, before.length ? 32 : 1])
       const row = candidates.shift()
@@ -10101,7 +14872,8 @@ export class BotStore {
     const bot = this.getBot(task.botId)
     if ((task.state !== "running" && !(allowQueued && task.state === "queued")) ||
         task.workId || (task.mockSource && task.mockSource.transport !== "im") ||
-        task.threadId !== (task.mockSource ? this.im.thread(task.mockSource) : bot.threadId) ||
+        task.threadId !== (task.mockSource ? this.im.thread(task.mockSource) : bot.threadId) &&
+          !this.projectConfigForThread(task.threadId, task.botId) ||
         task.origin.kind !== "schedule" || !task.origin.observation || bot.archived || bot.deleting)
       throw new BotError("CONFLICT", "不是当前已接受的工作观察")
     return { bot, task, scheduleId: task.origin.scheduleId, observation: task.origin.observation }
@@ -10111,7 +14883,7 @@ export class BotStore {
     const { bot, task, observation } = this.liveScheduledWorkObservation(taskId)
     if (observation.expiresAt && Date.parse(observation.expiresAt) <= this.now())
       throw new BotError("CONFLICT", "本次观察已过期")
-    return this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, task.mockSource?.audienceKey)
+    return this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, this.taskWorkAudience(task))
   }
 
   /** An internal, bounded read and its decision commit together, without running an agent. */
@@ -10119,13 +14891,15 @@ export class BotStore {
     const commandId = `schedule-observation:${taskId}`
     return this.transaction(() => this.workCommand(commandId, commandId, () => {
       const { bot, task, scheduleId, observation } = this.liveScheduledWorkObservation(taskId, true)
-      const current = this.schedules().find(item => item.id === scheduleId && item.botId === bot.id)
+      const current = this.findSchedule(scheduleId, bot.id)
+      const cancelled = this.rows("SELECT board_status FROM bot_work_items WHERE bot_id=? AND id=?",
+        [bot.id, observation.workId])[0]?.board_status === "cancelled"
       let snapshot: BotScheduledWorkSnapshot | undefined
       let error: string | undefined
       const expired = observation.expiresAt && Date.parse(observation.expiresAt) <= this.now()
-      if (!expired) {
+      if (!expired && !cancelled) {
         try {
-          snapshot = this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, task.mockSource?.audienceKey)
+          snapshot = this.scheduledWorkSnapshot(bot, observation.workId, observation.lastSuccessful?.result, this.taskWorkAudience(task))
         } catch (cause) {
           if (!(cause instanceof BotError) || !["CONFLICT", "NOT_FOUND"].includes(cause.code)) throw cause
           error = cause.message
@@ -10134,8 +14908,8 @@ export class BotStore {
       const kind = error ? "failed" : snapshot && shouldNotifyScheduledWork(observation, snapshot) ? "notify" : "silent"
       const ends = observation.mode === "until_work_completed" && snapshot?.workState === "completed"
       if (current?.workMonitor?.generation === observation.generation) {
-        const ended = expired ? "expired" : error ? "unavailable" : ends ? "condition" : current.workMonitor.ended
-        this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [JSON.stringify({
+        const ended = expired ? "expired" : cancelled || error ? "unavailable" : ends ? "condition" : current.workMonitor.ended
+        this.writeSchedule({
           ...current,
           ...(ended ? { enabled: false, nextRunAt: null } : {}),
           version: current.version + 1,
@@ -10143,7 +14917,7 @@ export class BotStore {
             ...(snapshot ? { lastSuccessful: {
               ...snapshot, result: snapshot.result ?? current.workMonitor.lastSuccessful?.result
             } } : {}) }
-        }), scheduleId])
+        })
       }
       this.transition(task.id, error ? "failed" : "completed", error ?? null)
       if (kind !== "silent") {
@@ -10187,14 +14961,15 @@ export class BotStore {
       const task = this.getTask(taskId)
       const bot = this.getBot(task.botId)
       const reminder = task.origin.kind === "schedule" ? task.origin.fixedReminder : undefined
-      const threadId = task.mockSource && !task.mockSource.personal ? this.im.thread(task.mockSource) : bot.threadId
+    const threadId = task.mockSource && !task.mockSource.personal ? this.im.thread(task.mockSource) :
+      this.projectConfigForThread(task.threadId, bot.id)?.mainThreadId ?? bot.threadId
       if (!reminder || task.origin.kind !== "schedule" || task.workId ||
           (task.mockSource && task.mockSource.transport !== "im") || task.threadId !== threadId ||
           bot.archived || bot.deleting || task.state !== "queued")
         throw new BotError("CONFLICT", "不是当前已接受的固定提醒")
       const { scheduleId } = task.origin
       if (reminder.expiresAt && Date.parse(reminder.expiresAt) <= this.now()) {
-        const current = this.schedules().find(item => item.id === scheduleId && item.botId === bot.id)
+        const current = this.findSchedule(scheduleId, bot.id)
         if (current?.fixedReminder && current.fixedReminder.expiresAt === reminder.expiresAt) this.expireSchedule(current)
       } else this.queueScheduledPublication(task, reminder.scheduledAt, task.message, false)
       this.transition(taskId, "completed")
@@ -10252,7 +15027,7 @@ export class BotStore {
         const { fixedReminder: reminder, scheduleId } = task.origin
         if (!reminder?.expiresAt || Date.parse(reminder.expiresAt) > this.now())
           throw new BotError("CONFLICT", "当前提醒尚未失效")
-        const current = this.schedules().find(item => item.id === scheduleId && item.botId === task.botId)
+        const current = this.findSchedule(scheduleId, task.botId)
         if (current?.fixedReminder?.expiresAt === reminder.expiresAt &&
             !current.enabled && current.lastTriggeredAt &&
             Date.parse(current.runAt ?? "") === Date.parse(reminder.scheduledAt))
@@ -10266,47 +15041,60 @@ export class BotStore {
         throw new BotError("CONFLICT", "工作观察通知内容已变化")
       const text = deliveredText ?? publication.text
       if (task.mockSource) this.im.settle(task, "completed", text)
-      else this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, text)
+      else if (!task.threadId.startsWith("bot-space-"))
+        this.im.mirrorPersonal({ ...task, createdAt: publication.sourceCreatedAt }, text)
       if (task.mockSource && !task.mockSource.personal)
         this.noteActivity("im", task.mockSource.bindingId, text, true)
-      else this.noteActivity("bot", task.botId, text, true)
+      else if (task.spaceId) this.noteActivity("project", task.threadId, text, true)
+      else if (!task.threadId.startsWith("bot-space-")) this.noteActivity("bot", task.botId, text, true)
       this.db.run("DELETE FROM bot_reply_outbox WHERE task_id=?", [taskId])
       this.changed()
       return true
     })
   }
 
-  private cancelUnstartedScheduleTasks(scheduleId: string): void {
+  private cancelUnstartedScheduleTasks(target: "schedule_id" | "work_id" | "taskWakeup", id: string): void {
+    const filter = target === "schedule_id" ? "json_extract(origin_json,'$.scheduleId')=?"
+      : target === "taskWakeup" ? "work_id=? AND json_type(origin_json,'$.taskWakeup')='object'"
+      : "work_id=?"
     this.db.run(
       `UPDATE bot_tasks SET state='cancelled', updated_at=?,
         origin_json=CASE WHEN work_id IS NOT NULL AND injected_into IS NULL
           THEN json_set(origin_json,'$.workInputWithdrawn',json('true')) ELSE origin_json END
-        WHERE state='queued' AND continuation_checkpoint_id IS NULL AND json_extract(origin_json,'$.scheduleId')=?`,
-      [this.now(), scheduleId]
+        WHERE state='queued' AND continuation_checkpoint_id IS NULL AND injected_into IS NULL
+        AND json_extract(origin_json,'$.kind')='schedule' AND ${filter}`,
+      [this.now(), id]
     )
   }
 
   private expireSchedule(schedule: BotSchedule): void {
-    this.cancelUnstartedScheduleTasks(schedule.id)
-    this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [JSON.stringify({
+    this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
+    this.writeSchedule({
       ...schedule, enabled: false, nextRunAt: null, version: schedule.version + 1,
       ...(schedule.workMonitor ? { workMonitor: { ...schedule.workMonitor, ended: "expired" } } : {}),
       ...(schedule.fixedReminder ? { fixedReminder: { ...schedule.fixedReminder, ended: "expired" } } : {})
-    }), schedule.id])
+    })
     this.changed()
   }
 
   private scheduleToolUserRequest(bot: BotDefinition, source: BotConversationToolSource): BotTask {
     const task = this.getTask(source.taskId)
-    if (task.botId !== bot.id || !this.isWorkManagementTurn(task))
+    if (task.botId !== bot.id || !this.isWorkManagementTurn(task) ||
+        (task.spaceId && !task.mockSource && !this.currentProjectMainSource(task.id, bot.id, task.threadId)))
       throw new BotError("CONFLICT", "请在例行任务所属的主对话中明确交办")
     return task
   }
 
-  private savedSchedule(botId: string, id: string): BotSchedule {
-    const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?", [id, botId])[0]
-    if (!row) throw new BotError("CONFLICT", "原例行已删除，不会重新创建")
+  findSchedule(id: string, botId?: string): BotSchedule | undefined {
+    const row = this.rows("SELECT bot_id,payload FROM bot_schedules WHERE id=?", [id])[0]
+    if (!row || (botId !== undefined && row.bot_id !== botId)) return
     return JSON.parse(String(row.payload)) as BotSchedule
+  }
+
+  private savedSchedule(botId: string, id: string): BotSchedule {
+    const schedule = this.findSchedule(id, botId)
+    if (!schedule) throw new BotError("CONFLICT", "原例行已删除，不会重新创建")
+    return schedule
   }
 
   replayDesktopScheduleEdit(botId: string, id: string, { source, fingerprint }: BotScheduleToolEdit): BotSchedule | undefined {
@@ -10325,15 +15113,48 @@ export class BotStore {
   }
 
   private bindRoutineWork(schedule: BotSchedule, bot: BotDefinition, source?: BotTask, workspace?: BotWorkWorkspace,
-    group?: ReturnType<BotStore["desktopWorkGroup"]>): BotSchedule {
+    group?: ReturnType<BotStore["desktopWorkGroup"]>, projectThread?: string): BotSchedule {
     if (schedule.workId || schedule.workMonitor || schedule.fixedReminder) return schedule
+    // A peer in a shared room or IM continuation must run in that same conversation.
+    if (source?.origin.kind === "bot" && source.origin.requestedRoutine && (source.mockSource || source.origin.groupId))
+      return schedule
     // A legacy routine can be edited while its old main-thread turn is still active.
-    const parentThread = group?.threadId ?? source?.threadId ?? bot.threadId
+    const parentThread = projectThread ?? group?.threadId ?? source?.threadId ?? bot.threadId
     if (schedule.version > 1 && this.hasPendingScheduleTurn(schedule.id, parentThread)) return schedule
     const workId = randomUUID()
+    const project = !group && !source?.mockSource ? this.projectConfigForThread(parentThread, bot.id) : null
     this.insertWorkItem(workId, bot.id, parentThread, schedule.name, schedule.message,
-      group ? { ...group.scope, desktopWorkId: workId } : source?.mockSource, workspace)
+      group ? { ...group.scope, desktopWorkId: workId } : source?.mockSource, workspace,
+      { spaceId: project?.spaceId, projectId: project?.projectId, routine: true,
+        ...(project && source ? { imOwnerBinding: this.projectWorkOwner(bot.id, project.spaceId, source) } : {}),
+        ...(projectThread ? { syncToGroup: false } : {}) })
     return { ...schedule, workId, dedicatedWork: true }
+  }
+
+  private scheduleThread(schedule: BotSchedule, defaultThread: string): string {
+    const parent =
+      schedule.workId &&
+      this.rows("SELECT parent_thread_id FROM bot_work_items WHERE id=? AND bot_id=?", [
+        schedule.workId,
+        schedule.botId
+      ])[0]?.parent_thread_id
+    if (parent) return String(parent)
+    const source =
+      schedule.sourceTaskId &&
+      this.rows("SELECT thread_id FROM bot_tasks WHERE id=? AND bot_id=?", [
+        schedule.sourceTaskId,
+        schedule.botId
+      ])[0]?.thread_id
+    if (source) return String(source)
+    if (schedule.audienceKey?.startsWith("im:")) {
+      const bindingId = schedule.audienceKey.slice(3)
+      const route = this.rows(
+        "SELECT thread_id FROM bot_im_context_conversations WHERE binding_id=? AND bot_id=?",
+        [bindingId, schedule.botId]
+      )[0]
+      if (route) return String(route.thread_id)
+    }
+    return defaultThread
   }
 
   saveSchedule(
@@ -10348,16 +15169,23 @@ export class BotStore {
     return this.transaction(() => {
       const bot = this.getBot(botId)
       if (bot.archived || bot.deleting) throw new BotError("CONFLICT", "请先恢复 Bot")
-      const priorRow = existing && this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?", [existing.id, botId])[0]
-      const prior = priorRow ? JSON.parse(String(priorRow.payload)) as BotSchedule : undefined
+      const prior = existing && this.findSchedule(existing.id, botId)
       const source = sourceTaskId ? this.getTask(sourceTaskId) : undefined
       const imSource = source?.mockSource
       const group = execution && "imConversationId" in execution && execution.imConversationId
         ? this.desktopWorkGroup(botId, execution.imConversationId) : undefined
-      const audience = prior?.audienceKey ?? imSource?.audienceKey ?? group?.scope.audienceKey ?? "desktop"
+      // Resolve again in the transaction, after the host has resolved the directory.
+      const projectThread = execution && "projectMainThreadId" in execution ? execution.projectMainThreadId : undefined
+      const project = projectThread ? this.requireProjectThread(botId, projectThread) : undefined
+      if (project && (group || source || followUpRequest || existing ||
+          (!execution?.workId && (execution?.workspace?.kind !== "project" || execution.workspace.projectId !== project.projectId))))
+        throw new BotError("CONFLICT", "例行任务需要使用当前项目的工作目录。")
       const requested = followUpRequest?.input
       const requestedReminder = requested && "kind" in requested ? requested : undefined
       const toolExecution = execution && "source" in execution ? execution : undefined
+      if (prior?.taskWakeup)
+        throw new BotError("CONFLICT", "请通过任务看板管理任务唤醒")
+      const peerRoutine = source?.origin.kind === "bot" && source.origin.expectsReply ? source.origin.requestedRoutine : undefined
       if (existing && (!prior || prior.botId !== botId || prior.version !== existing.version))
         throw new BotError("CONFLICT", "例行任务已改变，请刷新后重试")
       const toolEdit = existing?.tool
@@ -10390,7 +15218,7 @@ export class BotStore {
           !(prior?.desktopWork || prior?.workMonitor || prior?.fixedReminder)))
         throw new BotError("CONFLICT", "原例行的编辑范围已变化")
       if ((execution && existing) || (prior?.desktopWork && source?.workId && prior.workId !== source.workId) ||
-          (sourceTaskId && execution && toolExecution?.source.taskId !== sourceTaskId))
+          (sourceTaskId && execution && !peerRoutine && toolExecution?.source.taskId !== sourceTaskId))
         throw new BotError("CONFLICT", "工作例行的执行目标和渠道不能变更")
       if (followUpRequest && (execution || (sourceTaskId && followUpRequest.source.taskId !== sourceTaskId) ||
           (prior && !(requestedReminder ? prior.fixedReminder : prior.workMonitor))))
@@ -10403,18 +15231,39 @@ export class BotStore {
           ["frequency", "runAt", "runAtTime", "weekday", "intervalMinutes"] as const
         ).some((key) => prior[key] !== input[key])
       const changedExecution = prior && (changedTiming || prior.message !== input.message)
-      if (source) {
+      const peerGroup = peerRoutine && source ? botTaskGroupId(source) : undefined
+      if (peerRoutine && source) {
+        if (source.state !== "running" || source.botId !== botId || this.taskRootCancelled(source) ||
+            prior || followUpRequest || (!imSource && source.threadContext?.groupScopeId) ||
+            !execution || !("operationId" in execution) ||
+            execution.operationId !== "peer:" + source.id || execution.workId || group ||
+            JSON.stringify(input) !== JSON.stringify(peerRoutine))
+          throw new BotError("CONFLICT", "只能按原用户交办创建这一条例行任务")
+        if (peerGroup) {
+          const room = this.getGroup(peerGroup)
+          if (room.deleting || !room.memberIds.includes(botId)) throw new BotError("CONFLICT", "Bot 已离开原群聊")
+        }
+        if (imSource) this.im.execution(source)
+      } else if (source) {
         if (source.botId !== botId || !this.hasWorkUserRequest(source.id))
           throw new BotError("CONFLICT", "例行任务需要当前用户直接交办")
         if (source.mockSource ? source.mockSource.transport !== "im" : !source.workId || source.origin.kind !== "user")
           throw new BotError("CONFLICT", "例行任务渠道来源无效")
-        if (prior && (prior.audienceKey ?? "desktop") !== (source.mockSource?.audienceKey ?? "desktop"))
+        if (prior && (prior.audienceKey ?? "desktop") !== botTaskAudience(source))
           throw new BotError("CONFLICT", "例行任务不属于当前会话")
         if (prior && source.workId && prior.workId !== source.workId)
           throw new BotError("CONFLICT", "任务中的例行只能继续当前任务")
       }
       const toolSource = toolExecution?.source ?? followUpRequest?.source ?? toolEdit?.source
       const userRequest = source ?? (toolSource ? this.scheduleToolUserRequest(bot, toolSource) : undefined)
+      const scopeThreadId = prior ? this.scheduleThread(prior, bot.threadId)
+        : peerRoutine && source ? source.threadId : projectThread ?? group?.threadId ?? (imSource ? this.external(imSource).thread(imSource) : userRequest?.threadId ?? bot.threadId)
+      const scheduleContext = this.contexts.get(botId, scopeThreadId)
+      if (prior && input.enabled && (scheduleContext?.revision ?? 0) !== (prior.contextRevision ?? 0))
+        throw new BotError("CONFLICT", "原例行任务的会话范围已变化，请在目标会话重新创建。")
+      const audience = prior?.audienceKey ?? (peerGroup ? `group:${peerGroup}` : userRequest ? this.taskWorkAudience(userRequest)
+        : project ? `space:${project.spaceId}`
+        : scheduleContext?.groupScopeId ? `im:${scheduleContext.groupScopeId}` : group?.scope.audienceKey ?? "desktop")
       const originalSourceTaskId = prior ? prior.sourceTaskId : userRequest?.id
       const workId = prior ? prior.workId : execution?.workId ?? source?.workId
       if ((followUpRequest || prior?.fixedReminder || prior?.workMonitor) && source && !this.isWorkManagementTurn(source))
@@ -10423,14 +15272,21 @@ export class BotStore {
         throw new BotError("CONFLICT", "任务中的例行只能继续当前任务")
       if (source && (execution?.workId || requestedMonitor)) {
         const work = this.assertWorkAudience(source, execution?.workId ?? requestedMonitor!.workId)
-        if (!matchesBotWorkAudience(work, imSource)) throw new BotError("CONFLICT", "任务所属会话已变化")
+        if (!matchesBotWorkAudience(work, imSource, scheduleContext, source.spaceId))
+          throw new BotError("CONFLICT", "任务所属会话已变化")
       }
       const save = () => {
-        if (!existing && Number(this.rows("SELECT count(*) AS total FROM bot_schedules")[0].total) >= 200)
-          throw new BotError("CONFLICT", "例行任务已达上限")
+        if (workId && !requestedMonitor && !requestedReminder && !prior?.workMonitor && !prior?.fixedReminder &&
+            (!prior?.dedicatedWork || execution?.workId)) {
+          const work = this.getWork(bot.id, workId)
+          if (work.taskOriginKind !== "chat" ||
+              work.boardStatus === "todo" || work.boardStatus === "in_review" ||
+              work.boardStatus === "done" || work.boardStatus === "cancelled")
+            throw new BotError("CONFLICT", "看板任务请通过任务定时计划或预约跟进安排唤醒")
+        }
         if (workId && (execution || input.enabled)) {
-          if (audience === "desktop")
-            this.requireDesktopWorkScheduleTarget(bot, workId)
+          if (audience === "desktop" || audience.startsWith("space:"))
+            this.requireDesktopWorkScheduleTarget(bot, workId, audience)
           else {
             const work = this.getWork(botId, workId)
             if (work.audienceKey !== audience ||
@@ -10499,17 +15355,23 @@ export class BotStore {
             ...(prior?.delivery || toolExecution?.delivery ? { delivery: prior?.delivery ?? toolExecution?.delivery } : {}),
             ...(!input.enabled && prior?.workUnavailable ? { workUnavailable: true } : {})
           }),
-          id: prior?.id ?? randomUUID(),
-          botId,
-          version: (prior?.version ?? 0) + 1,
-          nextRunAt: next,
-          timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          lastTriggeredAt: changedExecution ? undefined : prior?.lastTriggeredAt
-        }, bot, prior ? (prior.sourceTaskId ? this.getTask(prior.sourceTaskId) : undefined) : userRequest, toolExecution?.workspace, group)
-        this.db.run(
-          "INSERT OR REPLACE INTO bot_schedules VALUES (?, ?, ?)",
-          [schedule.id, botId, JSON.stringify(schedule)]
+            contextRevision: prior ? prior.contextRevision : scheduleContext?.revision,
+            id: prior?.id ?? randomUUID(),
+            botId,
+            version: (prior?.version ?? 0) + 1,
+            nextRunAt: next,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            lastTriggeredAt: changedExecution ? undefined : prior?.lastTriggeredAt
+          },
+          bot,
+          prior ? (prior.sourceTaskId ? this.getTask(prior.sourceTaskId) : undefined) : userRequest,
+          execution?.workspace,
+          group,
+          projectThread
         )
+        this.db.run("INSERT OR REPLACE INTO bot_schedules (id,bot_id,payload,work_id) VALUES (?,?,?,?)",
+          [schedule.id, schedule.botId, JSON.stringify(schedule), schedule.workId ?? null])
+        this.assertScheduleCapacity()
         // A one-shot disables itself when it queues its occurrence. A name edit
         // preserves that accepted trigger unless it also explicitly pauses it.
         const triggeredOnce = prior?.frequency === "once" && !prior.enabled &&
@@ -10518,13 +15380,13 @@ export class BotStore {
         const paused = !input.enabled && (!triggeredOnce || existing?.pauseRequested === true)
         // Already-started work, including checkpoint continuations, settles on its original receipt.
         if (changedExecution || monitorChanged || reminderChanged || paused)
-          this.cancelUnstartedScheduleTasks(schedule.id)
+          this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
         this.changed()
         return schedule
       }
       if (!execution && !followUpRequest && !toolEdit) return save()
       const fingerprint = toolEdit?.fingerprint ?? createHash("sha256").update(JSON.stringify(execution
-        ? [execution.workId, input, ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : []),
+        ? [execution.workId, input, ...(projectThread ? [projectThread] : []), ...(group ? [group.scope.bindingId] : []), ...(toolExecution?.explicitSkill ? [toolExecution.explicitSkill, toolExecution.workspace] : toolExecution?.workspace ? [toolExecution.workspace] : []),
           ...(toolExecution?.delivery && Object.keys(toolExecution.delivery).length ? [toolExecution.delivery] : [])]
         : [followUpRequest?.input, existing?.id, input])).digest("hex")
       const command = toolSource ? `tool:${toolSource.taskId}:${toolSource.callId}`
@@ -10539,18 +15401,19 @@ export class BotStore {
 
   removeSchedule(id: string, version: number): void {
     this.transaction(() => {
-      const schedule = this.schedules().find((item) => item.id === id)
+      const schedule = this.findSchedule(id)
       if (!schedule || schedule.version !== version)
         throw new BotError("CONFLICT", "例行任务已改变，请刷新后重试")
+      if (schedule.taskWakeup) throw new BotError("CONFLICT", "请通过任务看板管理任务唤醒")
       this.db.run("DELETE FROM bot_schedules WHERE id=?", [id])
-      this.cancelUnstartedScheduleTasks(id)
+      this.cancelUnstartedScheduleTasks("schedule_id", id)
       this.changed()
     })
   }
 
   desktopWorkScheduleForDispatch(task: BotTask): BotSchedule | undefined {
     if (task.state !== "queued" || !task.workId || task.mockSource ||
-        task.origin.kind !== "schedule" || task.origin.observation || task.origin.fixedReminder ||
+        task.origin.kind !== "schedule" || task.origin.observation || task.origin.fixedReminder || task.origin.taskWakeup ||
         this.taskCheckpoint(task.id)) return
     const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?",
       [task.origin.scheduleId, task.botId])[0]
@@ -10573,11 +15436,8 @@ export class BotStore {
   }
 
   private pauseUnavailableWorkSchedule(schedule: BotSchedule): void {
-    this.cancelUnstartedScheduleTasks(schedule.id)
-    this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-      JSON.stringify({ ...schedule, enabled: false, nextRunAt: null, workUnavailable: true, version: schedule.version + 1 }),
-      schedule.id
-    ])
+    this.cancelUnstartedScheduleTasks("schedule_id", schedule.id)
+    this.writeSchedule({ ...schedule, enabled: false, nextRunAt: null, workUnavailable: true, version: schedule.version + 1 })
     this.changed()
   }
 
@@ -10615,22 +15475,50 @@ export class BotStore {
       LIMIT 1`, [schedule.workId, schedule.botId, schedule.id]).length > 0
   }
 
-  fireSchedule(schedule: BotSchedule, nextRunAt: string | null, settleObservation = false): void {
-    this.transaction(() => {
-      const row = this.rows("SELECT payload FROM bot_schedules WHERE id=? AND bot_id=?", [schedule.id, schedule.botId])[0]
-      let latest = row ? JSON.parse(String(row.payload)) as BotSchedule : undefined
+  fireSchedule(schedule: BotSchedule, nextRunAt: string | null, settleObservation = false): BotTaskReminder | undefined {
+    return this.transaction(() => {
+      let latest = this.findSchedule(schedule.id, schedule.botId)
       if (
         !latest ||
         latest.version !== schedule.version ||
         !latest.enabled ||
         latest.nextRunAt !== schedule.nextRunAt
       )
-        return
+        return undefined
+      if (latest.taskWakeup)
+        return this.fireTaskWakeup(latest, latest.taskWakeup, nextRunAt)
+      if (latest.workId && !latest.workMonitor && !latest.fixedReminder) {
+        const work = this.getBoardWorkIfAttached(latest.workId)
+        if (!work || work.boardStatus === "done" || work.boardStatus === "cancelled") {
+          this.pauseUnavailableWorkSchedule(latest)
+          return undefined
+        }
+        if (work.boardStatus === "todo" || work.boardStatus === "in_review" ||
+            (work.boardStatus === "blocked" && work.taskOriginKind !== "chat")) {
+          this.advanceSchedule(latest, nextRunAt)
+          return undefined
+        }
+      }
       const bot = this.getBot(latest.botId)
       let lastTriggeredAt = latest.lastTriggeredAt
       let fixedReminderTaskId: string | undefined
       let observationTaskId: string | undefined
       const source = latest.sourceTaskId ? this.getTask(latest.sourceTaskId) : undefined
+      // Reminders can outlive an unbind/rebind to the same Bot and physical thread.
+      if (!latest.workId && !source?.mockSource && latest.audienceKey?.startsWith("space:") &&
+          (!source || latest.audienceKey !== botTaskAudience(source) ||
+            !this.currentProjectMainSource(source.id, bot.id, source.threadId))) {
+        this.pauseUnavailableWorkSchedule(latest)
+        return
+      }
+      const peerGroup = source?.origin.kind === "bot" && source.origin.requestedRoutine ? source.origin.groupId : undefined
+      if (peerGroup) {
+        const room = this.getGroup(peerGroup)
+        if (room.deleting || !room.memberIds.includes(bot.id)) {
+          this.pauseUnavailableWorkSchedule(latest)
+          return
+        }
+      }
       let scheduleSource = source?.mockSource
       if (!scheduleSource && latest.groupWorkSchedule && latest.workId) {
         try {
@@ -10638,26 +15526,36 @@ export class BotStore {
         } catch (error) {
           if (!(error instanceof BotError) || error.code !== "NOT_FOUND") throw error
           this.pauseUnavailableWorkSchedule(latest)
-          return
+          return undefined
         }
       }
-      if (((latest.desktopWork || latest.dedicatedWork) && !latest.workId) ||
-          (latest.audienceKey?.startsWith("im:") && latest.audienceKey !== scheduleSource?.audienceKey)) {
+      const context = this.contexts.get(bot.id, this.scheduleThread(latest, bot.threadId))
+      if ((latest.contextRevision ?? 0) !== (context?.revision ?? 0)) {
         this.pauseUnavailableWorkSchedule(latest)
-        return
+        return undefined
+      }
+      const audience = context?.groupScopeId
+        ? "im:" + context.groupScopeId
+        : scheduleSource?.audienceKey
+      if (
+        ((latest.desktopWork || latest.dedicatedWork) && !latest.workId) ||
+        (latest.audienceKey?.startsWith("im:") && latest.audienceKey !== audience)
+      ) {
+        this.pauseUnavailableWorkSchedule(latest)
+        return undefined
       }
       const expiresAt = latest.workMonitor?.expiresAt ?? latest.fixedReminder?.expiresAt
       if (expiresAt && Date.parse(expiresAt) <= this.now()) {
         this.expireSchedule(latest)
-        return
+        return undefined
       }
       if (latest.workId && !scheduleSource) {
         try {
-          this.requireDesktopWorkScheduleTarget(bot, latest.workId)
+          this.requireDesktopWorkScheduleTarget(bot, latest.workId, latest.audienceKey)
         } catch (error) {
           if (!(error instanceof BotError) || !["CONFLICT", "NOT_FOUND"].includes(error.code)) throw error
           this.pauseUnavailableWorkSchedule(latest)
-          return
+          return undefined
         }
       }
       if (scheduleSource) {
@@ -10665,22 +15563,18 @@ export class BotStore {
           this.im.validateSource(scheduleSource, source ? this.im.continuationOwner(source) : bot.id)
           if (latest.workId) {
             const work = this.getWork(bot.id, latest.workId)
-            if (!matchesBotWorkAudience(work, scheduleSource) || work.state !== "active" || work.dispatchStopped)
+            if (
+              !matchesBotWorkAudience(work, scheduleSource, source?.threadContext, source?.spaceId) ||
+              work.state !== "active" ||
+              work.dispatchStopped
+            )
               throw new BotError("CONFLICT", "原任务已完成或停止，例行任务已暂停")
           }
         } catch {
-          if (latest.workId) this.cancelUnstartedScheduleTasks(latest.id)
-          this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-            JSON.stringify({
-              ...latest,
-              enabled: false,
-              nextRunAt: null,
-              version: latest.version + 1
-            }),
-            latest.id
-          ])
+          if (latest.workId) this.cancelUnstartedScheduleTasks("schedule_id", latest.id)
+          this.writeSchedule({ ...latest, enabled: false, nextRunAt: null, version: latest.version + 1 })
           this.changed()
-          return
+          return undefined
         }
       }
       if (!bot.archived) {
@@ -10702,6 +15596,7 @@ export class BotStore {
             {
               kind: "schedule",
               scheduleId: latest.id,
+              ...(peerGroup ? { groupId: peerGroup } : {}),
               ...(latest.explicitSkill ? { explicitSkill: latest.explicitSkill } : {}),
               ...(latest.delivery ? { delivery: latest.delivery } : {}),
               ...(source ? { sourceTaskId: source.id } : {}),
@@ -10712,7 +15607,8 @@ export class BotStore {
                 fixedReminder: { ...latest.fixedReminder, scheduledAt: latest.nextRunAt! }
               } : {})
             },
-            scheduleSource
+            scheduleSource, !scheduleSource && !latest.workId && latest.audienceKey?.startsWith("space:")
+              ? source?.threadId : undefined
           )
           if (latest.fixedReminder) fixedReminderTaskId = task.id
           if (latest.workMonitor && settleObservation) observationTaskId = task.id
@@ -10726,14 +15622,65 @@ export class BotStore {
         enabled: !bot.archived && nextRunAt !== null,
         version: latest.version + 1
       }
-      this.db.run("UPDATE bot_schedules SET payload=? WHERE id=?", [
-        JSON.stringify(updated),
-        latest.id
-      ])
+      this.writeSchedule(updated)
       if (fixedReminderTaskId) this.settleScheduledFixedReminder(fixedReminderTaskId)
       if (observationTaskId) this.settleScheduledWorkObservation(observationTaskId)
       this.changed()
+      return undefined
     })
+  }
+
+  private advanceSchedule(schedule: BotSchedule, nextRunAt: string | null, lastTriggeredAt = schedule.lastTriggeredAt): void {
+    this.writeSchedule({ ...schedule, nextRunAt, lastTriggeredAt, enabled: nextRunAt !== null, version: schedule.version + 1 })
+    this.changed()
+  }
+
+  private fireTaskWakeup(
+    schedule: BotSchedule, wakeup: BotTaskWakeup, nextRunAt: string | null
+  ): BotTaskReminder | undefined {
+    const now = this.now()
+    if (!(Date.parse(schedule.nextRunAt!) <= now)) return undefined
+    const scheduledAt = schedule.frequency === "once" ? schedule.runAt ?? schedule.nextRunAt! : schedule.nextRunAt!
+    const work = schedule.workId ? this.getBoardWorkIfAttached(schedule.workId) : undefined
+    if (!work || work.botId !== schedule.botId || work.deletionPending || work.deletionCommitted ||
+        work.boardStatus === "done" || work.boardStatus === "cancelled") {
+      this.advanceSchedule(schedule, null)
+      return undefined
+    }
+    const next = schedule.frequency === "once" ? null : Date.parse(nextRunAt ?? "") > now
+      ? nextRunAt : computeNextTaskWakeupAt(schedule, new Date(now + 1))
+    const triggeredAt = new Date(now).toISOString()
+    if (wakeup.mode === "remind_only") {
+      this.advanceSchedule(schedule, next, triggeredAt)
+      return { scheduleId: schedule.id, workId: work.id, botId: work.botId, projectId: work.projectId,
+        title: work.title, message: wakeup.reason || schedule.message || work.title, scheduledAt }
+    }
+    if (work.dispatchStopped || work.boardStatus !== "in_progress") {
+      this.advanceSchedule(schedule, next)
+      return undefined
+    }
+    const bot = this.getBot(work.botId)
+    if (bot.archived || bot.deleting) {
+      this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "blocked", {
+        blocked: { kind: "business", reason: "负责 Bot 已归档或不可用，定时唤醒检查已暂停", sinceAt: now }
+      })
+      this.advanceSchedule(schedule, null)
+      return undefined
+    }
+    if (this.hasRunningBoardWork(work.id) || this.hasPendingScheduleTurn(schedule.id, work.threadId) ||
+        this.hasQueuedBoardWork(work)) {
+      if (schedule.frequency === "once") {
+        // Keep the original appointment and edit version. fireSchedule also checks
+        // nextRunAt, so a stale timer cannot deliver an already deferred occurrence.
+        this.writeSchedule({ ...schedule, nextRunAt: new Date(now + BUSY_CHECK_RETRY_MS).toISOString() })
+        this.changed()
+      } else this.advanceSchedule(schedule, next)
+      return undefined
+    }
+    this.enqueueBoardCheck(work, schedule.id, `wakeup-${schedule.id}-${schedule.version}-${Date.parse(scheduledAt)}`,
+      { ...wakeup, scheduledAt }, wakeup.reason || schedule.message || "定时唤醒检查任务进展")
+    this.advanceSchedule(schedule, next, triggeredAt)
+    return undefined
   }
 
   groups(): BotGroup[] {
@@ -10750,23 +15697,8 @@ export class BotStore {
   getGroupReference(groupId: string, botId: string, source: "app" | "zhaohu" = "app") {
     const bot = this.getBot(botId)
     if (bot.deleting) throw new BotError("CONFLICT", "Bot 正在删除，请完成删除后重试")
-    if (source === "zhaohu") {
-      const route = this.imGateway.binding(groupId)
-      if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
-        throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
-      const member = this.getBot(route.binding.botId)
-      if (member.hostId !== bot.hostId || member.archived || member.deleting)
-        throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-      const binding = this.im.get(member.id, groupId)
-      if (binding.revoked || !binding.online)
-        throw new BotError("CONFLICT", "招乎群已解绑或离线，请重新选择")
-      return {
-        id: groupId,
-        source,
-        currentName: route.binding.peerLabel || "招乎群聊",
-        botMembers: [{ id: member.id, currentName: member.name }]
-      }
-    }
+    // Older drafts can still carry an IM group chip. Do not reinterpret it as an App group.
+    if (source !== "app") throw new BotError("CONFLICT", "请移除招乎群引用，进入对应的招乎群会话发送消息。")
     const group = this.getGroup(groupId)
     if (
       group.id !== groupId ||
@@ -10825,6 +15757,7 @@ export class BotStore {
         }
         const stoppedHandoffs = new Set<string>()
         for (const id of prior.memberIds.filter((id) => !group.memberIds.includes(id))) {
+          this.db.run("DELETE FROM bot_schedules WHERE bot_id=? AND json_extract(payload,'$.audienceKey')=?", [id, `group:${group.id}`])
           this.db.run(`UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentAccessRevoked',json('true'))
             WHERE bot_id=? AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.groupInputFiles')=1`, [id, group.id])
           this.db.run(`UPDATE bot_group_attachment_attempts SET revoked=1,
@@ -10900,6 +15833,7 @@ export class BotStore {
     this.transaction(() => {
       if (!this.getGroup(id).deleting) throw new BotError("CONFLICT", "尚未开始删除群聊")
       this.deleteReactionScopes("group", [id])
+      this.db.run("DELETE FROM bot_schedules WHERE json_extract(payload,'$.audienceKey')=?", [`group:${id}`])
       this.db.run("DELETE FROM bot_workflow_refs WHERE source_task_id IN (SELECT id FROM bot_tasks WHERE json_extract(origin_json,'$.groupId')=?)", [id])
       this.db.run("DELETE FROM bot_tasks WHERE json_extract(origin_json,'$.groupId')=?", [id])
       this.db.run("DELETE FROM bot_commands WHERE group_id=?", [id])
@@ -10955,87 +15889,158 @@ export class BotStore {
   }
 
   /** A private request forwards only its explicit brief into the target group's own thread. */
-  handoffImGroup(taskId: string, callId: string, groupId: string, text: string) {
-    if (!callId || callId.length > 512 || !text.trim() || text.length > 30_000)
-      throw new BotError("INVALID_INPUT", "群交办内容或调用标识无效")
+  retainImSelection(botId: string, bindingId: string, scope: string, inputs: import("./image-import").PrivateImageInput[]) {
+    if (this.imAttachmentContext(botId, bindingId).scope !== scope) throw new BotError("CONFLICT", "本群连接已变化，请重新添加文件。")
+    return this.transaction(() => inputs.map(({attachment, path}) => this.retainInputFile(botId, attachment, path, undefined, undefined, scope)))
+  }
+  /** Only a dedicated group owns a browsable workspace. Never fall back to a shared main thread. */
+  imFileWorkspace({ botId, bindingId, bindingVersion, threadId }: BotImFileScope) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    const context = this.contexts.forBinding(botId, bindingId)
+    if (bot.archived || bot.deleting || group.threadId !== threadId || threadId === bot.threadId ||
+        group.scope.grantVersion !== bindingVersion || this.contexts.intent(bindingId)?.target.spaceConnect ||
+        (context && (context.mode !== "independent" || context.threadId !== threadId)))
+      throw new BotError("CONFLICT", "本群资料库不可用或接入已变化，请重新打开群聊。")
+    return { workspaceId: `mock-${context?.groupScopeId ?? bindingId}`, conversationId: group.scope.conversationId }
+  }
+  imAttachmentContext(botId: string, bindingId: string) {
+    const group = this.desktopWorkGroup(botId, bindingId)
+    const bot = this.getBot(botId)
+    const context = this.contexts.forBinding(botId, bindingId)
+    if (bot.archived || bot.deleting || context?.mode === "reuse_bot_thread" ||
+        (group.threadId === bot.threadId && context?.mode !== "connect_current"))
+      throw new BotError("CONFLICT", "当前群连接不能添加附件。")
+    return { scope: JSON.stringify([bindingId, group.scope.grantVersion]), workspaceId:
+      group.threadId === bot.threadId ? botId : `mock-${context?.groupScopeId ?? bindingId}` }
+  }
+
+  private imMessageInput(botId: string, group: ReturnType<BotStore["desktopWorkGroup"]>, text: string, ids: string[], quote?: BotImMessageReply) {
+    const { bindingId, grantVersion } = group.scope
+    const files = ids.length ? this.desktopInputFiles(botId, ids, undefined, this.imAttachmentContext(botId, bindingId).scope) : []
+    let message = text.trim()
+    if (files.length) message += buildAttachmentMessageParts(files.map(file => file.attachment!), true).attachmentModelBlocks
+    if (quote) {
+      if (quote.bindingId !== bindingId || quote.bindingVersion !== grantVersion || quote.threadId !== group.threadId)
+        throw new BotError("CONFLICT", "引用所属的群会话已变化，请重新选择原消息。")
+      // enqueue verifies the exact text and ordinal against the owning thread before accepting this turn.
+      const { id, ordinal, role, text } = quote.reply
+      message = formatBotMessageReply(message, { id, ordinal, role, text })
+    }
+    if (message.length > 30000) throw new BotError("INVALID_INPUT", "消息、引用和附件内容过长，请缩短正文或减少附件。")
+    return { message, files }
+  }
+
+  sendAppGroupConversation(botId: string, bindingId: string, requestId: string, text: string, intent: "app" | "sync", ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
+    ids = parseBotInputFileIds(ids)
+    if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
+      throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
     return this.transaction(() => {
-      const parent = this.getTask(taskId)
-      if (
-        parent.state !== "running" ||
-        parent.workId ||
-        botTaskGroupId(parent) ||
-        parent.mockSource ||
-        (!this.hasDirectUserRequest(taskId) && !this.profileContinuationRequest(taskId))
-      )
-        throw new BotError("CONFLICT", "请从私人主对话交办群消息")
-      const fingerprint = createHash("sha256")
-        .update(JSON.stringify([groupId, text]))
-        .digest("hex")
-      const previous = this.rows(
-        "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
-        [taskId, callId]
-      )[0]
-      if (previous) {
-        if (previous.fingerprint !== fingerprint)
-          throw new BotError("CONFLICT", "此交办标识已用于另一条消息或群聊")
-        return JSON.parse(String(previous.receipt_json)) as {
-          groupId: string
-          groupSource: "zhaohu"
-          messageId: string
-          targetTaskId: string
-          botId: string
-          groupName: string
-          state: "queued"
-        }
+      const group = this.appGroup(botId, bindingId)
+      if (intent === "app") {
+        const input = this.imMessageInput(botId, group, text, ids, quote)
+        return this.enqueue({ botId, requestId: botIdentifier(requestId), message: input.message,
+          inputFileIds: ids, workReference, replyToId: quote?.reply.id },
+          { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
       }
-      const route = this.imGateway.binding(groupId)
-      if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
-        throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
-      const sender = this.getBot(parent.botId),
-        target = this.getBot(route.binding.botId)
-      if (
-        sender.archived ||
-        sender.deleting ||
-        target.archived ||
-        target.deleting ||
-        sender.hostId !== target.hostId
-      )
-        throw new BotError("CONFLICT", "群服务 Bot 已不可用")
-      if (!this.im.get(target.id, groupId).online)
-        throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
-      const group = this.desktopWorkGroup(target.id, groupId)
-      const id = randomUUID()
-      const source = parseBotChannelSource({
-        ...group.scope,
-        desktopMessageId: id
-      })
-      this.db.run(
-        "INSERT INTO bot_im_handoffs(id,source_task_id,call_id,fingerprint,source_json) VALUES(?,?,?,?,?)",
-        [id, taskId, callId, fingerprint, JSON.stringify(source)]
-      )
-      const message = `来自「${sender.name}」的交办：\n${text.trim()}`
-      const task = this.enqueue(
-        { botId: target.id, requestId: `im-handoff-${id}`, message },
-        { kind: "user" },
-        source
-      )
-      const receipt = {
-        groupId,
-        groupSource: "zhaohu" as const,
-        messageId: id,
-        targetTaskId: task.id,
-        botId: target.id,
-        groupName: route.binding.peerLabel || "招乎群聊",
-        state: "queued" as const
-      }
-      this.db.run("UPDATE bot_im_handoffs SET target_task_id=?,receipt_json=? WHERE id=?", [
-        task.id,
-        JSON.stringify(receipt),
-        id
-      ])
-      this.im.publishHandoff(task, message)
-      return receipt
+      const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
+      return this.getTask(receipt.targetTaskId)
     })
+  }
+  sendImConversation(botId: string, bindingId: string, requestId: string, text: string, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mentionMemberRefs?: string[], mentionLabels?: string[]) {
+    ids = parseBotInputFileIds(ids)
+    if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30_000)
+      throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的群消息")
+    return this.transaction(() => {
+      this.requireImGroup(botId, bindingId)
+      return this.queueDesktopGroupMessage(
+        this.getBot(botId), `app-group:${botId}`, botIdentifier(requestId), bindingId, text, false, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels
+      )
+    })
+  }
+
+  private reserveGroupPost(scope: ReturnType<BotStore["desktopWorkGroup"]>["scope"],
+    taskId: string, callId: string, fingerprint: string) {
+    const id = randomUUID()
+    const source = parseBotChannelSource({ ...scope, desktopMessageId: id })
+    this.db.run(
+      "INSERT INTO bot_im_handoffs(id,source_task_id,call_id,fingerprint,source_json) VALUES(?,?,?,?,?)",
+      [id, taskId, callId, fingerprint, JSON.stringify(source)]
+    )
+    return source
+  }
+
+  /** Freeze one destination and persist both the public post and the group's turn atomically. */
+  private queueDesktopGroupMessage(bot: BotDefinition, taskId: string, callId: string, groupId: string, text: string, sync: boolean, ids: string[] = [], workReference?: BotWorkReference, quote?: BotImMessageReply, mention?: BotGroupMention, mentionLabels?: string[]) {
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify([groupId, text, ...(ids.length ? [ids] : []),
+        ...(mention ? [mention] : []),
+        ...(quote ? [quote.threadId, quote.bindingVersion, quote.reply.id, quote.reply.ordinal, quote.reply.role, quote.reply.text] : []),
+        ...(workReference ? [workReference.workId, workReference.threadId, workReference.parentThreadId, workReference.group?.version] : [])]))
+      .digest("hex")
+    const previous = this.rows(
+      "SELECT * FROM bot_im_handoffs WHERE source_task_id=? AND call_id=?",
+      [taskId, callId]
+    )[0]
+    if (previous) {
+      if (previous.fingerprint !== fingerprint)
+        throw new BotError("CONFLICT", "此交办标识已用于另一条消息或群聊")
+      return JSON.parse(String(previous.receipt_json)) as {
+        groupId: string
+        groupSource: "zhaohu"
+        messageId: string
+        targetTaskId: string
+        botId: string
+        groupName: string
+        state: "queued"
+      }
+    }
+    if (sync && !botChannelPolicy(this.imGateway.publicationMode(groupId)).conversation)
+      throw new BotError("CONFLICT", "群消息设置已变化，请确认输入框的发送位置。")
+    const route = this.imGateway.binding(groupId)
+    if (this.contexts.intent(groupId)?.target.spaceConnect && !this.spaceImProject(groupId, bot.id))
+      throw new BotError("CONFLICT", "请在该项目的主对话发往项目专属招乎群。")
+    if (!route || route.binding.kind !== "group" || route.binding.state !== "active")
+      throw new BotError("CONFLICT", "招乎群已解绑或不可用，请重新选择")
+    if (route.binding.botId !== bot.id || bot.archived || bot.deleting)
+      throw new BotError("CONFLICT", "群服务 Bot 已不可用")
+    if (!sync && !this.im.get(bot.id, groupId).online)
+      throw new BotError("CONFLICT", "招乎群当前离线，请连接对应网关后重试")
+    const group = this.desktopWorkGroup(bot.id, groupId)
+    if (group.threadId === bot.threadId && bot.threadContext?.mode !== "connect_current")
+      throw new BotError("CONFLICT", "请先解除这个旧版共享连接，再重新接入本群。")
+    const source = this.reserveGroupPost(group.scope, taskId, callId, fingerprint)
+    const id = source.desktopMessageId!
+    const message = text.trim()
+    // Only the Bot turn receives the reference. The IM outbox below gets the authored body alone.
+    const input = ids.length || quote ? this.imMessageInput(bot.id, group, message, ids, quote) : undefined
+    if (input?.files.some(({ file }) => file.size > BOT_IM_FILE_MAX_BYTES))
+      throw new BotError("INVALID_INPUT", "单个文件超过招乎的 50 MiB 上限，请缩小文件后再发群。")
+    const task = this.enqueue(
+      { botId: bot.id, requestId: `im-handoff-${id}`, message: input?.message ?? message, inputFileIds: ids, workReference, replyToId: quote?.reply.id },
+      { kind: "user", ...(mentionLabels ? { mentionLabels } : {}),
+        ...(sync ? { appGroupBindingId: groupId, groupReplySource: source } : {}) },
+      sync ? undefined : source
+    )
+    const receipt = {
+      groupId,
+      groupSource: "zhaohu" as const,
+      messageId: id,
+      targetTaskId: task.id,
+      botId: bot.id,
+      groupName: route.binding.peerLabel || "招乎群聊",
+      state: "queued" as const
+    }
+    this.db.run("UPDATE bot_im_handoffs SET target_task_id=?,receipt_json=? WHERE id=?", [
+      task.id,
+      JSON.stringify(receipt),
+      id
+    ])
+    this.im.publishDesktopMessage(task, message || "分享了附件", sync ? "app_sync" : "app_message", mention)
+    if (input?.files.length) this.im.publishGroupInputFiles(task, input.files.map(({ file }) => ({
+      filePath: file.filePath, attachmentPath: file.filePath, name: file.filename, size: file.size
+    })))
+    return receipt
   }
 
   publishGroupMessage(
@@ -11132,7 +16137,7 @@ export class BotStore {
             requestId: this.groupPostSeedId(groupId, messageId, recipient),
             message: buildBotGroupDiscussionMessage(bot.name, text, [])
           },
-          { kind: "discussion", groupId, messageId, round: 1 }
+          { kind: "discussion", groupId, messageId, round: 1, traceSourceTaskId: task.id }
         )
       }
       this.noteActivity("group", groupId, text, true, bot.name)
@@ -11284,7 +16289,7 @@ export class BotStore {
     )
       .flatMap((row) => {
         const seed = this.task(row)
-        if (seed.origin.kind !== "discussion") return []
+        if (seed.origin.kind !== "discussion" || seed.origin.collaborationExecution) return []
         const post = this.groupPostMessage(seed.origin.groupId, seed.origin.messageId)
         return post &&
           seed.requestId === this.groupPostSeedId(post.message.groupId, post.message.id, seed.botId)
@@ -11458,7 +16463,7 @@ export class BotStore {
       if (
         !groupId ||
         request.threadId !== task.threadId ||
-        task.threadId !== `group-${groupId}-${task.botId}` ||
+        task.threadId !== botGroupTaskThread(task) ||
         !ACTIVE_STATES.includes(task.state as (typeof ACTIVE_STATES)[number])
       )
         return false
@@ -11712,9 +16717,14 @@ export class BotStore {
     }
     const bot = this.getBot(input.botId!)
     const work = input.workId ? this.getWork(bot.id, input.workId) : null
-    if (work && (work.source || work.audienceKey !== "desktop"))
+    if (work && !isDesktopOrSpaceWork(work))
       throw new BotError("CONFLICT", "目标工作不支持桌面附件")
-    const files = this.desktopDraftInputFiles(input.inputIds)
+    if (input.projectMainThreadId) {
+      const project = this.requireDesktopProjectThread(bot.id, input.projectMainThreadId)
+      if (work && (work.spaceId !== project.spaceId || work.parentThreadId !== input.projectMainThreadId))
+        throw new BotError("CONFLICT", "目标任务不属于当前项目")
+    }
+    const files = this.desktopDraftInputFiles(input.inputIds, input.projectMainThreadId)
     if (files.some(file => file.botId !== bot.id || (file.workId && file.workId !== work?.id))) {
       if (!targetRow || !work) throw new BotError("CONFLICT", "附件不属于目标对话，请重新选择")
       this.desktopDraftInputTransfers({ botId: bot.id, workId: work.id, requestId: "preflight",
@@ -12029,7 +17039,7 @@ export class BotStore {
   stopGroupDiscussion(groupId: string, messageId?: string): void {
     if (!messageId) {
       this.db.run(
-        "UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND request_id LIKE 'group-post-%' AND json_extract(origin_json,'$.kind')='discussion' AND json_extract(origin_json,'$.groupId')=?",
+        "UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND request_id LIKE 'group-post-%' AND json_extract(origin_json,'$.kind')='discussion' AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.collaborationExecution') IS NULL",
         [this.now(), groupId]
       )
       if (this.db.getRowsModified()) this.changed()
@@ -12044,6 +17054,7 @@ export class BotStore {
       this.db.run(
         `UPDATE bot_tasks SET state='cancelled',updated_at=? WHERE state='queued' AND continuation_checkpoint_id IS NULL
          AND id IN (SELECT value FROM json_each(?)) AND json_extract(origin_json,'$.kind')='discussion'
+         AND json_extract(origin_json,'$.collaborationExecution') IS NULL
          AND json_extract(origin_json,'$.groupId')=? AND json_extract(origin_json,'$.messageId')=?`,
         [this.now(), JSON.stringify(state.initialTaskIds), groupId, state.messageId]
       )
@@ -12058,7 +17069,10 @@ export class BotStore {
     ])[0]
     if (!row) return undefined
     const state = groupDiscussionSchema.parse(JSON.parse(String(row.payload)))
-    return state.messageId === exceptMessageId ? undefined : (state.pendingTaskId ?? undefined)
+    if (state.messageId === exceptMessageId || !state.pendingTaskId) return
+    // Later conversation retires optional discussion, never a separately executing assignment.
+    if (exceptMessageId && this.getTask(state.pendingTaskId).origin.collaborationExecution) return
+    return state.pendingTaskId
   }
 
   advanceGroupDiscussions(): void {
@@ -12097,7 +17111,8 @@ export class BotStore {
         }
         const pending = state.pendingTaskId ? this.getTask(state.pendingTaskId) : null
         if (pending) {
-          if (["running", "waiting_user"].includes(pending.state)) return
+          if (["running", "waiting_user"].includes(pending.state) ||
+              (pending.state === "queued" && pending.origin.collaborationExecution)) return
           if (!["queued", "completed"].includes(pending.state)) {
             finish()
             return

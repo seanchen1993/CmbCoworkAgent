@@ -60,6 +60,7 @@ SelectScrollDownButton.displayName = SelectPrimitive.ScrollDownButton.displayNam
 type SelectContentProps = React.ComponentPropsWithoutRef<typeof SelectPrimitive.Content> & {
   showScrollButtons?: boolean
   viewportClassName?: string
+  container?: HTMLElement | null
 }
 
 const SelectContent = React.forwardRef<
@@ -73,11 +74,12 @@ const SelectContent = React.forwardRef<
       position = "popper",
       showScrollButtons = true,
       viewportClassName,
+      container,
       ...props
     },
     ref
   ) => (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal container={container}>
       <SelectPrimitive.Content
         ref={ref}
         className={cn(

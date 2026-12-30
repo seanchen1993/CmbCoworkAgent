@@ -3,23 +3,37 @@ import { ChevronRight } from "lucide-react"
 import { toast } from "sonner"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { UserInputRequestDialog } from "@/components/chat/UserInputRequestDialog"
+import { BotWorkAttention } from "./BotWorkAttention"
 import { botErrorMessage } from "@/lib/bot-error-message"
 import type { UserInputResponse } from "@/types"
 import { botTaskGroupId, botTaskWorkFamily, type BotClient, type BotTask } from "../../../../shared/bots/contracts"
-import type { BotWorkApproval, BotWorkInteraction, BotWorkQuestion } from "../../../../shared/bots/work"
+import type { BotWorkApproval, BotWorkInteraction, BotWorkQuestion, BotWorkSummary } from "../../../../shared/bots/work"
 
 /** Questions can be answered here. Approvals open their original conversation. */
 export function BotWorkQuestions({
   client,
   botId,
   tasks,
+  groupId,
+  workId,
+  projectWork,
+  checkSavedQuestion,
+  works,
+  onWork,
   onOpenApproval
 }: {
   client: BotClient
   botId: string
   tasks: readonly BotTask[]
+  groupId?: string
+  workId?: string
+  projectWork?: boolean
+  checkSavedQuestion?: boolean
+  works?: BotWorkSummary[]
+  onWork?(id: string): void
   onOpenApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
 }) {
+  const board = projectWork ? client.board : undefined
   const read = client.works?.pendingQuestions
   const answer = client.works?.answerQuestion
   const [questions, setQuestions] = useState<BotWorkInteraction[]>([])
@@ -39,35 +53,48 @@ export function BotWorkQuestions({
   const current = questions.find((item): item is BotWorkQuestion =>
     item.kind === "question" && item.request.requestId === selected?.request.requestId)
 
-  useEffect(() => () => { approvalOpening.current = null }, [botId])
+  useEffect(() => () => { approvalOpening.current = null }, [botId, groupId])
 
   useEffect(() => {
-    if (!read || !answer || !tasks.some((task) =>
-      task.state === "waiting_user" && !task.mockSource && !botTaskGroupId(task) &&
+    const canRead = projectWork ? board && workId : read && answer
+    if (!canRead || (!checkSavedQuestion && !tasks.some((task) =>
+      task.state === "waiting_user" && !botTaskGroupId(task) && (!projectWork || botTaskWorkFamily(task) === workId) &&
       botTaskWorkFamily(task) && (task.botId === botId || task.origin.kind === "bot")
-    )) {
+    ))) {
       setQuestions((previous) => previous.length ? [] : previous)
       setLoadError(null)
       return
     }
     let active = true
-    void read(botId).then((result) => {
+    const pending = board && workId
+      ? board.pendingQuestion(workId).then(item => item ? [item] : [])
+      : workId ? read!(botId, groupId, workId) : groupId ? read!(botId, groupId) : read!(botId)
+    void pending.then((result) => {
       if (!active) return
-      setQuestions(result.filter((item) => item.kind === "approval" || item.request.requestId !== answeredRequest.current))
+      setQuestions(result.filter((item) =>
+        (!workId || (item.workId === workId && item.kind === "question")) &&
+        (item.kind === "approval" || item.request.requestId !== answeredRequest.current)
+      ))
       setLoadError(null)
     }).catch(() => {
       if (active) setLoadError("暂时无法读取待处理事项。")
     })
     return () => { active = false }
-  }, [read, answer, botId, tasks, retry])
+  }, [read, answer, board, projectWork, botId, groupId, workId, checkSavedQuestion, tasks, retry])
 
   const submit = async (response: UserInputResponse) => {
-    if (!answer || !current || loadError || current.request.requestId !== response.requestId || submitting.current) return
+    if (!current || loadError || current.request.requestId !== response.requestId || submitting.current) return
     submitting.current = true
     setSending(true)
     setError(null)
     try {
-      await answer(botId, current.taskId, response)
+      if (projectWork) {
+        if (!board || !workId || current.workId !== workId) throw new Error("项目任务已变化。")
+        await board.answerQuestion(workId, current.taskId, response)
+      } else if (answer) {
+        if (groupId) await answer(botId, current.taskId, response, groupId)
+        else await answer(botId, current.taskId, response)
+      } else return
       answeredRequest.current = response.requestId
       setQuestions((previous) => previous.filter((item) => item.kind === "approval" || item.request.requestId !== response.requestId))
       setSelected(null)
@@ -99,6 +126,7 @@ export function BotWorkQuestions({
   const focusOrigin = questionFocus.current
   return (
     <>
+      {works && onWork && <BotWorkAttention client={client} works={works} onWork={onWork} interactions={questions} />}
       {(questions.length > 0 || loadError) && (
         <section aria-label="待处理事项" className="bot-work-attention">
           {loadError && (
@@ -133,7 +161,7 @@ export function BotWorkQuestions({
                       <span className="bot-work-attention-title" title={item.workTitle}>{item.workTitle}</span>
                       <span className="bot-work-attention-status" title={status}>{status}</span>
                       <span className="bot-work-attention-action">
-                        查看 <ChevronRight size={14} aria-hidden="true" />
+                        {item.kind === "question" ? "回答" : "查看"} <ChevronRight size={14} aria-hidden="true" />
                       </span>
                     </button>
                   </li>
@@ -145,7 +173,7 @@ export function BotWorkQuestions({
       )}
       {selected && (
         <Dialog open onOpenChange={(open) => { if (!open && !sending) setSelected(null) }}>
-          <DialogContent className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={(event) => {
+          <DialogContent className="bot-work-question-dialog max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={(event) => {
             if (!focusOrigin || questionFocus.current !== focusOrigin) return
             questionFocus.current = null
             const { trigger, conversation, index } = focusOrigin

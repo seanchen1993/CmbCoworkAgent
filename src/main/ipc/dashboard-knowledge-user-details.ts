@@ -1,4 +1,5 @@
 import {
+  KNOWLEDGE_API_TIMEOUT_MS,
   normalizeKnowledgeOrgId,
   type KnowledgeUserDetail
 } from "../../shared/dashboard-knowledge-overview"
@@ -47,7 +48,7 @@ export async function fetchKnowledgeUserDetailList(
   orgIds: string[] | null,
   signal?: AbortSignal,
   request: typeof fetch = fetch,
-  timeoutMs = 10_000
+  timeoutMs = KNOWLEDGE_API_TIMEOUT_MS
 ): Promise<KnowledgeUserDetail[]> {
   if (signal?.aborted) throw new DashboardRequestCancelledError()
   if (!baseUrl) throw new Error("未配置知识沉淀接口地址（VITE_KNOWLEDGE_OVERVIEW_BASE_URL）")

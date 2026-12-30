@@ -49,9 +49,9 @@ export function buildManagedRunSessionOptions(
 
 export function getManagedRunInitialSession(
   sessions: ManagedRunSessionOption[],
-  previousThreadId?: string
+  selectedThreadId?: string
 ): ManagedRunSessionOption | undefined {
-  return sessions.find(
-    (session) => session.threadId === previousThreadId && !session.disabledReason
-  )
+  const eligible = sessions.filter((session) => !session.disabledReason)
+  if (selectedThreadId) return eligible.find((session) => session.threadId === selectedThreadId)
+  return eligible.length === 1 ? eligible[0] : undefined
 }

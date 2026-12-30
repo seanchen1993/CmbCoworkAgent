@@ -42,6 +42,11 @@ import type { AgentAutoCommitSettings, AgentAutoCommitWorkspaceCard } from "./ty
 import { normalizeWorkspacePathKey } from "../shared/workspace-path"
 import { normalizeWindowCloseBehavior, type WindowCloseBehavior } from "../shared/close-to-tray"
 import { DEFAULT_STARTUP_VIEW, isStartupView, type StartupView } from "../shared/startup-view"
+import {
+  DEFAULT_NEW_THREAD_MODEL_PRIORITY,
+  isNewThreadModelPriority,
+  type NewThreadModelPriority
+} from "../shared/new-thread-model-priority"
 import { isBotContextBudget, normalizeBotContextBudget } from "../shared/bots/context-budget"
 import {
   DEFAULT_MODEL_RETRY_SETTINGS,
@@ -2306,6 +2311,24 @@ export function setStoredDefaultModelId(modelId: string): void {
   getSettingsStore().set("defaultModel", modelId.trim())
 }
 
+const NEW_THREAD_MODEL_PRIORITY_KEY = "newThreadModelPriority"
+
+export function getNewThreadModelPriority(): NewThreadModelPriority {
+  try {
+    const value = getSettingsStore().get(NEW_THREAD_MODEL_PRIORITY_KEY)
+    return isNewThreadModelPriority(value) ? value : DEFAULT_NEW_THREAD_MODEL_PRIORITY
+  } catch (error) {
+    console.warn("[Storage] Failed to read new thread model priority:", error)
+    return DEFAULT_NEW_THREAD_MODEL_PRIORITY
+  }
+}
+
+export function setNewThreadModelPriority(value: unknown): NewThreadModelPriority {
+  if (!isNewThreadModelPriority(value)) throw new Error("Invalid new thread model priority")
+  getSettingsStore().set(NEW_THREAD_MODEL_PRIORITY_KEY, value)
+  return value
+}
+
 const WINDOW_CLOSE_BEHAVIOR_KEY = "windowCloseBehavior"
 const STARTUP_VIEW_KEY = "startupView"
 const GIT_CHANGE_NOTICE_ENABLED_KEY = "gitChangeNoticeEnabled"
@@ -3245,6 +3268,7 @@ export function upsertScheduledTask(
     prompt: config.prompt.trim(),
     taskType: config.taskType ?? existing?.taskType ?? "action",
     modelId: config.modelId,
+    modelSource: config.modelSource ?? (existing && existing.modelId === config.modelId ? existing.modelSource : undefined),
     workDir: config.workDir,
     imDeliveryContext: config.imDeliveryContext ?? existing?.imDeliveryContext ?? null,
     frequency: config.frequency,
@@ -3938,6 +3962,16 @@ const DEFAULT_BUILTIN_ROBOT_SETTINGS: import("./types").BuiltinRobotSettings = {
   gatewayUrl: null,
   remoteAccess: "inbox-only",
   remoteApprovalEnabled: true
+}
+
+// The dev server owns both the loopback socket and the disposable login.
+export function getBuiltinRobotSimulator() {
+  if (!import.meta.env?.DEV || !process.env.ELECTRON_RENDERER_URL || app.isPackaged) return null
+  const port = process.env.CMB_DEV_ZHAOHU_PORT
+  const token = process.env.CMB_DEV_ZHAOHU_TOKEN
+  const page = process.env.CMB_DEV_ZHAOHU_PAGE
+  if (!port || !/^\d{1,5}$/.test(port) || !token || !page?.startsWith(`http://127.0.0.1:${port}/`)) return null
+  return { url: `ws://127.0.0.1:${port}/ws`, token, page }
 }
 
 export function getBuiltinRobotSettings(): import("./types").BuiltinRobotSettings {

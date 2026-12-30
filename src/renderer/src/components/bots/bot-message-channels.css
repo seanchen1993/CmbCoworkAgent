@@ -1,0 +1,112 @@
+/* Use the Bot palette in the portaled channel overview and keep its heading visible. */
+.bot-channel-dialog[data-bot-settings] {
+  --im-soft: var(--bot-panel);
+  --im-muted: var(--muted-foreground);
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+  width: min(490px, calc(100vw - 28px));
+  max-height: min(82vh, 780px);
+  background: var(--bot-canvas);
+  border-radius: 20px;
+  font-size: 14px;
+  line-height: 1.5;
+  z-index: 70;
+}
+.bot-channel-dialog > header { padding: 22px 44px 0 24px; }
+.bot-channel-dialog > header [data-avatar], .bot-channel-dialog svg { flex-shrink: 0; }
+.bot-channel-body { padding: 20px 24px; overflow-y: auto; overscroll-behavior: contain; }
+.bot-channel-section, .bot-channel-pref, .bot-channel-footer, .bot-channel-tip, .bot-channel-row, .bot-channel-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.bot-channel-body section { margin-top: 20px; }
+.bot-channel-section { color: var(--muted-foreground); font-size: 13px; font-weight: 550; margin-bottom: 9px; }
+.bot-channel-section button, .bot-channel-link, .bot-channel-footer summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 3px 4px;
+  font-size: 13px;
+}
+.bot-channel-section button { color: var(--bot-text); margin-left: auto; }
+.bot-channel-section button:hover, .bot-channel-link:hover, .bot-channel-footer summary:hover,
+.bot-channel-button:hover { background: var(--bot-hover); color: var(--bot-text); }
+.bot-channel-list { border: 1px solid var(--bot-line); border-radius: 15px; background: var(--bot-elevated); }
+.bot-channel-row { position: relative; gap: 12px; padding: 13px 14px; }
+.bot-channel-row:first-child:has(.bot-channel-local) { padding-block: 11px; }
+.bot-channel-row + .bot-channel-row::before {
+  content: ""; position: absolute; top: 0; left: 60px; right: 14px; border-top: 1px solid var(--bot-line);
+}
+.bot-channel-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  background: var(--bot-panel);
+  flex: none;
+}
+.bot-channel-icon svg { width: 18px; height: 18px; stroke-width: 1.7; }
+.bot-channel-note { font-size: 13px; margin-top: 3px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.bot-channel-state, .bot-channel-local {
+  display: inline-flex; align-items: center; flex: none; gap: 5px; font-size: 12px; color: var(--muted-foreground);
+}
+.bot-channel-state::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--bot-muted); }
+.bot-channel-state[data-online="true"] { color: color-mix(in srgb, var(--bot-online) 64%, var(--bot-text)); }
+.bot-channel-state[data-online="true"]::before { background: var(--bot-online); }
+.bot-channel-local { background: var(--bot-panel); border-radius: 7px; padding: 2px 8px; }
+.bot-channel-button {
+  flex: none;
+  border: 1px solid var(--border-emphasis);
+  padding: 5px 12px;
+  font-size: 13px;
+  border-radius: 9px;
+}
+.bot-channel-dialog button:disabled { opacity: .5; cursor: not-allowed; }
+.bot-channel-dialog button[data-danger] { background: var(--destructive); color: white; border-color: transparent; }
+.bot-channel-pref { margin-top: 14px; font-size: 13px; }
+.bot-channel-pref span { margin-left: auto; color: var(--muted-foreground); }
+.bot-channel-tip {
+  align-items: flex-start;
+  font-size: 13px;
+  padding: 13px;
+  margin-top: 18px;
+  border-radius: 12px;
+  background: var(--bot-panel);
+  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+}
+.bot-channel-tip svg { width: 16px; height: 16px; margin-top: 2px; }
+.bot-channel-footer { margin-top: 13px; align-items: flex-start; justify-content: space-between; color: var(--muted-foreground); }
+.bot-channel-footer details { flex: 1; }
+.bot-channel-footer details[open] svg { transform: rotate(180deg); }
+.bot-channel-search { margin-bottom: 10px; background: var(--bot-panel); border-radius: 9px; padding: 7px 11px; }
+.bot-channel-search input { flex: 1; min-width: 0; background: transparent; }
+.bot-channel-reach {
+  display: inline-flex; align-items: center; align-self: flex-end; gap: 4px; max-width: 100%;
+  font-size: 12px; line-height: 18px; color: var(--bot-muted); border-radius: 10px; padding: 3px 8px;
+}
+.bot-channel-reach:hover { color: var(--bot-text); background: var(--bot-hover); }
+.bot-im-compose .bot-channel-reach { align-self: center; max-width: min(35cqw, 260px); }
+.bot-im-compose .bot-channel-reach svg { flex: none; }
+.bot-channel-compact { display: none; }
+@container im-composer (max-width: 520px) {
+  .bot-channel-compact { display: inline; }
+  .bot-channel-wide { display: none; }
+  .bot-im-compose .bot-channel-reach { max-width: 52cqw; }
+}
+@media (max-width: 470px) {
+  .bot-channel-dialog > header { padding: 17px 40px 0 16px; }
+  .bot-channel-body { padding: 16px; }
+  .bot-channel-row { padding: 11px 9px; gap: 8px; }
+  .bot-channel-row + .bot-channel-row::before { left: 51px; }
+  .bot-channel-note { font-size: 12px; }
+  .bot-channel-icon { width: 30px; height: 30px; }
+  .bot-channel-footer { flex-wrap: wrap; }
+}

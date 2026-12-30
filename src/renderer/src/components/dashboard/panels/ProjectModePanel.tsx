@@ -2758,8 +2758,9 @@ function mergeCodeStats(
   const deletedLines = sum((s) => s.deletedLines)
   const effectiveGeneratedLines = sum((s) => s.effectiveGeneratedLines)
   const measuredGeneratedLines = sum((s) => s.measuredGeneratedLines)
-  const unmeasuredGeneratedLines = sum((s) => s.unmeasuredGeneratedLines)
-  const inclusiveEffectiveGeneratedLines = sum((s) => s.inclusiveEffectiveGeneratedLines)
+  // 与主进程 makeDashboardCodeStats 一致：先合并原始行数，再计算未测量行和总量分母。
+  const unmeasuredGeneratedLines = Math.max(0, generatedLines - measuredGeneratedLines)
+  const inclusiveEffectiveGeneratedLines = effectiveGeneratedLines + unmeasuredGeneratedLines
   const adoptedLines = sum((s) => s.adoptedLines)
   const pushedMeasuredGeneratedLines = sum((s) => s.pushedMeasuredGeneratedLines)
   const pushedEffectiveGeneratedLines = sum((s) => s.pushedEffectiveGeneratedLines)
@@ -2898,14 +2899,12 @@ async function resolvePluginUploaderProfiles(
 
 /** 拉取一次市场插件信息，按插件名建立 name → {场景, 负责人, 部门} 映射。市场不可用时静默降级为空。 */
 function usePluginMarketInfo(): Map<string, PluginMarketInfo> {
-  const [infoMap, setInfoMap] = useState<Map<string, PluginMarketInfo>>(new Map())
+  const [infoMap, setInfoMap] = useState<Map<string, PluginMarketInfo>>(() =>
+    import.meta.env.DEV ? new Map(Object.entries(DEV_MOCK_PLUGIN_MARKET_INFO)) : new Map()
+  )
   useEffect(() => {
+    if (import.meta.env.DEV) return
     let cancelled = false
-    // DEV：市场 API 通常不可达，直接使用 mock，无需发请求。
-    if (import.meta.env.DEV) {
-      setInfoMap(new Map(Object.entries(DEV_MOCK_PLUGIN_MARKET_INFO)))
-      return
-    }
     void (async () => {
       const res = await marketApi
         .getPlugins({ allowMockOnError: false, silent: true })
@@ -2934,46 +2933,77 @@ function usePluginMarketInfo(): Map<string, PluginMarketInfo> {
   return infoMap
 }
 
-/**
- * 插件行内「阶段细分」：懒加载该插件跨用户的按阶段（工作流节点）对话数 + 代码采纳，
- * 跟随面板所选时间范围（range 改变 → loadAggregate 标识变化，展开中会自动重拉）。
- * 已在项目运营概览内（已具备项目模式权限），无需再做权限门禁。阶段归因前向生效，
- * 更早会话不带 nodeId。
- */
+type PluginStageLoader = (
+  adapterName: string,
+  adapterVersion?: string
+) => Promise<DashboardProjectModeFeatureNode[]>
+
+// 汇总与展开是两次请求，期间可能有新上报。只核对可相加的原始指标，避免展示错位的明细。
+function pluginStagesMatchSummary(
+  adapter: DashboardProjectModeAdapter,
+  nodes: DashboardProjectModeFeatureNode[]
+): boolean {
+  if (nodes.reduce((sum, node) => sum + node.conversationCount, 0) !== adapter.conversationCount)
+    return false
+  const totals = mergeCodeStats(nodes.map((node) => node.codeStats))
+  const fields = [
+    "generatedLines",
+    "measuredGeneratedLines",
+    "effectiveGeneratedLines",
+    "adoptedLines",
+    "pushedEffectiveGeneratedLines",
+    "pushedAdoptedLines"
+  ] as const
+  return fields.every((field) => (totals?.[field] ?? 0) === (adapter.codeStats?.[field] ?? 0))
+}
+
 function AdapterStageBreakdown({
-  adapterName,
+  adapter,
+  mode,
   loadAggregate
 }: {
-  adapterName: string
-  loadAggregate: (adapterName: string) => Promise<DashboardProjectModeFeatureNode[]>
+  adapter: DashboardProjectModeAdapter
+  mode: AdapterListMode
+  loadAggregate: PluginStageLoader | null
 }): React.JSX.Element {
   const [open, setOpen] = useState(false)
-  const [nodes, setNodes] = useState<DashboardProjectModeFeatureNode[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<{
+    adapter: DashboardProjectModeAdapter
+    loader: PluginStageLoader
+    nodes?: DashboardProjectModeFeatureNode[]
+    error?: string
+  } | null>(null)
 
-  // 展开时按当前面板时间范围拉取；range（→ loadAggregate）变化且仍展开时自动重拉。
-  // 不在首个 await 前 setState（满足 react-hooks/set-state-in-effect）；loading 由状态派生。
   useEffect(() => {
-    if (!open) return
+    if (!open || !loadAggregate) return
     let cancelled = false
+    const version = mode === "byVersion" ? (adapter.version ?? "") : undefined
     void (async () => {
       try {
-        const result = await loadAggregate(adapterName)
-        if (!cancelled) {
-          setError(null)
-          setNodes(result)
+        const nodes = await loadAggregate(adapter.name, version)
+        if (cancelled) return
+        if (!pluginStagesMatchSummary(adapter, nodes)) {
+          throw new Error("阶段数据与当前汇总不一致，请刷新项目运营概览后重试")
         }
+        setResult({ adapter, loader: loadAggregate, nodes })
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+        if (!cancelled) {
+          setResult({
+            adapter,
+            loader: loadAggregate,
+            error: e instanceof Error ? e.message : String(e)
+          })
+        }
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [open, adapterName, loadAggregate])
+  }, [open, adapter, mode, loadAggregate])
 
-  // 首次展开（无缓存、无错误）显示加载态；range 变化重拉时沿用旧数据直到新数据到达。
-  const loading = open && nodes === null && error === null
+  const current = result?.adapter === adapter && result.loader === loadAggregate ? result : null
+  const loading = open && !current
+  const { nodes, error } = current ?? {}
 
   return (
     <div className="space-y-1.5 pl-5">
@@ -2984,7 +3014,7 @@ function AdapterStageBreakdown({
       >
         {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
         阶段细分
-        <InfoHint hint="按工作流节点（阶段）拆分该插件的对话与代码采纳，跨用户，跟随面板所选时间范围。" />
+        <InfoHint hint="按工作流节点拆分当前行的主 Agent 主动对话与代码采纳，沿用当前筛选和版本范围。" />
       </button>
       {open && (
         <div className="space-y-1.5 rounded-md border border-border/60 bg-background/60 p-2">
@@ -3035,7 +3065,7 @@ function AdapterListSection({
   loadOperationalDetails
 }: {
   adapters: DashboardProjectModeAdapter[]
-  loadPluginAggregate: (adapterName: string) => Promise<DashboardProjectModeFeatureNode[]>
+  loadPluginAggregate: PluginStageLoader | null
   fetchAdapterProjectPage: (
     options: DashboardProjectModeProjectPageOptions
   ) => Promise<DashboardProjectModeProjectPageData>
@@ -3063,11 +3093,15 @@ function AdapterListSection({
   // 点击插件「项目数」弹出的项目列表对应的插件（含版本，byName 模式 version 为空 = 全部版本）；null = 关闭。
   const [projectsForAdapter, setProjectsForAdapter] = useState<AdapterProjectsTarget | null>(null)
   const marketInfo = usePluginMarketInfo()
-  // 过滤掉对话数与生成代码行数都为 0 的插件（无实际使用，不展示）。
+  // 历史记录可能只有采纳事件，仍需保留对应版本。
   const hasAdapterActivity = (a: DashboardProjectModeAdapter): boolean =>
-    a.conversationCount > 0 || (a.codeStats?.generatedLines ?? 0) > 0
+    a.conversationCount > 0 ||
+    (a.codeStats?.generatedLines ?? 0) > 0 ||
+    (a.codeStats?.measuredGeneratedLines ?? 0) > 0
   const versionList = adapters.filter(hasAdapterActivity)
-  const aggregatedByName = aggregateAdaptersByName(adapters).filter(hasAdapterActivity)
+  const aggregatedByName = useMemo(() => aggregateAdaptersByName(adapters), [adapters]).filter(
+    hasAdapterActivity
+  )
   const versionCount = versionList.length
   const baseList = mode === "byName" ? aggregatedByName : versionList
   // 优先展示能在插件市场匹配上的插件（marketInfo 命中），其次再按项目数降序。
@@ -3131,7 +3165,7 @@ function AdapterListSection({
                 const info = marketInfo.get(adapter.name)
                 return (
                   <div
-                    key={`${adapter.name}@${adapter.version ?? ""}`}
+                    key={JSON.stringify([mode, adapter.name, adapter.version])}
                     className="space-y-2 px-4 py-3 text-sm"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-3">
@@ -3141,9 +3175,9 @@ function AdapterListSection({
                           <span className="truncate font-medium text-foreground">
                             {adapter.name}
                           </span>
-                          {adapter.version && (
+                          {mode === "byVersion" && (
                             <Badge variant="outline" className="normal-case tracking-normal">
-                              {adapter.version}
+                              {adapter.version || "未上报版本"}
                             </Badge>
                           )}
                           {info?.useScenario && (
@@ -3237,7 +3271,8 @@ function AdapterListSection({
                       </div>
                     )}
                     <AdapterStageBreakdown
-                      adapterName={adapter.name}
+                      adapter={adapter}
+                      mode={mode}
                       loadAggregate={loadPluginAggregate}
                     />
                   </div>
@@ -3556,7 +3591,7 @@ function ProjectModePanelContent({
   ) => Promise<DashboardProjectModeFeatureNode[]>
   loadOperationalDetails: DashboardProjectModeOperationalDetailsLoader
   loadStageAnalysis: DashboardProjectModeStageAnalysisLoader
-  loadPluginAggregate: (adapterName: string) => Promise<DashboardProjectModeFeatureNode[]>
+  loadPluginAggregate: PluginStageLoader
   /** 插件「项目数」弹窗复用项目列表所需的分页拉取器（按当前时间范围，调用方注入插件名/版本）。 */
   fetchAdapterProjectPage: (
     options: DashboardProjectModeProjectPageOptions
@@ -3993,7 +4028,7 @@ function ProjectModePanelContent({
       {/* Adapter (plugin) distribution — 紧随项目列表之后 */}
       <AdapterListSection
         adapters={adapters}
-        loadPluginAggregate={loadPluginAggregate}
+        loadPluginAggregate={loading ? null : loadPluginAggregate}
         fetchAdapterProjectPage={fetchAdapterProjectPage}
         onOpenTraces={onOpenTraces}
         onOpenFeatureCommits={onOpenFeatureCommits}

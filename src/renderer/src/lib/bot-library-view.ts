@@ -1,3 +1,4 @@
+import type { BotFileDeliveryStatus } from "../../../shared/bots/mock-channel"
 import type { WorkspaceFileScanEntry } from "../../../shared/workspace-file-scan"
 
 const relativeTime = new Intl.RelativeTimeFormat("zh-CN", { numeric: "auto" })
@@ -45,4 +46,22 @@ export function botLibraryGroups(files: WorkspaceFileScanEntry[], now = new Date
     )
   }
   return buckets.filter((bucket) => bucket.files.length > 0)
+}
+
+export function botFileSize(size: number) {
+  return size < 1024 ? `${size} B` : size < 1024 * 1024
+    ? `${(size / 1024).toFixed(1)} KB` : `${(size / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function deliveryLabel(status: BotFileDeliveryStatus) {
+  if (status.retrying) return "正在重试发送"
+  switch (status.state) {
+    case "pending": return "等待发送到招乎"
+    case "sending": return status.progress < 100 ? `上传中 ${status.progress}%` : "正在发送到招乎"
+    case "accepted": return "网关已接收"
+    case "sent": return "已送达招乎"
+    case "unknown": return "送达待核对 · 请查看招乎"
+    case "failed": return "发送失败"
+    default: return "接入已变化，发送已暂停"
+  }
 }

@@ -119,7 +119,8 @@ it("tracks a failed child navigation by its frame-tree ID", async () => {
 it.each([401, 403])("recognizes an already-loaded HTTP %d in the visible browser", async (status) => {
   const { contents } = fixture()
   const getDocumentHttpStatus = vi.fn().mockReturnValue(status)
-  runtime.browser.mockReturnValue({ getWebContents: () => contents, getDocumentHttpStatus })
+  const release = vi.fn()
+  runtime.browser.mockReturnValue({ getWebContents: () => contents, getDocumentHttpStatus, beginAutomation: () => release })
   runtime.captureFrames.mockResolvedValueOnce({
     snapshot: { url, html: "", textLength: 0, warnings: [] },
     assertCurrent: vi.fn(),
@@ -130,7 +131,9 @@ it.each([401, 403])("recognizes an already-loaded HTTP %d in the visible browser
   expect(getDocumentHttpStatus).toHaveBeenCalledWith(contents)
   expect(page.snapshot.restrictedReason).toContain(`HTTP ${status}`)
   expect(contents.loadURL).not.toHaveBeenCalled()
+  expect(release).not.toHaveBeenCalled()
   page.dispose()
+  expect(release).toHaveBeenCalledOnce()
 })
 
 it("captures a current page when the browser only exposes web contents", async () => {

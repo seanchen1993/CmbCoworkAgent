@@ -1,4 +1,4 @@
-export const MARKET_PANEL_TABS = ["skill", "orgSkill", "mcp", "plugin", "design"] as const
+export const MARKET_PANEL_TABS = ["skill", "orgSkill", "mcp", "plugin", "bot", "design"] as const
 
 export type MarketPanelTab = (typeof MARKET_PANEL_TABS)[number]
 

@@ -10,7 +10,7 @@ vi.mock("electron", () => ({
   ipcMain: { on: vi.fn() }
 }))
 
-describe("idle model environment in settings.json", () => {
+describe("idle model settings", () => {
   beforeEach(() => {
     state.root = mkdtempSync(join(tmpdir(), "cmb-idle-settings-"))
     vi.stubEnv("CMB_COWORK_AGENT_HOME", state.root)
@@ -27,6 +27,24 @@ describe("idle model environment in settings.json", () => {
     const { getStoredIdleModelUseUat } = await import("./storage")
     expect(getStoredIdleModelUseUat()).toBe(false)
   })
+
+  it.each(["conversation", "user", undefined] as const)(
+    "preserves Ultra selection provenance when editing a schedule (%s)",
+    async (modelSource) => {
+      const { getScheduledTasks, upsertScheduledTask } = await import("./storage")
+      const task = {
+        name: "Task", prompt: "Check", description: "Daily", frequency: "daily" as const,
+        modelId: "builtin:maodou-ultra", workDir: state.root, runAtTime: "09:00"
+      }
+      const id = upsertScheduledTask({ ...task, modelSource })
+      upsertScheduledTask({ ...task, id, name: "Renamed" })
+      expect(getScheduledTasks()[0].modelSource).toBe(modelSource)
+      upsertScheduledTask({ ...task, id, modelSource: "user" })
+      expect(getScheduledTasks()[0].modelSource).toBe("user")
+      upsertScheduledTask({ ...task, id, modelId: "custom:other" })
+      expect(getScheduledTasks()[0].modelSource).toBeUndefined()
+    }
+  )
 
   it.each([undefined, false, null, "true", 1, {}, []])(
     "keeps production for an absent or invalid switch %j",

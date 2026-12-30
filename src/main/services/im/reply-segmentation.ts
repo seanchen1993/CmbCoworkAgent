@@ -535,10 +535,14 @@ export function buildImProactiveReplies(input: {
     ...input.segmentation,
     prefix: input.prefix
   })
+  return buildImProactiveSegments(deliveryId, input.conversationKey, segments, format)
+}
+
+export function buildImProactiveSegments(deliveryId: string, conversationKey: string, segments: readonly string[], format: RemoteImReplyFormat): RemoteImReplyV1[] {
   return segments.map((content, index) => ({
     schemaVersion: IM_GATEWAY_SCHEMA_VERSION,
     deliveryId,
-    conversationKey: input.conversationKey,
+    conversationKey,
     idempotencyKey: `${deliveryId}:reply:${index}`,
     segment: { index, count: segments.length },
     message: { type: format, content }

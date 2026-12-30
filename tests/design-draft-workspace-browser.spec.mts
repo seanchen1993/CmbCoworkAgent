@@ -126,8 +126,7 @@ try {
   const resize = page.getByRole("separator", { name: "调整设计侧栏宽度" })
   const search = side.getByRole("searchbox")
   const host = page.getByTestId("design-canvas-host")
-  const actions = draft.getByRole("group", { name: "设计开始方式" })
-  const blank = actions.getByRole("button", { name: "新建空白画布" })
+  const blank = side.getByRole("button", { name: "新建空白画布", exact: true })
   const calls = (): Promise<WorkspaceCalls> =>
     page.evaluate(() => Reflect.get(window, "workspaceCalls"))
   const ensureFocus = async (): Promise<void> => {
@@ -170,6 +169,7 @@ try {
   const toolbar = side.getByRole("group", { name: "设计操作" })
   const firstSession = side.locator("[data-design-session-id]").first()
   const firstSessionY = (await firstSession.count()) > 0 ? (await firstSession.boundingBox())?.y : undefined
+  const newDesign = toolbar.getByRole("button", { name: "新建设计", exact: true })
   const checkWidths = async (): Promise<void> => {
     for (const [key, width] of [
       ["End", 400],
@@ -178,7 +178,13 @@ try {
     ] as const) {
       await resize.press(key)
       assert.equal((await side.boundingBox())?.width, width)
-      assert.equal((await toolbar.boundingBox())?.height, 32)
+      assert.equal((await toolbar.boundingBox())?.height, 68)
+      if ((await newDesign.count()) > 0) {
+        const newDesignBox = await newDesign.boundingBox()
+        const blankBox = await blank.boundingBox()
+        assert.equal(blankBox?.x, newDesignBox?.x)
+        assert.equal(blankBox?.y, (newDesignBox?.y ?? 0) + 36)
+      }
       assert.ok(
         await side.evaluate((element) =>
           [

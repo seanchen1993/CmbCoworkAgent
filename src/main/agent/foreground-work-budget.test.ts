@@ -9,7 +9,7 @@ afterEach(() => vi.useRealTimers())
 const receipt = (operation: string) =>
   new ToolMessage({
     tool_call_id: "dispatch",
-    content: JSON.stringify({ kind: "bot-work-receipt", operation, receipt: operation === "bot_work_create" ? { work: { id: "work", botId: "bot", threadId: "thread" }, task: { id: "accepted", botId: "bot", workId: "work", threadId: "thread", state: "queued" } } : { operation: { id: "operation", action: "continue", state: "active", threadId: "thread" } } })
+    content: JSON.stringify({ kind: "bot-work-receipt", operation, receipt: operation === "bot_work_create" ? { work: { id: "work", botId: "bot", threadId: "thread" }, task: { id: "accepted", botId: "bot", workId: "work", threadId: "thread", state: "queued" } } : { action: "send", accepted: true, deliveryState: "queued" } })
   })
 
 describe("main Bot foreground allowance", () => {
@@ -47,12 +47,12 @@ describe("main Bot foreground allowance", () => {
     budget.beforeTool("read_file", {})
     budget.beforeTool("edit_file", {})
     expect(budget.checkFinal()).toBeDefined()
-    budget.afterTool("bot_feature_update", receipt("bot_feature_update"), { action: "continue" })
+    budget.afterTool("bot_feature_update", receipt("bot_feature_update"), { action: "send" })
     expect(budget.checkFinal()).toBeUndefined()
   })
 
-  it("sends a request with a release condition to an executor before an inline file is exposed", () => {
-    const guard = createForegroundWorkBudget({ yieldCommand: vi.fn(), requiresSeparateExecution: () => true })
+  it("respects a zero-operation budget before any inline file is exposed", () => {
+    const guard = createForegroundWorkBudget({ yieldCommand: vi.fn(), maxOperations: 0 })
     expect(guard.beforeTool("bot_work_list", {})).toBeUndefined()
     expect(guard.beforeTool("bot_deliver_files", {})).toBeDefined()
     expect(guard.beforeTool("execute", {})).toBeDefined()
@@ -72,12 +72,14 @@ describe("main Bot foreground allowance", () => {
     expect(budget.beforeTool("bot_list_groups", {})).toBeUndefined()
     clock += 31
     expect(budget.beforeTool("bot_send_message", {})).toBeUndefined()
+    expect(budget.beforeTool("bot_set_reply_mentions", {})).toBeUndefined()
     // Group coordination must neither spend an operation nor start the execution timer.
     expect(budget.beforeTool("read_file", {})).toBeUndefined()
     expect(budget.beforeTool("edit_file", {})).toBeDefined()
     // Coordination stays available after execution needs to be handed off.
     expect(budget.beforeTool("bot_list_groups", {})).toBeUndefined()
     expect(budget.beforeTool("bot_send_message", {})).toBeUndefined()
+    expect(budget.beforeTool("bot_set_reply_mentions", {})).toBeUndefined()
     expect(budget.checkFinal()).toBeDefined()
   })
 

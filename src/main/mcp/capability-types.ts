@@ -10,6 +10,7 @@ export interface McpFallbackPolicy {
 }
 
 export interface McpDeferredProvider {
+  sourceKind?: McpSourceKind
   /** Eligible for an explicitly authorized plugin fallback before migration. */
   implicitConnector?: boolean
   /** Implicit policy on a server previously exposed directly to workers. */
@@ -52,6 +53,8 @@ export interface McpInvocationResult {
 }
 
 export interface McpCapabilityService {
+  /** Per-consumer access can change independently of the shared provider catalog. */
+  scopeKey?(): string
   catalogRevision?(): number
   trackThread?(key: string, threadId: string, busy: (id: string) => boolean): void
   hasDeferredProviders?(): boolean
@@ -63,10 +66,17 @@ export interface McpCapabilityService {
   invoke(
     idOrAlias: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: McpInvocationOptions
   ): Promise<McpInvocationResult>
   invalidate(reason?: string): Promise<void>
   close(): Promise<void>
+}
+
+export interface McpInvocationOptions {
+  requireBrowserTarget?: true
+  /** Recheck after connecting, and before each transport retry. */
+  beforeCall?(tool: McpCapabilityTool): void
 }
 
 export interface McpCapabilityAliasMaps {

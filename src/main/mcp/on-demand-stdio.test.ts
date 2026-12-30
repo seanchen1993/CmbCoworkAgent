@@ -137,6 +137,50 @@ afterEach(async () => {
 })
 
 describe("stdio lifecycle", () => {
+  it("rechecks the Bot connector grant for cold discovery, cached tools and reconnect", async () => {
+    add("one", "idle-5m")
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    let ids: string[] = []
+    const bot = scope(createBotMcpScope(getGlobalMcpCapabilityService(), "execution", () => ids))
+    await bot.listTools()
+    expect(bot.deferredProviders!()).toEqual([])
+    await expect(bot.discoverProvider!("one")).rejects.toThrow()
+    expect(start).not.toHaveBeenCalled()
+    ids = ["one"]
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    await bot.discoverProvider!("one")
+    const [tool] = await bot.listTools()
+    ids = []
+    expect(await bot.listTools()).toEqual([])
+    ids = ["one"]
+    expect(await bot.listTools()).toHaveLength(2)
+    vi.advanceTimersByTime(300000)
+    vi.useRealTimers()
+    vi.spyOn(Client.prototype, "listTools").mockImplementationOnce(async () => {
+      ids = []
+      return { tools: [{ name: tool.toolName, inputSchema: { type: "object", properties: {} } }] }
+    })
+    const dispatch = vi.spyOn(Client.prototype, "callTool")
+    await expect(bot.invoke(tool.toolId, {})).rejects.toThrow("未获准")
+    expect(start).toHaveBeenCalledTimes(2)
+    expect(dispatch).not.toHaveBeenCalled()
+  })
+
+  it("keeps plugin scope independent of an empty Bot connector allowlist", async () => {
+    add("blocked", "on-demand")
+    settings.plugin = {
+      command: process.execPath,
+      args: ["-e", server],
+      scope: "plugin-installed",
+      stdioLifecycle: "on-demand"
+    }
+    const bot = scope(createBotMcpScope(getGlobalMcpCapabilityService(), "execution", () => []))
+    await bot.listTools()
+    expect(bot.deferredProviders!().map((p) => p.providerKey)).toEqual(["plugin:files/Indexer"])
+    await bot.discoverProvider!("plugin:files/Indexer")
+    expect((await bot.listTools()).map((t) => t.sourceKind)).toEqual(["plugin", "plugin"])
+  })
+
   it("keeps a cold search bridge and only starts the selected server, even with duplicate names", async () => {
     const start = vi.spyOn(StdioClientTransport.prototype, "start")
     add("a", "idle-5m", "Chrome DevTools").aliasSlot = 1
@@ -309,10 +353,10 @@ describe("stdio lifecycle", () => {
     add("fetch", undefined, "Web Fetch")
     const base = getGlobalMcpCapabilityService()
     const denied = registryAgentBlockedTools([], "none")
-    const communication = scope(createBotMcpScope(base, "communication"))
+    const communication = scope(createBotMcpScope(base, "communication", () => null))
     await communication.listTools()
     expect(createWorkerMcpTools(communication, denied)).toEqual([])
-    const execution = scope(createBotMcpScope(base, "execution"))
+    const execution = scope(createBotMcpScope(base, "execution", () => null))
     await execution.listTools()
     const workers = createWorkerMcpTools(execution, denied)
     expect(workers).toHaveLength(1)
@@ -399,7 +443,7 @@ describe("stdio lifecycle", () => {
     expect(projected).not.toHaveProperty("text")
   })
 
-  it.each(["single", "unsafe", "multiple", "blocked", "explicit"])(
+  it.each(["single", "unsafe", "multiple", "blocked", "explicit", "bot-denied"])(
     "handles %s cold global fallback without broad startup",
     async (mode) => {
       const start = vi.spyOn(StdioClientTransport.prototype, "start")
@@ -412,8 +456,9 @@ describe("stdio lifecycle", () => {
         scope: "plugin-installed",
         fallback: { enabled: true, safeToRetry: mode !== "unsafe", to: "global" }
       }
+      const base = getGlobalMcpCapabilityService()
       const service = createScopedMcpCapabilityService(
-        getGlobalMcpCapabilityService(),
+        mode === "bot-denied" ? createBotMcpScope(base, "execution", () => []) : base,
         createHookScope({ disabled: true }),
         () => [],
         undefined,
@@ -647,7 +692,7 @@ describe("stdio lifecycle", () => {
       stdioLifecycle: "on-demand"
     }
     const global = getGlobalMcpCapabilityService()
-    const bot = scope(createBotMcpScope(global, "communication"))
+    const bot = scope(createBotMcpScope(global, "communication", () => null))
     const start = vi.spyOn(StdioClientTransport.prototype, "start")
     await bot.listTools()
     expect(bot.deferredProviders!()).toEqual([])

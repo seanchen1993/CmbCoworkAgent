@@ -353,7 +353,7 @@ try {
     assert.equal(await side.getByLabel("未读").count(), 3)
     await side.getByText("待审批", { exact: true }).waitFor()
     assert.equal(await draft.getByRole("button", { name: /发送/ }).isDisabled(), true)
-    const blank = draft.getByRole("button", { name: "新建空白画布" })
+    const blank = side.getByRole("button", { name: "新建空白画布", exact: true })
     await blank.hover()
     assert.equal(await blank.isEnabled(), true)
     for (const surface of [side, page.locator("header"), draft]) {

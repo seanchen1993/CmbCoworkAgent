@@ -1,0 +1,74 @@
+{
+  "recordedAt": "2026-11-26T21:20:28+08:00",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "platform": "Darwin arm64",
+  "node": "v22.23.5",
+  "builds": [
+    {
+      "run": "initial",
+      "builtAt": "2026-11-26T13:09:36.694Z",
+      "commit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+      "dirty": true,
+      "bundleSha256": "cfab6d43547f38260c893cb7a06dcd7f96decc82c61a1ae7ec83a1ce6a9808aa"
+    },
+    {
+      "run": "final",
+      "builtAt": "2026-11-26T13:17:53.481Z",
+      "commit": "ef91557e19617374a7f676da50acdcbe5409b76a",
+      "dirty": true,
+      "bundleSha256": "8f3272fc665d26a9e2cb1231382cdd7c966ff06c994e714f0db7b20d852bd1dc"
+    }
+  ],
+  "tests": [
+    {
+      "log": "unit",
+      "passed": 246,
+      "skipped": 0,
+      "durationSeconds": 43.11,
+      "exitCode": 0
+    },
+    {
+      "log": "ipc",
+      "passed": 46,
+      "skipped": 0,
+      "durationSeconds": 10.02,
+      "exitCode": 0
+    },
+    {
+      "log": "foundation",
+      "passed": 18,
+      "skipped": 178,
+      "durationSeconds": 5.96,
+      "exitCode": 0
+    },
+    {
+      "log": "final-unit",
+      "passed": 293,
+      "skipped": 0,
+      "durationSeconds": 47.34,
+      "exitCode": 0
+    }
+  ],
+  "processExitCodes": {
+    "build": 0,
+    "types": 0,
+    "desktop": 0,
+    "unit": 0,
+    "dialog": 0,
+    "ipc": 0,
+    "buildFinal": 0,
+    "typesFinal": 0,
+    "foundation": 0,
+    "finalDesktop": 0,
+    "finalUnit": 0,
+    "filesOnly": 0,
+    "dialogFinal": 0
+  },
+  "testSourcesSha256": {
+    "tests/bots-im-group-fork-app.spec.cjs": "9d775f8568a83ae974b59087138639eb374321e473751e068e5fd52b9be746d2",
+    "tests/bots-im-dialog-browser.spec.ts": "73daccf8e1362021e560ec77c0ecafad439e38d2e3b2cd7f71993f5126eac79a",
+    "src/main/bots/im-channel.test.ts": "431085bff13623a7450f9f541a07b4559b65bb92a308dbab77bf07fda218b3b4",
+    "src/main/ipc/bots.test.ts": "eaea133b38a75376125d531af0a739bd39ac7dc76996966bd15e093188b93233"
+  },
+  "transport": "local WebSocket; deterministic local model"
+}

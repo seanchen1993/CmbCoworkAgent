@@ -83,12 +83,11 @@ const work = {
   goal: "准备演示",
   state: "active",
   version: 1,
-  source: { transport: "im", bindingId: "group-a" },
+  source: { transport: "im", bindingId: "group-a", audienceKey: "im:group-a", conversationId: "im-a", grantVersion: 1 },
   executionState: "completed",
   activity: { kind: "work", id: "work-a", version: 1, unread: true },
   createdAt: t,
-  updatedAt: t,
-  conversation: { kind: "local", state: "linked" }
+  updatedAt: t
 }
 const f = ((window as any).fixture = {
   calls: [] as any[],
@@ -100,6 +99,8 @@ const f = ((window as any).fixture = {
   schedules: [] as import("../../src/shared/bots/contracts").BotSchedule[],
   backgroundThreads: [] as string[],
   stoppedBackgroundThreads: [] as string[],
+  groupPosts: [] as {botId: string; id: string; requestId: string; text: string}[],
+  losePostReceipt: true,
   cancelled: [] as string[],
   hold: false,
   holdWork: false,
@@ -107,6 +108,9 @@ const f = ((window as any).fixture = {
   release: null as any,
   fail: false,
   groups,
+  gatewayAvailable: true,
+  originalAccount: true,
+  bindingListReads: 0,
   nativeGroups: [
     { id: "local-group", hostId: "local", name: "本地方案讨论组", memberIds: [bot.id], version: 1 }
   ],
@@ -114,7 +118,7 @@ const f = ((window as any).fixture = {
   memoryWrites: [] as any[],
   bots: [bot],
   workActivity: [] as Array<{ botId: string; version: number; unread: boolean; updatedAt: number; preview: string }>,
-  personalIm: [] as Array<{ botId: string; connected: boolean }>,
+  personalIm: [] as Array<{ botId: string; connected: boolean; bindingId?: string; bindingVersion?: number; publicationMode?: string }>,
   activities: [
     {
       kind: "bot",
@@ -180,7 +184,28 @@ const memories: any[] = [
     version: "1"
   }
 ]
+const projectChoices = [
+  { id: "qa", name: "质量项目", projectCode: "QA-204" },
+  { id: "pay", name: "支付平台", projectCode: "PAY-101" },
+  { id: "growth", name: "营销活动", projectCode: "MKT-013" },
+  { id: "secure", name: "安全运营中心", projectCode: "SEC-020" },
+  { id: "report", name: "报表分析平台", projectCode: "BI-032" },
+  { id: "ledger", name: "对账中心", projectCode: "FIN-105" },
+  { id: "member", name: "会员服务", projectCode: "CRM-018" },
+  { id: "mobile", name: "移动工作台", projectCode: "APP-206" },
+  ...Array.from({ length: 2040 }, (_, i) => ({
+    id: `catalog-${i}`, name: `专项研发 ${i + 1}`, projectCode: `DEV-${String(i + 1).padStart(4, "0")}`
+  }))
+]
 const client = {
+  features: {
+    projects: async (_id: string, _groupId?: string, setup?: boolean, ids?: string[]) => {
+      if (setup === undefined) return projectChoices.slice(0, 3)
+      f.calls.push(["projectChoices", ids ?? "all"])
+      return ids ? projectChoices.filter(project => ids.includes(project.id)) : projectChoices
+    },
+    list: async () => []
+  },
   browserPreview: async (scope: string) => {
     f.calls.push(["browser", scope])
     return { pages: [], pageId: null, image: null, generation: 1, control: "bot" }
@@ -202,6 +227,7 @@ const client = {
     activities: f.activities.map((activity) => ({ ...activity })),
     workActivity: f.workActivity.map(activity => ({ ...activity })),
     personalIm: f.personalIm.map(entry => ({ ...entry })),
+    imAttention: "group",
     schedules: f.schedules.map(schedule => ({ ...schedule })),
     revision
   }),
@@ -249,7 +275,9 @@ const client = {
     expose: async (botId: string, workId: string) => {
       if (botId !== bot.id || workId !== work.id) throw Error("wrong task")
       f.opened.push(["expose", botId, workId])
-      return work
+      return { ...work, conversation: { state: "bound", origin: "created", ref: {
+        kind: "local_thread", threadId: work.threadId, incarnation: { token: "task-a-original", legacyCreatedAt: t }
+      } } }
     }
   },
   works: {
@@ -270,6 +298,15 @@ const client = {
     }
   },
   im: {
+    personalSync: async (botId: string, bindingId: string, version: number, mode?: string | null) => {
+      const dm = f.personalIm.find(item => item.botId === botId && item.bindingId === bindingId && item.bindingVersion === version)
+      if (!dm) throw Error("接入已变化")
+      if (mode !== undefined) {
+        dm.publicationMode = mode ?? undefined
+        f.bump()
+      }
+      return { mode: dm.publicationMode ?? "sync_conversation" }
+    },
     exportFile: async (...args: any[]) => {
       f.exported.push(args)
       return true
@@ -280,6 +317,13 @@ const client = {
       if (!row || row.delivery.state !== "failed") throw Error("not retryable")
       row.delivery.state = "pending"
       f.bump()
+    },
+    sendConversation: async (botId: string, id: string, requestId: string, text: string) => {
+      f.groupPosts.push({botId, id, requestId, text})
+      if (f.losePostReceipt) {
+        f.losePostReceipt = false
+        throw new Error("发送回执未收到")
+      }
     },
     stopConversation: async (_bot: string, id: string) => {
       for (const task of f.tasks.filter(
@@ -323,9 +367,23 @@ const client = {
       priority: [],
       nextCursor: null
     }),
-    status: async () => ({ connected: true, available: true }),
-    list: async () => ({
-      items: [
+    status: async () => ({ connected: f.gatewayAvailable, available: f.gatewayAvailable }),
+    conversationBinding: async (owner: string, id: string) => {
+      const group = groups.find(item => item.id === id && item.botId === owner)
+      return f.originalAccount && group ? { id: group.bindingId, botId: owner, kind: "group", state: group.state,
+        version: group.state === "active" ? 1 : 2, peerLabel: group.title } : null
+    },
+    revoke: async (owner: string, bindingId: string, version: number, id: string) => {
+      const group = groups.find(item => item.id === id && item.bindingId === bindingId && item.botId === owner)
+      if (!group || !f.originalAccount || version !== 1) throw Error("本群接入已变化")
+      group.state = "revoked"
+      group.connected = false
+      f.bump()
+      return { id: bindingId, version: 2, state: group.state }
+    },
+    list: async () => {
+      f.bindingListReads++
+      const items = [
         {
           id: "binding-a",
           botId: "bot",
@@ -345,9 +403,9 @@ const client = {
           createdAt: new Date(t).toISOString(),
           expiresAt: new Date(t).toISOString()
         }))
-      ].filter((binding) => !removedBindings.has(binding.id)),
-      before: null
-    }),
+      ].filter((binding) => !removedBindings.has(binding.id))
+      return { items, before: null }
+    },
     remove: async (_botId: string, id: string) => {
       removedBindings.add(id)
     },
@@ -357,7 +415,18 @@ const client = {
 ;(window as any).api = {
   models: { getUserInfo: async () => null },
   bots: client,
-  threads: { get: async () => ({ metadata: { workspacePath: "/fixture/bots/workspaces/mock-group-a" } }) },
+  threads: { get: async (id: string) => ({
+    thread_id: id, created_at: new Date(t),
+    metadata: {
+      workspacePath: "/fixture/bots/workspaces/mock-group-a",
+      ...(id === work.threadId && {
+        botLocalConversation: true, botHostId: "local", botId: bot.id, botWorkId: work.id,
+        botWorkOrigin: "created", botAudienceKey: work.audienceKey, cmb_thread_incarnation: "task-a-original",
+        botMockBindingId: work.source.bindingId, botMockTransport: work.source.transport,
+        botMockConversationId: work.source.conversationId, botMockGrantVersion: work.source.grantVersion
+      })
+    }
+  }) },
   system: { getPlatform: async () => "darwin" }
 }
 ;(window as any).electron = { onNotifyMsg: () => () => {} }

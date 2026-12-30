@@ -2,12 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { indexBotProjectDirectories } from "../harness-board/bot-project-directory"
 import { localBotWorkspaces } from "./workspace"
 import { parseCreateBotWork } from "../../shared/bots/validation"
 
-const fixture = vi.hoisted(() => ({ root: "", catalog: vi.fn() }))
+const fixture = vi.hoisted(() => ({ root: "", catalog: vi.fn(), registered: vi.fn() }))
+
 vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => fixture.root }))
 vi.mock("../harness-board/catalog-client", () => ({
+  findBotProjectDirectoryInWorker: fixture.registered,
   readHarnessCatalogPageInWorker: fixture.catalog
 }))
 beforeEach(() => {
@@ -35,6 +38,23 @@ describe("host-resolved work directories", () => {
       path: realpathSync(path)
     })
     expect(fixture.catalog).not.toHaveBeenCalled()
+  })
+  it("identifies registered projects from canonical subdirectories and rejects mixed project roots", async () => {
+    const path = join(fixture.root, "pay")
+    mkdirSync(join(path, "src"), { recursive: true })
+    symlinkSync(path, join(fixture.root, "linked"), "dir")
+    fixture.registered.mockImplementation(indexBotProjectDirectories([
+      { projectId: "pay", projectDir: "linked", projectCode: "PAY", workspacePath: fixture.root, name: "支付", lifecycle: { status: "active" } },
+      { projectId: "unconfigured", projectDir: "", projectCode: "", workspacePath: "", name: "新项目", lifecycle: { status: "active" } }
+    ]))
+    const src = await localBotWorkspaces.resolve("owner", { kind: "directory", path: join(path, "src") })
+    expect(await localBotWorkspaces.projectForDirectory!(src.path)).toEqual({
+      kind: "project", projectId: "pay", projectName: "支付", path: src.path
+    })
+    await expect(localBotWorkspaces.projectForDirectory!(realpathSync(fixture.root))).rejects.toThrow("包含项目")
+    const other = join(fixture.root, "payments")
+    mkdirSync(other)
+    expect(await localBotWorkspaces.projectForDirectory!(realpathSync(other))).toBeUndefined()
   })
   it("rejects missing directories, files and ambiguous relative paths without fallback or creation", async () => {
     const file = join(fixture.root, "input.txt")

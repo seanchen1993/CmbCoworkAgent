@@ -29,7 +29,8 @@ const states: Record<BotAvatarMood, MotionState> = {
   send: "sending",
   orbit: "waiting",
   stream: "streaming",
-  blocked: "blocked"
+  blocked: "blocked",
+  retry: "idle"
 }
 export const grokAvatarBody = (shape: BotAvatarShape) => bodies[shape]
 export const grokAvatarState = (mood: BotAvatarMood) => states[mood]

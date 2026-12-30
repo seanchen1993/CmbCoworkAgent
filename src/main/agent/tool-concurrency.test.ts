@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import type { ApprovalRequest } from "../types"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { botToolPolicy, botToolSequence, registerBotTools } from "./bot-tool-admission"
 import { isShellTaskMonitorToolName } from "./shell-task-monitor"
 import * as admission from "./tool-admission"
 import { DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
@@ -26,6 +27,7 @@ type Middleware = {
   wrapToolCall(request: Request, handler: (request: Request) => Promise<unknown>): Promise<unknown>
 }
 type Gate = Middleware & {
+  withBotFileAccess(operation: () => Promise<unknown>, signal?: AbortSignal): Promise<unknown>
   withFileLock(operation: () => Promise<unknown>): Promise<unknown>
   forQueue(queueId: string, workflowThreadId?: string): Middleware
 }
@@ -43,8 +45,6 @@ const declarations = new Set([
   "EXCLUSIVE_TOOL_NAMES",
   "SHARED_TOOL_NAMES",
   "MAX_PARALLEL_TASK_SUBAGENTS",
-  "BOT_BROWSER_ACTIONS",
-  "BOT_WORK_COORDINATION_TOOLS",
   "isRecord",
   "executeCommandFromToolArgs",
   "classifyToolConcurrency",
@@ -53,9 +53,10 @@ const declarations = new Set([
   "AsyncSemaphore",
   "toolConcurrencyLocks",
   "taskConcurrencyLimiters",
-  "getToolConcurrencyLock",
+  "ToolAdmissionPool",
+  "runWorkspaceTool",
   "withToolFileWriteLock",
-  "getTaskConcurrencyLimiter",
+  "withBotFileAccess",
   "createGradedToolConcurrencyMiddleware"
 ])
 const source = runtime.statements
@@ -84,7 +85,7 @@ const errorFormatter = workflowTool.statements.find(
     ts.isFunctionDeclaration(statement) && statement.name?.text === "formatActiveWorkflowError"
 )!
 const compiled = ts.transpileModule(
-  `${errorFormatter.getText(workflowTool)}\n${source}\nglobalThis.createGate = createGradedToolConcurrencyMiddleware; globalThis.withFileLock = withToolFileWriteLock;`,
+  `${errorFormatter.getText(workflowTool)}\n${source}\nglobalThis.createGate = createGradedToolConcurrencyMiddleware; globalThis.withFileLock = withToolFileWriteLock; globalThis.withBotFileAccess = withBotFileAccess;`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }
 ).outputText
 
@@ -106,6 +107,8 @@ function createGate(
     AsyncRWLock, AsyncSemaphore,
     ...admission,
     isShellTaskMonitorToolName,
+    botToolPolicy,
+    botToolSequence,
     DESIGN_CAPABILITY_TOOL_NAMES,
     createMiddleware: (config: Middleware) => config,
     ToolMessage,
@@ -130,6 +133,7 @@ function createGate(
             workflowThreadId?: string
           }
         ) => Middleware),
+    withBotFileAccess: undefined as undefined | ((id: string, operation: () => Promise<unknown>, signal?: AbortSignal) => Promise<unknown>),
     withFileLock: undefined as
       | undefined
       | ((id: string, operation: () => Promise<unknown>) => Promise<unknown>)
@@ -142,6 +146,7 @@ function createGate(
       workflowThreadId
     })
   return Object.assign(forQueue(queueId, options.workflowThreadId), {
+    withBotFileAccess: (operation: () => Promise<unknown>, signal?: AbortSignal) => context.withBotFileAccess!(queueId, operation, signal),
     withFileLock: (operation: () => Promise<unknown>) => context.withFileLock!(queueId, operation),
     forQueue
   })
@@ -156,6 +161,7 @@ function deferred() {
 }
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve))
 const request = (name: string, id = name, args?: unknown): Request => ({
+  tool: registerBotTools([{ name }])[0],
   toolCall: { name, id, args }
 })
 
@@ -234,7 +240,10 @@ describe("registered tools in a shared queue", () => {
   it("preserves capability checks for registered browser tools and their child gates", async () => {
     const gate = createGate(false, true)
     const child = gate.forQueue("shared-test-workspace")
-    const tool = admission.registerToolConcurrency({ name: "bot_browser" }, "independent")
+    const [browser] = registerBotTools([{ name: "bot_browser" }])
+    const tool = admission.registerToolConcurrency(browser, "independent")
+    // A generic concurrency registration alone must not grant the Bot capability.
+    const alias = admission.registerToolConcurrency({ name: tool.name }, "independent")
     const release = deferred()
     const writer = gate.withFileLock(() => release.promise)
     const action = (action: string) => ({ ...request(tool.name, action, { action }), tool })
@@ -242,15 +251,19 @@ describe("registered tools in a shared queue", () => {
     const invalid = vi.fn(async () => "invalid")
     const allowed = child.wrapToolCall(action("observe"), valid)
     const blocked = child.wrapToolCall(action("unknown"), invalid)
+    const untrusted = vi.fn(async () => "untrusted")
+    const sameName = child.wrapToolCall({ ...action("observe"), tool: alias }, untrusted)
     try {
       await turn()
       expect(valid).toHaveBeenCalledOnce()
       expect(invalid).not.toHaveBeenCalled()
+      expect(untrusted).not.toHaveBeenCalled()
     } finally {
       release.resolve()
-      await Promise.all([writer, allowed, blocked])
+      await Promise.all([writer, allowed, blocked, sameName])
     }
     expect(invalid).toHaveBeenCalledOnce()
+    expect(untrusted).toHaveBeenCalledOnce()
   })
 
   it("keeps independent cancellation, handler errors and propagated busy receipts distinct", async () => {
@@ -319,6 +332,106 @@ describe("cancelled queued tools", () => {
     expect(operation).not.toHaveBeenCalled()
     await expect(gate.wrapToolCall(request("bot_remember", "next-turn"), async () => "saved"))
       .resolves.toBe("saved")
+  })
+})
+
+describe("Bot tool resource admission", () => {
+  it("declares a policy for every Bot tool, including hidden and generated tools", () => {
+    const names = new Set(["bot_skill_dispatch", "bot_work_complete", "bot_work_continue",
+      "bot_return_files", "bot_deliver_files"])
+    for (const file of ["tools", "work-tools", "group-delivery", "context-project", "group-chat-copy"]) {
+      const text = readFileSync(new URL(`../bots/${file}.ts`, import.meta.url), "utf8")
+      for (const match of text.matchAll(/name:\s*"(bot_\w+)"/g)) names.add(match[1])
+    }
+    expect([...names].filter(name => !botToolPolicy(name))).toEqual([])
+    expect(botToolPolicy("bot_unknown")).toBeUndefined()
+  })
+
+  it("allows unrelated host calls under contention, retaining file and unknown tool exclusion", async () => {
+    const gate = createGate(true, true)
+    const held = deferred(), entered = deferred()
+    const owner = gate.withFileLock(async () => { entered.resolve(); await held.promise })
+    await entered.promise
+    const pending: Promise<unknown>[] = []
+    const blocked = vi.fn(async () => "blocked")
+    let admitted = 0
+    try {
+      for (let i = 0; i < 100; i++) {
+        const peer = gate.forQueue("shared-test-workspace", "chat-" + i)
+        for (const name of ["bot_schedule", "bot_work_list", "bot_search_group_members", "bot_work_result_read"]) {
+          pending.push(peer.wrapToolCall(request(name, name + i, { action: "save", id: "routine" }),
+            async () => ++admitted))
+        }
+      }
+      for (const name of ["bot_memory_get", "bot_delegate", "bot_set_reply_mentions", "bot_work_input",
+        "bot_skill_dispatch", "bot_work_update", "bot_list_groups"]) {
+        pending.push(gate.wrapToolCall(request(name), async () => ++admitted))
+      }
+      for (const call of [
+        request("bot_deliver_files"), request("bot_return_files"), request("bot_project_knowledge"),
+        request("bot_unknown"), { ...request("bot_schedule"), tool: { name: "bot_schedule" } },
+        { ...request("bot_browser", "copy", { action: "observe" }), tool: { name: "bot_browser" } },
+        { ...request("bot_work_list"), tool: request("bot_schedule").tool }
+      ]) pending.push(gate.wrapToolCall(call, blocked))
+      await turn()
+      expect(admitted).toBe(407)
+      expect(blocked).not.toHaveBeenCalled()
+    } finally {
+      held.resolve()
+      await Promise.all([owner, ...pending])
+    }
+    expect(blocked).toHaveBeenCalledTimes(7)
+  })
+
+  it("orders same-target changes and discards a cancelled waiter without delaying another target", async () => {
+    const gate = createGate(true, true)
+    const held = deferred(), events: string[] = []
+    const ac = new AbortController()
+    const save = (id: string, action: string, signal?: AbortSignal) => gate.wrapToolCall({
+      ...request("bot_schedule", id + action, { id, action }), runtime: { signal }
+    }, async () => {
+      events.push(id + action)
+      if (id === "a" && action === "save") await held.promise
+    })
+    const first = save("a", "save")
+    const dropped = save("a", "remove", ac.signal).catch(error => error)
+    const last = save("a", "remove")
+    const peer = save("b", "save")
+    ac.abort()
+    try {
+      await turn()
+      expect(events).toEqual(["asave", "bsave"])
+      expect(await dropped).toBe(ac.signal.reason)
+    } finally {
+      held.resolve()
+      await Promise.all([first, last, peer])
+    }
+    expect(events).toEqual(["asave", "bsave", "aremove"])
+  })
+
+  it("keeps the shared file phase compatible with readers but excludes opaque writers", async () => {
+    const gate = createGate(true, true)
+    const done = deferred()
+    const file = gate.withBotFileAccess(() => done.promise)
+    const read = vi.fn(async () => "read")
+    const write = vi.fn(async () => "write")
+    const reader = gate.wrapToolCall(request("read_file"), read)
+    const writer = gate.wrapToolCall(request("code_exec"), write)
+    const ac = new AbortController()
+    const cancelled = vi.fn(async () => "late")
+    const waiting = gate.withBotFileAccess(cancelled, ac.signal).catch(error => error)
+    ac.abort()
+    try {
+      await turn()
+      expect(await waiting).toBe(ac.signal.reason)
+      expect(read).toHaveBeenCalledOnce()
+      expect(write).not.toHaveBeenCalled()
+    } finally {
+      done.resolve()
+      await Promise.all([reader, file, writer])
+    }
+    expect(write).toHaveBeenCalledOnce()
+    expect(cancelled).not.toHaveBeenCalled()
   })
 })
 
@@ -853,6 +966,7 @@ describe("shared-workspace user input", () => {
     "fill_form",
     "wait",
     "evaluate",
+    "read_page",
     "read_wps_document",
     "back"
   ])(
@@ -894,7 +1008,7 @@ describe("shared-workspace user input", () => {
     }
   )
 
-  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "read_wps_document", "back"])(
+  it.each(["hover", "drag", "select", "fill_form", "wait", "evaluate", "read_page", "read_wps_document", "back"])(
     "keeps browser %s behind the file gate without the trusted browser opt-in",
     async (action) => {
       for (const userInputWithoutToolLock of [false, true]) {
@@ -934,7 +1048,9 @@ describe("shared-workspace user input", () => {
       let asking = false
       let peerRead = false
       let secondWriter = false
-      const question = gate.wrapToolCall(request(name, name, args), async () => {
+      const call = request(name, name, args)
+      if (name === "request_user_input") admission.userInputTools.add(call.tool!)
+      const question = gate.wrapToolCall(call, async () => {
         asking = true
         await answer.promise
       })

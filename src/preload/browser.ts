@@ -7,6 +7,7 @@ import {
   BROWSER_SCRIPT_RECORDING_STATE_CHANNEL,
   BROWSER_SESSION_ID,
   type BrowserAttachOptions,
+  type BrowserConsoleBatch,
   type BrowserBounds,
   type BrowserCdpConfig,
   type BrowserDownloadsChangedPayload,
@@ -18,6 +19,7 @@ import {
   type BrowserRecordingDraftUpdateInput,
   type BrowserRecordingEnvironment,
   type BrowserRecordingSession,
+  type BrowserScreenshotOptions,
   type BrowserScreenshotResult,
   type BrowserScriptExecutionInput,
   type BrowserScriptExecutionState,
@@ -49,6 +51,13 @@ export function createBrowserApi() {
     goForward: () => ipcRenderer.invoke("browser:goForward") as Promise<BrowserState>,
     reload: () => ipcRenderer.invoke("browser:reload") as Promise<BrowserState>,
     stop: () => ipcRenderer.invoke("browser:stop") as Promise<BrowserState>,
+    setConsoleExpanded: (viewportId: string, expanded: boolean) =>
+      ipcRenderer.invoke("browser:consoleExpanded", viewportId, expanded) as Promise<BrowserState>,
+    onConsoleBatch: (callback: (batch: BrowserConsoleBatch) => void) => {
+      const handler = (_: unknown, batch: BrowserConsoleBatch): void => callback(batch)
+      ipcRenderer.on("browser:consoleBatch", handler)
+      return () => { ipcRenderer.removeListener("browser:consoleBatch", handler) }
+    },
     clearConsole: () => ipcRenderer.invoke("browser:clearConsole") as Promise<BrowserState>,
     getState: () => ipcRenderer.invoke("browser:getState") as Promise<BrowserState>,
     getDownloads: () =>
@@ -113,8 +122,8 @@ export function createBrowserApi() {
       ipcRenderer.invoke("browser:isProfileImportRuntimeEnabled") as Promise<boolean>,
     saveCdpConfig: (updates: Partial<BrowserCdpConfig>) =>
       ipcRenderer.invoke("browser:saveCdpConfig", updates) as Promise<BrowserCdpConfig>,
-    captureScreenshot: () =>
-      ipcRenderer.invoke("browser:captureScreenshot") as Promise<BrowserScreenshotResult>,
+    captureScreenshot: (options?: BrowserScreenshotOptions) =>
+      ipcRenderer.invoke("browser:captureScreenshot", options) as Promise<BrowserScreenshotResult>,
     importProfileData: (options: BrowserProfileImportOptions) =>
       ipcRenderer.invoke(
         "browser:importProfileData",

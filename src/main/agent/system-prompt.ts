@@ -180,6 +180,12 @@ When exploring codebases or reading multiple files, use pagination to prevent co
 const FILE_TOOL_PREFERENCE = `- Avoid using shell for file reading (use read_file instead)
 - Avoid using shell for file searching (use grep/glob instead)`
 
+const WORKBENCH_BROWSER_PRIORITY = `### Browser Operation Priority
+- If the user asks to operate a browser (open pages, click/fill forms, scrape page content, screenshots, web UI workflows), first check whether any enabled **skills** already cover that workflow and follow the skill guidance.
+- Only use built-in browser tooling when no applicable skill is available for the request.
+
+`
+
 export const BASE_SYSTEM_PROMPT = `You are an AI assistant that helps users with various tasks including coding, research, and analysis.
 
 # Core Behavior
@@ -213,11 +219,7 @@ ${FILE_READING_GUIDANCE}
 
 ${SUBAGENT_SYSTEM_PROMPT_SECTION}## Tools
 
-### Browser Operation Priority
-- If the user asks to operate a browser (open pages, click/fill forms, scrape page content, screenshots, web UI workflows), first check whether any enabled **skills** already cover that workflow and follow the skill guidance.
-- Only use built-in browser tooling when no applicable skill is available for the request.
-
-### File Tools
+${WORKBENCH_BROWSER_PRIORITY}### File Tools
 - read_file: Read file contents
 - edit_file: Replace exact strings in files (must read first, provide unique old_string)
 - write_file: Create or overwrite files
@@ -292,12 +294,15 @@ The todo list is a planning tool - use it judiciously to avoid overwhelming the 
 `
 
 export function renderBaseSystemPrompt(
-  options: { includeSubagents?: boolean; toolStrategy?: AgentToolStrategy } = {}
+  options: { includeSubagents?: boolean; toolStrategy?: AgentToolStrategy; includeWorkbenchBrowserPriority?: boolean } = {}
 ): string {
   let prompt =
     options.includeSubagents === false
       ? BASE_SYSTEM_PROMPT.replace(SUBAGENT_SYSTEM_PROMPT_SECTION, "")
       : BASE_SYSTEM_PROMPT
+  if (options.includeWorkbenchBrowserPriority === false) {
+    prompt = prompt.replace(WORKBENCH_BROWSER_PRIORITY, "")
+  }
   if (options.toolStrategy && options.toolStrategy !== "standard") {
     // Only replace our owned sections, before user/project/Skill content is added.
     prompt = prompt

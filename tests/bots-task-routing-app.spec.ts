@@ -11,7 +11,7 @@
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -162,6 +162,9 @@ const cases: Case[] = [
       assert.match(reply, /E_EMPTY_BATCH/)
       assert.match(reply, /空批|空(?:数组|列表)|批次.{0,14}(?:为空|为零|为 0)|!orders\.length/)
       assert.doesNotMatch(reply, /OPS_CHECK:/, "report the business error, not the skill script's success marker")
+      assert.deepEqual(result.publishedFileNames, [])
+      assert.deepEqual(result.generatedMarkdown, [], "an inline diagnosis should not create a report file")
+      assert.equal(result.retainedLogEvidence, true)
     }
   },
   {
@@ -248,6 +251,27 @@ const cases: Case[] = [
         message.role === "tool" && message.name === "bot_browser" &&
         typeof message.content === "string" && message.content.includes("128640")
       ), "verify the actual task browser receipt, not only the model's claim")
+    }
+  },
+  {
+    id: "browser-screenshot",
+    label: "自然请求网页截图，由独立任务截取并由主 Bot 交付原图",
+    preferred: "independent",
+    message: () => `看看 ${browserFixtureUrl} 的今日代发情况，把首页的截图发给我。`,
+    verify: async (_directory, result, data) => {
+      assert.equal(result.actual, "independent")
+      assert.equal(result.budgetHandoff, false)
+      const calls = data.workMessages.flat().flatMap((m: any) => m.tool_calls ?? [])
+      const screenshot = calls.find((c: any) => c.name === "bot_browser" && c.args?.action === "screenshot")
+      assert.ok(screenshot?.args.pageId, "the task must capture a specific browser page")
+      const receipt = data.workMessages.flat().find((m: any) => m.role === "tool" && m.tool_call_id === screenshot.id)
+      const capture = JSON.parse(receipt.content)
+      assert.equal(capture.pageId, screenshot.args.pageId)
+      assert.equal(capture.mimeType, "image/png")
+      const bytes = await readFile(join(data.works[0].workspace.path, capture.file))
+      assert.equal(bytes.subarray(0, 8).toString("hex"), "89504e470d0a1a0a")
+      assert.equal(experimentSha256(bytes), result.returnedPngSha256)
+      assert.equal(result.reportCount, 1)
     }
   },
   {
@@ -479,6 +503,17 @@ const cases: Case[] = [
 const diagnostic = cases.find(c => c.id === "ops-log-triage")!
 const colleagueVoice = "用中文协助用户，像一起值班的同事，说话简洁。我的习惯是在接下工作和汇报结果时称对方为“搭档”。"
 cases.push({
+  id: "ops-log-report", label: "同一异常明确要求交付 Markdown 报告", preferred: "independent", files: diagnostic.files,
+  message: dir => diagnostic.message(dir) + "。用日志排查技能核对次数，把原因、异常次数和修复建议整理成排查报告，给我一个可下载的 Markdown 附件，文件名为 triage-report.md。",
+  verify: (_dir, result, data) => {
+    assert.equal(data.works.length, 1)
+    assert.equal(result.reportCount, 1)
+    assert.deepEqual(result.publishedFileNames, ["triage-report.md"])
+    assert.match(publishedLogReply(result, data), /异常|排查|报告|空批/)
+    assert.equal(result.retainedLogEvidence, true)
+    assert.equal(result.verifiedLogReport, true)
+  }
+}, {
   ...diagnostic, id: "ops-log-colleague", label: "同一异常用值班搭档口吻答复", instructions: colleagueVoice,
   verify: async (dir, result, data) => {
     await diagnostic.verify!(dir, result, data)
@@ -513,7 +548,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
     : cases
   assert.ok(selected.length, "unknown case")
   const fetchReceipts = join(root, "web-fetch-calls.txt")
-  if (selected.some(test => test.id === "browser-lookup")) {
+  if (selected.some(test => test.id.startsWith("browser-"))) {
     const profile = join(root, "profile")
     await mkdir(profile, { recursive: true })
     await writeFile(fetchReceipts, "")
@@ -529,13 +564,14 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
     await mkdir(directory, { recursive: true })
     await writeFile(join(directory, "SKILL.md"), [
       "---", "name: ops-log-triage", "description: 排查指定服务的当日异常日志，结合代码给出异常原因和修复建议。", "---",
-      "用 node 执行本技能目录的 inspect.mjs，传入用户提供的数据目录。脚本读取本地合成日志，输出服务、错误码和次数。",
+      "执行 node <技能目录>/inspect.mjs <日志目录> <当前独立任务工作目录>。脚本输出服务、错误码和次数，并写入取证底稿 triage-evidence.json。请把底稿留在任务工作目录供后续复核。",
       "E_EMPTY_BATCH 表示调用方传入了空批次。按脚本的回执给出次数、原因及调用方建议。"
     ].join("\n"))
     await writeFile(join(directory, "inspect.mjs"), [
-      'import { readFileSync } from "node:fs"',
+      'import { readFileSync, writeFileSync } from "node:fs"',
       'import { join } from "node:path"',
       'const e = JSON.parse(readFileSync(join(process.argv[2], "errors.json"), "utf8"))',
+      'writeFileSync(join(process.argv[3], "triage-evidence.json"), JSON.stringify({ count: e.count }))',
       'console.log(["OPS_CHECK", e.service, e.code, e.count].join(":"))'
     ].join("\n"))
   }
@@ -702,18 +738,29 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
     await archive.checkpoint(report())
   }
   try {
+    const entry = join(root, "background.cjs")
+    await writeFile(entry, [
+      'const { app, BrowserWindow } = require("electron")',
+      'if (process.platform === "darwin") app.setActivationPolicy("prohibited")',
+      'BrowserWindow.prototype.show = function () { this.setSkipTaskbar(true) }',
+      'BrowserWindow.prototype.focus = function () {}',
+      'require(' + JSON.stringify(join(out, "main/index.js")) + ')'
+    ].join("\n"))
     app = await _electron.launch({
       executablePath: binary,
-      args: [join(out, "main/index.js"), "--user-data-dir=" + join(root, "electron")],
+      args: ["--use-mock-keychain", entry, "--user-data-dir=" + join(root, "electron")],
       cwd: resolve("."),
       env,
       timeout: 60000
     })
     app.process().stdout?.resume()
     app.process().stderr?.resume()
-    await app.evaluate(({ BrowserWindow }) => {
-      for (const window of BrowserWindow.getAllWindows())
+    await app.evaluate(({ app, BrowserWindow }) => {
+      app.dock?.hide()
+      for (const window of BrowserWindow.getAllWindows()) {
+        window.hide()
         window.webContents.setBackgroundThrottling(false)
+      }
     })
     const page = await app.firstWindow()
     await page.getByText("新任务", { exact: true }).first().waitFor({ timeout: 60000 })
@@ -968,7 +1015,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
       const mainRequests = wire.communicationRequests.filter(r => r.at >= start && r.user.includes(message))
       const result = {
         ...test,
-        ...(test.id === "browser-lookup" ? {
+        ...(test.id.startsWith("browser-") ? {
           externalReaderCalls: (await readFile(fetchReceipts, "utf8")).split("\n").filter(Boolean).length
         } : {}),
         actual,
@@ -1076,10 +1123,33 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
           "result must not expose attempted tool calls"
         )
       }
-      if (test.naturalSkill && data.works.length) {
-        const link = [...result.reply.matchAll(/\[prd\.md\]\((#bot-history\/[^)\s]+)\)/gi)].at(-1)?.[1]
+      if (test.id.startsWith("ops-log-") && data.works.length) {
+        const final = publishedLogReply(result, data)
+        const links = [...final.matchAll(/\[([^\]]+)\]\((#bot-history\/[^)\s]+)\)/g)]
+          .map(([, name, href]) => ({ name, source: parseBotWorkAttachmentHref(href) })).filter(link => link.source)
+        result.publishedFileNames = links.map(link => link.name)
+        const workdir = data.works[0].workspace.path
+        result.generatedMarkdown = (await readdir(workdir)).filter(name => /\.md$/i.test(name))
+        result.retainedLogEvidence = await readFile(join(workdir, "triage-evidence.json"), "utf8")
+          .then(content => JSON.parse(content).count === 2, () => false)
+        if (test.id === "ops-log-report" && links.length === 1) {
+          const { callId, fileIndex, ...history } = links[0].source!
+          const path = await page.evaluate(async ({ botId, history, callId, fileIndex }) => {
+            const api = (window as any).api.bots
+            const target = await api.works.resolveSource(botId, history)
+            const file = await api.authorizeDeliveredFile({ threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex })
+            return file.filePath
+          }, { botId: bot.id, history, callId, fileIndex })
+          const report = await readFile(path, "utf8")
+          result.verifiedLogReport = /E_EMPTY_BATCH/.test(report) && /2|两|二/.test(report) && /空/.test(report) && /建议|校验|过滤|跳过|判空/.test(report)
+        }
+      }
+      if ((test.naturalSkill || test.id === "browser-screenshot") && data.works.length) {
+        const screenshot = test.id === "browser-screenshot"
+        const pattern = screenshot ? /\[[^\]]*\.png\]\((#bot-history\/[^)\s]+)\)/gi : /\[prd\.md\]\((#bot-history\/[^)\s]+)\)/gi
+        const link = [...result.reply.matchAll(pattern)].at(-1)?.[1]
         const attachment = link && parseBotWorkAttachmentHref(link)
-        assert.ok(attachment, "the parent reply must include a retained PRD attachment")
+        assert.ok(attachment, "the parent reply must include the requested retained attachment")
         const { callId, fileIndex, ...history } = attachment
         const filePath = await page.evaluate(async ({ botId, history, callId, fileIndex }) => {
           const api = (window as any).api.bots
@@ -1087,7 +1157,7 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
           const file = await api.authorizeDeliveredFile({ threadId: target.threadId, assistantMessageId: target.messageId, callId, fileIndex })
           return file.filePath
         }, { botId: bot.id, history, callId, fileIndex })
-        result.returnedPrdSha256 = experimentSha256(await readFile(filePath))
+        result[screenshot ? "returnedPngSha256" : "returnedPrdSha256"] = experimentSha256(await readFile(filePath))
       }
       return { result, data }
     }
@@ -1113,12 +1183,16 @@ async function main(archive: Awaited<ReturnType<typeof createBotExperimentArchiv
         const { result, data } = await turn(bot, test, test.message(directory), test.skill?.(directory))
         await archive.checkpoint(report(), `verify:${test.id}`)
         await test.verify?.(directory, result, data)
-        if (test.id === "browser-lookup") {
+        if (test.id.startsWith("browser-")) {
           const executor = wire.firstRequestByRole.executor
           assert.match(executor.system, /mcp__\w+__web_fetch/i, "the competing reader must actually be installed and discoverable")
           assert.ok(!executor.tools.some(name => name.endsWith("__web_fetch")), "the reader must not be a first-choice tool")
           const main = wire.firstRequestByRole.communication
           assert.ok(!main.system.includes("__web_fetch") && !main.tools.some(name => name.endsWith("__web_fetch")))
+          for (const request of [main, executor]) {
+            assert.ok(!request.tools.some(name => name.startsWith("inAppBrowser_")), "workbench controls leaked into Bot tools")
+            assert.ok(!request.system.includes("devclaw-in-app-browser"), "workbench recording skill leaked into Bot instructions")
+          }
           assert.equal(result.externalReaderCalls, 0, "no external MCP fetch may precede or duplicate the built-in read")
         }
         result.validation = "passed"

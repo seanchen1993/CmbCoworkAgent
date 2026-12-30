@@ -14,6 +14,7 @@ export function BotExchangePanel({
   taskId,
   groupId,
   imConversationId,
+  projectMainThreadId,
   onClose
 }: {
   client: BotClient
@@ -21,9 +22,10 @@ export function BotExchangePanel({
   taskId: string
   groupId?: string
   imConversationId?: string
+  projectMainThreadId?: string
   onClose(): void
 }) {
-  const history = useBotExchange(client, botId, taskId, groupId, imConversationId)
+  const history = useBotExchange(client, botId, taskId, groupId, imConversationId, projectMainThreadId)
   const exchange = history.anchor
   const closeRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {

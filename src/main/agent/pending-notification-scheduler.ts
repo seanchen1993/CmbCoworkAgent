@@ -6,7 +6,7 @@ import {
   isCoordinatorModeForcedForMetadata,
   isProjectModeAgentTeamEnabled
 } from "../../shared/project-mode-agent-team"
-import { getThread } from "../db"
+import { getThreadMetadataRow } from "../db"
 import { getSideThreadLifetimeSignal } from "../ipc/btw-chat"
 import { isCoordinatorModeForcedByEnvironment } from "./coordinator-mode"
 import { parseStandardThreadMetadata } from "./standard-thread-turn"
@@ -91,7 +91,7 @@ export interface PendingNotificationOutcome {
 }
 
 interface SchedulerDependencies {
-  getThread: typeof getThread
+  getThread: typeof getThreadMetadataRow
   startRun: typeof startAgentRun
   getDelivery: () => AgentRunDelivery
   createRunId: () => string
@@ -102,7 +102,7 @@ interface SchedulerDependencies {
 }
 
 const defaultDependencies: SchedulerDependencies = {
-  getThread,
+  getThread: getThreadMetadataRow,
   startRun: startAgentRun,
   getDelivery: () => createManagedTransportAgentRunDelivery({ internalNotificationTurn: true }),
   createRunId: () => randomUUID(),
@@ -271,11 +271,11 @@ export class PendingNotificationScheduler {
   suppressAfterStop(threadId: string, suppressed = true): void {
     if (this.clearClosedSideThreadState(threadId)) return
     if (!suppressed) {
-      const wasHeld = this.suppressedThreads.delete(threadId)
+      if (!this.suppressedThreads.delete(threadId)) return
       this.cancelWake(threadId)
       // The held notification is still pending. A new user turn allows the
       // scheduler to check again and defer to that turn's lease if needed.
-      if (wasHeld) this.requestCheck(threadId)
+      this.requestCheck(threadId)
       return
     }
     this.suppressedThreads.add(threadId)
@@ -447,6 +447,7 @@ export class PendingNotificationScheduler {
       })
     if (this.clearClosedSideThreadState(threadId)) return { started: false, reason: "thread-missing" }
     if (managed) return managed
+    if (this.suppressedThreads.has(threadId)) return { started: false, reason: "suppressed-after-stop" }
 
     const existingLease = getLocalThreadRunLease(threadId)
     if (existingLease) {
@@ -669,6 +670,7 @@ export class PendingNotificationScheduler {
       })
     if (this.clearClosedSideThreadState(threadId)) return { started: false, reason: "thread-missing" }
     if (managed) return managed
+    if (this.suppressedThreads.has(threadId)) return { started: false, reason: "suppressed-after-stop" }
 
     const existingLease = getLocalThreadRunLease(threadId)
     if (existingLease) {

@@ -33,8 +33,8 @@ export type PreviewQuery = { kind: "manifest" } | PreviewPixels
 export type PreviewReader = (query: PreviewQuery) => Promise<PreviewFigure[]>
 export type BotPreviewScope =
   | { kind: "group-message"; groupId: string; messageId: string }
-  | { kind: "message"; botId: string; workId?: string; messageId: string }
-  | { kind: "draft"; botId: string; groupId?: string; workId?: string; inputId: string }
+  | { kind: "message"; botId: string; workId?: string; projectMainThreadId?: string; messageId: string }
+  | { kind: "draft"; botId: string; groupId?: string; workId?: string; projectMainThreadId?: string; inputId: string }
 
 export function botPreviewFigureId(inputId: string, index: number) {
   return inputId + "/" + index

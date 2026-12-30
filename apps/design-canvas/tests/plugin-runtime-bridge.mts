@@ -4,6 +4,7 @@ import { createDefaultEditorState, createDocumentGraph, createEditor } from "@op
 import { reactive } from "vue"
 import { CanvasPluginRuntimeBridge } from "../src/plugin/plugin-runtime-bridge"
 import { QuickJSPluginRuntime } from "../src/plugin/quickjs-runtime"
+import type { createOpenPencilAdapter } from "../src/openpencil-adapter"
 import { RESERVED_CANVAS_PLUGIN_IDS } from "../../../src/shared/design-canvas-plugin"
 
 const graph = createDocumentGraph("design", "light")
@@ -12,11 +13,11 @@ const adapter = {
   editor,
   ui: { readOnly: false, saving: false, replacing: false },
   runEdit: <T>(_label: string, edit: () => T) => editor.recordEdit({ label: _label, ownStep: true }, edit)
-} as any
+} as unknown as ReturnType<typeof createOpenPencilAdapter>
 const epoch = "canvas-epoch"
 const bridge = new CanvasPluginRuntimeBridge(adapter, epoch)
 const permissions = ["document:read", "document:write"] as const
-const request = (path: string, method: string, values: unknown[] = [], incarnation = 0) =>
+const request = (path: string, method: string, values: unknown[] = [], incarnation = 0): Promise<unknown> =>
   bridge.execute({ pluginId: "com.example.test", requestId: Math.random(), path, method, values, permissions: [...permissions], editorEpoch: epoch, incarnation })
 
 try {
@@ -144,6 +145,44 @@ try {
   await assert.rejects(() => quick3.evaluate(`pixso.currentPage.selection[0].x = 2`), /STALE_HANDLE/)
   quick2.dispose()
   quick3.dispose()
+
+  const lifecycleEvents: Array<{ type: string; html?: string; width?: number; height?: number; visible?: boolean }> = []
+  const lifecycleRuntime = await QuickJSPluginRuntime.create({
+    module: await getQuickJS(), bridge, pluginId: "com.example.test",
+    permissions: ["document:read", "ui"], editorEpoch: epoch, incarnation: 1,
+    onShowUI: (html, options) => lifecycleEvents.push({ type: "show", html, visible: options?.visible as boolean | undefined }),
+    onUiResize: (width, height) => lifecycleEvents.push({ type: "resize", width, height }),
+    onUiVisibility: (visible) => lifecycleEvents.push({ type: "visibility", visible }),
+    onUiClose: () => lifecycleEvents.push({ type: "ui-close" }),
+    onPluginClose: () => lifecycleEvents.push({ type: "plugin-close" })
+  })
+  await lifecycleRuntime.evaluate(`
+    pixso.showUI("<html>one</html>", { width: 360, height: 400 });
+    pixso.ui.resize(560, 480);
+    pixso.ui.hide();
+    pixso.ui.show();
+    pixso.ui.close();
+  `)
+  assert.deepEqual(lifecycleEvents, [
+    { type: "show", html: "<html>one</html>", visible: undefined },
+    { type: "resize", width: 560, height: 480 },
+    { type: "visibility", visible: false },
+    { type: "visibility", visible: true },
+    { type: "ui-close" }
+  ])
+  assert.equal(lifecycleRuntime.startupUiIntent, "ui_closed")
+  lifecycleRuntime.dispose()
+
+  let pluginCloseMessage = ""
+  const pluginCloseRuntime = await QuickJSPluginRuntime.create({
+    module: await getQuickJS(), bridge, pluginId: "com.example.test",
+    permissions: ["document:read"], editorEpoch: epoch, incarnation: 1,
+    onPluginClose: (message) => { pluginCloseMessage = message ?? "" }
+  })
+  await pluginCloseRuntime.evaluate(`figma.closePlugin("done")`)
+  assert.equal(pluginCloseRuntime.startupUiIntent, "plugin_closed")
+  assert.equal(pluginCloseMessage, "done")
+  pluginCloseRuntime.dispose()
 
   let crashed = false
   const infinite = await QuickJSPluginRuntime.create({

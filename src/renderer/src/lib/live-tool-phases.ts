@@ -1,6 +1,6 @@
 import { getWorkerToolUiKey } from "../../../shared/tool-result-ownership"
 import { parseWorkerTurnScopedId } from "./worker-message-content"
-import type { AgentToolBatch, ToolInvocation, ToolPhase } from "../../../shared/tool-phase"
+import { sameToolBatch, type AgentToolBatch, type ToolDisplayPhase, type ToolInvocation } from "../../../shared/tool-phase"
 import {
   getMessageProviderOccurrence,
   getMessageProviderSourceId
@@ -9,23 +9,20 @@ import type { Message, ToolCallState } from "../types"
 
 // Only the currently dispatched batch can be live. Keep early notifications
 // independent of snapshots and of the legacy state indexed by raw call ID.
-export interface LiveToolPhases {
+export interface LiveToolPhases<Phase extends ToolDisplayPhase = ToolDisplayPhase> {
   parentId: string
   provider_source_id?: string
   provider_occurrence?: number
-  slots: ReadonlyMap<number, { id: string; phase: ToolPhase }>
+  slots: ReadonlyMap<number, { id: string; phase: Phase }>
 }
 
-export function recordToolPhase(
-  previous: LiveToolPhases | undefined,
+export function recordToolPhase<Phase extends ToolDisplayPhase>(
+  previous: LiveToolPhases<Phase> | undefined,
   call: ToolInvocation,
-  phase: ToolPhase
-): LiveToolPhases {
+  phase: Phase
+): LiveToolPhases<Phase> {
   const { parentId, provider_source_id, provider_occurrence } = call
-  const same = previous?.parentId === parentId &&
-    previous.provider_source_id === provider_source_id &&
-    previous.provider_occurrence === provider_occurrence
-  const slots = new Map(same ? previous.slots : undefined)
+  const slots = new Map(sameToolBatch(previous, call) ? previous?.slots : undefined)
   slots.set(call.slot, { id: call.callId, phase })
   return { parentId, provider_source_id, provider_occurrence, slots }
 }

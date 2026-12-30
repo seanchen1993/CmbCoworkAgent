@@ -7,13 +7,8 @@ import type {
 } from "../shared/requirement-design-source"
 import type { ConversationSubject } from "../shared/conversation-subject"
 import { createFileJobsBridge } from "./file-jobs"
-import type {
-  SidebarGuard,
-  SidebarIdentity,
-  SidebarQuery,
-  SidebarWrite,
-  SidebarPreferences
-} from "../shared/chat-sidebar"
+import type { SidebarGuard, SidebarIdentity, SidebarQuery, SidebarWrite, SidebarPreferences } from "../shared/chat-sidebar"
+import type { ManualCompactionRequest, ManualCompactionResult } from "../shared/context-compaction-events"
 import type { CommitPushTarget } from "../shared/dashboard-commit-push"
 import type { DesignAttachmentApi, DesignAttachmentThreadApi } from "../shared/design-capability"
 import { DESIGN_ATTACHMENT_IPC } from "../shared/design-capability-ipc"
@@ -78,7 +73,8 @@ import { DESIGN_MARKET_DOWNLOAD_PROGRESS, type DesignMarketApi } from "../shared
 import type {
   CanvasPluginPermission,
   CanvasPluginRecord,
-  CanvasPluginStateEvent
+  CanvasPluginStateEvent,
+  CanvasPluginViewState
 } from "../shared/design-canvas-plugin"
 // Keep the main preload entry self-contained. This avoids a shared Rollup
 // chunk that sandboxed Electron preloads cannot resolve at runtime.
@@ -112,6 +108,13 @@ const CANVAS_PLUGIN_IPC_CHANNELS = {
   crashReport: "canvas-plugin:crash-report",
   openManager: "canvas-plugin:open-manager",
   modalVisibility: "canvas-plugin:modal-visibility",
+  registerSurfaceHost: "canvas-plugin:register-surface-host",
+  listViews: "canvas-plugin:list-views",
+  setSurfaceBounds: "canvas-plugin:set-surface-bounds",
+  setSurfaceVisibility: "canvas-plugin:set-surface-visibility",
+  setViewVisibility: "canvas-plugin:set-view-visibility",
+  disposeForCanvas: "canvas-plugin:dispose-for-canvas",
+  viewState: "canvas-plugin:view-state",
   openView: "canvas-plugin:open-view",
   closeView: "canvas-plugin:close-view",
   networkFetch: "canvas-plugin:network-fetch"
@@ -185,7 +188,7 @@ import type {
 } from "../shared/dashboard-knowledge-overview"
 import type { EfficiencyPluginFilter } from "../shared/dashboard-efficiency-compute"
 import type { ProjectCodeTraceRequest } from "../shared/project-code-trace"
-import type { DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
+import type { DashboardBotTracePage, DashboardTraceCursor, DashboardThreadPageRequest, DashboardThreadTraceScope } from "../shared/dashboard-thread-trace-scope"
 import type {
   AppNotification,
   AppDecisionInput,
@@ -203,6 +206,11 @@ import {
   type WindowCloseBehavior
 } from "../shared/close-to-tray"
 import { STARTUP_VIEW_GET_CHANNEL, STARTUP_VIEW_SET_CHANNEL, type StartupView } from "../shared/startup-view"
+import {
+  NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL,
+  NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL,
+  type NewThreadModelPriority
+} from "../shared/new-thread-model-priority"
 import type {
   AgentRuntimeSettings,
   AgentToolStrategy,
@@ -402,6 +410,7 @@ import type {
   ProjectMetricGroup,
   ProjectMetricGroupOptions,
   DashboardOrgScope,
+  DashboardPluginScope,
   DashboardOverviewTab,
   ProjectMetricListOptions,
   ProjectMetricTrendFilters
@@ -566,6 +575,10 @@ const electronAPI = {
     ipcRenderer.invoke(STARTUP_VIEW_GET_CHANNEL) as Promise<StartupView>,
   setStartupView: (view: StartupView): Promise<StartupView> =>
     ipcRenderer.invoke(STARTUP_VIEW_SET_CHANNEL, view) as Promise<StartupView>,
+  getNewThreadModelPriority: (): Promise<NewThreadModelPriority> =>
+    ipcRenderer.invoke(NEW_THREAD_MODEL_PRIORITY_GET_CHANNEL),
+  setNewThreadModelPriority: (value: NewThreadModelPriority): Promise<NewThreadModelPriority> =>
+    ipcRenderer.invoke(NEW_THREAD_MODEL_PRIORITY_SET_CHANNEL, value),
   getGitChangeNoticeEnabled: (): Promise<boolean> =>
     ipcRenderer.invoke(GIT_CHANGE_NOTICE_GET_CHANNEL) as Promise<boolean>,
   setGitChangeNoticeEnabled: (enabled: boolean): Promise<boolean> =>
@@ -765,6 +778,9 @@ async function invokeProjectAgent<T>(
 const api = {
   disabledAttachmentV2Writes: process.env.CMB_ATTACHMENT_V2_DISABLED ?? "",
   disabledAttachmentD41: process.env.CMB_ATTACHMENT_D41_DISABLED === "1",
+  userDirectory: {
+    search: (keyword: string) => ipcRenderer.invoke("userDirectory:search", keyword)
+  } satisfies import("../shared/user-directory").UserDirectory,
   bots: localBotsApi,
   uiGuides: {
     getState: (config: UiGuideConfig): Promise<UiGuideState> =>
@@ -1356,6 +1372,10 @@ const api = {
     fork: (params: ThreadForkParams): Promise<ThreadForkResponse> => {
       return ipcRenderer.invoke("threads:fork", params)
     },
+    compact: (request: ManualCompactionRequest): Promise<ManualCompactionResult> =>
+      ipcRenderer.invoke("threads:compact", request),
+    cancelCompaction: (threadId: string, requestId: string): Promise<void> =>
+      ipcRenderer.invoke("threads:cancel-compaction", threadId, requestId),
     listForkableCheckpoints: (
       threadId: string,
       guard?: SidebarGuard
@@ -2157,6 +2177,11 @@ const api = {
         error?: string
       }>
     },
+    onBotWorkGitChanged: (callback: (threadId: string, catalogChanged: boolean) => void) => {
+      const handler = (_event: unknown, id: string, changed: boolean): void => callback(id, changed)
+      ipcRenderer.on("workspace:bot-work-git-changed", handler)
+      return () => { ipcRenderer.removeListener("workspace:bot-work-git-changed", handler) }
+    },
     listGitPanelRepositories: (threadId: string): Promise<GitPanelRepository[]> =>
       ipcRenderer.invoke("workspace:listGitPanelRepositories", { threadId }),
     getManualCommitFiles: (
@@ -2790,6 +2815,7 @@ const api = {
       options?: {
         allowNestedNameDuplicates?: boolean
         origin?: "market" | "local"
+        templateDependency?: { version?: string; skillId?: number; versionId?: number }
         marketplace?: { name: string; id?: string }
       }
     ): Promise<{
@@ -2838,6 +2864,8 @@ const api = {
   },
   mcp: {
     list: (): Promise<McpConnectorConfig[]> => ipcRenderer.invoke("mcp:list"),
+    listForBots: (): Promise<Pick<McpConnectorConfig, "id" | "name" | "enabled" | "kind">[]> =>
+      ipcRenderer.invoke("mcp:listForBots"),
     create: (config: McpConnectorUpsert): Promise<{ id: string }> =>
       ipcRenderer.invoke("mcp:create", config),
     update: (config: McpConnectorUpsert & { id: string }): Promise<{ id: string }> =>
@@ -3050,8 +3078,7 @@ const api = {
       callback: (event: { type: string; [key: string]: unknown }) => void
     ): (() => void) => {
       const channel = `scheduler:stream:${threadId}`
-      const preview = takeBotWorkStreamPreview(threadId)
-      if (preview) callback(preview)
+      for (const preview of takeBotWorkStreamPreview(threadId)) callback(preview)
       const handler = (_: unknown, data: { type: string; [key: string]: unknown }): void => {
         callback(data)
       }
@@ -3608,9 +3635,20 @@ const api = {
     storageDelete: (id: string, key: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageDelete, { id, key }) as Promise<void>,
     storageClear: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageClear, id) as Promise<void>,
     storageKeys: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.storageKeys, id) as Promise<string[]>,
-    openView: (id: string, bounds?: Electron.Rectangle) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, bounds }) as Promise<{ ok: boolean }>,
+    openView: (id: string, options: { bounds?: Electron.Rectangle; html?: string; width?: number; height?: number; visible?: boolean } = {}) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.openView, { id, ...options }) as Promise<{ ok: boolean }>,
     closeView: (id: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.closeView, id) as Promise<{ ok: boolean }>,
     setModalVisibility: (visible: boolean) => ipcRenderer.send(CANVAS_PLUGIN_IPC_CHANNELS.modalVisibility, visible),
+    registerSurfaceHost: (registered = true, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.registerSurfaceHost, registered, hostId) as Promise<{ ok: boolean }>,
+    listViews: () => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.listViews) as Promise<CanvasPluginViewState[]>,
+    setSurfaceBounds: (pluginId: string, bounds: Electron.Rectangle, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setSurfaceBounds, { id: pluginId, bounds, hostId }) as Promise<{ ok: boolean }>,
+    setSurfaceVisibility: (visible: boolean, hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setSurfaceVisibility, visible, hostId) as Promise<{ ok: boolean }>,
+    setViewVisibility: (pluginId: string, visible: boolean) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.setViewVisibility, { id: pluginId, visible }) as Promise<{ ok: boolean }>,
+    disposeForCanvas: (hostId?: string) => ipcRenderer.invoke(CANVAS_PLUGIN_IPC_CHANNELS.disposeForCanvas, hostId) as Promise<{ ok: boolean }>,
+    onViewState: (callback: (event: CanvasPluginViewState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginViewState) => callback(payload)
+      ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.viewState, handler)
+      return () => ipcRenderer.removeListener(CANVAS_PLUGIN_IPC_CHANNELS.viewState, handler)
+    },
     onState: (callback: (event: CanvasPluginStateEvent) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, payload: CanvasPluginStateEvent) => callback(payload)
       ipcRenderer.on(CANVAS_PLUGIN_IPC_CHANNELS.state, handler)
@@ -3750,9 +3788,8 @@ const api = {
     }
   },
   userInput: {
-    sendResponse: (response: UserInputResponse): void => {
-      ipcRenderer.send("userInput:response", response)
-    },
+    sendResponse: (response: UserInputResponse): Promise<boolean> =>
+      ipcRenderer.invoke("userInput:response", response),
     submitResponse: (response: UserInputResponse): Promise<{ accepted: boolean; code?: string }> =>
       ipcRenderer.invoke("userInput:submit", response) as Promise<{ accepted: boolean; code?: string }>,
     rebindDesignRequest: (requestId: string, sessionId: string, runId: string): Promise<UserInputRequest | null> =>
@@ -4643,7 +4680,7 @@ const api = {
         tracePageSize?: number
         mode?: "thread" | "trace"
         viewMode?: "thread" | "trace"
-        triggerScope?: "active" | "all"
+        triggerScope?: DashboardThreadTraceScope["triggerScope"]
         featureSlug?: string
         nodeName?: string
         nodeStatus?: string
@@ -4672,7 +4709,7 @@ const api = {
     pluginAggregate: (
       adapterName: string,
       range: { from: string; to: string },
-      scope?: DashboardOrgScope
+      scope?: DashboardPluginScope
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:pluginAggregate", adapterName, range, scope),
     projectModeFeatureCommits: (
@@ -4779,7 +4816,7 @@ const api = {
         tracePageSize?: number
         mode?: "thread" | "trace"
         viewMode?: "thread" | "trace"
-        triggerScope?: "active" | "all"
+        triggerScope?: DashboardThreadTraceScope["triggerScope"]
         projectMode?: boolean
       }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
@@ -4901,20 +4938,23 @@ const api = {
       range: { from: string; to: string },
       limit?: number,
       mode?: "thread" | "trace",
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:skillRecentTraces", skill, range, limit, mode, triggerScope),
+    botTraceRelations: (traceId: string, scope: DashboardThreadTraceScope, cursor?: DashboardBotTracePage["nextCursor"]): Promise<{ success: boolean; data?: DashboardBotTracePage; error?: string }> =>
+      ipcRenderer.invoke("dashboard:botTraceRelations", traceId, scope, cursor),
     threadTraces: (
       threadId: string,
-      options?: DashboardThreadTraceScope
-    ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
-      ipcRenderer.invoke("dashboard:threadTraces", threadId, options),
+      options?: DashboardThreadTraceScope,
+      page?: DashboardThreadPageRequest
+    ): Promise<{ success: boolean; data?: unknown; nextCursor?: DashboardTraceCursor; error?: string }> =>
+      ipcRenderer.invoke("dashboard:threadTraces", threadId, options, page),
     marketSkillRecentTraces: (
       skill: string,
       range: { from: string; to: string },
       limit?: number,
       mode?: "thread" | "trace",
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke(
         "dashboard:marketSkillRecentTraces",
@@ -4938,7 +4978,7 @@ const api = {
             limit?: number
             mode?: "thread" | "trace"
             viewMode?: "thread" | "trace"
-            triggerScope?: "active" | "all"
+            triggerScope?: DashboardThreadTraceScope["triggerScope"]
           }
     ): Promise<{ success: boolean; data?: unknown; error?: string }> =>
       ipcRenderer.invoke("dashboard:skillDetail", skill, range, options),
@@ -4983,7 +5023,7 @@ const api = {
       pageSize: number
       totalTraces: number
       viewMode?: "thread" | "trace"
-      triggerScope?: "active" | "all"
+      triggerScope?: DashboardThreadTraceScope["triggerScope"]
       traces: unknown[]
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>
       ipcRenderer.invoke("dashboard:exportSkillTraces", payload),
@@ -4996,7 +5036,7 @@ const api = {
       pageSize: number
       totalItems: number
       viewMode: "thread" | "trace"
-      triggerScope: "active" | "all"
+      triggerScope: NonNullable<DashboardThreadTraceScope["triggerScope"]>
       projectMode: boolean
       traces: unknown[]
     }): Promise<{ success: boolean; canceled?: boolean; filePath?: string; error?: string }> =>

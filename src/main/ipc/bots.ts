@@ -1,8 +1,12 @@
+import { parseCreateZhaohuGroup, parseImGroupSelection } from "./bot-group-creation"
+import { botWorkReferenceSchema } from "../../shared/bots/work-reference"
 import type { BuiltinRobotManager } from "../services/im/manager"
 import { botThreadOwners } from "../bots/work-owners"
 import { BrowserWindow, powerMonitor, type IpcMain, type IpcMainInvokeEvent } from "electron"
+import { broadcastToRenderers } from "../agent/renderer-stream-mirror"
 import { botImExternalId } from "../../shared/bots/im-channel"
 import { botWorkBrowserScope } from "../../shared/bots/work"
+import type { BotBoardQuery } from "../../shared/bots/work"
 import {
   BotError,
   LOCAL_BOT_HOST_ID,
@@ -10,6 +14,7 @@ import {
 } from "../../shared/bots/contracts"
 import {
   botIdentifier,
+  harnessProjectId,
   botBrowserScopeIdentifier,
   parseCreateBot,
   parseSendBotMessage,
@@ -40,16 +45,16 @@ import {
   getBotBrowserService
 } from "../bots/local-service"
 import { parseBotAttachmentPreflight } from "../../shared/bots/validation"
-import { getThreadCore, getThreadMessagesByIds } from "../db"
+import { getThreadCore, getThreadHydrationCore, getThreadMessagesByIds } from "../db"
+import { toThreadDirectorySummary } from "../thread-metadata-hydration/reader"
 import { botHistoryInputProjection } from "../bots/history-input-projection"
 import { matchesThreadIncarnation } from "../services/thread-incarnation"
 import { attachmentDisplayText, admittedTranscriptContent, cleanUserAttachmentContentForDisplay } from "../../shared/user-attachment-display"
 import { projectVisibleChatSearchContent } from "../../shared/chat-search-visible-content"
 import type { ThreadDeletionService } from "./threads"
-import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { assertChatAttachmentWindow, chatWindowForSender } from "./chat-attachment-window"
 import { registerBotFileHandlers } from "./bot-files"
 import { configureBotFeatureWindow } from "../bots/feature-window"
-import { withCurrentHarnessFeature } from "../harness-board/feature-catalog-lifecycle"
 import { isUserInputResponse } from "./user-input"
 import {
   exposeWorkConversation,
@@ -63,7 +68,7 @@ import {
   finishBotConversationTransition,
   listenBotConversationTransitions
 } from "../bots/conversation-transition"
-import { isBotMessageReply, isBotThreadMessageId } from "../../shared/bots/message-reply"
+import { isBotImMessageReply, isBotMessageReply, isBotThreadMessageId } from "../../shared/bots/message-reply"
 import {
   parseBotReactionTarget,
   parseBotReactionMessageIds,
@@ -77,10 +82,24 @@ function localHost(id: unknown) {
   return getLocalBotHost()
 }
 
+function userInputResponse(response: unknown) {
+  if (!isUserInputResponse(response)) throw new BotError("INVALID_INPUT", "问题答复无效")
+  botIdentifier(response.requestId)
+  return response
+}
+
+function boardQuestionTaskIdentifier(value: unknown): string {
+  if (typeof value === "string" && value.startsWith("feature-thread:")) {
+    return `feature-thread:${botIdentifier(value.slice("feature-thread:".length))}`
+  }
+  return botIdentifier(value)
+}
+
 export function registerBotHandlers(
   ipcMain: IpcMain,
   deleteThread?: ThreadDeletionService,
-  im?: Pick<BuiltinRobotManager, "setBotHostResolver" | "botChannelStatus" | "requireBotChannel">,
+  im?: Pick<BuiltinRobotManager, "setBotHostResolver" | "botChannelStatus" | "requireBotChannel"> &
+    Partial<Pick<BuiltinRobotManager, "searchUsers" | "directoryScope">>,
   getFeatureWindow?: () => BrowserWindow | null,
   getChatWindow = getFeatureWindow
 ): void {
@@ -88,6 +107,13 @@ export function registerBotHandlers(
   setBotConversationDeletionService(deleteThread)
   initializeBotNotificationDispatch()
   im?.setBotHostResolver(getLocalBotHost)
+  ipcMain.handle("userDirectory:search", async (event, keyword) => {
+    if (!getChatWindow || !im?.searchUsers || !chatWindowForSender(event, getChatWindow))
+      throw new Error("请在 App 主窗口查询通讯录。")
+    const page = await im.searchUsers(keyword)
+    if (!chatWindowForSender(event, getChatWindow)) throw new Error("窗口已变化，请重新查询通讯录。")
+    return page
+  })
   const imChannel = () => {
     if (!im) throw new BotError("CONFLICT", "IM 接入尚未初始化")
     return im.requireBotChannel()
@@ -109,19 +135,15 @@ export function registerBotHandlers(
   // Optional workspace initialization must not prevent the existing workbench from opening.
   try {
     const featureHost = hostFor(LOCAL_BOT_HOST_ID)
-    const projects = featureHost.featureStore.followedProjects()
-    if (projects.length) {
-      const unfinished = featureHost.featureStore.unfinished()
+    const projects = featureHost.listProjectConfigs().map(config => config.projectId)
+    const unfinished = featureHost.featureStore.unfinished()
+    if (projects.length || unfinished.length)
       void refreshBotFeatureProjects(projects)
         .then(async () => {
           if (unfinished.length)
-            (await import("../bots/feature-service")).recoverFeatureOperations(
-              featureHost,
-              unfinished
-            )
+            (await import("../bots/feature-service")).recoverFeatureOperations(featureHost, unfinished)
         })
         .catch((error) => console.warn("[BotFeatures] 项目交办恢复失败", error))
-    }
   } catch (error) {
     console.error("[Bots] Local host unavailable", error)
   }
@@ -136,6 +158,96 @@ export function registerBotHandlers(
       throw new BotError("CONFLICT", "此操作仅支持本机桌面窗口")
     return hostFor(hostId)
   }
+  for (const action of ["choices","catalog","chooseAssets","reviewExport","exportZip","chooseZip","pending","configure","refreshPreview","releasePreview","discard","install","list","download","publish","remove"] as const) {
+    ipcMain.handle("bots:templates:" + action, async (event, hostId, ...args: unknown[]) => {
+      if (!getChatWindow) throw new BotError("CONFLICT", "请在 App 主窗口管理 Bot 模板")
+      const window = assertChatAttachmentWindow(event, getChatWindow)
+      const host = desktopHost(event, hostId)
+      const { templateOperations } = await import("./bot-templates")
+      assertChatAttachmentWindow(event, getChatWindow)
+      const operations = templateOperations(host, window)
+      return Reflect.apply(operations[action], operations, args)
+    })
+  }
+  ipcMain.handle("bots:projectConfig:get", (event, hostId, projectId) =>
+    desktopHost(event, hostId).getProjectConfig(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:list", (event, hostId) => desktopHost(event, hostId).listProjectConfigs())
+  ipcMain.handle("bots:projectConfig:set", (event, hostId, projectId, botId) =>
+    desktopHost(event, hostId).setProjectConfig(botIdentifier(projectId), botIdentifier(botId)))
+  ipcMain.handle("bots:projectConfig:clear", (event, hostId, projectId) =>
+    desktopHost(event, hostId).clearProjectConfig(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:ensureMainThread", (event, hostId, projectId) =>
+    desktopHost(event, hostId).ensureProjectMainThread(botIdentifier(projectId)))
+  ipcMain.handle("bots:projectConfig:setSpaceImDmSync", (event, hostId, projectId, enabled) => {
+    if (typeof enabled !== "boolean") throw new BotError("INVALID_INPUT", "私聊同步选项无效")
+    return desktopHost(event, hostId).setSpaceImDmSync(botIdentifier(projectId), enabled)
+  })
+  ipcMain.handle("bots:projectConfig:unbindSpaceImChannel", (event, hostId, projectId, kind) => {
+    desktopHost(event, hostId)
+    if (kind !== "group" && kind !== "dm") throw new BotError("INVALID_INPUT", "项目渠道无效")
+    return imChannel().unbindSpaceImChannel(botIdentifier(projectId), kind)
+  })
+  ipcMain.handle("bots:board:sidebar", (event, hostId, ids?: string[]) => desktopHost(event, hostId).board.sidebar(ids))
+  ipcMain.handle("bots:board:hasAttention", (event, hostId) => desktopHost(event, hostId).board.hasAttention())
+  ipcMain.handle("bots:board:projectActiveCount", (event, hostId, projectId) => desktopHost(event, hostId).board.projectActiveCount(projectId))
+  ipcMain.handle("bots:board:bots", (event, hostId) => desktopHost(event, hostId).board.bots())
+  ipcMain.handle("bots:board:query", (event, hostId, input: BotBoardQuery) =>
+    desktopHost(event, hostId).board.query(input))
+  ipcMain.handle("bots:board:get", (event, hostId, workId) =>
+    desktopHost(event, hostId).board.get(botIdentifier(workId)))
+  ipcMain.handle("bots:board:features:detail", (event, hostId, workId) =>
+    desktopHost(event, hostId).getBoardWorkFeatureDetail(workId))
+  ipcMain.handle("bots:board:wakeups:list", (event, hostId, workId) =>
+    desktopHost(event, hostId).listBoardWorkWakeups(workId))
+  ipcMain.handle("bots:board:wakeups:save", (event, hostId, input) =>
+    desktopHost(event, hostId).saveBoardWorkWakeup(input))
+  ipcMain.handle("bots:board:wakeups:delete", (event, hostId, input) =>
+    desktopHost(event, hostId).deleteBoardWorkWakeup(input))
+  ipcMain.handle("bots:board:checkNow", (event, hostId, input) =>
+    desktopHost(event, hostId).checkBoardWorkNow(input))
+  ipcMain.handle("bots:board:pendingQuestion", (event, hostId, workId) =>
+    desktopHost(event, hostId).boardPendingQuestion(botIdentifier(workId)))
+  ipcMain.handle("bots:board:answerQuestion", (event, hostId, workId, taskId, response: unknown) => {
+    const host = desktopHost(event, hostId)
+    const reply = userInputResponse(response)
+    return host.boardAnswerQuestion(botIdentifier(workId), boardQuestionTaskIdentifier(taskId), reply)
+  })
+  ipcMain.handle("bots:board:pendingApproval", (event, hostId, workId) =>
+    desktopHost(event, hostId).boardPendingApproval(botIdentifier(workId)))
+  ipcMain.handle("bots:board:decideApproval", (event, hostId, workId, requestId: unknown, decision: unknown) => {
+    const host = desktopHost(event, hostId)
+    if (decision !== "approve" && decision !== "reject")
+      throw new BotError("INVALID_INPUT", "审批决策无效")
+    if (typeof requestId !== "string" || !/^[A-Za-z0-9_.:-]{1,256}$/.test(requestId))
+      throw new BotError("INVALID_INPUT", "审批请求标识无效")
+    return host.boardDecideApproval(botIdentifier(workId), requestId, decision, event.sender.id)
+  })
+  ipcMain.handle("bots:board:createDraft", (event, hostId, input) => desktopHost(event, hostId).createDraftWork(input))
+  ipcMain.handle("bots:board:start", (event, hostId, input) => desktopHost(event, hostId).startWork(input))
+  ipcMain.handle("bots:board:correctStatus", (event, hostId, input) => desktopHost(event, hostId).correctBoardStatus(input))
+  ipcMain.handle("bots:board:markRead", (event, hostId, id, through) =>
+    desktopHost(event, hostId).markBoardRead(id, through))
+  ipcMain.handle("bots:board:timeline", (event, hostId, id, beforeId) =>
+    desktopHost(event, hostId).boardTimeline(id, beforeId))
+  ipcMain.handle("bots:board:comment", (event, hostId, input) => desktopHost(event, hostId).commentBoardWork(input))
+  ipcMain.handle("bots:board:controlFeature", (event, hostId, input) => desktopHost(event, hostId).controlFeatureWork(input))
+  ipcMain.handle("bots:board:updateMeta", (event, hostId, input) => desktopHost(event, hostId).updateBoardWorkMeta(input))
+  ipcMain.handle("bots:board:complete", (event, hostId, input) => desktopHost(event, hostId).completeWorkManually(input))
+  ipcMain.handle("bots:board:batchComplete", (event, hostId, input) => desktopHost(event, hostId).batchComplete(input))
+  ipcMain.handle("bots:board:acceptReview", (event, hostId, input) => desktopHost(event, hostId).acceptWorkReview(input))
+  ipcMain.handle("bots:board:rejectReview", (event, hostId, input) => desktopHost(event, hostId).rejectWorkReview(input))
+  ipcMain.handle("bots:board:cancel", (event, hostId, input) => desktopHost(event, hostId).cancelWork(input))
+  ipcMain.handle("bots:board:reopen", (event, hostId, input) => desktopHost(event, hostId).reopenWork(input))
+  ipcMain.handle("bots:board:delete", (event, hostId, input) =>
+    desktopHost(event, hostId).boardDeleteWork(
+      input,
+      deleteThread
+        ? async (threadId) => {
+            await deleteThread(event, threadId, { requireIdle: true })
+            broadcastToRenderers("threads:changed", undefined)
+          }
+        : undefined
+    ))
   const desktopAttachmentHost = (event: IpcMainInvokeEvent, hostId: unknown) => {
     if (getChatWindow) assertChatAttachmentWindow(event, getChatWindow)
     return desktopHost(event, hostId)
@@ -146,15 +258,10 @@ export function registerBotHandlers(
       throw new BotError("INVALID_INPUT", "会话游标无效")
     return value
   }
-  const featureCatalog = async (groupId: unknown) => {
+  const featureCatalog = async (audience: string) => {
     const { desktopFeatureCatalog, imFeatureBindingService } =
       await import("../services/im/feature-binding-service")
-    return groupId === undefined ? desktopFeatureCatalog : imFeatureBindingService
-  }
-  const featureText = (value: unknown) => {
-    if (typeof value !== "string" || !value.trim() || value.length > 160)
-      throw new BotError("INVALID_INPUT", "Feature 标识无效")
-    return value.trim()
+    return audience === "desktop" || audience.startsWith("space:") ? desktopFeatureCatalog : imFeatureBindingService
   }
   const featureScope = (
     host: ReturnType<typeof getLocalBotHost>,
@@ -165,92 +272,20 @@ export function registerBotHandlers(
       botIdentifier(botId),
       groupId === undefined ? undefined : botIdentifier(groupId)
     )
-  ipcMain.handle("bots:feature:targets", (event, hostId, feature) => {
-    const host = desktopHost(event, hostId)
-    return host.featureStore.targets(
-      feature === undefined
-        ? undefined
-        : { projectId: featureText(feature?.projectId), slug: featureText(feature?.slug) }
-    )
-  })
-  ipcMain.handle("bots:feature:projects", async (event, hostId, botId, groupId) => {
-    featureScope(desktopHost(event, hostId), botId, groupId)
-    return (await featureCatalog(groupId)).listRemoteProjects()
-  })
-  ipcMain.handle("bots:feature:catalog", async (event, hostId, botId, projectId, groupId) => {
+  ipcMain.handle("bots:feature:projects", async (event, hostId, botId, groupId, forGroupSetup, summaryIds) => {
     const host = desktopHost(event, hostId)
     const scope = featureScope(host, botId, groupId)
-    const id = featureText(projectId)
-    const linked = host.featureStore.linkedSlugs(scope, id)
-    return (await (await featureCatalog(groupId)).listRemoteFeatures(id)).map(feature => ({ ...feature, linked: linked.has(feature.slug) }))
-  })
-  ipcMain.handle("bots:feature:follow", async (event, hostId, botId, projectId, slug, groupId) => {
-    const host = desktopHost(event, hostId)
-    const id = featureText(projectId),
-      feature = featureText(slug)
-    const group = groupId === undefined ? undefined : botIdentifier(groupId)
-    const catalog = await featureCatalog(group)
-    return withCurrentHarnessFeature(
-      id,
-      feature,
-      () => catalog.featureAccess(id, feature),
-      (entry) => {
-        if (!entry.valid) throw new BotError("CONFLICT", entry.message)
-        const scope = host.featureScope(botIdentifier(botId), group)
-        const bot = host.getBot(scope.botId)
-        if (
-          bot.archived ||
-          bot.deleting ||
-          (group !== undefined &&
-            (host.imGateway.binding(group)?.binding.state !== "active" ||
-              host.imChannel.get(scope.botId, group).revoked))
-        )
-          throw new BotError("CONFLICT", "Bot 或群绑定当前不可用")
-        const owner = host.featureStore.follow(scope, {
-          projectId: entry.project.id,
-          projectName: entry.project.name,
-          slug: entry.feature.slug,
-          title: entry.feature.title
-        })
-        host.featureChanged(scope, owner)
-        return owner
-      }
-    )
-  })
-  ipcMain.handle("bots:feature:page", (event, hostId, botId, groupId, input) => {
-    const host = desktopHost(event, hostId)
-    if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input)))
-      throw new BotError("INVALID_INPUT", "Feature 查询无效")
-    const page = host.featureTaskPage(featureScope(host, botId, groupId), input)
-    const tasks = [...page.items, ...page.priority, ...page.refreshed]
-    if (tasks.length) void refreshBotFeatureProjects([...new Set(tasks.map(task => task.projectId))])
-    return page
-  })
-  ipcMain.handle("bots:feature:list", (event, hostId, botId, groupId) => {
-    const host = desktopHost(event, hostId)
-    const tasks = host.featureTasks(featureScope(host, botId, groupId)).map((row) => row.task)
-    if (tasks.length) void refreshBotFeatureProjects(tasks.map((task) => task.projectId))
-    return tasks
-  })
-  ipcMain.handle("bots:feature:lifecycle", (event, hostId, botId, id, action, version, groupId) => {
-    const host = desktopHost(event, hostId)
-    if (!["complete","reopen"].includes(action) || !Number.isSafeInteger(version) || version < 1)
-      throw new BotError("INVALID_INPUT","无效的任务状态")
-    host.changeFeatureState(featureScope(host,botId,groupId), botIdentifier(id), action, version)
-  })
-  ipcMain.handle("bots:feature:detail", async (event, hostId, botId, id, groupId) => {
-    const host = desktopHost(event, hostId)
-    const owner = host.featureStore.owner(botIdentifier(id), featureScope(host, botId, groupId))
-    return (await import("../bots/feature-service")).featureDetail(host, owner)
-  })
-  ipcMain.handle("bots:feature:link", async (event, hostId, botId, id, threadId, groupId) => {
-    const host = desktopHost(event, hostId)
-    const owner = host.featureStore.owner(botIdentifier(id), featureScope(host, botId, groupId))
-    return (await import("../bots/feature-service")).linkExistingFeatureSession(
-      host,
-      owner,
-      botIdentifier(threadId)
-    )
+    const catalog = await featureCatalog(forGroupSetup === true ? "im" : scope.audience)
+    if (typeof forGroupSetup === "boolean") {
+      if (summaryIds !== undefined && (!Array.isArray(summaryIds) || summaryIds.length > 2))
+        throw new BotError("INVALID_INPUT", "项目摘要最多显示两个项目。")
+      return catalog.listRemoteProjects(undefined, { ids: summaryIds?.map(harnessProjectId) })
+    }
+    const choices = host.projectChoices(scope)
+    const projects = await catalog.listRemoteProjects(undefined, choices ? { ids: choices } : undefined)
+    const current = host.projectChoices(scope)
+    const allowed = current && new Set(current)
+    return allowed ? projects.filter(project => allowed.has(project.id)) : projects
   })
   ipcMain.handle("bots:conversation:listen", (event, hostId: unknown, listening: unknown) => {
     desktopHost(event, hostId)
@@ -327,14 +362,14 @@ export function registerBotHandlers(
         (key) => !["botId", "operationId", "title", "goal", "conversation"].includes(key)
       ) ||
       typeof input.title !== "string" ||
-      typeof input.goal !== "string"
+      (input.goal !== undefined && typeof input.goal !== "string")
     )
       throw new BotError("INVALID_INPUT", "关联参数无效")
     return linkExistingConversation(host, {
       botId: botIdentifier(input.botId),
       operationId: botIdentifier(input.operationId),
       title: input.title,
-      goal: input.goal,
+      goal: input.goal ?? "",
       conversation: localWorkConversationRef(input.conversation)
     })
   })
@@ -362,13 +397,41 @@ export function registerBotHandlers(
     }
     return getBotBrowserService().hasOpenPages(botWorkBrowserScope(work.id, work.botId))
   })
+  ipcMain.handle("bots:im:notifications", (event, hostId) => desktopHost(event, hostId).getImNotificationSettings())
+  function dmGroupTarget(value: unknown) {
+    if (value === undefined) return
+    const target = value as { id: string; version: number }
+    if (!target || !Number.isSafeInteger(target.version) || target.version < 1)
+      throw new BotError("INVALID_INPUT", "请重新选择群专属会话。")
+    return { id: botIdentifier(target.id), version: target.version }
+  }
+  ipcMain.handle("bots:im:move-personal", (event, hostId, current, group, projectId) => {
+    const host = desktopHost(event, hostId)
+    if (!current || !Number.isSafeInteger(current.version) || current.version < 1 || (group && projectId))
+      throw new BotError("INVALID_INPUT", "请核对当前私聊绑定。")
+    return host.movePersonal({
+      id: botImExternalId(current.id), botId: botIdentifier(current.botId), version: current.version,
+      dmGroup: dmGroupTarget(current.dmGroup),
+      spaceProjectId: current.spaceProjectId === undefined ? undefined : botIdentifier(current.spaceProjectId)
+    }, dmGroupTarget(group), projectId === undefined ? undefined : botIdentifier(projectId))
+  })
+  ipcMain.handle("bots:im:set-notification", (event, hostId, kind, channel, enabled) => {
+    const host = desktopHost(event, hostId)
+    if ((kind === "attention" ? enabled !== true : kind !== "featureProgress" && kind !== "featureReply") ||
+        (channel !== "group" && channel !== "dm") || typeof enabled !== "boolean")
+      throw new BotError("INVALID_INPUT", "招乎通知选项无效")
+    return host.setImNotification(kind, channel, enabled)
+  })
   ipcMain.handle("bots:im:file-statuses", (event, hostId, botId, threadId, callId) => {
     if (typeof callId !== "string" || !callId || callId.length > 40000)
       throw new BotError("INVALID_INPUT", "附件交付标识无效")
     return desktopHost(event, hostId).imFileStatuses(botIdentifier(botId), botIdentifier(threadId), callId)
   })
-  ipcMain.handle("bots:im:file-retry", (event, hostId, botId, id) =>
-    desktopHost(event, hostId).retryImFile(botIdentifier(botId), botImExternalId(id))
+  ipcMain.handle("bots:im:file-retry", (event, hostId, botId, id, bindingId) =>
+    desktopHost(event, hostId).retryImFile(botIdentifier(botId), botImExternalId(id), bindingId === undefined ? undefined : botIdentifier(bindingId))
+  )
+  ipcMain.handle("bots:im:group-text-retry", (event, hostId, botId, bindingId, id) =>
+    desktopHost(event, hostId).retryImGroupText(botIdentifier(botId), botIdentifier(bindingId), botImExternalId(id))
   )
   ipcMain.handle("bots:im:status", (event, hostId) => {
     desktopHost(event, hostId)
@@ -380,9 +443,95 @@ export function registerBotHandlers(
       throw new BotError("INVALID_INPUT", "IM 绑定游标无效")
     return imChannel().list(botId, before)
   })
+  ipcMain.handle("bots:im:conversation-binding", (event, hostId, botId, id, receiptId) => {
+    desktopHost(event, hostId).getBot(botIdentifier(botId))
+    return imChannel().conversationBinding(botId, botIdentifier(id), receiptId === undefined ? undefined : botImExternalId(receiptId))
+  })
   ipcMain.handle("bots:im:history", (event, hostId, botId, id, before) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().history(botId, botImExternalId(id), historyCursor(before))
+  })
+  ipcMain.handle("bots:im:message-reply", (event, hostId, botId, id, messageId) => {
+    if (!isBotThreadMessageId(messageId)) throw new BotError("INVALID_INPUT", "消息标识无效")
+    return desktopHost(event, hostId).imMessageReply(botIdentifier(botId), botIdentifier(id), messageId)
+  })
+  ipcMain.handle("bots:im:group-members", (event, hostId, bindingId, keyword, offset, businessRole) => {
+    desktopHost(event, hostId)
+    return imChannel().searchGroupMembers(botIdentifier(bindingId), keyword, offset, businessRole)
+  })
+  ipcMain.handle("bots:im:member-roles", (event, hostId, bindingId, version, memberRef, roles) => {
+    desktopHost(event, hostId)
+    return imChannel().setMemberRoles(botIdentifier(bindingId), version, memberRef, roles)
+  })
+  ipcMain.handle("bots:im:group-speakers", (event, hostId, bindingId, version, ids) => {
+    const host = desktopHost(event, hostId)
+    if (!Array.isArray(ids) || ids.length > 100 || !ids.every(isBotThreadMessageId))
+      throw new BotError("INVALID_INPUT", "群消息标识无效")
+    const id = botIdentifier(bindingId)
+    const channel = imChannel()
+    const group = channel.requireMemberGroup(id, version)
+    const { speakers, missing } = host.groupSpeakers(group.botId, id, version, ids)
+    if (missing.length) channel.warmGroupMembers(id, version, missing)
+    return speakers
+  })
+  ipcMain.handle("bots:im:conversation-send", (event, hostId, botId, id, requestId, text, intent, inputFileIds, reference, quote, mentionMemberRefs, mentionLabels) => {
+    const host = desktopHost(event, hostId)
+    const args = [botIdentifier(botId), botIdentifier(id), botIdentifier(requestId), text, intent, inputFileIds] as const
+    if (quote !== undefined && (!isBotImMessageReply(quote) || quote.bindingId !== id))
+      throw new BotError("INVALID_INPUT", "引用的消息不属于本群，请重新选择。")
+    const parsed = reference === undefined ? undefined : botWorkReferenceSchema.safeParse(reference)
+    if (parsed && (!parsed.success || parsed.data.botId !== botId || parsed.data.group?.id !== id))
+      throw new BotError("INVALID_INPUT", "引用的任务不属于本群，请重新选择。")
+    if (mentionMemberRefs !== undefined) return host.sendImConversation(...args, parsed?.data, quote, mentionMemberRefs, mentionLabels)
+    if (quote) return host.sendImConversation(...args, parsed?.data, quote)
+    return parsed ? host.sendImConversation(...args, parsed.data) : host.sendImConversation(...args)
+  })
+  ipcMain.handle("bots:im:publication-mode", (event, hostId, botId, id, mode) => {
+    if (mode !== "key_updates" && mode !== "sync_conversation" && mode !== "manual")
+      throw new BotError("INVALID_INPUT", "请选择有效的群消息设置。")
+    return desktopHost(event, hostId).setGroupPublicationMode(botIdentifier(botId), botIdentifier(id), mode)
+  })
+  ipcMain.handle("bots:im:publication-seen", (event, hostId, botId, id) =>
+    desktopHost(event, hostId).setGroupPublicationMode(botIdentifier(botId), botIdentifier(id)))
+  const stageSource = (source: Partial<import("../../shared/bots/im-channel").BotGroupStageSource> | null) => {
+    if (!isBotThreadMessageId(source?.threadId) || source.threadId.length > 256 || !isBotThreadMessageId(source.messageId))
+      throw new BotError("INVALID_INPUT", "请选择要分享的回复。")
+    return { threadId: source.threadId, messageId: source.messageId,
+      ...(source.workId === undefined ? {} : { workId: botIdentifier(source.workId) }) }
+  }
+  ipcMain.handle("bots:im:question-group-share", async (event, hostId, rawTaskId, rawRequestId, send) => {
+    const host = desktopHost(event, hostId)
+    if (typeof send !== "boolean") throw new BotError("INVALID_INPUT", "请选择有效的问题操作。")
+    const taskId = botIdentifier(rawTaskId), requestId = botIdentifier(rawRequestId)
+    const source = host.pendingQuestionGroupTarget(taskId, requestId)
+    if (!source) return null
+    const { imRemoteUserInputService } = await import("../services/im/remote-user-input-service")
+    if (source.directed) return (await imRemoteUserInputService.addressedQuestionStatus(source.request)) ?? null
+    const state = await imRemoteUserInputService.shareGroupQuestion(source.request, source.target,
+      () => {
+        const current = host.pendingQuestionGroupTarget(taskId, requestId)?.target
+        return current?.id === source.target.id && current.binding.version === source.target.binding.version &&
+          current.conversationKey === source.target.conversationKey && current.principal === source.target.principal &&
+          current.realm === source.target.realm
+      }, send)
+    return state && { state, groupName: source.target.binding.peerLabel || source.target.binding.label }
+  })
+  ipcMain.handle("bots:im:stage-details", (event, hostId, botId, source) =>
+    desktopHost(event, hostId).stageDetails(botIdentifier(botId), stageSource(source)))
+  ipcMain.handle("bots:im:share-stage", (event, hostId, botId, source, bindingId, version, fingerprint) => {
+    if (!Number.isSafeInteger(version) || version < 1 || typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint))
+      throw new BotError("INVALID_INPUT", "请重新选择回复和目标群。")
+    return desktopHost(event, hostId).shareStage(botIdentifier(botId), stageSource(source), botIdentifier(bindingId), version, fingerprint)
+  })
+  ipcMain.handle("bots:im:share-details", (event, hostId, botId, workId, messageId) => {
+    if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512)
+      throw new BotError("INVALID_INPUT", "请选择要分享的任务结果。")
+    return desktopHost(event, hostId).shareDetails(botIdentifier(botId), botIdentifier(workId), messageId)
+  })
+  ipcMain.handle("bots:im:share-result", (event, hostId, botId, workId, messageId, bindingId, indexes, expectedVersion) => {
+    if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512)
+      throw new BotError("INVALID_INPUT", "请选择要发送的任务结果。")
+    return desktopHost(event, hostId).shareWorkResult(botIdentifier(botId), botIdentifier(workId), messageId, botIdentifier(bindingId), indexes, expectedVersion)
   })
   ipcMain.handle("bots:im:conversation-stop", (event, hostId, botId, id) =>
     desktopHost(event, hostId).stopImConversation(botIdentifier(botId), botIdentifier(id))
@@ -409,12 +558,23 @@ export function registerBotHandlers(
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
     return imChannel().replacementTargets(kind)
   })
-  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace) => {
+  ipcMain.handle("bots:im:create-group", (event, hostId, raw) => {
+    const host = desktopHost(event, hostId)
+    const input = parseCreateZhaohuGroup(raw)
+    host.getBot(input.botId)
+    if (input.directoryScope && input.directoryScope !== im?.directoryScope?.())
+      throw new BotError("CONFLICT", "登录账号或招乎环境已变化，请重新选择群成员。")
+    if (input.expectedScope !== im?.botChannelStatus().scope)
+      throw new BotError("CONFLICT", "招乎账号已变化，请重新确认建群信息。")
+    return imChannel().createGroup(input)
+  })
+  ipcMain.handle("bots:im:create", (event, hostId, botId, kind, operationId, replace, selection, conversationId, dmGroup) => {
     const host = desktopHost(event, hostId)
     host.getBot(botIdentifier(botId))
     if (kind !== "dm" && kind !== "group") throw new BotError("INVALID_INPUT", "IM 受众无效")
-    let target: import("../../shared/bots/im-channel").BotImReplacement | undefined
-    if (replace !== undefined) {
+    let target: import("../../shared/bots/im-channel").BotImReplacement | null | undefined
+    if (kind === "dm" && replace === null) target = null
+    else if (replace !== undefined) {
       if (
         !replace ||
         typeof replace !== "object" ||
@@ -431,32 +591,56 @@ export function registerBotHandlers(
       }
       host.getBot(target.botId)
     }
-    return imChannel().create(botId, kind, botIdentifier(operationId), target)
+    const choice = parseImGroupSelection(selection)
+    if (kind !== "group" && choice && (choice.mode !== "space_connect" || choice.replaceBindingId))
+      throw new BotError("INVALID_INPUT", "私聊接入目标选择无效")
+    return imChannel().create(botId, kind, botIdentifier(operationId), target, choice,
+      conversationId === undefined ? undefined : botIdentifier(conversationId), dmGroupTarget(dmGroup))
+      .catch((error: unknown) => {
+        // Electron drops custom properties on thrown errors. Only an explicit
+        // binding conflict invalidates the retry, never an unknown delivery result.
+        if (kind === "dm" && error instanceof BotError && error.code === "DM_BINDING_CHANGED")
+          return { kind: "dm_conflict", message: error.message }
+        throw error
+      })
   })
   ipcMain.handle("bots:im:remove", (event, hostId, botId, id) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     return imChannel().remove(botId, botImExternalId(id))
   })
-  ipcMain.handle("bots:im:revoke", (event, hostId, botId, id, version) => {
+  ipcMain.handle("bots:im:revoke", (event, hostId, botId, id, version, conversationId) => {
     desktopHost(event, hostId).getBot(botIdentifier(botId))
     if (!Number.isSafeInteger(version) || version < 1)
       throw new BotError("INVALID_INPUT", "IM 绑定版本无效")
-    return imChannel().revoke(botId, botImExternalId(id), version)
+    return imChannel().revoke(botId, botImExternalId(id), version, conversationId === undefined ? undefined : botIdentifier(conversationId))
   })
+  const browserScope = (event: IpcMainInvokeEvent, hostId: unknown, id: unknown) => {
+    const scope = botBrowserScopeIdentifier(id)
+    return (scope.startsWith("project-") ? desktopHost(event, hostId) : hostFor(hostId)).browserScope(scope)
+  }
   ipcMain.handle(
     "bots:browser:preview",
-    (_event, hostId: unknown, id: unknown, pageId: unknown) => {
-      const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
-      return getBotBrowserService().preview(
+    (event, hostId: unknown, id: unknown, pageId: unknown, mode?: unknown) => {
+      const scope = browserScope(event, hostId, id)
+      if (mode !== undefined && mode !== "thumbnail" && mode !== "status" && !(mode === "list" && pageId == null) &&
+          (typeof mode !== "boolean" || (mode && !pageId)))
+        throw new BotError("INVALID_INPUT", "请选择要打开的网页")
+      const result = getBotBrowserService().preview(
         scope,
-        pageId == null ? undefined : botIdentifier(pageId)
+        pageId == null ? undefined : botIdentifier(pageId),
+        ...(mode ? [mode] as const : [])
       )
+      if (typeof id !== "string" || !id.startsWith("project-")) return result
+      return result.then(frame => {
+        browserScope(event, hostId, id)
+        return frame
+      })
     }
   )
   ipcMain.handle(
     "bots:browser:takeover",
-    (_event, hostId: unknown, id: unknown, pageId: unknown) => {
-      const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
+    (event, hostId: unknown, id: unknown, pageId: unknown) => {
+      const scope = browserScope(event, hostId, id)
       return getBotBrowserService().takeOver(
         scope,
         pageId == null ? undefined : botIdentifier(pageId)
@@ -465,8 +649,8 @@ export function registerBotHandlers(
   )
   ipcMain.handle(
     "bots:browser:give-back",
-    (_event, hostId: unknown, id: unknown, generation: unknown, outcome: unknown) => {
-      const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
+    (event, hostId: unknown, id: unknown, generation: unknown, outcome: unknown) => {
+      const scope = browserScope(event, hostId, id)
       if (
         generation !== undefined &&
         (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
@@ -483,8 +667,8 @@ export function registerBotHandlers(
   )
   ipcMain.handle(
     "bots:browser:navigate",
-    (_event, hostId: unknown, id: unknown, pageId: unknown, url: unknown) => {
-      const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
+    (event, hostId: unknown, id: unknown, pageId: unknown, url: unknown) => {
+      const scope = browserScope(event, hostId, id)
       if (typeof url !== "string" || url.length > 4096 || url.includes("\0"))
         throw new BotError("INVALID_INPUT", "网页地址无效")
       return getBotBrowserService().navigateAsHuman(scope, botIdentifier(pageId), url)
@@ -492,8 +676,8 @@ export function registerBotHandlers(
   )
   ipcMain.handle(
     "bots:browser:operate",
-    (_event, hostId: unknown, id: unknown, input: unknown, generation: unknown) => {
-      const scope = hostFor(hostId).browserScope(botBrowserScopeIdentifier(id))
+    (event, hostId: unknown, id: unknown, input: unknown, generation: unknown) => {
+      const scope = browserScope(event, hostId, id)
       if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
         throw new BotError("INVALID_INPUT", "浏览器控制版本无效")
       if (
@@ -558,23 +742,41 @@ export function registerBotHandlers(
   powerMonitor.on("resume", () => subscribedHost?.resume())
   ipcMain.handle(
     "bots:work:list",
-    (_event, hostId: unknown, botId: unknown, cursor: unknown, query: unknown) => {
+    (event, hostId: unknown, botId: unknown, cursor: unknown, query: unknown, projectThread?: unknown) => {
       if (cursor !== undefined && (typeof cursor !== "string" || cursor.length > 1024))
         throw new BotError("INVALID_INPUT", "工作游标无效")
       if (query !== undefined && typeof query !== "string")
         throw new BotError("INVALID_INPUT", "工作搜索无效")
-      return hostFor(hostId).listWorks(
+      const host = projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)
+      return host.listWorks(
         botIdentifier(botId),
         cursor as string | undefined,
-        query as string | undefined
+        query as string | undefined,
+        ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
       )
     }
   )
-  ipcMain.handle("bots:work:summaries", (_event, hostId: unknown, botId: unknown, ids: unknown, allowMissing: unknown) => {
+  ipcMain.handle("bots:work:activity-page", (event, hostId, botId, groupId, cursor, projectThread?: unknown) =>
+    desktopHost(event, hostId).workActivityPage(
+      botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId), historyCursor(cursor),
+      ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
+    )
+  )
+  ipcMain.handle("bots:work:recent-for-group-import", (event, hostId, botId) =>
+    desktopHost(event, hostId).recentWorksForGroupImport(botIdentifier(botId))
+  )
+  ipcMain.handle("bots:work:eligible-for-group-import", (event, hostId, botId, ids: unknown) => {
+    if (!Array.isArray(ids) || ids.length > 80 || new Set(ids).size !== ids.length)
+      throw new BotError("INVALID_INPUT", "任务批次无效")
+    return desktopHost(event, hostId).eligibleWorksForGroupImport(botIdentifier(botId), ids.map(botIdentifier))
+  })
+  ipcMain.handle("bots:work:summaries", (event, hostId: unknown, botId: unknown, ids: unknown, allowMissing: unknown, projectThread?: unknown) => {
     if (!Array.isArray(ids) || ids.length > 40 || new Set(ids).size !== ids.length ||
         (allowMissing !== undefined && allowMissing !== true))
       throw new BotError("INVALID_INPUT", "工作摘要批次无效")
-    return hostFor(hostId).workSummaries(botIdentifier(botId), ids.map(botIdentifier), allowMissing)
+    const host = projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)
+    return host.workSummaries(botIdentifier(botId), ids.map(botIdentifier), allowMissing,
+      ...(projectThread === undefined ? [] : [botIdentifier(projectThread)]))
   })
   ipcMain.handle(
     "bots:work:mark-all-read",
@@ -587,16 +789,16 @@ export function registerBotHandlers(
   ipcMain.handle("bots:work:associations", (event, hostId, botId) =>
     desktopHost(event, hostId).associatedWorks(botIdentifier(botId))
   )
-  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId) =>
-    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId))
+  ipcMain.handle("bots:work:pending-questions", (event, hostId, botId, groupId, workId) =>
+    desktopHost(event, hostId).pendingWorkQuestions(botIdentifier(botId), groupId === undefined ? undefined : botIdentifier(groupId),
+      workId === undefined ? undefined : botIdentifier(workId))
   )
-  ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown) => {
+  ipcMain.handle("bots:work:answer-question", (event, hostId, botId, taskId, response: unknown, groupId) => {
     const host = desktopHost(event, hostId)
-    if (!isUserInputResponse(response)) throw new BotError("INVALID_INPUT", "问题答复无效")
-    botIdentifier(response.requestId)
-    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), response)
+    const reply = userInputResponse(response)
+    return host.answerWorkQuestion(botIdentifier(botId), botIdentifier(taskId), reply, groupId === undefined ? undefined : botIdentifier(groupId))
   })
-  ipcMain.handle("bots:work:source", (event, hostId, botId, source) => {
+  ipcMain.handle("bots:work:source", (event, hostId, botId, source, projectMainThreadId) => {
     if (
       !source ||
       typeof source !== "object" ||
@@ -609,18 +811,20 @@ export function registerBotHandlers(
       workId: botIdentifier(source.workId),
       messageId: source.messageId,
       incarnation: source.incarnation
-    })
+    }, projectMainThreadId === undefined ? undefined : botIdentifier(projectMainThreadId))
   })
-  ipcMain.handle("bots:work:get", (_event, hostId: unknown, botId: unknown, workId: unknown) =>
-    hostFor(hostId).getWork(botIdentifier(botId), botIdentifier(workId))
-  )
+  ipcMain.handle("bots:work:get", (event, hostId: unknown, botId: unknown, workId: unknown, projectThread?: unknown) => {
+    const host = projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)
+    return host.getWork(botIdentifier(botId), botIdentifier(workId),
+      ...(projectThread === undefined ? [] : [botIdentifier(projectThread)]))
+  })
   ipcMain.handle("bots:work:validate-skill-workspace", (event, hostId: unknown, botId: unknown, target: unknown) =>
     desktopHost(event, hostId).validateSkillWorkspace(botIdentifier(botId), parseBotSkillWorkspaceTarget(target))
   )
   ipcMain.handle("bots:work:create", (event, hostId: unknown, input: unknown) => {
     const request = parseCreateBotWork(input)
     const host = request.inputFileIds?.length ? desktopAttachmentHost(event, hostId)
-      : request.explicitSkill || request.imConversationId ? desktopHost(event, hostId) : hostFor(hostId)
+      : request.explicitSkill || request.imConversationId || request.projectMainThreadId ? desktopHost(event, hostId) : hostFor(hostId)
     return host.createWork(request)
   })
   ipcMain.handle("bots:work:lifecycle", (_event, hostId: unknown, input: unknown) => {
@@ -641,7 +845,7 @@ export function registerBotHandlers(
     const host = hostFor(hostId),
       bot = host.getBot(botIdentifier(id)),
       work = workId == null ? undefined : host.getWork(bot.id, botIdentifier(workId))
-    if (work) host.assertWorkNotDeleting(work)
+    if (work) host.assertWorkCanOpen(work)
     prepareBotThread(
       bot,
       work ? { threadId: work.threadId, origin: { kind: "user" } } : undefined,
@@ -649,57 +853,70 @@ export function registerBotHandlers(
     )
     if (work) host.initializeWorkThread(bot.id, work.id)
     else host.introduce(bot.id)
-    return { threadId: work?.threadId ?? bot.threadId }
+    const threadId = work?.threadId ?? bot.threadId
+    const row = getThreadHydrationCore(threadId)
+    return { threadId, threadSummary: row ? toThreadDirectorySummary(row) ?? undefined : undefined }
   })
   ipcMain.handle("bots:snapshot", (_event, hostId: unknown) => hostFor(hostId).snapshot())
+  ipcMain.handle("bots:workspace-catalog", (_event, hostId: unknown) => hostFor(hostId).workspaceCatalog())
   ipcMain.handle("bots:has-unread", (_event, hostId: unknown) => hostFor(hostId).hasUnread())
   ipcMain.handle(
     "bots:exchange",
-    (_event, hostId: unknown, botId: unknown, taskId: unknown, groupId: unknown, workId: unknown, imConversationId: unknown) =>
-      hostFor(hostId).exchange(
+    (event, hostId: unknown, botId: unknown, taskId: unknown, groupId: unknown, workId: unknown, imConversationId: unknown, projectThread?: unknown) =>
+      (projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)).exchange(
         botIdentifier(botId),
         botIdentifier(taskId),
         groupId == null ? undefined : botIdentifier(groupId),
         workId == null ? undefined : botIdentifier(workId),
-        imConversationId == null ? undefined : botIdentifier(imConversationId)
+        imConversationId == null ? undefined : botIdentifier(imConversationId),
+        ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
       )
   )
   ipcMain.handle(
     "bots:exchange-history",
     (
-      _event,
+      event,
       hostId: unknown,
       botId: unknown,
       taskId: unknown,
       groupId: unknown,
       before: unknown,
       workId: unknown,
-      imConversationId: unknown
+      imConversationId: unknown,
+      projectThread?: unknown
     ) =>
-      hostFor(hostId).exchangeHistory(
+      (projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)).exchangeHistory(
         botIdentifier(botId),
         botIdentifier(taskId),
         groupId == null ? undefined : botIdentifier(groupId),
         before == null ? undefined : botIdentifier(before),
         workId == null ? undefined : botIdentifier(workId),
-        imConversationId == null ? undefined : botIdentifier(imConversationId)
+        imConversationId == null ? undefined : botIdentifier(imConversationId),
+        ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
       )
   )
   ipcMain.handle(
     "bots:message-origins",
-    (_event, hostId: unknown, botId: unknown, ids: unknown, groupId: unknown, workId: unknown) => {
+    (event, hostId: unknown, botId: unknown, ids: unknown, groupId: unknown, workId: unknown, imConversationId: unknown, projectMainThreadId?: unknown) => {
       if (!Array.isArray(ids) || ids.length > 100)
         throw new BotError("INVALID_INPUT", "消息来源查询无效")
+      const messageIds = ids.map((id) => {
+        // Transcript IDs include host notification namespaces. Never use them as filesystem owners.
+        if (typeof id !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/.test(id))
+          throw new BotError("INVALID_INPUT", "消息标识格式无效")
+        return id
+      })
+      if (projectMainThreadId !== undefined) {
+        if (groupId != null || workId != null || imConversationId != null)
+          throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+        return desktopHost(event, hostId).projectMessageOrigins(botIdentifier(botId), messageIds, botIdentifier(projectMainThreadId))
+      }
+      if (imConversationId != null) {
+        if (groupId != null || workId != null) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+        return desktopHost(event, hostId).imMessageOrigins(botIdentifier(botId), messageIds, botIdentifier(imConversationId))
+      }
       return hostFor(hostId).messageOrigins(
-        botIdentifier(botId),
-        ids.map((id) => {
-          // Transcript IDs also include host notification namespaces. They are SQL values,
-          // never filesystem owners; keep Bot/group validation strict and separate.
-          if (typeof id !== "string" || !/^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,511}$/.test(id))
-            throw new BotError("INVALID_INPUT", "消息标识格式无效")
-          return id
-        }),
-        groupId == null ? undefined : botIdentifier(groupId),
+        botIdentifier(botId), messageIds, groupId == null ? undefined : botIdentifier(groupId),
         workId == null ? undefined : botIdentifier(workId)
       )
     }
@@ -710,20 +927,22 @@ export function registerBotHandlers(
   })
   ipcMain.handle(
     "bots:request-receipts",
-    (_event, hostId: unknown, botId: unknown, checks: unknown, workId: unknown) =>
-      hostFor(hostId).requestReceipts(
+    (event, hostId: unknown, botId: unknown, checks: unknown, workId: unknown, projectThread?: unknown) =>
+      (projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)).requestReceipts(
         botIdentifier(botId),
         parseBotRequestChecks(checks),
-        workId == null ? undefined : botIdentifier(workId)
+        workId == null ? undefined : botIdentifier(workId),
+        ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
       )
   )
   ipcMain.handle(
     "bots:cancel-queued-image-input",
-    (event, hostId: unknown, botId: unknown, check: unknown, workId: unknown) =>
+    (event, hostId: unknown, botId: unknown, check: unknown, workId: unknown, projectThread?: unknown) =>
       desktopAttachmentHost(event, hostId).cancelQueuedImageInput(
         botIdentifier(botId),
         parseBotRequestChecks([check])[0],
-        workId == null ? undefined : botIdentifier(workId)
+        workId == null ? undefined : botIdentifier(workId),
+        ...(projectThread === undefined ? [] : [botIdentifier(projectThread)])
       )
   )
   ipcMain.handle(
@@ -746,7 +965,7 @@ export function registerBotHandlers(
     "bots:mark-read",
     (_event, hostId: unknown, kind: unknown, id: unknown, version: unknown) => {
       if (
-        (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot") ||
+        (kind !== "bot" && kind !== "group" && kind !== "work" && kind !== "im" && kind !== "work-bot" && kind !== "project") ||
         !Number.isSafeInteger(version) ||
         Number(version) < 1
       )
@@ -754,45 +973,67 @@ export function registerBotHandlers(
       return hostFor(hostId).markRead(kind, botIdentifier(id), Number(version))
     }
   )
-  ipcMain.handle("bots:memory:list", (_event, hostId: unknown, id: unknown, groupId: unknown) => {
-    const host = hostFor(hostId)
-    const bot = host.getBot(botIdentifier(id))
-    return getBotMemoryService().list(
-      bot.id,
-      // The desktop owner can manage retained memories even after leaving/deleting
-      // a group. Model reads use their own execution context and remain scoped.
-      groupId == null ? undefined : host.memoryContext(bot.id, botIdentifier(groupId))
-    )
-  })
-  ipcMain.handle("bots:memory:write", (_event, hostId: unknown, id: unknown, input: unknown) => {
-    const bot = hostFor(hostId).getBot(botIdentifier(id))
-    const parsed = parseWriteBotMemory(input)
-    if (parsed.scope?.kind === "group") hostFor(hostId).memoryContext(bot.id, parsed.scope.groupId)
-    return getBotMemoryService().write(bot.id, parsed)
-  })
-  ipcMain.handle(
-    "bots:memory:remove",
-    (_event, hostId: unknown, botId: unknown, id: unknown, version: unknown) => {
-      const bot = hostFor(hostId).getBot(botIdentifier(botId))
-      return getBotMemoryService().remove(bot.id, botIdentifier(id), memoryVersion(version))
+  // The main thread authenticates the current binding. A renderer-supplied scope
+  // alone must never let another project read, move, or delete an existing entry.
+  const memoryAccess = (event: IpcMainInvokeEvent, hostId: unknown, id: unknown, projectThread?: unknown) => {
+    const host = projectThread === undefined ? hostFor(hostId) : desktopHost(event, hostId)
+    const botId = host.getBot(botIdentifier(id)).id
+    const projectGroup = projectThread === undefined ? undefined
+      : `space:${host.requireProjectThread(botId, botIdentifier(projectThread)).spaceId}`
+    const list = (groupId?: unknown) => {
+      if (projectGroup) {
+        if (groupId != null && groupId !== projectGroup)
+          throw new BotError("CONFLICT", "记忆范围与当前项目不一致")
+        return getBotMemoryService().list(botId, { groupId: projectGroup })
+      }
+      // Keep retained IM/group memories manageable even after leaving a group.
+      const context = groupId == null ? undefined : host.memoryContext(botId, botIdentifier(groupId))
+      return getBotMemoryService().list(botId, context)
+        .filter(({ scope }) => scope?.kind !== "group" || !scope.groupId.startsWith("space:"))
     }
-  )
-  ipcMain.handle("bots:create", (_event, hostId: unknown, input: unknown) =>
-    hostFor(hostId).create(parseCreateBot(input))
-  )
+    const requireEntry = (entryId: string) => {
+      if (!list().some(entry => entry.id === entryId))
+        throw new BotError("NOT_FOUND", "当前会话没有这条记忆")
+    }
+    return { host, botId, projectGroup, list, requireEntry }
+  }
+  ipcMain.handle("bots:memory:list", (event, hostId, id, groupId, projectThread) =>
+    memoryAccess(event, hostId, id, projectThread).list(groupId))
+  ipcMain.handle("bots:memory:write", (event, hostId, id, input, projectThread) => {
+    const { host, botId, projectGroup, requireEntry } = memoryAccess(event, hostId, id, projectThread)
+    const parsed = parseWriteBotMemory(input)
+    if (parsed.id) requireEntry(parsed.id)
+    if (projectGroup) {
+      if (!parsed.id && !parsed.scope) parsed.scope = { kind: "group", groupId: projectGroup }
+      if (parsed.scope && parsed.scope.kind !== "shared" &&
+          (parsed.scope.kind !== "group" || parsed.scope.groupId !== projectGroup))
+        throw new BotError("CONFLICT", "记忆范围与当前项目不一致")
+    } else if (parsed.scope?.kind === "group") {
+      const scope = host.memoryContext(botId, botIdentifier(parsed.scope.groupId))
+      if (scope.groupId) parsed.scope = { kind: "group", groupId: scope.groupId }
+    }
+    return getBotMemoryService().write(botId, parsed)
+  })
+  ipcMain.handle("bots:memory:remove", (event, hostId, owner, id, version, projectThread) => {
+    const { botId, requireEntry } = memoryAccess(event, hostId, owner, projectThread)
+    const entryId = botIdentifier(id)
+    requireEntry(entryId)
+    return getBotMemoryService().remove(botId, entryId, memoryVersion(version))
+  })
+  ipcMain.handle("bots:create", (_event, hostId: unknown, input: unknown) => {
+    const host = hostFor(hostId)
+    const bot = parseCreateBot(input)
+    return host.create(bot)
+  })
   ipcMain.handle(
     "bots:memory:share",
-    (_event, hostId: unknown, botId: unknown, id: unknown, version: unknown, targetId: unknown) => {
-      const host = hostFor(hostId)
-      const source = host.getBot(botIdentifier(botId)),
-        target = host.getBot(botIdentifier(targetId))
+    (event, hostId: unknown, botId: unknown, id: unknown, version: unknown, targetId: unknown) => {
+      const { host, botId: sourceId, requireEntry } = memoryAccess(event, hostId, botId)
+      const target = host.getBot(botIdentifier(targetId))
       if (target.archived) throw new BotError("CONFLICT", "请先恢复接收记忆的 Bot")
-      return getBotMemoryService().share(
-        source.id,
-        botIdentifier(id),
-        memoryVersion(version),
-        target.id
-      )
+      const entryId = botIdentifier(id), expected = memoryVersion(version)
+      requireEntry(entryId)
+      return getBotMemoryService().share(sourceId, entryId, expected, target.id)
     }
   )
   ipcMain.handle("bots:remove", (event, hostId: unknown, id: unknown, version: unknown) => {
@@ -820,16 +1061,24 @@ export function registerBotHandlers(
   ipcMain.handle("bots:update", (_event, hostId: unknown, input: unknown) =>
     hostFor(hostId).update(parseUpdateBot(input))
   )
-  ipcMain.handle("bots:send", (event, hostId: unknown, input: unknown) => {
+  ipcMain.handle("bots:send", (event, hostId: unknown, input: unknown, projectId?: unknown, projectThread?: unknown) => {
     const request = parseSendBotMessage(input)
+    if (projectId !== undefined) {
+      const host = request.inputFileIds?.length ? desktopAttachmentHost(event, hostId) : desktopHost(event, hostId)
+      return host.sendProjectMessage(botIdentifier(projectId), request, projectThread === undefined ? undefined : botIdentifier(projectThread))
+    }
     const host = request.inputFileIds?.length ? desktopAttachmentHost(event, hostId)
       : request.explicitSkill || request.workId ? desktopHost(event, hostId) : hostFor(hostId)
     return host.sendDesktopMessage(request)
   })
   ipcMain.handle(
     "bots:message-reply",
-    (_event, hostId: unknown, botId: unknown, messageId: unknown, workId: unknown) => {
+    (event, hostId: unknown, botId: unknown, messageId: unknown, workId: unknown, projectMainThreadId?: unknown) => {
       if (!isBotThreadMessageId(messageId)) throw new BotError("INVALID_INPUT", "消息标识无效")
+      if (projectMainThreadId !== undefined) {
+        if (workId != null) throw new BotError("INVALID_INPUT", "交流会话范围冲突")
+        return desktopHost(event, hostId).messageReply(botIdentifier(botId), messageId, undefined, botIdentifier(projectMainThreadId))
+      }
       return hostFor(hostId).messageReply(
         botIdentifier(botId),
         messageId,
@@ -865,6 +1114,18 @@ export function registerBotHandlers(
         parseBotReactionPresent(present)
       )
   )
+  const requireScheduleScope = (event: IpcMainInvokeEvent, hostId: unknown, id: string, projectThread?: unknown) => {
+    const host = hostFor(hostId)
+    const prior = host.findSchedule(id)
+    if (projectThread !== undefined || prior?.audienceKey?.startsWith("space:")) {
+      desktopHost(event, hostId)
+      if (!prior || projectThread === undefined ||
+          prior.audienceKey !== `space:${host.requireProjectThread(prior.botId, botIdentifier(projectThread)).spaceId}`)
+        throw new BotError("CONFLICT", "例行任务不属于当前项目")
+    } else if (prior && (prior.desktopWork || prior.workMonitor || prior.fixedReminder || prior.explicitSkill))
+      desktopHost(event, hostId)
+    return host
+  }
   ipcMain.handle(
     "bots:schedule:save",
     (event, hostId: unknown, botId: unknown, input: unknown, existing: unknown, desktopWork: unknown) => {
@@ -872,26 +1133,17 @@ export function registerBotHandlers(
       const current = parseBotScheduleEdit(existing)
       const desktopOnly = binding || current?.expiresAt || current?.workMonitor || current?.withdrawTaskId
       const host = desktopOnly ? desktopHost(event, hostId) : hostFor(hostId)
-      const prior = !desktopOnly && current && host.snapshot().schedules.find(schedule => schedule.id === current.id)
-      if (prior && (prior.desktopWork || prior.workMonitor || prior.fixedReminder || prior.explicitSkill))
-        desktopHost(event, hostId)
-      return host.saveSchedule(
-        botIdentifier(botId),
-        parseSchedule(input),
-        current,
-        undefined,
-        binding
-      )
+      if (current) requireScheduleScope(event, hostId, current.id, current.projectMainThreadId)
+      const owner = botIdentifier(botId), schedule = parseSchedule(input)
+      if (binding?.projectMainThreadId && !current) return host.saveProjectSchedule(owner, schedule, binding)
+      return host.saveSchedule(owner, schedule, current, undefined, binding)
     }
   )
   ipcMain.handle(
     "bots:schedule:remove",
-    (event, hostId: unknown, id: unknown, version: unknown) => {
+    (event, hostId: unknown, id: unknown, version: unknown, projectThread?: unknown) => {
       const existing = parseExistingVersion({ id, version })!
-      const host = hostFor(hostId)
-      const prior = host.snapshot().schedules.find(schedule => schedule.id === existing.id)
-      if (prior && (prior.desktopWork || prior.workMonitor || prior.fixedReminder || prior.explicitSkill))
-        desktopHost(event, hostId)
+      const host = requireScheduleScope(event, hostId, existing.id, projectThread)
       host.removeSchedule(existing.id, existing.version)
     }
   )

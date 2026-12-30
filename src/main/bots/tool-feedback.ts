@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto"
 import { ToolMessage } from "@langchain/core/messages"
 import { botToolControlReceipt } from "../../shared/bots/turn-feedback"
 
-export function botToolControlMessage(reason: Parameters<typeof botToolControlReceipt>[0], call: { id?: string; name: string }) {
+export function botToolControlMessage(reason: Parameters<typeof botToolControlReceipt>[0], call: { id?: string; name: string },
+  attachments?: Parameters<typeof botToolControlReceipt>[2]) {
   return new ToolMessage({
     id: `bot-control-${randomUUID()}`, name: call.name, tool_call_id: call.id!, status: "error",
-    content: botToolControlReceipt(reason, call)
+    content: botToolControlReceipt(reason, call, attachments)
   })
 }
 

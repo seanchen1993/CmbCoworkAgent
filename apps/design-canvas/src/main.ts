@@ -266,21 +266,33 @@ async function mount() {
             },
             onUiMessage: (message) => managed?.emitPluginUiMessage?.(command.pluginId, message),
             onShowUI: (html, options) => {
-              if (options?.visible === false) {
-                void managed?.closePluginView?.(command.pluginId)
-                return
-              }
-              const opened = managed?.openPluginView?.(command.pluginId, { html, width: Number(options?.width), height: Number(options?.height) })
+              const width = Number(options?.width)
+              const height = Number(options?.height)
+              const opened = managed?.openPluginView?.(command.pluginId, {
+                html,
+                ...(Number.isFinite(width) && width > 0 ? { width } : {}),
+                ...(Number.isFinite(height) && height > 0 ? { height } : {}),
+                visible: options?.visible !== false
+              })
               void opened?.catch(() => undefined)
             },
-            onClose: () => { void managed?.stopPlugin?.(command.pluginId) },
+            onUiResize: (width, height) => {
+              const resized = managed?.openPluginView?.(command.pluginId, { width, height })
+              void resized?.catch(() => undefined)
+            },
+            onUiVisibility: (visible) => {
+              const updated = managed?.setPluginViewVisibility?.(command.pluginId, visible)
+              void updated?.catch(() => undefined)
+            },
+            onUiClose: () => { void managed?.closePluginView?.(command.pluginId) },
+            onPluginClose: () => { void managed?.stopPlugin?.(command.pluginId) },
             onLog: (level, values) => managed?.emitPluginLog?.(command.pluginId, level === "log" ? "info" : level, values.map((value) => typeof value === "string" ? value : JSON.stringify(value)).join(" ")),
             onCrash: (error) => managed?.emitPluginCrash?.(command.pluginId, { message: error.message, stack: error.stack })
           })
           quickjsRuntimes.get(command.pluginId)?.dispose()
           quickjsRuntimes.set(command.pluginId, runtime)
           await runtime.evaluate(command.source, `${command.pluginId}/main.js`)
-          value = { pluginResult: { ready: true } }
+          value = { pluginResult: { ready: true, uiIntent: runtime.startupUiIntent } }
         } else if (command.type === "plugin_stop") {
           quickjsRuntimes.get(command.pluginId)?.dispose()
           quickjsRuntimes.delete(command.pluginId)

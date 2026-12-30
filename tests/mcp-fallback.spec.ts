@@ -280,7 +280,7 @@ async function testBotScopeSurvivesRuntimeFallback(): Promise<void> {
   const scope = createHookScope()
   scope.activatePlugin("docs")
   const scoped = createScopedMcpCapabilityService(
-    createBotMcpScope(base, "execution"),
+    createBotMcpScope(base, "execution", () => ["documents", "in-app-browser"]),
     scope,
     () => [],
     undefined,

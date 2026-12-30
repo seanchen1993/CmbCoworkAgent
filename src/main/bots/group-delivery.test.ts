@@ -62,18 +62,22 @@ describe("formal group delivery", () => {
     }
   )
 
-  it("routes a selected Zhaohu group by source and ID without marking a private response as delivered", async () => {
-    const target = {id:"im-room",source:"zhaohu",name:"产品群",description:"服务 Bot",available:true}
-    const publishGroupMessage = vi.fn(() => ({groupId:target.id,groupSource:target.source,messageId:"handoff",state:"queued"}))
-    const host = {publishGroupMessage,groupTargets:vi.fn(()=>[target])} as unknown as LocalBotHost
-    const privateTask:BotTask = {...task,origin:{kind:"user"}}
+  it("lists App groups and rejects old IM posts even if a group ID collides", async () => {
+    const target = { id: "room", source: "app", name: "产品群", description: "协作助手", available: true }
+    const publishGroupMessage = vi.fn(() => ({ groupId: target.id, messageId: "post" }))
+    const host = { publishGroupMessage, groupTargets: vi.fn(() => [target]) } as unknown as LocalBotHost
+    const privateTask: BotTask = { ...task, origin: { kind: "user" } }
     const sent = vi.fn()
     const signal = new AbortController().signal
-    expect(JSON.parse(await createBotGroupListTool(privateTask,()=>host,signal).invoke({}))).toEqual([target])
-    const send = createBotGroupMessageTool(privateTask,()=>host,signal,sent)
-    const reply = await send.invoke({type:"tool_call",id:"handoff",name:send.name,args:{groupId:"im-room",groupSource:"zhaohu",content:"请处理"}})
-    expect(publishGroupMessage).toHaveBeenCalledWith(task.id,"handoff","请处理","im-room","zhaohu")
-    expect(JSON.parse(String(reply.content))).toMatchObject({kind:"bot-group-message",state:"queued",groupSource:"zhaohu"})
+    expect(JSON.parse(await createBotGroupListTool(privateTask, () => host, signal).invoke({}))).toEqual([target])
+    const send = createBotGroupMessageTool(privateTask, () => host, signal, sent)
+    const args = { groupId: target.id, content: "请处理" }
+    for (const extra of [{ groupSource: "zhaohu" }, { mentionMemberRefs: ["1".repeat(64)] }, { mentionText: "导语" }])
+      await expect(send.invoke({ ...args, ...extra })).rejects.toThrow(ToolInputParsingException)
+    expect(publishGroupMessage).not.toHaveBeenCalled()
+    const reply = await send.invoke({ type: "tool_call", id: "post", name: send.name, args: { ...args, groupSource: "app" } })
+    expect(publishGroupMessage).toHaveBeenCalledExactlyOnceWith(task.id, "post", "请处理", target.id)
+    expect(JSON.parse(String(reply.content))).toMatchObject({ kind: "bot-group-message", groupId: target.id })
     expect(sent).not.toHaveBeenCalled()
   })
   it("does not redrive a clean private callback final into a duplicate public delivery", async () => {
