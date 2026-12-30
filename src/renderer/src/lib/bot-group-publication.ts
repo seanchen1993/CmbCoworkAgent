@@ -8,8 +8,6 @@ export const publicationModeLabels = {
 } satisfies Record<BotChannelMode, string>
 
 export const noGroupPostLabel = "仅本人"
-export const groupMentionHint = "在 App 里 @ 成员不会改变同步方式。消息发到群里时才会提醒对方。"
-export const botMentionHint = "请 Bot 代为 @ 时，群里会收到对应的回复或提问。"
 
 export function groupPublicationOptions(group: BotImConversation): ReadonlyArray<readonly [BotGroupPublicationMode, string]> {
   if (!group.spaceProjectId && (!group.contextMode || group.contextMode === "independent")) {
