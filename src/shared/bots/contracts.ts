@@ -195,7 +195,7 @@ export interface BotExchange {
   message: string
   createdAt: number
   state: BotTaskState
-  reply: { message: string; createdAt: number; delivered: boolean } | null
+  reply: { message: string; createdAt: number; delivered: boolean; fileNames?: string[] } | null
 }
 
 export interface BotExchangePage {
