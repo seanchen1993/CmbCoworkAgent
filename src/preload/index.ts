@@ -5514,6 +5514,7 @@ const api = {
         ipcRenderer.invoke("design:preview-visible", { id, runId, revision }),
       migrate: (seeds) => ipcRenderer.invoke("design:sessions-migrate", seeds),
       list: () => ipcRenderer.invoke("design:sessions-list"),
+      exportSession: (id) => ipcRenderer.invoke("design:session-export", id),
       create: (seed) => ipcRenderer.invoke("design:session-create", seed),
       open: (id, options) => ipcRenderer.invoke("design:session-open", id, options),
       close: (id) => ipcRenderer.invoke("design:session-close", id),

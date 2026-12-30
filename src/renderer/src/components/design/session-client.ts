@@ -23,6 +23,7 @@ import {
   createDesignState,
   type DesignSessionChange,
   type DesignSessionApi,
+  type DesignSessionExportResult,
   type DesignSessionSnapshot,
   type DesignSessionSeed,
   type DesignSessionCreateRequest,
@@ -555,6 +556,13 @@ export class DesignSessionClient {
     this.flushInput(id)
     await this.pending.get(id)
   }
+
+  async exportSession(id: string): Promise<DesignSessionExportResult> {
+    if (!this.api.exportSession) throw new Error("当前应用不支持设计会话导出")
+    await this.flushEdits(id)
+    return this.api.exportSession(id)
+  }
+
   async flush(id: string): Promise<void> {
     await Promise.all([this.flushEdits(id), this.pendingRuns.get(id)])
     // Applying a late run reply can itself schedule the next draft's save.

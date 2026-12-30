@@ -8012,6 +8012,23 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
   const hasHeaderActionGroup = Boolean(
     (currentSessionId && !isVectorCanvas) || isVectorCanvas || ts.html.trim()
   )
+  const sessionExportBusy = Boolean(
+    isGenerating ||
+      isAsking ||
+      ts.pendingApproval ||
+      ts.pendingUserInput ||
+      ts.pendingUserInputs?.length ||
+      ts.messages.some((message) => message.isStreaming) ||
+      designGoalProjection?.state?.status === "active" ||
+      actionBusy ||
+      canvasBusy
+  )
+  const sessionExporting = directory.exportingSessionId === currentSessionId
+  const sessionExportLabel = sessionExporting
+    ? "正在导出"
+    : sessionExportBusy
+      ? "运行中，无法导出"
+      : "导出会话"
 
   return (
     <div style={{ ...S.root, minHeight: 0 }}>
@@ -8305,6 +8322,21 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
         )}
         {hasHeaderActionGroup && (
           <div className="design-chrome-group">
+            {currentSessionId && (
+              <button
+                type="button"
+                className="design-chrome-control"
+                disabled={
+                  sessionExportBusy ||
+                  Boolean(directory.exportingSessionId) ||
+                  !directory.exportSession
+                }
+                aria-busy={sessionExporting}
+                onClick={() => void directory.exportSession?.(currentSessionId)}
+              >
+                {sessionExportLabel}
+              </button>
+            )}
             {currentSessionId && !isVectorCanvas && (
               <button
                 type="button"

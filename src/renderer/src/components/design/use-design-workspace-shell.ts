@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useRequirementProductStore } from "@/lib/requirement-product-store"
 import { compareDesignSessionPosition } from "../../../../shared/design-session-order"
 import type { DesignAction, DesignDirectory } from "./DesignSidebarItem"
@@ -45,7 +45,34 @@ export function useDesignWorkspaceShell(): DesignWorkspaceShellState {
   const [action, act] = useState<DesignAction | null>(null)
   const [selection, select] = useState<Set<string> | null>(null)
   const [toast, setToast] = useState<{ message: string } | null>(null)
+  const [exportingSessionId, setExportingSessionId] = useState<string | null>(null)
+  const exportingSessionIdRef = useRef<string | null>(null)
   const showToast = useCallback((message: string) => setToast({ message }), [])
+
+  const exportSession = useCallback(
+    async (id: string): Promise<void> => {
+      if (exportingSessionIdRef.current) return
+      exportingSessionIdRef.current = id
+      setExportingSessionId(id)
+      try {
+        const result = await client.exportSession(id)
+        if (result.canceled) return
+        if (result.success) {
+          showToast("会话已导出")
+          return
+        }
+        showToast(result.error || "导出会话失败")
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : "导出会话失败")
+      } finally {
+        if (exportingSessionIdRef.current === id) {
+          exportingSessionIdRef.current = null
+          setExportingSessionId(null)
+        }
+      }
+    },
+    [client, showToast]
+  )
 
   useEffect(() => {
     if (!toast) return
@@ -94,7 +121,9 @@ export function useDesignWorkspaceShell(): DesignWorkspaceShellState {
     selection,
     select,
     act,
-    searching: !!query.trim()
+    searching: !!query.trim(),
+    exportSession,
+    exportingSessionId
   }
   const isVectorCanvas =
     target.kind === "session" &&

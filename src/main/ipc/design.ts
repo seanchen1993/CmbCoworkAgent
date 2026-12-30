@@ -230,6 +230,13 @@ import { DesignSessionStore } from "../services/design/session-store"
 import { DesignRunManager } from "../services/design/run-manager"
 import { DesignGoalManager } from "../services/design/design-goal-manager"
 import { DesignGoalRunner } from "../services/design/design-goal-runner"
+import { getCapturedRawApiCall } from "../services/llm-api-request-capture"
+import {
+  buildDesignSessionExport,
+  writeDesignSessionZip
+} from "../services/design/session-export"
+import { safeConversationFileName } from "../../shared/conversation-export"
+import { formatHookDateTime } from "../../shared/hook-time"
 import { designModeTelemetry } from "../services/design/design-mode-telemetry"
 import {
   setDesignUserInputWindowAuthorizer,
@@ -362,6 +369,7 @@ import {
   type DesignRequirementWorkspaceResult,
   type DesignWorkspaceGuard,
   type DesignSessionSnapshot,
+  type DesignSessionExportResult,
   type DesignRunRequest,
   type TabState,
   type SessionMeta
@@ -969,6 +977,7 @@ const MAX_HISTORY_ENTRIES = 16 // 8 turns
 // Active agent sessions for cancellation (design:agent-generate)
 // ─────────────────────────────────────────────────────────
 const activeDesignAgents = new Map<string, AbortController>()
+const SINGLE_DESIGN_TAB_ID = "design-main"
 
 // Persistent store for reading workspace path (same key used by main settings)
 
@@ -4732,6 +4741,38 @@ export function registerDesignHandlers(
     return owner
   }
 
+  function assertDesignSessionExportable(id: string, exportedAt = formatHookDateTime(Date.now())!): {
+    snapshot: DesignSessionSnapshot
+    payload: ReturnType<typeof buildDesignSessionExport>
+  } {
+    designPackageService.assertSessionAvailable(id)
+    const snapshot = manager.get(id)
+    if (!snapshot) throw new Error("设计会话不存在")
+    const goal = designGoalRunner?.projection(id) ?? null
+    const running =
+      Boolean(snapshot.activeRunId) ||
+      Boolean(manager.getActiveRun(id)) ||
+      manager.canvasBusy(id) ||
+      snapshot.state.generationState === "generating" ||
+      snapshot.state.generationState === "asking" ||
+      snapshot.meta.generationState === "waiting_approval" ||
+      Boolean(snapshot.state.pendingApproval) ||
+      Boolean(snapshot.state.pendingUserInput) ||
+      Boolean(snapshot.state.pendingUserInputs?.length) ||
+      snapshot.state.messages.some((message) => message.isStreaming) ||
+      goal?.state?.status === "active" ||
+      snapshot.goal?.state?.status === "active"
+    if (running) throw new Error("运行中，无法导出")
+
+    const payload = buildDesignSessionExport(snapshot, {
+      group: snapshot.meta.groupId ? sessionStore.getGroup(snapshot.meta.groupId) : null,
+      goal,
+      exportedAt
+    })
+    if (payload.messages.length === 0) throw new Error("暂无可导出的消息")
+    return { snapshot, payload }
+  }
+
   function validateGroupDefaults(
     input: Partial<DesignGroupDefaults> = {}
   ): Partial<DesignGroupDefaults> {
@@ -5222,6 +5263,44 @@ export function registerDesignHandlers(
       if (sessionStore.listWorkspaceRelocations().some((entry) => entry.id === id))
         retryWorkspaceRelocation(id)
       return withGoalProjection(snapshot)
+    }
+  )
+  ipcMain.handle(
+    "design:session-export",
+    async (event, id: string): Promise<DesignSessionExportResult> => {
+      try {
+        requireDesignOwner(event)
+        const exportedAt = formatHookDateTime(Date.now())!
+        const initial = assertDesignSessionExportable(id, exportedAt)
+        const title = initial.payload.thread.title
+        const defaultPath = `${safeConversationFileName(title)}-session-${exportedAt.slice(0, 10)}.zip`
+        const options = {
+          title: "导出会话",
+          defaultPath,
+          filters: [{ name: "Zip Archive", extensions: ["zip"] }]
+        }
+        const owner =
+          BrowserWindow.fromWebContents(event.sender) ??
+          BrowserWindow.getFocusedWindow() ??
+          BrowserWindow.getAllWindows()[0]
+        const result = owner
+          ? await dialog.showSaveDialog(owner, options)
+          : await dialog.showSaveDialog(options)
+        if (result.canceled || !result.filePath) return { success: false, canceled: true }
+
+        return await withDesignSessionMutationLock(id, async () => {
+          requireDesignOwner(event)
+          const latest = assertDesignSessionExportable(id, exportedAt)
+          const rawApiCall = getCapturedRawApiCall(
+            makeDesignAgentThreadId(id, SINGLE_DESIGN_TAB_ID)
+          )
+          writeDesignSessionZip(result.filePath!, latest.payload, rawApiCall)
+          return { success: true, filePath: result.filePath! }
+        })
+      } catch (error) {
+        console.error("[Design] exportSession error:", error)
+        return { success: false, error: error instanceof Error ? error.message : String(error) }
+      }
     }
   )
   ipcMain.handle(

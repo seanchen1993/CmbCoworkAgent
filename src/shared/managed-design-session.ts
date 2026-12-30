@@ -56,6 +56,13 @@ export type { TabState, Message, SessionMeta }
 export type DesignOutputMode = "html" | "vector"
 export type DesignMultiPageMode = "auto" | "single" | "multi"
 
+export interface DesignSessionExportResult {
+  success: boolean
+  canceled?: boolean
+  filePath?: string
+  error?: string
+}
+
 const MULTI_PAGE_CONCEPTS = [
   /(?:列表|清单|list)\s*页?/i,
   /(?:详情|明细|detail)\s*页?/i,
@@ -626,6 +633,7 @@ export interface DesignApprovalCommand {
 
 /** Older session-only clients can omit group support. The desktop bridge requires both APIs. */
 export interface DesignSessionApi extends Partial<DesignGroupApi> {
+  exportSession?: (id: string) => Promise<DesignSessionExportResult>
   goalControl?: (sessionId: string, message: string, options?: { modelId?: string }) => Promise<import("./design-goal").DesignGoalControlResult>
   getGoalState?: (sessionId: string) => Promise<DesignGoalProjection>
   getGoalEvents?: (sessionId: string, limit?: number) => Promise<DesignGoalEvent[]>

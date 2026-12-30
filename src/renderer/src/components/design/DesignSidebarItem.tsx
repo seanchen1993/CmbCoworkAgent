@@ -1,4 +1,4 @@
-import { Ellipsis, ListChecks, Pin, PinOff, Trash2 } from "lucide-react"
+import { Download, Ellipsis, ListChecks, Loader2, Pin, PinOff, Trash2 } from "lucide-react"
 import type { HTMLAttributes, ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import {
@@ -37,6 +37,8 @@ export interface DesignDirectory {
   selection: Set<string> | null
   select: (ids: Set<string> | null) => void
   searching: boolean
+  exportSession?: (id: string) => Promise<void>
+  exportingSessionId?: string | null
 }
 
 export type RowMenuItem = typeof DropdownMenuItem | typeof ContextMenuItem
@@ -174,6 +176,30 @@ export function DesignSidebarItem({
   }
   const active = target.kind === "session" && target.id === id
   const pending = client.isPending(id)
+  const snapshot = client.get(id)
+  const isRunning =
+    pending ||
+    generationState === "generating" ||
+    generationState === "asking" ||
+    generationState === "waiting_approval" ||
+    Boolean(snapshot?.activeRunId) ||
+    Boolean(snapshot?.state.pendingApproval) ||
+    Boolean(snapshot?.state.pendingUserInput) ||
+    Boolean(snapshot?.state.pendingUserInputs?.length) ||
+    Boolean(snapshot?.state.messages.some((message) => message.isStreaming)) ||
+    snapshot?.goal?.state?.status === "active"
+  const isExporting = directory.exportingSessionId === id
+  const exportDisabled =
+    isRunning ||
+    isExporting ||
+    Boolean(directory.exportingSessionId) ||
+    !directory.exportSession
+  const exportLabel = isRunning ? "运行中，无法导出" : isExporting ? "正在导出" : "导出会话"
+  const exportIcon = isExporting ? (
+    <Loader2 className="size-3.5 animate-spin" />
+  ) : (
+    <Download className="size-3.5" />
+  )
   const status = pending
     ? "处理中"
     : generationState === "waiting_approval"
@@ -199,16 +225,34 @@ export function DesignSidebarItem({
           : "hover:bg-sidebar-hover data-[state=open]:bg-sidebar-hover"
       )}
       quickAction={
-        <IconPopoverButton
-          icon={pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
-          className={rowIconClass}
-          aria-label={pinLabel}
-          popoverContent={pinLabel}
-          onClick={togglePin}
-        />
+        <>
+          <IconPopoverButton
+            icon={exportIcon}
+            className={rowIconClass}
+            aria-label={exportLabel}
+            popoverContent={exportLabel}
+            disabled={exportDisabled}
+            onClick={() => void directory.exportSession?.(id)}
+          />
+          <IconPopoverButton
+            icon={pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
+            className={rowIconClass}
+            aria-label={pinLabel}
+            popoverContent={pinLabel}
+            onClick={togglePin}
+          />
+        </>
       }
       actions={(Item) => (
-        <SessionRowActions Item={Item} item={item} directory={directory} togglePin={togglePin} />
+        <SessionRowActions
+          Item={Item}
+          item={item}
+          directory={directory}
+          togglePin={togglePin}
+          exportDisabled={exportDisabled}
+          exportLabel={exportLabel}
+          exportIcon={exportIcon}
+        />
       )}
     >
       {selection && (
@@ -261,12 +305,18 @@ function SessionRowActions({
   Item,
   item,
   directory,
-  togglePin
+  togglePin,
+  exportDisabled,
+  exportLabel,
+  exportIcon
 }: {
   Item: RowMenuItem
   item: SessionMeta
   directory: DesignDirectory
   togglePin: () => void
+  exportDisabled: boolean
+  exportLabel: string
+  exportIcon: ReactNode
 }) {
   const { groups, sessions, act, searching } = directory
   const client = getDesignSessionClient()
@@ -293,6 +343,10 @@ function SessionRowActions({
         }
       >
         重命名
+      </Item>
+      <Item disabled={exportDisabled} onSelect={() => void directory.exportSession?.(id)}>
+        {exportIcon}
+        {exportLabel}
       </Item>
       <Item onSelect={togglePin}>{pinned ? "取消置顶" : "置顶"}</Item>
       <ReorderItems

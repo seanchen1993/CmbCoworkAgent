@@ -2,6 +2,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import sharp from "sharp"
+import AdmZip from "adm-zip"
 import { DatabaseSync } from "node:sqlite"
 import { getDb } from "../db"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
@@ -48,7 +49,9 @@ const mocks = vi.hoisted(() => ({
   validate: vi.fn(),
   fromWebContents: vi.fn(),
   getAllWindows: vi.fn(),
+  getFocusedWindow: vi.fn(),
   showOpenDialog: vi.fn(),
+  showSaveDialog: vi.fn(),
   commitImportedDesign: vi.fn(),
   rename: vi.fn(),
   start: vi.fn(),
@@ -66,8 +69,12 @@ vi.mock("electron", () => ({
       mocks.handlers.set(name, handler)
   },
   app: { on: vi.fn(), getPath: () => mocks.root, getAppPath: () => mocks.root },
-  BrowserWindow: { fromWebContents: mocks.fromWebContents, getAllWindows: mocks.getAllWindows },
-  dialog: { showOpenDialog: mocks.showOpenDialog }
+  BrowserWindow: {
+    fromWebContents: mocks.fromWebContents,
+    getFocusedWindow: mocks.getFocusedWindow,
+    getAllWindows: mocks.getAllWindows
+  },
+  dialog: { showOpenDialog: mocks.showOpenDialog, showSaveDialog: mocks.showSaveDialog }
 }))
 vi.mock("electron-store", () => ({
   default: class {
@@ -139,6 +146,12 @@ vi.mock("../services/design/run-manager", () => ({
     get() {
       return mocks.snapshot
     }
+    getActiveRun() {
+      return null
+    }
+    canvasBusy() {
+      return false
+    }
     syncArtifacts = vi.fn()
     notifyGroupsChanged = vi.fn()
     assertNoPendingEdit = vi.fn()
@@ -187,8 +200,10 @@ beforeEach(() => {
   temporary.push(mocks.root)
   mocks.handlers.clear()
   mocks.fromWebContents.mockReset().mockReturnValue(null)
+  mocks.getFocusedWindow.mockReset().mockReturnValue(null)
   mocks.getAllWindows.mockReset().mockReturnValue([])
   mocks.showOpenDialog.mockReset()
+  mocks.showSaveDialog.mockReset()
   mocks.workspaceSetting = null
   mocks.snapshot = null
   mocks.validate.mockResolvedValue({ ok: true, issues: [] })
@@ -1606,4 +1621,139 @@ it("sends only host metadata on a text model through patch, fallback and validat
     expect(JSON.stringify(body)).not.toContain('"image_url"')
   }
   expect(fs.readFileSync(layout.entryFilePath, "utf8")).toBe(baseline)
+})
+
+describe("design session export", () => {
+  function openExportWindow() {
+    const sender = {
+      id: 9,
+      isDestroyed: () => false,
+      mainFrame: {},
+      on: vi.fn(),
+      once: vi.fn(),
+      send: vi.fn()
+    }
+    const owner = { webContents: sender, isDestroyed: () => false }
+    mocks.fromWebContents.mockReturnValue(owner)
+    return { sender, owner, event: { sender, senderFrame: sender.mainFrame } }
+  }
+
+  function exportSnapshot(id = "ds_export", title = "设计会话"): DesignSessionSnapshot {
+    const state = createDesignState()
+    state.messages = [{ id: "m1", role: "user", content: "导出这段对话" }]
+    return {
+      id,
+      seq: 1,
+      meta: { id, title, createdAt: 1, updatedAt: 2 },
+      state,
+      workspacePath: null,
+      activeRunId: null,
+      lastSeenSeq: 1
+    }
+  }
+
+  it("writes a design conversation ZIP and uses the save dialog contract", async () => {
+    const { event } = openExportWindow()
+    const output = path.join(mocks.root, "conversation.zip")
+    mocks.snapshot = exportSnapshot("ds_export", "首页:销售")
+    mocks.showSaveDialog.mockResolvedValue({ canceled: false, filePath: output })
+    const handler = mocks.handlers.get("design:session-export")!
+
+    await expect(handler(event, "ds_export")).resolves.toEqual({ success: true, filePath: output })
+    expect(mocks.showSaveDialog).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        title: "导出会话",
+        defaultPath: expect.stringContaining("首页-销售-session-"),
+        filters: [{ name: "Zip Archive", extensions: ["zip"] }]
+      })
+    )
+    const zip = new AdmZip(output)
+    expect(zip.getEntries().map((entry) => entry.entryName).sort()).toEqual([
+      "raw_api_call.json",
+      "session.json",
+      "session.md"
+    ])
+    expect(JSON.parse(zip.readAsText(zip.getEntry("session.json")!))).toMatchObject({
+      mode: "design",
+      thread: { threadId: "ds_export", title: "首页:销售" }
+    })
+  })
+
+  it("silently returns canceled when the native save dialog is canceled", async () => {
+    const { event } = openExportWindow()
+    mocks.snapshot = exportSnapshot()
+    mocks.showSaveDialog.mockResolvedValue({ canceled: true })
+    await expect(mocks.handlers.get("design:session-export")!(event, "ds_export")).resolves.toEqual({
+      success: false,
+      canceled: true
+    })
+  })
+
+  it("returns explicit errors for missing and empty sessions", async () => {
+    const { event } = openExportWindow()
+    mocks.snapshot = null
+    await expect(mocks.handlers.get("design:session-export")!(event, "missing")).resolves.toMatchObject({
+      success: false,
+      error: "设计会话不存在"
+    })
+
+    mocks.snapshot = exportSnapshot()
+    mocks.snapshot.state.messages = []
+    await expect(mocks.handlers.get("design:session-export")!(event, "ds_export")).resolves.toMatchObject({
+      success: false,
+      error: "暂无可导出的消息"
+    })
+    expect(mocks.showSaveDialog).not.toHaveBeenCalled()
+  })
+
+  it("uses a focused window when the sender window disappears before the dialog", async () => {
+    const { event, owner } = openExportWindow()
+    mocks.fromWebContents.mockReset().mockReturnValueOnce(owner).mockReturnValueOnce(null).mockReturnValue(owner)
+    mocks.getFocusedWindow.mockReturnValue(owner)
+    mocks.snapshot = exportSnapshot()
+    mocks.showSaveDialog.mockResolvedValue({ canceled: true })
+    await expect(mocks.handlers.get("design:session-export")!(event, "ds_export")).resolves.toEqual({
+      success: false,
+      canceled: true
+    })
+    expect(mocks.showSaveDialog).toHaveBeenCalledWith(expect.objectContaining({ webContents: event.sender }), expect.anything())
+  })
+
+  it.each([
+    ["active run", { activeRunId: "run-1" }],
+    ["generating", { state: { ...createDesignState(), generationState: "generating" } }],
+    ["asking", { state: { ...createDesignState(), generationState: "asking" } }],
+    ["approval", { meta: { id: "ds_export", title: "设计会话", createdAt: 1, updatedAt: 2, generationState: "waiting_approval" } }],
+    ["user input", { state: { ...createDesignState(), pendingUserInput: { requestId: "r" } } }],
+    ["streaming message", { state: { ...createDesignState(), messages: [{ role: "assistant", content: "", isStreaming: true }] } }],
+    ["active goal", { goal: { state: { status: "active" } } }]
+  ] as const)("rejects %s sessions before opening the save dialog", async (_label, patch) => {
+    const { event } = openExportWindow()
+    const base = exportSnapshot()
+    mocks.snapshot = { ...base, ...patch } as DesignSessionSnapshot
+    mocks.showSaveDialog.mockResolvedValue({ canceled: false, filePath: path.join(mocks.root, "blocked.zip") })
+    await expect(mocks.handlers.get("design:session-export")!(event, "ds_export")).resolves.toMatchObject({
+      success: false,
+      error: "运行中，无法导出"
+    })
+    expect(mocks.showSaveDialog).not.toHaveBeenCalled()
+  })
+
+  it("allows questions_ready and rechecks after the save dialog", async () => {
+    const { event } = openExportWindow()
+    const ready = exportSnapshot()
+    ready.state.generationState = "questions_ready"
+    mocks.snapshot = ready
+    const output = path.join(mocks.root, "race.zip")
+    mocks.showSaveDialog.mockImplementation(async () => {
+      mocks.snapshot = { ...ready, activeRunId: "run-started-after-dialog" }
+      return { canceled: false, filePath: output }
+    })
+    await expect(mocks.handlers.get("design:session-export")!(event, "ds_export")).resolves.toMatchObject({
+      success: false,
+      error: "运行中，无法导出"
+    })
+    expect(fs.existsSync(output)).toBe(false)
+  })
 })

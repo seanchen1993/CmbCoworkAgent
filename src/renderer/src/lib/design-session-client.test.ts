@@ -739,6 +739,45 @@ describe("window-local design drafts", () => {
   })
 })
 
+describe("design session export", () => {
+  it("flushes edits before exporting without waiting for a pending run", async () => {
+    const h = fixture()
+    await h.client.initialize([])
+    h.client.ingest(snapshot(1, "已有内容"))
+    const order: string[] = []
+    h.api.patch = vi.fn(async () => {
+      order.push("patch")
+      return snapshot(2, "已保存草稿")
+    })
+    h.api.exportSession = vi.fn(async () => {
+      order.push("export")
+      return { success: true, filePath: "/tmp/design.zip" }
+    })
+    h.client.patch("ds_a", { inputValue: "未发送草稿" })
+    const exported = await h.client.exportSession("ds_a")
+    expect(exported).toEqual({ success: true, filePath: "/tmp/design.zip" })
+    expect(order).toEqual(["patch", "export"])
+
+    const reply = Promise.withResolvers<DesignSessionSnapshot>()
+    vi.mocked(h.api.start).mockReturnValueOnce(reply.promise)
+    const running = h.client.start({
+      designSessionId: "ds_a",
+      requestId: "run-1",
+      kind: "agent",
+      prompt: "继续生成"
+    })
+    await Promise.resolve()
+    await expect(h.client.exportSession("ds_a")).resolves.toMatchObject({ success: true })
+    reply.resolve(snapshot(3, "生成完成"))
+    await running
+  })
+
+  it("fails clearly when the preload bridge does not expose export", async () => {
+    const h = fixture()
+    await expect(h.client.exportSession("ds_a")).rejects.toThrow("当前应用不支持设计会话导出")
+  })
+})
+
 describe("design workspace navigation", () => {
   let mockedAppState = { sidebarCollapsed: false }
 

@@ -29,6 +29,7 @@ import {
 } from "../services/subagent-session-capture"
 import type { SubagentExportTarget as ExportScope } from "../../shared/subagent-session-export"
 import { formatHookDateTime } from "../../shared/hook-time"
+import { safeConversationFileName } from "../../shared/conversation-export"
 import { extractVisibleReasoning } from "../../shared/model-reasoning"
 import { IpcMain, BrowserWindow, dialog, type IpcMainInvokeEvent } from "electron"
 import {
@@ -2679,21 +2680,6 @@ function sanitizeAttachmentContent(content: string): {
   return { content: text.join("").trim(), attachments }
 }
 
-function safeFileName(value: string): string {
-  const cleaned = value
-    .trim()
-    .replace(/[<>:"/\\|?*]/g, "-")
-    .split("")
-    .map((char) => (char.charCodeAt(0) < 32 ? "-" : char))
-    .join("")
-    .replace(/\s+/g, " ")
-    .replace(/-+/g, "-")
-    .slice(0, 80)
-    .trim()
-
-  return cleaned || "chat-session"
-}
-
 async function collectReferencedTranscriptHashesBounded(): Promise<Set<string>> {
   return collectReferencedTranscriptHashesFromPages({
     readThreadValuesPage: getThreadValuesJsonPage,
@@ -3975,7 +3961,7 @@ export function registerThreadHandlers(
         const win = BrowserWindow.fromWebContents(event.sender) ?? BrowserWindow.getFocusedWindow()
         const result = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0], {
           title: "导出子代理完整记录字段",
-          defaultPath: `${safeFileName(`${subagentId}-${expectedMessageId}-${field}`)}.json`,
+          defaultPath: `${safeConversationFileName(`${subagentId}-${expectedMessageId}-${field}`)}.json`,
           filters: [{ name: "JSON", extensions: ["json"] }]
         })
         if (result.canceled || !result.filePath) return { success: false, canceled: true }
@@ -5107,7 +5093,7 @@ export function registerThreadHandlers(
       const date = exportedAt.slice(0, 10)
       const result = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0], {
         title: "导出会话",
-        defaultPath: `${safeFileName(title)}-session-${date}.zip`,
+        defaultPath: `${safeConversationFileName(title)}-session-${date}.zip`,
         filters: [{ name: "Zip Archive", extensions: ["zip"] }]
       })
 
