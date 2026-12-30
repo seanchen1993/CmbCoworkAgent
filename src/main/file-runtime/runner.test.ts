@@ -184,6 +184,9 @@ it("returns only approved script diagnostics, not exception text or untrusted cl
         (n) => n
       ).catch(programErrorCode)
     expect(await attempt("NameError", 2)).toMatch(/第 2 行 NameError/)
+    const missing = await attempt("FileNotFoundError", 2)
+    expect(missing).toMatch(/第 2 行 FileNotFoundError.*inputs.*tempfile.*outputs.*output\(key\)/)
+    expect(missing).not.toContain("private-path")
     expect(await attempt("private-path", 1)).not.toContain("private-path")
     expect(await attempt("constructor", 1)).toContain("Exception")
     expect(await attempt("NameError", 3)).toBe("program_error")

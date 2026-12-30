@@ -97,7 +97,7 @@ const hints: Record<string, string> = {
   AttributeError: "对象缺少该属性，请核对对象类型和库接口",
   ModuleNotFoundError: "请核对可用模块和导入名",
   ImportError: "检查内置库名称及导入的成员",
-  FileNotFoundError: "文件不存在，请使用 inputs 中的路径",
+  FileNotFoundError: "文件或目录不存在，读取原件用 inputs，临时文件用 tempfile，生成文件需声明 outputs 并写入 output(key)",
   PermissionError: "使用 tempfile.TemporaryFile() 存放中间文件，交付或预览只写声明的 output(key) 路径",
   UnicodeDecodeError: "检查文件编码或先用二进制模式读取",
   ZeroDivisionError: "除数为零",

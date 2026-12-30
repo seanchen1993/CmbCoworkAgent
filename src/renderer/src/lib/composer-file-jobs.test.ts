@@ -648,7 +648,7 @@ describe("ordered composer file jobs", () => {
       const input = upload(name)
       const read = vi.spyOn(input.file, "arrayBuffer")
       Object.defineProperty(input.file, "size", { value: mib * 1024 * 1024 + 1 })
-      await expect(jobs.add([input])).rejects.toThrow(new RegExp(`${mib} MiB.*100 MiB.*文件编程.*512 MiB`))
+      await expect(jobs.add([input])).rejects.toThrow(new RegExp(`${mib} MiB.*100 MiB.*文件编程.*1024 MiB`))
       expect(api.reserveJobs).not.toHaveBeenCalled()
       expect(read).not.toHaveBeenCalled()
     }

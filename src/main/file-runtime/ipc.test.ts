@@ -610,10 +610,13 @@ it("delivers large verified exports without projecting large reports or previews
   const page = { key: "preview", format: "png" as const }
   const saved = { key: "image", format: "png" as const, save: true }
   const budget = { count: 0, bytes: 0, previewBytes: 0 }
-  const invoke = () => runDirect("root", {
-    program: { positions: [1], title: "images", source: "pass", outputs: [page, saved] },
+  const invoke = (outputs = [page, saved]) => runDirect("root", {
+    program: { positions: [1], title: "images", source: "pass", outputs },
     snapshots: new TurnSnapshots(), progress: vi.fn(), report, preview, budget
   }, [], new AbortController().signal, vi.fn(), deliver)
+  f.run.mockResolvedValueOnce({ report: "SECRET".repeat(9000), artifacts: [] })
+  expect(await invoke([])).toContain("请汇总后重试")
+  expect(report).not.toHaveBeenCalled()
   for (const tooLarge of [true, false]) {
     if (!tooLarge) budget.previewBytes = 64 * 1024 ** 2
     f.run.mockResolvedValueOnce({
