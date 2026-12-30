@@ -2,7 +2,7 @@
 // After npm run dev has prepared B/C, in a separate checkout run:
 // npx electron-vite build --config electron.file-flow.config.mjs --outDir out3
 // Set CMB_E2E_OUT to the absolute out3 directory. Run:
-// node tests/support/file-program-flow.mjs [--http] [--fail-first|--fail-report|--disconnect] [--yolo] [--xlsx] [--twice] [--whole] [--mixed] [--direct-text]
+// node tests/support/file-program-flow.mjs [--http] [--fail-first|--fail-report|--disconnect] [--yolo] [--xlsx] [--twice] [--repair] [--whole] [--mixed] [--direct-text]
 // Optional CMB_E2E_DOCX supplies an existing local DOCX for mixed reader/Python verification.
 // CMB_E2E_SCAN supplies a PDF with no text for image/error-recovery checks.
 // TLS is scoped to this fixture. Local model responses only. The optional source is read-only.
@@ -36,6 +36,8 @@ try {
   const directText = process.argv.includes("--direct-text")
   const mixed = process.argv.includes("--mixed")
   const twice = process.argv.includes("--twice")
+  const repair = process.argv.includes("--repair")
+  if (repair) assert.ok(xlsx && !twice && !failFirst && !failReport)
   let runs = 0
   let program
   let report
@@ -144,7 +146,27 @@ try {
           { name: "view_attachment_image", args: { position: 1, figureId: 1 } }
         ])
     }
-    if (sent === (word && !whole ? 2 : 1)) {
+    if (repair) {
+      const last = body.messages.findLast(m => m.role === "tool")?.content ?? ""
+      const run = source => reply(body, res, null, [
+        { name: "run_file_program", args: { title: "核对工作表", positions: [1], source } }
+      ])
+      if (sent === 1) {
+        assert.doesNotMatch(JSON.stringify(question), /合并单元格|优先把可预见|positions=\[/)
+        return run("import openpyxl\nw=openpyxl.load_workbook(inputs['r1'],read_only=True)\nprint(w.active.merged_cells)")
+      }
+      if (sent === 2) {
+        assert.match(last, /第 3 行 AttributeError.*ReadOnlyWorksheet.*merged_cells/)
+        assert.doesNotMatch(last, /sample-record-|Traceback|in0.xlsx/)
+        return run("from datetime import date\nreport({'date':date.today()})")
+      }
+      if (sent === 3) {
+        assert.match(last, /第 2 行 TypeError.*date.*JSON/)
+        assert.doesNotMatch(last, /去掉输出声明|Traceback|连续执行失败/)
+        console.log("received both safe repair diagnostics")
+      }
+    }
+    if (sent === (repair ? 3 : word && !whole ? 2 : 1)) {
       if (word && !whole) assert.ok(raw.includes("data:image/webp;base64,"), "missing Word figure")
       program = {
         title: "核对原件并导出统计",
@@ -240,7 +262,7 @@ f.report(n)`
         if (await confirm.isVisible()) await confirm.click()
         if (await approve.isVisible()) {
           assert.equal(yolo, false)
-          if (!approved || twice || scan) {
+          if (!approved || twice || scan || repair) {
             approved = true
             console.log("approval")
             await approve.click()
@@ -300,7 +322,7 @@ f.report(n)`
       assert.ok(active)
       assert.equal(
         await page.locator('[data-file-program="settled"]').count(),
-        twice || scan ? 2 : 1
+        repair ? 3 : twice || scan ? 2 : 1
       )
       assert.match(await row.locator("summary").innerText(), /^处理文件 · /)
       assert.doesNotMatch(await row.locator("summary").innerText(), /Python|run_file_program/)

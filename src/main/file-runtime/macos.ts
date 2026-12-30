@@ -9,6 +9,8 @@ import {
   type Runtime,
   type Program,
   ProgramFailure,
+  sandboxFailure,
+  sandboxMs,
   reclaimFileJobs,
   requireValid,
   runPreparedProgram
@@ -131,13 +133,14 @@ async function launch(
       child.kill("SIGKILL")
     }
     const cancel = () => stop("cancelled")
-    const timeout = setTimeout(() => stop("limit_exceeded"), 20000)
+    const timeout = setTimeout(() => stop(sandboxFailure(75, check).message), sandboxMs(check))
     let pending = false
     const monitor = setInterval(async () => {
       if (pending || !child.pid) return
       pending = true
       try {
-        if (!(await withinBudget(child.pid, check ? undefined : scratch))) stop("limit_exceeded")
+        if (!(await withinBudget(child.pid, check ? undefined : scratch)))
+          stop("limit_exceeded · 请检查内存用量和临时文件（内存 1 GiB，临时文件 256 个、64 MiB）")
       } catch {
         if (child.exitCode === null && child.signalCode === null) stop("runtime_unavailable")
       } finally {
@@ -156,11 +159,7 @@ async function launch(
       else if (failure) reject(new ProgramFailure(failure))
       else if (code === 0) resolve()
       else if (code === 70) reject(new ProgramFailure("runtime_unavailable"))
-      else if (check) reject(new ProgramFailure("verification_failed"))
-      else if (killed || code === 72) reject(new ProgramFailure("limit_exceeded"))
-      else if (code === 71) reject(new ProgramFailure("missing_module"))
-      else if (code === 73) reject(new ProgramFailure("permission_denied"))
-      else reject(new ProgramFailure("program_error"))
+      else reject(sandboxFailure(code, check, killed))
     })
   })
 }

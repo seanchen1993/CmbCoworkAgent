@@ -115,7 +115,6 @@ export function fileProgramMiddleware(binding: Binding) {
   const batched = new Set<string>()
   // Project raw reports into the current model request only.
   const reports = new Map<string, { receipt: string; json: string }>()
-  let failures = 0
   const operation = tool(
     async (args, config) => {
       const id = config?.toolCall?.id
@@ -225,12 +224,8 @@ export function fileProgramMiddleware(binding: Binding) {
         )
         check()
         progress("")
-        failures = status.startsWith("Python 执行失败") ? failures + 1 : 0
         const receipt =
           status +
-          (failures >= 2
-            ? "\n连续执行失败。先核对错误行和接口签名，复用已有证据。不需要交付时去掉输出声明，避免重复试错。"
-            : "") +
           (binding.skills?.takeNotice?.() ?? "") +
           "\n耗时 " +
           (last - started) +
@@ -252,7 +247,7 @@ export function fileProgramMiddleware(binding: Binding) {
       description:
         programDescription +
         (binding.preview
-          ? '可看图的原件可在 outputs 声明 {key,format:"png"}，写入 output(key) 即可直接查看。不必为分析另存。'
+          ? '可看图的原件支持临时预览，例如 outputs=[{key:"page",format:"png"}]。'
           : "本轮不能回传临时图片。") +
         (binding.moduleGuide ?? "")
     }

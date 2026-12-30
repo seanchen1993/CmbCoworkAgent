@@ -508,6 +508,7 @@ it("rejects excess outputs without blocking a smaller retry", async () => {
 it.each([
   ["runtime_unavailable", "停止重试"],
   ["limit_exceeded", "分批处理"],
+  ["limit_exceeded · 脚本执行超过 90 秒", "脚本执行超过 90 秒"],
   ["verification_failed", "未通过复核"],
   ["program_error", "修正后"]
 ])("gives appropriate recovery guidance for %s", async (code, hint) => {
@@ -529,6 +530,7 @@ it.each([
     vi.fn()
   )
   expect(result).toContain(hint)
+  if (code.includes("超过")) expect(result).not.toMatch(/修正|签名/)
   expect(report).not.toHaveBeenCalled()
 })
 

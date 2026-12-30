@@ -131,12 +131,12 @@ function parseCatalog(raw: Buffer, generation: string) {
 // Python or copying a runtime. Launch still validates the executable tree.
 export async function moduleGuide(root: string) {
   const { m } = await catalog(root)
-  const base = "签名清单中的基础模块：" + Object.keys(m.modules).join("、") + "。"
+  const base = "可直接导入标准库及 " + Object.keys(m.modules).join("、") + "。"
   if (!m.c) return base
   try {
     validatePack(m.c, m.modules)
     return (
-      base + "使用以下增强模块时传 enhanced=true：" + Object.keys(m.c.modules).join("、") + "。"
+      base + "使用 " + Object.keys(m.c.modules).join("、") + " 时传 enhanced=true。"
     )
   } catch {
     return base

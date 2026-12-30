@@ -90,7 +90,11 @@ it("issues a single root grant bound to returned arguments, never exposes privat
     name: string
     invoke: (v: unknown) => Promise<{ content: string }>
   }
-  expect(op.description).toContain("同一脚本内一次导入依赖")
+  expect(op.description).toContain("按用户问题自主编写")
+  expect(op.description).toContain("同批最多调用一次")
+  for (const field of ["title", "positions", "source", "inputs['r1']", "print()", "save:true"])
+    expect(op.description).toContain(field)
+  expect(op.description).not.toMatch(/同一脚本内一次导入依赖|无需先读|优先把/)
   const args = {
     title: "count",
     positions: [1],

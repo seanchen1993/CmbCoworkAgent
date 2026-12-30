@@ -46,7 +46,7 @@ it("loads each selected built-in once via the current skill backend", async () =
   expect(guides).not.toMatch(/SKILL\.md|A\.XLSX|---/)
   const book = join(builtin, "attachment-spreadsheets")
   const filtered = await loadAttachmentSkills(files, backend, builtin, [builtin], [book])
-  expect(filtered).toContain("批量查询")
+  expect(filtered).toContain("公式缓存")
   expect(filtered).not.toContain("Word")
   expect(filtered).not.toContain("没有文字层")
   expect(tracker.getPendingPostSkillUses()).toHaveLength(4)
@@ -111,6 +111,17 @@ it("only activates a registered skill matching the pinned name and path", async 
   backend.setSkillLifecycleRegistry(undefined)
   expect(await loadAttachmentSkills([file("a.pdf")], backend, builtin, [builtin])).toBe("")
   expect(tracker.getUsedSkillNames()).toEqual([])
+})
+
+it("keeps all seven guides focused on the format without prescribing a workflow", async () => {
+  const { backend } = setup()
+  for (const ext of ["xlsx", "docx", "pdf", "pptx", "png", "json", "zip"]) {
+    const guide = await loadAttachmentSkills([file("a." + ext)], backend, builtin, [builtin])
+    expect(guide).toContain("# ")
+    expect(guide.length).toBeLessThan(180)
+    expect(guide).not.toMatch(/先在一次调用|合并单元格|逐页核对|run_file_program|load_workspace_dependencies/)
+  }
+  expect(backend.read).toHaveBeenCalledTimes(7)
 })
 
 it("uses one short format guide regardless of filenames or tasks", async () => {

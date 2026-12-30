@@ -8,6 +8,7 @@ import runtime from "./file-runtime.cjs"
 import dev from "./dev-file-runtime.cjs"
 import afterSign from "./after-sign.js"
 import linux from "./file-sandbox-linux.cjs"
+import windows from "./file-sandbox.cjs"
 import { createPackage } from "@electron/asar"
 
 const target = process.platform + "-" + process.arch
@@ -119,6 +120,20 @@ test("requires a signed launcher when signing a Windows stage", (t) => {
   fs.mkdirSync(stage)
   fs.writeFileSync(join(stage, "manifest.json"), JSON.stringify({ target: "win32-x64", files: {}, c: { files: {} } }))
   assert.throws(() => runtime.signRuntime(root, privateKey.export({ type: "pkcs8", format: "pem" })), /Rebuild Windows runtime/)
+})
+
+test("rejects prebuilt Windows launchers with a stale or missing supervisor fingerprint", (t) => {
+  const { root, stage } = fixture(t)
+  const { privateKey } = generateKeyPairSync("ed25519")
+  const files = { [windows.launcher]: "a".repeat(64) }
+  fs.mkdirSync(stage)
+  assert.equal(windows.verify({ files, sandboxSource: windows.sourceHash() }), files[windows.launcher])
+  for (const sandboxSource of [undefined, "0".repeat(64)]) {
+    const data = JSON.stringify({ target: "win32-x64", files, sandboxSource, c: { files: {} } })
+    fs.writeFileSync(join(stage, "manifest.json"), data)
+    assert.throws(() => runtime.signRuntime(root, privateKey.export({ type: "pkcs8", format: "pem" })), /Rebuild Windows runtime/)
+    assert.equal(fs.readFileSync(join(stage, "manifest.json"), "utf8"), data)
+  }
 })
 
 test("rejects unsafe inputs and cleans failed preparation", (t) => {

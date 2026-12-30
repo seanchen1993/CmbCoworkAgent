@@ -7,6 +7,9 @@ import {
   runPreparedProgram,
   reclaimFileJobs,
   canRunFileProgram,
+  sandboxFailure,
+  bubblewrapFailure,
+  sandboxMs,
   programErrorCode,
   runFileProgram
 } from "./runner"
@@ -51,6 +54,23 @@ it.each([
 })
 
 describe("file program boundary", () => {
+  it("allows longer jobs and preserves the independent output check budget", () => {
+    expect(sandboxMs(false)).toBe(90_000)
+    expect(sandboxMs(true)).toBe(20_000)
+    expect(sandboxFailure(75, false).message).toContain("脚本执行超过 90 秒")
+    expect(sandboxFailure(75, true).message).toContain("产物复核超过 20 秒")
+    expect(sandboxFailure(null, false, "SIGXCPU").message).toContain("CPU 时间上限 60 秒")
+    expect(sandboxFailure(0xc0000044, true).message).toContain("CPU 上限 15 秒")
+    expect(sandboxFailure(76, false).message).toContain("96 MiB")
+    expect(sandboxFailure(77, false).message).toContain("8 MiB")
+    expect(sandboxFailure(78, false).message).toContain("临时空间")
+    expect(sandboxFailure(71, true).message).toBe("verification_failed")
+    expect(sandboxFailure(71, false).message).toBe("missing_module")
+    expect(bubblewrapFailure(137, false, null).message).toContain("被系统终止")
+    expect(bubblewrapFailure(152, false, null).message).toContain("CPU 时间上限 60 秒")
+    expect(bubblewrapFailure(153, false, null).message).toContain("8 MiB")
+    expect(sandboxFailure(137, false).message).toBe("program_error")
+  })
   it.each([
     { ...request, inputs: [input, input] },
     { ...request, inputs: [{ ...input, format: "../txt" }] },
@@ -67,14 +87,14 @@ describe("file program boundary", () => {
     const inputs = Array.from({ length: 31 }, (_, i) => ({ ...input, bytes, as: "in" + i }))
     expect(
       await runFileProgram(runtime, { ...request, inputs }, signal).catch(programErrorCode)
-    ).toBe("limit_exceeded")
+    ).toContain("limit_exceeded · 输入合计超过 512 MiB")
   })
   it("rejects excess before staging", async () => {
     expect(
       await runFileProgram(runtime, { ...request, source: "一".repeat(50000) }, signal).catch(
         programErrorCode
       )
-    ).toBe("limit_exceeded")
+    ).toContain("limit_exceeded · 脚本超过 128 KiB")
   })
   it("never includes abort reason or arbitrary errors in diagnostics", async () => {
     expect(
@@ -133,16 +153,16 @@ it("reclaims only marked dead jobs with private files and the same UID and PID n
 it("returns only approved script diagnostics, not exception text or untrusted class names", async () => {
   const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-diagnostic-"))
   try {
-    const attempt = async (kind: string, line: number) =>
+    const attempt = async (kind: string, line: number, facts = {}, source = "pass\npass") =>
       runPreparedProgram(
         runtime,
-        { ...request, source: "pass\npass" },
+        { ...request, source },
         signal,
         dir,
         async () => {
           await fsp.writeFile(
             resolve(dir, "report"),
-            JSON.stringify({ line, kind, detail: "private-path" })
+            JSON.stringify({ line, kind, detail: "private-path", ...facts })
           )
           throw new ProgramFailure("program_error")
         },
@@ -152,12 +172,76 @@ it("returns only approved script diagnostics, not exception text or untrusted cl
     expect(await attempt("private-path", 1)).not.toContain("private-path")
     expect(await attempt("constructor", 1)).toContain("Exception")
     expect(await attempt("NameError", 3)).toBe("program_error")
+    expect(await attempt("AttributeError", 1, { owner: "ReadOnlyWorksheet", member: "merged_cells" },
+      "print(sheet.merged_cells)")).toContain("ReadOnlyWorksheet 没有属性 merged_cells")
+    expect(await attempt("TypeError", 1, { jsonType: "datetime" })).toContain("datetime 无法序列化")
+    expect(await attempt("TypeError", 1, { keyword: "wrong" }, "open(path, wrong=True)"))
+      .toContain("不接受关键字参数 wrong")
+    expect(await attempt("ModuleNotFoundError", 1, { module: "foo" }, "import foo"))
+      .toContain("找不到模块 foo")
+    for (const member of ["PRIVATE", "PRIVATE\nline", ".*", "/PRIVATE", "PRIVATE".repeat(100)]) {
+      const result = await attempt("AttributeError", 1, { owner: "PRIVATE", member },
+        "print('domain.PRIVATE')  # .PRIVATE")
+      expect(result).not.toMatch(/PRIVATE|private-path|\.\*/)
+    }
+    expect(await attempt("TypeError", 1, { jsonType: "PRIVATE" })).not.toContain("PRIVATE")
+    expect(await attempt("TypeError", 1, { keyword: "PRIVATE" }, "print('PRIVATE=token')"))
+      .not.toContain("PRIVATE")
+    expect(await attempt("ModuleNotFoundError", 1, { module: "PRIVATE" }, "import foo"))
+      .not.toContain("PRIVATE")
+    expect(await attempt("AttributeError", 2, { member: "PRIVATE" }, 'data = """\nobject.PRIVATE\n"""'))
+      .not.toContain("PRIVATE")
+    expect(await attempt("AttributeError", 1, { member: "PRIVATE" },
+      'data = """escaped \\""" object.PRIVATE"""')).not.toContain("PRIVATE")
+    expect(await attempt("AttributeError", 1, { member: "PRIVATE" },
+      'print(f"{getattr([], "domain.PRIVATE".split(".")[-1])}")')).not.toContain("PRIVATE")
   } finally {
     await fsp.rm(dir, { recursive: true, force: true })
   }
 })
 // Run on a native release builder with the trusted B stage.
 describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox", () => {
+  it("runs beyond the former time limits without retiring the runtime on quota failures", async () => {
+    const leases = new TurnSnapshots()
+    const run = (source: string) =>
+      runFileProgram(runtime, { ...request, source, outputs: [] }, signal, leases)
+    const python = () => leases.run(runtime, signal, async (sealed) => sealed.python)
+    try {
+      const original = await python()
+      await expect(run("report('x' * 65536)")).rejects.toThrow(/报告超过 65536/)
+      await expect(run("raise MemoryError('PRIVATE')")).rejects.toThrow(/内存不足/)
+      await expect(run("raise OverflowError('PRIVATE')")).rejects.toThrow(/第 1 行 OverflowError/)
+      expect(await python()).toBe(original)
+      const result = await run([
+        "import time",
+        "start, cpu = time.monotonic(), time.process_time()",
+        "while time.process_time() - cpu < 16: sum(range(50000))",
+        "time.sleep(max(0, 21 - (time.monotonic() - start)))",
+        "print('finished')"
+      ].join("\n"))
+      expect(result.report).toBe("finished\n")
+    } finally {
+      await leases.dispose()
+    }
+  }, 180000)
+  it("returns safe facts from real exceptions and accepts a corrected script", async () => {
+    const leases = new TurnSnapshots()
+    const run = (source: string) =>
+      runFileProgram(runtime, { ...request, source, outputs: [] }, signal, leases)
+    try {
+      await expect(run("import datetime\nreport(datetime.date.today())"))
+        .rejects.toThrow(/第 2 行 TypeError.*date.*JSON/)
+      await expect(run("print('x', wrong=True)")).rejects.toThrow(/TypeError.*参数 wrong/)
+      await expect(run("import missing_example")).rejects.toThrow(/ModuleNotFoundError.*missing_example/)
+      await expect(run("print([1].missing_member)")).rejects.toThrow(/AttributeError.*list.*missing_member/)
+      const message = await run("raise ValueError('PRIVATE path=/mnt/report id=123')").catch(programErrorCode)
+      expect(message).toContain("第 1 行 ValueError")
+      expect(message).not.toMatch(/PRIVATE|mnt|123/)
+      expect((await run("print('recovered')")).report).toBe("recovered\n")
+    } finally {
+      await leases.dispose()
+    }
+  }, 180000)
   it.runIf(process.platform === "linux")(
     "uses packaged seccomp and a capped tmpfs, retaining Python repair diagnostics",
     async () => {

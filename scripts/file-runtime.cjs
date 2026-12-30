@@ -138,6 +138,7 @@ function prepare(dir, source, python, extra, options = {}) {
     }
     fs.cpSync(extra, path.join(stage, "extra"), { recursive: true })
     assert.deepEqual(inventory(path.join(stage, "extra")), cFiles)
+    if (process.platform === "win32") manifest.sandboxSource = sandbox.sourceHash()
     if (options.signer) manifest.signer = options.signer
     if (options.development) manifest.development = true
     if (options.macIdentity) {
@@ -159,8 +160,7 @@ function prepare(dir, source, python, extra, options = {}) {
 function mergedFiles(manifest) {
   if (manifest.target === "linux-x64")
     require("./file-sandbox-linux.cjs").verify(manifest.files)
-  if (manifest.target === "win32-x64")
-    assert.match(manifest.files[sandbox.launcher] ?? "", /^[0-9a-f]{64}$/, "Rebuild Windows runtime with the file sandbox")
+  if (manifest.target === "win32-x64") sandbox.verify(manifest)
   return {
     ...manifest.files,
     ...Object.fromEntries(
@@ -231,6 +231,7 @@ function verifyRuntime(dir, destination, target, required, allowCopy = true) {
   assert.deepEqual(manifest.modules, modules(lock.b))
   assert.deepEqual(manifest.c.modules, modules(lock.c))
   assert(Object.hasOwn(manifest.files, manifest.python))
+  const files = mergedFiles(manifest)
   // Copy approved, pre-signed binaries after extraResources transformations.
   // Re-signing the interpreter here would invalidate the digest embedded in ASAR.
   if (allowCopy && !fs.existsSync(destination))
@@ -239,7 +240,7 @@ function verifyRuntime(dir, destination, target, required, allowCopy = true) {
   assert.deepEqual(
     inventory(destination),
     {
-      ...mergedFiles(manifest),
+      ...files,
       "manifest.json": fileRuntimeSha256,
       "manifest.sig": sha(signature)
     },

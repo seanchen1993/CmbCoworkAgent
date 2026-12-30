@@ -20,6 +20,8 @@ import { basename, join, isAbsolute, relative } from "node:path"
 import launcher from "./isolated.py?raw"
 import {
   ProgramFailure,
+  sandboxFailure,
+  sandboxMs,
   requireValid,
   runPreparedProgram,
   type Launcher,
@@ -111,7 +113,7 @@ async function supervise(args: string[], readSid = "", signal?: AbortSignal, che
         timeout = true
         child.kill()
       },
-      signal ? 35000 : 10000
+      signal ? sandboxMs(check) + 15_000 : 10_000
     )
     signal?.addEventListener("abort", stop, { once: true })
     let failed: RuntimeFailure | undefined
@@ -129,15 +131,11 @@ async function supervise(args: string[], readSid = "", signal?: AbortSignal, che
       else if (failed) reject(failed)
       else if (!signal && code !== 0) reject(supervisorFailure(diagnostic, code))
       else if (code !== null && code >>> 0 === 0xc0000044)
-        reject(new ProgramFailure("limit_exceeded"))
+        reject(sandboxFailure(code >>> 0, check))
       else if (code === 70 || code === null || code >>> 0 >= 0xc0000000)
         reject(supervisorFailure(diagnostic, code))
       else if (code === 0) resolve()
-      else if (check) reject(new ProgramFailure("verification_failed"))
-      else if (code === 71) reject(new ProgramFailure("missing_module"))
-      else if (code === 72) reject(new ProgramFailure("limit_exceeded"))
-      else if (code === 73) reject(new ProgramFailure("permission_denied"))
-      else reject(new ProgramFailure("program_error"))
+      else reject(sandboxFailure(code, check))
     })
   })
 }

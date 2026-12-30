@@ -1,4 +1,4 @@
-import { FILE_PROGRAM_INPUT_BYTES } from "../../shared/file-program-limits"
+import { FILE_PROGRAM_INPUT_BYTES, FILE_PROGRAM_INPUT_MIB } from "../../shared/file-program-limits"
 import { withRuntimeSnapshot, type TurnSnapshots } from "./trust"
 import { linuxStartupFailure, runtimeFailure, RuntimeFailure } from "./failure"
 import { runWindowsProgram } from "./windows"
@@ -51,27 +51,98 @@ export { canRunFileProgram }
 const mib = 1024 ** 2
 
 export class ProgramFailure extends Error {}
-// Only host-defined hints may enter a persisted tool receipt. Treat even the
-// error type and line reported by the sandbox as untrusted.
+
+// Check jobs only inspect outputs. Keep their tighter budget; windows.cs enforces
+// the same deadlines inside the job supervisor, independently of Electron.
+export const sandboxMs = (check: boolean) => check ? 20_000 : 90_000
+
+// Only fixed facts from the launcher protocol can reach the model.
+export function sandboxFailure(code: number | null, check: boolean, signal?: NodeJS.Signals | null) {
+  const stage = check ? "产物复核" : "脚本执行"
+  const cpu = check ? 15 : 60
+  const limit = (reason: string) => new ProgramFailure("limit_exceeded · " + stage + reason)
+  if (code === 75) return limit("超过 " + sandboxMs(check) / 1000 + " 秒，请缩小单次处理范围")
+  if (code === 76) return limit("累计写入超过 96 MiB，请减少中间文件或输出")
+  if (code === 72) return limit("内存不足，请分块读取或处理")
+  if (code === 74) return limit("的报告超过 65536 字节，请精简 report() 返回值")
+  if (code === 77 || signal === "SIGXFSZ") return limit("写入单个文件超过 8 MiB，请缩小输出")
+  if (code === 78) return limit("临时空间不足，请减少临时文件")
+  if (signal === "SIGXCPU") return limit("超过 CPU 时间上限 " + cpu + " 秒，请减少计算量")
+  if (code === 0xc0000044 || signal === "SIGKILL")
+    return limit("被系统终止，CPU 上限 " + cpu + " 秒，内存上限 1 GiB，请分批处理")
+  if (check) return new ProgramFailure("verification_failed")
+  if (code === 71) return new ProgramFailure("missing_module")
+  if (code === 73) return new ProgramFailure("permission_denied")
+  return new ProgramFailure("program_error")
+}
+
+// bubblewrap returns 128 + WTERMSIG for its child, unlike a direct spawn.
+export function bubblewrapFailure(code: number | null, check: boolean, killed: NodeJS.Signals | null) {
+  const childSignal = code === 137 ? "SIGKILL" : code === 152 ? "SIGXCPU" : code === 153 ? "SIGXFSZ" : null
+  return sandboxFailure(code, check, killed ?? childSignal)
+}
+
+// Treat the entire diagnostic as untrusted, even when the launcher wrote it.
 const hints: Record<string, string> = {
   NameError: "变量未定义，请检查拼写、导入及本步初始化",
   UnboundLocalError: "局部变量在赋值前被使用",
   SyntaxError: "检查语法、引号和括号",
   IndentationError: "检查代码块缩进",
   TabError: "请统一缩进",
-  TypeError: "检查参数类型、数量和调用方式，可用 inspect.signature 核实参数，Path 需要时转 str",
+  TypeError: "请核对参数类型和接口签名",
   ValueError: "检查输入值和文件格式",
-  KeyError: "键不存在，请核对字典键或 inputs 的 r1、r2 等别名",
+  KeyError: "键不存在，请核对键名或输入别名",
   IndexError: "索引越界，请检查长度与从零开始的下标",
   AttributeError: "对象缺少该属性，请核对对象类型和库接口",
-  ModuleNotFoundError: "检查已列模块和名称，增强模块需 enhanced=true",
+  ModuleNotFoundError: "请核对可用模块和导入名",
   ImportError: "检查内置库名称及导入的成员",
   FileNotFoundError: "文件不存在，请使用 inputs 中的路径",
   PermissionError: "使用 tempfile.TemporaryFile() 存放中间文件，交付或预览只写声明的 output(key) 路径",
   UnicodeDecodeError: "检查文件编码或先用二进制模式读取",
   ZeroDivisionError: "除数为零",
+  OverflowError: "数值超出支持范围",
   PdfReadError: "请检查 PDF 格式和加密状态",
+  BadZipFile: "无法读取 ZIP 容器，请核对文件格式或完整性",
+  JSONDecodeError: "无法解码 JSON，请核对数据格式",
+  ParseError: "解析失败，请核对数据格式",
+  InvalidFileException: "当前库无法读取该文件格式",
+  UnidentifiedImageError: "无法识别图像格式",
   Exception: "请检查此行使用的参数与数据格式"
+}
+
+// Only known runtime types and identifiers already used in the submitted
+// statement can appear in a receipt. Never interpolate raw exception messages.
+const diagnosticTypes = new Set([
+  "str", "int", "float", "bool", "list", "dict", "set", "tuple", "bytes", "bytearray",
+  "NoneType", "module", "function", "generator", "date", "time", "datetime", "timedelta",
+  "Decimal", "Path", "PosixPath", "WindowsPath", "DataFrame", "Series", "Timestamp", "NaTType",
+  "ndarray", "int64", "int32", "float32", "bool_", "Worksheet", "ReadOnlyWorksheet",
+  "Workbook", "Cell", "ReadOnlyCell", "MergedCell", "EmptyCell", "Document", "Paragraph",
+  "Table", "Presentation", "Slide", "PdfReader", "PageObject", "Page", "Image"
+])
+function scriptReason(kind: string, info: Record<string, unknown>, source: string, line: number) {
+  const identifier = (value: unknown): value is string =>
+    typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,47}$/.test(value)
+  if (kind === "TypeError" && identifier(info.jsonType))
+    return (diagnosticTypes.has(info.jsonType) ? info.jsonType : "该对象") +
+      " 无法序列化为 JSON，可转换为基础类型或使用 print()"
+  // Python 3.12 f-strings can nest quotes. Fall back instead of guessing a token.
+  if (/\b(?:fr?|rf)["']/i.test(source)) return hints[kind]
+  // Ignore comments and quoted data, including multiline strings. Preserve line numbers.
+  const code = source.replace(/("""|'''|"|')(?:\\[\s\S]|(?!\1)[^\\])*(?:\1|$)|#[^\r\n]*/g,
+    value => value.replace(/[^\r\n]/g, " ")).split(/\r\n?|\n/)[line - 1]
+  if (kind === "AttributeError" && identifier(info.member) &&
+    new RegExp("\\." + info.member + "\\b").test(code)) {
+    const owner = identifier(info.owner) && diagnosticTypes.has(info.owner) ? info.owner : "对象"
+    return owner + " 没有属性 " + info.member
+  }
+  if (kind === "TypeError" && identifier(info.keyword) &&
+    new RegExp("\\b" + info.keyword + "\\s*=(?!=)").test(code))
+    return "接口不接受关键字参数 " + info.keyword
+  if (kind === "ModuleNotFoundError" && identifier(info.module) &&
+    new RegExp("\\b(?:from|import)\\s+" + info.module + "\\b").test(code))
+    return "找不到模块 " + info.module + "，请核对可用模块"
+  return hints[kind]
 }
 class ScriptFailure extends ProgramFailure {}
 export function programErrorCode(error: unknown): string {
@@ -83,12 +154,12 @@ export function requireValid(ok: unknown, code = "invalid_request"): asserts ok 
 }
 
 function validate(request: Program) {
+  requireValid(Buffer.byteLength(request.source) <= 128 * 1024, "limit_exceeded · 脚本超过 128 KiB")
+  requireValid(request.inputs.length <= 32 && request.outputs.length <= 4,
+    "limit_exceeded · 单次最多 32 份输入、4 份输出")
   requireValid(
-    Buffer.byteLength(request.source) <= 128 * 1024 &&
-      request.inputs.length <= 32 &&
-      request.outputs.length <= 4 &&
-      request.inputs.reduce((n, v) => n + v.bytes.byteLength, 0) <= FILE_PROGRAM_INPUT_BYTES,
-    "limit_exceeded"
+    request.inputs.reduce((n, v) => n + v.bytes.byteLength, 0) <= FILE_PROGRAM_INPUT_BYTES,
+    "limit_exceeded · 输入合计超过 " + FILE_PROGRAM_INPUT_MIB + " MiB"
   )
   for (const names of [request.inputs.map((v) => v.as), request.outputs.map((v) => v.key)]) {
     requireValid(
@@ -170,10 +241,11 @@ async function launch(
     })
     const stop = () => child.kill("SIGKILL")
     let timedOut = false
-    const timer = setTimeout(() => {
+    const expire = () => {
       timedOut = true
       stop()
-    }, 20000)
+    }
+    let timer = setTimeout(expire, 20_000)
     signal.addEventListener("abort", stop, { once: true })
     let ready = false
     let diagnostic = ""
@@ -181,7 +253,11 @@ async function launch(
     // Only the trusted bootstrap writes the NUL delimiter, before redirecting
     // stderr to the same null device as stdout and entering the script.
     child.stderr.on("data", (bytes: Buffer) => {
-      if (bytes.includes(0)) ready = true
+      if (!ready && bytes.includes(0)) {
+        ready = true
+        clearTimeout(timer)
+        timer = setTimeout(expire, sandboxMs(check))
+      }
       else if (!ready && diagnostic.length < 2048)
         diagnostic += bytes.toString("utf8", 0, 2048 - diagnostic.length)
     })
@@ -192,14 +268,10 @@ async function launch(
       clearTimeout(timer)
       signal.removeEventListener("abort", stop)
       if (signal.aborted) reject(new ProgramFailure("cancelled"))
-      else if (timedOut) reject(ready ? new ProgramFailure("limit_exceeded") : new RuntimeFailure("timeout"))
+      else if (timedOut) reject(ready ? sandboxFailure(75, check) : new RuntimeFailure("timeout"))
       else if (failed || !ready) reject(linuxStartupFailure(diagnostic, code, failed))
       else if (code === 0) resolve()
-      else if (check) reject(new ProgramFailure("verification_failed"))
-      else if (killed || code === 72) reject(new ProgramFailure("limit_exceeded"))
-      else if (code === 71) reject(new ProgramFailure("missing_module"))
-      else if (code === 73) reject(new ProgramFailure("permission_denied"))
-      else reject(new ProgramFailure("program_error"))
+      else reject(bubblewrapFailure(code, check, killed))
     })
   })
 }
@@ -300,6 +372,8 @@ export async function runFileProgram(
           for (const [i, pdf] of pdfs.entries()) pdf.bytes = exported.artifacts[i].bytes
         } catch (error) {
           if (error instanceof RuntimeFailure) throw error
+          if (error instanceof ProgramFailure && error.message.startsWith("limit_exceeded · "))
+            throw new ProgramFailure(error.message.replace("脚本执行", "PDF 静态化"))
           throw new ProgramFailure(signal.aborted ? "cancelled" : "verification_failed")
         }
       }
@@ -308,7 +382,7 @@ export async function runFileProgram(
       // A script error does not invalidate the runtime. The next launch
       // checks the sealed inventory and authenticates changed files.
       if (error instanceof ProgramFailure) {
-        if (error instanceof ScriptFailure ||
+        if (error instanceof ScriptFailure || error.message.startsWith("limit_exceeded · ") ||
             ["program_error", "missing_module", "permission_denied", "verification_failed"].includes(error.message))
           return error
         throw error
@@ -367,7 +441,9 @@ export async function runPreparedProgram(
     const path = join(dir, name)
     const stat = await fsp.lstat(path)
     requireValid(stat.isFile() && stat.nlink === 1 && stat.size > 0, "verification_failed")
-    requireValid(stat.size <= max, "limit_exceeded")
+    requireValid(stat.size <= max, name === "report"
+      ? "limit_exceeded · 报告超过 " + max + " 字节，请精简 report() 返回值"
+      : "limit_exceeded · 单个输出超过 8 MiB，请缩小输出")
     return readFile(path)
   }
   try {
@@ -381,16 +457,13 @@ export async function runPreparedProgram(
     const info = await collect("report", 1024)
       .then((b) => JSON.parse(b.toString("utf8")))
       .catch(() => null)
-    if (
-      !Number.isInteger(info?.line) ||
-      info.line < 1 ||
-      info.line > request.source.split(/\r\n?|\n/).length
-    )
+    if (!Number.isInteger(info?.line) || info.line < 1 || info.line > request.source.split(/\r\n?|\n/).length)
       throw error
     const kind =
       typeof info.kind === "string" && Object.hasOwn(hints, info.kind) ? info.kind : "Exception"
     throw new ScriptFailure(
-      error.message + " · 第 " + info.line + " 行 " + kind + "，" + hints[kind]
+      error.message + " · 第 " + info.line + " 行 " + kind + "，" +
+        scriptReason(kind, info, request.source, info.line)
     )
   }
   const data = await collect("report", 65536)

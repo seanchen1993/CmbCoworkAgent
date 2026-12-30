@@ -1,4 +1,5 @@
 import ctypes as c
+import errno
 import json
 import io
 from contextlib import redirect_stdout
@@ -10,11 +11,10 @@ import types
 # Install before vendor imports and user code. Default EPERM blocks socket,
 # clone, exec, ptrace, mount, io_uring and changes to hard limits.
 def restrict():
-    import errno
     import resource
     if sys.platform != "darwin":
         resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
-    for limit, value in [(resource.RLIMIT_CPU, 15),
+    for limit, value in [(resource.RLIMIT_CPU, 15 if sys.argv[1] == "check" else 60),
                          (resource.RLIMIT_FSIZE, 8*1024**2), (resource.RLIMIT_NOFILE, 96),
                          (resource.RLIMIT_CORE, 0)]:
         resource.setrlimit(limit, (value, value))
@@ -206,13 +206,40 @@ class Console(io.StringIO):
         return text[:low] + "\n[输出已截断，请分段或汇总]"
 
 
+class ReportTooLarge(OverflowError):
+    pass
+
+
 def report(value):
     global reported
     data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
     if len(data) > 65536:
-        raise OverflowError()
+        raise ReportTooLarge()
     (job_dir / "report").write_bytes(data)
     reported = True
+
+
+def diagnostic(error, line):
+    # Extract facts only. Never copy exception text, paths, data values or locals.
+    import re
+    info = {"kind": type(error).__name__[:64], "line": line}
+    if type(error) is AttributeError:
+        info["owner"] = type(error.obj).__name__[:48]
+        info["member"] = error.name
+    elif type(error) is ModuleNotFoundError:
+        info["module"] = error.name
+    elif type(error) is TypeError and error.args and type(error.args[0]) is str:
+        msg = error.args[0][:256]
+        match = re.fullmatch(r"Object of type (\w+) is not JSON serializable", msg)
+        if match:
+            info["jsonType"] = match[1]
+        match = re.search(r"got an unexpected keyword argument '(\w+)'$", msg)
+        if not match:
+            match = re.match(r"'(\w+)' is an invalid keyword argument for ", msg)
+        if match:
+            info["keyword"] = match[1]
+    return {k: v for k, v in info.items() if k == "line" or
+            (type(v) is str and re.fullmatch(r"[a-zA-Z_]\w{0,63}", v, re.ASCII))}
 
 
 if __name__ == "__main__":
@@ -254,9 +281,16 @@ if __name__ == "__main__":
                 exec(compile(config["source"], "<program>", "exec"), scope)
             if not reported and console.tell():
                 report(console.result())
-        except (MemoryError, OverflowError):
+        except MemoryError:
             sys.exit(72)
+        except ReportTooLarge:
+            sys.exit(74)
         except Exception as error:
+            if isinstance(error, OSError):
+                if error.errno == errno.EFBIG:
+                    sys.exit(77)
+                if error.errno == errno.ENOSPC:
+                    sys.exit(78)
             # Never serialize exception values, filenames, locals or traceback text.
             line = error.lineno if isinstance(error, SyntaxError) else 0
             frame = error.__traceback__
@@ -264,6 +298,6 @@ if __name__ == "__main__":
                 if frame.tb_frame.f_code.co_filename == "<program>":
                     line = frame.tb_lineno
                 frame = frame.tb_next
-            report({"kind": type(error).__name__, "line": line})
+            report(diagnostic(error, line))
             sys.exit(71 if isinstance(error, ImportError) else
                      73 if isinstance(error, PermissionError) else 1)
