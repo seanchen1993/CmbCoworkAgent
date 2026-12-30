@@ -66,7 +66,7 @@ interface CapabilitySource {
 
 interface CapabilityCache {
   fingerprint: string
-  client?: MultiServerMCPClient
+  clients: Map<string, MultiServerMCPClient>
   providers: Map<string, DeferredEntry>
   aliases: Map<string, string>
   seeds: McpCapabilitySeed[]
@@ -291,10 +291,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   private readonly providers = new Map<string, DeferredEntry>()
   private readonly retiring = new Set<Promise<void>>()
   private shutdown?: Promise<void>
-  private discovery = new AbortController()
   private revision = 0
   private closed = false
-  private initPromise: Promise<void> | null = null
+  private initializing?: { controller: AbortController; work: Promise<void> }
   private readonly schemaCache = new SchemaCache()
 
   async listTools(): Promise<McpCapabilityTool[]> {
@@ -396,7 +395,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     signal?: AbortSignal,
     options?: McpInvocationOptions
   ): Promise<McpInvocationResult> {
-    const client = cache.browserClients.get(tool.providerKey) ?? cache.client
+    const client = cache.browserClients.get(tool.providerKey) ?? cache.clients.get(tool.providerKey)
     if (!client) {
       throw new Error("MCP runtime is not initialized")
     }
@@ -451,11 +450,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       console.log(`[MCP] invalidate requested: ${reason}`)
     }
 
-    const pending = this.initPromise
-    this.discovery.abort(new Error("MCP configuration changed during initialization"))
-    this.discovery = new AbortController()
+    const pending = this.initializing
+    pending?.controller.abort(new Error("MCP configuration changed during initialization"))
     this.revision++
-    this.initPromise = null
     const previous = this.cache
     this.cache = null
     this.schemaCache.clear()
@@ -467,12 +464,17 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         // Fail closed when the new authorization/configuration cannot be read.
       }
     }
+    if (previous) this.trackRetirement(this.releaseLegacy(previous))
     await Promise.all([
-      this.releaseLegacy(previous),
       this.retireChanged(sources),
       // Shutdown owns the pending adapter until its handshake and cleanup have finished.
-      this.closed ? pending?.catch(() => undefined) : undefined
+      this.closed ? pending?.work.catch(() => undefined) : undefined
     ])
+  }
+
+  private trackRetirement(work: Promise<void>): void {
+    const pending = work.finally(() => this.retiring.delete(pending))
+    this.retiring.add(pending)
   }
 
   private async retireChanged(sources: CapabilitySource[]): Promise<void> {
@@ -482,20 +484,16 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     for (const [key, entry] of this.providers) {
       if (expected.get(key) === entry.fingerprint) continue
       this.providers.delete(key)
-      const pending: Promise<void> = entry.connection.close().finally(() => {
-        this.retiring.delete(pending)
-      })
-      this.retiring.add(pending)
+      this.trackRetirement(entry.connection.close())
     }
     // A previous invalidation may already have removed the owner while
     // its SDK transport is still waiting for EOF or sending SIGTERM.
     await Promise.all(this.retiring)
   }
 
-  private async releaseLegacy(cache: CapabilityCache | null): Promise<void> {
-    if (!cache) return
+  private async releaseLegacy(cache: CapabilityCache): Promise<void> {
     const results = await Promise.allSettled([
-      cache.client?.close(),
+      ...Array.from(cache.clients.values(), (client) => client.close()),
       ...Array.from(cache.browserClients.values(), (browser) => browser.close())
     ])
     for (const result of results) {
@@ -513,17 +511,22 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       const sources = this.readSources()
       const fingerprint = buildFingerprint(sources)
       if (this.cache?.fingerprint === fingerprint) return
-      if (this.initPromise) {
-        await this.initPromise
+      const pending = this.initializing
+      if (pending) {
+        // New callers join cleanup, without inheriting a superseded catalog's error.
+        if (pending.controller.signal.aborted) await pending.work.catch(() => undefined)
+        else await pending.work
         continue
       }
-      const pending = this.rebuild(sources, fingerprint, this.discovery.signal)
-      this.initPromise = pending
+      const controller = new AbortController()
+      const work = this.rebuild(sources, fingerprint, controller.signal)
+      this.initializing = { controller, work }
       try {
-        await pending
+        await work
+        controller.signal.throwIfAborted()
         return
       } finally {
-        if (this.initPromise === pending) this.initPromise = null
+        this.initializing = undefined
       }
     }
     throw new Error("MCP runtime is closed")
@@ -608,6 +611,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     const legacy = sources.filter((source) => !source.policy && !source.bundledPlaywright)
     const cache: CapabilityCache = {
       fingerprint,
+      clients: new Map(),
       providers: new Map(),
       browserClients: new Map(),
       aliases: new Map(),
@@ -627,7 +631,10 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
         )
         cache.seeds.push(...this.collectSeeds(source, playwrightCatalog.tools))
       }
-      if (legacy.length) {
+      // A multi-server adapter continues to the next endpoint after a late handshake.
+      // Keep the original serial order, with an invalidation check between providers.
+      for (const source of legacy) {
+        signal.throwIfAborted()
         const client = new MultiServerMCPClient({
           throwOnLoadError: false,
           onConnectionError: ({ serverName, error }) => {
@@ -635,11 +642,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
             console.error(`[MCP] failed to connect "${serverName}":`, error)
           },
           useStandardContentBlocks: true,
-          mcpServers: Object.fromEntries(
-            legacy.map((source) => [source.providerKey, source.serverConfig as Connection])
-          )
+          mcpServers: { [source.providerKey]: source.serverConfig as Connection }
         })
-        cache.client = client
+        cache.clients.set(source.providerKey, client)
         // The adapter issues its own tools/list before initialization resolves.
         // Close registered transports immediately, then sweep late handshakes in catch.
         let cancelling: Promise<void> | undefined
@@ -653,13 +658,9 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
           signal.removeEventListener("abort", cancel)
           await cancelling
         }
-        for (const source of legacy) {
-          signal.throwIfAborted()
-          // The adapter is still private to this build. On invalidation, unwind to
-          // releaseLegacy so close() aborts the outstanding HTTP request itself.
-          const tools = await waitForAbort(listServerTools(client, source.providerKey), signal)
-          cache.seeds.push(...this.collectSeeds(source, tools))
-        }
+        signal.throwIfAborted()
+        const tools = await waitForAbort(listServerTools(client, source.providerKey), signal)
+        cache.seeds.push(...this.collectSeeds(source, tools))
       }
 
       signal.throwIfAborted()
@@ -730,7 +731,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       this.updateCatalog(cache)
       const previous = this.cache
       this.cache = cache
-      await this.releaseLegacy(previous)
+      if (previous) await this.releaseLegacy(previous)
     } catch (error) {
       await this.releaseLegacy(cache)
       throw error

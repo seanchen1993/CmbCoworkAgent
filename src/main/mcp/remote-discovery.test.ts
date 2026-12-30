@@ -17,6 +17,8 @@ vi.mock("../storage", () => ({
 vi.mock("./tool-example-store", () => ({ recordSuccessfulToolExample: vi.fn() }))
 
 it.each([
+  ["shutdown", 0],
+  ["reopen", 0],
   ["disable", 1],
   ["shutdown", 1],
   ["disable", 2],
@@ -25,6 +27,7 @@ it.each([
   "cancels HTTP discovery on %s during list %i and reconnects",
   async (mode, stallAt) => {
     let lists = 0
+    const handshakes: string[] = []
     let release: (() => void) | undefined
     let disconnected = false
     const server = createServer(async (req, res) => {
@@ -38,11 +41,18 @@ it.each([
         res.end(JSON.stringify({ jsonrpc: "2.0", id, result }))
       }
       if (method === "initialize") {
-        reply({
-          protocolVersion: params.protocolVersion,
-          capabilities: { tools: {} },
-          serverInfo: { name: "fixture", version: "1" }
-        })
+        handshakes.push(req.url!)
+        const ready = () =>
+          reply({
+            protocolVersion: params.protocolVersion,
+            capabilities: { tools: {} },
+            serverInfo: { name: "fixture", version: "1" }
+          })
+        if (stallAt === 0 && !release)
+          release = () => {
+            if (!res.writableEnded && !res.destroyed) ready()
+          }
+        else ready()
       } else if (method === "tools/list") {
         const manifest = (name: string) => ({ tools: [{ name, inputSchema: { type: "object" } }] })
         if (++lists !== stallAt) return reply(manifest("fresh"))
@@ -71,6 +81,7 @@ it.each([
       updatedAt: ""
     }
     connectors.push(remote)
+    if (!stallAt) connectors.push({ ...remote, id: "second", url: remote.url + "/second" })
     const service = getGlobalMcpCapabilityService()
     const pending = service.listTools().then(
       () => "published",
@@ -79,17 +90,37 @@ it.each([
     let stopped: Promise<void> | undefined
     try {
       await vi.waitFor(() => expect(release).toBeDefined(), { timeout: 5000 })
-      remote.enabled = false
-      stopped = mode === "disable" ? service.invalidate() : closeGlobalMcpCapabilityService()
-      await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 3000 })
-      await stopped
+      for (const source of connectors) source.enabled = false
+      if (stallAt === 0) {
+        // The adapter has not registered the transport yet. A second invalidation
+        // or a fresh catalog must still wait for the old handshake to drain.
+        await service.invalidate()
+        remote.enabled = true
+        let done = false
+        stopped = (
+          mode === "shutdown" ? closeGlobalMcpCapabilityService() : service.listTools()
+        ).then(() => {
+          done = true
+        })
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        const premature = done || handshakes.length > 1
+        release?.()
+        await stopped
+        await pending
+        expect(handshakes).not.toContain("/mcp/second")
+        expect(premature).toBe(false)
+      } else {
+        stopped = mode === "disable" ? service.invalidate() : closeGlobalMcpCapabilityService()
+        await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 3000 })
+        await stopped
+      }
       expect(await pending).toBe("cancelled")
       remote.enabled = true
       const next = getGlobalMcpCapabilityService()
       const [tool] = await next.listTools()
       expect(tool.toolName).toBe("fresh")
-      release?.()
       expect((await next.invoke(tool.capabilityId, {})).text).toContain("fresh")
+      expect(handshakes).toEqual(["/mcp", "/mcp"])
       expect((await next.listTools()).map((item) => item.toolName)).toEqual(["fresh"])
     } finally {
       release?.()
