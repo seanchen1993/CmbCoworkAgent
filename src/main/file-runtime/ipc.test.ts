@@ -523,6 +523,38 @@ it("stops when enabled hooks change without a new catalog revision", async () =>
   expect(f.send).not.toHaveBeenCalled()
 })
 
+it("rejects a same-size replacement while an authorized picker waits for a file slot", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const { mkdtemp, writeFile, rename, rm } = await import("node:fs/promises")
+  const root = await mkdtemp(join((await import("node:os")).tmpdir(), "cmb-queued-"))
+  const h = setup()
+  const acquire = vi.spyOn(await import("./lifecycle"), "acquireFileTask")
+  let held = 0
+  let pending: ReturnType<typeof h.invoke> | undefined
+  try {
+    const file = join(root, "selected.txt")
+    const replacement = join(root, "replacement.txt")
+    await writeFile(file, "old")
+    await writeFile(replacement, "new")
+    f.yolo = true
+    f.pick.mockResolvedValue({ canceled: false, filePaths: [file] })
+    while (held < 2 && enterFileTask()) held++
+    expect(held).toBe(2)
+    pending = h.invoke()
+    await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce())
+    await rename(replacement, file)
+    held--
+    leaveFileTask()
+    expect(await pending).toContain("文件仍可访问且未被修改")
+    expect(f.discover).not.toHaveBeenCalled()
+    expect(f.send).not.toHaveBeenCalled()
+  } finally {
+    acquire.mockRestore()
+    for (let i = 0; i < held; i++) leaveFileTask()
+    try { await pending } finally { await rm(root, { recursive: true, force: true }) }
+  }
+})
+
 it("rejects oversized selections before probing Python or calling a model", async () => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { mkdtemp, writeFile, truncate, rm } = await import("node:fs/promises")

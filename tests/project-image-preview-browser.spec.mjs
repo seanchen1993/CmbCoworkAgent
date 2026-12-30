@@ -128,19 +128,21 @@ try {
     const showPanel = () => {}
     const draftFiles = [
       { filename: "报告.docx", content: "private", attachmentId: "first", sourceSeal: "proof", embeddedImages: [{ id: "first" }] },
-      { filename: "报告.docx", botInputId: "second", attachmentId: "second", deferredDocument: true,
-        content: "", truncated: false, fairText: true,
-        selection: { entry: "bot-new", text: "auto", figures: [] } },
+      { filename: "报告.docx", sourceSeal: "second-proof", attachmentId: "second", deferredDocument: true,
+        content: "", truncated: false, fairText: true },
       { filename: "photo.png", content: "", image: { id: "photo" } },
       { filename: "notes.txt", content: "private", attachmentId: "notes", sourceSeal: "proof" },
       { filename: "legacy.DOC", fileInfoOnly: true, size: 238, content: "hidden" },
-      { filename: "scan.pdf", botInputId: "scan", attachmentId: "scan", content: "", embeddedImageCount: 1 },
+      { filename: "scan.pdf", sourceSeal: "scan-proof", attachmentId: "scan", content: "", embeddedImageCount: 1 },
       { filename: "short.txt", content: "", attachmentId: "a", draftTextToken: "t", truncated: true }
     ]
+    const botScan = { filename: "bot-scan.pdf", botInputId: "retained-scan", attachmentId: "scan-label",
+      content: "", truncated: false, embeddedImageCount: 1 }
     const scoped = ["left", "right"].map(id => ({
       filename: "same.txt", attachmentId: id, draftTextToken: "proof-" + id,
       content: "excerpt-" + id, size: 2048
     }))
+    if (location.search === "?draft") rememberDraftDocument(botScan, { token: "scan-ticket", attachmentId: "scan-job", attempt: 1 })
     if (location.search === "?draft") for (const file of [draftFiles[1], ...scoped]) {
       rememberDraftDocument(file, { token: file.attachmentId, attachmentId: file.attachmentId, attempt: 1 })
     }
@@ -159,14 +161,14 @@ try {
       const [live, setLive] = useState(scoped)
       const second = draftFiles[1]
       window.removeScoped = () => setLive([scoped[0]])
-      useDraftDocumentLifetime("fixture", [second, ...live])
+      useDraftDocumentLifetime("fixture", [second, botScan, ...live])
       const [projection, setProjection] = useState()
       window.project = setProjection
       const open = useDocumentPanel("bots", false, "work", showPanel)
       return <main className="relative flex h-screen">
         <div className="flex-1 min-w-0 overflow-auto">
         <textarea aria-label="输入草稿" />
-        {[draftFiles[0], second, ...draftFiles.slice(2), ...live].map((file, index) => <section key={index} data-draft={index}>
+        {[draftFiles[0], second, ...draftFiles.slice(2), botScan, ...live].map((file, index) => <section key={index} data-draft={index}>
         <DraftAttachmentCard file={file} scope={file.botInputId
             ? { kind: "bot", botId: "bot", threadId: "private", workId: "private-work" }
             : { kind: "thread", threadId: "fixture", workspacePath: null }}
@@ -259,6 +261,10 @@ try {
       window.api = {
         disabledAttachmentD41: false,
         file: {
+          readBotDraftDocument: async (ticket, inputId) => {
+            window.botSnapshot = [ticket.token, ticket.attachmentId, inputId]
+            return { content: "扫描报告的已授权文字", truncated: false, pdf: Uint8Array.from(pdf).buffer }
+          },
           previewOriginal: async (ticket, scope, file) => {
             window.originalReads.push({ token: ticket?.token, scope, id: file.attachmentId })
             if (ticket?.token === "left") return new Promise(resolve => {
@@ -381,6 +387,14 @@ try {
   await close()
   assert.deepEqual(await page.evaluate(() => window.originalReads.filter(row => !row.token).map(row => row.id)),
     ["first", "notes", "scan"])
+  await page.getByRole("button", { name: "预览文档 bot-scan.pdf", exact: true }).click()
+  const botScan = page.getByRole("region", { name: "bot-scan.pdf", exact: true })
+  await botScan.locator('object[type="application/pdf"][data^="blob:"]').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.botSnapshot), ["scan-ticket", "scan-job", "retained-scan"])
+  assert.equal(await page.evaluate(() => window.originalReads.some(row => row.scope.kind === "bot")), false)
+  await botScan.getByRole("button", { name: "查看提取内容" }).click()
+  await botScan.getByText("扫描报告的已授权文字").waitFor()
+  await close()
   await page.getByRole("button", { name: "预览文档 short.txt" }).click()
   const short = page.getByRole("region", { name: "short.txt" })
   await short.getByText("找不到原文件或文件已更改，请重新添加文件。").waitFor()

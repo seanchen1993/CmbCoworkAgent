@@ -28,7 +28,7 @@ import { fileProgramEndpoint } from "../../shared/model-catalog"
 import { documentToolsFor } from "../models/document-tools"
 import { runFileProgram } from "./runner"
 import { createRuntimeDiscovery, moduleGuide } from "./environment"
-import { readSelection } from "./files"
+import { prepareSelection, readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
 import { FileModelError } from "../models/model-fetch-error"
 import { privateCompletion } from "./transport"
@@ -324,17 +324,18 @@ export async function executeTask(
           })
         : undefined
     if (picked?.canceled) return "已取消。"
-    if (picked) check()
+    stage = "读取所选文件，请确认文件仍可访问且未被修改"
+    const selected = picked ? await prepareSelection(picked.filePaths, check) : undefined
+    check()
     turn?.direct.progress("等待文件环境")
     acquired = await acquireFileTask(signal)
     if (!acquired) return "文件环境正在更新，请稍后重试。"
     check()
-    stage = "读取所选文件，请确认文件仍可访问且未被修改"
     turn?.direct.progress("读取授权输入")
     const inputs = turn
       ? await turn.inputs(signal)
-      : select
-        ? await readSelection(picked!.filePaths, check)
+      : selected
+        ? await readSelection(selected, check)
         : []
     check()
     stage = "初始化内置文件运行环境，请检查 B/C 环境和可用资源"

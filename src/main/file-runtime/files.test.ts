@@ -1,5 +1,4 @@
 import "./windows-fixture"
-import { renameSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { it, expect } from "vitest"
 import {
@@ -10,17 +9,18 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  rename,
   rm,
   writeFile
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { inputFormat, materialFormat, readSelection } from "./files"
+import { inputFormat, materialFormat, prepareSelection, readSelection } from "./files"
 import { deliverOnce, recoverDeliveries } from "./delivery"
 
 it("does not silently treat empty or failed selections as zero input", async () => {
   for (const paths of [[], ["missing.txt"]])
-    await expect(readSelection(paths, () => {})).rejects.toThrow()
+    await expect(prepareSelection(paths, () => {})).rejects.toThrow()
 })
 it("rechecks authorization, never overwrites and cleans its own stage", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cmb-deliver-"))
@@ -32,7 +32,8 @@ it("rechecks authorization, never overwrites and cleans its own stage", async ()
     const input = join(dir, "source.txt"),
       out = join(dir, "out.txt")
     await writeFile(input, "test")
-    const [item] = await readSelection([input], () => {})
+    const selected = await prepareSelection([input], () => {})
+    const [item] = await readSelection(selected, () => {})
     let allowed = true
     await expect(
       publish(out, item, () => {
@@ -105,12 +106,9 @@ it("refuses a same-length replacement after the batch was preflighted", async ()
     const replacement = join(dir, "other.csv")
     await writeFile(file, "one")
     await writeFile(replacement, "two")
-    let checks = 0
-    await expect(
-      readSelection([file], () => {
-        if (++checks === 2) renameSync(replacement, file)
-      })
-    ).rejects.toThrow("file_changed")
+    const selected = await prepareSelection([file], () => {})
+    await rename(replacement, file)
+    await expect(readSelection(selected, () => {})).rejects.toThrow("file_changed")
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

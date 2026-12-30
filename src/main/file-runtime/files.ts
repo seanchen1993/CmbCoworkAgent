@@ -43,21 +43,27 @@ function matchesSelection(selected: BigIntStats, actual: BigIntStats) {
   )
 }
 
-export async function readSelection(paths: string[], check: () => void): Promise<Material[]> {
+type SelectedFile = { path: string; original: BigIntStats }
+
+// Bind each picker result before queueing. No file bytes or open handles are held while waiting.
+export async function prepareSelection(paths: string[], check: () => void): Promise<SelectedFile[]> {
   if (!paths.length || paths.length > 32) throw Error("selection")
-  const items: Material[] = []
   let total = 0
-  const selected: BigIntStats[] = []
+  const selected: SelectedFile[] = []
   for (const path of paths) {
     check()
     const stat = await lstat(path, { bigint: true })
     if (!stat.isFile()) throw Error("file")
     checkFileInputBytes((total += Number(stat.size)))
-    selected.push(stat)
+    selected.push({ path, original: stat })
   }
-  for (const [index, path] of paths.entries()) {
+  return selected
+}
+
+export async function readSelection(selected: SelectedFile[], check: () => void): Promise<Material[]> {
+  const items: Material[] = []
+  for (const { path, original } of selected) {
     check()
-    const original = selected[index]
     // Windows may lack O_NOFOLLOW. Recheck the pathname and bind the handle
     // to the preflight identity before allocating or reading any bytes.
     if (!matchesSelection(original, await lstat(path, { bigint: true })))
