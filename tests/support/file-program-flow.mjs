@@ -7,7 +7,7 @@
 // CMB_E2E_SCAN supplies a PDF with no text for image/error-recovery checks.
 // TLS is scoped to this fixture. Local model responses only. The optional source is read-only.
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { tmpdir } from "node:os"
 import { withFormatSession, reply, pickFile, loopbackTls } from "./format-session.mjs"
@@ -39,6 +39,13 @@ try {
   const twice = process.argv.includes("--twice")
   const repair = process.argv.includes("--repair")
   if (repair) assert.ok(xlsx && !twice && !failFirst && !failReport)
+  // Rotate only the isolated profile's SSO credential, never the model endpoint.
+  let profile
+  async function rotateToken(step) {
+    const file = join(profile, "userinfo-models.json")
+    await writeFile(file + ".fixture", JSON.stringify({ ystId: "123456", ystIdToken: "fixture-" + step }))
+    await rename(file + ".fixture", file)
+  }
   let runs = 0
   let program
   let report
@@ -122,6 +129,7 @@ try {
           throw Error("Unexpected scan retry")
       }
     }
+    if (twice) await rotateToken("request-" + sent)
     if (sent++ === 0) {
       console.log(
         "first turn",
@@ -245,7 +253,9 @@ book.save(f.output('total'))` : "f.output('total').write_text(json.dumps({'sum':
   const route = process.argv.includes("--feature") ? "feature" : process.argv.includes("--project") ? "project" : "ordinary"
   await withFormatSession(
     { route, respond, tls, defaultTools: !scan && !word, onError: (e) => errors.push(e) },
-    async ({ app, page, chat, editor }) => {
+    async ({ app, page, chat, editor, home }) => {
+      profile = home
+      if (twice) await rotateToken("initial")
       await page.evaluate(async (value) => {
         await window.api.sandbox.setMode("none")
         await window.api.sandbox.setYoloMode(value)
@@ -335,6 +345,7 @@ book.save(f.output('total'))` : "f.output('total').write_text(json.dumps({'sum':
             document.body.appendChild(frame)
           })
         })
+        if (twice) await rotateToken("download")
         await download.click()
         await page.getByRole("button", { name: "下载 total." + format + " 已保存" }).last().waitFor()
         if (xlsx) {
@@ -362,7 +373,7 @@ book.save(f.output('total'))` : "f.output('total').write_text(json.dumps({'sum':
       await row.locator("summary").click()
       assert.match(await row.innerText(), /文件处理完成/)
       assert.ok((await row.innerText()).includes(scan ? "pypdf" : "filekit"))
-      console.log("flow passed", { elapsedMs, yolo, approved, active })
+      console.log("flow passed", { route, elapsedMs, yolo, approved, active, tokenRefresh: twice })
     }
   )
 } finally {

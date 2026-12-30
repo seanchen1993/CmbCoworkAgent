@@ -9,9 +9,11 @@ import { it, expect, vi, afterEach } from "vitest"
 import { join } from "node:path"
 import { EventEmitter } from "node:events"
 import type { BrowserWindow, IpcMain } from "electron"
-import { executeTask, registerFileRuntime } from "./ipc"
+import { invalidateSidebarSession } from "../services/sidebar-session"
+import { bindFileWindow, executeTask, registerFileRuntime } from "./ipc"
 import { randomUUID } from "node:crypto"
 const f = vi.hoisted(() => ({
+  user: vi.fn(),
   discover: vi.fn(),
   confirm: vi.fn(),
   pick: vi.fn(),
@@ -48,7 +50,7 @@ vi.mock("../storage", () => ({
   getEnabledHooks: () => f.hooks,
   getWindowsSandboxMode: () => f.mode,
   getYoloMode: () => f.yolo,
-  getUserInfo: () => null,
+  getUserInfo: () => f.user() ?? null,
   getDisabledSkillRuntimePolicy: () => f.policy,
   getSkillsDir: () => "builtin",
   getSkillsSources: () => []
@@ -109,6 +111,56 @@ function setup() {
       handlers.get("file-runtime:action")({ sender }, { id, op, model: "ref", prompt: "test" })
   }
 }
+const identity = { sapId: "12345678", ystId: "123456", originOrgId: "test", ystIdToken: "fixture-first" }
+const refreshed = { ...identity, ystIdToken: "fixture-second" }
+
+it("keeps a project grant across token rotation, but never across a reload or a session change", () => {
+  const webContents = { mainFrame: {}, isDestroyed: () => false }
+  const win = { webContents, isDestroyed: () => false } as unknown as BrowserWindow
+  f.user.mockReturnValue(identity)
+  const check = bindFileWindow(win, () => win)
+  f.user.mockReturnValue(refreshed)
+  expect(check).not.toThrow()
+  invalidateSidebarSession() // logout and login again between calls, even with the same account
+  expect(check).toThrow(/登录会话/)
+  const next = bindFileWindow(win, () => win)
+  webContents.mainFrame = {}
+  expect(next).toThrow(/页面已变化/)
+  expect(bindFileWindow(win, () => null)).toThrow(/窗口已关闭/)
+})
+
+it.each([
+  ["logout", null],
+  ["switch", { ...identity, sapId: "87654321" }],
+  ["organization", { ...identity, originOrgId: "other" }],
+  ["lost credential", { ...identity, ystIdToken: "" }],
+  ["unknown owner", { ystIdToken: "fixture-only" }]
+])("rejects %s before returning a standalone answer", async (_name, user) => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  f.user.mockReturnValue(identity)
+  f.send.mockImplementationOnce(async () => {
+    f.user.mockReturnValue(user)
+    return { choices: [{ finish_reason: "stop", message: { content: "private answer" } }] }
+  })
+  const result = await h.invoke("generate")
+  expect(result).toMatch(/登录会话|登录身份/)
+  expect(result).not.toMatch(/private answer|fixture|窗口/)
+})
+
+it("accepts a token refresh during a standalone model request", async () => {
+  vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
+  const h = setup()
+  f.yolo = true
+  f.user.mockReturnValue(identity)
+  f.send.mockImplementationOnce(async () => {
+    f.user.mockReturnValue(refreshed)
+    return { choices: [{ finish_reason: "stop", message: { content: "done" } }] }
+  })
+  expect(await h.invoke("generate")).toContain("done")
+})
+
 it("requires on-demand mode and a trusted sender", async () => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "0")
   const h = setup()
@@ -675,7 +727,9 @@ it("waits for an explicit desktop download and binds it to the original window",
     navigate(true, true)
     return { report: 42, artifacts: [item] }
   })
+  f.user.mockReturnValue(identity)
   const id = await offer()
+  f.user.mockReturnValue(refreshed)
   navigate(false, false)
   navigate(true, true)
   expect(id).toBeTruthy()
@@ -685,6 +739,10 @@ it("waits for an explicit desktop download and binds it to the original window",
   expect(await h.download(id)).toBe("已取消")
   expect(await h.download(id)).toBe("已保存")
   expect(await h.download(id)).toContain("失效")
+  expect(f.deliver).toHaveBeenCalledOnce()
+  const revoked = await offer()
+  f.user.mockReturnValue(null)
+  expect(await h.download(revoked)).toContain("登录会话")
   expect(f.deliver).toHaveBeenCalledOnce()
   const other = await offer()
   navigate(false, false)

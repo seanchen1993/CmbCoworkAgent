@@ -1,5 +1,6 @@
 import { programSchema as schema, programDescription, previewOutputs, type DirectRun } from "./direct"
 import { runtimeCache, TurnSnapshots } from "./trust"
+import { FileAccessError } from "./failure"
 import { checkFileInputBytes, FileInputLimitError, FILE_PREVIEW_MIB } from "../../shared/file-program-limits"
 import { randomUUID } from "node:crypto"
 import { inputFormat, materialFormat } from "./files"
@@ -237,7 +238,7 @@ export function fileProgramMiddleware(binding: Binding) {
         }
         return receipt
       } catch (error) {
-        if (error instanceof FileInputLimitError) return error.message
+        if (error instanceof FileInputLimitError || error instanceof FileAccessError) return error.message
         return denied
       }
     },

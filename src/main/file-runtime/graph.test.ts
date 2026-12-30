@@ -5,6 +5,7 @@ import { createSessionDocuments } from "../desktop-reader/inline"
 import { ApprovalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ApprovalRequest } from "../types"
 import type { BoundTask } from "./ipc"
+import { FileAccessError } from "./failure"
 const execute = vi.hoisted(() => vi.fn())
 vi.mock("./ipc", () => ({ executeTask: execute, runtimeAvailable: () => true }))
 const signal = new AbortController().signal
@@ -69,6 +70,23 @@ it.each(["bot", "desktop"] as const)("rejects %s legacy selections or missing or
     expect(() => planMaterials(turn, invalid, scope, [1])).toThrow()
   expect(original).not.toHaveBeenCalled()
 })
+it.each(["desktop", "bot"] as const)("only checks the %s file grant when used and reports revocation", async source => {
+  const { turn, docs, scope, check } = fixture(source)
+  const middleware = fileProgramMiddleware({
+    turn, docs, scope: () => scope, check: vi.fn(), approve: vi.fn(), model: { ref: "m" } as never
+  })
+  const op = middleware.tools![0] as { name: string; invoke: (v: unknown) => Promise<{ content: string }> }
+  const call = { id: "revoked", name: op.name, type: "tool_call" as const,
+    args: { title: "check", positions: [1], source: "pass" } }
+  const wrap = middleware.wrapModelCall as (r: unknown, f: () => Promise<AIMessage>) => Promise<unknown>
+  await wrap({ messages: [], tools: [op] }, async () => new AIMessage("ordinary text"))
+  expect(check).not.toHaveBeenCalled()
+  await wrap({ messages: [], tools: [op] }, async () => new AIMessage({ content: "", tool_calls: [call] }))
+  check.mockImplementation(() => { throw new FileAccessError("account") })
+  expect((await op.invoke(call)).content).toContain("登录会话")
+  expect(turn.runs).toBeUndefined()
+})
+
 it("issues a single root grant bound to returned arguments, never exposes private output", async () => {
   const { turn, docs, scope } = fixture()
   const approve = vi.fn(async (req: ApprovalRequest) => ({

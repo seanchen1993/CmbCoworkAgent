@@ -10086,14 +10086,12 @@ export function registerAgentHandlers(
             if(owner && (localBotFiles || owner===window) && !owner.isDestroyed() && (inlineDocuments || (!attached &&
                 !request.attachmentInputs && !request.attachmentDelivery && !frozenAttachment && !expectedReader &&
                 !getDb().exec("SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1",[threadId])[0]?.values.length))) {
-              const frame=owner.webContents.mainFrame
-              const account=runtime.fileAccount()
+              const checkWindow = runtime.bindFileWindow(owner, getChatWindow)
               fileTurn={owner,threadId,modelId:effectiveModelId,question,source:runExecutionContext.source==="bot"?"bot":"desktop",
                 hasInputs:attached||!!inlineDocuments,
                 check(){
                   throwIfInvokeAborted()
-                  if(account!==runtime.fileAccount()||owner!==getChatWindow()||owner.isDestroyed()||owner.webContents.isDestroyed()||
-                     owner.webContents.mainFrame!==frame)throw Error("文件任务接收窗口已变更")
+                  checkWindow()
                   runExecutionContext.validateChatDocument?.()
                   inlineDocuments?.assertCurrent()
                 }}

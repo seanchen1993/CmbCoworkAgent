@@ -23,6 +23,7 @@ import { attachmentRouteFingerprint } from "../models/attachment-route"
 import { observeAttachmentAck } from "../models/attachment-ack"
 import { attachmentRequestImageMode } from "./chat-image-plan"
 import type { ImageInputLimits } from "../../shared/chat-image-budget"
+import { FileAccessError } from "../file-runtime/failure"
 import { FileModelError, recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
 import {
   LAILAS_INPUT_ERROR_RETURN_CODE,
@@ -5100,9 +5101,9 @@ export function createRetryingFetch(
       if (retryTimeExpired()) return retryTimeoutResponse()
       try {
         validateAccess?.(new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)))
-      } catch {
+      } catch (error) {
         clearRetry()
-        const message = capture?.delivery
+        const message = error instanceof FileAccessError ? error.message : capture?.delivery
           ? "附件接收端或读取权限已改变，请重新确认" : "当前任务的图片读取权限已失效"
         return Response.json({ error: { message } }, { status: 403 })
       }
@@ -6205,12 +6206,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     (await import("../models/document-tools")).documentToolsFor(customConfig.ref)!=="none" &&
     (await import("../file-runtime/ipc")).runtimeAvailable() ? fileTurn : undefined
   const programFingerprint=fileProgram && attachmentRouteFingerprint(customConfig)
-  const validateProgram=(headers?:Headers)=>{
-    if(!fileProgram)return
-    fileProgram.check()
+  const validateProgramModel = (headers?: Headers) => {
+    if (!fileProgram) return
     const current=getModelConfigByRef(customConfig.ref)
     if(!current || current.ref!==customConfig.ref || attachmentRouteFingerprint(current)!==programFingerprint ||
-       (headers && attachmentRouteFingerprint(current,headers)!==programFingerprint))throw Error("文件任务接收端已改变")
+       (headers && attachmentRouteFingerprint(current,headers)!==programFingerprint))throw new FileAccessError("model")
   }
   const activeImageScope = options.chatImageMessageScope
   const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
@@ -6224,7 +6224,11 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     : validateMediaScope
   // The model ref alone survives edits to the endpoint and credentials.
   const validateImageAccess = options.attachmentDelivery || inline || fileProgram ? (headers: Headers) => {
-    validateProgram(headers)
+    // Offering a tool in text chat does not itself grant access to a file.
+    if (fileProgram?.hasInputs || fileProgram?.runs) {
+      fileProgram.check()
+      validateProgramModel(headers)
+    }
     validateMedia?.()
     inline?.check(headers)
     if (!options.attachmentDelivery) return
@@ -8623,7 +8627,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
           turn:fileProgram, docs:options.inlineDocuments, scope:inline?.programScope, skills:attachmentGuides,
           preview:inline?.preview, inputBudget:mainModelInputBudget,
           moduleGuide:await (await import("../file-runtime/ipc")).runtimeGuide(),
-          signal:options.abortSignal, model:customConfig, check:validateProgram, approve:requestApproval
+          signal:options.abortSignal, model:customConfig, check:validateProgramModel, approve:requestApproval
         })
       : undefined,
     inlineDocumentMiddleware: inline?.middleware(mainModelInputBudget,attachmentGuides),

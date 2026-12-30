@@ -1,4 +1,18 @@
 // Runtime errors can become model input. Never forward raw paths, stderr or script content.
+const accessErrors = {
+  account: "登录会话或所属组织已变化，请确认当前账号后重新发起文件任务。",
+  identity: "无法确认当前登录身份，请检查登录状态后重新发起文件任务。",
+  window: "原聊天窗口已关闭或页面已变化，请在当前窗口重新发起文件任务。",
+  model: "文件任务的模型或接收端配置已变化，请确认模型后重新发起。",
+  policy: "文件任务的执行权限已变化，请确认权限后重新发起。"
+} as const
+
+export class FileAccessError extends Error {
+  constructor(reason: keyof typeof accessErrors) {
+    super(accessErrors[reason])
+  }
+}
+
 const stages = {
   manifest: "内置环境清单或签名校验失败，请检查安装包是否完整",
   inventory: "运行库文件缺失、多出文件或目录结构异常，请检查安装包是否完整",

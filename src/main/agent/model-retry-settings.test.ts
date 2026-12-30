@@ -6,6 +6,7 @@ import {
   type ModelRetryInfo
 } from "../../shared/model-retry-settings"
 import * as storage from "../storage"
+import { FileAccessError } from "../file-runtime/failure"
 import { createRetryingFetch, getModelInstance } from "./runtime"
 import { runWorkflowSubagent } from "./workflow/subagent"
 import { createDesignModel } from "../services/design/model"
@@ -143,6 +144,23 @@ describe("managed session model retries", () => {
     await expect(request(endpoint)).rejects.toThrow("待核对")
     expect(onRetry).not.toHaveBeenCalled()
     expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("reports a local file revocation without retrying or forwarding arbitrary errors", async () => {
+    const send = vi.fn()
+    vi.stubGlobal("fetch", send)
+    for (const error of [new FileAccessError("account"), new Error("PRIVATE")]) {
+      const request = createRetryingFetch(undefined, 2, {
+        delivery: { previouslyConfirmed: true },
+        validateImageAccess: () => { throw error }
+      })
+      const result = await request(endpoint)
+      expect(result.status).toBe(403)
+      const body = await result.text()
+      expect(body).toContain(error instanceof FileAccessError ? "登录会话" : "附件接收端")
+      expect(body).not.toContain("PRIVATE")
+    }
+    expect(send).not.toHaveBeenCalled()
   })
 
   it("blocks automatic managed retries and rechecks each explicit call after the first receipt", async () => {

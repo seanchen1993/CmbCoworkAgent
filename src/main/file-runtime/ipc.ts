@@ -1,5 +1,6 @@
 import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
-import { RuntimeFailure } from "./failure"
+import { FileAccessError, RuntimeFailure } from "./failure"
+import { resolveSidebarSession } from "../services/sidebar-session"
 import { runtimeCache, TurnSnapshots } from "./trust"
 import { runDirect, type DirectRun } from "./direct"
 import { FileInputLimitError, FILE_OUTPUT_TOTAL_BYTES, FILE_OUTPUT_TOTAL_MIB } from "../../shared/file-program-limits"
@@ -39,22 +40,53 @@ const action = z.strictObject({
   model: z.string().max(512),
   prompt: z.string().max(8000)
 })
-export function fileAccount() {
-  const user = getUserInfo()
-  return JSON.stringify([user?.sapId, user?.ystId, user?.ystIdToken])
+// Use the same account/organization session as attachment grants. An SSO
+// refresh rotates credentials without transferring ownership of a file.
+function fileSession() {
+  try {
+    const user = getUserInfo()
+    const { session } = resolveSidebarSession(user)
+    const signedIn = !!user?.ystIdToken?.trim()
+    if (signedIn && !user?.sapId?.trim() && !user?.ystId?.trim()) return
+    return { session, signedIn }
+  } catch {
+    // A malformed profile must not expose a path or abort unrelated text chat.
+    return
+  }
+}
+
+function bindFileSession() {
+  const original = fileSession()
+  return () => {
+    const current = fileSession()
+    if (!original || !current) throw new FileAccessError("identity")
+    if (original.session !== current.session || (original.signedIn && !current.signedIn))
+      throw new FileAccessError("account")
+  }
+}
+
+export function bindFileWindow(owner: BrowserWindow, getChatWindow: () => BrowserWindow | null) {
+  const frame = owner.webContents.mainFrame
+  const checkSession = bindFileSession()
+  return () => {
+    checkSession()
+    if (owner.isDestroyed() || owner.webContents.isDestroyed() ||
+        owner !== getChatWindow() || owner.webContents.mainFrame !== frame)
+      throw new FileAccessError("window")
+  }
 }
 const verifiedProbes = new Map<boolean, string>()
 
 // Verified desktop exports stay in memory until a user clicks Download.
 // Never persist bytes, send them to the renderer, or accept a renderer path.
-type Download = { name: string; item: Material; owner: string; expires: number; busy?: boolean }
+type Download = { name: string; item: Material; checkSession: () => void; expires: number; busy?: boolean }
 const downloads = new WeakMap<Electron.WebContents, Map<string, Download>>()
 function onDocumentChange(clear: () => void) {
   return (details: { isMainFrame: boolean; isSameDocument: boolean }) => {
     if (details.isMainFrame && !details.isSameDocument) clear()
   }
 }
-function offer(sender: Electron.WebContents, name: string, item: Material) {
+function offer(sender: Electron.WebContents, name: string, item: Material, checkSession: () => void) {
   let files = downloads.get(sender)
   if (!files) {
     files = new Map()
@@ -66,7 +98,7 @@ function offer(sender: Electron.WebContents, name: string, item: Material) {
   }
   const id = randomUUID()
   const ttl = 30 * 60 * 1000
-  files.set(id, { name, item, owner: fileAccount(), expires: Date.now() + ttl })
+  files.set(id, { name, item, checkSession, expires: Date.now() + ttl })
   let bytes = 0
   let count = 0
   for (const [token, entry] of [...files].reverse()) {
@@ -95,10 +127,10 @@ export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEven
         !trusted(e) ||
         files?.get(id) !== file ||
         Date.now() >= file.expires ||
-        file.owner !== fileAccount() ||
         !runtimeAvailable()
       )
         throw Error("changed")
+      file.checkSession()
     }
     file.busy = true
     try {
@@ -109,6 +141,7 @@ export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEven
       files?.delete(id)
       return "已保存"
     } catch (error) {
+      if (error instanceof FileAccessError) return error.message
       return error instanceof Error && error.message === "changed"
         ? expired
         : "保存失败，请选择新路径"
@@ -202,7 +235,7 @@ export async function executeTask(
   let saved = 0
   let stage = "验证任务授权"
   try {
-    const owner = fileAccount()
+    const checkSession = bindFileSession()
     // Local desktop and Bot turns share YOLO. A later preference
     // change can revoke this grant, but never elevate a task already in flight.
     const canAutoApprove = () =>
@@ -254,20 +287,15 @@ export async function executeTask(
     const check = (headers?: Headers) => {
       turn?.check(headers)
       signal.throwIfAborted()
+      checkSession()
+      if (!valid()) throw new FileAccessError("window")
+      if (!runtimeAvailable() || (autoApproved && !canAutoApprove()) || policyChanged())
+        throw new FileAccessError("policy")
       const current = getModelConfigByRef(request.model)
-      if (
-        !valid() ||
-        !runtimeAvailable() ||
-        (autoApproved && !canAutoApprove()) ||
-        !current ||
-        current.ref !== request.model ||
-        fileAccount() !== owner ||
-        policyChanged() ||
-        documentToolsFor(request.model) === "none" ||
-        attachmentRouteFingerprint(current) !== fingerprint ||
-        (headers && attachmentRouteFingerprint(current, headers) !== fingerprint)
-      )
-        throw Error("changed")
+      if (!current || current.ref !== request.model || documentToolsFor(request.model) === "none" ||
+          attachmentRouteFingerprint(current) !== fingerprint ||
+          (headers && attachmentRouteFingerprint(current, headers) !== fingerprint))
+        throw new FileAccessError("model")
     }
     const complete = turn ? undefined : privateCompletion(model, signal, check)
     check()
@@ -358,7 +386,7 @@ export async function executeTask(
       return (
         status +
         "文件可在当前窗口的“处理文件”步骤中下载（最多保留30分钟）。" +
-        pending.map(({ name, item }) => offer(sender, name, item)).join("")
+        pending.map(({ name, item }) => offer(sender, name, item, checkSession)).join("")
       )
     }
     const run: typeof runFileProgram = (runtime, program, abort) =>
@@ -398,6 +426,7 @@ export async function executeTask(
     const status = "已运行 " + result.runs + " 次，已保存 " + saved + " 份。"
     return status + "\n" + result.answer
   } catch (error) {
+    if (error instanceof FileAccessError) return "处理未完成。" + error.message + "已保存 " + saved + " 份。"
     if (signal.aborted) return "已取消或超时。已保存 " + saved + " 份。"
     if (error instanceof RuntimeFailure)
       return "文件处理失败。" + error.message + "。请停止重试。已保存 " + saved + " 份。"
@@ -407,7 +436,7 @@ export async function executeTask(
     const code = error instanceof Error ? error.message : ""
     const reason =
       code === "changed"
-        ? "任务授权、接收窗口或模型配置已变化，请重新发起。"
+        ? "文件或内置运行环境已变化，请重新发起。"
         : code === "budget"
           ? "文件会话超出模型上下文预算，请缩小任务范围。"
           : code === "output_limit"
