@@ -311,6 +311,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   let rejectFirstTextRecipient = true
   const modelRequests = []
   let dropConnection
+  const groupQuestion = "Describe the group color swatch."
+  const groupDocs = "Compare both group reports."
   const skillQuestion = "A2 selected skill attachment inspection"
   const revisitQuestion = "看一下上一份材料，第二个标记是哪种颜色？"
   const viewQuestion = "再看看上次发的图片。"
@@ -395,7 +397,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
-      const noPublicReply = raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ||
+      // The two group preview probes check attachment delivery. A plain final
+      // reply would provoke repeated missing group-message receipt prompts.
+      const groupPreview = [groupQuestion, groupDocs].some(question =>
+        JSON.stringify(latest ?? "").includes(question))
+      const noPublicReply = groupPreview || raw.includes("A2 mixed recipient report") || raw.includes("B mixed file job report") ||
         raw.includes("D42_GROUP_AUTO") ||
         (fairFiles && raw.includes("D41_GROUP_DELIVERY"))
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
@@ -716,7 +722,6 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await openBotChat(page, groupName)
     const groupComposer = page.locator(".bot-group-composer")
     const groupFilename = "group-history.png"
-    const groupQuestion = "Describe the group color swatch."
     await submitImage(page, groupComposer, groupComposer.getByRole("textbox"),
       groupFilename, bytes, groupQuestion, groupFilename, 4)
     const groupMessage = page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupQuestion })
@@ -726,7 +731,6 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await page.reload({ waitUntil: "domcontentloaded" })
     await openBotChat(page, groupName)
     await verifyInlineImage(page, groupMessage, groupFilename)
-    const groupDocs = "Compare both group reports."
     await verifyBotDocuments(groupComposer, groupComposer.getByRole("textbox"),
       page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupDocs }), groupDocs)
     console.log("Mixed same-name documents, ordered sidebar and full images passed in ordinary, private Bot and group chats")
@@ -2298,6 +2302,8 @@ async function verifyLinkedImageHistory(page, { chat, threadId, workspacePath, b
   await page.getByRole("button", { name: "解除任务关联", exact: true }).click()
   await page.getByRole("button", { name: "确认解除", exact: true }).click()
   await link.waitFor()
+  // Unlinking can restore a previous scroll position and unmount the last row.
+  await chat.locator("[data-chat-scroll-marker]").last().click()
   await refused.getByText(/发送被拒绝/).waitFor()
   const retained = await page.evaluate(({ threadId, refusedQuestion }) => {
     const drafts = JSON.parse(localStorage.getItem("cmbcowork:message-queue:" + threadId) ?? "[]")
