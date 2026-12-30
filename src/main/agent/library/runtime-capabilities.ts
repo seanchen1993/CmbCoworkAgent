@@ -3,15 +3,16 @@ import { resolve } from "path"
 
 export async function resolveAllowedSkillRootDirs(
   sourceDirs: string[],
-  allowedSkillNames: readonly string[]
+  allowedSkillNames: readonly string[] | undefined,
+  include?: (skill:{name:string;rootDir:string})=>boolean
 ): Promise<string[]> {
-  if (allowedSkillNames.length === 0) return []
-  const allowedNames = new Set(allowedSkillNames.map((name) => name.trim().toLowerCase()))
+  if (allowedSkillNames?.length === 0) return []
+  const allowedNames = allowedSkillNames && new Set(allowedSkillNames.map((name) => name.trim().toLowerCase()))
   return Array.from(
     new Map(
       (await Promise.all(sourceDirs.map((source) => discoverSkills(source))))
         .flat()
-        .filter((skill) => allowedNames.has(skill.name.trim().toLowerCase()))
+        .filter((skill) => (!allowedNames || allowedNames.has(skill.name.trim().toLowerCase())) && (!include || include(skill)))
         .map((skill) => [resolve(skill.rootDir), skill.rootDir])
     ).values()
   )

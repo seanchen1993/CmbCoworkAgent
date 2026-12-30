@@ -77,7 +77,11 @@ export class SkillLifecycleRegistry {
   private readonly entries: SkillLifecycleEntry[]
   private readonly allowedNames?: ReadonlySet<string>
 
-  constructor(sources: Array<string | SkillLifecycleSource>, allowedSkillNames?: readonly string[]) {
+  constructor(
+    sources: Array<string | SkillLifecycleSource>,
+    allowedSkillNames?: readonly string[],
+    include?: (skill: SkillLifecycleMatch) => boolean
+  ) {
     this.allowedNames = allowedSkillNames === undefined
       ? undefined
       : new Set(allowedSkillNames.flatMap((name) => skillIdentityKeys(name)).filter(Boolean))
@@ -85,6 +89,7 @@ export class SkillLifecycleRegistry {
     const entries: SkillLifecycleEntry[] = []
     for (const source of sources) {
       for (const entry of collectSkillEntriesFromSource(source)) {
+        if (include && !include(entry)) continue
         const key = entry.normalizedRootDir
         if (seen.has(key)) continue
         seen.add(key)
@@ -112,10 +117,6 @@ export class SkillLifecycleRegistry {
 
   exactNameMatches(name: string): SkillLifecycleMatch[] {
     return this.entries.filter(entry => entry.name === name && this.isAllowed(entry)).map(entry => this.toMatch(entry))
-  }
-
-  names(): string[] {
-    return [...new Set(this.entries.filter(entry => this.isAllowed(entry)).map(entry => entry.name))]
   }
 
   resolveExplicit(input: {

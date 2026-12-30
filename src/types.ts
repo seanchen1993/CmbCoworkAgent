@@ -49,6 +49,16 @@ export interface IPCToolCallEvent {
 }
 
 // Raw stream event - forwards LangGraph stream chunks directly
+export interface WorkerToolPhaseEvent {
+  type: "worker_tool_phases"
+  workerThreadId: string
+  workerTurn: number
+  focusToken: string
+  phases: import("./shared/tool-phase").AgentToolBatch | null
+}
+
+export type WorkerFocusEvent = IPCStreamEvent | WorkerToolPhaseEvent
+
 export interface IPCStreamEvent {
   type: "stream"
   mode: "messages" | "values"

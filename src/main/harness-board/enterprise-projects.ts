@@ -328,6 +328,10 @@ function isKnowledgeMockEnabled(): boolean {
   return value === "1" || value === "true" || value === "yes" || value === "on"
 }
 
+function isProjectIndicatorsMockEnabled(): boolean {
+  return import.meta.env.DEV && import.meta.env.VITE_PROJECT_INDICATORS_MOCK === "1"
+}
+
 function isProjectReviewEmptyMockEnabled(): boolean {
   const value = (import.meta.env.VITE_ENTERPRISE_PROJECT_REVIEW_MOCK_EMPTY as string | undefined)
     ?.trim()
@@ -1191,6 +1195,20 @@ export async function getEnterpriseProjectDetails(
     return { projects: [] }
   }
 
+  if (isProjectIndicatorsMockEnabled()) {
+    return {
+      projects: prjCodeList.map((projectCode) => ({
+        projectCode,
+        projectName: projectCode,
+        pm: "",
+        systemId: "",
+        systemName: "",
+        status: "任务_实施中",
+        phaseStatus: "ST中",
+        baselineEndDate: ""
+      }))
+    }
+  }
   if (isEnterpriseProjectQueryMockEnabled()) {
     return makeMockEnterpriseProjectDetailResult(prjCodeList)
   }
@@ -1255,7 +1273,7 @@ export async function getProjectReviews(
     return { tokenConfigured: true, reviews: [] }
   }
 
-  if (isEnterpriseProjectQueryMockEnabled()) {
+  if (isProjectIndicatorsMockEnabled() || isEnterpriseProjectQueryMockEnabled()) {
     if (isProjectReviewEmptyMockEnabled()) {
       return { tokenConfigured: true, reviews: [] }
     }

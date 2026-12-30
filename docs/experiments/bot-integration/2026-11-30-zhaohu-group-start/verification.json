@@ -1,0 +1,151 @@
+{
+  "buildUtc": "2026-11-30T03:20:51.709Z",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "baseCommit": "47414d6371572a093bb19a8b8e5bf1ef6ebd012d",
+  "rendererSha256": "53959b1b405f61e085dc52bd08bc3c7964c3a4409881d791e49cfa88ee03a80b",
+  "fileSha256": {
+    "src/renderer/src/components/bots/BotGroupChatStart.tsx": "3ea47a27f054bba5fd07b851ed043213c7fd1d192d389942d0d95a1c73396478",
+    "src/renderer/src/components/bots/BotImChannelDialog.tsx": "fe5a52fa041c043038006c21ee2817d27cb3fa53d5be5bc7a7a11794c6fb910b",
+    "src/renderer/src/components/bots/BotGroupImportWorkPicker.tsx": "45b24b75b4fe1c477796e16d705e8a525830c09851a6de719f8cd3d03a8501ba",
+    "src/renderer/src/components/bots/bot-im-channel-dialog.css": "76e50ebbb265bae3a985dd782c10a5cd6b07eb0e6c20cb172182ed0403aabadc",
+    "tests/bots-im-dialog-browser.spec.ts": "e6a193b5d3decb438e144b54a062b3519f07749f1fd7d672c96266c2bab23081",
+    "tests/bots-im-group-fork-app.spec.cjs": "94b2a437293d6ffc27804452dbff13d2fc2a3dcc3158447810e6ede550fbf695",
+    "tests/bots-im-conversation-browser.spec.ts": "55870f887c1d44a3f065efb856e897ebd0e1fca7e301b96c6bbf3e699d056182"
+  },
+  "gateway": "localhost fixture",
+  "model": "localhost fixture",
+  "groupRuns": {
+    "copy_tasks": {
+      "name": "小Z · 群聊演示",
+      "seed": "这次彩排定在周五下午三点，地点是海棠会议室。",
+      "question": "这次彩排定在什么时候、在哪里？",
+      "groups": [
+        {
+          "group": "彩排一群 · 专属",
+          "mode": "independent",
+          "sharesAppThread": false,
+          "project": null,
+          "copiedTasks": [],
+          "unselectedTaskFilesCopied": false,
+          "privateWorkspaceSelected": true,
+          "workspaceFiles": [
+            "资料/彩排清单.md",
+            "附件.bin"
+          ],
+          "selectedTaskWorkspaceFiles": [],
+          "appQuestionSentOnce": true,
+          "checkedRunningWorkspace": true,
+          "answer": "这个群里还没约定彩排的时间和地点。你想安排在什么时候？",
+          "crossChannelAnswer": "青竹二号。"
+        },
+        {
+          "group": "彩排二群 · 仅带任务",
+          "mode": "copy_tasks",
+          "sharesAppThread": false,
+          "project": null,
+          "copiedTasks": [
+            "排期脚本",
+            "彩排材料核对"
+          ],
+          "unselectedTaskFilesCopied": false,
+          "privateWorkspaceSelected": false,
+          "workspaceFiles": [],
+          "selectedTaskWorkspaceFiles": [
+            "src/check.cjs",
+            "notes/draft.txt"
+          ],
+          "appQuestionSentOnce": true,
+          "checkedRunningWorkspace": true,
+          "answer": "这个群里还没约定彩排的时间和地点。你想安排在什么时候？",
+          "crossChannelAnswer": "本群还没有该编号。",
+          "approvedFixtureCommandOnce": true,
+          "continuedInCopiedWorkspace": true,
+          "groupResult": "副本已执行：周五三点"
+        }
+      ],
+      "priorMessageInModelRequest": [
+        false,
+        false
+      ],
+      "laterPrivateMessageInModelRequest": [
+        false,
+        false
+      ],
+      "chatDeliveries": 9,
+      "groupDeliveries": 11,
+      "originalTaskKept": true,
+      "privateSchedules": 1,
+      "groupSchedules": 0,
+      "hostErrors": []
+    },
+    "copy_private_history": {
+      "name": "小Z · 群聊演示",
+      "seed": "这次彩排定在周五下午三点，地点是海棠会议室。",
+      "question": "这次彩排定在什么时候、在哪里？",
+      "groups": [
+        {
+          "group": "彩排一群 · 专属",
+          "mode": "independent",
+          "sharesAppThread": false,
+          "project": null,
+          "copiedTasks": [],
+          "unselectedTaskFilesCopied": false,
+          "privateWorkspaceSelected": false,
+          "workspaceFiles": [],
+          "selectedTaskWorkspaceFiles": [],
+          "appQuestionSentOnce": true,
+          "checkedRunningWorkspace": true,
+          "answer": "这个群里还没约定彩排的时间和地点。你想安排在什么时候？",
+          "crossChannelAnswer": "青竹二号。"
+        },
+        {
+          "group": "彩排二群 · 带入私聊",
+          "mode": "copy_private_history",
+          "sharesAppThread": false,
+          "project": null,
+          "copiedTasks": [
+            "排期脚本",
+            "彩排材料核对"
+          ],
+          "unselectedTaskFilesCopied": false,
+          "privateWorkspaceSelected": true,
+          "workspaceFiles": [
+            "资料/彩排清单.md",
+            "附件.bin"
+          ],
+          "selectedTaskWorkspaceFiles": [
+            "src/check.cjs",
+            "notes/draft.txt"
+          ],
+          "appQuestionSentOnce": true,
+          "checkedRunningWorkspace": true,
+          "answer": "周五下午三点，在海棠会议室。",
+          "crossChannelAnswer": "本群还没有该编号。",
+          "approvedFixtureCommandOnce": true,
+          "continuedInCopiedWorkspace": true,
+          "groupResult": "副本已执行：周五三点"
+        }
+      ],
+      "priorMessageInModelRequest": [
+        false,
+        true
+      ],
+      "laterPrivateMessageInModelRequest": [
+        false,
+        false
+      ],
+      "chatDeliveries": 9,
+      "groupDeliveries": 11,
+      "originalTaskKept": true,
+      "privateSchedules": 1,
+      "groupSchedules": 0,
+      "hostErrors": []
+    }
+  },
+  "dialogAssertions": [
+    "PASS: task search, stale response, cross-page selection, missing work removal and 96 selected tasks in three pages",
+    "PASS: blank default, keyboard choice, optional imports, explicit empty validation, draft restoration, blank payload after changing choice, history-only and workspace-only",
+    "PASS: binding never reads or edits projects, new group carries only conversation mode, legacy retry preserved, one-time private chat copy, optional scoped tasks, separate project editor",
+    "PASS: IM dialog capability fallback, stable replacement retry, selected group replacement, environment isolation, reply status and navigation"
+  ]
+}

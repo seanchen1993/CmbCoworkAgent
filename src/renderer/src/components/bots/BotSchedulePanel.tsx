@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from "react"
 import { Clock, Pause, Play, Plus } from "lucide-react"
 import { botErrorMessage } from "@/lib/bot-error-message"
-import { botSchedulePresentation, botWorkMonitorLabel } from "@/lib/bot-schedule-view"
+import { botSchedulePresentation, botWorkMonitorLabel, editedWakeup } from "@/lib/bot-schedule-view"
 import type { BotClient, BotSchedule } from "../../../../shared/bots/contracts"
 import { BotDetailCard } from "./BotDetailsPane"
 import { BotScheduleEditor, type BotScheduleEditorTarget } from "./BotScheduleEditor"
@@ -12,6 +12,7 @@ export function BotSchedulePanel({
   botId,
   schedules,
   groupId,
+  projectMainThreadId,
   client,
   work,
   allowCreate = true,
@@ -20,6 +21,7 @@ export function BotSchedulePanel({
 }: {
   botId: string
   groupId?: string
+  projectMainThreadId?: string
   schedules: BotSchedule[]
   client: BotClient
   work?: { id: string; title: string }
@@ -34,6 +36,11 @@ export function BotSchedulePanel({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const lock = useRef(false)
+  const viewOnly = (schedule: BotSchedule | "new") => readOnly || Boolean(
+    schedule !== "new" && schedule.taskWakeup &&
+    (!client.board || !schedule.workId || schedule.workUnavailable ||
+      (schedule.taskWakeup.createdBy === "bot" && !schedule.enabled))
+  )
   const update = async (operation: () => Promise<unknown>) => {
     if (lock.current || readOnly) return
     lock.current = true
@@ -84,8 +91,10 @@ export function BotSchedulePanel({
       {visibleSchedules.map((schedule) => {
         const nameId = `${listId}-${schedule.id}`
         const presentation = botSchedulePresentation(schedule)
+        const name = schedule.workTitle ?? schedule.name
+        const locked = viewOnly(schedule)
         const expired = (schedule.workMonitor ?? schedule.fixedReminder)?.ended === "expired"
-        const action = schedule.pendingOccurrenceId
+        const action = schedule.taskWakeup?.createdBy === "bot" ? "move" : schedule.pendingOccurrenceId
           ? "withdraw"
           : expired
             ? "renew"
@@ -95,6 +104,7 @@ export function BotSchedulePanel({
                 ? "pause"
                 : "resume"
         const actionLabel = {
+          move: "改期",
           withdraw: "撤回本次执行",
           renew: "续期例行任务",
           reschedule: "重新安排例行任务",
@@ -109,22 +119,22 @@ export function BotSchedulePanel({
             <button
               type="button"
               className="bot-schedule-summary"
-              aria-label={readOnly ? "查看例行任务" : "编辑例行任务"}
+              aria-label={locked ? "查看例行任务" : "编辑例行任务"}
               aria-describedby={nameId}
-              title={schedule.name}
+              title={name}
               disabled={busy}
               onClick={(event) => edit(schedule, event.currentTarget)}
             >
-              <span id={nameId}>{schedule.name}</span>
-              <small title={presentation.label}>
+              <span id={nameId}>{name}</span>
+              <small title={presentation.tooltip ?? presentation.label}>
                 {presentation.label}
-                {schedule.desktopWork && !work && " · 关联任务"}
+                {!schedule.taskWakeup && schedule.desktopWork && !work && " · 关联任务"}
                 {schedule.workMonitor && ` · ${botWorkMonitorLabel(schedule)}`}
                 {schedule.fixedReminder && " · 固定提醒"}
                 {schedule.explicitSkill && ` · /${schedule.explicitSkill.name}`}
               </small>
             </button>
-            {!readOnly && (
+            {!locked && (
               <button
                 type="button"
                 className="bot-icon-button"
@@ -132,23 +142,18 @@ export function BotSchedulePanel({
                 aria-label={actionLabel}
                 aria-describedby={nameId}
                 title={actionLabel}
-                onClick={(event) =>
-                  action === "reschedule" || action === "renew"
-                    ? edit(schedule, event.currentTarget, action)
-                    : void update(() =>
-                        client.saveSchedule(
-                          botId,
-                          { ...schedule, enabled: action === "resume" },
-                          {
-                            id: schedule.id,
-                            version: schedule.version,
-                            ...(action === "withdraw"
-                              ? { withdrawTaskId: schedule.pendingOccurrenceId }
-                              : {})
-                          }
-                        )
-                      )
-                }
+                onClick={(event) => {
+                  if (action === "move") return edit(schedule, event.currentTarget)
+                  if (action === "reschedule" || action === "renew") return edit(schedule, event.currentTarget, action)
+                  const input = { ...schedule, enabled: action === "resume" }
+                  void update(() => schedule.taskWakeup
+                    ? client.board!.saveWakeup(editedWakeup(schedule, input))
+                    : client.saveSchedule(schedule.botId, input, {
+                        id: schedule.id, version: schedule.version,
+                        ...(projectMainThreadId ? { projectMainThreadId } : {}),
+                        ...(action === "withdraw" ? { withdrawTaskId: schedule.pendingOccurrenceId } : {})
+                      }))
+                }}
               >
                 <ActionIcon size={13} />
               </button>
@@ -169,11 +174,12 @@ export function BotSchedulePanel({
       {editing && (
         <BotScheduleEditor
           client={client}
-          botId={botId}
+          botId={editing.schedule === "new" ? botId : editing.schedule.botId}
           target={editing}
           groupId={groupId}
+          projectMainThreadId={projectMainThreadId}
           work={work}
-          readOnly={readOnly}
+          readOnly={viewOnly(editing.schedule)}
           onClose={() => setEditing(null)}
         />
       )}

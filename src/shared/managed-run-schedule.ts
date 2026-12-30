@@ -8,6 +8,7 @@ export interface ManagedRunScheduleInput extends ManagedRunStartInput {
 
 export interface ManagedRunSchedule extends ManagedRunScheduleInput {
   scheduleId: string
+  botOperationId?: string
   createdAt: string
   updatedAt: string
   status: "pending" | "starting" | "failed" | "missed"

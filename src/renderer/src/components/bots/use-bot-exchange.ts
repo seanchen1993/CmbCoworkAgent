@@ -12,7 +12,7 @@ const EMPTY = {
 }
 
 /** One in-flight reader; refresh the latest page and already loaded history in batches. */
-export function useBotExchange(client: BotClient, botId: string, taskId: string, groupId?: string, imConversationId?: string) {
+export function useBotExchange(client: BotClient, botId: string, taskId: string, groupId?: string, imConversationId?: string, projectMainThreadId?: string) {
   const [view, setView] = useState(EMPTY)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -28,6 +28,8 @@ export function useBotExchange(client: BotClient, botId: string, taskId: string,
       initialized = false
     setView(EMPTY)
     setError(null)
+    const readPage = (cursor?: string) =>
+      client.exchangeHistory(botId, taskId, groupId, cursor, undefined, imConversationId, projectMainThreadId)
     const drain = async () => {
       if (pending || document.hidden || disposed) return
       pending = true
@@ -37,7 +39,7 @@ export function useBotExchange(client: BotClient, botId: string, taskId: string,
           const cursor = dirty ? undefined : requestedBefore
           if (dirty) dirty = false
           else requestedBefore = undefined
-          const page = await client.exchangeHistory(botId, taskId, groupId, cursor, undefined, imConversationId)
+          const page = await readPage(cursor)
           if (disposed) return
           const updates = new Map(page.items.map((item) => [item.taskId, item]))
           if (
@@ -61,7 +63,7 @@ export function useBotExchange(client: BotClient, botId: string, taskId: string,
             const remaining = new Set(items.filter(item => !updates.has(item.taskId)).map(item => item.taskId))
             let older = page.before
             while (older && remaining.size) {
-              const refreshed = await client.exchangeHistory(botId, taskId, groupId, older, undefined, imConversationId)
+              const refreshed = await readPage(older)
               if (disposed) return
               for (const item of refreshed.items) {
                 if (remaining.delete(item.taskId)) updates.set(item.taskId, item)
@@ -124,7 +126,7 @@ export function useBotExchange(client: BotClient, botId: string, taskId: string,
       refreshRef.current = () => {}
       olderRef.current = () => {}
     }
-  }, [client, botId, taskId, groupId, imConversationId])
+  }, [client, botId, taskId, groupId, imConversationId, projectMainThreadId])
   return {
     ...view,
     error,

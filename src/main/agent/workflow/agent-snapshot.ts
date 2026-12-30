@@ -17,6 +17,7 @@
  */
 
 import { createHash } from "node:crypto"
+import { commandExitStatus } from "../../../shared/command-result"
 import { MESSAGE_PROVIDER_SOURCE_ID_METADATA_KEY } from "../../../shared/message-role-collision"
 import {
   WORKFLOW_AGENT_SNAPSHOT_CONTENT_CAP,
@@ -47,6 +48,18 @@ function truncateString(value: string): string {
         value.length - WORKFLOW_AGENT_SNAPSHOT_CONTENT_CAP
       } chars]`
     : value
+}
+
+// Keep a verified command footer in the display snapshot. Never copy extra stdout
+// from the tail, or exceed the original cap when this snapshot is serialized again.
+function boundCommandContent(value: string): string {
+  const tail = value.slice(-256)
+  const start = tail.lastIndexOf("\n[Command ")
+  if (start < 0 || !commandExitStatus(tail)) return value
+  const footer = tail.slice(start)
+  const keep = WORKFLOW_AGENT_SNAPSHOT_CONTENT_CAP - footer.length - 32 // truncation notice
+  const omitted = value.length - footer.length - keep
+  return `${value.slice(0, keep)}\n…[truncated ${omitted} chars]${footer}`
 }
 
 function snapshotField(parent: SnapshotField | undefined, key: string): SnapshotField | undefined {
@@ -143,7 +156,19 @@ export function boundedCloneSnapshotValue(
     if (!Object.prototype.hasOwnProperty.call(record, key)) continue
     if (budget.left <= 0) break
     budget.left -= key.length
-    out[key] = boundedCloneSnapshotValue(record[key], depth + 1, budget, snapshotField(field, key))
+    let child = record[key]
+    if (
+      field === "message" &&
+      key === "content" &&
+      typeof child === "string" &&
+      child.length > WORKFLOW_AGENT_SNAPSHOT_CONTENT_CAP &&
+      record.name === "execute" &&
+      typeof record.tool_call_id === "string" &&
+      record.tool_call_id
+    ) {
+      child = boundCommandContent(child)
+    }
+    out[key] = boundedCloneSnapshotValue(child, depth + 1, budget, snapshotField(field, key))
   }
   return out
 }

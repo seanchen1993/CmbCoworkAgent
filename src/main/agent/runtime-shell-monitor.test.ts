@@ -1,3 +1,4 @@
+import { rejectedCommand } from "./command-receipt"
 import { execFileSync } from "node:child_process"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -300,6 +301,36 @@ describe("shell monitor runtime dispatch", () => {
     } finally {
       revoke.mockRestore()
     }
+  })
+
+  it.each([
+    ["rejected", true, "Command rejected by user.\n\n[Hook notice]\nfeedback", "rejected"],
+    ["same stdout", true, "Command rejected by user.", "failed"],
+    ["CRLF", true, "Command rejected by user.\r", "failed"],
+    ["extra newline", true, "Command rejected by user.\n", undefined],
+    ["main thread", false, "Command rejected by user.", undefined]
+  ] as const)("preserves execute text and scopes its outcome for %s", async (label, nested, output, outcome) => {
+    const { sandbox } = await fixture()
+    const result = label === "rejected"
+      ? { ...rejectedCommand(), output }
+      : { output, exitCode: 1, truncated: false }
+    vi.spyOn(sandbox, "executeForTool").mockResolvedValue({ status: "completed", result })
+    const model = new ReplayModel(messages => {
+      const last = messages.at(-1)
+      if (last?._getType() !== "tool") return requestTool("execute", { command: "echo probe" })
+      expect(last.content).toBe(output + "\n[Command failed with exit code 1]")
+      expect(last).toMatchObject({ name: "execute", status: "success" })
+      expect(last.additional_kwargs.cmb_command_outcome).toBe(outcome)
+      return new AIMessage({ content: "Finished", response_metadata: { finish_reason: "stop" } })
+    })
+    const agent = createDeepAgent({
+      model,
+      backend: sandbox,
+      ...(nested && { observeAgentTool: () => () => {} }),
+      mainTodosEnabled: false,
+      mainSubagentsEnabled: false
+    })
+    await agent.invoke({ messages: [new HumanMessage("Run this probe")] })
   })
 
   it("preserves execute for a backend without shell task monitoring capabilities", async () => {

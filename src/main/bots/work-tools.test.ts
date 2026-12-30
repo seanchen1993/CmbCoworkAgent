@@ -12,7 +12,7 @@ const validation = vi.hoisted(() => ({ check: vi.fn(async () => null as string |
 vi.mock("../agent/standard-thread-turn", async () => {
   const { requestedBotSkill } = await import("./named-skill")
   return { validateExplicitSkillReference: validation.check, resolveNamedBotSkill: async (input: { name?: string; request: string }) => {
-    const name = requestedBotSkill(input.request, ["fixture"], input.name)
+    const name = requestedBotSkill(input.request, input.name)
     if (name !== "fixture") throw new Error("技能不可用")
     return { name, path: "/skills/fixture/SKILL.md" }
   } }
@@ -323,13 +323,7 @@ describe("work Runtime tools", () => {
     expect(filterTaskSubagentTools(tools)).toEqual([])
     const args: Record<string, object> = {
       bot_feature_list: {},
-      bot_feature_read: { followId: "item" },
-      bot_feature_update: {
-        action: "follow",
-        projectId: "project",
-        slug: "feature",
-        requestKey: "child"
-      },
+      bot_feature_read: { projectId: "project", slug: "feature" },
       bot_skill_dispatch: { title: "Draft" },
       bot_thread_list: {},
       bot_thread_read: { conversation: { kind: "local_thread", threadId: "ordinary", incarnation: { token: "original", legacyCreatedAt: 1 } } },
@@ -411,10 +405,10 @@ describe("work Runtime tools", () => {
     expect(f.store.listWorks(f.bot.id).items).toHaveLength(1)
   })
   it.each(["create", "continue", "schedule"] as const)("binds a typed skill to the admitted %s without changing the user's picker history", async destination => {
-    const f = fixture(undefined, "用 fixture 技能生成文档")
+    const f = fixture(undefined, "请借助 fixture 完成，结束后只解释变化。")
     await tick()
     const existing = destination === "continue" ? f.store.createWork({ botId: f.bot.id, operationId: "prev", title: "文档", goal: "原文" }) : undefined
-    const args = { title: "文档", ...(existing ? { workId: existing.work.id } : {}),
+    const args = { skillName: "fixture", title: "文档", ...(existing ? { workId: existing.work.id } : {}),
       ...(destination === "schedule" ? { delivery: { requiredFiles: ["日报.md"], confirmBeforeSending: true },
         schedule: { frequency: "once", runAt: "2099-01-01T08:00:00Z", message: "编写日报" } } : {}) }
     const tool = createBotWorkTools(f.source, () => f.host, new AbortController().signal).find(t => t.name === "bot_skill_dispatch")!
@@ -450,6 +444,29 @@ describe("work Runtime tools", () => {
       expect(f.store.listWorks(f.bot.id).items).toHaveLength(0)
     }
   })
+  it("keeps prior images out of normal source paging and does not expose a file selector across tasks", async () => {
+    const f = fixture()
+    await tick()
+    const created = await f.host.createWork({ botId: f.bot.id, operationId: "images", title: "Draft", goal: "Original" })
+    await tick()
+    const requestImages = vi.fn(() => 1)
+    const reader = (select?: () => number) => createBotWorkTools(created.task, () => f.host,
+      new AbortController().signal, undefined, false, undefined, undefined, select).find(t => t.name === "bot_work_input")!
+    const call = async (args: Record<string, unknown>, select?: () => number) => {
+      const tool = reader(select)
+      const result = await tool.invoke({ type: "tool_call", name: tool.name, id: "input", args }) as { content: string }
+      return JSON.parse(result.content)
+    }
+    expect((await call({ previousImages: true })).receipt.available).toBe(false)
+    expect((await call({ previousImages: true, assignmentId: "other" }, requestImages)).ok).toBe(false)
+    await call({}, requestImages)
+    expect(requestImages).not.toHaveBeenCalled()
+    expect((await call({ previousImages: true }, requestImages)).receipt).toEqual({
+      available: true, count: 1, source: "previous_work_input"
+    })
+    expect(requestImages).toHaveBeenCalledTimes(1)
+  })
+
   it("offers original inputs only to their independent assignment under its live lease", async () => {
     const f = fixture()
     await tick()
@@ -807,17 +824,7 @@ describe("work Runtime tools", () => {
       args: { requestKey: "recursive", title: "B", goal: "B", contextMessageIds: [] }
     })
     expect((result as { status: string }).status).toBe("error")
-    const complete = tools.find((t) => t.name === "bot_work_complete")!
-    expect(
-      (
-        (await complete.invoke({
-          type: "tool_call",
-          id: "complete",
-          name: complete.name,
-          args: { requestKey: "complete", workId: work.work.id, expectedVersion: work.work.version }
-        })) as { status: string }
-      ).status
-    ).toBe("error")
+    expect(tools.some(t => t.name === "bot_work_complete" || t.name === "bot_work_continue")).toBe(false)
     expect(f.store.getWork(f.bot.id, work.work.id).state).toBe("active")
     expect(f.store.listWorks(f.bot.id).items).toHaveLength(1)
   })
@@ -868,4 +875,25 @@ it("only a successful read of that review's evidence settles a failed attempt", 
   expect(String((await invoke("missing", "a".repeat(64))).id)).not.toMatch(/^bot-recovery-/)
   expect(String((await invoke("other-file", "b".repeat(64))).id)).not.toMatch(/^bot-recovery-/)
   expect((await invoke("original", "a".repeat(64))).id).toBe(failed.id.replace("bot-attempt-", "bot-recovery-"))
+})
+
+it("documents inbox wording, comment visibility, requestKey replacement, and in_review outcome rules", async () => {
+  const f = fixture()
+  await tick()
+  f.store.setProjectConfig("proj", f.bot.id)
+  const mainThread = f.store.ensureProjectMainThread("proj", () => {}).mainThreadId!
+  const mainTask = f.store.enqueue({ botId: f.bot.id, requestId: "proj-main", message: "查看特性" }, { kind: "user" }, undefined, mainThread)
+  const mainTools = createBotWorkTools(mainTask, () => f.host, new AbortController().signal, undefined, false)
+  const featureUpdate = mainTools.find(t => t.name === "bot_feature_update")!
+  expect(featureUpdate.description).toContain("「收件箱」")
+  expect(featureUpdate.description).not.toContain("「待我介入」")
+
+  const work = await f.host.createWork({ botId: f.bot.id, operationId: "desc", title: "说明", goal: "说明" })
+  const workTools = createBotWorkTools(work.task, () => f.host, new AbortController().signal, undefined, true)
+  const commentTool = workTools.find(t => t.name === "bot_work_comment_add")!
+  const outcomeTool = workTools.find(t => t.name === "bot_work_report_outcome")!
+  expect(commentTool.description).toContain("cannot see normal assistant replies")
+  expect(commentTool.description).toContain("new requestKey")
+  expect(outcomeTool.description).toContain("do NOT call this tool when only answering a follow-up question")
+  expect(outcomeTool.description).toContain("status='in_progress' BEFORE starting the revision")
 })

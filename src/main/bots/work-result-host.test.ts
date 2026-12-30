@@ -10,6 +10,60 @@ import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { LocalBotHost, type BotRunPort } from "./host"
 import { BotStore } from "./store"
 
+it.each(["reported", "needs_user"] as const)("only releases a delivered idle task's browser (%s)", async kind => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(db)
+  const bot = store.create({ name: "Reporter", instructions: "", color: "#123456", modelRef: null })
+  const { work, task } = store.createWork({ botId: bot.id, operationId: "read", title: "Report", goal: "Read report" })
+  const nextTurn = Promise.withResolvers<void>()
+  let waiting = false
+  let published = false
+  const schedule = vi.fn<NonNullable<BotRunPort["scheduleWorkBrowserRelease"]>>()
+  const host = new LocalBotHost(store, {
+    onAvailable: () => () => {},
+    workRuntimeStatus: () => ({ available: true, threadExists: true, runActive: false,
+      userInput: { count: 0, questions: [] }, approval: waiting, commands: false, workflow: false,
+      workers: false, pendingResults: false }),
+    scheduleWorkBrowserRelease: schedule,
+    acquire(_bot, turn) {
+      return { release() {}, async execute() {
+        if (turn.id === task.id) {
+          host.recordPreparedInput(turn.id, turn.id, turn.message)
+          host.armWorkResultReview(turn.id, "web-report")
+        } else if (turn.origin.kind === "work_result" && turn.origin.review?.phase === "review") {
+          if (kind === "reported") host.commitWorkResultReview(turn.id, null, [], [], undefined,
+            { messageId: "weekly-report", finalText: "Weekly report" })
+          else host.commitWorkResultReview(turn.id, { kind, summary: "Which report?", evidenceIds: [] }, [])
+        } else if (turn.origin.kind === "work_result" && turn.origin.review?.phase === "publish") {
+          expect(host.acknowledgeWorkResultPublication(turn.id)).toBe(true)
+          expect(host.acknowledgeWorkResultPublication(turn.id)).toBe(false)
+          published = true
+        } else if (turn.requestId === "continue") await nextTurn.promise
+        return { state: "completed", result: "Weekly report" }
+      } }
+    }
+  })
+  try {
+    await vi.waitFor(() => expect(published).toBe(true))
+    if (kind === "needs_user") { expect(schedule).not.toHaveBeenCalled(); return }
+    expect(schedule).toHaveBeenCalledTimes(1)
+    const [scope, id, eligible, groupDelivery] = schedule.mock.calls[0]
+    expect(scope).toBe(`work-${work.id}--${bot.id}`)
+    expect(id).toMatch(/-final$/)
+    expect(groupDelivery).toBeUndefined()
+    expect(eligible()).toBe(true)
+    waiting = true
+    expect(eligible()).toBe(false)
+    waiting = false
+    host.send({ botId: bot.id, workId: work.id, requestId: "continue", message: "Read another page" })
+    expect(eligible()).toBe(false)
+  } finally {
+    nextTurn.resolve()
+    await host.stop()
+    db.close()
+  }
+})
+
 it("lets a running review commit an offline result when a parallel service exits during takeover", async () => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(db)
@@ -381,7 +435,8 @@ function queuedReviewFixture(acceptSupplement = false) {
           const context = host.workResultReview(turn.id)
           if (!context) throw new Error("Private review has no current context")
           review(context)
-          host.commitWorkResultReview(turn.id, { kind: "ready", summary: context.outcome.text, evidenceIds: [] }, [])
+          host.commitWorkResultReview(turn.id, { kind: "ready", summary: context.outcome.text, evidenceIds: [], attachments: ["a".repeat(64)] },
+            [{ sourceTaskId: context.executionTaskId, callId: "delivery", fileIndex: 0 }])
         } else if (turn.origin.kind === "work_result" && turn.origin.review?.phase === "publish") {
           publish(host.workResultPublication(turn.id))
           expect(host.acknowledgeWorkResultPublication(turn.id)).toBe(true)
@@ -466,8 +521,7 @@ it("settles a queued private review when the user stops the main conversation", 
     f.originalMain.release()
     await vi.waitFor(() => expect(f.publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       requestTaskId: original.id, executionTaskId: original.id, kind: "interrupted", finalMessageId: "original-result",
-      attachments: [{ sourceTaskId: original.id, callId: "delivery", fileIndex: 0, file: f.originalFile,
-        finalMessageId: "original-result", assistantMessageId: "original-file-card" }]
+      attachments: []
     })))
     expect(f.acquire.mock.calls.some(([, turn]) => turn.id === oldReview.id)).toBe(false)
     expect(f.review).not.toHaveBeenCalled()
@@ -641,10 +695,7 @@ it("withdraws an exact held repair while delivering its original result and atta
     await vi.waitFor(() => expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       kind: "blocked", executionTaskId: task.id, finalMessageId: "result",
       summary: expect.stringContaining("Original report is available"),
-      attachments: [{
-        sourceTaskId: task.id, callId: "delivery", fileIndex: 0, file,
-        finalMessageId: "result", assistantMessageId: "file-card"
-      }]
+      attachments: []
     })))
     expect(store.getTask(unrelated.task.id).state).toBe("completed")
     const { version } = host.workControlPending(bot.id, work.id)

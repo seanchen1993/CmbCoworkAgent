@@ -1,7 +1,7 @@
 import { BOT_COMMUNICATION_PROMPT } from "../agent/bot-communication-prompt"
 import { describe, expect, it } from "vitest"
 import type { BotDefinition, BotMemory, BotTask } from "../../shared/bots/contracts"
-import { buildBotMemoryPrompt, buildBotPrompt, buildBotTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt } from "./prompt"
+import { buildBotMemoryPrompt, buildBotPrompt, buildBotTurnContext, buildBotWorkTurnContext, buildBotStoppedTaskPrompt, buildBotWorkStatusPrompt } from "./prompt"
 
 const fact = (id: string, content: string): BotMemory => ({
   id,
@@ -35,6 +35,52 @@ const task: BotTask = {
   updatedAt: 1,
   origin: { kind: "user" }
 }
+it("only the independent executor gets the board delivery contract without conflicting reply guidance", () => {
+  const manualPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_review", taskOriginKind: "manual" })
+  expect(manualPrompt).toContain("bot_work_update")
+  expect(manualPrompt).not.toMatch(/bot_work_comment_add|bot_work_report_outcome/)
+  expect(manualPrompt).toContain("When reporting is allowed")
+  expect(manualPrompt).toContain("The host posts the final reply as a comment")
+  expect(manualPrompt).toContain("bot_deliver_files")
+  expect(manualPrompt).toContain("help card with controls to open the browser")
+  expect(manualPrompt).not.toContain("This opens the browser")
+  expect(manualPrompt).not.toContain("Current board status")
+  expect(manualPrompt).toContain("without changing status")
+  expect(manualPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
+  expect(manualPrompt).not.toContain("delivery channel")
+
+  const chatPrompt = buildBotPrompt(bot, { ...task, workId: "w" }, "/tmp", [], undefined, undefined,
+    { boardStatus: "in_progress", taskOriginKind: "chat" })
+  expect(chatPrompt).toContain("delivery channel")
+  expect(chatPrompt).toContain("It does not attach files")
+  expect(chatPrompt).toContain("previously generated file")
+  expect(chatPrompt).toContain("belongs to the parent Bot")
+  expect(chatPrompt).toContain("Q&A-only replies during in_review are NOT forwarded")
+  expect(chatPrompt).not.toContain("Use normal assistant replies for user-visible progress and delivery.")
+
+  const commentTurn = buildBotWorkTurnContext({ ...task, workId: "w", requestId: "board-comment-abc", origin: { kind: "user", boardComment: true } },
+    { boardStatus: "in_review", taskOriginKind: "manual" }, "report")
+  expect(commentTurn).toContain("Task Detail page")
+  expect(commentTurn).toContain("just answer in your final reply")
+  expect(commentTurn).not.toContain("direct user request in your private conversation")
+
+  const rejectTurn = buildBotWorkTurnContext({ ...task, workId: "w", requestId: "board-reject-xyz" },
+    { boardStatus: "in_progress", taskOriginKind: "manual" }, "report")
+  expect(rejectTurn).toContain("Task Detail page")
+  expect(rejectTurn).toContain("Use bot_work_update for the result")
+  const oldTask = { ...task, workId: "w", requestId: "board-comment-abc", legacyWorkUpdates: true as const }
+  const oldBoard = { boardStatus: "in_review", taskOriginKind: "manual" } as const
+  const oldTurn = buildBotPrompt(bot, oldTask, "/tmp", [], undefined, undefined, oldBoard)
+  expect(buildBotWorkTurnContext(oldTask, oldBoard, "report")).toContain("you MUST reply via bot_work_comment_add")
+  expect(oldTurn).toContain("Skip bot_work_report_outcome")
+  expect(oldTurn).not.toContain("bot_work_update")
+
+  const mainPrompt = buildBotPrompt(bot, task, "/tmp")
+  expect(mainPrompt).not.toContain("bot_work_comment_add")
+  expect(mainPrompt).toContain("Use normal assistant replies for user-visible progress and delivery.")
+})
+
 const payload = (prompt: string): Array<{ id: string; content: string }> =>
   JSON.parse(prompt.split("\n").find((line) => line.startsWith("["))!)
 
@@ -42,10 +88,9 @@ describe("Bot asynchronous assignment guidance", () => {
   it("keeps Feature snapshots on the project tool path", () => {
     const prompt = buildBotWorkStatusPrompt({
       items: [],
-      projectTasks: [{ followId: "feature", title: "PRD", phase: "running", state: "active" }],
       hasMore: false
     })
-    expect(prompt).toContain("bot_feature_read")
+    expect(prompt).not.toContain("followId")
     expect(prompt).not.toContain("bot_work_send")
     expect(prompt).not.toContain("bot_work_continue")
   })
@@ -84,6 +129,39 @@ describe("Bot asynchronous assignment guidance", () => {
     expect(BOT_COMMUNICATION_PROMPT).toContain("Send other revisions to the original task with bot_work_send")
     expect(prompt).not.toContain("bot_work_continue first")
     expect(prompt).not.toContain("check each requested acceptance criterion")
+    expect(prompt).not.toContain("Project-mode Feature rules")
+    expect(prompt).not.toContain("Project-mode Feature boundary")
+  })
+
+  it("enables project-mode Feature prompt rules only when task.spaceId is set", () => {
+    const privatePrompt = buildBotPrompt(bot, task, "/workspace")
+    expect(privatePrompt).toContain("Feature access is read-only")
+    expect(privatePrompt).not.toContain("bot_feature_update")
+    const projectMain: BotTask = { ...task, spaceId: "space-1" }
+    const projectMainPrompt = buildBotPrompt(bot, projectMain, "/workspace")
+    expect(projectMainPrompt).toContain("Project-mode Feature rules")
+    expect(projectMainPrompt).toContain("bot_feature_update")
+    expect(projectMainPrompt).not.toContain("owner's private conversation")
+    expect(projectMainPrompt).not.toContain("bot_thread_link")
+    expect(projectMainPrompt).toContain("management.threadId")
+    expect(projectMainPrompt).toContain("use request_user_input")
+    expect(projectMainPrompt).toContain("NEVER implement Feature code or PRDs yourself")
+    expect(projectMainPrompt).toContain("request_user_input, human_gate, biz_retry, approval, or git_commit")
+    expect(projectMainPrompt).toContain("「收件箱」")
+    expect(projectMainPrompt).not.toContain("「待我介入」")
+
+    const projectWork: BotTask = { ...task, spaceId: "space-1", workId: "w-1" }
+    const projectWorkPrompt = buildBotPrompt(bot, projectWork, "/workspace")
+    expect(projectWorkPrompt).toContain("Project-mode Feature boundary")
+    expect(projectWorkPrompt).not.toContain("bot_feature_update")
+    expect(projectWorkPrompt).toContain("never make human decisions")
+    expect(projectWorkPrompt).toContain("「收件箱」")
+    expect(projectWorkPrompt).not.toContain("「待我介入」")
+
+    const nonProjectWork: BotTask = { ...task, workId: "w-2" }
+    const nonProjectWorkPrompt = buildBotPrompt(bot, nonProjectWork, "/workspace")
+    expect(nonProjectWorkPrompt).not.toContain("Project-mode Feature rules")
+    expect(nonProjectWorkPrompt).not.toContain("Project-mode Feature boundary")
   })
 
   const report: BotTask["origin"] = {
@@ -94,6 +172,60 @@ describe("Bot asynchronous assignment guidance", () => {
     executionTaskId: "execution",
     executionState: "completed"
   }
+  const appGroup = { appGroupBindingId: "group-ref", appGroupGrantVersion: 1 }
+  const groupTask: BotTask = {
+    ...task, workId: "w", threadContext: { threadId: "t", revision: 1, groupScopeId: "group-ref",
+      mode: "connect_current", groupLabel: "Group label from history" },
+    origin: { kind: "user", ...appGroup }
+  }
+  const board = { boardStatus: "in_progress", taskOriginKind: "chat" } as const
+
+  it("keeps group delivery facts out of the stable conversation and task prompts", () => {
+    const appMain = { ...groupTask, workId: undefined }
+    const conversation = buildBotPrompt(bot, appMain, "/workspace")
+    expect(conversation).toBe(buildBotPrompt(bot, imTurn, "/workspace"))
+    const routed = { ...appGroup, groupReplySource: { ...imSource, bindingId: appGroup.appGroupBindingId } }
+    expect(conversation).toBe(buildBotPrompt(bot, { ...appMain, origin: { ...report, ...routed } }, "/workspace"))
+    const tasks: BotTask[] = [
+      groupTask,
+      { ...groupTask, origin: { kind: "user", ...routed } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "main", dispatch: "create", ...appGroup } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "main", dispatch: "follow_up", ...routed } },
+      { ...groupTask, origin: { kind: "work", sourceTaskId: "review", dispatch: "repair", ...routed } }
+    ]
+    const system = buildBotPrompt(bot, groupTask, "/workspace", [], undefined, undefined, board)
+    for (const current of tasks) {
+      expect(buildBotPrompt(bot, current, "/workspace", [], undefined, undefined, board)).toBe(system)
+      expect(buildBotWorkTurnContext(current, board, "report")).not.toContain("in your private conversation")
+      expect(buildBotPrompt(bot, current, "/workspace")).not.toContain("in your private conversation")
+    }
+    const imWork = buildBotPrompt(bot, { ...imTurn, workId: "w",
+      origin: { kind: "work", sourceTaskId: "main", dispatch: "create" } }, "/workspace", [], undefined, undefined, board)
+    for (const prompt of [conversation, system, imWork]) {
+      expect(prompt).toContain("authenticated IM conversation belongs to a Zhaohu group")
+      expect(prompt).toContain("replyAudience")
+      expect(prompt).not.toMatch(/private Bot workspace and conversation|bot_send_message|bot_thread_link/)
+      expect(prompt).not.toMatch(/Group label from history|group-ref|group-audience|"replyAudience":/)
+    }
+    expect(system).toContain("bot_work_update")
+    expect(system).toContain("Stage requested files with bot_deliver_files")
+  })
+
+  it("does not infer Zhaohu routing from a shared workspace or an ineligible source", () => {
+    const others: BotTask[] = [
+      { ...groupTask, origin: { kind: "user" } },
+      { ...groupTask, spaceId: "project" },
+      { ...groupTask, threadContext: { ...groupTask.threadContext!, mode: "reuse_bot_thread" } },
+      { ...groupTask, mockSource: { ...imSource, personal: true } },
+      { ...groupTask, origin: { kind: "schedule", scheduleId: "routine", ...appGroup } }
+    ]
+    for (const current of others) expect(buildBotPrompt(bot, current, "/workspace")).not.toContain("Zhaohu group")
+    expect(buildBotWorkTurnContext(others[0], board, "report")).toContain("in your private conversation")
+    const room = buildBotPrompt(bot, { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } }, "/workspace")
+    expect(room).toContain("bot_send_message")
+    expect(room).not.toContain("Zhaohu group")
+  })
+
   it.each([task, imTurn])("keeps the same main prefix for communication and returned results", (source) => {
     const returned = { ...source, origin: report }
     expect(buildBotPrompt(bot, returned, "/workspace")).toBe(buildBotPrompt(bot, source, "/workspace"))
@@ -114,6 +246,19 @@ describe("Bot asynchronous assignment guidance", () => {
     expect(ordinary).not.toMatch(/independent check|combined results|task_result_review/)
     expect(buildBotTurnContext(returned, [], undefined, "independent")).toContain("supplied independentFile")
     expect(buildBotTurnContext(returned, [], undefined, "combine")).toContain("combined results")
+    const partial = buildBotTurnContext(returned, [], undefined, "combine", "partial")
+    expect(partial).toContain("reportStage.pending")
+    expect(partial).not.toContain("one conclusion")
+    expect(buildBotTurnContext(returned, [], undefined, "combine", "remaining")).toContain("Do not repeat earlier deliveries")
+    const failure = buildBotTurnContext(returned, [], undefined, "combine", "failure")
+    expect(failure).toContain("bot_work_result_continue")
+    expect(failure).toContain("BOT_ROUTINE_SILENT")
+    expect(failure).not.toMatch(/one conclusion|Report the available results now/)
+    const held: BotTask = { ...source, origin: { ...report, executionState: "failed",
+      review: { phase: "review", requestTaskId: "source", previewInWork: true } } }
+    const check = buildBotTurnContext(held, [], undefined, "combine", "failure")
+    expect(check).toContain("Keep this check private")
+    expect(check).not.toMatch(/AFTER approving release|briefly explain the blocker/)
   })
   const noDispatch: Array<[string, BotTask]> = [
     ["report", { ...task, origin: report }],
@@ -424,12 +569,9 @@ describe("Bot private memory context", () => {
       { ...fact("own", "OWN_GROUP_MARKER"), scope: { kind: "group", groupId: "g" } },
       { ...fact("other", "OTHER_GROUP_MARKER"), scope: { kind: "group", groupId: "h" } }
     ]
-    const group = buildBotPrompt(
-      bot,
-      { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } },
-      "/group",
-      memories
-    )
+    const member: BotTask = { ...task, origin: { kind: "group", groupId: "g", messageId: "m" } }
+    const group = buildBotTurnContext(member, memories)
+    expect(buildBotPrompt(bot, member, "/group", memories)).not.toContain("OWN_GROUP_MARKER")
     expect(payload(group).map((entry) => entry.id)).toEqual(["shared", "own"])
     const privatePrompt = buildBotTurnContext(task, memories)
     expect(payload(privatePrompt).map((entry) => entry.id)).toEqual(["private", "shared"])

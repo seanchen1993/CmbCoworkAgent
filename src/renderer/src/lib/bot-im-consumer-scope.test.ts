@@ -54,6 +54,7 @@ vi.mock("react", async (original) => ({
   useCallback: (callback: unknown) => callback,
   useMemo: (factory: () => unknown) => factory(),
   useEffect: () => {},
+  useLayoutEffect: () => {},
   useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot()
 }))
 vi.mock("./thread-context", () => ({
@@ -80,30 +81,47 @@ vi.mock("./use-resource-preview-request", () => ({ useResourcePreviewRequest: ()
   request: previews.request() ?? { filePath: "/snapshot/report.md", markdownBasePath: "/original/Report.md", intentId: 1 },
   clear: vi.fn()
 }) }))
-vi.mock("../components/tabs/FileViewer", () => ({ FileViewer: () => null }))
+vi.mock("../components/tabs/lazy-file-viewer", () => ({ LazyFileViewer: () => null }))
 
 import { BotConversationTools } from "../components/bots/BotConversationTools"
+import { ImMentionLabels } from "../components/bots/ImMentionLabels"
 import { BotHistorySources } from "../components/bots/BotHistorySources"
 import { BotDeliveredFile, BotDeliveredFiles } from "../components/bots/BotDeliveredFile"
 import { BotFileDeliveryPreview, BotMessageFilePreview } from "../components/bots/BotMessageFilePreview"
 import { BotBrowserHelpCard } from "../components/bots/BotBrowserHelpCard"
-import { FileViewer } from "../components/tabs/FileViewer"
-import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext } from "../components/chat/chat-presentation-context"
+import { LazyFileViewer as FileViewer } from "../components/tabs/lazy-file-viewer"
+import { ChatHistorySourceContext, ChatToolPresentationContext, ChatFilePresentationContext, ChatMessagePresentationContext, ChatUserTextPresentationContext } from "../components/chat/chat-presentation-context"
 import { toast } from "sonner"
 
-function find(element: unknown, type: unknown): ReactElement<Record<string, any>> | undefined {
+function find(element: unknown, type: unknown, label?: string): ReactElement<Record<string, any>> | undefined {
   if (!isValidElement<Record<string, any>>(element)) return undefined
-  if (element.type === type) return element
+  if (element.type === type && (!label || element.props["aria-label"]?.startsWith(label))) return element
   if (element.type === BotFileDeliveryPreview)
-    return find(BotFileDeliveryPreview(element.props as Parameters<typeof BotFileDeliveryPreview>[0]), type)
+    return find(BotFileDeliveryPreview(element.props as Parameters<typeof BotFileDeliveryPreview>[0]), type, label)
   for (const child of Children.toArray(element.props.children)) {
-    const result = find(child, type)
+    const result = find(child, type, label)
     if (result) return result
   }
   return undefined
 }
 
 describe("Bot conversation scoped consumers", () => {
+  it("keeps a project's one-off group mention visible after the composer returns to private input", () => {
+    const task = { id: "turn", requestId: "post", state: "completed", botId: "bot", threadId: "project-main",
+      origin: { kind: "user", mentionLabels: ["李明"] } } as BotTask
+    const message = { id: task.requestId, role: "user", content: "请确认" }
+    const render = (projectMainThreadId?: string) => {
+      const tree = BotConversationTools({
+        client: { hostId: "local" } as BotClient, botId: task.botId, conversationThreadId: task.threadId,
+        projectMainThreadId, bots: [], tasks: [task], children: null
+      })
+      const present = find(tree, ChatUserTextPresentationContext.Provider)!.props.value
+      return present(message, message.content)
+    }
+    expect(find(render(task.threadId), ImMentionLabels)?.props.labels).toEqual(["李明"])
+    expect(render()).toBe(message.content)
+  })
+
   it("keeps current live and original archived work deliveries, without reviving copied Fork attachments", () => {
     const tree = BotConversationTools({ client: { hostId: "local" } as BotClient, botId: "bot", desktopWorkId: "current",
       conversationThreadId: "native", tasks: [], bots: [], children: null })
@@ -150,8 +168,8 @@ describe("Bot conversation scoped consumers", () => {
         expect(card.key).toBe(requestId)
         const rendered = BotWorkInstruction(card.props)
         const [heading, body] = Children.toArray(rendered.props.children) as ReactElement<{ children: string }>[]
-        expect(heading.props.children).toBe(label)
-        expect(body.props.children).toBe(`📎 Report.txt\n\n${instruction}`)
+        expect(find(heading, "span")?.props.children).toBe(label)
+        expect(find(Children.toArray(body.props.children)[0], "div")?.props.children).toBe(`📎 Report.txt\n\n${instruction}`)
       }
     }
   )
@@ -223,10 +241,7 @@ describe("Bot conversation scoped consumers", () => {
     const cards = [find(BotDeliveredFiles(receipt.props as Parameters<typeof BotDeliveredFiles>[0]), BotDeliveredFile)!, file({ filePath: "/linked/report.md", threadId: "thread" })]
     for (const card of cards) {
       const rendered = BotDeliveredFile(card.props as Parameters<typeof BotDeliveredFile>[0])
-      const buttons = Children.toArray(rendered.props.children) as ReactElement<
-        Record<string, any>
-      >[]
-      buttons[1].props.onClick()
+      find(rendered, "button", "保存 ")!.props.onClick()
     }
     const preview = BotMessageFilePreview({ client, botId: "bot", ...scope, threadId: "thread", name: "Result" })
     find(preview, "button")!.props.onClick()
@@ -260,6 +275,7 @@ describe("precise Bot history sources", () => {
 
   function setup() {
     stateWrites.length = 0
+    navigation.route.mainView = "bots"
     navigation.route.showCustomizeView = false
     navigation.threads = []
     navigation.getThread.mockReset().mockResolvedValue(row)
@@ -278,14 +294,14 @@ describe("precise Bot history sources", () => {
     const authorizeDeliveredFile = vi.fn(async () => ({ filePath: "/saved/exact.md", grant: "exact-grant",
       expiresAt: Date.now() + 300_000, markdownBasePath: "/original/exact.md" }))
     const openSource = (options: {
-      hostId?: string; imConversationId?: string; groupId?: string; conversationThreadId?: string
+      hostId?: string; imConversationId?: string; groupId?: string; conversationThreadId?: string; projectMainThreadId?: string
     } = {}) => {
       const tree = BotConversationTools({
         client: { hostId: options.hostId ?? "local", conversations: { resolveHistory, expose },
           works: { resolveSource, get }, authorizeDeliveredFile } as unknown as BotClient,
         botId: "bot", conversationThreadId: options.conversationThreadId ?? "main",
         bots: [{ id: "bot", threadId: "main" } as BotDefinition], tasks: [],
-        imConversationId: options.imConversationId, groupId: options.groupId,
+        imConversationId: options.imConversationId, groupId: options.groupId, projectMainThreadId: options.projectMainThreadId,
         onOpenWork, onPreviewWork, children: null
       })
       return find(tree, ChatHistorySourceContext.Provider)!.props.value as (href: string) => Promise<void>
@@ -303,7 +319,7 @@ describe("precise Bot history sources", () => {
     f.resolveSource.mockResolvedValueOnce(detached ? { ...target, detached: true } : target)
     const attachment = { ...source, callId: "original-call", fileIndex: 3 }
     await f.openSource()(botWorkAttachmentHref(attachment))
-    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source)
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, undefined)
     const exactSource = { threadId, assistantMessageId: source.messageId, callId: attachment.callId, fileIndex: 3 }
     expect(f.authorizeDeliveredFile).toHaveBeenCalledExactlyOnceWith(exactSource)
     const preview = stateWrites.find(state => state?.ownerThreadId === "main")
@@ -320,6 +336,18 @@ describe("precise Bot history sources", () => {
     expect(f.onOpenWork).not.toHaveBeenCalled()
     expect(useChatSourceNavigation.getState().target).toBeNull()
     expect(previews.open).not.toHaveBeenCalled()
+  })
+
+  it("authorizes both the original work and its attachment in the selected project main chat", async () => {
+    const f = setup()
+    const projectMainThreadId = "project-main"
+    await f.openSource({ conversationThreadId: projectMainThreadId, projectMainThreadId })(
+      botWorkAttachmentHref({ ...source, callId: "original", fileIndex: 0 }))
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, projectMainThreadId)
+    expect(f.authorizeDeliveredFile).toHaveBeenCalledExactlyOnceWith({
+      threadId, assistantMessageId: source.messageId, callId: "original", fileIndex: 0, projectMainThreadId
+    })
+    expect(stateWrites.some(state => state?.ownerThreadId === projectMainThreadId)).toBe(true)
   })
 
   it.each([{ hostId: "remote" }, { imConversationId: "im" }, { groupId: "group" },
@@ -408,6 +436,7 @@ describe("precise Bot history sources", () => {
     const exactTarget = kind === "detached" ? { ...target, detached: true as const } : target
     f.resolveSource.mockResolvedValueOnce(exactTarget)
     if (kind === "bound") {
+      navigation.route.mainView = "thread"
       navigation.getThread.mockResolvedValueOnce({ ...row, metadata: {
         ...row.metadata, botHostId: "local", botId: "bot", botWorkId: work.id,
         botLocalConversation: true, botAudienceKey: "desktop", botWorkOrigin: "existing"
@@ -426,7 +455,7 @@ describe("precise Bot history sources", () => {
     expect(f.onOpenWork).not.toHaveBeenCalled()
     expect(f.onPreviewWork).not.toHaveBeenCalled()
     if (kind === "ordinary") expect(f.resolveHistory).toHaveBeenCalledExactlyOnceWith("bot", ordinarySource)
-    else expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source)
+    else expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, undefined)
     if (kind === "bound") {
       expect(f.get).toHaveBeenCalledExactlyOnceWith("bot", source.workId)
       expect(f.expose).toHaveBeenCalledExactlyOnceWith("bot", source.workId)
@@ -434,6 +463,19 @@ describe("precise Bot history sources", () => {
       expect(f.get).not.toHaveBeenCalled()
       expect(f.expose).not.toHaveBeenCalled()
     }
+  })
+
+  it.each(["desktop", "project"])("keeps %s task links in Bots and publishes their exact anchor", async kind => {
+    const f = setup()
+    const projectMainThreadId = kind === "project" ? "project-main" : undefined
+    if (projectMainThreadId) f.get.mockResolvedValueOnce({ ...work, spaceId: "alpha",
+      parentThreadId: projectMainThreadId, audienceKey: "space:alpha", conversation: undefined })
+    await f.openSource({ conversationThreadId: projectMainThreadId, projectMainThreadId })(botWorkHistoryHref(source))
+    expect(f.resolveSource).toHaveBeenCalledExactlyOnceWith("bot", source, projectMainThreadId)
+    expect(f.onOpenWork).toHaveBeenCalledExactlyOnceWith(source.workId)
+    expect(useChatSourceNavigation.getState().target).toEqual(target)
+    expect(navigation.selectThread).not.toHaveBeenCalled()
+    expect(f.expose).not.toHaveBeenCalled()
   })
 
   it.each(["remote", "im"])("retains the original work navigation for %s", async (kind) => {

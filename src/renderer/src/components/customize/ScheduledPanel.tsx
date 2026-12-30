@@ -3,6 +3,7 @@ import { Clock, Info, Play, Square, Loader2, Pencil, Plus, Trash2, Sun } from "l
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
+import { scheduledTaskModelLabel } from "@/lib/scheduled-task-models"
 import { cn } from "@/lib/utils"
 import type { ScheduledTask } from "@/types"
 import { CreateScheduledTaskDialog } from "./CreateScheduledTaskDialog"
@@ -43,11 +44,6 @@ function formatDate(iso: string | null): string {
   if (!iso) return "-"
   const d = new Date(iso)
   return d.toLocaleString()
-}
-
-function resolveModelName(modelId: string | null, modelMap: Map<string, string>): string {
-  if (!modelId) return "-"
-  return modelMap.get(modelId) ?? modelId
 }
 
 export function ScheduledPanel(): React.JSX.Element {
@@ -323,7 +319,9 @@ export function ScheduledPanel(): React.JSX.Element {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-medium text-muted-foreground">模型</label>
-                  <p className="mt-1 text-sm">{resolveModelName(selectedTask.modelId, modelMap)}</p>
+                  <p className="mt-1 break-words text-sm">
+                    {scheduledTaskModelLabel(selectedTask, modelMap.get(selectedTask.modelId ?? ""))}
+                  </p>
                 </div>
                 <div>
                   <label className="text-xs font-medium text-muted-foreground">执行频率</label>

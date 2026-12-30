@@ -1,3 +1,4 @@
+import { readConversationRounds } from "../../shared/dashboard-conversation-rounds"
 import { parseToolUsageAggs } from "../../shared/dashboard-tool-usage"
 import {
   makeDashboardCodeStats,
@@ -241,6 +242,7 @@ function projectOverviewTrace(
     checkCancelled
   )
   return {
+    conversationRounds: readConversationRounds(aggs.conversation_rounds),
     totalCalls: aggValue(aggs.total_calls),
     activeUsers: aggValue(aggs.active_users),
     avgDurationMs: aggValue(aggs.avg_duration),

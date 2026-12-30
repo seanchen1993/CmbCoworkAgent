@@ -1,0 +1,74 @@
+--- probe.cjs
++++ probe.cjs
+@@ -15,2 +14,0 @@
+-const { BotWorkBoardLifecycle } = require("../../../../src/main/bots/work-board-lifecycle.ts")
+-const { parseBotWorkAttachmentHref } = require("../../../../src/shared/bots/work-history.ts")
+@@ -32,2 +30 @@
+-inputs.legacy=inputs.manual
+-assert(process.argv[2] === "--live" && ["manual", "legacy", "direct", "repair", "race", "pages"].includes(scenario))
++assert(process.argv[2] === "--live" && ["manual", "direct", "repair", "race", "pages"].includes(scenario))
+@@ -56 +53 @@
+-const limits = {manual:11,legacy:9,direct:5,repair:8,race:5,pages:15}
++const limits = {manual:11,direct:5,repair:8,race:5,pages:15}
+@@ -103,6 +99,0 @@
+-    if(role==="review") {
+-      const context=text(user)
+-      observed.askedToRetry=context.includes("重试一次")
+-      observed.continueHint=context.includes("Check the original request for authorized retries")
+-      observed.selectHint=context.includes("The files in fileChoices are staged")
+-    }
+@@ -255 +246 @@
+-        if(scenario==="pages"||scenario==="repair") {
++        if(scenario==="pages") {
+@@ -257 +247,0 @@
+-          step.mainTools=main.flatMap(m=>m.tool_calls??[]).map(c=>reducedCall(c,main))
+@@ -265,23 +254,0 @@
+-          const links=main.filter(m=>m.role==="assistant").flatMap(m=>
+-            [...text(m.content).matchAll(/\[[^\]]+\]\((#bot-history\/[^)\s]+)\)/g)]
+-              .map(([,href])=>parseBotWorkAttachmentHref(href)).filter(Boolean))
+-          step.publishedPngs=[]
+-          step.linkCount=links.length
+-          for (const {callId,fileIndex,...history} of links) {
+-            assert.equal(history.workId,work.id)
+-            const path=await page.evaluate(async ({botId,history,callId,fileIndex})=>{
+-              const api=window.api.bots,target=await api.works.resolveSource(botId,history)
+-              const file=await api.authorizeDeliveredFile({threadId:target.threadId,assistantMessageId:target.messageId,callId,fileIndex})
+-              return file.filePath
+-            },{botId:bot.id,history,callId,fileIndex})
+-            const source=JSON.parse(ms.find(m=>m.role==="tool"&&m.tool_call_id===callId).content).files[fileIndex]
+-            const png=path=>{
+-              assert(fs.realpathSync(path).startsWith(fs.realpathSync(root)+"/"))
+-              const bytes=fs.readFileSync(path)
+-              assert.equal(bytes.subarray(0,8).toString("hex"),"89504e470d0a1a0a")
+-              return {size:bytes.length,sha256:hash(bytes)}
+-            }
+-            const published=png(path)
+-            const matches=published.sha256===png(source.attachmentPath??source.filePath).sha256 && published.size===source.size
+-            step.publishedPngs.push({...published,matches})
+-          }
+@@ -315 +282 @@
+-  const manual=["race","manual","legacy"].includes(scenario)
++  const manual=["race","manual"].includes(scenario)
+@@ -321,7 +287,0 @@
+-    if(scenario==="legacy"){
+-      phase=scenario
+-      new BotWorkBoardLifecycle(store).startWork({workId:work.id,expectedVersion:work.version,operationId:randomUUID()})
+-      const db=new DatabaseSync(dbFile)
+-      try {assert.equal(db.prepare("UPDATE bot_tasks SET work_update_version=NULL WHERE work_id=? AND state='queued'").run(work.id).changes,1)}
+-      finally {db.close()}
+-    }
+@@ -335 +294,0 @@
+-    if(scenario==="legacy")return
+@@ -341,12 +299,0 @@
+-  if(scenario==="legacy"&&first.status==="in_review"){
+-    const receipts=async()=>page.evaluate(async id=>(await window.api.threads.getMessages(id))
+-      .filter(m=>m.role==="tool" || m.tool_calls?.length).map(m=>[m.id,m.tool_calls,m.content,m.tool_call_id]),first.thread)
+-    const old=await receipts()
+-    await app.close()
+-    await boot()
+-    const changed=await execute("reject",()=>boardAction("rejectReview",{feedback:inputs.reject}))
+-    const asked=await execute("question",()=>boardAction("comment",{message:inputs.question,questionOnly:true}))
+-    report.reviewPreserved=changed.summary===asked.summary
+-    report.historyPreserved=old.length>0&&hash(text(old))===hash(text((await receipts()).slice(0,old.length)))
+-    report.threadPreserved=first.thread===changed.thread&&first.thread===asked.thread
+-  }

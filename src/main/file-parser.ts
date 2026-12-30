@@ -222,7 +222,7 @@ async function parseAttachmentBuffer(
     case ".xlsx":
     case ".xls":
       {
-        const labels = ext === ".xlsx" && archive ? spreadsheetImageLabels(archive, images) : undefined
+        const labels = ext === ".xlsx" && archive ? spreadsheetImageLabels(archive, images, (await import("xlsx")).utils.encode_cell) : undefined
         content = page ? "" : await parseExcel(buffer, textSource, labels, checkCancelled, legacy?.legacySheetLayout, noteClip)
       }
       break

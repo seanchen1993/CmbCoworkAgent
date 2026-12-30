@@ -20,7 +20,7 @@ import {
 } from "../../../shared/design-market"
 import { normalizeSemVer, parseSemVer } from "../../../shared/design-market-semver"
 import { marketplaceApiUrl, marketplaceEndpoints } from "../../../shared/marketplace-api"
-import { redactAndTruncateSensitiveText } from "../../log-redaction"
+import { readMarketplaceFailure } from "../marketplace-error"
 import { LocalDesignMarketTransport } from "./market-http"
 import {
   DesignMarketService,
@@ -51,34 +51,6 @@ interface MarketplaceItem {
 }
 
 type MarketplaceCatalog = Record<Kind, MarketplaceItem[]>
-
-async function readMarketplaceFailure(response: Response, credential: string): Promise<string> {
-  const reader = response.body?.getReader()
-  if (!reader) return ""
-  const chunks: Uint8Array[] = []
-  let bytes = 0
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      bytes += value.byteLength
-      if (bytes > 4096) return ""
-      chunks.push(value)
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
-    const detail = [body?.detail, body?.message, body?.error].find(
-      (value): value is string => typeof value === "string" && Boolean(value.trim())
-    )
-    return detail
-      ? redactAndTruncateSensitiveText(detail.replaceAll(credential, "[REDACTED]").trim(), 240)
-      : ""
-  } catch {
-    return ""
-  } finally {
-    await reader.cancel().catch(() => undefined)
-    reader.releaseLock()
-  }
-}
 
 function checkMetadata(item: MarketplaceItem, maxBytes: number) {
   const version = parseSemVer(item.version)

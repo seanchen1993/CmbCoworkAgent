@@ -181,8 +181,13 @@ async function main(): Promise<void> {
           ?.getAttribute("data-sidebar-thread-id") === id,
       first[0]
     )
-    await page.getByRole("button", { name: "会话排序", exact: true }).click()
-    await page.getByRole("menuitem", { name: /最近更新/ }).click()
+    const openSort = async () => {
+      await page!.locator('[data-sidebar-section="workspaces"]').hover()
+      await page!.getByRole("button", { name: "工作区与会话排序", exact: true }).click()
+    }
+    await openSort()
+    await page.getByRole("group", { name: "工作区内会话排序" })
+      .getByRole("menuitemradio", { name: /最近更新/ }).click()
     await page.waitForFunction(async () => (await window.api.threads.sidebarPreferences()).sort === "updated")
     await row(older).click()
     await page.waitForFunction(
@@ -248,11 +253,13 @@ async function main(): Promise<void> {
     pass("chat sidebar pin, move, sort, restore, unpin and stale identity checks")
     const paths = ["order-alpha", "order-beta"].map((name) => join(isolated, name))
     for (const path of paths) mkdirSync(path)
-    await page.evaluate(async (folders) => {
+    const workspaceChats = await page.evaluate(async (folders) => {
+      const ids = []
       for (const workspacePath of folders) {
-        await window.api.threads.create({ title: "工作区排序验证", workspacePath })
+        ids.push((await window.api.threads.create({ title: "工作区排序验证", workspacePath })).thread_id)
       }
-    }, paths)
+      return ids
+    }, [...paths, paths[1]])
     await app.evaluate(({ BrowserWindow }) => {
       for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
     })
@@ -269,8 +276,33 @@ async function main(): Promise<void> {
     const title = groups.nth(1).getByText("order-beta", { exact: true })
     await title.click()
     assert.equal(await groups.nth(1).locator("[data-sidebar-thread-id]").count(), 0)
+    const activity = async (threadId: string, type: "started" | "done" | "error") => {
+      await app!.evaluate(({ BrowserWindow }, event) => {
+        for (const win of BrowserWindow.getAllWindows()) {
+          win.webContents.send("scheduler:thread-activity", event)
+        }
+      }, { threadId, type })
+    }
+    const running = '[aria-description="有会话正在运行"]'
+    const betaRunning = groups.nth(1).locator(running)
+    await activity(workspaceChats[1], "started")
+    await betaRunning.waitFor()
+    assert.equal(await heading.locator(running).count(), 0)
+    await activity(workspaceChats[2], "started")
+    await activity(workspaceChats[1], "done")
+    await section("workspaces").click()
+    await page.locator(`[data-sidebar-section="workspaces"]${running}`).waitFor()
+    await section("workspaces").click()
+    await betaRunning.waitFor()
     await title.click()
     await groups.nth(1).locator("[data-sidebar-thread-id]").first().waitFor()
+    assert.equal(await betaRunning.count(), 0)
+    await title.click()
+    await betaRunning.waitFor()
+    await activity(workspaceChats[2], "error")
+    await betaRunning.waitFor({ state: "detached" })
+    await title.click()
+    pass("collapsed workspace and section track two background runs until the last one stops")
     const dragTitle = async () => {
       await title.hover()
       const destination = await heading.boundingBox()
@@ -322,7 +354,38 @@ async function main(): Promise<void> {
         ? (document.activeElement as HTMLElement).dataset.workspaceLabel : undefined),
       "order-beta"
     )
-    await page.getByRole("button", { name: "会话排序", exact: true }).click()
+    const manualRanks = await page.evaluate(() => localStorage.getItem("threads:workspaceOrder:v1"))
+    const chooseWorkspaceSort = async (name: string) => {
+      await openSort()
+      await page!.getByRole("group", { name: "工作区排序", exact: true })
+        .getByRole("menuitemradio", { name, exact: true }).click()
+      await page!.getByRole("menu").waitFor({ state: "hidden" })
+    }
+    const firstHeader = page.locator("[data-workspace-header]:visible").first()
+    await chooseWorkspaceSort("工作区名称")
+    await firstHeader.getByText("order-alpha", { exact: true }).waitFor()
+    assert.equal(await page.locator("[data-workspace-handle]").count(), 0)
+    await page.reload()
+    await firstHeader.getByText("order-alpha", { exact: true }).waitFor()
+    assert.equal(await page.locator("[data-workspace-handle]").count(), 0)
+    await page.evaluate(async (id) => {
+      await window.api.threads.update(id, { title: "最近更新的会话" })
+    }, workspaceChats[0])
+    await app.evaluate(({ BrowserWindow }) => {
+      for (const win of BrowserWindow.getAllWindows()) win.webContents.send("threads:changed")
+    })
+    await row(workspaceChats[0]).getByText("最近更新的会话", { exact: true }).waitFor()
+    await chooseWorkspaceSort("最新会话创建时间")
+    await firstHeader.getByText("order-beta", { exact: true }).waitFor()
+    await chooseWorkspaceSort("最近更新")
+    await firstHeader.getByText("order-alpha", { exact: true }).waitFor()
+    await chooseWorkspaceSort("手动拖拽")
+    await waitFirst("order-beta")
+    assert.equal(await page.evaluate(() => localStorage.getItem("threads:workspaceOrder:v1")), manualRanks)
+    assert.equal((await page.evaluate(() => window.api.threads.sidebarPreferences())).sort, "updated")
+    assert.deepEqual(await pinnedIds(), [first[0]])
+    pass("workspace sorting persists independently and restores the previous manual order")
+    await openSort()
     await page.getByRole("menuitem", { name: "恢复默认工作区排序" }).click()
     await page.getByRole("button", { name: "恢复默认排序", exact: true }).click()
     await page.waitForFunction(() => localStorage.getItem("threads:workspaceOrder:v1") === null)

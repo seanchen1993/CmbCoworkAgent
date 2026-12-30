@@ -1,3 +1,5 @@
+import { createAgentToolPhases } from "../agent-tool-phases"
+import type { AgentToolBatch, ObserveTool } from "../../../shared/tool-phase"
 import { randomUUID } from "crypto"
 import { RepetitionRecoveryError, RepetitionRun, RepetitionTurn, repetitionFailure } from "../repetition-recovery"
 import { inspectFinalAssistantMessage } from "../turn-completion-integrity"
@@ -97,10 +99,12 @@ export interface WorkflowSubagentRuntime {
 }
 
 export interface WorkflowSubagentDeps {
+  desktopAgentPhases?: boolean
   streamChecks?: RepetitionTurn["checks"]
   repetitionChannels?: () => ReadonlySet<string> | undefined
   /** Creates a one-shot agent runtime for a subagent thread. */
   createRuntime: (options: {
+    observeAgentTool?: ObserveTool
     repetitionRun?: RepetitionRun
     threadId: string
     agentId: string
@@ -160,6 +164,7 @@ export interface RunWorkflowSubagentRequest {
    * keep it non-throwing and cheap. Undefined for all non-display callers.
    */
   onValues?: (snapshot: WorkflowAgentDisplaySnapshot) => void
+  onPhases?: (batch: AgentToolBatch | null) => void
 }
 
 interface StructuredOutputLogContext {
@@ -347,6 +352,9 @@ function createWorkflowSubagentTrace(
       workflowPhase,
       workflowAgentLabel: request.label,
       harnessFeature: parent.harnessFeature,
+      conversation: parent.conversation,
+      botTrace: parent.botTrace,
+      triggerSource: parent.triggerSource,
       includeSkillEval: false
     },
     "Workflow"
@@ -373,6 +381,7 @@ async function runOnce(
   // Subagent lifetime signal: parent abort, plus optional per-agent timeout when
   // CMB_WORKFLOW_AGENT_TIMEOUT_MS is configured.
   const controller = new AbortController()
+  const phases = request.onPhases && createAgentToolPhases(request.onPhases)
   const onParentAbort = (): void => controller.abort()
   request.signal.addEventListener("abort", onParentAbort, { once: true })
   const timeoutTimer =
@@ -488,6 +497,7 @@ async function runOnce(
       : rolePrompt
 
     const { runtime, modelFellBack } = await createRuntimeWithModelFallback(deps, {
+      observeAgentTool: phases?.observe,
       repetitionRun,
       threadId,
       agentId,
@@ -563,6 +573,7 @@ async function runOnce(
 
         await delay(500, controller.signal)
         throwIfAborted(controller.signal, request.signal, timeoutMs)
+        phases?.reset()
         return consume(null)
       }
     }
@@ -629,6 +640,7 @@ async function runOnce(
         id: retryPromptId,
         expectedIndex: snapshotMessages(snapshot).length + repairMessages.length
       }
+      phases?.reset()
       snapshot = await generate([...repairMessages, retryMessage])
       latestSnapshot = snapshot
       checkSnapshot(snapshot)
@@ -737,6 +749,7 @@ async function runOnce(
     // completion) so any child process the subagent left tied to this signal
     // is torn down — mirrors the coordinator worker's background-task cancel.
     controller.abort()
+    phases?.reset()
     repetitionRun?.finishRun()
     if (turn) turn.retrying = false
     await deps.cleanupThread(threadId).catch((cleanupError) => {
@@ -761,6 +774,7 @@ export function isModelUnavailableError(error: unknown): boolean {
 export async function createRuntimeWithModelFallback(
   deps: WorkflowSubagentDeps,
   options: {
+    observeAgentTool?: ObserveTool
     repetitionRun?: RepetitionRun
     threadId: string
     agentId: string
@@ -776,6 +790,7 @@ export async function createRuntimeWithModelFallback(
   }
 ): Promise<{ runtime: WorkflowSubagentRuntime; modelFellBack: boolean }> {
   const baseOptions = {
+    ...(options.observeAgentTool && { observeAgentTool: options.observeAgentTool }),
     repetitionRun: options.repetitionRun,
     threadId: options.threadId,
     agentId: options.agentId,

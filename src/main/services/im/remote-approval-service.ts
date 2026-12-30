@@ -48,11 +48,13 @@ interface RemoteApprovalRoute {
   principalId: string
   conversationKey: string
   threadId: string
+  workId?: string
   subjectKind?: "design"
   workspacePath: string
   prefix: string
   botEventId?: string
   botBindingRef?: string
+  sendAppApprovalNotice?: (requestId: string) => boolean
   kind?: "dm" | "group"
   isCurrent?: () => boolean
 }
@@ -409,6 +411,7 @@ export class ImRemoteApprovalService {
     decision: "approve" | "reject"
     principalId: string
     conversationKey: string
+    isCurrent?: () => boolean
   }): Promise<string> {
     return this.resolveApproval(input, false)
   }
@@ -419,6 +422,7 @@ export class ImRemoteApprovalService {
       decision: "approve" | "reject"
       principalId: string
       conversationKey: string
+      isCurrent?: () => boolean
     },
     ownerVerifiedCard: boolean
   ): Promise<string> {
@@ -437,7 +441,7 @@ export class ImRemoteApprovalService {
     ) {
       return "该审批短码不属于当前招乎会话。"
     }
-    if (pendingCode.route.isCurrent && !pendingCode.route.isCurrent())
+    if (pendingCode.route.isCurrent?.() === false || input.isCurrent?.() === false)
       return "此 Bot 连接已变化，请回到桌面确认。"
     // Group text events identify the binding owner, not the human sender. Only
     // the gateway's owner-checked card callback can authorize a local operation.
@@ -479,8 +483,16 @@ export class ImRemoteApprovalService {
       return "无法安全写入远程审批审计，本次决定未执行；请重试或回到桌面确认。"
     }
 
-    if (pendingCode.route.isCurrent && !pendingCode.route.isCurrent()) {
-      await this.dependencies.audits.remove(pendingCode.requestId)
+    // Revoking the inbound command need not revoke the original waiting task.
+    // Release its code only after undoing the uncommitted audit.
+    if (pendingCode.route.isCurrent?.() === false || input.isCurrent?.() === false) {
+      try {
+        await this.dependencies.audits.remove(pendingCode.requestId)
+      } finally {
+        if (input.isCurrent && this.dependencies.broker.get(pendingCode.requestId) === registration &&
+            pendingCode.route.isCurrent?.() !== false && !this.codes.has(code))
+          this.codes.set(code, pendingCode)
+      }
       return "此 Bot 连接已变化，请回到桌面确认。"
     }
     const result = this.dependencies.broker.decide({
@@ -588,10 +600,16 @@ export class ImRemoteApprovalService {
 
   private async handlePending(registration: Readonly<ApprovalBrokerRegistration>): Promise<boolean | void> {
     const settings = this.dependencies.getSettings()
-    if (!settings.enabled || !settings.remoteApprovalEnabled) return
+    const group = botInteractionRoutes.queuedGroup(registration.threadId)
+    if (!settings.enabled || !settings.remoteApprovalEnabled || (group && !botInteractionRoutes.available(group))) {
+      return group?.sendAppApprovalNotice?.(registration.request.id)
+    }
     const route = this.resolveRoute(registration.threadId, registration.runtimeThreadId)
     if (!route) return
     const presentation = presentationFor(registration.request, route.workspacePath)
+    if (!presentation.approvable && route.sendAppApprovalNotice) {
+      return route.sendAppApprovalNotice(registration.request.id)
+    }
     let code: RemoteApprovalCode | null = null
     if (presentation.approvable) {
       code = {
@@ -623,7 +641,16 @@ export class ImRemoteApprovalService {
             ? "处理后会同步更新 App 中的审批状态。"
             : "短码单次有效，在本轮等待期间一直可用。"
         ].join("\n")
-      : [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join("\n")
+      : route.workId && presentation.operation === "git_commit" &&
+          registration.runtimeThreadId === route.threadId && registration.threadId === route.threadId
+        ? [
+            `${route.prefix}等待确认 Git 提交`,
+            "在 App 打开这项任务，可查看改动并确认提交。",
+            route.kind === "group"
+              ? "要跳过本次提交，请在群里 @Bot，说明这项任务接下来怎么做。"
+              : "要跳过本次提交，请告诉 Bot 这项任务接下来怎么做。"
+          ].join("\n")
+        : [`${route.prefix}需要在桌面确认`, presentation.detail, DESKTOP_ONLY_WAIT_NOTICE].join("\n")
     const replies = buildImProactiveReplies({
       deliveryId: `approval-request:${registration.request.id}`,
       conversationKey: route.conversationKey,
@@ -810,6 +837,11 @@ export class ImRemoteApprovalService {
     route: RemoteApprovalRoute,
     reason: string
   ): Promise<boolean> {
+    if (route.sendAppApprovalNotice) {
+      if (!this.dependencies.broker.get(registration.request.id) || route.isCurrent?.() === false)
+        return false
+      return route.sendAppApprovalNotice(registration.request.id)
+    }
     const queued = await this.dependencies.events.enqueueProactiveReplies(
       buildImProactiveReplies({
         deliveryId: `approval-request:${registration.request.id}`,

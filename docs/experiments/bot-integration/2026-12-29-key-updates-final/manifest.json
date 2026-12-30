@@ -1,0 +1,68 @@
+{
+  "capturedAt": "2026-12-29T06:46:44.624Z",
+  "branch": "codex/merge-uat-into-bot-beta",
+  "commit": "d47df3dd43f80a5c3ac152db2eff428d57118e98",
+  "dirty": true,
+  "sourceFilesAtArchive": {
+    "src/main/bots/store.ts": "c94863f1a708cdfac9a2e9828879da7c89bef45d48a9eb97f96ce1d5fc36aaa4",
+    "src/main/bots/work-tools.ts": "afb42b70184f3596ba5240b38891bee6f61a708b88880f7c798322826f04ccd4",
+    "src/main/bots/zhaohu-group-context.ts": "6d98c30c9386507d5bff3de4409a6b38219306f076fd3c26fb368336ef9461ba",
+    "src/main/bots/host.ts": "9f0d1a5a1a5c2d27a75e0baf1c813d8945385285048012a09b950f05c79e42a5",
+    "src/main/bots/mock-channel-store.ts": "b6f824af94f7cf6e07962127806ff8e8c905408573d24581c059c8bb4053408f",
+    "src/main/bots/runtime-adapter.ts": "8f74fe7b40a8d5a6544110c69f846d2a1948a773c0998be7c40366843a4f1838",
+    "src/main/bots/work-result-settlement.ts": "d4b49a57d8536fef0488c737226313f812e044d8cc1d5d41c31084b3a6a5393f",
+    "src/main/agent/tools/user-input-tool.ts": "d2b935304e113ace85037215374578679c4dad9b4581822278e0818fd7b0e0cf",
+    "src/main/services/im/bot-channel-service.ts": "37021437c04e3cd45112d29d18fa488e3d8f9a98dbbacb2c1fa8626a99504ffa",
+    "src/shared/bots/channel-policy.ts": "34e7c7e5c80bffec5889a6d8f9fa1ad426a41425c1874814cdc14f51c1dbc53b",
+    "scripts/dev-zhaohu.ts": "d7bd01547ab4f1631a8344352c451292e9931dd7c6709a32417c4fabb0d92b32",
+    "tests/bots-publication-modes-real-app.spec.ts": "ea3d154b001268429585fb25c82d147da80f59f370d4f26bafda8b0d3a3bd3e2",
+    "tests/bots-work-update-real-app.spec.ts": "665f3800d1e2fd56a9271076da23c7f4dec3d70fb9d7a11d299bb4a4ae280b77"
+  },
+  "countsByRuntimeSha256Prefix": {
+    "5c3dc921": {
+      "200": 40,
+      "batches": 4,
+      "ownerReviews": 0,
+      "offeredChanges": 0,
+      "offeredQuestionDeadline": 0,
+      "turns": 6,
+      "ended": 6,
+      "endedWithWindow": 6,
+      "group": 7,
+      "dm": 12,
+      "groupUpdates": 0,
+      "workReports": 4,
+      "outside": 0
+    },
+    "45a4fac6": {
+      "200": 15,
+      "batches": 2,
+      "ownerReviews": 0,
+      "offeredChanges": 0,
+      "offeredQuestionDeadline": 0,
+      "turns": 2,
+      "ended": 2,
+      "endedWithWindow": 2,
+      "group": 4,
+      "dm": 2,
+      "groupUpdates": 0,
+      "workReports": 2,
+      "outside": 0
+    },
+    "010c4894": {
+      "200": 72,
+      "batches": 8,
+      "ownerReviews": 0,
+      "offeredChanges": 0,
+      "offeredQuestionDeadline": 0,
+      "turns": 12,
+      "ended": 12,
+      "endedWithWindow": 12,
+      "group": 14,
+      "dm": 18,
+      "groupUpdates": 0,
+      "workReports": 7,
+      "outside": 0
+    }
+  }
+}

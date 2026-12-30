@@ -11,6 +11,8 @@ import { LocalBotHost } from "./host"
 import type { ThreadSummaryRow } from "../db"
 const f = vi.hoisted(() => ({
   rows: new Map<string, ThreadSummaryRow>(),
+  transcript: { message_count: 0, next_ordinal: 0, updated_at: 0 },
+  values: "{}" as string,
   update: vi.fn(),
   busy: false,
   goal: false,
@@ -46,6 +48,9 @@ vi.mock("../agent/runtime", () => ({
 }))
 vi.mock("../db", () => ({
   getThreadCore: (id: string) => f.rows.get(id) ?? null,
+  getThreadHydrationCore: (id: string) => f.rows.get(id) ?? null,
+  getThreadTranscriptWatermark: () => f.transcript,
+  getThreadValuesJson: () => f.values,
   updateThread: f.update
 }))
 vi.mock("../agent/workflow/run-manager", () => ({
@@ -75,6 +80,7 @@ import {
   exposeWorkConversation,
   linkExistingConversation,
   resolveWorkConversation,
+  withBotContextTransition,
   unlinkWorkConversation
 } from "./conversation-link-service"
 import {
@@ -87,6 +93,7 @@ import { claimLocalThreadRunLease, getLocalThreadRunLease, releaseLocalThreadRun
 import { captureThreadIncarnation } from "../services/thread-incarnation"
 import type { BotConversationTransitionRequest } from "../../shared/bots/conversation"
 import { botWorkBrowserScope } from "../../shared/bots/work"
+import { withWorkCompaction } from "./work-compaction"
 import { createBotConversationTools, setBotConversationDeletionService } from "./conversation-tool-management"
 import { protectedBotHistoryTitle } from "./history-input-projection"
 import { finishBotConversationTransition, listenBotConversationTransitions } from "./conversation-transition"
@@ -111,6 +118,8 @@ afterEach(async () => {
   setWorkConversationLookup(undefined)
   setBotConversationDeletionService(undefined)
   f.rows.clear()
+  f.transcript = { message_count: 0, next_ordinal: 0, updated_at: 0 }
+  f.values = "{}"
   f.busy = false
   f.goal = false
   f.approval = false
@@ -124,15 +133,15 @@ afterEach(async () => {
 function fixture(desktopTools = false, waitForStop?: () => Promise<void>) {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")),
     store = new BotStore(db)
-  const pending = vi.fn(async (_threads: readonly string[], _options?: { allowPendingCoordinatorNotifications?: boolean }) => false)
-  const coordinatorPending = vi.fn((_threads: string[]) => false)
-  const removeWorkBrowser = vi.fn(async (_scope: string) => {})
+  const pending = vi.fn<(threads: readonly string[], options?: { allowPendingCoordinatorNotifications?: boolean }) => Promise<boolean>>().mockResolvedValue(false)
+  const coordinatorPending = vi.fn<(threads: string[]) => boolean>().mockReturnValue(false)
+  const removeWorkBrowser = vi.fn<(scope: string) => Promise<void>>().mockResolvedValue(undefined)
   const hasOpenPages = vi.fn(() => false)
   const host = new LocalBotHost(
     store,
     {
       acquire: desktopTools ? () => ({
-        release() {},
+        release: () => undefined,
         execute: signal => new Promise(resolve => {
           const finish = () => { void Promise.resolve(waitForStop?.()).then(() => resolve({ state: "completed" })) }
           if (signal.aborted) finish()
@@ -192,6 +201,67 @@ function fixture(desktopTools = false, waitForStop?: () => Promise<void>) {
   return { db, store, host, bot, original, row, input, pending, coordinatorPending, removeWorkBrowser, hasOpenPages }
 }
 describe("trusted local conversation handshake", () => {
+  it("uses the original native incarnation and detects changed transcript, summary, or pending approval", async () => {
+    const x = fixture(),
+      id = x.bot.threadId
+    const row = {
+      ...x.row,
+      thread_id: id,
+      metadata: JSON.stringify({ ...x.original, botId: x.bot.id, botHostId: "local" })
+    }
+    f.rows.set(id, row)
+    const capture = () => withBotContextTransition(x.host, x.bot.id, id, (watermark) => watermark)
+    const original = await capture()
+    f.rows.set(id, { ...row, updated_at: row.updated_at + 1 })
+    expect(await capture()).toBe(original)
+    f.transcript = { message_count: 1, next_ordinal: 1, updated_at: 12 }
+    const withMessage = await capture()
+    expect(withMessage).not.toBe(original)
+    f.values = JSON.stringify({ summary: "本轮新增私人摘要" })
+    expect(await capture()).not.toBe(withMessage)
+    f.approval = true
+    await expect(capture()).rejects.toThrow("审批")
+    expect(getLocalThreadRunLease(id)).toBeFalsy()
+  })
+
+  it.each([false, true])("compacts desktop work before and after opening it in the workbench (legacy takeover=%s)", async (legacy) => {
+    const x = fixture()
+    const { work, task } = x.store.createWork({
+      botId: x.bot.id, operationId: "native", title: "Native work", goal: "Continue"
+    })
+    const { threadId } = work
+    const metadata = {
+      ...x.original, botId: x.bot.id, botHostId: "local", botWorkId: work.id, botAudienceKey: "desktop"
+    }
+    f.rows.set(threadId, { ...x.row, thread_id: threadId, metadata: JSON.stringify(metadata) })
+    x.store.initializeWorkThread(x.bot.id, work.id)
+    x.store.transition(task.id, "running")
+    x.store.transition(task.id, "completed")
+    const compact = () => withWorkCompaction(threadId, work.id, f.rows.get(threadId)!, async scope => {
+      expect(getLocalThreadRunLease(threadId)?.owner).toBe("bot")
+      scope.assertCurrent()
+      return scope.modelId
+    })
+    if (legacy) x.host.changeWorkControl({
+      botId: work.botId, workId: work.id, action: "take", operationId: "take-work",
+      expectedVersion: x.host.getWork(work.botId, work.id).version
+    })
+    expect(!!x.host.getWork(work.botId, work.id).userControl).toBe(legacy)
+    await expect(compact()).resolves.toBe(x.bot.modelRef)
+    await exposeWorkConversation(x.host, work.botId, work.id)
+    const boundRow = f.rows.get(threadId)!
+    const boundMetadata = JSON.parse(boundRow.metadata!)
+    boundMetadata.model = "custom:task"
+    boundMetadata.botWorkModelRoutingMode = "pinned"
+    boundRow.metadata = JSON.stringify(boundMetadata)
+    await expect(compact()).resolves.toBe("custom:task")
+    boundRow.metadata = JSON.stringify({ ...boundMetadata, botWorkModelRoutingMode: "default" })
+    await expect(compact()).resolves.toBeUndefined()
+    x.store.enqueue({ botId: work.botId, workId: work.id, requestId: "pending", message: "Continue" })
+    await expect(compact()).rejects.toThrow("待办")
+    expect(getLocalThreadRunLease(threadId)).toBeUndefined()
+  })
+
   it("allows a settled HTTP refusal while retaining all other graph and work fences", async () => {
     const x = fixture()
     const work = await linkExistingConversation(x.host, x.input)
@@ -908,7 +978,7 @@ describe("trusted local conversation handshake", () => {
     x.coordinatorPending.mockImplementation(threads => threads.includes("original"))
     const group = x.store.saveGroup({ name: "Keep membership", memberIds: [x.bot.id] })
     const handlers = new Map<string, (...args: unknown[]) => unknown>()
-    const removeThread = vi.fn(async (_event: unknown, _id: string) => {})
+    const removeThread = vi.fn<(event: unknown, id: string) => Promise<void>>().mockResolvedValue(undefined)
     registerBotHandlers({ handle: (name: string, fn: (...args: unknown[]) => unknown) => handlers.set(name, fn) } as unknown as IpcMain, removeThread)
     await expect(Promise.resolve().then(() => handlers.get("bots:remove")!({}, "local", x.bot.id, x.bot.version))).rejects.toThrow("后台执行")
     expect(x.store.getBot(x.bot.id)).toMatchObject({ archived: false, deleting: false, version: x.bot.version })
@@ -937,7 +1007,7 @@ describe("trusted local conversation handshake", () => {
     // This is the persisted state produced by the predecessor's deletion path.
     x.store.beginDeletion(x.bot.id, x.bot.version)
     const handlers = new Map<string, (...args: unknown[]) => unknown>()
-    const removeThread = vi.fn(async (_event: unknown, _id: string) => {})
+    const removeThread = vi.fn<(event: unknown, id: string) => Promise<void>>().mockResolvedValue(undefined)
     registerBotHandlers({ handle: (name: string, fn: (...args: unknown[]) => unknown) => handlers.set(name, fn) } as unknown as IpcMain, removeThread)
     // Live work/persistence still prevents cleanup even on a deletion retry.
     await expect(handlers.get("bots:remove")!({}, "local", x.bot.id, x.bot.version)).rejects.toThrow("后台执行")
@@ -1201,6 +1271,27 @@ describe("trusted local conversation handshake", () => {
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
+  })
+  it.each(["connect_current", "independent"])("opens original desktop history without enabling private reactions in %s group work", async mode => {
+    const x = fixture()
+    const work = await linkExistingConversation(x.host, x.input)
+    const row = f.rows.get(work.threadId)!
+    const target = { kind: "bot" as const, botId: work.botId, workId: work.id }
+    const context = { threadId: work.threadId, revision: 2, mode, groupScopeId: "group-A",
+      nativeConversationId: "original-group", nativeWorkAudience: "desktop" }
+    x.db.run("UPDATE bot_work_items SET audience_key=?, thread_context_json=? WHERE id=?",
+      ["im:group-A", JSON.stringify(context), work.id])
+    f.update.mockClear()
+    const link = await resolveWorkConversation(x.host, work.threadId)
+    expect(link?.work).toMatchObject({ id: work.id, threadId: work.threadId, audienceKey: "im:group-A", conversation: work.conversation })
+    expect(link?.work.source).toBeUndefined()
+    expect(f.update).not.toHaveBeenCalled()
+    expect(() => x.store.messageReactions(target, ["answer"])).toThrow()
+    expect(() => x.store.setMessageReaction(target, "answer", "👍", true)).toThrow()
+    f.rows.set(work.threadId, { ...row, metadata: JSON.stringify({
+      ...JSON.parse(row.metadata!), cmb_thread_incarnation: "different-instance"
+    }) })
+    await expect(resolveWorkConversation(x.host, work.threadId)).rejects.toThrow(/身份/)
   })
   it("checks the current directory and source again after awaiting validation", async () => {
     const x = fixture()
@@ -1496,8 +1587,9 @@ describe("IM work in the ordinary workbench", () => {
     const followup = x.host.send({ botId: x.bot.id, workId: opened!.work.id,
       requestId: "workbench-followup", message: "继续完善" })
     expect(followup.threadId).toBe(opened!.work.threadId)
-    expect(followup.mockSource).toEqual(opened!.work.source)
-    expect(x.host.mockExecution(followup)?.source).toEqual(opened!.work.source)
+    expect(followup.mockSource).toBeUndefined()
+    expect(followup.origin.groupReplySource).toEqual(opened!.work.source)
+    expect(x.host.mockExecution(followup)).toBeUndefined()
     x.store.transition(followup.id, "running")
     x.store.settle(followup.id, "completed", null, "第二轮结果")
     const row = x.db.prepare("SELECT binding_id,work_id,text FROM bot_im_outbox WHERE source_task_id=?", [followup.id])

@@ -1,4 +1,5 @@
-import { ArrowUp, ChevronLeft, ChevronRight, PencilLine, X } from "lucide-react"
+import { BotQuestionHeader } from "./BotQuestionHeader"
+import { ArrowUp, ChevronLeft, ChevronRight, PencilLine } from "lucide-react"
 import type { UserInputRequest } from "@/types"
 import { userInputAnswers, type UserInputDraftAnswer } from "@/lib/user-input-answer"
 
@@ -50,6 +51,7 @@ export function BotQuestionInput({
         onKeyDown={(event) => {
           if (
             event.defaultPrevented ||
+            !event.currentTarget.contains(event.target as Node) ||
             event.nativeEvent.isComposing ||
             event.nativeEvent.keyCode === 229 ||
             event.metaKey ||
@@ -67,18 +69,8 @@ export function BotQuestionInput({
           onChoose(index)
         }}
       >
-        <header>
-          <span id={titleId}>{question.question}</span>
-          <button
-            type="button"
-            className="bot-question-dismiss"
-            aria-label={isAction ? "取消操作" : (request.questions.length > 1 ? "跳过全部问题" : "跳过问题")}
-            title={isAction ? "取消操作" : "跳过"}
-            onClick={onIgnore}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
-        </header>
+        <BotQuestionHeader key={request.requestId} request={request} title={question.question}
+          titleId={titleId} onIgnore={onIgnore} />
         {remainingLabel && <p>{remainingLabel}</p>}
         {question.allowMultiple && <p>选择所有适用项</p>}
         <div className="bot-question-options">

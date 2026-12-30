@@ -51,7 +51,7 @@ export function BotMessageActions({
         aria-label={label}
         className={cn("flex items-center gap-1", className)}
       >
-        {allowReaction && (
+        {allowReaction && reactions && (
           <Popover
             open={pickerOpen}
             onOpenChange={(open) => {

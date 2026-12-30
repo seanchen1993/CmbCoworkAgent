@@ -13,8 +13,23 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 function readDispatchReceipt(name: string, result: unknown): Record<string, unknown> | undefined {
   const message = record(result) ? result : undefined
   if (message?.status === "error" || message?.is_error) return
+  const raw = typeof result === "string" ? result : message?.content
+  if (typeof raw !== "string") return
+  let content = raw
+  const metadata = ToolMessage.isInstance(result) ? result.metadata : undefined
+  const dispatch = metadata?.botDispatch
+  if (record(dispatch)) {
+    if (dispatch.name !== name || (message?.name && message.name !== name) ||
+        dispatch.callId !== message?.tool_call_id ||
+        !nonempty(dispatch.callId) || !nonempty(metadata?.hookFeedback)) return
+    // Only remove the exact suffix attached by PostToolUse for this call. Never
+    // treat a JSON prefix, a tool's own prose or the feedback itself as a receipt.
+    const suffix = `\n\n${metadata.hookFeedback}`
+    if (!content.endsWith(suffix)) return
+    content = content.slice(0, -suffix.length)
+  }
   try {
-    const value = JSON.parse(typeof result === "string" ? result : String(message?.content ?? ""))
+    const value = JSON.parse(content)
     if (value?.kind === "bot-work-receipt" && value.operation === name && record(value.receipt))
       return value.receipt
   } catch {
@@ -45,9 +60,9 @@ function acceptedConfirmation(
   let kind: HandoffKind | undefined
   if (schedule) kind = "scheduled"
   else if (call.name === "bot_work_send" || origin?.dispatch === "follow_up" ||
-      (call.name === "bot_feature_update" && call.args.action === "continue")) kind = "continue"
+      (call.name === "bot_feature_update" && (receipt.action === "send" || receipt.sessionMode === "existing"))) kind = "continue"
   else if (call.name === "bot_work_create" || origin?.dispatch === "create" ||
-      call.name === "bot_feature_update") kind = "new"
+      (call.name === "bot_feature_update" && receipt.sessionMode === "new")) kind = "new"
 
   let next = schedule?.nextRunAt
   if (schedule) {
@@ -70,6 +85,15 @@ function acceptedConfirmation(
   }
   if (schedule) return english ? `Scheduled “${schedule.name}”. Next run: ${next}.` :
     `已安排「${schedule.name}」，下次执行时间是 ${next}。`
+  if (call.name === "bot_feature_update") {
+    const feature = english ? `“${receipt.slug}”` : `「${receipt.slug}」`
+    if (receipt.action === "send") return english ? `Passed the update to ${feature}.` : `已将补充要求交给${feature}的当前会话。`
+    if (receipt.sessionMode === "existing") return english
+      ? `Resumed management of ${feature} in the selected session.` : `已在所选会话中继续托管${feature}。`
+    if (receipt.sessionMode === "new") return english
+      ? `Started management of ${feature} in a new session.` : `已在新会话中开启${feature}的托管。`
+    return english ? `Accepted the request to manage ${feature}.` : `已接受${feature}的托管请求。`
+  }
   const subject = record(receipt.work) ? shortHandoffText(receipt.work.title, 64) : undefined
   if (kind === "continue") return english
     ? "I'll update the original task and send the result here."
@@ -108,19 +132,10 @@ export function acceptedBotDispatch(name: string, args: unknown, result: unknown
     if (
       name === "bot_feature_update" &&
       record(args) &&
-      typeof args.action === "string" &&
-      ["session", "continue", "manage"].includes(args.action)
+      receipt.action === args.action && receipt.accepted === true && !receipt.error
     ) {
-      const operation = receipt.operation
-      return (
-        record(operation) &&
-        nonempty(operation.id) &&
-        operation.action === args.action &&
-        typeof operation.state === "string" &&
-        ["active", "finished"].includes(operation.state) &&
-        !operation.error &&
-        nonempty(args.action === "manage" ? operation.runId : operation.threadId)
-      )
+      return args.action === "start" ||
+        (args.action === "send" && ["queued", "injected"].includes(String(receipt.deliveryState)))
     }
   } catch {
     /* Not a native successful receipt. */
@@ -132,15 +147,17 @@ export function acceptedBotDispatch(name: string, args: unknown, result: unknown
  * instruction can keep the foreground turn open after native acceptance. */
 export function hasOutstandingBotRequest(args: Record<string, unknown>, userText: string): boolean {
   if (args.finishTurn === false) return true // Historical in-flight tool calls.
-  if (!nonempty(args.remainingRequest)) return false
+  // Feedback sees the original tool arguments, including the old string form.
+  const remaining = args.remainingRequest
+  if (record(remaining) && remaining.kind !== "answer" && remaining.kind !== "other_destination") return false
+  const instruction = record(remaining) ? remaining.quote : remaining
+  if (!nonempty(instruction)) return false
   const normalize = (text: string) => text.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase()
-  const quote = normalize(args.remainingRequest).replace(/^[“「"]|[”」"]$/gu, "")
+  const quote = normalize(instruction).replace(/^[“「"]|[”」"]$/gu, "")
   const source = normalize(userText)
-  if (!quote || source === quote || !source.includes(quote)) return false
-  // Returning the outcome to this chat is part of the native receipt.
-  const replyHere = /^(?:请)?(?:直接)?(?:在这里|在群里|在本群|在本对话中?|在此)?(?:回复|答复|发回|发到)(?:这里|本群|群里|给我)?(?:即可|就行)?[。.!！]?$/u
-  const replyHereEnglish = /^(?:please )?(?:reply|respond|report back|send (?:it|the result)(?: back)?) (?:right )?(?:here|in this (?:chat|group|conversation))[.!]?$/u
-  return !replyHere.test(quote) && !replyHereEnglish.test(quote)
+  // The caller identifies what remains. A quotation only grounds it in the
+  // current request and never grants an action or a destination.
+  return quote.length > 0 && source !== quote && source.includes(quote)
 }
 
 /** Bounded by the latest visible request; a new steer or internal result always needs a fresh model turn. */
@@ -151,6 +168,8 @@ export function botDispatchFeedback(
   const results = new Map<string, ToolMessage>()
   while (callIndex >= 0 && ToolMessage.isInstance(messages[callIndex])) {
     const message = messages[callIndex] as ToolMessage
+    const dispatch = message.metadata?.botDispatch
+    if (record(dispatch) && dispatch.review === true) return
     if (results.has(message.tool_call_id)) return undefined
     results.set(message.tool_call_id, message)
     callIndex--
@@ -166,11 +185,14 @@ export function botDispatchFeedback(
     )
   )
     return
+  // Queued input can still be discarded. Let the model report that distinction.
+  if (calls.some(call => call.name === "bot_feature_update" &&
+    readDispatchReceipt(call.name, results.get(call.id!))?.deliveryState === "queued")) return
   const state = currentBotReplyState(messages)
   if (!state?.requestMessageId || state.internalInput) return undefined
   if (calls.some(call => hasOutstandingBotRequest(call.args, state.requestText))) return
-  const english = !/\p{Script=Han}/u.test(state.requestText) && /[A-Za-z]{2}/u.test(state.requestText)
   const first = calls[0]
+  const english = first.args.confirmation?.language === "en"
   const acknowledgement = state.opening || (calls.length === 1
     ? acceptedConfirmation(first, results.get(first.id!)!, english)
     : english ? `I'll take care of these ${calls.length} items and send the results here.` : `这 ${calls.length} 项工作我接下了，结果会发到这里。`)
@@ -183,18 +205,21 @@ export function botDispatchFeedback(
   }
 }
 
+/** A receipt ends the turn only when the host has no other reply to deliver. */
+export type BotDispatchFeedbackHandler = (feedback: BotDispatchFeedback | undefined) => void | "continue" | "end"
+
 /** After the steer queue, before the next model call. No synthetic hidden assistant turn. */
-export function createBotDispatchFeedbackMiddleware(
-  onFeedback: (feedback: BotDispatchFeedback | undefined) => void
-) {
+export function createBotDispatchFeedbackMiddleware(onFeedback: BotDispatchFeedbackHandler) {
   return createMiddleware({
     name: "botDispatchFeedback",
     beforeModel: {
       canJumpTo: ["end"],
       hook: (state) => {
         const feedback = botDispatchFeedback(state.messages)
-        onFeedback(feedback)
-        if (!feedback) return undefined
+        const action = onFeedback(feedback)
+        // Local collaboration changes execution thread without publishing a second acceptance.
+        if (action === "end") return { jumpTo: "end" as const }
+        if (action === "continue" || !feedback) return undefined
         return {
           ...(!feedback.hadOpening || feedback.followup
             ? {

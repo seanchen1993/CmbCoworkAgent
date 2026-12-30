@@ -307,6 +307,7 @@ export function createSchedulerTool(context: SchedulerToolContext) {
             prompt,
             taskType,
             modelId: context.modelId ?? null,
+            modelSource: "conversation",
             workDir: context.workspacePath,
             imDeliveryContext: context.imDeliveryContext ?? null,
             frequency: freq,

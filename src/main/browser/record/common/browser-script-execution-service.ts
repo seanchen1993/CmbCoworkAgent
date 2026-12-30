@@ -1,6 +1,6 @@
 import { parse, type Node } from "acorn"
 import path from "node:path"
-import { getCurrentBrowserCdpPort } from "../../cdp/browser-cdp"
+import { getCurrentBrowserCdpPort, workbenchCdpUrl } from "../../cdp/browser-cdp"
 import { getGlobalBrowserService } from "../../core/browser-service-registry"
 import {
   applyScriptRecordingVariableValues,
@@ -10,7 +10,6 @@ import {
 import type {
   BrowserScriptExecutionInput,
   BrowserScriptExecutionState,
-  BrowserState,
   BrowserDeviceSize
 } from "../../../../shared/browser-types"
 
@@ -240,80 +239,38 @@ function buildInstrumentedExecutionScript(source: string): { source: string; tot
   }
 }
 
-function formatBrowserTarget(state: BrowserState): string {
-  return `url=${state.url || "(empty)"} title=${state.title || "(empty)"}`
-}
+const targetIds = new WeakMap<PlaywrightPage, Promise<string>>()
 
-function findLastMatchingPage(
-  browser: PlaywrightBrowser,
-  predicate: (page: PlaywrightPage) => boolean
-): { context: PlaywrightBrowserContext; page: PlaywrightPage } | null {
-  let match: { context: PlaywrightBrowserContext; page: PlaywrightPage } | null = null
-  for (const context of browser.contexts()) {
-    for (const page of context.pages()) {
-      if (predicate(page)) match = { context, page }
+async function getTargetId(page: PlaywrightPage): Promise<string> {
+  const cached = targetIds.get(page)
+  if (cached) return cached
+  const result = (async () => {
+    const session = await page.context().newCDPSession(page)
+    try {
+      return (await session.send("Target.getTargetInfo")).targetInfo.targetId
+    } finally {
+      await session.detach().catch(() => {})
     }
-  }
-  return match
-}
-
-async function findBrowserPanelPage(
-  browser: PlaywrightBrowser,
-  state: BrowserState,
-  isCancelled: () => boolean
-): Promise<{ context: PlaywrightBrowserContext; page: PlaywrightPage } | null> {
-  if (isCancelled()) return null
-
-  const targetUrl = state.url.trim()
-  if (targetUrl) {
-    const urlMatch = findLastMatchingPage(browser, (page) => page.url() === targetUrl)
-    if (urlMatch) return urlMatch
-  }
-
-  const targetTitle = state.title.trim()
-  if (targetTitle) {
-    const pages = browser
-      .contexts()
-      .flatMap((context) => context.pages().map((page) => ({ context, page })))
-    const titles = await Promise.all(
-      pages.map(async ({ page }) => {
-        try {
-          return await page.title()
-        } catch {
-          return ""
-        }
-      })
-    )
-    for (let index = pages.length - 1; index >= 0; index -= 1) {
-      if (titles[index] === targetTitle) return pages[index] ?? null
-    }
-  }
-
-  if (!targetUrl || targetUrl === "about:blank") {
-    return findLastMatchingPage(browser, (page) => page.url() === "about:blank")
-  }
-
-  return null
+  })()
+  targetIds.set(page, result)
+  void result.catch(() => targetIds.delete(page))
+  return result
 }
 
 async function waitForBrowserPanelPage(
   browser: PlaywrightBrowser,
-  state: BrowserState,
+  id: string,
   isCancelled: () => boolean
-): Promise<{ context: PlaywrightBrowserContext; page: PlaywrightPage }> {
+) {
   const deadline = Date.now() + TARGET_DISCOVERY_TIMEOUT_MS
   while (true) {
-    if (isCancelled()) {
-      throw new BrowserScriptExecutionCancelledError()
-    }
-
-    const target = await findBrowserPanelPage(browser, state, isCancelled)
-    if (target) return target
-
+    if (isCancelled()) throw new BrowserScriptExecutionCancelledError()
+    const pages = browser.contexts().flatMap((context) => context.pages())
+    for (const page of pages)
+      if ((await getTargetId(page).catch(() => undefined)) === id)
+        return { page, context: page.context() }
     const remaining = deadline - Date.now()
-    if (remaining <= 0) {
-      throw new Error(`未找到 BrowserPanel 对应的 CDP target（${formatBrowserTarget(state)}）`)
-    }
+    if (remaining <= 0) throw new Error("未找到当前内置浏览器页面，请重新打开后回放。")
     await delay(Math.min(TARGET_DISCOVERY_POLL_MS, remaining))
   }
 }
@@ -344,7 +301,7 @@ async function connectInAppBrowser(options: {
     true,
     options.deviceViewport
   )
-  const targetState = await browserService.prepareTarget({
+  await browserService.prepareTarget({
     workspacePath: options.workspacePath ?? undefined,
     visible: true
   })
@@ -353,11 +310,12 @@ async function connectInAppBrowser(options: {
     throw new BrowserScriptExecutionCancelledError()
   }
 
+  const targetId = await browserService.getAutomationTargetId()
   const browser = await getSharedBrowserConnection(cdpPort, options.isCancelled)
   try {
     const { context, page } = await waitForBrowserPanelPage(
       browser,
-      targetState,
+      targetId,
       options.isCancelled
     )
     return { browser, context, page }
@@ -396,7 +354,7 @@ async function getSharedBrowserConnection(
   if (isCancelled?.()) {
     throw new BrowserScriptExecutionCancelledError()
   }
-  const browser = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`)
+  const browser = await chromium.connectOverCDP(workbenchCdpUrl(cdpPort))
   if (isCancelled?.()) {
     await closeBrowserConnection(browser)
     throw new BrowserScriptExecutionCancelledError()

@@ -3,6 +3,7 @@ import path from "path"
 import { execFileSync } from "child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs"
 import { describe, expect, it, vi } from "vitest"
+import { formatExecuteResponse } from "./command-receipt"
 import { ApprovalStore } from "./approval-store"
 import { ToolOrchestrator, type RawExecuteFn, type RequestApprovalFn } from "./tool-orchestrator"
 import type { ApprovalDecision } from "../types"
@@ -122,7 +123,13 @@ describe("ToolOrchestrator YOLO git behavior", () => {
     )
     const command = "custom-risky-command --inspect"
 
-    await orchestrator.execute(command, process.cwd(), "none")
+    const result = await orchestrator.execute(command, process.cwd(), "none")
+    const content = "Command rejected by user.\n[Command failed with exit code 1]"
+    expect(formatExecuteResponse(result)).toBe(content)
+    expect(formatExecuteResponse({ ...result, output: result.output + "\n\n[Hook notice]\nextra" }, "cmd"))
+      .toMatchObject({ additional_kwargs: { cmb_command_outcome: "rejected" } })
+    expect(formatExecuteResponse({ output: result.output, exitCode: 1, truncated: false }, "cmd"))
+      .toMatchObject({ content, additional_kwargs: { cmb_command_outcome: "failed" } })
 
     expect(requestApproval).toHaveBeenCalledTimes(1)
     expect(requestApproval.mock.calls[0][0]).toMatchObject({

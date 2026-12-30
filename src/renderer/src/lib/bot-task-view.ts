@@ -8,6 +8,18 @@ import { BOT_REPLY_FILES_PREFIX } from "../../../shared/bots/file-delivery"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { botWorkResultLabel } from "../../../shared/bots/work-result"
 
+export const BOT_TASK_STATE_LABELS: Record<BotTask["state"], string> = {
+  queued: "等待执行",
+  running: "正在处理",
+  waiting_user: "等待你确认",
+  completed: "已完成",
+  failed: "执行失败",
+  cancelled: "已停止",
+  interrupted: "已中断",
+  superseded: "已由新消息接续",
+  outcome_unknown: "需要核对结果"
+}
+
 /** Background work outlives the launching Bot turn; reuse the Runtime's sidebar summary. */
 export function botConversationState(
   tasks: readonly BotTask[],

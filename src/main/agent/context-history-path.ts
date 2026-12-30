@@ -136,6 +136,21 @@ export function getProjectThreadDataDirectorySync(
   )
 }
 
+/** Lexical read candidates. Callers resolve workspace aliases before deriving its storage key. */
+export function projectThreadDataDirectories(canonicalWorkspacePath: string, threadId: string): string[] {
+  if (!threadId.trim()) {
+    throw new Error("Thread ID is required to resolve app-managed thread data.")
+  }
+  const suffix = join(
+    "projects",
+    sanitizeHistoryPathComponent(canonicalWorkspacePath),
+    sanitizeHistoryPathComponent(threadId)
+  )
+  const primary = join(getCmbCoworkAgentDataRoot(), suffix)
+  const legacyDefault = join(homedir(), ".cmbcoworkagent", suffix)
+  return primary === legacyDefault ? [primary] : [primary, legacyDefault]
+}
+
 /**
  * Every app-managed location that may contain data for this thread, ordered by
  * authority. The second entry only exists when a portable/custom data root is
@@ -148,18 +163,9 @@ export function getProjectThreadDataDirectoryReadCandidatesSync(
   workspacePath: string,
   threadId: string
 ): string[] {
-  if (!threadId.trim()) {
-    throw new Error("Thread ID is required to resolve app-managed thread data.")
-  }
-  const canonicalWorkspacePath = canonicalizeWorkspacePathSync(workspacePath)
-  const suffix = join(
-    "projects",
-    sanitizeHistoryPathComponent(canonicalWorkspacePath),
-    sanitizeHistoryPathComponent(threadId)
+  return dedupePathsByRealLocationSync(
+    projectThreadDataDirectories(canonicalizeWorkspacePathSync(workspacePath), threadId)
   )
-  const primary = join(getCmbCoworkAgentDataRoot(), suffix)
-  const legacyDefault = join(homedir(), ".cmbcoworkagent", suffix)
-  return dedupePathsByRealLocationSync([primary, legacyDefault])
 }
 
 /** Async candidate resolver for Electron main-process read paths. Unlike the
@@ -170,19 +176,9 @@ export async function getProjectThreadDataDirectoryReadCandidates(
   workspacePath: string,
   threadId: string
 ): Promise<string[]> {
-  if (!threadId.trim()) {
-    throw new Error("Thread ID is required to resolve app-managed thread data.")
-  }
-  const canonicalWorkspacePath = await canonicalizeWorkspacePath(workspacePath)
-  const suffix = join(
-    "projects",
-    sanitizeHistoryPathComponent(canonicalWorkspacePath),
-    sanitizeHistoryPathComponent(threadId)
+  return dedupePathsByRealLocation(
+    projectThreadDataDirectories(await canonicalizeWorkspacePath(workspacePath), threadId)
   )
-  return dedupePathsByRealLocation([
-    join(getCmbCoworkAgentDataRoot(), suffix),
-    join(homedir(), ".cmbcoworkagent", suffix)
-  ])
 }
 
 async function directoryExists(path: string): Promise<boolean> {

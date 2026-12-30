@@ -13,6 +13,7 @@ import type { ConversationSubject } from "../../shared/conversation-subject"
 import { randomUUID } from "crypto"
 import { lstat, realpath } from "fs/promises"
 import path from "path"
+import { rejectedCommand } from "./command-receipt"
 import { ApprovalStore } from "./approval-store"
 import { ToolQueueBusy } from "./tool-admission"
 import {
@@ -427,7 +428,7 @@ export class ToolOrchestrator {
         )
         const decision = this.mapDecisionToReview(approval.type)
         if (decision === "denied" || decision === "abort" || execution?.signal.aborted) {
-          return { output: "Command rejected by user.", exitCode: 1, truncated: false }
+          return rejectedCommand()
         }
         return rawExecute(command, sandboxMode, cwd)
       }
@@ -518,11 +519,7 @@ export class ToolOrchestrator {
       )
 
       if (decision === "denied" || decision === "abort") {
-        return {
-          output: "Command rejected by user.",
-          exitCode: 1,
-          truncated: false
-        }
+        return rejectedCommand()
       }
 
       // 6. Execute (with sandbox), then offer a one-shot bypass prompt if the failure
@@ -738,7 +735,7 @@ export class ToolOrchestrator {
 
     if (decision.type !== "approve") {
       return {
-        output: "用户取消了本次提交（未选择任务卡片或已取消提交对话框）。",
+        output: decision.commitResult?.error ?? "用户取消了本次提交（未选择任务卡片或已取消提交对话框）。",
         exitCode: 1,
         truncated: false
       }

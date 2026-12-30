@@ -30,6 +30,7 @@ const fixture = vi.hoisted(() => ({
   getGroup: vi.fn(),
   getWork: vi.fn(),
   imGateway: { binding: vi.fn() },
+  imDeliveredFile: vi.fn(),
   initializeWorkThread: vi.fn(),
   prepare: vi.fn(),
   open: vi.fn(),
@@ -264,7 +265,7 @@ it("reads one exact sent document in display order, preserving parser anchors bu
     expect(result.file.content.slice(anchor.start, anchor.end)).toBe("【图 1】")
     expect(fixture.groupMessageImageInputs).toHaveBeenCalledWith("g", "msg", "document")
     expect(await invoke("preview-document", work, query)).toEqual(result)
-    expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document")
+    expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "msg", "w", "document", undefined)
     fixture.desktopMessagePreviewInputs.mockReturnValueOnce(files).mockReturnValueOnce([])
     await expect(invoke("preview-document", work, query)).rejects.toThrow("已变更")
     fixture.stableRead.mockRejectedValueOnce(new Error("private storage path"))
@@ -287,7 +288,7 @@ it("rejects excerpt-only and unbound originals and never reads metadata-only fil
   await expect(invoke("preview-document", scope, { filename, position: 0 })).resolves.toBeNull()
   await expect(invoke("preview-document", scope, { filename: "仅文件信息 · " + filename, position: 1 }))
     .resolves.toEqual({ file: { ...file, filePath: "", fileInfoOnly: true, content: "", truncated: false } })
-  expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "m", undefined, "document")
+  expect(fixture.desktopMessagePreviewInputs).toHaveBeenCalledWith("b", "m", undefined, "document", undefined)
   expect(fixture.stableOpen).not.toHaveBeenCalled()
 })
 
@@ -461,7 +462,10 @@ it("keeps picker, mixed group selection and unreferenced original cleanup in the
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
 
-it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async () => {
+it.skipIf(process.platform === "win32")("preserves literal backslashes when checking picked attachment names", async ({ onTestFinished }) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-private-filenames-"))
+  onTestFinished(() => rm(dir, { recursive: true, force: true }))
+  fixture.dataRoot.mockReturnValue(dir)
   fixture.open.mockResolvedValue({ canceled: false, filePaths: ["/selected/报告\\.txt", "/selected/报告.txt\\"] })
   const [text, other] = await register()("attach", "a", 2, 1000, "g") as FileAttachment[]
   expect(fixture.parse).toHaveBeenCalledTimes(2)
@@ -1310,6 +1314,35 @@ describe("Bot file IPC group scope", () => {
   })
 })
 
+it("exports only the receipt-selected snapshot from a private workspace and revalidates its bytes and source", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "im-shared-delivery-")))
+  try {
+    const bytes = "verified report", digest = createHash("sha256").update(bytes).digest("hex")
+    const workspace = join(root, "private"), dir = join(workspace, ".bot-deliveries", digest)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, "report.md"), destination = join(root, "download.md")
+    await writeFile(path, bytes)
+    fixture.imDeliveredFile.mockImplementation((bot, group, receipt, source) => {
+      if (bot !== "a" || group !== "group" || receipt !== "receipt" || source !== path) throw new Error("没有此交付记录")
+      return { name: "report.md", size: bytes.length, filePath: join(workspace, "report.md"), attachmentPath: path }
+    })
+    const { openStableFileHandle } = await vi.importActual<typeof import("../services/stable-file-handle")>("../services/stable-file-handle")
+    const { exportBotFile } = await vi.importActual<typeof import("../bots/file-copy")>("../bots/file-copy")
+    fixture.stableOpen.mockImplementation(openStableFileHandle)
+    fixture.exportCopy.mockImplementation(exportBotFile)
+    fixture.save.mockResolvedValue({ canceled: false, filePath: destination })
+    const invoke = register()
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", path)).resolves.toBe(true)
+    expect(await readFile(destination, "utf8")).toBe(bytes)
+    expect(fixture.imDeliveredFile).toHaveBeenCalledTimes(3)
+    await expect(invoke("export-im-delivery", "a", "elsewhere", "receipt", path)).rejects.toThrow(/交付记录/)
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", join(workspace, "secret"))).rejects.toThrow(/交付记录/)
+    await expect(register("subframe")("export-im-delivery", "a", "group", "receipt", path)).rejects.toThrow(/本机桌面/)
+    await writeFile(path, "x".repeat(bytes.length))
+    await expect(invoke("export-im-delivery", "a", "group", "receipt", path)).rejects.toThrow(/字节已变化/)
+    expect(await readFile(destination, "utf8")).toBe(bytes)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
 
 it.each([
   ["large.docx", MAX_ATTACHMENT_DOCUMENT_BYTES, "50 MiB"],
