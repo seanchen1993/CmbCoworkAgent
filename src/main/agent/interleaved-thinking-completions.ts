@@ -1,6 +1,7 @@
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager"
 import type { BaseMessage } from "@langchain/core/messages"
 import type { ChatGenerationChunk, ChatResult } from "@langchain/core/outputs"
+import { TrackedChatCompletions } from "./model-stream-activity"
 import { repetitionStream } from "./model-repetition-stream"
 import {
   ChatOpenAICompletions,
@@ -138,7 +139,7 @@ function mergeReasoningIntoContent(content: unknown, reasoning: unknown): string
   return contentText ? `${reasoningBlock}\n${contentText}` : reasoningBlock
 }
 
-export class ToolCallAwareChatOpenAICompletions extends ChatOpenAICompletions {
+export class ToolCallAwareChatOpenAICompletions extends TrackedChatCompletions {
   override completionWithRetry(
     request: OpenAIClient.Chat.ChatCompletionCreateParamsStreaming,
     requestOptions?: OpenAIClient.RequestOptions

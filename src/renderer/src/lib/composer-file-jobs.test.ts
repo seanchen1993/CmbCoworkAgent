@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { browserFileBudgetError, ComposerFileJobs, fileJobId, holdsFileJob, orderedComposerFileRows, readComposerPaste, workspaceCandidateInput } from "./composer-file-jobs"
+import { DEFAULT_ATTACHMENT_BUDGET_POLICY } from "../../../shared/attachment-budget-policy"
 import { searchWorkspaceMentionFiles } from "../features/mentions/at-file-mention-index"
 import { workspaceMentionDraftView } from "../features/mentions/atFileAttachments"
 import type { FileInfo } from "../types"
@@ -411,6 +412,17 @@ describe("ordered composer file jobs", () => {
       expect(read).not.toHaveBeenCalled()
     }
   )
+
+  it("applies the image budget to the retained filename even when a stricter policy is active", () => {
+    const mib = 1024 * 1024
+    const policy = { ...DEFAULT_ATTACHMENT_BUDGET_POLICY, maxImageBytes: 5 * mib }
+    const check = (name: string, size: number) => browserFileBudgetError([{ name, size }], 0, policy)
+    expect(check("scan.JpG. ", 5 * mib)).toBeUndefined()
+    expect(check("scan.JpG. ", 5 * mib + 1)).toContain("单张图片不能超过 5 MiB")
+    expect(check("scan.JpG. ", 51 * mib)).toContain("单张图片不能超过 5 MiB")
+    expect(check("scan.jpg.txt. ", 50 * mib)).toBeUndefined()
+    expect(check("scan.jpg.txt. ", 50 * mib + 1)).toContain("单个文档不能超过 50 MiB")
+  })
 
   it("reserves exactly 100 MiB, reading current context without changing the draft identity", async () => {
     let modelId = "long"

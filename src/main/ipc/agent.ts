@@ -92,7 +92,7 @@ import {
   isCoordinatorModeForcedForMetadata,
   isProjectModeAgentTeamEnabled
 } from "../../shared/project-mode-agent-team"
-import { HumanMessage, SystemMessage, type AIMessageChunk, type BaseMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, SystemMessage, type AIMessageChunk, type BaseMessage } from "@langchain/core/messages"
 import {
   getDurableRuntimeTail,
   getForkableReplyId,
@@ -375,6 +375,7 @@ import {
   type ApiErrorSummary
 } from "../agent/failover"
 import { formatGmt8Timestamp } from "../../shared/gmt8-time"
+import { hasModelOutput } from "../agent/model-response-diagnostics"
 import type { ModelRetryInfo } from "../../shared/model-retry-settings"
 import { MAODOU_SWITCH_NOTICE_ID_PREFIX } from "../../shared/model-switch-notice"
 import { runHooks, type HookContext, type HookResultCallback } from "../hooks/runner"
@@ -5986,12 +5987,13 @@ interface StreamDisconnectRetryResult<T> {
 
 // Opening a graph stream only creates the iterator. It can replay checkpoint
 // values and then wait for the model, so keep the timeout notice until a
-// message arrives or the resumed stream ends.
+// meaningful model output arrives or the resumed stream ends.
 async function* clearRetryOnMessage<T>(stream: AsyncIterable<T>, clear: () => void): AsyncIterable<T> {
   let pending = true
   try {
     for await (const frame of stream) {
-      if (pending && Array.isArray(frame) && frame[0] === "messages") {
+      const message = pending && Array.isArray(frame) && frame[0] === "messages" ? frame[1]?.[0] : undefined
+      if (AIMessage.isInstance(message) && hasModelOutput(message)) {
         pending = false
         clear()
       }

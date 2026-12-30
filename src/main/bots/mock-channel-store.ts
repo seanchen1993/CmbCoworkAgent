@@ -44,10 +44,18 @@ function validateDeliveryFiles(files: BotDeliveredFile[]) {
 const workCanDeliver = (alias: string) => `${alias}.detached=0 AND ${alias}.deleting=0
   AND ${alias}.dispatch_stopped=0 AND ${alias}.board_status!='cancelled'`
 const autoReport = (kind: string) => `(${kind} GLOB 'report:sync:*' OR ${kind} GLOB 'report_file:sync:*')`
+// A group report shares a frozen reply target across the text and all files.
+// The file keeps its actual source task (which can be a different execution).
+const belongsToReport = (row: string, execution: string) => `(${row}.source_task_id=${execution} OR (
+  ${row}.delivery_kind GLOB 'report_file:sync:*' AND EXISTS (
+    SELECT 1 FROM bot_mock_outbox body WHERE body.source_task_id=${execution}
+      AND body.bot_id=${row}.bot_id AND body.work_id=${row}.work_id
+      AND body.binding_id=${row}.binding_id AND body.grant_version=${row}.grant_version
+      AND body.reply_to_message_id=${row}.reply_to_message_id AND body.files_json IS NULL)))`
 const addressedWorkAllowed = (outbox: string) => `((${outbox}.delivery_kind!='mention:reply' AND NOT ${autoReport(outbox + ".delivery_kind")}) OR ${outbox}.work_id IS NULL
   OR EXISTS (SELECT 1 FROM bot_work_items w WHERE w.id=${outbox}.work_id AND w.bot_id=${outbox}.bot_id
     AND ${workCanDeliver("w")}
-    AND (json_extract(w.work_review_json,'$.executionTaskId') IS NOT ${outbox}.source_task_id OR NOT EXISTS (
+    AND (NOT ${belongsToReport(outbox, "json_extract(w.work_review_json,'$.executionTaskId')")} OR NOT EXISTS (
       SELECT 1 FROM json_each(w.work_review_json,'$.combined') part
       LEFT JOIN bot_work_items member ON member.id=json_extract(part.value,'$.workId')
         AND member.bot_id=w.bot_id AND ${workCanDeliver("member")}
@@ -467,15 +475,13 @@ export class BotMockChannelStore {
   }
   authorizeLocalContinuation(task: BotTask): void {
     if (this.transport !== "im" || task.mockSource?.transport !== "im") return
-    if (
-      task.origin.kind === "user" ||
-      this.isAppGroupScheduleOccurrence(task) ||
-      (task.origin.kind === "work" &&
-        this.rows("SELECT 1 FROM bot_im_local_execution WHERE task_id=?", [
-          task.origin.sourceTaskId
-        ]).length)
-    )
-      this.run("INSERT OR IGNORE INTO bot_im_local_execution VALUES(?)", [task.id])
+    if (task.origin.kind === "user" || this.isAppGroupScheduleOccurrence(task)) {
+      this.run("INSERT OR IGNORE INTO bot_im_local_execution(task_id) VALUES(?)", [task.id])
+    } else if (task.origin.kind === "work") {
+      // A child can inherit its parent's authority, never a longer lifetime.
+      this.run(`INSERT OR IGNORE INTO bot_im_local_execution(task_id,session_only)
+        SELECT ?,session_only FROM bot_im_local_execution WHERE task_id=?`, [task.id, task.origin.sourceTaskId])
+    }
   }
   /** Durable route captured only by the host when admitting an internal continuation. */
   registerContinuation(task: BotTask, parent: BotTask): void {
@@ -495,7 +501,7 @@ export class BotMockChannelStore {
       "INSERT OR IGNORE INTO bot_im_continuations(task_id,source_task_id,owner_bot_id,thread_id,initialized) VALUES(?,?,?,?,?)",
       [task.id, parent.id, owner, task.threadId, initialized ? 1 : 0]
     )
-    this.run("INSERT OR IGNORE INTO bot_im_local_execution VALUES(?)", [task.id])
+    this.run("INSERT OR IGNORE INTO bot_im_local_execution(task_id) VALUES(?)", [task.id])
   }
   continuationOwner(task: BotTask): string {
     if (this.transport !== "im") return task.botId
@@ -1405,6 +1411,10 @@ export class BotMockChannelStore {
     const queuedAt = this.now()
     const base = [packet.botId, bindingId, grantVersion, conversationId, replyTo ?? `app-${key}`]
     const bodyId = task && oldReceipt(`mock-reply-${task.id}`) ? `mock-reply-${task.id}` : `im-report-${key}`
+    // A stopped or already attempted body must not release its pending files on a later share.
+    if (destination.kind === "share" && this.rows(
+      "SELECT 1 FROM bot_mock_outbox WHERE id=? AND reason_code='work_withdrawn'", [bodyId]
+    ).length) return "blocked"
     // A ready result supersedes unsent updates for this exact execution and grant.
     this.run(`UPDATE bot_mock_outbox SET state='blocked',reason_code='optional_withdrawn'
       WHERE source_task_id=? AND binding_id=? AND grant_version=? AND state='pending' AND attempts=0
@@ -1455,21 +1465,25 @@ export class BotMockChannelStore {
   }
 
   /** An addressed copy is independent of the original channel's acceptance receipts. */
-  withdrawAddressedWorkReplies(botId: string, workId: string, combinedExecutionId?: string): void {
-    const ids = this.rows(`SELECT id FROM bot_im_outbox WHERE bot_id=? AND work_id=?
-      AND state IN ('pending','sending') AND (delivery_kind='mention:reply' OR ${autoReport("delivery_kind")}
-        OR delivery_kind GLOB 'group_update:*:sync:*')`, [botId, workId]).map(row => String(row.id))
-    if (combinedExecutionId) ids.push(`im-mention-${combinedExecutionId}`)
-    if (ids.length) this.withdrawReportReceipts(botId, ids)
+  withdrawAddressedWorkReplies(botId: string, workId: string, combinedExecutionId?: string, superseded = false): void {
+    const ids = this.rows(`SELECT o.id FROM bot_im_outbox o WHERE o.bot_id=? AND o.state IN ('pending','sending')
+      AND (o.delivery_kind='mention:reply' OR ${autoReport("o.delivery_kind")} OR o.delivery_kind GLOB 'group_update:*:sync:*')
+      AND (o.work_id=? OR ${belongsToReport("o", "?")})`,
+      [botId, workId, combinedExecutionId ?? null, combinedExecutionId ?? null]).map(row => String(row.id))
+    if (ids.length) this.withdrawReportReceipts(botId, ids, superseded)
   }
 
   /** Stop queued entries and fence a claimed upload at its next pre-send check.
    * A request already submitted to the gateway can still report its actual outcome. */
-  withdrawReportReceipts(botId: string, ids: readonly string[]): void {
-    this.run(`UPDATE bot_mock_outbox SET reason_code='work_withdrawn',
+  withdrawReportReceipts(botId: string, ids: readonly string[], superseded = false): void {
+    // Only an unsent automatic copy is eligible for a later explicit selection.
+    // Stops, directed replies and uncertain submissions retain the hard withdrawal.
+    this.run(`UPDATE bot_mock_outbox SET reason_code=CASE
+        WHEN ? AND state='pending' AND attempts=0 AND ${autoReport("delivery_kind")} THEN 'optional_withdrawn'
+        ELSE 'work_withdrawn' END,
       state=CASE WHEN state='pending' THEN 'blocked' ELSE state END
       WHERE bot_id=? AND id IN (SELECT value FROM json_each(?)) AND state IN ('pending','sending')`,
-      [botId, JSON.stringify(ids)])
+      [Number(superseded), botId, JSON.stringify(ids)])
     if (this.db.getRowsModified()) this.changed()
   }
 

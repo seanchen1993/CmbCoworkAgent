@@ -3,7 +3,7 @@ import { toast } from "sonner"
 import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImClient, BotImConversation } from "../../../../shared/bots/im-channel"
 import type { BotImGroupMember } from "../../../../shared/bots/im-mentions"
-import { hasUnchangedGroupRequest, imDraftKey, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import { hasProjectGroupPost, hasUnchangedGroupRequest, imDraftKey, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode } from "@/lib/bot-group-publication"
 import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -20,9 +20,7 @@ export function useProjectGroupMention(client: BotClient, group: BotImConversati
     const draft = key && state.drafts[key]
     if (!draft) return false
     if (draft.imMembers) return true
-    if (!channelHint) return false
-    return (!!draft.projectPostVersion && draft.projectPostVersion === group?.bindingVersion) ||
-      (hasUnchangedGroupRequest(draft) && draft.request?.imIntent === "group")
+    return !!channelHint && hasProjectGroupPost(draft)
   })
   useEffect(() => {
     if (key) useBotGroupDrafts.getState().restore(key)

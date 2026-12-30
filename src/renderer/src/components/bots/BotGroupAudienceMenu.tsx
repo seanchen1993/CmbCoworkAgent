@@ -62,7 +62,7 @@ export function BotGroupAudienceMenu({
         <>
           <DropdownMenuSeparator />
           <DropdownMenuItem
-            disabled={!conversation.connected}
+            disabled={!oneOff && !conversation.connected}
             onSelect={onToggleOnce}
           >
             <Send size={15} />

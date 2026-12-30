@@ -7345,7 +7345,7 @@ export class BotStore {
     if (!prior || !this.rows(`SELECT 1 FROM bot_tasks input JOIN bot_tasks original ON original.id=?
       WHERE input.id=? AND input.rowid>original.rowid`,
       [prior.inputExecutionTaskId ?? prior.requestTaskId, task.id]).length) return
-    this.cancelUnpublishedWorkResults(work)
+    this.cancelUnpublishedWorkResults(work, "superseded")
     if (isImGroupReplyInput(task) && !task.injectedInto)
       this.im.resetReplyMentions(task, this.replyExecutions(prior))
     // Keep this display decision tied to its result even when old inputs are pruned.
@@ -11962,6 +11962,7 @@ export class BotStore {
     processMessageId?: string
     callId?: string
     files?: BotDeliveredFile[]
+    interim?: boolean
     assistantMessageId?: string
     foregroundCommand?: NonNullable<BotWorkResultExecutionEvidence["foregroundCommands"]>[number]
   }): void {
@@ -12002,7 +12003,10 @@ export class BotStore {
       if (input.callId && input.files?.length) {
         const files = parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files: input.files }))
         if (!files) throw new BotError("INVALID_INPUT", "本轮正式交付的快照引用无效")
-        const incoming = files.map((file, fileIndex) => ({ sourceTaskId: taskId, callId: input.callId!, fileIndex, file }))
+        const incoming = files.map((file, fileIndex): BotWorkResultAttachment => ({
+          sourceTaskId: taskId, callId: input.callId!, fileIndex, file,
+          ...(review?.delivery?.allowInterim ? { deliveryPhase: input.interim ? "interim" : "final" } : {})
+        }))
         const previous = old.deliveries.filter(item => item.callId === input.callId)
         if (previous.length && (previous.length !== files.length || previous.some((item, index) => !sameBotDeliveredFile(item.file, files[index]))))
           throw new BotError("CONFLICT", "工具调用已记录不同交付版本")
@@ -12621,9 +12625,21 @@ export class BotStore {
       ...(serviceIds?.length ? { serviceIds } : {}),
       ...(alternative ? { alternative } : {})
     }
-    if (!interimCallId && review.interimFiles?.length) {
+    if (!interimCallId && review.delivery?.allowInterim) {
+      // The original audience has received the drafts. A group receiving
+      // only the final gets the reviewed selection, never a draft-only call.
       const delivered = new Set(review.interimFiles)
-      publication.attachments = publication.attachments.filter(item => !delivered.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
+      const selected = publication.attachments
+      const newToOwner = (item: BotWorkResultAttachment) =>
+        !delivered.has(JSON.stringify([item.file.filePath, item.file.attachmentPath]))
+      publication.attachments = selected.filter(newToOwner)
+      if (publication.groupAudience && !reply && canAddressWorkResult(publication)) {
+        const groupFiles = selected.filter(item => item.deliveryPhase === "final" ||
+          (item.deliveryPhase === undefined && newToOwner(item)))
+        if (groupFiles.length !== publication.attachments.length ||
+            groupFiles.some((item, index) => item !== publication.attachments[index]))
+          publication.groupSyncAttachments = groupFiles
+      }
     }
     const origin: BotWorkResultOrigin = {
       kind: "work_result", workId: work.id, workThreadId: work.threadId, workTitle: "原任务",
@@ -13041,6 +13057,14 @@ export class BotStore {
       if (!disposition.interim || !review.delivery.allowInterim || review.delivery.confirmBeforeSending ||
           review.delivery.review || review.selectionReason)
         throw new BotError("CONFLICT", "本次请求需要保留成果，稍后随最终结果交付。")
+      // A staged call can also be marked after evidence was recorded. Keep
+      // the disposition even when the same draft has already been delivered.
+      const evidence = this.workResultExecutionEvidence(task)
+      const staged = evidence.deliveries.filter(item => item.callId === callId && item.deliveryPhase !== "interim")
+      if (staged.length) {
+        for (const item of staged) item.deliveryPhase = "interim"
+        this.db.run("UPDATE bot_tasks SET work_review_evidence_json=? WHERE id=?", [JSON.stringify(evidence), taskId])
+      }
       const seen = new Set(review.interimFiles)
       const attachments = this.dispatchSelectedFiles(work, review).filter(item => item.sourceTaskId === task.id &&
         item.callId === callId && !seen.has(JSON.stringify([item.file.filePath, item.file.attachmentPath])))
@@ -13101,7 +13125,7 @@ export class BotStore {
       let next = publication
       if (!publication.unavailableDependency && !this.workResultServicesAvailable(work, publication)) {
         next = { ...publication, ...describeUnavailableWorkService(publication) }
-        const fallback = alternative && { ...publication, serviceIds: undefined, moreAttachments: undefined, ...alternative }
+        const fallback = alternative && { ...publication, serviceIds: undefined, moreAttachments: undefined, groupSyncAttachments: undefined, ...alternative }
         if (fallback) {
           if (this.workResultServicesAvailable(work, fallback)) next = fallback
           else if (fallback.kind !== "ready") next = { ...fallback, ...describeUnavailableWorkService(fallback) }
@@ -13199,8 +13223,8 @@ export class BotStore {
     return work
   }
 
-  /** Full Stop withdraws pending delivery, independently of the review or execution phase. */
-  private cancelUnpublishedWorkResults(target: BotWorkItem): void {
+  /** A newer instruction retires automatic delivery, but the user can still share an approved result. */
+  private cancelUnpublishedWorkResults(target: BotWorkItem, cause: "stop" | "superseded" = "stop"): void {
     // The App receipt may already exist while the same reply is still queued for IM.
     const review = this.workResultReview(target.id)
     // A combined reply belongs to its lead. Cancel the shared text only when
@@ -13213,7 +13237,7 @@ export class BotStore {
           source.workId === target.id && source.requestTaskId === review.requestTaskId && source.executionTaskId === review.executionTaskId))
         combinedExecutionId = packet.executionTaskId
     }
-    this.im.withdrawAddressedWorkReplies(target.botId, target.id, combinedExecutionId)
+    this.im.withdrawAddressedWorkReplies(target.botId, target.id, combinedExecutionId, cause === "superseded")
     if (review?.phase === "settled") {
       const key = review.combinedPublicationId ?? `work-result-publication-${review.requestTaskId}-${review.executionTaskId}-final`
       const row = this.rows(`SELECT receipt FROM bot_work_commands
@@ -13526,11 +13550,13 @@ export class BotStore {
         return false
     }
     // Use only the reviewed publication, never input files or the worker's file history.
-    if (publication.attachments.length) {
-      const work = this.getWork(execution.botId, publication.workId)
-      for (const item of publication.attachments) this.workResultFileExecution(work, item)
+    const packet = publication.groupSyncAttachments
+      ? { ...publication, attachments: publication.groupSyncAttachments } : publication
+    if (packet.attachments.length) {
+      const work = this.getWork(execution.botId, packet.workId)
+      for (const item of packet.attachments) this.workResultFileExecution(work, item)
     }
-    this.im.publishGroupPacket(publication, { kind: "sync", source: sync }, this.groupReportText(publication))
+    this.im.publishGroupPacket(packet, { kind: "sync", source: sync }, this.groupReportText(packet))
     return true
   }
 

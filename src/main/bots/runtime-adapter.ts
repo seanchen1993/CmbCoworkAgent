@@ -1293,6 +1293,7 @@ export function createLocalBotRunPort(
               } : work && imBinding.binding.kind === "dm" ? { durableBindingId: imBinding.id } :
                 canQueueGroupInput ? {
                   durableBindingId: imBinding.id,
+                  isQuestionSuspended: (id: string) => host.isImQuestionSuspended(task.id, id),
                   onQuestionDelivered: () => host.groupQuestionDelivered(task.id),
                   onQuestionUndeliverable: (id: string) => host.sendGroupInteraction(task.id, `user-input-request:${id}:0`,
                     work ? `「${work.title}」等待答复。请使用 App 的同事打开原任务查看。` : `请在 App 打开本群对话，回答「${bot.name}」的问题。`),
@@ -1724,7 +1725,7 @@ export function createLocalBotRunPort(
             if (reviewOwned) {
               const assistantMessageId = reviewDeliveryCalls.get(callId)
               getHost().recordWorkResultEvidence(task.id, {
-                callId, files, ...(assistantMessageId ? { assistantMessageId } : {})
+                callId, files, interim: disposition?.interim, ...(assistantMessageId ? { assistantMessageId } : {})
               })
               if (disposition) getHost().markWorkDelivery(task.id, callId, disposition)
               if (assistantMessageId) reviewDeliveryCalls.delete(callId)
@@ -2547,7 +2548,7 @@ export function createLocalBotRunPort(
                 },
                 allowDeferredUserInputRenderer: true,
                 interactionWaitHooks: {
-                  ...(task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal ? {
+                  ...(task.mockSource?.transport === "im" ? {
                     onBotWaitBatch: (single: boolean) => { singleToolWait = single }
                   } : {}),
                   ...(groupMentionTools.length ? {
@@ -2585,7 +2586,7 @@ export function createLocalBotRunPort(
                   },
                   onWaitEnd: async (event) => {
                     // Even a local approval must not release a tool against the previous grant.
-                    if (task.workId && task.mockSource?.transport === "im" && !task.mockSource.personal)
+                    if (task.mockSource?.transport === "im")
                       await host.waitForImWorkPermission(task.id, signal)
                     if (event.kind === "approval") approvalRequestIds.delete(event.id)
                     if (canQueueGroupInput)

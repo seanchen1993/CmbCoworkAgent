@@ -1,4 +1,3 @@
-import { app } from "electron"
 import { getDb } from "../../db"
 import { onDesignAuthorizationsChanged } from "../design/conversation-execution"
 import { normalizeConversationSubject, type ConversationSubject } from "../../../shared/conversation-subject"
@@ -10,6 +9,7 @@ import type { AgentRunDelivery } from "../../agent/agent-run-service"
 import {
   deleteLegacyChatXRobotCredentials,
   getBuiltinRobotSettings,
+  getBuiltinRobotSimulator as localSimulator,
   getUserInfo,
   hasLegacyChatXRobotCredentials,
   saveBuiltinRobotSettings
@@ -48,16 +48,6 @@ function environmentGatewayUrl(): string | null {
     }
   ).env
   return env?.VITE_UNIFIED_IM_GATEWAY_WS_URL?.trim() || null
-}
-
-// The dev server owns both the loopback socket and the disposable login.
-function localSimulator() {
-  if (!import.meta.env.DEV || !process.env.ELECTRON_RENDERER_URL || app.isPackaged) return null
-  const port = process.env.CMB_DEV_ZHAOHU_PORT
-  const token = process.env.CMB_DEV_ZHAOHU_TOKEN
-  const page = process.env.CMB_DEV_ZHAOHU_PAGE
-  if (!port || !/^\d{1,5}$/.test(port) || !token || !page?.startsWith(`http://127.0.0.1:${port}/`)) return null
-  return { url: `ws://127.0.0.1:${port}/ws`, token, page }
 }
 
 function configuredGatewayUrl(): string | null {
@@ -178,6 +168,8 @@ export class BuiltinRobotManager {
   }
   private managerError: string | null = null
   private activeIdentityToken: string | null = null
+  private activeAccount?: string
+  private activeEndpoint?: string | null
   private confirmedRoute: ImGrantRouteIdentity | null = null
   private routeReconciliation: Promise<void> = Promise.resolve()
   private getAgentRunDelivery: () => AgentRunDelivery | null = () => null
@@ -209,8 +201,16 @@ export class BuiltinRobotManager {
 
   reconnect(): Promise<BuiltinRobotStatus> {
     return this.enqueue(async () => {
-      await this.stopNow()
-      await this.startNow()
+      // Use the same disconnect/resume path as a dropped socket. Replacing the
+      // channel permanently closes the pending questions it owns.
+      if (this.client && this.botChannel?.realm === botImScopeId(botGatewayIdentity()) &&
+          getBuiltinRobotSettings().enabled && this.activeIdentityToken &&
+          this.activeIdentityToken === currentIdentity().token && !this.client.isReconnectBlocked()) {
+        this.client.reconnect()
+      } else {
+        await this.stopNow()
+        await this.startNow()
+      }
       return this.getStatus()
     })
   }
@@ -227,6 +227,12 @@ export class BuiltinRobotManager {
       const identity = currentIdentity()
       if (!getBuiltinRobotSettings().enabled) {
         this.emitStatus()
+      } else if (this.client && identity.account && identity.account === this.activeAccount &&
+          identity.token && this.activeIdentityToken && identity.token !== this.activeIdentityToken &&
+          configuredGatewayUrl() === this.activeEndpoint && !this.client.isReconnectBlocked()) {
+        // The same account can also rotate its token from the settings/enterprise login path.
+        this.activeIdentityToken = identity.token
+        this.client.reconnect()
       } else if (!this.client || identity.token !== this.activeIdentityToken) {
         await this.stopNow()
         await this.startNow()
@@ -480,7 +486,7 @@ export class BuiltinRobotManager {
       token: () => currentIdentity().token,
       appVersion: this.appVersion,
       onAuthenticationRequired: async (rejectedToken) => {
-        if (localSimulator()) return false
+        if (localSimulator() || this.client !== client) return false
         const latestStoredToken = currentIdentity().token
         if (latestStoredToken && latestStoredToken !== rejectedToken) {
           this.activeIdentityToken = latestStoredToken
@@ -488,7 +494,7 @@ export class BuiltinRobotManager {
         }
         const refreshedUser = await refreshEnterpriseLogin()
         const refreshedToken = refreshedUser?.ystIdToken?.trim() || currentIdentity().token
-        if (!refreshedToken || refreshedToken === rejectedToken) return false
+        if (this.client !== client || !refreshedToken || refreshedToken === rejectedToken) return false
         this.activeIdentityToken = refreshedToken
         return true
       },
@@ -526,6 +532,9 @@ export class BuiltinRobotManager {
         this.emitStatus()
       },
       onCardReceipt: async (receipt) => {
+        const session = client.getStatus().sessionId
+        await this.botChannel?.recoverPendingInteractions(receipt.conversationKey)
+        if (this.client !== client || !session || client.getStatus().sessionId !== session) return
         await imCardReceiptRouter.handle(receipt)
       },
       onRoutesSynchronized: async (routes, principalId, defaultConversationKey) => {
@@ -569,9 +578,14 @@ export class BuiltinRobotManager {
           this.confirmedRoute.conversationKey === conversationKey) ||
         (this.botChannel?.isRouteConfirmed(conversationKey, principalId) ?? false),
       onStatusChange: (status) => {
-        if (this.gatewayStatus.connectionState === "online" && status.connectionState !== "online")
-          this.botChannel?.disconnected()
+        if (this.client !== client) return
+        const wasOnline = this.gatewayStatus.connectionState === "online"
+        const fenced = status.authenticationFailed || client.isReconnectBlocked()
+        if (status.connectionState !== "online" && (wasOnline || fenced))
+          this.botChannel?.disconnected(fenced)
         this.gatewayStatus = status
+        if (!wasOnline && status.connectionState === "online")
+          void this.botChannel?.recoverPendingInteractions()
         this.emitStatus()
         if (status.connectionState === "online") {
           const activeService = this.service
@@ -609,6 +623,8 @@ export class BuiltinRobotManager {
       this.botChannel.start()
     }
     this.activeIdentityToken = identity.token
+    this.activeAccount = identity.account
+    this.activeEndpoint = configuredGatewayUrl()
     try {
       await service?.recoverAndStart()
       client.start()
@@ -635,6 +651,8 @@ export class BuiltinRobotManager {
     this.service = null
     this.client = null
     this.activeIdentityToken = null
+    this.activeAccount = undefined
+    this.activeEndpoint = undefined
     this.confirmedRoute = null
     this.routeReconciliation = Promise.resolve()
     const stopping = service?.stop()

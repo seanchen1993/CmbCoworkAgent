@@ -15,6 +15,8 @@ export interface BotInteractionRoute {
   senderName?: () => string | undefined
   addressed?: { refs: string[]; names: string[]; groupName: string; taskId: string }
   isCurrent: () => boolean
+  /** Retain an in-flight question during a transport loss. Never authorizes an answer. */
+  isQuestionSuspended?: (requestId: string) => boolean
   featureBindingId?: string
   durableBindingId?: string
   spaceId?: string

@@ -27,7 +27,7 @@ interface GroupDraft {
   workReference?: BotWorkReference
   imReply?: BotImMessageReply
   imMembers?: ImMentionSelection
-  /** In-memory choice for a single project post. Retries already retain imIntent. */
+  /** The group binding selected for this single project post, independent of the request revision. */
   projectPostVersion?: number
   text: string
   targets: string[] | null
@@ -137,6 +137,8 @@ export const useBotGroupDrafts = create<{
           [key]: persistDraft(key, {
             ...previous,
             ...patch,
+            ...("projectPostVersion" in patch && !patch.projectPostVersion && !previous.sending
+              ? { request: null, error: null } : {}),
             mentions,
             revision: previous.revision + 1
           })
@@ -323,6 +325,11 @@ export async function sendGroupDraft(client: BotClient, group: BotGroup,
 export const imDraftKey = (hostId: string, bindingId: string, intent: BotGroupComposerIntent) =>
   groupDraftKey(hostId, intent === "group" ? bindingId : bindingId + ":" + intent)
 
+/** Keep the editor mounted for an unresolved project post, including older unversioned retries. */
+export function hasProjectGroupPost(draft: GroupDraft): boolean {
+  return draft.projectPostVersion !== undefined || draft.request?.imIntent === "group"
+}
+
 /** A selected recipient publishes only this draft. A retry keeps its frozen destination. */
 export function groupDraftDestination(draft: GroupDraft, intent: BotGroupComposerIntent, directOnce: boolean) {
   if (hasUnchangedGroupRequest(draft) && draft.request?.imIntent) return draft.request.imIntent
@@ -335,6 +342,7 @@ export async function sendImGroupDraft(client: BotClient, botId: string, binding
   const draft = useBotGroupDrafts.getState().drafts[key] ?? EMPTY_GROUP_DRAFT
   const text = draft.text.trim()
   if (!send || (!text && !draft.attachments.length) || draft.sending) return
+  if (draft.projectPostVersion !== undefined && draft.projectPostVersion !== bindingVersion) return
   const request = hasUnchangedGroupRequest(draft) && draft.request ? draft.request : {
     ...(draft.attachments.length ? { inputFileIds: draft.attachments.map(file => file.botInputId!) } : {}),
     id: crypto.randomUUID(), text, targets: "[]", revision: draft.revision, imIntent: groupDraftDestination(draft, intent, directOnce),

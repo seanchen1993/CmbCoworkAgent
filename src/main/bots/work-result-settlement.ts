@@ -36,6 +36,8 @@ export type BotWorkResultCommandReference = { evidenceId: string; sourceTaskId: 
 )
 
 export interface BotWorkResultAttachment extends BotWorkResultAttachmentReference {
+  /** The tool call's disposition, independent of content-addressed snapshot reuse. */
+  deliveryPhase?: "interim" | "final"
   file: BotDeliveredFile
   owner?: { workId: string; threadId: string; incarnation: string }
   finalMessageId?: string
@@ -139,6 +141,8 @@ export interface BotWorkResultPublication {
   /** A selected dependency became unavailable while this result was being settled. */
   unavailableDependency?: true
   attachments: BotWorkResultAttachment[]
+  /** Reviewed selection for a group that did not receive the owner's drafts, only when different. */
+  groupSyncAttachments?: BotWorkResultAttachment[]
   /** Formal files in the same request scope that are available in its original history. */
   moreAttachments?: { count: number; messageId?: string }
 }

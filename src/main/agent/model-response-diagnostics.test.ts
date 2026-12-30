@@ -244,6 +244,35 @@ describe("model SSE idle deadline", () => {
     expect(JSON.stringify(report.mock.calls)).not.toContain("reasoning")
   })
 
+  it("tracks Responses output and completion without counting lifecycle metadata as output", async () => {
+    const { response, send, report, cancel } = await openStream()
+    const result = response.text()
+    const emit = (type: string, delta?: string) =>
+      send(`event: ${type}\ndata: ${JSON.stringify({ type, delta })}\n\n`)
+    for (const type of ["response.output_text.delta", "response.reasoning_summary_text.delta", "response.function_call_arguments.delta"]) {
+      await vi.advanceTimersByTimeAsync(59_000)
+      emit(type, "progress")
+    }
+    await vi.advanceTimersByTimeAsync(59_000)
+    expect(cancel).not.toHaveBeenCalled()
+    emit("response.completed")
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await result).toContain("response.completed")
+    expect(report.mock.calls[0][0].idleTimeout).toBeUndefined()
+  })
+
+  it("does not keep a stalled request alive with metadata alone", async () => {
+    const { response, send, report } = await openStream()
+    const result = response.text().catch(error => error)
+    await vi.advanceTimersByTimeAsync(59_000)
+    send(event({ tool_calls: [{ index: 0, id: "unchanged" }] }))
+    send('data: {"type":"response.in_progress","response":{"id":"keepalive"}}\n\n')
+    send('data: {"type":"response.output_text.delta","delta":""}\n\n')
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({ idleTimeout: "first_output" }))
+    expect(await result).toMatchObject({ code: "MODEL_STREAM_IDLE_TIMEOUT" })
+  })
+
   it("releases a connection left open after DONE without retrying the completed reply", async () => {
     const { response, send, cancel } = await openStream()
     const result = response.text()

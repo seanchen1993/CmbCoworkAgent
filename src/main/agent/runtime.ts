@@ -144,7 +144,8 @@ import { withRawApiCallCapture } from "../services/llm-api-request-capture"
 import { createCompactionDiagnosticSink } from "../services/context-compaction-diagnostics"
 import { runWithTrustedToolFilePreviewContext } from "../services/trusted-tool-file-preview"
 
-import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai"
+import { ChatOpenAI } from "@langchain/openai"
+import { TrackedChatCompletions, TrackedChatResponses } from "./model-stream-activity"
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
   DynamicStructuredTool,
@@ -5506,38 +5507,25 @@ export function getModelInstance(
     })
   }
 
-  let model: ChatOpenAI
+  // ChatOpenAI can choose either wire protocol per request and withConfig()
+  // rebuilds it from these same fields. Keep both streaming clients explicit.
+  let completions: TrackedChatCompletions
   if (enableThinking && isDeepSeek) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new DeepSeekChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new DeepSeekChatOpenAICompletions(baseFields)
   } else if (enableThinking && /minimax/i.test(resolvedModel) && customConfig.interleavedThinking) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new InterleavedThinkingChatOpenAICompletions(baseFields, {
-        exposeReasoning: enableThinking
-      })
-    } as never)
+    completions = new InterleavedThinkingChatOpenAICompletions(baseFields, { exposeReasoning: enableThinking })
   } else if (enableThinking) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ReasoningDisplayChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new ReasoningDisplayChatOpenAICompletions(baseFields)
   } else if (purpose === "context-compaction") {
-    // ChatOpenAI.withConfig() rebuilds the wrapper from its original fields.
-    // Keep the compaction completions explicit so the local token counter below
-    // survives the tags/callback binding applied by configureContextCompactionModel().
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new TrackedChatCompletions(baseFields)
   } else {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ToolCallAwareChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new ToolCallAwareChatOpenAICompletions(baseFields)
   }
+  const model = new ChatOpenAI({
+    ...baseFields,
+    completions,
+    responses: new TrackedChatResponses(baseFields)
+  } as never)
 
   return purpose === "context-compaction" ? configureLocalCompactionTokenEstimation(model) : model
 }
@@ -5870,7 +5858,7 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
-  /** Only a lone root tool can safely stay suspended through a group connection loss. */
+  /** Only a lone root tool can safely stay suspended through an IM connection loss. */
   onBotWaitBatch?(single: boolean): void
   /** A Bot question can be addressed independently of its thread's ordinary replies. */
   addressGroupQuestion?(threadId: string, requestId: string, memberRefs: string[]): () => void
@@ -8458,7 +8446,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
     botTaskRunId: options.botTaskRunId,
-    onBotWaitBatch: options.botTaskRunId ? options.interactionWaitHooks?.onBotWaitBatch : undefined,
+    onBotWaitBatch: options.interactionWaitHooks?.onBotWaitBatch,
     observeTool: options.observeTool,
     observeChildTool: options.observeChildTool,
     observeAgentTool: options.observeAgentTool,

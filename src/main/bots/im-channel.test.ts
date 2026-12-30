@@ -4,7 +4,8 @@ import { ImDeliveryOrder, nextImDeliveryOrder } from "../services/im/delivery-or
 import { ImEventStore } from "../services/im/event-store"
 import { ensureImServiceSchema } from "../services/im/schema"
 import { ImReplyClient } from "../services/im/reply-client"
-import { unavailableImGatewayClient } from "../services/im/gateway-client"
+import { unavailableImGatewayClient, type ImCardSubmissionResult } from "../services/im/gateway-client"
+import { ImCardPublisher } from "../services/im/card-publisher"
 import { buildImProactiveReplies } from "../services/im/reply-segmentation"
 import type { BotWorkHistoryPort } from "../../shared/bots/work-history"
 import { botMemoryContext } from "../../shared/bots/memory-scope"
@@ -27,6 +28,7 @@ import { ImGatewayCommandError } from "../services/im/gateway-ws-client"
 import { BotImGatewayStore, botImScopeId } from "./im-gateway-store"
 import {
   APP_GROUP_MESSAGE_PREFIX,
+  botImCardRoute,
   assertBotImBinding,
   assertBotImEvent,
   imFileScope,
@@ -317,12 +319,13 @@ describe("IM permit concurrency", () => {
     return { wait, resume }
   }
 
-  async function waitingWork() {
+  async function waitingWork(options: { cards?: ImCardPublisher; pauseAtCheckpoint?: boolean } = {}) {
     let workId = "", taskId = "", followId = ""
     const answers: string[] = []
     const remote = new ImRemoteUserInputService({
       getSettings: () => ({ enabled: true }) as never, getThread: () => null,
-      conversations: { getReplyMode: () => "text" } as never
+      cards: options.cards,
+      conversations: { getReplyMode: () => options.cards ? "card" : "text" } as never
     })
     cleanups.push(async () => remote.dispose())
     const f = fixture(async (task, host, signal, waiting) => {
@@ -346,7 +349,12 @@ describe("IM permit concurrency", () => {
       const release = botInteractionRoutes.register({
         threadId, kind: "group", realm: "realm", principalId: "owner", conversationKey: group.conversationKey!,
         prefix: "核对", workId, durableBindingId: task.mockSource!.bindingId,
-        isCurrent: () => !signal.aborted && host.groupReplyAllowed(task),
+        ...botImCardRoute(group, host.imGateway.event(task.mockSource!.eventId!)!.payload.event.eventId),
+        isCurrent: () => {
+          if (signal.aborted || !host.groupReplyAllowed(task)) return false
+          try { host.mockExecution(task); return true } catch { return false }
+        },
+        isQuestionSuspended: requestId => host.isImQuestionSuspended(task.id, requestId),
         sendAppApprovalNotice: () => false,
         sendQuestionText: async (id, text) => host.sendGroupInteraction(task.id, id, text)
       })
@@ -360,6 +368,11 @@ describe("IM permit concurrency", () => {
         waiting(false)
         host.mockExecution(task)
         answers.push(...Object.keys(response.answers))
+        if (options.pauseAtCheckpoint) {
+          host.recordWorkModelBoundary(task.id, "after-answer", [])
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }))
+          signal.throwIfAborted()
+        }
         return { state: "completed", result: "已核对" }
       } finally {
         release()
@@ -371,7 +384,7 @@ describe("IM permit concurrency", () => {
     })
     const service = f.service as unknown as { pump(): Promise<void>; syncBindings(): Promise<void>; timer: ReturnType<typeof setInterval> }
     clearInterval(service.timer)
-    Object.assign(f.client, { supportsWorkRestart: () => true })
+    Object.assign(f.client, { supportsBotCards: () => !!options.cards, supportsWorkRestart: () => true })
     Object.assign(f.steering, { canHoldImWait: () => true })
     const group = await f.binding()
     f.client.acquireBotPermit.mockResolvedValueOnce({ ...grant(), expiresAt: new Date(Date.now() + 50_000).toISOString() })
@@ -386,8 +399,94 @@ describe("IM permit concurrency", () => {
       await eventually(() => Boolean(followId))
       return followId
     }
-    return { ...f, group, workId, taskId, answers, serviceLoop: service, respond, question, follow }
+    return { ...f, group, workId, taskId, answers, remote, serviceLoop: service, respond, question, follow }
   }
+
+  it.each(["card", "code", "revoked"] as const)("keeps an in-flight question only for its resumed group (%s)", async via => {
+    const ack = Promise.withResolvers<ImCardSubmissionResult>()
+    let online = true
+    const sendCard = vi.fn(() => ack.promise)
+    const cards = new ImCardPublisher({
+      gateway: { ...unavailableImGatewayClient, isAuthenticated: () => online, sendCard,
+        updateCard: async () => ({ state: "accepted" }) },
+      interactions: new ImCardInteractionStore(), isThreadLive: () => true, usesTextReplies: () => false
+    })
+    const f = await waitingWork({ cards })
+    await eventually(() => sendCard.mock.calls.length === 1)
+    const { requestId, imProgress } = f.question()!
+    online = false
+    Object.assign(f.client, { supportsBotCards: () => online })
+    f.service.disconnected()
+    ack.resolve({ state: "rejected", reasonCode: "DESKTOP_OFFLINE", resultUnknown: true })
+    await new Promise(resolve => setImmediate(resolve))
+    expect(await f.respond(imProgress!.code)).not.toContain("已记录")
+    if (via === "revoked") await f.service.leaseRevoked("original")
+    online = true
+    const resend = () => f.remote.resendPendingAsText(f.group.conversationKey!)
+    if (via === "code") expect(await resend()).toEqual({ resent: 0, failed: 1 })
+    await f.serviceLoop.syncBindings()
+    if (via === "code") {
+      expect(await resend()).toEqual({ resent: 1, failed: 0 })
+      expect(await resend()).toEqual({ resent: 0, failed: 0 })
+      expect(await f.respond(imProgress!.code)).toContain("已记录第 1 题")
+      expect(await f.respond(f.question()!.imProgress!.code)).toContain("已从招乎提交回答")
+    } else {
+      const result = await f.remote.resolveCardAnswers({ requestId, principalId: "owner",
+        conversationKey: f.group.conversationKey!, feedback: [{ key: "q0", value: "0" }, { key: "q1", value: "0" }] })
+      if (via === "revoked") {
+        expect(result).not.toContain("已从招乎提交回答")
+        expect(f.answers).toEqual([])
+        return
+      }
+      expect(result).toContain("已从招乎提交回答")
+    }
+    await eventually(() => f.answers.length === 2)
+    expect(sendCard).toHaveBeenCalledTimes(1)
+    expect(f.answers).toEqual(["one", "two"])
+  })
+
+  it.each(["legacy", "resume", "upgrade", "disconnect"] as const)("revalidates a resumed wait after quitting at a checkpoint (%s)", async mode => {
+    const f = await waitingWork({ pauseAtCheckpoint: true })
+    f.service.disconnected()
+    await f.serviceLoop.syncBindings()
+    await f.respond(f.question()!.imProgress!.code)
+    await f.respond(f.question()!.imProgress!.code)
+    await eventually(() => f.answers.length === 2)
+    f.service.prepareAppQuit()
+    const stopped = f.host.stop()
+    f.service.stop()
+    await stopped
+    expect(f.store.getTask(f.taskId).state).toBe("queued")
+    if (mode === "upgrade") f.db.run("ALTER TABLE bot_im_local_execution DROP COLUMN session_only")
+    const store = new BotStore(f.db)
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    const supported = mode === "resume" || mode === "disconnect"
+    Object.assign(f.client, { supportsWorkRestart: () => supported })
+    const channel = new BotImChannelService(f.client, "realm", () => host)
+    try {
+      f.client.botBindingCommand.mockClear()
+      await (channel as unknown as { syncBindings(): Promise<void> }).syncBindings()
+      const resumes = f.client.botBindingCommand.mock.calls.filter(([cmd]) => cmd.action === "resume_work")
+      expect(resumes).toHaveLength(supported ? 1 : 0)
+      expect(store.getTask(f.taskId).state).toBe(supported ? "queued" : "failed")
+      expect(store.nextQueued([])?.id).toBe(supported ? f.taskId : undefined)
+      if (mode === "disconnect") {
+        channel.disconnected()
+        Object.assign(f.client, { supportsWorkRestart: () => false })
+        await (channel as unknown as { syncBindings(): Promise<void> }).syncBindings()
+        expect(store.getTask(f.taskId).state).toBe("failed")
+        expect(store.nextQueued([])).toBeFalsy()
+      }
+      if (mode === "resume") {
+        new BotImGatewayStore(f.db)
+        store.im.setOnline(f.bot.id, botImScopeId("realm", "owner", f.group.id), true)
+        expect(store.nextQueued([])).toBeFalsy()
+      }
+    } finally {
+      channel.stop()
+      await host.stop()
+    }
+  })
 
   it.each(["disconnect", "timeout"] as const)("preserves a group question and a queued Bot follow-up across %s", async loss => {
     const f = await waitingWork()
@@ -528,6 +627,81 @@ describe("IM permit concurrency", () => {
     expect(actions).toEqual(allowed ? ["approved"] : [])
     expect(f.errors).toEqual([])
   })
+
+  it.each([["dm", "desktop"], ["group", "desktop"], ["dm", "card"], ["group", "card"]] as const)(
+    "keeps the original %s main question until the gateway authorizes its %s answer", async (kind, method) => {
+      const publish = vi.fn(async () => ({}))
+      const remote = new ImRemoteUserInputService({
+        getSettings: () => ({ enabled: true }) as never, getThread: () => null,
+        conversations: { getReplyMode: () => "card" } as never,
+        cards: { publish, interactions: { findByRequestRef: () => null }, resolveDetached: vi.fn() } as never
+      })
+      cleanups.push(async () => remote.dispose())
+      let current!: BotTask
+      const answers: string[] = []
+      const f = fixture(async (task, host, signal, waiting) => {
+        current = task
+        const threadId = task.threadId
+        claimLocalThreadRunLease({ threadId, owner: "bot", runId: task.id })
+        const release = botInteractionRoutes.register({
+          threadId, kind, realm: "realm", principalId: "owner", conversationKey: binding.conversationKey!,
+          prefix: "核对", botEventId: "question",
+          isCurrent: () => !signal.aborted && Boolean(host.mockExecution(task))
+        })
+        try {
+          waiting(true)
+          const response = await requestUserInput({
+            threadId, requestId: task.id, allowDeferredRenderer: true, abortSignal: signal,
+            questions: [{ id: "choose", header: "确认", question: "继续吗？",
+              options: [{ label: "继续", description: "继续" }] }]
+          })
+          await host.waitForImWorkPermission(task.id, signal)
+          waiting(false)
+          host.mockExecution(task)
+          answers.push(...Object.keys(response.answers))
+          return { state: "completed", result: "已核对" }
+        } finally {
+          release()
+          releaseLocalThreadRunLease(threadId, "bot", task.id)
+        }
+      }, undefined, () => true, undefined, undefined, 2, undefined, undefined, {
+        pendingUserInput: task => getPendingUserInputForThread(task.threadId)
+      })
+      const service = f.service as unknown as { pump(): Promise<void>; timer: ReturnType<typeof setInterval> }
+      clearInterval(service.timer)
+      Object.assign(f.client, { supportsWorkRestart: () => true, supportsBotCards: () => true })
+      Object.assign(f.steering, { canHoldImWait: () => true })
+      const binding = await f.binding(kind)
+      await f.service.receive(f.event(binding, "question"))
+      await eventually(() => publish.mock.calls.length === 1)
+      await service.pump()
+      expect(f.client.sendAcknowledgement).toHaveBeenCalledWith({
+        type: "waiting_desktop", eventId: "question", leaseId: "lease"
+      })
+      const pending = getPendingUserInputForThread(current.threadId)!
+      expect(current.workId).toBeFalsy()
+      f.service.disconnected()
+      expect(getPendingUserInputForThread(current.threadId)?.requestId).toBe(pending.requestId)
+      expect(f.store.getTask(current.id).state).toBe("waiting_user")
+      expect(() => f.host.mockExecution(current)).toThrow()
+      if (method === "desktop") expect(submitUserInputResponse({
+        requestId: pending.requestId, answers: { choose: { questionId: "choose", type: "other", text: "确认" } }
+      }, { desktopMainFrame: true })).toBe(true)
+      await new Promise(resolve => setImmediate(resolve))
+      expect(answers).toEqual([])
+      await Promise.all([f.service.recoverPendingInteractions(), f.service.recoverPendingInteractions(binding.conversationKey!)])
+      if (method === "card") {
+        const answer = () => remote.resolveCardAnswers({ requestId: pending.requestId, principalId: "owner",
+          conversationKey: binding.conversationKey!, feedback: [{ key: "q0", value: "0" }] })
+        expect(await answer()).toContain("已从招乎提交回答")
+        expect(await answer()).not.toContain("已从招乎提交回答")
+      }
+      await eventually(() => f.store.getTask(current.id).state === "completed")
+      expect(publish).toHaveBeenCalledTimes(1)
+      expect(answers).toEqual(["choose"])
+      expect(f.client.botBindingCommand.mock.calls.filter(([c]) => c.action === "resume_work")).toHaveLength(1)
+      expect(f.errors).toEqual([])
+    })
 
   it("keeps an unrequested permit retryable across disconnect during group activation", async () => {
     const gate = pause()
@@ -2291,7 +2465,9 @@ describe("authenticated IM on the existing Bot host", () => {
       (["stop", "manual stop", "after text", "claimed", "late success", "retry", "sent", "restart"] as const)
         .map(mode => ({ kind, mode }))),
     { kind: "app", mode: "manual stop" } as const,
-    { kind: "app", mode: "failed stop" } as const
+    { kind: "app", mode: "failed stop" } as const,
+    { kind: "app", mode: "after text" } as const,
+    { kind: "app", mode: "claimed" } as const
   ])(
     "keeps a combined $kind reply tied to both submissions until IM delivery ($mode)", async ({ kind, mode }) => {
       const f = fixture(undefined, undefined, () => false)
@@ -2312,7 +2488,7 @@ describe("authenticated IM on the existing Bot host", () => {
         const execution = store.transition(task.id, "running")
         store.recordPreparedInput(task.id, task.message)
         store.armWorkResultReview(task.id, "inc-" + index, false, true)
-        if (kind === "app" && index === 1) store.im.setReplyMentions(execution, ["a".repeat(64)])
+        if (kind === "app" && mode.endsWith("stop") && index === 1) store.im.setReplyMentions(execution, ["a".repeat(64)])
         if (index === 1) store.recordWorkResultEvidence(task.id, { callId: "file", assistantMessageId: "card",
           files: [{ name: "second.md", filePath: "/work/second.md", attachmentPath: "/saved/second.md", size: 1 }] })
         store.recordBoardReviewIntent(task, "ready_for_review", "Ready " + index)
@@ -2325,7 +2501,7 @@ describe("authenticated IM on the existing Bot host", () => {
         return task
       }
       const review = start("review")
-      const accepted = mode === "manual stop" || mode === "failed stop" ? [] : store.getWorkResultReview(review.id)!.completionCandidates
+      const accepted = kind === "app" || mode === "manual stop" ? [] : store.getWorkResultReview(review.id)!.completionCandidates
       store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "answer", finalText: "Both", accepted })
       store.settle(review.id, "completed", null)
       const publication = start("publish")
@@ -2341,6 +2517,17 @@ describe("authenticated IM on the existing Bot host", () => {
       if (kind === "app") {
         const reply = active.im.beginDelivery("text")!
         expect(reply.text).toContain("Both")
+        if (mode === "after text" || mode === "claimed") {
+          active.im.delivered(reply.id, "accepted")
+          const file = active.im.beginDelivery("file")!
+          expect(file.sourceTaskId).toBe(pair[1].task.id)
+          expect(active.im.mayDeliver(file.id)).toBe(true)
+          active.stopWorkDispatch(bot.id, second.id)
+          if (mode === "claimed") expect(active.im.mayDeliver(file.id, "continuation")).toBe(false)
+          else active.im.delivered(file.id, "pending")
+          expect(f.db.exec("SELECT state FROM bot_im_outbox WHERE id=?", [file.id])[0].values).toEqual([["blocked"]])
+          return
+        }
         expect(reply.mentionMemberRefs).toEqual(["a".repeat(64)])
         if (mode === "failed stop")
           active.im.delivered(reply.id, "failed", "PLATFORM_PERMANENT_FAILURE", { attempt: 0, segments: [reply.text] })
@@ -2348,6 +2535,7 @@ describe("authenticated IM on the existing Bot host", () => {
         if (mode === "failed stop")
           expect(() => active.retryImGroupText(bot.id, reply.bindingId, reply.id)).toThrow()
         else expect(active.im.mayDeliver(reply.id)).toBe(false)
+        expect(active.im.beginDelivery("file")).toBeNull()
         return
       }
       expect(() => active.changeWork(bot.id, second.id, second.version, "mark", "complete")).toThrow(/待处理结果/)
@@ -7547,14 +7735,20 @@ describe("Zhaohu member mentions", () => {
 
   it.each([
     ["early", "group"], ["late", "group"], ["upgrade", "group"],
-    ["early", "app"], ["late", "app"], ["upgrade", "app"]
+    ["early", "app"], ["late", "app"], ["upgrade", "app"],
+    ["same", "app"], ["same", "dm"], ["same", "group"], ["draft only", "app"],
+    ["duplicate draft", "app"], ["duplicate draft", "dm"]
   ])("a draft must not consume the final reminder even when delayed (%s, %s)", async (when, source) => {
     const f = fixture(undefined, undefined, () => false)
     enable(f.client)
     const binding = await f.binding()
     const instruction = "先发初稿，正式报告完成时提醒王宁"
     if (source === "app") f.host.sendImConversation(f.bot.id, scoped(binding), "private-draft", instruction, "app")
-    else {
+    else if (source === "dm") {
+      const dm = await f.binding("dm")
+      await f.host.movePersonal(dm, { id: scoped(binding), version: binding.version })
+      await f.service.receive(f.event(dm, "dm-draft", instruction))
+    } else {
       const inbound = f.event(binding, "early-draft", instruction)
       inbound.route.senderId = refs[0]
       await f.service.receive(inbound)
@@ -7587,23 +7781,34 @@ describe("Zhaohu member mentions", () => {
       WHERE command_id GLOB 'publication:work-result-publication-*-draft-*'`)
     if (when === "early") publish()
     store.im.setReplyMentions(execution, [refs[1]], ["王宁"])
-    store.recordWorkResultEvidence(task.id, { callId: "final", files: [{ ...draft, attachmentPath: "/saved/v2/report.md" }], assistantMessageId: "final" })
+    const final = when === "same" ? draft : { ...draft, attachmentPath: "/saved/v2/report.md" }
+    if (when === "duplicate draft") {
+      store.recordWorkResultEvidence(task.id, { callId: "duplicate", files: [draft], assistantMessageId: "duplicate" })
+      store.markWorkDelivery(task.id, "duplicate", { interim: true })
+    } else if (when !== "draft only") {
+      store.recordWorkResultEvidence(task.id, { callId: "final", files: [final], assistantMessageId: "final" })
+    }
     store.settle(task.id, "completed", null, "正式报告")
     if (when !== "early") publish()
     const review = next("review")
-    store.commitWorkResultReview(review.id, null, [], [], undefined, { messageId: "answer", finalText: "正式报告" })
+    const selected = when === "same" ? [{ sourceTaskId: task.id, callId: "final", fileIndex: 0 }] : []
+    store.commitWorkResultReview(review.id, null, selected, [], undefined, {
+      messageId: "answer", finalText: "正式报告", filesSelected: selected.length ? true : undefined
+    })
     store.settle(review.id, "completed", null)
     publish()
-    if (source === "app") {
+    if (source !== "group") {
       const replies = f.db.exec(`SELECT text,json_extract(mention_refs_json,'$.mentionMemberRefs[0]'),
         json_extract(files_json,'$.files[0].attachmentPath') FROM bot_im_outbox
         WHERE binding_id=? ORDER BY rowid`, [scoped(binding)])[0].values
-      expect(replies).toEqual([["正式报告", refs[1], null], ["", null, "/saved/v2/report.md"]])
+      expect(replies).toEqual([["正式报告", refs[1], null],
+        ...(when === "draft only" || when === "duplicate draft" ? [] : [["", null, final.attachmentPath]])])
       return
     }
     const reports = f.db.exec(`SELECT json_extract(mention_refs_json,'$.mentionMemberRefs[0]') FROM bot_im_outbox
       WHERE delivery_kind GLOB 'report:*' ORDER BY rowid`)[0].values
     expect(reports).toEqual([[refs[0]], [refs[1]]])
+    if (when === "same") expect(f.db.exec("SELECT count(*) FROM bot_im_outbox WHERE files_json IS NOT NULL")[0].values).toEqual([[1]])
   })
 
   it.each([false, true])("a new instruction replaces the prior reply scope only after entering the same work (repair=%s)", async repair => {

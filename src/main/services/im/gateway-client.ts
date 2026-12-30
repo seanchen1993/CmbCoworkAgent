@@ -11,6 +11,7 @@ import type { ImEventRecord } from "./event-store"
 export interface ImExecutionPermitResult {
   status: "granted" | "denied"
   leaseId?: string
+  sessionId?: string
   expiresAt?: string
   reasonCode?: GatewayReasonCodeV1 | string
 }
@@ -49,8 +50,13 @@ export interface ImGatewayClientPort {
   readonly deliveryOrder?: ImDeliveryOrder
   isAuthenticated(): boolean
   sendAcknowledgement(ack: RemoteImAckV1): Promise<void>
-  acquireExecutionPermit(event: ImEventRecord): Promise<ImExecutionPermitResult>
-  renewExecutionPermit(event: ImEventRecord): Promise<ImExecutionPermitResult>
+  acquireExecutionPermit(event: ImEventRecord, waitKey?: string): Promise<ImExecutionPermitResult>
+  renewExecutionPermit(event: ImEventRecord, wait?: {
+    key: string
+    signal: AbortSignal
+  }): Promise<ImExecutionPermitResult>
+  /** Check the actual socket again after async local policy checks. */
+  confirmDesktopResume?(event: ImEventRecord, sessionId?: string): boolean
   submitReply(reply: RemoteImReplyV1): Promise<ImReplySubmissionResult>
   sendCard(card: RemoteImCardSendV1, switchCardOrder?: number): Promise<ImCardSubmissionResult>
   updateCard(update: RemoteImCardUpdateV1): Promise<ImCardSubmissionResult>

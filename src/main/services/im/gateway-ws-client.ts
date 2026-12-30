@@ -44,6 +44,7 @@ const RECONNECT_MAX_MS = 60_000
 const AUTHENTICATION_REFRESH_RETRY_MAX_MS = 60_000
 const MAX_FRAME_BYTES = 64 * 1024
 const MAX_TIMER_DELAY_MS = 2_147_000_000
+const DESKTOP_WAIT_EXTENSION = "desktop-wait-v1"
 const DEFAULT_ROUTE_SYNC_EXTENSION = "sync-default-route-v1"
 const PERMANENT_REPLY_REASON_CODES = new Set([
   "PRINCIPAL_MISMATCH",
@@ -200,6 +201,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   private syncCommandId: string | null = null
   /** Set by this connection's WELCOME only; every new connection starts at text. */
   private markdownReplies = false
+  private desktopWaitRecovery = false
+  private readonly pendingConnections = new Set<() => void>()
   private quitNotice = false
   private botChannel = false
   private botCards = false
@@ -389,7 +392,11 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   }
 
   stop(): void {
-    this.stopped = true
+    this.disconnect(false)
+  }
+
+  private disconnect(reconnecting: boolean): void {
+    this.stopped = !reconnecting
     this.connectionGeneration += 1
     this.connectionToken = null
     this.authenticationRefreshInFlight = false
@@ -421,8 +428,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
   }
 
   reconnect(): void {
-    this.stop()
-    this.stopped = false
+    this.disconnect(true)
     this.reconnectBlocked = false
     this.reconnectAttempt = 0
     this.connect()
@@ -432,12 +438,62 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     this.sendCommand("EVENT_ACK", ack as unknown as Record<string, unknown>)
   }
 
-  acquireExecutionPermit(event: ImEventRecord): Promise<ImExecutionPermitResult> {
-    return this.requestPermit("EXECUTION_PERMIT_ACQUIRE", event)
+  acquireExecutionPermit(event: ImEventRecord, waitKey?: string): Promise<ImExecutionPermitResult> {
+    return this.requestPermit("EXECUTION_PERMIT_ACQUIRE", event, waitKey)
   }
 
-  renewExecutionPermit(event: ImEventRecord): Promise<ImExecutionPermitResult> {
-    return this.requestPermit("EXECUTION_PERMIT_RENEW", event)
+  private waitForConnection(signal?: AbortSignal, expectedSession?: string): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const check = (): void => {
+        const closed = this.stopped || this.reconnectBlocked || this.status.authenticationFailed ||
+          (expectedSession && expectedSession !== this.status.sessionId)
+        if (!closed && !signal?.aborted && !this.isAuthenticated()) return
+        this.pendingConnections.delete(check)
+        signal?.removeEventListener("abort", check)
+        if (signal?.aborted) reject(signal.reason)
+        else if (closed) reject(new ImGatewayCommandError("招乎连接已关闭", { reasonCode: "DESKTOP_OFFLINE" }))
+        else resolve()
+      }
+      this.pendingConnections.add(check)
+      signal?.addEventListener("abort", check, { once: true })
+      check()
+    })
+  }
+
+  async renewExecutionPermit(event: ImEventRecord, wait?: {
+    key: string
+    signal: AbortSignal
+  }): Promise<ImExecutionPermitResult> {
+    if (!wait || event.state !== "waiting_desktop")
+      return this.requestPermit("EXECUTION_PERMIT_RENEW", event)
+    // Only a live local interaction may wait for WELCOME + SYNC. Never replay an execution.
+    for (;;) {
+      await this.waitForConnection(wait.signal)
+      wait.signal.throwIfAborted()
+      if (!this.isAuthenticated()) continue
+      const { sessionId, principalId, routes } = this.status
+      if (event.principalId !== principalId) return { status: "denied", reasonCode: "PRINCIPAL_MISMATCH" }
+      if (!routes.some(r => r.state === "active" && r.principalId === principalId &&
+          r.conversationKey === event.conversationKey)) return { status: "denied", reasonCode: "BINDING_REVOKED" }
+      const changed = (): boolean => !this.isAuthenticated() || sessionId !== this.status.sessionId
+      try {
+        const result = await this.requestPermit("EXECUTION_PERMIT_RENEW", event, wait.key)
+        if (result.status === "denied" && result.reasonCode !== "DESKTOP_OFFLINE") return result
+        if (changed()) continue
+        return { ...result, sessionId: sessionId! }
+      } catch (error) {
+        if (changed() && error instanceof ImGatewayCommandError &&
+            (error.reasonCode === "DESKTOP_OFFLINE" || error.reasonCode === "AUTH_REQUIRED")) continue
+        throw error
+      }
+    }
+  }
+
+  confirmDesktopResume(event: ImEventRecord, sessionId?: string): boolean {
+    if (!this.isAuthenticated() || this.status.sessionId !== sessionId) return false
+    if (this.desktopWaitRecovery)
+      this.sendCommand("EVENT_ACK", { type: "accepted", eventId: event.eventId, leaseId: event.leaseId })
+    return true
   }
 
   /**
@@ -723,7 +779,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
 
   private requestPermit(
     type: "EXECUTION_PERMIT_ACQUIRE" | "EXECUTION_PERMIT_RENEW",
-    event: Pick<ImEventRecord, "eventId" | "leaseId">
+    event: Pick<ImEventRecord, "eventId" | "leaseId">,
+    waitKey?: string
   ): Promise<ImExecutionPermitResult> {
     if (this.permitCommandByEvent.has(event.eventId)) {
       return Promise.resolve({ status: "denied", reasonCode: "PERMIT_DENIED" })
@@ -742,7 +799,8 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           type,
           {
             eventId: event.eventId,
-            lastLeaseId: event.leaseId
+            lastLeaseId: event.leaseId,
+            ...(this.desktopWaitRecovery && waitKey ? { waitKey } : {})
           },
           commandId
         )
@@ -845,6 +903,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         // do not know, and only a gateway that knows this one answers it.
         protocolExtensions: [
           DEFAULT_ROUTE_SYNC_EXTENSION,
+          DESKTOP_WAIT_EXTENSION,
           IM_MARKDOWN_REPLY_EXTENSION,
           ...(this.options.onBotEvent ? [BOT_IM_EXTENSION, BOT_GROUP_MENTIONS_EXTENSION, BOT_GROUP_CREATE_EXTENSION, BOT_GROUP_CREATE_DIAGNOSTICS, "bot-quit-v1", "bot-cards-v1", BOT_IM_FILE_EXTENSION, BOT_IM_FILE_RECEIPTS_EXTENSION, BOT_IM_FILE_PARALLEL_EXTENSION] : [])
         ]
@@ -1012,6 +1071,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
         if (this.options.onBotEvent) {
           console.log(`[IM] Bot capabilities: sessionId=${sessionId}, botChannel=${this.botChannel}, groupCreateNegotiated=${this.groupCreation}, groupCreateReason=${this.groupCreateReason ?? "OK"}`)
         }
+        this.desktopWaitRecovery = Array.isArray(extensions) && extensions.includes(DESKTOP_WAIT_EXTENSION)
         this.groupMentions = this.botChannel && Array.isArray(extensions) && extensions.includes(BOT_GROUP_MENTIONS_EXTENSION)
         this.quitNotice = this.botChannel && Array.isArray(extensions) && extensions.includes("bot-quit-v1")
         this.parallelBotFiles = Array.isArray(extensions) && extensions.includes(BOT_IM_FILE_PARALLEL_EXTENSION)
@@ -1154,6 +1214,12 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
           if (!this.status.principalId || receipt.principalId !== this.status.principalId) {
             throw new ImGatewayProtocolError("CARD_RECEIPT principal does not match WELCOME")
           }
+          // A stored card receipt may arrive between WELCOME and SYNC_STATE.
+          // Do not let it retire a question against the previous route snapshot.
+          const session = this.status.sessionId
+          if (!session) return
+          if (!this.isAuthenticated()) await this.waitForConnection(undefined, session)
+          if (this.status.sessionId !== session || !this.isAuthenticated()) return
           await this.options.onCardReceipt?.(receipt)
         } catch (error) {
           console.warn(
@@ -1338,11 +1404,14 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
     ) {
       throw new ImGatewayProtocolError("SYNC_STATE default conversation is not an active route")
     }
+    const generation = this.connectionGeneration
+    const session = this.status.sessionId
     await this.options.onRoutesSynchronized?.(
       normalized.map((route) => ({ ...route })),
       principalId,
       defaultConversationKey
     )
+    if (generation !== this.connectionGeneration || !session || this.status.sessionId !== session) return
     this.updateStatus({ connectionState: "online", routes: normalized })
   }
 
@@ -1712,6 +1781,7 @@ export class ImGatewayWsClient implements ImGatewayClientPort {
 
   private updateStatus(patch: Partial<ImGatewayWsStatus>): void {
     this.status = { ...this.status, ...patch }
+    for (const check of this.pendingConnections) check()
     this.options.onStatusChange?.(this.getStatus())
   }
 

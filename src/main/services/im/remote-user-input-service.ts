@@ -63,6 +63,7 @@ interface RemoteUserInputRoute {
   senderName?: BotInteractionRoute["senderName"]
   addressed?: BotInteractionRoute["addressed"]
   isCurrent?: () => boolean
+  isQuestionSuspended?: BotInteractionRoute["isQuestionSuspended"]
   featureBindingId?: string
   durableBindingId?: string
   spaceId?: string
@@ -562,6 +563,13 @@ export class ImRemoteUserInputService {
     for (const session of [...this.sessions.values()]) {
       const notice = session.withheldNotice
       if (!notice || session.route.conversationKey !== conversationKey) continue
+      if (session.questionIndex === 0 && session.route.isQuestionSuspended?.(session.request.requestId) &&
+          this.isStillPending(session)) {
+        // The socket is online before the original work grant is restored.
+        // Keep the notice for a retry without sending on an unverified route.
+        failed++
+        continue
+      }
       // Cleared before the first await, so nothing that runs meanwhile can
       // send the same notice a second time.
       session.withheldNotice = undefined
@@ -732,7 +740,10 @@ export class ImRemoteUserInputService {
       this.dependencies.warn("Remote user-input card could not be published.", error)
     }
 
-    if (route.isCurrent && !route.isCurrent()) {
+    // Losing the send acknowledgement can leave a live card. Keep its original
+    // code and answer route while the host revalidates this exact wait.
+    const suspended = route.isQuestionSuspended?.(request.requestId) && this.isStillPending(session)
+    if (route.isCurrent && !route.isCurrent() && !suspended) {
       if (carded) this.resolveCardFor(session, this.isStillPending(session) ? "原连接已变化" : session.pendingCardOutcome ?? "已在桌面处理")
       this.removeSession(request.requestId)
       if (this.isStillPending(session)) route.onQuestionUndeliverable?.(request.requestId)
@@ -753,7 +764,7 @@ export class ImRemoteUserInputService {
 
     // A missing acknowledgement can still leave a live card. Keep the same
     // manual short-code fallback without claiming delivery or sending another @.
-    if (carded || (route.addressed && this.dependencies.cards.interactions.findByRequestRef(request.requestId))) {
+    if (carded || ((suspended || route.addressed) && this.dependencies.cards.interactions.findByRequestRef(request.requestId))) {
       session.deliveryUnknown = !carded
       if (carded) route.onQuestionDelivered?.(request.requestId)
       // The card carries the question in full, so no notice follows it. The
