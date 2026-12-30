@@ -294,6 +294,56 @@ describe("stdio lifecycle", () => {
     expect(await service.getTool("mcp__indexer__first")).toBeNull()
   })
 
+  it("restores cold direct providers for a role with invoke but no search", async () => {
+    const start = vi.spyOn(StdioClientTransport.prototype, "start")
+    const tickets = add("tickets", undefined)
+    add("weather", undefined)
+    add("lazy", undefined).lazyLoad = true
+    add("explicit", "on-demand")
+    const service = scope()
+    await service.listTools()
+    const blocked = registryAgentBlockedTools(["search_tool", "inspect_tool", "mcp__first"], "full")
+    expect(blocked.has("invoke_deferred_tool")).toBe(false)
+    const workers = createWorkerMcpTools(service, blocked)
+    expect(workers).toHaveLength(2)
+    const entry = workers.find((t) => t.name.startsWith("mcp_server_tickets_"))!
+    expect(createWorkerMcpTools(service, new Set([...blocked, entry.name]))).toHaveLength(1)
+    for (const id of ["{}", "list_tools", "mcp__weather__second", "saved_script"]) {
+      await expect(entry.invoke({ tool_id: id })).rejects.toThrow("omit tool_id and tool_args")
+    }
+    expect(start).not.toHaveBeenCalled()
+    const allowed = "mcp__tickets__second"
+    const catalog = await entry.invoke({})
+    expect(catalog).toContain(allowed)
+    expect(catalog).not.toContain("mcp__tickets__first")
+    await expect(entry.invoke({ tool_id: "mcp__tickets__first" })).rejects.toThrow(
+      "omit tool_id and tool_args"
+    )
+    expect(await entry.invoke({ tool_id: allowed })).toMatch(/^tickets:\d+:1$/)
+    tickets.enabled = false
+    await getGlobalMcpCapabilityService().invalidate("mcp:update")
+    await expect(entry.invoke({ tool_id: allowed })).rejects.toThrow()
+    expect(start).toHaveBeenCalledTimes(1)
+  })
+
+  it("respects the host allowlist when search alone is missing", async () => {
+    add("tickets", undefined)
+    const service = scope()
+    await service.listTools()
+    const id = "mcp__tickets__second"
+    const allowed = ["invoke_deferred_tool", "inspect_tool", id]
+    expect(createWorkerMcpTools(service, new Set(), ["invoke_deferred_tool"])).toEqual([])
+    const complete = [...allowed, "search_tool"]
+    expect(createWorkerMcpTools(service, new Set(), complete)).toEqual([])
+    expect(
+      createWorkerMcpTools(service, new Set(["inspect_tool"]), complete).map((t) => t.name)
+    ).toEqual([id])
+    expect(createWorkerMcpTools(service, new Set([id]), allowed)).toEqual([])
+    const entries = createWorkerMcpTools(service, new Set(), allowed)
+    expect(entries.map((entry) => entry.name)).toEqual([id])
+    expect(await entries[0].invoke({})).toContain("tickets:")
+  })
+
   it("keeps direct-only access in constrained and registry workers without opening a script route", async () => {
     const start = vi.spyOn(StdioClientTransport.prototype, "start")
     const source = add("direct", undefined)
@@ -312,6 +362,8 @@ describe("stdio lifecycle", () => {
       blockedToolNamesForAccess({ workload: "read_only" }),
       blockedToolNamesForAccess({ workload: "verify" }),
       blockedToolNamesForAccess({ ownedFiles: ["f"] }),
+      registryAgentBlockedTools(["search_tool"], "full"),
+      registryAgentBlockedTools(["inspect_tool"], "full"),
       registryAgentBlockedTools([], "none"),
       registryAgentBlockedTools([], "read_only")
     ]) {

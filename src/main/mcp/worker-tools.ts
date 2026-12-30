@@ -6,20 +6,16 @@ import type { McpCapabilityService } from "./capability-types"
 import { matchesProviderToolId } from "./connector-kind"
 import { toEagerToolResponse } from "./result-utils"
 
-// Restricted agents used to receive eager MCP schemas, but cannot have the
-// deferred bridge (which also runs saved scripts). Bind each tool to exactly
-// one previously eager provider. Building the worker must never start it.
+// The deferred route needs discovery, schema inspection and invocation.
+// Keep formerly eager providers reachable without granting missing bridge tools.
 export function createWorkerMcpTools(
   service: McpCapabilityService,
   blocked: ReadonlySet<string>,
   allowed?: readonly string[],
   activePluginIds?: ReadonlySet<string>
 ): DynamicStructuredTool[] {
-  if (
-    !blocked.has("invoke_deferred_tool") &&
-    (!allowed || allowed.includes("invoke_deferred_tool"))
-  )
-    return []
+  const canUse = (name: string) => !blocked.has(name) && (!allowed || allowed.includes(name))
+  if (canUse("search_tool") && canUse("inspect_tool") && canUse("invoke_deferred_tool")) return []
 
   const tools: DynamicStructuredTool[] = []
   for (const provider of service.deferredProviders?.() ?? []) {
@@ -36,6 +32,10 @@ export function createWorkerMcpTools(
       : [undefined]
     for (const target of targets) {
       if (blocked.has(target ?? name)) continue
+      const unavailable = target
+        ? "MCP tool unavailable to this worker"
+        : "MCP tool unavailable to this worker. For the authorized list, call this same tool " +
+          "with exactly {} at the top level (omit tool_id and tool_args). Use only a returned tool_id."
       const checkAccess = () => {
         if (!active() || !service.deferredProviders?.().includes(provider)) {
           throw new Error("MCP server changed or unavailable in this scope")
@@ -46,14 +46,22 @@ export function createWorkerMcpTools(
           name: target ?? name,
           description: target
             ? "Call " + target + " on " + providerDisplayName
-            : "MCP server " +
+            : "Use this tool for " +
               providerDisplayName +
-              ". Call with {} to list its available tools and schemas, then provide tool_id and tool_args to call one.",
+              ". First call this tool with exactly {} (no parameters) to list available methods. " +
+              "Then call this same tool with the full tool_id from the list and matching tool_args. " +
+              "Never guess a method name.",
           schema: target
             ? z.record(z.string(), z.unknown())
             : z.object({
-                tool_id: z.string().optional(),
-                tool_args: z.record(z.string(), z.unknown()).optional()
+                tool_id: z
+                  .string()
+                  .optional()
+                  .describe("Omit for discovery. Copy a listed full ID."),
+                tool_args: z
+                  .record(z.string(), z.unknown())
+                  .optional()
+                  .describe("Omit for discovery. Supply arguments for the selected method.")
               }),
           responseFormat: "content_and_artifact",
           func: async (input, _manager, config) => {
@@ -66,7 +74,7 @@ export function createWorkerMcpTools(
                 !matchesProviderToolId(providerAlias, id) ||
                 blocked.has(id))
             ) {
-              throw new Error("MCP tool unavailable to this worker")
+              throw new Error(unavailable)
             }
             // An unrelated config update clears the shared catalog but
             // retains unchanged descriptors. Rebuild before checking identity.
@@ -93,7 +101,7 @@ export function createWorkerMcpTools(
               ]
             }
             const tool = visible.find((t) => t.toolId === id)
-            if (!tool) throw new Error("MCP tool unavailable to this worker")
+            if (!tool) throw new Error(unavailable)
             const args = target ? input : (input.tool_args ?? {})
             return toEagerToolResponse(
               await service.invoke(tool.capabilityId, args as Record<string, unknown>, signal)
