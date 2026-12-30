@@ -31,7 +31,7 @@ export function ImGroupComposer({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const [localOnce, setLocalOnce] = useState(false)
-  const projectOnce = !!onClearRecipients && !draft.imMembers && hasProjectGroupPost(draft)
+  const projectOnce = !!onClearRecipients && hasProjectGroupPost(draft)
   const stalePost = projectOnce && (!draft.projectPostVersion || draft.projectPostVersion !== conversation.bindingVersion)
   const directOnce = localOnce || projectOnce
   const form = useRef<HTMLFormElement>(null)
@@ -68,18 +68,17 @@ export function ImGroupComposer({
   const selection = draft.imMembers
   const search = client.im?.searchGroupMembers
   const staleMembers = selection && (selection.bindingId !== conversation.id || selection.bindingVersion !== conversation.bindingVersion)
-  const memberError = stalePost ? "请取消本条发群，再确认要发送的群。" : !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择提醒对象。"
-    : destination === "app" ? "原消息仅本人可见，请重新选择提醒对象。"
-    : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除提醒对象。"
-    : !draft.text.trim() && draft.attachments.length ? "请填写要发给群成员的消息。" : ""
+  const memberError = stalePost ? "请取消本轮同步，再确认要发送的群。" : !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择成员。"
+    : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除所选成员。"
+    : !draft.text.trim() && draft.attachments.length ? "请填写消息内容。" : ""
   const hasContent = !!draft.text.trim() || draft.attachments.length > 0
   const canSend = !busy && !offline && !staleQuote && !memberError && hasContent
-  const canPick = conversation.connected && !stalePost && !staleMembers && !busy && !!search
+  const canPick = conversation.connected && !!conversation.bindingVersion && !stalePost && !staleMembers && !busy && !!search
 
   function selectMembers(members: BotImGroupMember[]) {
-    if (!members.length && onClearRecipients) return onClearRecipients()
+    if (!members.length && onClearRecipients && !projectOnce) return onClearRecipients()
     const at = picker?.at
-    // Keep a literal @ on dismissal. Only an explicit choice creates a recipient.
+    // Keep a literal @ on dismissal. Only an explicit choice creates a reference.
     const consume = at !== undefined && draft.text[at] === "@"
     useBotGroupDrafts.getState().edit(key, {
       imMembers: members.length ? {
@@ -88,6 +87,11 @@ export function ImGroupComposer({
       ...(consume ? { text: draft.text.slice(0, at) + draft.text.slice(at + 1) } : {})
     })
     if (consume) setPicker({})
+  }
+  function setSyncOnce(enabled: boolean) {
+    if (!onClearRecipients) setLocalOnce(enabled)
+    else if (!enabled && !selection) onClearRecipients()
+    else useBotGroupDrafts.getState().edit(key, { projectPostVersion: enabled ? conversation.bindingVersion : undefined })
   }
   async function send() {
     if (!canSend) return
@@ -103,8 +107,7 @@ export function ImGroupComposer({
     setError("")
     try {
       if (value !== mode) await client.im.setPublicationMode(conversation.botId, conversation.id, value)
-      setLocalOnce(false)
-      if (projectOnce && !selection) onClearRecipients?.()
+      if (directOnce) setSyncOnce(false)
     } catch (e) { if (mounted.current) setError(botErrorMessage(e)) }
     finally { if (mounted.current) setSaving(false) }
   }
@@ -164,10 +167,10 @@ export function ImGroupComposer({
       {oneOff && <span className="bot-im-once-target truncate" title={conversation.title}>
         <UsersRound size={13} aria-hidden="true" />{conversation.title}
       </span>}
-      {selection && <div className="bot-im-mentions" aria-label="提醒对象" role="group">
+      {selection && <div className="bot-im-mentions" aria-label="已选成员" role="group">
         {selection.members.map(member => <button key={member.memberRef} type="button" disabled={busy}
           title={member.nickname ? member.name + " · " + member.nickname : member.name}
-          aria-label={`取消提醒 ${member.name}${member.nickname ? " · " + member.nickname : ""}`}
+          aria-label={`移除成员 ${member.name}${member.nickname ? " · " + member.nickname : ""}`}
           onClick={() => selectMembers(selection.members.filter(m => m.memberRef !== member.memberRef))}>
           <span>@{member.name}{member.nickname && member.nickname !== member.name && <small> · {member.nickname}</small>}</span>
           <X size={12} aria-hidden />
@@ -201,9 +204,8 @@ export function ImGroupComposer({
         }} />
       <BotGroupAudienceMenu conversation={conversation} mode={mode} channelHint={channelHint}
         intent={intent} disabled={busy || (!!retryIntent && !stalePost)} oneOff={oneOff} onChange={changeMode}
-        onToggleOnce={intent === "app" && !selection ? () => {
-          if (projectOnce) return onClearRecipients?.()
-          setLocalOnce(!directOnce)
+        onToggleOnce={intent === "app" ? () => {
+          setSyncOnce(!directOnce)
           input.current?.focus()
         } : undefined} />
       <GroupComposerActions execution={execution} hasContent={hasContent} canSend={canSend}

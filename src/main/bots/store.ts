@@ -59,7 +59,7 @@ import {
   restrictBotOriginal
 } from "./input-files"
 import { BotImGatewayStore } from "./im-gateway-store"
-import { groupTurnFacts, isOwnerGroupAssignment, mentionScope, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
+import { groupTurnFacts, isOwnerGroupAssignment, memberReferenceContext, mentionScope, readGroupSpeakers, zhaohuGroupScope } from "./zhaohu-group-context"
 import { groupTaskExternalDirectory } from "./paths"
 import { readStageReply } from "./stage-publication"
 import { getThreadCore } from "../db"
@@ -267,6 +267,15 @@ const HAS_WORK_REQUEST_INPUT_FILES = "work_id IS NOT NULL AND json_array_length(
 const ACTIVE_STATES = ["running", "waiting_user"] as const
 const STOPPED_REPLY_SOURCES = ["cancelled", "interrupted", "superseded"]
 const DAY = 24 * 60 * 60 * 1000
+
+/** A private retry must refer to exactly the people and binding originally selected. */
+function appMemberSelectionKey(origin: BotTaskOrigin) {
+  if (origin.kind !== "user" || !origin.appMemberRefs) return
+  const project = origin.projectMentionGroup
+  return JSON.stringify([project?.bindingId ?? origin.appGroupBindingId,
+    project?.grantVersion ?? origin.appGroupGrantVersion, origin.appMemberRefs])
+}
+
 // The queued-only index and dispatch query must share the exact priority expressions.
 function queuedTaskOrder(prefix = ""): string {
   return `CASE WHEN ${prefix}work_id IS NULL AND json_extract(${prefix}origin_json,'$.rootWorkId') IS NULL THEN 0 ELSE 1 END,
@@ -1422,8 +1431,11 @@ export class BotStore {
 
   /** Select the accepted author independently of the host's frozen delivery destination. */
   groupTurnContext(task: BotTask): string {
+    const references = task.origin.kind === "user" && task.origin.appMemberRefs
+      ? memberReferenceContext(task.origin.appMemberRefs, this.mentionTarget(task), this.imGateway)
+      : ""
     const scope = zhaohuGroupScope(task)
-    if (!scope) return ""
+    if (!scope) return references
     // A pending App post may have been withdrawn since admission. A sent post
     // retains its original reply destination even after a publication mode change.
     const replyToGroup = task.mockSource?.personal
@@ -1448,7 +1460,8 @@ export class BotStore {
       return groupTurnFacts(task, this.imGateway, groupResult, execution && this.replyInstructionSource(execution), original,
         row && groupResult ? Number(row.progress_receipts) : undefined)
     }
-    return groupTurnFacts(task, this.imGateway, replyToGroup || !!this.workSyncTarget(task), this.replyInstructionSource(task), original)
+    const facts = groupTurnFacts(task, this.imGateway, replyToGroup || !!this.workSyncTarget(task), this.replyInstructionSource(task), original)
+    return [facts, references].filter(Boolean).join("\n")
   }
 
   private requireImGroup(botId: string, id: string) {
@@ -7932,8 +7945,10 @@ export class BotStore {
       const inputFileIds = parseBotInputFileIds(input.inputFileIds)
       if (origin.kind === "user" && !mockSource && !inputFileIds.length && !input.attachmentSubmission && /<\/?attachment\b/i.test(input.message))
         origin = { ...origin, attachmentLayoutVersion: 2 }
+      // Project references use the IM picker's quote and file grants, but the private project thread.
       const desktopGroupBinding = origin.kind === "user" && !targetWork
-        ? origin.appGroupBindingId ?? (mockSource?.transport === "im" && mockSource.desktopMessageId ? mockSource.bindingId : undefined)
+        ? origin.appGroupBindingId ?? (origin.appMemberRefs && origin.projectMentionGroup?.bindingId) ??
+          (mockSource?.transport === "im" && mockSource.desktopMessageId ? mockSource.bindingId : undefined)
         : undefined
       if (inputFileIds.length && (origin.kind !== "user" || (mockSource && !desktopGroupBinding) ||
           (targetWork && !isDesktopOrSpaceWork(targetWork))))
@@ -7941,7 +7956,7 @@ export class BotStore {
       const files = inputFileIds.length
         ? this.desktopInputFiles(input.botId, inputFileIds, input.skillDraftFromMain ? undefined : input.workId,
             desktopGroupBinding ? this.imAttachmentContext(input.botId, desktopGroupBinding).scope : undefined,
-            input.skillDraftFromMain && targetWork?.spaceId ? targetWork.parentThreadId : projectThreadId) : []
+            desktopGroupBinding ? undefined : input.skillDraftFromMain && targetWork?.spaceId ? targetWork.parentThreadId : projectThreadId) : []
       if (files.reduce((total, file) => total + botInputImageCount(file), 0) > MAX_CHAT_IMAGE_REFERENCES)
         throw new BotError("INVALID_INPUT", `图片引用超过客户端处理上限（${MAX_CHAT_IMAGE_REFERENCES} 张，含文档内嵌图片）`)
       if (!input.attachmentSubmission) checkDesktopFileLimits(files)
@@ -7988,6 +8003,7 @@ export class BotStore {
           JSON.stringify(this.task(prior).mockSource) !== JSON.stringify(mockSource) ||
           prior.message !== input.message ||
           previousOrigin.appGroupBindingId !== origin.appGroupBindingId ||
+          appMemberSelectionKey(previousOrigin) !== appMemberSelectionKey(origin) ||
           previousReply !== input.replyToId ||
           canonicalBotMessageInput(input.message, mentions, inputFileIds, explicitSkill, input.attachmentSubmission, input.workReference) !==
             canonicalBotMessageInput(
@@ -16127,12 +16143,29 @@ export class BotStore {
     if (typeof text !== "string" || (!text.trim() && !ids.length) || text.length > 30000)
       throw new BotError("INVALID_INPUT", "请输入 1 至 30,000 字的消息。")
     return this.transaction(() => {
-      const group = this.appGroup(botId, bindingId)
+      const project = intent === "app" && mentionMemberRefs && this.contexts.intent(bindingId)?.target.spaceConnect
+        ? this.spaceImProject(bindingId, botId) : null
+      const group = project ? this.desktopWorkGroup(botId, bindingId) : this.appGroup(botId, bindingId)
       if (intent === "app") {
+        const { grantVersion } = group.scope
+        if (project) {
+          if (project.mainThreadId !== group.threadId) throw new BotError("CONFLICT", "项目群接入已变化，请重新选择成员。")
+          this.requireDesktopProjectThread(botId, group.threadId, project.projectId)
+        }
+        const members = mentionMemberRefs && this.imGateway.groupMembers(bindingId, grantVersion, mentionMemberRefs)
+        const labels = mentionMemberRefs?.map((ref, i) => {
+          const member = members?.get(ref)
+          if (!member || (mentionLabels && member.name !== mentionLabels[i]))
+            throw new BotError("CONFLICT", "群成员已变化，请重新选择成员。")
+          return member.name
+        })
         const input = this.imMessageInput(botId, group, text, ids, quote)
         return this.enqueue({ botId, requestId: botIdentifier(requestId), message: input.message,
           inputFileIds: ids, workReference, replyToId: quote?.reply.id },
-          { kind: "user", appGroupBindingId: bindingId, appGroupGrantVersion: group.scope.grantVersion })
+          { kind: "user", ...(labels ? { appMemberRefs: mentionMemberRefs, mentionLabels: labels } : {}),
+            ...(project ? { projectMentionGroup: { bindingId, grantVersion } }
+              : { appGroupBindingId: bindingId, appGroupGrantVersion: grantVersion }) },
+          undefined, project?.mainThreadId ?? undefined)
       }
       const receipt = this.queueDesktopGroupMessage(this.getBot(botId), `app-sync:${botId}`, botIdentifier(requestId), bindingId, text, true, ids, workReference, quote, mentionMemberRefs ? { mentionMemberRefs } : undefined, mentionLabels)
       return this.getTask(receipt.targetTaskId)
