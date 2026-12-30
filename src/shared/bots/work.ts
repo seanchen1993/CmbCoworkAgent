@@ -42,7 +42,11 @@ export type BotWorkLastCheck = {
   waitingOn?: string
   lastSuccessAt?: number
 }
-export type BotWorkReviewInfo = { kind: "delivery"; requestId?: string; summary?: string; sinceAt: number }
+export type BotWorkReviewInfo = {
+  kind: "delivery"; requestId?: string; summary?: string; sinceAt: number
+  /** Only the caller of this exact submission can accept it on delivery. */
+  peerSubmission?: { executionTaskId: string; expectedVersion: number }
+}
 export type BotWorkOriginKind = "chat" | "manual" | "feature"
 export type BotWorkBlockedInfo = {
   kind: "user_input" | "user_input_expired" | "legacy_needs_user" | "browser" | "browser_session_lost" |

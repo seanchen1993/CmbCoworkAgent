@@ -11,27 +11,12 @@ import {
   type AgentRunDelivery,
   type AgentRunExecutionContext
 } from "../agent/agent-run-service"
-import {
-  botTaskAcceptsUserInput,
-  botGroupBrowserScope,
-  botTaskGroupId,
-  type BotDefinition,
-  type BotTask
-} from "../../shared/bots/contracts"
+import { botTaskGroupId, type BotDefinition, type BotTask } from "../../shared/bots/contracts"
 import { parseBotFileDelivery } from "../../shared/bots/file-delivery"
-import { isBotGroupPass } from "../../shared/bots/group-discussion"
-import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
-import { isBotRoutineSilent } from "../../shared/bots/routine-silence"
 import { hasBotWorkflowCapability } from "../../shared/bots/workflow-capability"
-import { botMemoryContext } from "../../shared/bots/memory-scope"
-import { isBotMainUserTurn } from "../bots/prompt"
-import { botWorkResultLabel } from "../../shared/bots/work-result"
 import { WORKFLOW_NOTIFICATION_TURN_PROMPT } from "../../shared/internal-notification-turn"
-import { createBotDeliveryTools as createDeliveryTools } from "../bots/tools"
-import { canDeferBotTask } from "../bots/continuation"
-import { createBotGroupDeliveryCheck, createBotGroupMessageTool } from "../bots/group-delivery"
 import type { BotRunPort, LocalBotHost } from "../bots/host"
-import { botTextOnlyRemotePolicy } from "../bots/mock-runtime-policy"
+import { createLocalBotRunPort } from "../bots/runtime-adapter"
 import { notifyIfBackground } from "../services/notify"
 
 const desktop = vi.hoisted(() => ({
@@ -88,7 +73,6 @@ function functions(file: ts.SourceFile, names: string[]): string {
 }
 
 const native = source("src/main/ipc/agent.ts")
-const adapter = source("src/main/bots/runtime-adapter.ts")
 function nativeGuard(name: string, title?: string): string {
   const guard = (call: ts.CallExpression): ts.Node => {
     let node: ts.Node = call
@@ -109,9 +93,9 @@ function nativeGuard(name: string, title?: string): string {
 const attentionDecision = nodes(native, ts.isVariableDeclaration).find(
   (node) => node.name.getText(native) === "shouldRaiseCompletionAttention"
 )
-const internalTurn = nodes(native, ts.isVariableDeclaration).find(
-  (node) => node.name.getText(native) === "isBotInternalTurnInvoke"
-)!
+const internalTurn = nodes(native, ts.isVariableDeclaration)
+  .filter(node => ["botTurnContext", "isBotResultReportInvoke", "isBotInternalTurnInvoke"].includes(node.name.getText(native)))
+  .map(node => `const ${node.getText(native)};`).join("\n") + "\nisBotInternalTurnInvoke"
 const workflowInvoke = nodes(native, ts.isVariableDeclaration).find(
   (node) => node.name.getText(native) === "isWorkflowNotificationInvoke"
 )!
@@ -131,11 +115,37 @@ const nativeCompletion = transpile(
 )
 const nativeFailure = transpile(nativeGuard("notifyIfBackground", "❌ 任务失败"))
 
-// Execute the actual adapter factory, while replacing only infrastructure outside
-// this policy boundary (thread preparation, leases, model, renderer and tool catalog).
-const adapterFactory = transpile(
-  `(function() { ${functions(adapter, ["createLocalBotRunPort", "memoryUserText"])}; return createLocalBotRunPort; })()`
-)
+// Import the real adapter so changes to its dependencies cannot leave the
+// notification test running a stale copy of the factory's execution environment.
+const runtime = vi.hoisted(() => ({ thread: vi.fn(), delivery: vi.fn() }))
+vi.mock("../db", () => ({
+  getThreadCore: runtime.thread, getThreadMetadataRow: runtime.thread, updateThread: vi.fn()
+}))
+vi.mock("../app-data-root", () => ({ getCmbCoworkAgentDataRoot: () => workspace }))
+vi.mock("../bots/paths", () => ({ botDirectory: () => workspace }))
+vi.mock("../models/registry", () => ({ getModelConfigByRef: () => undefined }))
+vi.mock("../storage", () => ({ isMemoryEnabled: () => false }))
+vi.mock("../agent/runtime", () => ({}))
+vi.mock("../agent/managed-transport-delivery", () => ({
+  createManagedTransportAgentRunDelivery: runtime.delivery, announceManagedTurnUserMessage: vi.fn()
+}))
+vi.mock("../agent/renderer-stream-mirror", () => ({ mirrorStandardTurnStreamToRenderer: vi.fn() }))
+vi.mock("../agent/pending-notification-scheduler", () => ({ pendingNotificationScheduler: { requestCheck: vi.fn() } }))
+vi.mock("../agent/coordinator-worker-manager", () => ({
+  MAX_COORDINATOR_ACTIVE_RESTORES: 4,
+  coordinatorWorkerManager: { hasAutoRunnableNotifications: () => true }
+}))
+vi.mock("../agent/workflow/run-manager", () => ({ workflowRunManager: {} }))
+vi.mock("../agent/local-sandbox", () => ({ LocalSandbox: {} }))
+vi.mock("../mcp/capability-service", () => ({ getGlobalMcpCapabilityService: () => ({}) }))
+vi.mock("../bots/mcp-scope", () => ({ createBotMcpScope: () => ({}) }))
+vi.mock("../services/im/remote-grant-store", () => ({ imRemoteGrantStore: { getThreadGrant: () => undefined } }))
+vi.mock("../services/user-input", () => ({
+  subscribePendingUserInput: () => () => {}, getPendingUserInputForThread: () => null
+}))
+vi.mock("../bots/work-tools", () => ({
+  createBotWorkTools: () => [], createBotWorkResultTools: () => []
+}))
 
 let workspace: string
 beforeEach(() => {
@@ -155,6 +165,7 @@ type CompletionOptions = {
   message?: string
   publicText?: string
   deliverFile?: boolean
+  pendingPeer?: boolean
   internal?: boolean
   veto?: () => boolean
 }
@@ -170,6 +181,7 @@ async function complete({
   message = "Synthetic request",
   publicText,
   deliverFile,
+  pendingPeer = false,
   internal = false,
   veto
 }: CompletionOptions = {}) {
@@ -265,10 +277,11 @@ async function complete({
       initialInvokeMetadata: { botId: bot.id, botHostId: "local" }
     }
     let isInternal =
-      internal || runInNewContext(internalTurn.initializer!.getText(native), environment)
+      internal || runInNewContext(internalTurn, environment)
     if (context.workflowInternalNotification) {
       const recognized = runInNewContext(workflowInvoke.initializer!.getText(native), {
         ...environment,
+        orderedInput: undefined,
         messageControlsEnabled: true,
         initialInvokeAgentMode: "normal",
         workflowNotificationClaim: context.botWorkflowNotification,
@@ -299,13 +312,26 @@ async function complete({
   if (runSource === "bot") {
     const host = {
       getBot: () => bot,
-      getWork: () => ({ threadId: "synthetic-work-thread" }),
+      getWork: () => ({ threadId: "synthetic-work-thread", parentThreadId: task.threadId, audienceKey: "desktop" }),
       commandLifecycle: () => ({ accepted: vi.fn(), settled: vi.fn() }),
       taskCheckpoint: () => undefined,
       profileContinuationRequest: () => null,
       onSteeringReady: vi.fn(),
       recordNotificationTerminal: vi.fn(),
+      refreshWorkflows: vi.fn(),
       peerHandoff: () => ({ owned: false, pending: false, outputFiles: [] }),
+      hasPendingPeerDelivery: () => pendingPeer,
+      projectKnowledgeIds: () => [],
+      workStatusContext: () => ({ items: [], hasMore: false }),
+      workRecall: vi.fn(),
+      commandUserRequest: vi.fn(),
+      groupTaskRequest: () => null,
+      groupMessages: () => [],
+      isQuietTaskWakeup: () => false,
+      groupTaskDeliveries: () => [],
+      verifyInputFilesForRun: async () => {},
+      recordPreparedInput: vi.fn(),
+      beginInputPreparation: vi.fn(),
       stoppedTaskContext: () => [],
       associatedWorks: () => ({ items: [], hasMore: false }),
       publishGroupMessage: publishedText,
@@ -313,71 +339,25 @@ async function complete({
       publishImFiles: vi.fn(),
       peers: () => []
     } as unknown as LocalBotHost
-    const emptyTools = () => []
-    const factory = runInNewContext(adapterFactory, {
-      AbortController,
-      AbortSignal,
-      startAgentRun,
-      notifyIfBackground,
-      botWorkResultLabel,
-      isBotRoutineSilent,
-      isBotGroupPass,
-      splitBotInlineReasoning,
-      botTaskGroupId,
-      botGroupBrowserScope,
-      botTaskAcceptsUserInput,
-      canDeferBotTask,
-      parseBotFileDelivery,
-      botTextOnlyRemotePolicy,
-      resolveCoordinatorModeRequest: () => ({ agentMode: "normal" }),
-      coordinatorWorkerManager: { hasAutoRunnableNotifications: () => true },
-      localBotWorkspaces: {},
-      createLocalBotWorkHistory: () => ({}),
-      botInteractionRoutes: { enabled: () => false },
-      botMemoryContext,
-      isBotMainUserTurn,
-      claimLocalThreadRunLease: () => ({ acquired: true }),
-      prepareBotThread: () => workspace,
-      botWorkspaceFileQueue: () => `workspace:${workspace}`,
-      subscribePendingUserInput: () => () => {},
-      AsyncLocalStorageProviderSingleton: {
-        getInstance: () => ({ run: (_value: unknown, execute: () => unknown) => execute() })
-      },
-      announceManagedTurnUserMessage: vi.fn(),
-      createManagedTransportAgentRunDelivery: () => delivery,
-      botModelId: () => bot.modelRef,
-      getThreadCore: () => ({
-        metadata: JSON.stringify({ botId: bot.id, botHostId: "local" })
-      }),
-      getAgentModeFromMetadata: () => "normal",
-      hasBotWorkflowCapability,
-      createBotMcpScope: () => ({}),
-      getGlobalMcpCapabilityService: () => ({}),
-      isBotMemoryEnabled: () => false,
-      buildBotPrompt: () => "Synthetic prompt",
-      buildBotStoppedTaskPrompt: () => "",
-      mentionedBotContext: () => "",
-      createBotGroupDeliveryCheck,
-      createBotGroupMessageTool,
-      createBotDeliveryTools: createDeliveryTools,
-      createBotWorkTools: emptyTools,
-      createBotReactionTools: emptyTools,
-      createBotProfileTools: emptyTools,
-      createBotMemoryTools: emptyTools,
-      createBotBrowserTools: emptyTools,
-      createBotCollaborationTools: emptyTools,
-      createBotScheduleTools: emptyTools
-    }) as (...args: unknown[]) => BotRunPort
-    const port = factory(
-      { editVersion: () => 1, forPrompt: () => [] },
+    runtime.delivery.mockReturnValue(delivery)
+    runtime.thread.mockReturnValue({
+      metadata: JSON.stringify({ botId: bot.id, botHostId: "local", botGroupId: botTaskGroupId(task), workspacePath: workspace })
+    })
+    type Dependencies = Parameters<typeof createLocalBotRunPort>
+    const port = createLocalBotRunPort(
+      { editVersion: () => 1, forPrompt: () => [] } as unknown as Dependencies[0],
       () => host,
-      {},
-      { enqueue: vi.fn() }
+      {} as Dependencies[2],
+      { enqueue: vi.fn() } as unknown as Dependencies[3]
     )
     const acquired = port.acquire(bot, task)
     expect(acquired).not.toBeNull()
-    settled = await acquired!.execute(new AbortController().signal, vi.fn())
-    expect(settled.state).toBe(state)
+    try {
+      settled = await acquired!.execute(new AbortController().signal, vi.fn())
+    } finally {
+      acquired!.release()
+    }
+    expect(settled.state, "error" in settled ? settled.error : undefined).toBe(state)
     if (
       settled.state !== "completed" &&
       settled.state !== "failed" &&
@@ -461,6 +441,24 @@ describe("Bot notification ownership at the native run boundary", () => {
       }
     ])
     expectAttention(completion, state === "completed" ? 1 : 0)
+  })
+  it.each(["completed", "failed", "outcome_unknown"] as const)(
+    "while a peer is pending only suppresses the successful desktop banner (%s)",
+    async state => {
+      const completion = await complete({ source: "bot", state, pendingPeer: true })
+      expect(completion.notifications).toEqual(state === "completed" ? [] : [
+        { title: "Synthetic Bot · 需要你查看", body: "返回 Bots 工作区查看结果。" }
+      ])
+      expectAttention(completion, state === "completed" ? 1 : 0)
+    }
+  )
+  it("keeps command failure alerts while a peer is pending", async () => {
+    const completion = await complete({
+      source: "bot", origin: { ...command, commandSucceeded: false }, pendingPeer: true
+    })
+    expect(completion.notifications).toEqual([
+      { title: "Synthetic Bot · 需要你查看", body: "返回 Bots 工作区查看结果。" }
+    ])
   })
   it.each(["Verified command result", "BOT_ROUTINE_SILENT\nNew command result"])(
     "notifies a private command's new result once: %s",

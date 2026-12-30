@@ -261,6 +261,35 @@ describe("Bot control history retention", () => {
     ])
     expect(f.reopen().messageOrigins(f.peer.id, [continuation])).toEqual([])
   })
+  it("resolves a promoted peer's original message after archiving and reopening", () => {
+    const f = fixture()
+    const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Check" })
+    f.store.transition(root.id, "running")
+    const peer = f.store.delegate(root.id, f.peer.id, "Check the report", "check")
+    f.store.settle(root.id, "completed", null, "Assigned")
+    f.store.transition(peer.id, "running")
+    const worker = f.store.promoteCollaboration(peer.id, { parentThreadId: peer.threadId, title: "Check", goal: "Review" })
+    f.store.transition(worker.id, "running")
+    f.store.settle(worker.id, "completed", null, "Checked")
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(t => t.requestId === `reply-${peer.id}`)!
+    f.store.transition(reply.id, "running")
+    f.store.settle(reply.id, "completed", null, "Delivered")
+    f.fillTail()
+    f.store.pruneTaskHistory()
+    expect(f.native.prepare("SELECT id FROM bot_exchange_archive WHERE id=?").get(peer.id)).toBeDefined()
+    const reopened = f.reopen()
+    expect(reopened.messageOrigins(f.peer.id, [peer.requestId])).toEqual([
+      { id: peer.id, requestId: peer.requestId, origin: peer.origin, state: "completed" }
+    ])
+    expect(reopened.exchangeHistory(f.peer.id, peer.id).anchor).toMatchObject({
+      message: "Check the report", reply: { message: "Checked", delivered: true }
+    })
+    expect(reopened.messageOrigins(f.bot.id, [peer.requestId, reply.requestId])).toMatchObject([
+      { id: reply.id, origin: { kind: "bot", expectsReply: false } }
+    ])
+  })
+
   it("keeps exchange references and provenance after task pruning without duplicating durable messages", () => {
     const f = fixture()
     const root = f.store.enqueue({ botId: f.bot.id, requestId: "root", message: "Delegate" })

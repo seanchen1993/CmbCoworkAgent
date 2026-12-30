@@ -76,7 +76,7 @@ import { cleanUserAttachmentContentForDisplay } from "../../shared/user-attachme
 import { parseBotMessageMentions } from "../../shared/bots/message-mentions"
 import { BOT_BROWSER_PROMPT_PREFIX } from "../../shared/user-input-transport"
 import type { BotRunPort, LocalBotHost } from "./host"
-import { isBotDeliverySnapshotPath, type BotHistoricalDeliveryReference, type BotHistoricalDeliveryUse } from "./delivery-receipt"
+import { isBotDeliverySnapshotPath, publishedPeerFiles, type BotHistoricalDeliveryReference, type BotHistoricalDeliveryUse } from "./delivery-receipt"
 import type { BotWorkflowReference } from "./store"
 import { botDirectory } from "./paths"
 import { renameBotWorkThread } from "./work-management"
@@ -772,15 +772,11 @@ export function createLocalBotRunPort(
         task.workId ||
         (state !== "completed" && state !== "failed" && state !== "outcome_unknown")
       ) return
-      let privatePeerResult = false
-      if (
-        task.origin.kind === "bot" && !task.origin.expectsReply &&
-        !task.mockSource && !botTaskGroupId(task)
-      ) {
-        // Nested integrations still owe their caller a private result. Reuse
-        // that owner instead of treating every peer receipt as a user reply.
-        privatePeerResult = !getHost().peerHandoff(task).owned
-      }
+      // Nested handoffs return to their caller. In an App group only a
+      // confirmed public contribution can represent delivery to the user.
+      const peerResult = task.origin.kind === "bot" && !task.origin.expectsReply &&
+        !task.origin.feedbackForTaskId && !task.mockSource && (!botTaskGroupId(task) || publicContribution) &&
+        !getHost().peerHandoff(task).owned
       const privateNotification =
         task.origin.kind === "notification" && !botTaskGroupId(task) ? task.origin : undefined
       const privateCommand =
@@ -789,13 +785,13 @@ export function createLocalBotRunPort(
       const privateReaction = privateNotification?.notificationKind === "reaction"
       if (
         !["user", "group", "schedule", "work_result"].includes(task.origin.kind) &&
-        !privatePeerResult &&
+        !peerResult &&
         !privateCommand &&
         !privateWorkflow &&
         !privateReaction
       )
         return
-      if (privatePeerResult && state === "completed" && !files?.length) {
+      if (peerResult && state === "completed" && !publicContribution && !files?.length) {
         const body = splitBotInlineReasoning(result ?? "").body.trim()
         if (!body || isBotGroupPass(body) || isBotRoutineSilent(body)) return
       }
@@ -816,15 +812,23 @@ export function createLocalBotRunPort(
         isBotRoutineSilent(result)
       )
         return
-      const bot = getHost().getBot(task.botId)
+      // Only defer successful completion banners. Handoff routing, task results,
+      // requests for input and failures keep their own delivery paths.
+      const host = getHost()
+      const needsAttention = state !== "completed" || (privateCommand && privateCommand.commandSucceeded !== true)
+      if (!needsAttention && task.origin.kind !== "work_result") {
+        if (privateWorkflow && privateNotification.rootTaskId && host.peerHandoff(task).owned) return
+        if (host.hasPendingPeerDelivery(task)) return
+      }
+      const bot = host.getBot(task.botId)
       const label =
         task.origin.kind === "work_result"
           ? botWorkResultLabel(task.origin.executionState)
-          : state !== "completed" || (privateCommand && privateCommand.commandSucceeded !== true)
+          : needsAttention
             ? "需要你查看"
             : privateWorkflow
               ? "后台任务有新结果"
-              : privateReaction || privatePeerResult
+              : privateReaction || peerResult
                 ? "有新回复"
                 : "工作已完成"
       notifyIfBackground(`${bot.name} · ${label}`, "返回 Bots 工作区查看结果。")
@@ -1129,6 +1133,12 @@ export function createLocalBotRunPort(
           const reporting = task.origin.kind === "work_result"
           const communication = isBotCommunicationTurn(task)
           const collaboration = collaborationTurn(task)
+          const peerCandidate = collaboration === "report" && !botTaskGroupId(task)
+            ? getHost().peerCompletionCandidate(task.id) : undefined
+          const peerReviewTools = peerCandidate ? [
+            ...createBotWorkTools(task, getHost, signal).filter(entry => entry.name === "bot_work_complete"),
+            ...createBotWorkResultTools(task, getHost, signal).filter(entry => entry.name === "bot_work_result_continue")
+          ] : []
           let transfer: CollaborationExecution | undefined
           const executionTools = collaboration === "assignment" ? [createCollaborationExecutionTool(signal, input => {
             if (transfer) throw new BotError("CONFLICT", "当前协作已申请转入独立执行。")
@@ -1520,6 +1530,9 @@ export function createLocalBotRunPort(
             : ""
           let workflowRegistrationError: Error | undefined
           let finalText: string | undefined
+          let peerMessageId: string | undefined
+          const peerImports = peerCandidate && peerReplyFiles?.length
+            ? new Map<string, { source: BotDeliveredFile; imported: BotDeliveredFile }[]>() : undefined
           let dispatchAcknowledged = false
           let hasPublicContribution = false
           const reactionEligible =
@@ -1739,6 +1752,12 @@ export function createLocalBotRunPort(
             else if (!work && !peerResultOwner) groupDelivery = getHost().publishImFiles(task.id, callId, files)
             if (ownWorkDelivery && files.length) getHost().recordBoardDelivery?.(task.id)
             captureReplyFiles(files, true, selectedPaths, selectedPeers)
+            if (peerImports && selectedPeers && !disposition?.interim && !disposition?.selectionReason) {
+              peerImports.set(callId, selectedPeers.flatMap(({ reference, filePath }) => {
+                const imported = files.find(file => file.filePath === filePath)
+                return imported ? [{ source: reference, imported }] : []
+              }))
+            }
             if (groupDelivery) return {
               deliveryScope: { kind: "group", threadId: task.threadId, onwardPublication: groupDelivery },
               deliveryNote: groupDelivery === "queued"
@@ -2051,7 +2070,7 @@ export function createLocalBotRunPort(
                   blockedToolNames: communication ? [...BOT_COMMUNICATION_BLOCKED_TOOLS] : ["workflow"],
                   ...(communication ? { disableSubagents: true } : {}),
                   ...(collaboration === "report" ? {
-                    allowedToolNames: ["bot_send_message", "bot_deliver_files", "bot_return_files"],
+                    allowedToolNames: ["bot_send_message", "bot_deliver_files", "bot_return_files", ...peerReviewTools.map(t => t.name)],
                     disableMcpTools: true, disableHooks: true, disableAgentsPrompt: true,
                     omitPromptExtensions: true, disableSkillEvolution: true
                   } : {}),
@@ -2171,7 +2190,10 @@ export function createLocalBotRunPort(
               : "") +
             (communication ? buildBotTurnContext(task, promptMemories, undefined, resultContext?.delivery?.review,
               resultContext?.reportStage?.kind) : "") +
-            (resultContext?.completionCandidates?.length
+            (peerCandidate ? "\n\nHost completionCandidates for this return only: " +
+              JSON.stringify([{ workId: peerCandidate.workId, expectedVersion: peerCandidate.expectedVersion }]) +
+              ". Deliver requested peer files with bot_deliver_files. For a concrete gap in this same request, use bot_work_result_continue instead of accepting. Do not repeat successful work or expand the request." : "") +
+            (peerCandidate || resultContext?.completionCandidates?.length
               ? "\n\nReview each completionCandidate against the original request and corrections. Before the final answer, call bot_work_complete once for each satisfactory submission using its workId, expectedVersion and a distinct requestKey. The host closes it only after delivery. Leave incomplete, ongoing, uncertain or user-reserved work open. Reporting a result alone never closes a task."
               : "") +
             (resultAccess?.fileChoices?.length && !resultContext?.selectionReason && resultContext?.reportStage?.kind !== "failure"
@@ -2287,10 +2309,10 @@ export function createLocalBotRunPort(
               },
               createManagedTransportAgentRunDelivery({
                 mirror(threadId, event) {
-                  if ((reviewOwned || scheduledDelivery || (work && !work.featureSlug)) && !signal.aborted && threadId === task.threadId &&
+                  if ((peerImports || reviewOwned || scheduledDelivery || (work && !work.featureSlug)) && !signal.aborted && threadId === task.threadId &&
                       event.type === "turn-messages") {
                     for (const message of event.messages) {
-                      if (message.role === "tool" && message.tool_call_id &&
+                      if (!peerImports && message.role === "tool" && message.tool_call_id &&
                           typeof reviewDeliveryCalls.get(message.tool_call_id) === "string")
                         reviewDeliveryCalls.delete(message.tool_call_id)
                       if (message.role !== "assistant") continue
@@ -2621,7 +2643,7 @@ export function createLocalBotRunPort(
                     ? (messages) => transfer ? undefined : foregroundWorkBudget?.checkFinal() ??
                       groupDelivery?.(messages) ?? introductionDeliveryCheck?.(messages)
                     : checkSubmission,
-                additionalTools: registerBotTools(sharedMainTools ?? [...executionTools, ...resultTools, ...knowledgeTools, ...copiedHistoryTool, ...groupMentionTools, ...(mock
+                additionalTools: registerBotTools(sharedMainTools ?? [...executionTools, ...resultTools, ...peerReviewTools, ...knowledgeTools, ...copiedHistoryTool, ...groupMentionTools, ...(mock
                     ? [
                         ...createBotWorkTools(task, getHost, signal, waiting, !!updateBoard, work, toolReferences, viewer?.requestPrevious),
                         ...scopedMemoryTools(),
@@ -2861,6 +2883,8 @@ export function createLocalBotRunPort(
                       }
                     : undefined,
                 onFinalAssistant: (output) => {
+                  // This callback runs only after the final assistant row is on disk.
+                  if (peerCandidate) peerMessageId = output.messageId
                   if (resultContext && getHost().workResultReview(task.id)) {
                     signal.throwIfAborted()
                     getHost().commitWorkResultReview(task.id, null, resultAccess?.selection.attachments ?? [], [], undefined, { ...output,
@@ -3026,6 +3050,9 @@ export function createLocalBotRunPort(
             return {
               state: "completed",
               result: finalText,
+              ...(peerMessageId ? { peerDelivery: { messageId: peerMessageId,
+                files: peerImports ? publishedPeerFiles(task.threadId, reviewDeliveryCalls, peerImports) : []
+              } } : {}),
               ...(dispatchAcknowledged ? { dispatchAcknowledged: true } : {}),
               ...(groupId
                 ? { explicitGroupMessages: true, publicContribution: hasPublicContribution }

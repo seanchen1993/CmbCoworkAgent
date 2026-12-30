@@ -1,5 +1,15 @@
-import type { ToolCall, ToolResult } from "@/types"
+import type { Message, ToolCall, ToolResult } from "@/types"
 import type { BotExchange } from "../../../shared/bots/contracts"
+
+/** Display only. Never infer a sender or a clickable exchange from transcript text. */
+export function pendingExchangeLabel({ id, content }: Pick<Message, "id" | "content">): string | undefined {
+  if (!/^(?:delegate-(?:routine-)?[a-f0-9-]{36}-[a-f0-9]{24}|(?:reply|peer-repair)-[a-f0-9-]{36})$/.test(id)) return
+  const text = typeof content === "string" ? content : content.find(part => part.type === "text")?.text
+  if (!text?.startsWith("来自 ")) return
+  const header = text.split("\n\n", 1)[0]
+  if (header.endsWith(" 的协作消息：")) return "收到协作消息"
+  return header.endsWith(" 的协作结果：") ? "收到协作回复" : undefined
+}
 
 export function exchangeMessages(exchanges: BotExchange[]) {
   return exchanges
