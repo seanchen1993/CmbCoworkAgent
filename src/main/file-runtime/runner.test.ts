@@ -260,6 +260,24 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
       await expect(run("print('x', wrong=True)")).rejects.toThrow(/TypeError.*参数 wrong/)
       await expect(run("import missing_example")).rejects.toThrow(/ModuleNotFoundError.*missing_example/)
       await expect(run("print([1].missing_member)")).rejects.toThrow(/AttributeError.*list.*missing_member/)
+      if (process.platform === "win32") {
+        const denied = await runFileProgram(runtime, {
+          ...request, outputs: [], source: "import tempfile\ntempfile.mkdtemp(prefix='SECRET')"
+        }, AbortSignal.timeout(30000), leases).catch(programErrorCode)
+        expect(denied).toMatch(/第 2 行 (FileExistsError|PermissionError).*TemporaryFile.*output\(key\)/)
+        expect(denied).not.toMatch(/SECRET|[\\/]/)
+        const fixed = await runFileProgram(runtime, {
+          ...request,
+          source: [
+            "import tempfile",
+            "with tempfile.TemporaryFile() as f:",
+            " f.write(b'ok')",
+            " f.seek(0)",
+            " output('result').write_bytes(f.read())"
+          ].join("\n")
+        }, signal, leases)
+        expect(fixed.artifacts[0].bytes.toString()).toBe("ok")
+      }
       const message = await run("raise ValueError('PRIVATE path=/mnt/report id=123')").catch(programErrorCode)
       expect(message).toContain("第 1 行 ValueError")
       expect(message).not.toMatch(/PRIVATE|mnt|123/)

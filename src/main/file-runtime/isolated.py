@@ -276,6 +276,11 @@ if __name__ == "__main__":
         except MemoryError:
             sys.exit(72)
     else:
+        if sys.platform == "win32":
+            # AppContainer permits scratch files, not subdirectories. CPython
+            # treats a denied mkdir as a name collision and retries up to INT_MAX.
+            import tempfile
+            tempfile.TMP_MAX = min(tempfile.TMP_MAX, 100)
         kit = sys.modules["filekit"] = types.ModuleType("filekit")
         kit.inputs = {key: Path(path) for key,path in config["inputs"].items()}
         kit.output = outputs.__getitem__
