@@ -54,7 +54,7 @@ it("stores separate credentials and enables at most one model without changing c
   store.saveDecisionModel(enable)
   const turn = store.getActiveDecisionTurn()!
   expect(turn.features).toEqual({
-    streamReview: false,
+    streamReview: true,
     turnCompletion: false,
     tool: false,
     hooks: false
@@ -65,7 +65,7 @@ it("stores separate credentials and enables at most one model without changing c
   ).toThrow()
   expect(() => store.saveDecisionModel({ ...enable, timeoutMs: 10001 })).toThrow()
   store.setStoredDecisionFeatures({
-    streamReview: true,
+    streamReview: false,
     turnCompletion: false,
     tool: false,
     hooks: true
@@ -74,14 +74,16 @@ it("stores separate credentials and enables at most one model without changing c
   expect(second.models).toHaveLength(2)
   expect(second.activeId).not.toBe(id)
   expect(store.getActiveDecisionTurn()?.connection.model).toBe("pro")
+  expect(store.getActiveDecisionTurn()?.features.streamReview).toBe(false)
   expect(turn.reviewSignal?.aborted).toBe(true)
   expect(store.getActiveDecisionTurn()?.reviewSignal?.aborted).toBe(false)
   expect(turn.connection.model).toBe("flash")
-  expect(turn.features.streamReview).toBe(false)
+  expect(turn.features.streamReview).toBe(true)
   expect(store.removeDecisionModel(second.activeId!).activeId).toBeNull()
   expect(store.getActiveDecisionTurn()).toBeUndefined()
   store.saveDecisionModel(enable)
   expect(store.getActiveDecisionTurn()?.features.hooks).toBe(true)
+  expect(store.getActiveDecisionTurn()?.features.streamReview).toBe(false)
   expect(store.getCustomModelConfigs()).toHaveLength(0)
   expect(readFileSync(join(root, "settings.json"), "utf8")).not.toContain(draft.apiKey)
   store.removeDecisionModel(id)
@@ -132,6 +134,7 @@ it.each([false, true])("keeps Flash opt-in with idleModelUseUat=%s", async (uat)
   expect(store.getActiveDecisionTurn()).toBeUndefined()
   const saved = store.saveDecisionModel({ ...input, active: true })
   expect(saved.activeId).toBe(BUILTIN_DECISION_ID)
+  expect(store.getActiveDecisionTurn()?.features.streamReview).toBe(true)
   expect(store.getActiveDecisionTurn()?.connection).toMatchObject({
     apiKey: "builtin-test-key",
     timeoutMs: 200,
@@ -140,6 +143,7 @@ it.each([false, true])("keeps Flash opt-in with idleModelUseUat=%s", async (uat)
   expect(JSON.stringify(saved)).not.toContain("builtin-test-key")
   expect(readFileSync(settings, "utf8")).not.toContain("builtin-test-key")
   expect(store.saveDecisionModel(input).activeId).toBeNull()
+  expect(store.getActiveDecisionTurn()).toBeUndefined()
 })
 
 it("locks the built-in connection for both testing and saving", async () => {
