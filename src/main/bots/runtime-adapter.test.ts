@@ -71,6 +71,9 @@ const fixture = vi.hoisted(() => ({
   })),
   directory: vi.fn((_root: string, _kind: string, id: string) => `/synthetic/workspaces/${id}`),
   thread: vi.fn(),
+  deliveryMessages: vi.fn(),
+  deliveryResults: vi.fn(),
+  peerCompletionCandidate: vi.fn<LocalBotHost["peerCompletionCandidate"]>(),
   realpath: vi.fn(),
   realpathNative: vi.fn(),
   create: vi.fn(),
@@ -218,6 +221,8 @@ vi.mock("./file-copy", async (importOriginal) => ({
 }))
 vi.mock("../db", () => ({
   getThreadCore: fixture.thread,
+  getThreadMessagesByIds: fixture.deliveryMessages,
+  getThreadMessagesAfterAnyId: fixture.deliveryResults,
   getThreadMetadataRow: fixture.thread,
   updateThread: fixture.update,
   createThread: fixture.create
@@ -498,6 +503,7 @@ function port(
         groupTaskRequest: fixture.groupTaskRequest,
         peers: fixture.peers,
         peerHandoff: fixture.peerHandoff,
+        peerCompletionCandidate: fixture.peerCompletionCandidate,
         hasPendingPeerDelivery: () => false,
         recordPeerDelivery: fixture.recordPeerDelivery,
         recordGroupQuestion: fixture.recordQuestion,
@@ -518,6 +524,9 @@ function metadata(groupId?: string) {
 }
 beforeEach(() => {
   fixture.resultContext.mockReset()
+  fixture.peerCompletionCandidate.mockReset()
+  fixture.deliveryMessages.mockReset()
+  fixture.deliveryResults.mockReset()
   fixture.commitResult.mockReset()
   fixture.workStatusContext.mockReset().mockReturnValue({ items: [], hasMore: false })
   fixture.workRecall.mockReset()
@@ -731,6 +740,70 @@ describe("Bot Runtime integration", () => {
     } finally { lease.release() }
   })
 
+  it.each(["sent", "missing", "changed", "unrelated"] as const)(
+    "checks the caller's persisted attachment card before accepting a peer return (%s)", async mode => {
+      const { mkdtemp, writeFile, rm, realpath, mkdir } = await import("node:fs/promises")
+      const { tmpdir } = await import("node:os")
+      const { join } = await import("node:path")
+      const tools = await vi.importActual<typeof import("./tools")>("./tools")
+      const workTools = await vi.importActual<typeof import("./work-tools")>("./work-tools")
+      const root = await realpath(await mkdtemp(join(tmpdir(), "bot-peer-review-")))
+      const original = fixture.deliveryTools.getMockImplementation()!
+      try {
+        const workerDir = join(root, "worker"), callerDir = join(root, "caller")
+        await mkdir(workerDir)
+        await mkdir(callerDir)
+        await writeFile(join(workerDir, "report.md"), "A verified result")
+        const files = await tools.retainBotDeliveryFiles(workerDir, ["report.md"], new AbortController().signal)
+        const reply: BotTask = { ...task, requestId: "reply-execution", origin: {
+          kind: "bot", fromBotId: "b", rootTaskId: "root", depth: 1, expectsReply: false, replyFiles: files
+        } }
+        fixture.directory.mockImplementation((_root, _kind, id) => id === "b" ? workerDir : callerDir)
+        fixture.thread.mockReturnValue({ metadata: JSON.stringify({ ...metadata(), workspacePath: callerDir }) })
+        fixture.deliveryTools.mockImplementation(tools.createBotDeliveryTools as unknown as typeof original)
+        if (mode !== "unrelated") {
+          fixture.peerCompletionCandidate.mockReturnValue({ workId: "submission", expectedVersion: 3, executionTaskId: "execution" })
+          fixture.workTools.mockImplementationOnce((...args) =>
+            workTools.createBotWorkTools(...(args as Parameters<typeof workTools.createBotWorkTools>)))
+        }
+        fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+          const workNames = context.additionalTools!.map(t => t.name).filter(name => name?.startsWith("bot_work_"))
+          expect(workNames).toEqual(mode === "unrelated" ? [] : ["bot_work_complete", "bot_work_result_continue"])
+          if (mode !== "unrelated") {
+            expect(context.remotePolicy?.allowedToolNames).toContain("bot_work_complete")
+            expect(context.remotePolicy?.allowedToolNames).toContain("bot_work_result_continue")
+            expect(context.botTurnContext?.text).toContain('"workId":"submission","expectedVersion":3')
+          } else expect(context.remotePolicy?.allowedToolNames).not.toContain("bot_work_complete")
+          const deliver = context.additionalTools!.find(t => t.name === "bot_deliver_files")!
+          const call = { id: "send", name: deliver.name, args: { files: [files[0].attachmentPath!] } }
+          const receipt = await deliver.invoke({ type: "tool_call", ...call }) as ToolMessage
+          const content = JSON.parse(String(receipt.content))
+          expect(content.kind).toBe("bot-file-delivery")
+          const message = { id: "card", role: "assistant", tool_calls: [call] }
+          const { mirror } = fixture.managedDelivery.mock.calls.at(-1)![0] as { mirror(id: string, event: unknown): void }
+          mirror(task.threadId, { type: "turn-messages", messages: [message] })
+          if (mode === "changed") content.files[0].size++
+          fixture.deliveryMessages.mockReturnValue([message])
+          fixture.deliveryResults.mockReturnValue(mode === "missing" ? [] : [
+            { role: "tool", tool_call_id: call.id, name: call.name, content: JSON.stringify(content) }
+          ])
+          await context.onFinalAssistant?.({ messageId: "final", finalText: "Report ready" })
+          context.onRunTerminated?.({ outcome: "success", code: "done" })
+          return { completion: Promise.resolve() }
+        })
+        const lease = port().acquire(bot, reply)!
+        try {
+          const result = await lease.execute(new AbortController().signal, vi.fn())
+          expect(result.state).toBe("completed")
+          if (mode === "unrelated") expect(result).not.toHaveProperty("peerDelivery")
+          else expect(result).toMatchObject({ peerDelivery: { messageId: "final", files: mode === "sent" ? files : [] } })
+        } finally { lease.release() }
+      } finally {
+        fixture.deliveryTools.mockImplementation(original)
+        await rm(root, { recursive: true, force: true })
+      }
+    }
+  )
   it("only offers App handoffs in private chat even with IM member search connected", async () => {
     const disconnect = botInteractionRoutes.setGroupMembers({ supported: () => true, search: vi.fn() })
     const lease = port().acquire(bot, task)!

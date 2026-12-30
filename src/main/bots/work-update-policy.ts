@@ -33,7 +33,7 @@ export function supportsWorkUpdates(task: BotTask, work: Board | undefined): boo
     return false
   const origin = task.origin
   if (origin.kind === "bot" && origin.expectsReply && origin.collaborationExecution)
-    return work.completionPolicy === "review_required"
+    return work.completionPolicy === "review_required" || work.completionPolicy === "bot_review"
   if (origin.kind !== "user" && origin.kind !== "work" && origin.kind !== "schedule") return false
   return work.completionPolicy !== "chat_continuous" || (origin.kind === "schedule" && !!origin.taskWakeup) ||
     (!task.legacyWorkUpdates && isBoardCommentTurn(task))

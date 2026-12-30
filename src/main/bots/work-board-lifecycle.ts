@@ -441,7 +441,10 @@ export class BotWorkBoardLifecycle {
         this.store.recordBoardReviewIntent(task, "ready_for_review", report.summary)
         return
       }
-      transition("in_review", { lastCheck: check, review: { kind: "delivery", summary: report.summary, sinceAt: now } })
+      const peerSubmission = this.store.peerSubmission(task, work)
+      transition("in_review", { lastCheck: check, review: {
+        kind: "delivery", summary: report.summary, sinceAt: now, ...(peerSubmission ? { peerSubmission } : {})
+      } })
     } else {
       transition("in_progress", { lastCheck: check })
     }

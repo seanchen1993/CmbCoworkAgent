@@ -15,7 +15,7 @@ import {
   type BotWorkFollowupResult
 } from "./task-wakeup"
 import { botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
-import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication } from "./work-result-settlement"
+import { botPublicationLease, type BotWorkAcceptance, type BotWorkResultPublication, type PeerWorkDelivery } from "./work-result-settlement"
 import { eligibleChatImageModels, resolveAttachmentEndpoint } from "../models/image-candidates"
 import { botWorkFollowsGlobalModel, botWorkModelRoutingMode } from "../../shared/bots/model-policy"
 import { getThreadCore } from "../db"
@@ -189,6 +189,7 @@ export interface BotRunLease {
         result?: string
         /** This communication turn ended on verified asynchronous dispatch receipts. */
         dispatchAcknowledged?: boolean
+        peerDelivery?: PeerWorkDelivery
         collaborationExecution?: CollaborationExecution
         files?: BotDeliveredFile[]
         /** Group text is published explicitly; final scratch stays private, including on failure. */
@@ -1084,11 +1085,26 @@ export class LocalBotHost {
     this.workToolSource(taskId)
     return this.store.getWorkResultReview(taskId)
   }
+  peerCompletionCandidate(taskId: string) {
+    return this.store.peerCompletionCandidate(this.workToolSource(taskId))
+  }
+  continuePeerSubmission(taskId: string, input: { gap: string; instruction: string }) {
+    this.workToolSource(taskId)
+    if (this.active.get(taskId)?.acceptedSubmissions?.size)
+      throw new BotError("CONFLICT", "本轮已验收，不能再发起补修。")
+    const receipt = this.store.continuePeerSubmission(taskId, input)
+    this.changed()
+    this.wake()
+    return receipt
+  }
   /** A review tool can stage the exact submission, never change the live task directly. */
   acceptWorkResult(taskId: string, workId: string, expectedVersion: number) {
-    const context = this.workResultReview(taskId)
-    const candidate = context?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
-    if (!candidate) return { accepted: false, retryable: false, action: "leave_open" }
+    const task = this.workToolSource(taskId)
+    const candidate = task.origin.kind === "bot"
+      ? this.store.peerCompletionCandidate(task)
+      : this.store.getWorkResultReview(taskId)?.completionCandidates.find(item => item.workId === workId && item.expectedVersion === expectedVersion)
+    if (!candidate || candidate.workId !== workId || candidate.expectedVersion !== expectedVersion)
+      return { accepted: false, retryable: false, action: "leave_open" }
     const run = this.active.get(taskId)!
     run.acceptedSubmissions ??= new Map()
     run.acceptedSubmissions.set(workId, { workId, expectedVersion, executionTaskId: candidate.executionTaskId })
@@ -4166,7 +4182,8 @@ export class LocalBotHost {
     key: string,
     outputFiles: string[] = [],
     routineRequest?: { userQuote: string; schedule: BotScheduleInput },
-    feedbackForTaskId?: string
+    feedbackForTaskId?: string,
+    requireUserReview = false
   ): BotTask {
     this.requireRunning()
     if (
@@ -4176,7 +4193,7 @@ export class LocalBotHost {
       throw new BotError("CONFLICT", "任务已停止，不能继续交办")
     if (feedbackForTaskId && (routineRequest || botTaskGroupId(this.store.getTask(taskId))))
       throw new BotError("CONFLICT", "仅可补充当前私聊的协作请求")
-    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest)
+    const task = this.store.delegate(taskId, target, message, key, outputFiles, feedbackForTaskId, undefined, routineRequest, requireUserReview)
     this.changed()
     this.steerUserMessage(task)
     this.wake()
@@ -5551,6 +5568,11 @@ export class LocalBotHost {
         this.changed()
         continue
       }
+      if (!this.store.canStartPeerRepair(task)) {
+        this.store.transition(task.id, "cancelled", "原任务已变化，已跳过本次补修。")
+        this.changed()
+        continue
+      }
       // A review may have queued before a follow-up reached its submit hook.
       // Yield before taking the lease, preserving the original result and budget.
       if (task.origin.kind === "work_result" && task.origin.review?.phase === "review" &&
@@ -5724,6 +5746,7 @@ export class LocalBotHost {
     let finalText: string | undefined
     let files: BotDeliveredFile[] | undefined
     let dispatchAcknowledged = false
+    let peerDelivery: PeerWorkDelivery | undefined
     let collaborationExecution: CollaborationExecution | undefined
     let explicitGroupMessages = false
     let publicContribution = false
@@ -5765,6 +5788,7 @@ export class LocalBotHost {
         reason = result.error ?? null
         finalText = result.result
         dispatchAcknowledged = result.dispatchAcknowledged === true
+        peerDelivery = result.peerDelivery
         collaborationExecution = result.collaborationExecution
         files = result.files
         explicitGroupMessages = result.explicitGroupMessages === true
@@ -5867,6 +5891,7 @@ export class LocalBotHost {
             dispatchAcknowledged,
             {
               quietCheck: quietBoardCheck,
+              peerDelivery, accepted: run?.acceptedSubmissions,
               settle: source => this.boardLifecycle.settle(source, state, this.store.boardTimestamp(), boardOutcome, {
                 attachments: run?.boardFiles,
                 updateNote: run?.boardComment ? undefined : run?.updateNote,
