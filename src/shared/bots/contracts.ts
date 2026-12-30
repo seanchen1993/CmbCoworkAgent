@@ -195,7 +195,7 @@ export interface BotExchange {
   message: string
   createdAt: number
   state: BotTaskState
-  reply: { message: string; createdAt: number; delivered: boolean } | null
+  reply: { message: string; createdAt: number; delivered: boolean; fileNames?: string[] } | null
 }
 
 export interface BotExchangePage {
@@ -297,6 +297,8 @@ export type BotTaskOrigin = {
       mentions?: BotMessageMention[]
       /** Display snapshots only. Only the binding-scoped outbox references address a notification. */
       mentionLabels?: string[]
+      /** People referenced in a private App message. Never an outbound recipient list. */
+      appMemberRefs?: string[]
       /** Exact picker/drop receipts accepted with this request; text alone grants nothing. */
       inputFileIds?: string[]
       /** Visual receipts selected by the desktop user, including documents with embedded images. */

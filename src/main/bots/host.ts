@@ -702,14 +702,16 @@ export class LocalBotHost {
   sendImConversation(botId: string, bindingId: string, requestId: string, text: string,
     intent: import("../../shared/bots/im-channel").BotGroupComposerIntent = "group", inputFileIds?: string[],
     workReference?: BotWorkReference, quote?: import("../../shared/bots/message-reply").BotImMessageReply,
-    mentionMemberRefs?: string[], mentionLabels?: string[]) {
+    mentionMemberRefs?: string[], mentionLabels?: string[], selectionVersion?: number) {
     this.requireRunning()
     if (mentionLabels !== undefined && (!Array.isArray(mentionLabels) || mentionLabels.length !== mentionMemberRefs?.length ||
         !mentionLabels.every(label => typeof label === "string" && label.trim() && label.length <= 256)))
       throw new BotError("INVALID_INPUT", "群成员名称已变化，请重新选择。")
     if (mentionMemberRefs !== undefined) {
-      if (intent === "app") throw new BotError("INVALID_INPUT", "请选择发送到招乎群后再 @ 群成员。")
       this.checkGroupMentions(mentionMemberRefs)
+      if ((intent === "app" || selectionVersion !== undefined) &&
+          this.store.desktopWorkGroup(botId, bindingId).scope.grantVersion !== selectionVersion)
+        throw new BotError("CONFLICT", "群连接已变化，请重新选择成员。")
     }
     if (intent === "app" || intent === "sync") {
       this.notifyUserMessageAccepted(this.store.sendAppGroupConversation(botId, bindingId, requestId, text, intent, inputFileIds, workReference, quote, mentionMemberRefs, mentionLabels))
@@ -2109,7 +2111,7 @@ export class LocalBotHost {
   }
   workExchange(taskId: string, workId: string, delegationTaskId: string) {
     const work = this.historyTarget(taskId, workId)
-    const exchange = this.store.exchange(work.botId, delegationTaskId, undefined, work.id)
+    const exchange = this.store.workToolExchange(work.botId, work.id, delegationTaskId)
     return {
       taskId: exchange.taskId, recipient: exchange.recipient.name,
       turnState: exchange.state,

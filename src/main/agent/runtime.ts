@@ -1118,8 +1118,20 @@ function createGradedToolConcurrencyMiddleware(
       try {
         if (sequence && botEffects) {
           report?.("admitting")
+          // Delivery orders this run's receipts but shares the workspace with
+          // file tools and other runs. Opaque mutations still require exclusivity.
           return await botEffects.use(sequence, effect =>
-            runAdmittedTool(effect, "write", async () => invoke(), signal)
+            toolCall?.name && botToolPolicy(toolCall.name)?.resource === "workspace"
+              ? runWorkspaceTool(
+                  queueId,
+                  "write",
+                  async () => invoke(),
+                  signal,
+                  false,
+                  report,
+                  effect
+                )
+              : runAdmittedTool(effect, "write", async () => invoke(), signal)
           )
         }
         if (tier === "independent") {

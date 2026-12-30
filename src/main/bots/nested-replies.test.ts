@@ -96,6 +96,35 @@ function finish(store: BotStore, task: BotTask, result: string, explicitGroupMes
 }
 
 describe("nested private collaboration result return", () => {
+  it.each(["private", "work", "group"] as const)("separates the %s reply shown in chat from the verified file handoff", scope => {
+    const f = fixture(1, scope)
+    const [caller, peer] = f.chain
+    const files = [
+      { name: "report.png", size: 10, filePath: "C:\\work\\report.png", attachmentPath: "C:\\work\\.bot-deliveries\\v1\\report.png" },
+      { name: "表格 [1].csv", size: 4, filePath: "/work/表格 [1].csv", attachmentPath: "/work/.bot-deliveries/v2/表格 [1].csv" }
+    ]
+    const result = "已核对报告。\n\n本次数据：`{\"count\":2}`"
+    f.store.settle(peer.id, "completed", null, result, files, Boolean(f.group))
+    const exchange = () => f.store.exchange(caller.botId, peer.id, f.group?.id, f.work?.id)
+    const displayed = { message: result, fileNames: files.map(file => file.name) }
+    expect(exchange().reply).toMatchObject({ ...displayed, delivered: false })
+    const raw = receipt(f.store, peer)
+    expect(raw.origin).toMatchObject({ replyFiles: files })
+    for (const file of files) expect(raw.message).toContain(JSON.stringify(file.attachmentPath))
+    if (f.work) {
+      expect(f.store.workToolExchange(caller.botId, f.work.id, peer.id).reply?.message).toContain("attachmentPath")
+      expect(() => f.store.workToolExchange(caller.botId, "unrelated", peer.id)).toThrow()
+    }
+    expect(exchange().reply).toMatchObject({ ...displayed, delivered: true })
+    for (const viewer of [caller, peer]) {
+      const history = f.store.exchangeHistory(viewer.botId, peer.id, f.group?.id, undefined, viewer.workId)
+      expect(history.anchor.reply).toMatchObject(displayed)
+      expect(history.items[0].reply).toEqual(history.anchor.reply)
+      expect(JSON.stringify(history)).not.toContain("attachmentPath")
+    }
+    expect(f.store.getTask(raw.id)).toMatchObject({ message: raw.message, origin: raw.origin })
+  })
+
   it.each(["private", "work", "group"] as const)("discloses clipped %s peer results in the caller and exchange", (scope) => {
     const f = fixture(1, scope)
     const child = f.chain[1]

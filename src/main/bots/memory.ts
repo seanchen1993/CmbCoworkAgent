@@ -41,7 +41,11 @@ export class BotMemoryService {
   private readonly users = new Map<string, number>()
   private stopping = false
   private readonly retiredBots = new Set<string>()
-  private readonly edits = new Map<string, number>()
+  private readonly edits = new Map<
+    string,
+    { shared: number; scopes: Map<string | undefined, number> }
+  >()
+  private revision = 0
   private readonly files = new Map<string, CachedMemory>()
   private cachedBytes = 0
   constructor(
@@ -138,8 +142,8 @@ export class BotMemoryService {
       .map(({ entry }) => ({ ...entry, scope: entry.scope && { ...entry.scope } }))
   }
   write(botId: string, input: WriteBotMemoryInput): BotMemory {
-    const result = this.persist(botId, input)
-    this.edits.set(botId, this.editVersion(botId) + 1)
+    const { saved: result, priorScope } = this.persist(botId, input)
+    this.markEdited(botId, result.scope, priorScope)
     this.changed(botId)
     return result
   }
@@ -174,8 +178,26 @@ export class BotMemoryService {
     this.remove(botId, id, version)
   }
 
-  editVersion(botId: string): number {
-    return this.edits.get(botId) ?? 0
+  editVersion(botId: string, groupId?: string): number {
+    const state = this.edits.get(botId)
+    return state?.scopes.get(groupId) ?? state?.shared ?? 0
+  }
+
+  // Moving a fact fences both audiences. Shared edits are visible everywhere.
+  private markEdited(botId: string, scope: BotMemoryScope, prior?: BotMemoryScope): void {
+    const revision = ++this.revision
+    if (scope.kind === "shared" || prior?.kind === "shared") {
+      this.edits.set(botId, { shared: revision, scopes: new Map() })
+      return
+    }
+    const state = this.edits.get(botId) ?? {
+      shared: 0,
+      scopes: new Map<string | undefined, number>()
+    }
+    for (const item of [scope, prior]) {
+      if (item) state.scopes.set(item.kind === "group" ? item.groupId : undefined, revision)
+    }
+    this.edits.set(botId, state)
   }
   summaryDirectory(botId: string): string {
     this.list(botId)
@@ -192,7 +214,7 @@ export class BotMemoryService {
     if (
       this.stopping ||
       this.retiredBots.has(botId) ||
-      this.editVersion(botId) !== expectedEditVersion
+      this.editVersion(botId, groupId) !== expectedEditVersion
     )
       return
     const before = this.list(botId).filter(entry => botMemoryOwnedBy(entry, groupId)),
@@ -210,7 +232,7 @@ export class BotMemoryService {
           [...known.values()].some((item) => item.content.trim() === content.trim())
         )
           continue
-        const saved = this.persist(botId, {
+        const { saved } = this.persist(botId, {
           ...(prior ? { id: prior.id, expectedVersion: prior.version } : {}),
           name,
           content,
@@ -231,7 +253,7 @@ export class BotMemoryService {
     entries.forEach((entry, index) => this.persist(botId, { ...entry, scope: { kind: "shared" } }, index))
   }
 
-  private persist(botId: string, input: WriteBotMemoryInput, existingCount?: number): BotMemory {
+  private persist(botId: string, input: WriteBotMemoryInput, existingCount?: number) {
     if (this.stopping) throw new BotError("STOPPING", "记忆服务正在退出")
     const id = input.id ?? randomUUID(),
       file = this.file(botId, id)
@@ -275,14 +297,16 @@ export class BotMemoryService {
         /* Atomic rename already removed it. */
       }
     }
-    return { id, name, content, version: digest(text), scope }
+    return { saved: { id, name, content, version: digest(text), scope }, priorScope }
   }
   remove(botId: string, id: string, expectedVersion: string): void {
     const file = this.file(botId, id)
-    if (digest(this.readFile(file)) !== expectedVersion)
+    const text = this.readFile(file)
+    if (digest(text) !== expectedVersion)
       throw new BotError("CONFLICT", "记忆已被更新，请刷新后删除")
+    const scope = this.scopeFromFile(parseFrontmatter(text).frontmatter)
     unlinkSync(file)
-    this.edits.set(botId, this.editVersion(botId) + 1)
+    this.markEdited(botId, scope)
     this.changed(botId)
   }
   share(botId: string, id: string, expectedVersion: string, targetBotId: string): BotMemory {
@@ -352,7 +376,7 @@ export class BotMemoryService {
     const directory = botDirectory(this.root, "memories", botId)
     this.retiredBots.add(botId)
     for (const [path, entry] of this.files) if (entry.botId === botId) this.forgetFile(path)
-    this.edits.set(botId, this.editVersion(botId) + 1)
+    this.edits.delete(botId)
     const index = this.indexes.get(botId)
     if (index) {
       await (await index).close()

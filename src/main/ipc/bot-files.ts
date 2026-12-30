@@ -360,24 +360,41 @@ export function registerBotFileHandlers(
       for (const item of staged) {
         if (item.editablePath)
           undoEditableCopies.push(await publishStagedBotImport(batch.storage, batch.staging, item.editablePath))
+        if (item.privateBytes)
+          await images.addManaged(item.index, item.attachment, item.privateBytes)
       }
-      return await withBotDeliverySnapshotBatch(batch.storage, async publication => {
-        for (const { index, attachment, snapshotPath, snapshotReference, privateBytes } of staged) {
-          if (privateBytes) {
-            await images.addManaged(index, attachment, privateBytes)
-            continue
+      const sources = staged.flatMap((item) => (item.snapshotPath ? [item.snapshotPath] : []))
+      return await withBotDeliverySnapshotBatch(
+        batch.storage,
+        async (publication) => {
+          for (const {
+            index,
+            attachment,
+            snapshotPath,
+            snapshotReference,
+            privateBytes
+          } of staged) {
+            if (privateBytes) continue
+            if (!snapshotPath) {
+              attachments.push(attachment)
+              continue
+            }
+            const path = await publishStagedBotDeliveryFile(
+              publication,
+              batch.staging,
+              snapshotPath,
+              signal
+            )
+            const published = snapshotReference
+              ? finalSnapshotReference(attachment, path, batch.managed)
+              : attachment
+            images.addRetained(index, published, path)
           }
-          if (!snapshotPath) {
-            attachments.push(attachment)
-            continue
-          }
-          const path = await publishStagedBotDeliveryFile(publication, batch.staging, snapshotPath, signal)
-          const published = snapshotReference ? finalSnapshotReference(attachment, path, batch.managed) : attachment
-          images.addRetained(index, published, path)
-        }
-        if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-        return images.commit(attachments, retain)
-      })
+          if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
+          return images.commit(attachments, retain)
+        },
+        { staging: batch.staging, sources, signal }
+      )
     } catch (error) {
       await Promise.allSettled(undoEditableCopies.map(undo => undo()))
       throw error
@@ -708,15 +725,31 @@ export function registerBotFileHandlers(
         if (attachment.embeddedImageCount) imageWindow(event)
         signal.throwIfAborted()
         if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-        return withBotDeliverySnapshotBatch(batch.storage, async publication => {
-          signal.throwIfAborted()
-          if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-          const published = await publishStagedBotDeliveryFile(publication, batch.staging, snapshot.attachmentPath, signal)
-          signal.throwIfAborted()
-          if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
-          return host.retainInputFile(bot.id,
-            storageOwner ? finalSnapshotReference(attachment, published, batch.managed) : attachment, published, work?.id, projectMainThreadId)
-        })
+        return withBotDeliverySnapshotBatch(
+          batch.storage,
+          async (publication) => {
+            signal.throwIfAborted()
+            if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
+            const published = await publishStagedBotDeliveryFile(
+              publication,
+              batch.staging,
+              snapshot.attachmentPath,
+              signal
+            )
+            signal.throwIfAborted()
+            if (validate().archived) throw new BotError("CONFLICT", "Bot 已归档")
+            return host.retainInputFile(
+              bot.id,
+              storageOwner
+                ? finalSnapshotReference(attachment, published, batch.managed)
+                : attachment,
+              published,
+              work?.id,
+              projectMainThreadId
+            )
+          },
+          { staging: batch.staging, sources: [snapshot.attachmentPath], signal }
+        )
       }, lease)
     } finally {
       event.sender.removeListener("destroyed", cancel)

@@ -25,9 +25,9 @@ export function BotGroupAudienceMenu({
     finally { setChanging(false) }
   }
   const appGroup = intent === "app" && conversation.contextMode === "connect_current" ? conversation.title : undefined
-  const audienceLabel = oneOff ? "本条发到「" + conversation.title + "」" :
+  const audienceLabel = oneOff ? "本轮同步到「" + conversation.title + "」" :
     channelHint?.label ?? (intent === "sync" ? "同步到群" : noGroupPostLabel)
-  const compact = oneOff ? "本条发群" : channelHint?.compact
+  const compact = oneOff ? "本轮同步" : channelHint?.compact
   const audienceText = compact ? <>
     <span className="bot-channel-wide truncate">{audienceLabel}</span>
     <span className="bot-channel-compact">{compact}</span>
@@ -66,7 +66,7 @@ export function BotGroupAudienceMenu({
             onSelect={onToggleOnce}
           >
             <Send size={15} />
-            <span>{oneOff ? "取消本条发群" : "仅这条发到群"}</span>
+            <span>{oneOff ? "取消本轮同步" : "本轮同步到群"}</span>
           </DropdownMenuItem>
         </>
       )}

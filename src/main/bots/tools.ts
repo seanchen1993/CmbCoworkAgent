@@ -1,3 +1,4 @@
+import { withFileOperation } from "../agent/file-operation-lock"
 import { BOT_BROWSER_ACTIONS } from "../agent/bot-tool-admission"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience } from "../../shared/bots/contracts"
 import type { BotMemoryContext } from "../../shared/bots/memory-scope"
@@ -418,14 +419,26 @@ function createBotFileTools(
                 if (retained && (snapshot.size !== retained.size ||
                     basename(dirname(snapshot.attachmentPath!)) !== basename(dirname(retained.attachmentPath!))))
                   throw new Error("已保存的成果内容已变化，请检查原回执")
-                const exists = await lstat(target.path).then(() => true, error => {
-                  if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
-                  throw error
-                })
-                // A recipient may have edited its local copy. Re-selecting the
-                // receipt keeps the original snapshot without overwriting that edit.
-                if (!exists)
-                  await exportBotFile(workspacePath, snapshot.attachmentPath, target.path, signal)
+                // The same verified receipt has one editable destination across runs.
+                // Recheck existence under its write lock so retries preserve local edits.
+                await withFileOperation(
+                  workspacePath,
+                  target.path,
+                  "write",
+                  async (_, physical) => {
+                    const exists = await lstat(target.path).then(
+                      () => true,
+                      (error) => {
+                        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+                        throw error
+                      }
+                    )
+                    if (exists) return
+                    if (physical !== target.path) throw new Error("资料目录已变化，请重新交付")
+                    await exportBotFile(workspacePath, snapshot.attachmentPath, target.path, signal)
+                  },
+                  signal
+                )
                 importedFile = { path: target.path, retained: snapshot }
                 imported.set(key, importedFile)
               }

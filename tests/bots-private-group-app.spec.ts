@@ -607,7 +607,7 @@ async function main() {
     const audience = page.getByRole("button", { name: "发群方式" })
     if (await audience.count()) {
       await audience.click()
-      await page.getByRole("menuitem", { name: /仅这条发到群/ }).click()
+      await page.getByRole("menuitem", { name: /本轮同步到群/ }).click()
     }
     const groupInput = page.locator(".bot-im-compose textarea")
     await groupInput.fill("LIVE_IM_BRIEF 请沿用群内讨论整理需求清单，列出需求范围和验收条件。")

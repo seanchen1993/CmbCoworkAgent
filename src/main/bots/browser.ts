@@ -1655,6 +1655,32 @@ export class BotBrowserService {
     }
   }
 
+  // The scope orders page actions. Only changing the visible native window needs
+  // the shared control lock. Never re-open a page after its owner has returned it.
+  private presentHumanPage(entry: OwnedPage, claim: NonNullable<BotBrowserService["human"]>) {
+    const check = () => {
+      if (
+        this.stopping ||
+        this.human !== claim ||
+        claim.status !== "active" ||
+        claim.botId !== entry.botId ||
+        this.scopeGenerations.get(entry.botId) !== claim.generation ||
+        entry.revoked ||
+        this.pages.get(entry.id) !== entry ||
+        entry.page.isClosed()
+      )
+        throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+    }
+    return this.lock.withKey("browser", async () => {
+      check()
+      await this.showPage(entry, claim)
+      check()
+      claim.pageId = entry.id
+      this.rememberViewed(entry)
+      return entry.id
+    })
+  }
+
   async takeOver(botId: string, pageId?: string, instruction?: string, signal?: AbortSignal): Promise<void> {
     botId = this.viewOwner(botId, pageId)
     this.forgetDelivery(botId)
@@ -1667,18 +1693,19 @@ export class BotBrowserService {
       if (claim.status !== "active")
         throw new BotError("CONFLICT", "浏览器已由你接管或正在切换，请稍候")
       // Reopen the user's current target without replacing the lease or waking the model.
-      await this.withScopeLock(botId, () => this.lock.withKey("browser", async () => {
-        if (this.stopping || this.human !== claim || claim.status !== "active")
-          throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
-        const targetId = pageId ?? claim.pageId
-        if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
-        const entry = await this.page(botId, targetId)
-        await this.showPage(entry, claim)
-        if (this.stopping || this.human !== claim || claim.status !== "active")
-          throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
-        claim.pageId = entry.id
-        this.rememberViewed(entry)
-      }), signal, true)
+      await this.withScopeLock(
+        botId,
+        async () => {
+          if (this.stopping || this.human !== claim || claim.status !== "active")
+            throw new BotError("CONFLICT", "浏览器控制权已改变，请刷新后重试")
+          const targetId = pageId ?? claim.pageId
+          if (!targetId) throw new BotError("CONFLICT", "当前接管页面已关闭，请明确选择页面")
+          const entry = await this.page(botId, targetId)
+          await this.presentHumanPage(entry, claim)
+        },
+        signal,
+        true
+      )
       return
     }
     const claim: NonNullable<BotBrowserService["human"]> = {
@@ -1782,18 +1809,16 @@ export class BotBrowserService {
       (expectedGeneration !== undefined && claim.generation !== expectedGeneration)
     )
       throw new BotError("CONFLICT", "请先接管此 Bot 的浏览器")
-    await this.withScopeLock(botId, () => this.lock.withKey("browser", async () => {
+    await this.withScopeLock(botId, async () => {
       if (this.human !== claim || claim.status !== "active")
         throw new BotError("CONFLICT", "浏览器控制权已改变")
       const entry = await this.page(botId, pageId)
+      if (this.human !== claim || claim.status !== "active" || this.stopping)
+        throw new BotError("CONFLICT", "浏览器控制权已改变")
       entry.keepOpen = true
       await entry.page.goto(url.href, { waitUntil: "domcontentloaded" })
-      if (this.human === claim && claim.status === "active") {
-        await this.showPage(entry, claim)
-        claim.pageId = entry.id
-        this.rememberViewed(entry)
-      }
-    }))
+      await this.presentHumanPage(entry, claim)
+    })
   }
   async operateAsHuman(
     botId: string,
@@ -1820,7 +1845,7 @@ export class BotBrowserService {
       (action.action === "new" ? action.pageId !== undefined : !action.pageId)
     )
       throw new BotError("INVALID_INPUT", "浏览器操作或页面无效")
-    return this.withScopeLock(botId, () => this.lock.withKey("browser", async () => {
+    return this.withScopeLock(botId, async () => {
       check()
       const entry =
         action.action === "new"
@@ -1838,12 +1863,7 @@ export class BotBrowserService {
         )
         if (!next) return null
         check()
-        next.keepOpen = true
-        await this.showPage(next, claim!)
-        check()
-        claim!.pageId = next.id
-        this.rememberViewed(next)
-        return next.id
+        return this.presentHumanPage(next, claim!)
       }
       if (entry.dialog)
         throw new BotError("CONFLICT", "页面有待处理弹窗，请先处理弹窗")
@@ -1852,13 +1872,8 @@ export class BotBrowserService {
         await entry.page.goForward({ waitUntil: "domcontentloaded" })
       else if (action.action === "reload")
         await entry.page.reload({ waitUntil: "domcontentloaded" })
-      check()
-      await this.showPage(entry, claim!)
-      check()
-      claim!.pageId = entry.id
-      this.rememberViewed(entry)
-      return entry.id
-    }))
+      return this.presentHumanPage(entry, claim!)
+    })
   }
   private isRetired(scope: string): boolean {
     const [group, ...members] = scope.split("--")

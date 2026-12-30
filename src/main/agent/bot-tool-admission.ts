@@ -18,7 +18,7 @@ type Policy = {
 
 const host: Policy = { coordination: true, resource: "host" }
 const result: Policy = { coordination: false, resource: "host" }
-const workspace: Policy = { coordination: false, resource: "workspace" }
+const delivery: Policy = { coordination: false, resource: "workspace", sequence: () => "delivery" }
 const key = (id: unknown) => typeof id === "string" ? id.trim() : ""
 const work: Policy = { ...host, sequence: a => "work:" + key(a.workId) }
 const thread: Policy = {
@@ -93,10 +93,11 @@ const policies = {
   bot_work_result_select_files: review,
   bot_work_result_keep_service: review,
   bot_work_result_continue: review,
-  // These can read original working files, not just retained artifacts.
-  bot_deliver_files: workspace,
-  bot_return_files: workspace,
-  bot_project_knowledge: workspace,
+  // One turn owns one set of delivery receipts. File reads have their own resource guards.
+  bot_deliver_files: delivery,
+  bot_return_files: delivery,
+  // The authorized library owns its reads, independent of the conversation workspace.
+  bot_project_knowledge: result,
   bot_browser: { coordination: false, resource: "browser" },
   bot_request_browser_help: { coordination: true, resource: "browser" }
 } satisfies Record<string, Policy>
@@ -132,6 +133,7 @@ export function botToolSequence(
   const spec = botToolPolicy(name)!
   const input = args && typeof args === "object" && !Array.isArray(args) ? args as Args : {}
   if (spec.resource === "host" && hostEnabled) return spec.sequence?.(input) ?? ""
+  if (spec.resource === "workspace" && hostEnabled) return spec.sequence?.(input) ?? null
   if (spec.resource === "browser") {
     if (name === "bot_request_browser_help") return hostEnabled || browserEnabled ? "" : null
     if (hostEnabled && input.action === "request_help") return ""

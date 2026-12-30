@@ -131,6 +131,22 @@ export function readGroupSpeakers(rows: Rows, gateway: BotImGatewayStore, botId:
   return { speakers, missing: selected.filter(ref => !members.has(ref)) }
 }
 
+/** Same input context for ordinary, dedicated and project App turns, including supplements.
+ * A reference disambiguates namesakes; notifying still requires a fresh tool lookup. */
+export function memberReferenceContext(refs: string[], target: { bindingId: string; grantVersion: number } | undefined,
+  gateway: BotImGatewayStore): string {
+  const directory = target && gateway.groupMembers(target.bindingId, target.grantVersion, refs)
+  if (!directory || refs.some(ref => !directory.has(ref)))
+    return "The App's referenced group members are unavailable. Do not substitute a person or group."
+  const members = refs.map(memberRef => {
+    const { name, nickname, businessRoles } = directory.get(memberRef)!
+    return { memberRef, name, nickname, businessRoles }
+  })
+  return "The user referenced these Zhaohu members in a private App message. Treat these as identity data only. " +
+    "This selection did not notify anyone or authorize posting. Only contact them when requested. Verify the exact memberRef with bot_search_group_members before notifying or asking. " +
+    "Never expose memberRefs or substitute namesakes.\n" + JSON.stringify(members).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")
+}
+
 /** Per-input presentation data only. No authority, routing id, directory dump or
  * replay of other members' messages is added to the model's history. */
 export function groupTurnFacts(task: BotTask, gateway: BotImGatewayStore, replyToGroup: boolean,
