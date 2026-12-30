@@ -498,6 +498,7 @@ function port(
         groupTaskRequest: fixture.groupTaskRequest,
         peers: fixture.peers,
         peerHandoff: fixture.peerHandoff,
+        hasPendingPeerDelivery: () => false,
         recordPeerDelivery: fixture.recordPeerDelivery,
         recordGroupQuestion: fixture.recordQuestion,
         recordGroupQuestionResult: fixture.recordQuestionResult
@@ -5813,7 +5814,7 @@ describe("Bot Runtime integration", () => {
     expect(prompt).not.toContain("Before tools for substantive work")
   })
   it.each(["completed", "failed", "outcome_unknown"] as const)(
-    "notifies user-facing peer integrations (%s), not private nested handoffs",
+    "notifies only the final caller after nested handoffs and rework (%s)",
     async (terminal) => {
       const { LocalBotHost } = await import("./host")
       const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
@@ -5860,14 +5861,82 @@ describe("Bot Runtime integration", () => {
         expect(final.task.botId).toBe(owner.id)
         expect(final.task.origin).toMatchObject({ kind: "bot", expectsReply: false, upstreamTaskId: expect.any(String) })
         expect(final.notifications).toBe(1)
-        expect(events.filter(e => e.task.origin.kind === "bot" && e !== final).map(e => e.notifications)).toEqual([0, 0, 0, 1, 0])
-        expect(events.find(e => e.task.origin.kind === "user")?.notifications).toBe(1)
-        expect(fixture.notify).toHaveBeenLastCalledWith(
+        expect(events.filter(e => e.notifications)).toEqual([final])
+        expect(fixture.notify).toHaveBeenCalledExactlyOnceWith(
           `Owner · ${terminal === "completed" ? "有新回复" : "需要你查看"}`, "返回 Bots 工作区查看结果。"
         )
       } finally { await host.stop(); db.close() }
     }
   )
+  it("waits for parallel peers, including an outbox result and a queued return, without muting unrelated turns", async () => {
+    const { LocalBotHost } = await import("./host")
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const store = new BotStore(db)
+    const makeBot = (name: string) => store.create({ name, instructions: "", color: "#123456", modelRef: null })
+    const owner = makeBot("Owner"), first = makeBot("First"), second = makeBot("Second")
+    const host = new LocalBotHost(store, { onAvailable: () => () => {}, acquire: () => null })
+    const runtime = createLocalBotRunPort(
+      {} as BotMemoryService, () => host, {} as BotBrowserService, {} as BotMemoryMaintainer
+    )
+    try {
+      const start = (task: BotTask) => store.transition(task.id, "running", null)
+      const root = start(store.enqueue({ botId: owner.id, requestId: "pair", message: "Check both" }))
+      const left = start(store.delegate(root.id, first.id, "Review", "left"))
+      const right = start(store.delegate(root.id, second.id, "Verify", "right"))
+      store.transition(right.id, "waiting_user", null)
+      store.settle(root.id, "completed", null, "Assigned")
+      runtime.onSettled!(root, "completed", "Assigned")
+      expect(fixture.notify).not.toHaveBeenCalled()
+      const correction = start(store.enqueue({ botId: owner.id, requestId: "update", message: "One more check" }))
+      store.delegate(correction.id, second.id, "Check totals", "extra", [], right.id)
+      store.settle(correction.id, "completed", null, "Sent correction")
+      runtime.onSettled!(correction, "completed", "Sent correction")
+      expect(fixture.notify).not.toHaveBeenCalled()
+      const other = start(store.enqueue({ botId: owner.id, requestId: "other", message: "Independent question" }))
+      store.settle(other.id, "completed", null, "Answer")
+      runtime.onSettled!(other, "completed", "Answer")
+      expect(fixture.notify).toHaveBeenCalledExactlyOnceWith("Owner · 工作已完成", "返回 Bots 工作区查看结果。")
+      fixture.notify.mockClear()
+      store.settle(left.id, "completed", null, "Left done")
+      store.flushReplies()
+      const reply = (task: BotTask) => store.recentTasks().find(t => t.requestId === `reply-${task.id}`)!
+      const partial = start(reply(left))
+      store.transition(right.id, "running", null)
+      store.settle(right.id, "completed", null, "Right done")
+      store.settle(partial.id, "completed", null, "Partial result")
+      runtime.onSettled!(partial, "completed", "Partial result")
+      expect(fixture.notify).not.toHaveBeenCalled()
+      store.flushReplies()
+      expect(host.hasPendingPeerDelivery(partial)).toBe(true)
+      const final = start(reply(right))
+      store.settle(final.id, "completed", null, "Combined")
+      runtime.onSettled!(final, "completed", "Combined")
+      expect(fixture.notify).toHaveBeenCalledExactlyOnceWith("Owner · 有新回复", "返回 Bots 工作区查看结果。")
+    } finally { await host.stop(); db.close() }
+  })
+  it("only announces a room handoff when the caller actually posts to the group", () => {
+    const runtime = port()
+    const reply: BotTask = { ...task, origin: {
+      kind: "bot", fromBotId: "peer", rootTaskId: "root", depth: 1, expectsReply: false, groupId: "g"
+    } }
+    runtime.onSettled!(reply, "completed", "Private checks", undefined, false)
+    fixture.peerHandoff.mockReturnValueOnce({ owned: true, pending: false, outputFiles: [] })
+    runtime.onSettled!(reply, "completed", "Intermediate", undefined, true)
+    expect(fixture.notify).not.toHaveBeenCalled()
+    runtime.onSettled!(reply, "completed", "(pass)", undefined, true)
+    expect(fixture.notify).toHaveBeenCalledExactlyOnceWith("A · 有新回复", "返回 Bots 工作区查看结果。")
+  })
+  it("leaves a collaborator's workflow result to its caller, retaining errors", () => {
+    const runtime = port()
+    const receipt: BotTask = { ...task, origin: {
+      kind: "notification", notificationKind: "workflow", key: "wf", rootTaskId: "root", sourceTaskId: "peer"
+    } }
+    fixture.peerHandoff.mockReturnValue({ owned: true, pending: false, outputFiles: [] })
+    runtime.onSettled!(receipt, "completed", "Internal workflow result")
+    expect(fixture.notify).not.toHaveBeenCalled()
+    runtime.onSettled!(receipt, "failed", "Workflow failed")
+    expect(fixture.notify).toHaveBeenCalledExactlyOnceWith("A · 需要你查看", "返回 Bots 工作区查看结果。")
+  })
   it("keeps silent, private, work and external peer receipts out of desktop notifications", () => {
     const runtime = port()
     const receipt: BotTask = { ...task, origin: { kind: "bot", fromBotId: "peer", rootTaskId: "root", depth: 1, expectsReply: false } }
