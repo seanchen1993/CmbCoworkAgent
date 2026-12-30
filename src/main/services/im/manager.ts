@@ -201,8 +201,16 @@ export class BuiltinRobotManager {
 
   reconnect(): Promise<BuiltinRobotStatus> {
     return this.enqueue(async () => {
-      await this.stopNow()
-      await this.startNow()
+      // Use the same disconnect/resume path as a dropped socket. Replacing the
+      // channel permanently closes the pending questions it owns.
+      if (this.client && this.botChannel?.realm === botImScopeId(botGatewayIdentity()) &&
+          getBuiltinRobotSettings().enabled && this.activeIdentityToken &&
+          this.activeIdentityToken === currentIdentity().token && !this.client.isReconnectBlocked()) {
+        this.client.reconnect()
+      } else {
+        await this.stopNow()
+        await this.startNow()
+      }
       return this.getStatus()
     })
   }

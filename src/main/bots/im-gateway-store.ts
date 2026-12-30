@@ -64,7 +64,8 @@ export class BotImGatewayStore {
       state TEXT NOT NULL,lease_id TEXT NOT NULL,expires_at INTEGER NOT NULL,task_id TEXT);
       CREATE INDEX IF NOT EXISTS bot_im_ingress_state ON bot_im_ingress(state,id);
       CREATE INDEX IF NOT EXISTS bot_im_ingress_binding ON bot_im_ingress(binding_id,id);
-      CREATE TABLE IF NOT EXISTS bot_im_local_execution(task_id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS bot_im_local_execution(
+        task_id TEXT PRIMARY KEY,session_only INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS bot_im_personal_owners (
         bot_id TEXT PRIMARY KEY,realm TEXT NOT NULL,principal TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS bot_im_dm_intents (
@@ -80,6 +81,18 @@ export class BotImGatewayStore {
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN needs_ack INTEGER NOT NULL DEFAULT 0")
     if (!this.rows("PRAGMA table_info(bot_im_ingress)").some((row) => row.name === "message_roles"))
       db.run("ALTER TABLE bot_im_ingress ADD COLUMN message_roles TEXT")
+    // Only desktop-issued grants survive a restart. Older databases mixed
+    // those with resumed inbound events, so drop the latter on upgrade.
+    if (!this.rows("PRAGMA table_info(bot_im_local_execution)").some(row => row.name === "session_only")) {
+      db.run(`ALTER TABLE bot_im_local_execution ADD COLUMN session_only INTEGER NOT NULL DEFAULT 0;
+        DELETE FROM bot_im_local_execution WHERE task_id IN (
+          SELECT t.id FROM bot_tasks t JOIN bot_im_ingress e ON e.id=json_extract(t.mock_source_json,'$.eventId')
+          WHERE t.work_id IS NOT NULL AND json_extract(t.mock_source_json,'$.transport')='im'
+            AND (json_extract(t.origin_json,'$.kind')='mock' OR
+              (json_extract(t.origin_json,'$.kind')='work' AND json_extract(t.origin_json,'$.sourceTaskId')=e.task_id))
+            AND NOT EXISTS (SELECT 1 FROM bot_im_continuations c WHERE c.task_id=t.id))`)
+    }
+    db.run("DELETE FROM bot_im_local_execution WHERE session_only=1")
     // The host independently interrupts old tasks. A process restart is never a new execution grant.
     db.run(
       "UPDATE bot_im_ingress SET state='unknown',expires_at=0,needs_ack=1 WHERE state IN ('received','active')"
@@ -647,6 +660,14 @@ export class BotImGatewayStore {
   acknowledged(id: string, leaseId?: string): void {
     this.db.run("UPDATE bot_im_ingress SET needs_ack=0 WHERE id=? AND (? IS NULL OR lease_id=?)", [id, leaseId ?? null, leaseId ?? null])
   }
+  releaseQueuedRestarts(): void {
+    // An approved checkpoint can still be waiting for a runtime slot. A new
+    // connection must re-authorize it before the scheduler can claim it.
+    this.db.run(`DELETE FROM bot_im_local_execution AS grant_row WHERE session_only=1 AND EXISTS (
+      SELECT 1 FROM bot_tasks t WHERE t.id=grant_row.task_id AND t.state='queued'
+        AND t.work_restart_checkpoint=t.continuation_checkpoint_id)`)
+  }
+
   pendingWorkRestarts(realm: string, principal: string) {
     return this.rows(`SELECT t.id,r.id AS local_binding,json_extract(r.binding_json,'$.id') AS binding,
       b.grant_version,json_extract(e.payload_json,'$.event.eventId') AS event
@@ -663,7 +684,7 @@ export class BotImGatewayStore {
   }
 
   authorizeWorkRestart(id: string, binding: string, version: number) {
-    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution SELECT t.id FROM bot_tasks t JOIN bot_im_bindings b
+    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution(task_id,session_only) SELECT t.id,1 FROM bot_tasks t JOIN bot_im_bindings b
       ON b.id=json_extract(t.mock_source_json,'$.bindingId') AND b.bot_id=t.bot_id
       WHERE t.id=? AND b.id=? AND b.online=1 AND b.revoked=0 AND b.grant_version=?
         AND t.state='queued' AND t.work_id IS NOT NULL AND t.work_restart_checkpoint=t.continuation_checkpoint_id
@@ -686,7 +707,7 @@ export class BotImGatewayStore {
 
   /** A resumed IM wait owns only this exact physical task. Never reactivate its old ingress lease. */
   authorizeWaitingWork(id: string, event: StoredBotImEvent): boolean {
-    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution SELECT t.id FROM bot_tasks t
+    this.db.run(`INSERT OR IGNORE INTO bot_im_local_execution(task_id,session_only) SELECT t.id,1 FROM bot_tasks t
       JOIN bot_im_bindings b ON b.id=json_extract(t.mock_source_json,'$.bindingId') AND b.bot_id=t.bot_id
       LEFT JOIN bot_work_items w ON w.id=t.work_id AND w.bot_id=t.bot_id AND w.thread_id=t.thread_id
       WHERE t.id=? AND b.id=? AND b.online=1 AND b.revoked=0 AND b.grant_version=?
@@ -704,7 +725,7 @@ export class BotImGatewayStore {
   }
 
   releaseWaitingWork(id: string): void {
-    this.db.run("DELETE FROM bot_im_local_execution WHERE task_id=?", [id])
+    this.db.run("DELETE FROM bot_im_local_execution WHERE task_id=? AND session_only=1", [id])
   }
   settledTaskOutcome(eventId: string): "completed" | "failed" | "unknown" {
     const row = this.rows(

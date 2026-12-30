@@ -1,6 +1,7 @@
 import { MODEL_STREAM_IDLE_TIMEOUT_MS } from "../../shared/model-retry-settings"
 import { MODEL_STREAM_IDLE_TIMEOUT } from "../models/model-fetch-error"
 import { extractReasoningFromRecord } from "./interleaved-thinking-completions"
+import { modelStreamActivity } from "./model-stream-activity"
 import { repetitionStream } from "./model-repetition-stream"
 
 const MAX_EVENT_CHARS = 64 * 1024
@@ -9,23 +10,41 @@ function hasText(value: unknown): boolean {
   return typeof value === "string" && value.trim().length > 0
 }
 
-function hasFunctionOutput(call?: { name?: string; arguments?: string }): boolean {
-  return hasText(call?.name) || hasText(call?.arguments)
+function hasFunctionOutput(call?: { name?: string; arguments?: string; args?: string }): boolean {
+  return hasText(call?.name) || hasText(call?.arguments) || hasText(call?.args)
 }
 
 // Only complete events carrying model output extend the deadline. Providers
 // may send comments, role-only deltas and usage counters indefinitely.
-function hasModelOutput(delta?: Record<string, unknown>): boolean {
-  if (!delta) return false
-  const { content, tool_calls, function_call } = delta
+export function hasModelOutput(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false
+  const delta = value as Record<string, unknown>
+  const { content, tool_calls, tool_call_chunks, function_call } = delta
   return (
     hasText(content) ||
-    (Array.isArray(content) && content.some((part) => hasText(part?.text))) ||
+    (Array.isArray(content) && content.some(part => hasText(part?.text) || hasText(part?.reasoning))) ||
     hasText(extractReasoningFromRecord(delta)) ||
-    (Array.isArray(tool_calls) &&
-      tool_calls.some((call) => hasText(call?.id) || hasFunctionOutput(call?.function))) ||
+    (Array.isArray(tool_calls) && tool_calls.some(call => hasFunctionOutput(call?.function ?? call))) ||
+    (Array.isArray(tool_call_chunks) && tool_call_chunks.some(hasFunctionOutput)) ||
     (!!function_call && typeof function_call === "object" && hasFunctionOutput(function_call))
   )
+}
+
+function hasEventOutput(event: Record<string, unknown>): boolean {
+  if (Array.isArray(event.choices)) return hasModelOutput(event.choices[0]?.delta)
+  switch (event.type) {
+    case "response.output_text.delta":
+    case "response.reasoning_text.delta":
+    case "response.reasoning_summary_text.delta":
+    case "response.refusal.delta":
+    case "response.function_call_arguments.delta":
+    case "response.custom_tool_call_input.delta":
+      return hasText(event.delta)
+    case "response.output_item.added":
+      return !!event.item && typeof event.item === "object" && hasFunctionOutput(event.item)
+    default:
+      return false
+  }
 }
 
 export interface ModelResponseDiagnostic {
@@ -105,7 +124,18 @@ export function withModelResponseDiagnostics(
     let previousWasCR = false
     let idleTimer: NodeJS.Timeout | undefined
     let receivedOutput = false
+    const activity = modelStreamActivity.getStore()
+    const observeOutput = (value: unknown): void => {
+      if (!idleTimer || diagnostic.doneEvents || !value || typeof value !== "object") return
+      const event = value as Record<string, unknown>
+      if (event.type === "response.completed") diagnostic.doneEvents++
+      else if (hasEventOutput(event)) {
+        receivedOutput = true
+        idleTimer.refresh()
+      }
+    }
     const clearIdleTimer = (): void => {
+      if (activity?.observe === observeOutput) activity.observe = undefined
       clearTimeout(idleTimer)
       idleTimer = undefined
     }
@@ -128,10 +158,9 @@ export function withModelResponseDiagnostics(
             const parsed = JSON.parse(event)
             observer?.networkEvent(parsed)
             const choice = parsed?.choices?.[0]
-            if (idleTimer && !diagnostic.doneEvents && hasModelOutput(choice?.delta)) {
-              receivedOutput = true
-              idleTimer.refresh()
-            }
+            // Standalone fetch users have no SDK iterator. Production requests
+            // use decoded events regardless of the diagnostic size limit.
+            if (!activity) observeOutput(parsed)
             if (choice?.delta) diagnostic.deltaEvents += 1
             if (choice?.message) diagnostic.messageEvents += 1
             if (parsed?.error) diagnostic.errorEvents += 1
@@ -215,6 +244,7 @@ export function withModelResponseDiagnostics(
           }
           safeReport()
         }, MODEL_STREAM_IDLE_TIMEOUT_MS)
+        if (activity) activity.observe = observeOutput
         idleTimer.unref()
       },
       transform(chunk, controller) {

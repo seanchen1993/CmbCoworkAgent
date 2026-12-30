@@ -8,7 +8,7 @@ import type { BotClient } from "../../../../shared/bots/contracts"
 import type { BotImConversation, BotGroupComposerIntent, BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../../../../shared/file-attachment"
 import { BotGroupAudienceMenu } from "./BotGroupAudienceMenu"
-import { EMPTY_GROUP_DRAFT, groupDraftDestination, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
+import { EMPTY_GROUP_DRAFT, groupDraftDestination, hasProjectGroupPost, imDraftKey, sendImGroupDraft, useBotGroupDrafts } from "@/lib/bot-group-drafts"
 import { configurablePublicationMode } from "@/lib/bot-group-publication"
 import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { botErrorMessage } from "@/lib/bot-error-message"
@@ -31,7 +31,8 @@ export function ImGroupComposer({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const [localOnce, setLocalOnce] = useState(false)
-  const projectOnce = !!onClearRecipients && !!draft.projectPostVersion && draft.projectPostVersion === conversation.bindingVersion
+  const projectOnce = !!onClearRecipients && !draft.imMembers && hasProjectGroupPost(draft)
+  const stalePost = projectOnce && (!draft.projectPostVersion || draft.projectPostVersion !== conversation.bindingVersion)
   const directOnce = localOnce || projectOnce
   const form = useRef<HTMLFormElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
@@ -67,13 +68,13 @@ export function ImGroupComposer({
   const selection = draft.imMembers
   const search = client.im?.searchGroupMembers
   const staleMembers = selection && (selection.bindingId !== conversation.id || selection.bindingVersion !== conversation.bindingVersion)
-  const memberError = !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择提醒对象。"
+  const memberError = stalePost ? "请取消本条发群，再确认要发送的群。" : !selection ? "" : staleMembers ? "群连接已变化，请移除后重新选择提醒对象。"
     : destination === "app" ? "原消息仅本人可见，请重新选择提醒对象。"
     : !search ? "当前版本不支持 @ 招乎群成员，请升级或移除提醒对象。"
     : !draft.text.trim() && draft.attachments.length ? "请填写要发给群成员的消息。" : ""
   const hasContent = !!draft.text.trim() || draft.attachments.length > 0
   const canSend = !busy && !offline && !staleQuote && !memberError && hasContent
-  const canPick = conversation.connected && !staleMembers && !busy && !!search
+  const canPick = conversation.connected && !stalePost && !staleMembers && !busy && !!search
 
   function selectMembers(members: BotImGroupMember[]) {
     if (!members.length && onClearRecipients) return onClearRecipients()
@@ -199,7 +200,7 @@ export function ImGroupComposer({
           }
         }} />
       <BotGroupAudienceMenu conversation={conversation} mode={mode} channelHint={channelHint}
-        intent={intent} disabled={busy || !!retryIntent} oneOff={oneOff} onChange={changeMode}
+        intent={intent} disabled={busy || (!!retryIntent && !stalePost)} oneOff={oneOff} onChange={changeMode}
         onToggleOnce={intent === "app" && !selection ? () => {
           if (projectOnce) return onClearRecipients?.()
           setLocalOnce(!directOnce)

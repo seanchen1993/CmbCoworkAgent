@@ -2528,6 +2528,13 @@ export class LocalBotHost {
     return true
   }
 
+  isImQuestionSuspended(taskId: string, requestId: string): boolean {
+    const run = this.active.get(taskId)
+    if (!run?.imWait || run.controller.signal.aborted || !run.task.workId) return false
+    const question = this.store.getPendingWorkUserInput(run.task.workId)
+    return question?.taskId === taskId && question.requestId === requestId
+  }
+
   async waitForImWorkPermission(taskId: string, signal: AbortSignal): Promise<void> {
     let wait
     while ((wait = this.active.get(taskId)?.imWait)) await waitForAbort(wait.promise, signal)

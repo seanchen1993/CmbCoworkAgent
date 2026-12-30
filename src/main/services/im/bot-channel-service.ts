@@ -113,7 +113,7 @@ export class BotImChannelService {
   private readonly receiving = new Map<string, Promise<void>>()
   constructor(
     private readonly client: BotImGatewayClient,
-    private readonly realm: string,
+    readonly realm: string,
     private readonly resolveHost: () => LocalBotHost,
     private readonly reportError: (error: unknown) => void = console.error,
     private readonly usesTextReplies = (key: string) =>
@@ -1894,6 +1894,7 @@ export class BotImChannelService {
     const host = this.resolvedHost
     if (!host) return
     host.setImOffline()
+    host.imGateway.releaseQueuedRestarts()
     for (const id of admitting) {
       const event = host.imGateway.event(id)
       if (event?.state === "received") this.cancel(event)

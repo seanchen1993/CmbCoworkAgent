@@ -933,6 +933,71 @@ it.each([
 )
 
 describe("retryStreamAfterDisconnect", () => {
+  it.each(["test", "gpt-5-codex"])("uses decoded output beyond the diagnostic limit for %s", async modelName => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    let source!: ReadableStreamDefaultController<Uint8Array>
+    const cancel = vi.fn()
+    const body = new ReadableStream<Uint8Array>({ start(controller) { source = controller }, cancel })
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(body, {
+      headers: { "content-type": "text/event-stream" }
+    })).mockRejectedValue(new Error("unexpected model request"))
+    try {
+      const model = getModelInstance({ id: "test", model: modelName, baseUrl: "https://example.test/v1", apiKey: "test" })
+      const output = "x".repeat(100_000)
+      const chunks: string[] = []
+      const result = model.stream([new HumanMessage("test")]).then(async stream => {
+        for await (const chunk of stream) chunks.push(chunk.text)
+      }).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+      await vi.advanceTimersByTimeAsync(59_000)
+      const delta = modelName === "test"
+        ? { id: "chat", choices: [{ index: 0, delta: { role: "assistant", content: output } }] }
+        : { type: "response.output_text.delta", item_id: "a", content_index: 0, output_index: 0, sequence_number: 1, delta: output }
+      const data = "data: " + JSON.stringify(delta) + "\n\n"
+      source.enqueue(new TextEncoder().encode(data.slice(0, 70_000)))
+      source.enqueue(new TextEncoder().encode(data.slice(70_000)))
+      await vi.advanceTimersByTimeAsync(1_001)
+      expect(chunks.join("").length).toBe(output.length)
+      expect(cancel).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(59_000)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(extractErrorDetail(await result)).toMatchObject({ statusLabel: "模型响应超时" })
+    } finally {
+      fetch.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    new AIMessageChunk("answer"),
+    new AIMessageChunk({ content: "", additional_kwargs: { reasoning_content: "thinking" } }),
+    new AIMessageChunk({ content: "", tool_call_chunks: [{ name: "lookup", args: "{", index: 0 }] })
+  ])("leaves retry visible until a meaningful model message (%#)", async output => {
+    vi.useFakeTimers()
+    const sent: unknown[] = []
+    const retry = retryStreamAfterDisconnect(
+      Object.assign(new Error("模型响应超时"), { code: "MODEL_STREAM_IDLE_TIMEOUT" }),
+      0, fakeWindow(sent), "agent:test", new AbortController().signal, "Mid-stream", "test",
+      async () => (async function* () {
+        yield ["values", { messages: [new AIMessage("replayed")] }]
+        yield ["messages", [new ToolMessage({ content: "tool result", tool_call_id: "prior" }), {}]]
+        yield ["messages", [new AIMessageChunk(""), {}]]
+        yield ["messages", [new AIMessageChunk({ content: "", usage_metadata: {
+          input_tokens: 1, output_tokens: 0, total_tokens: 1
+        } }), {}]]
+        yield ["messages", [output, {}]]
+      })()
+    )
+    await vi.runAllTimersAsync()
+    const { stream } = await retry
+    let count = 0
+    for await (const _frame of stream!) {
+      count++
+      expect(sent.at(-1)).toMatchObject({ data: { type: count === 5 ? "model_retry_clear" : "model_retry" } })
+    }
+    expect(count).toBe(5)
+  })
+
   it.each(["heartbeat", "partial tool"])("resumes a stalled model after a browser result without replaying the tool (%s)", async (idle) => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     const event = (id: string, delta: object, finish: string | null = null) =>

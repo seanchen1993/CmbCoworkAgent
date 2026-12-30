@@ -56,6 +56,27 @@ describe("durable group drafts", () => {
     expect(useBotGroupDrafts.getState().drafts[group].text).toBe("明确发群")
   })
 
+  it("keeps a failed project post editable in its original binding without reusing the request after edits", async () => {
+    const send = vi.fn().mockRejectedValueOnce(new Error("回执丢失")).mockResolvedValue(undefined)
+    const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient
+    const key = imDraftKey("local", "project", "app")
+    const { edit, restore } = useBotGroupDrafts.getState()
+    const current = () => useBotGroupDrafts.getState().drafts[key]
+    edit(key, { text: "请核对", projectPostVersion: 3 })
+    await sendImGroupDraft(client, "bot", "project", "app", true, 3)
+    useBotGroupDrafts.setState({ drafts: {} })
+    restore(key)
+    edit(key, { text: "请核对明细" })
+    expect(current().projectPostVersion).toBe(3)
+    await sendImGroupDraft(client, "bot", "project", "app", true, 4)
+    expect(send).toHaveBeenCalledTimes(1)
+    await sendImGroupDraft(client, "bot", "project", "app", true, 3)
+    expect(send.mock.calls[1][2]).not.toBe(send.mock.calls[0][2])
+    expect(send.mock.calls[1][3]).toBe("请核对明细")
+    expect(current().projectPostVersion).toBeUndefined()
+    expect(current().text).toBe("")
+  })
+
   it("retries a one-off public post to the original audience, then resumes App discussion", async () => {
     const send = vi.fn().mockRejectedValueOnce(new Error("回执丢失")).mockResolvedValue(undefined)
     const client = { hostId: "local", im: { sendConversation: send } } as unknown as BotClient

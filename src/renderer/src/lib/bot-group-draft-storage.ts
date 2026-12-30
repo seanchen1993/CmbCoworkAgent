@@ -32,6 +32,7 @@ const savedDraft = botDraftContentSchema.extend({
   workReference: botWorkReferenceSchema.optional(),
   imReply,
   imMembers: imMembers.optional(),
+  projectPostVersion: z.number().int().positive().optional(),
   targets: z.array(identifier).max(8).nullable(),
   replyTo: z
     .object({
@@ -111,9 +112,12 @@ export function switchGroupReference(key: string, current: SavedGroupDraft, targ
  * Attachments already point at retained originals in the group workspace.
  */
 export function saveGroupDraft(key: string, draft: SavedGroupDraft): string | null {
-  return saveBotDraftRecord(
+  return saveBotDraftRecord<z.input<typeof savedDraft>>(
     prefix + key,
-    { ...draft, version: draftVersion(draft) },
+    // An unsent one-off choice stays in memory. A pending group send must
+    // restore its binding even after edits invalidate the retry identity.
+    { ...draft, version: draftVersion(draft),
+      projectPostVersion: draft.request?.imIntent === "group" ? draft.projectPostVersion : undefined },
     savedDraft,
     !draft.text &&
       !draft.attachments.length &&

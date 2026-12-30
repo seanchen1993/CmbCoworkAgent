@@ -13,11 +13,12 @@ type FixtureWindow = Window & {
     searches: { offset: number; role?: string }[]
     sent: unknown[][]
     stops: unknown[][]
+    failSend?: boolean
     unavailable: boolean
     legacy: boolean
     finishStop(): void
     render(id: string, intent: string, version?: number): void
-    project(mode?: string): void
+    project(mode?: string, version?: number, connected?: boolean): void
     modes: string[]
     settings(): void
     projectMembers(): void
@@ -74,7 +75,10 @@ async function main() {
           state.stops.push(args)
           await new Promise(resolve => { state.finishStop = resolve })
         },
-        sendConversation: async (...args) => state.sent.push(args),
+        sendConversation: async (...args) => {
+          if (state.failSend) throw new Error("测试发送失败")
+          state.sent.push(args)
+        },
         attachFiles: async () => [{ filename:"评审材料.txt", filePath:"评审材料.txt", content:"示例",
           botInputId:"input-2e31f056-d6e5-4f12-b637-7182b9a82ea8", mimeType:"text/plain", size:6, truncated:false }],
         setPublicationMode: async (botId, id, mode) => {
@@ -98,9 +102,9 @@ async function main() {
       )
       const projectDraft = {draftInput:"请确认时间",draftAttachments:[],draftMentionedWorkspaceFiles:[]}
       const context = { getThreadState:()=>projectDraft, getThreadActions:()=>({setDraftInput:text=>projectDraft.draftInput=text}) }
-      function Project({mode}) {
-        const group = {id:"project",botId:"bot",title:"支付协作群",state:"active",connected:true,spaceProjectId:"alpha",
-          publicationMode:mode,threadId:"main-project",bindingVersion:1}
+      function Project({mode,version,connected}) {
+        const group = {id:"project",botId:"bot",title:"支付协作群",state:"active",connected,spaceProjectId:"alpha",
+          publicationMode:mode,threadId:"main-project",bindingVersion:version}
         const full = mode==="sync_conversation"
         const hint = {label:full?"同步至支付协作群":"仅本人",compact:full?"同步至招乎群":undefined}
         const mention = useProjectGroupMention(client,full?undefined:group,group.threadId,context,hint)
@@ -114,7 +118,8 @@ async function main() {
         return <ImGroupComposer client={client} intent={full?"group":"app"} conversation={group}
           onClearRecipients={full?undefined:mention.cancel} channelHint={hint} />
       }
-      state.project = (mode="sync_conversation") => root.render(<Project mode={mode} />)
+      state.project = (mode="sync_conversation",version=1,connected=true) =>
+        root.render(<Project mode={mode} version={version} connected={connected} />)
       state.settings = () => {
         state.unavailable = false
         state.searches = []
@@ -446,6 +451,40 @@ async function main() {
       if (shots) await page.screenshot({path: join(shots, "project-members-" + width + ".png"), animations:"disabled"})
       await page.getByRole("button", {name:"返回消息渠道"}).click()
       await page.getByRole("button", {name:"管理支付协作群"}).waitFor()
+      // A one-off post owns the editor across reload and edits, independent of its retry ID.
+      await page.evaluate(() => {
+        const state = (window as FixtureWindow).fixture
+        state.failSend = true
+        state.project("key_updates")
+      })
+      await projectRange.click()
+      await menu.getByText("仅这条发到群").click()
+      await text.fill("需要群确认")
+      await send.click()
+      await form.getByText("测试发送失败").waitFor()
+      await page.reload()
+      await page.addStyleTag({ content: styles + bundle.outputFiles.find(f => f.path.endsWith(".css"))!.text })
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      await page.evaluate(() => (window as FixtureWindow).fixture.project("key_updates"))
+      await form.waitFor()
+      await text.press("End")
+      await text.pressSequentially("AB")
+      assert.equal(await text.inputValue(), "需要群确认AB")
+      await form.getByTitle("本条发到「支付协作群」").waitFor()
+      await send.click()
+      await projectRange.waitFor()
+      const edited = await page.evaluate(() => (window as FixtureWindow).fixture.sent.at(-1)!)
+      assert.deepEqual(edited.slice(3), ["需要群确认AB"])
+      await projectRange.click()
+      await menu.getByText("仅这条发到群").click()
+      await text.fill("待重新确认")
+      await page.evaluate(() => (window as FixtureWindow).fixture.project("key_updates", 2, false))
+      await form.getByText(/请取消本条发群/).waitFor()
+      assert.equal(await send.isDisabled(), true)
+      await form.getByRole("button", { name: "发群方式" }).click()
+      await menu.getByText("取消本条发群").click()
+      await projectRange.waitFor()
+      assert.equal(await page.evaluate(() => (window as FixtureWindow).fixture.sent.length), 1)
       assert.deepEqual(errors, [])
       await page.close()
     }
