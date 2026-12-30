@@ -330,7 +330,7 @@ describe("product draft chat", () => {
     await evaluate<() => Promise<void>>(refresh, { ...bindings, manifestLoading: true })()
     await evaluate<() => Promise<void>>(refresh, { ...bindings, statusRefreshingRef: { current: true } })()
     expect(reload).toHaveBeenCalledOnce()
-    const header = readFileSync(file, "utf8").split('{requirement.creationEntry === "draft" && <div className="ml-auto')[1].split("{threadId ?")[0]
+    const header = readFileSync(file, "utf8").split('{!showPrdPanel && <div className="ml-auto')[1].split("{threadId ?")[0]
     expect(header).toContain('variant={id === "artifacts" ? "outline" : "link"}')
     expect(header).toContain('aria-expanded={expanded}')
     expect(header).toContain("actions={compactHeader ? draftActions : undefined}")
@@ -614,7 +614,58 @@ describe("product draft chat", () => {
     expect(disconnect).toHaveBeenCalledOnce()
     expect(code).toContain("!compactHeader && draftActions.map")
     expect(code).toContain("actions={compactHeader ? draftActions : undefined}")
-    expect(readFileSync(root + "requirement/DraftRequirementMoreActions.tsx", "utf8")).toContain("actions.map")
+    const moreActions = readFileSync(root + "requirement/DraftRequirementMoreActions.tsx", "utf8")
+    expect(moreActions).toContain("actions.map")
+    expect(moreActions).toContain("onSelect={onSelect}")
+  })
+
+  it("checks the current demand group only for draft generation and local PRD publication", () => {
+    const file = root + "requirement/RequirementConversationView.tsx"
+    const reviewFile = root + "requirement/RequirementGroupReview.tsx"
+    const getRequirementZhaohuGroup = vi.fn((_requirementId: string) => null as unknown)
+    const setOpen = vi.fn()
+    const canProceed = evaluate<() => boolean>(expression(reviewFile, "canProceed"), {
+      group: null, requirementId: "req-1", getRequirementZhaohuGroup, setOpen
+    })
+    const generatePrd = vi.fn()
+    const handlePublishToRequirementSpace = vi.fn()
+    const generate = evaluate<() => void>(expression(file, "handleGeneratePrdClick"), { groupReviewRef: { current: { canProceed } }, generatePrd })
+    const publish = (localPrd: boolean) => evaluate<() => void>(expression(file, "handleLocalPrdPublishClick"), {
+      localPrd, groupReviewRef: { current: { canProceed } }, handlePublishToRequirementSpace
+    })()
+    generate()
+    publish(true)
+    expect(getRequirementZhaohuGroup.mock.calls).toEqual([["req-1"], ["req-1"]])
+    expect(setOpen.mock.calls).toEqual([[true], [true]])
+    expect(generatePrd).not.toHaveBeenCalled()
+    expect(handlePublishToRequirementSpace).not.toHaveBeenCalled()
+    setOpen.mockClear()
+    publish(false)
+    expect(handlePublishToRequirementSpace).toHaveBeenCalledTimes(1)
+    expect(getRequirementZhaohuGroup).toHaveBeenCalledTimes(2)
+    getRequirementZhaohuGroup.mockReturnValue({ botId: "bot-1", bindingId: "group-1" })
+    generate()
+    publish(true)
+    expect(generatePrd).toHaveBeenCalledOnce()
+    expect(handlePublishToRequirementSpace).toHaveBeenCalledTimes(2)
+    expect(setOpen).not.toHaveBeenCalled()
+    const localPrd = expression(file, "localPrd")
+    expect(evaluate(localPrd, { showPrdPanel: true, requirement: { origin: "local" } })).toBe(true)
+    expect(evaluate(localPrd, { showPrdPanel: true, requirement: { origin: "space" } })).toBe(false)
+    expect(evaluate(localPrd, { showPrdPanel: true, requirement: { origin: "local", readOnly: true } })).toBe(false)
+    expect(evaluate(localPrd, { showPrdPanel: false, requirement: { origin: "local" } })).toBe(false)
+    const view = readFileSync(file, "utf8")
+    expect(view).toContain("onSelect: handleGeneratePrdClick")
+    expect(view).toContain("onPublishToRequirementSpace={handleLocalPrdPublishClick}")
+    expect(view).toContain("<RequirementGroupReview ref={groupReviewRef} requirement={requirement} publish")
+    expect(view).toContain("onContinue={handlePublishToRequirementSpace}")
+    expect(view).toContain("onContinue={generatePrd}")
+    expect(view).not.toContain("useRequirementGroupReview(")
+    expect(view).toContain("onSelect: handlePublishToRequirementSpace")
+    const dialog = readFileSync(reviewFile, "utf8")
+    expect(dialog).toContain("好的，确认拉群")
+    expect(dialog).toContain("不，继续生成PRD")
+    expect(dialog).toContain("不，继续发布")
   })
 
   it("omits the PRD details panel for draft requirements only", () => {

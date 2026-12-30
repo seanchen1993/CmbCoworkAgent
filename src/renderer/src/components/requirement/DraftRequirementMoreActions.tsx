@@ -7,6 +7,7 @@ import { listAllRequirementDesignEntries } from "@/lib/requirement-design-entry"
 import { useAppStore } from "@/lib/store"
 import { cn } from "@/lib/utils"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
+import type { RequirementGroupAction } from "./RequirementGroupReview"
 import { RequirementResetDialog } from "./RequirementResetDialog"
 import type { RequirementRecord, RequirementPrdManifest } from "./requirement-data"
 
@@ -57,7 +58,7 @@ function ResetMenuItem({ available, icon: Icon, label, hint, onSelect }: {
   </Popover>
 }
 
-export function DraftRequirementMoreActions({ requirement, manifest, refreshing, canRefresh, onRefresh, onResetDevelopment, onResetDesign, actions = [] }: {
+export function DraftRequirementMoreActions({ requirement, manifest, refreshing, canRefresh, onRefresh, onResetDevelopment, onResetDesign, groupAction, actions = [] }: {
   requirement: RequirementRecord
   manifest: RequirementPrdManifest | null
   refreshing: boolean
@@ -65,12 +66,12 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
   onRefresh: () => void | Promise<void>
   onResetDevelopment: () => void | Promise<void>
   onResetDesign: () => void | Promise<void>
+  groupAction: RequirementGroupAction
   actions?: DraftRequirementAction[]
 }): React.JSX.Element {
   const [available, setAvailable] = useState({ design: false, development: false })
   const request = useRef(0)
   const [resetKind, setResetKind] = useState<"development" | "design" | null>(null)
-  const [groupHintOpen, setGroupHintOpen] = useState(false)
 
   const checkAvailability = (open: boolean): void => {
     const token = ++request.current
@@ -101,14 +102,7 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
         <ResetMenuItem available={available.design} icon={Palette} label="重置设计"
           hint="当前没有可重置的设计会话" onSelect={() => setResetKind("design")} />
         <DropdownMenuSeparator />
-        <Popover open={groupHintOpen} onOpenChange={setGroupHintOpen}>
-          <PopoverAnchor asChild>
-            <div onMouseEnter={() => setGroupHintOpen(true)} onMouseLeave={() => setGroupHintOpen(false)}>
-              <DropdownMenuItem disabled><Users />一键拉群</DropdownMenuItem>
-            </div>
-          </PopoverAnchor>
-          <PopoverContent side="left" className="w-auto text-xs">正在火速开发中，敬请期待～～</PopoverContent>
-        </Popover>
+        <DropdownMenuItem disabled={groupAction.disabled} title={groupAction.title} onSelect={groupAction.onSelect}><Users />{groupAction.label}</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
     <RequirementResetDialog

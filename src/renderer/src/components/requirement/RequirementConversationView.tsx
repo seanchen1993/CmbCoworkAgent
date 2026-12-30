@@ -73,6 +73,7 @@ import {
   REQUIREMENT_WORKBENCH_SKILL_ID
 } from "./requirement-session-capabilities"
 import { DraftRequirementMoreActions, type DraftRequirementAction } from "./DraftRequirementMoreActions"
+import { RequirementGroupReview, type RequirementGroupReviewHandle } from "./RequirementGroupReview"
 import { RequirementDetailsPanel } from "./RequirementDetailsPanel"
 import { getSelectedRequirementSystem } from "./requirement-store"
 import {
@@ -305,6 +306,8 @@ function RequirementConversationSession({
   const [manifestError, setManifestError] = useState<string | null>(null)
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false)
   const showPrdPanel = requirement.creationEntry !== "draft"
+  const localPrd = showPrdPanel && requirement.origin !== "space" && !requirement.readOnly
+  const groupReviewRef = useRef<RequirementGroupReviewHandle>(null)
   const [draftArtifactsOpen, setDraftArtifactsOpen] = useState(false)
   const hasArtifacts = workspaceFiles.some(file => !file.is_dir)
   const showDraftArtifacts = !showPrdPanel && draftArtifactsOpen
@@ -1337,6 +1340,13 @@ function RequirementConversationSession({
     threadId
   ])
 
+  const generatePrd = () => void queuePrdGeneration().catch(error => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))
+  const handleGeneratePrdClick = () => {
+    if (groupReviewRef.current?.canProceed()) generatePrd()
+  }
+  const handleLocalPrdPublishClick = () => {
+    if (!localPrd || groupReviewRef.current?.canProceed()) void handlePublishToRequirementSpace()
+  }
   const draftActions: DraftRequirementAction[] = []
   if (!showPrdPanel) {
     if (hasArtifacts) draftActions.push({
@@ -1348,7 +1358,7 @@ function RequirementConversationSession({
     })
     if (!conversationLoading && productStatus === "草稿") draftActions.push({
       id: "generate", label: "生成规范 PRD", icon: FileText,
-      onSelect: () => void queuePrdGeneration().catch(error => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))
+      onSelect: handleGeneratePrdClick
     })
     if (!conversationLoading && prdGenerationCompleted) {
       draftActions.push(requirementSpacePublished ? {
@@ -1430,17 +1440,21 @@ function RequirementConversationSession({
               {showPrdPanel && rightPanelCollapsed && <Button type="button" size="icon-sm" variant="ghost" title="展开右侧面板" aria-label="展开右侧面板" onClick={() => setRightPanelCollapsed(false)}>
                 <PanelRightOpen className="size-3.5" />
               </Button>}
-              {requirement.creationEntry === "draft" && <div className="ml-auto flex shrink-0 items-center gap-4">
+              {!showPrdPanel && <div className="ml-auto flex shrink-0 items-center gap-4">
                 {!compactHeader && draftActions.map(({ id, label, icon: Icon, onSelect, disabled, expanded }) =>
                   <Button key={id} type="button" size="sm" variant={id === "artifacts" ? "outline" : "link"}
                     className={id === "artifacts" ? "h-7 gap-1 px-2 text-muted-foreground hover:text-foreground" : "h-7 gap-1 px-0"}
                     aria-expanded={expanded} disabled={disabled} onClick={onSelect}><Icon className="size-3.5" />{label}</Button>
                 )}
-                <DraftRequirementMoreActions requirement={requirement} manifest={requirementSpaceManifest}
-                  refreshing={statusRefreshing || manifestLoading} canRefresh={Boolean(threadId)}
-                  actions={compactHeader ? draftActions : undefined}
-                  onRefresh={handleRefreshStatus} onResetDevelopment={resetRequirementDevelopment} onResetDesign={clearPrototypeDesign} />
+                <RequirementGroupReview ref={groupReviewRef} requirement={requirement} publish={false}
+                  disabled={conversationLoading || productStatus !== "草稿"} onContinue={generatePrd}
+                  renderAction={groupAction => <DraftRequirementMoreActions requirement={requirement} manifest={requirementSpaceManifest}
+                    groupAction={groupAction} refreshing={statusRefreshing || manifestLoading} canRefresh={Boolean(threadId)}
+                    actions={compactHeader ? draftActions : undefined}
+                    onRefresh={handleRefreshStatus} onResetDevelopment={resetRequirementDevelopment} onResetDesign={clearPrototypeDesign} />} />
               </div>}
+              {localPrd && <RequirementGroupReview ref={groupReviewRef} requirement={requirement} publish
+                disabled={!prdGenerationCompleted || requirementSpacePublished} onContinue={handlePublishToRequirementSpace} />}
             </div>
             {threadId ? (
               <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1533,7 +1547,7 @@ function RequirementConversationSession({
             onClearPrototypeDesign={clearPrototypeDesign}
             onClearPrototypeFunction={clearPrototypeFunction}
             onUpdatePrototypeFunctionDesign={updatePrototypeFunctionDesign}
-            onPublishToRequirementSpace={handlePublishToRequirementSpace}
+            onPublishToRequirementSpace={handleLocalPrdPublishClick}
             onStartDevelopment={startRequirementDevelopment}
             onContinueDevelopment={continueRequirementDevelopment}
             onResetDevelopment={resetRequirementDevelopment}

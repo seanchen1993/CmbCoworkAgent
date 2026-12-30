@@ -2,6 +2,7 @@ import { useLayoutEffect } from "react"
 import type { RequirementDomainSelection } from "@/api/leanstar-requirements"
 import { create } from "zustand"
 
+import type { RequirementZhaohuGroup } from "./requirement-zhaohu-group"
 import type { RequirementDesignEntry } from "./requirement-design-entry"
 import type { DesignRequirementWorkspace } from "../../../shared/managed-design-session"
 import type {
@@ -51,6 +52,7 @@ export type RequirementRelations = {
       developmentThreads: Record<string, RequirementDevelopmentAssociation>
       remoteFeatureId?: string
       topic?: RequirementTopic | null
+      zhaohuGroup?: RequirementZhaohuGroup
     }
   >
 }
@@ -349,6 +351,8 @@ export function removeRequirementRelations(requirementId: string) {
     const requirements = { ...current.requirements }
     delete requirements[requirementId]
     return { ...current, requirements }
+  }).then(() => {
+    try { getDefaultLocalStorage()?.removeItem(`requirement:zhaohu-group:${requirementId}`) } catch { /* 旧试用记录清理不阻塞需求删除 */ }
   })
 }
 

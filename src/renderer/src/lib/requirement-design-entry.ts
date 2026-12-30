@@ -291,7 +291,7 @@ export function removeRequirementDesignAssociations(
       for (const [sessionId, entry] of Object.entries(existing.designSessions)) {
         if (ids.has(sessionId)) removed.push(entry)
       }
-      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId || existing.topic !== undefined) {
+      if (Object.keys(designSessions).length || Object.keys(existing.developmentThreads).length || existing.remoteFeatureId || existing.topic !== undefined || existing.zhaohuGroup) {
         requirements[requirementId] = { ...existing, designSessions }
       } else delete requirements[requirementId]
     }
