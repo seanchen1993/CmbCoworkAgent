@@ -1,3 +1,4 @@
+import { AsyncSemaphore } from "../agent/async-lock"
 import { SingleFlightBatchCoalescer } from "../agent/run-settlement-fence"
 
 export interface BotMemoryBatch {
@@ -14,22 +15,26 @@ export interface BotMemoryBatch {
 }
 
 const MAX_CONVERSATION = 12_000
+const MAX_CONCURRENT_SUMMARIES = 4
 const compact = (text: string): string =>
   text.length <= MAX_CONVERSATION ? text : `${text.slice(0, 4000)}\n[…]\n${text.slice(-7900)}`
 
-/** One model request globally, one bounded pending batch per Bot and memory scope. No polling or retained turn history. */
+/** One writer per audience. The provider budget applies only to optional background summaries. */
 export class BotMemoryMaintainer {
   private readonly abort = new AbortController()
-  private running: Promise<void> = Promise.resolve()
-  private readonly batches: SingleFlightBatchCoalescer<string, Map<string, BotMemoryBatch>>
+  private readonly running = new Set<Promise<void>>()
+  private readonly models = new AsyncSemaphore(MAX_CONCURRENT_SUMMARIES)
+  private readonly batches: SingleFlightBatchCoalescer<string, BotMemoryBatch>
 
   constructor(
     private readonly summarize: (batch: BotMemoryBatch, signal: AbortSignal) => Promise<void>,
-    private readonly onError: (error: unknown) => void = console.error
+    onError: (error: unknown) => void = console.error
   ) {
     this.batches = new SingleFlightBatchCoalescer({
       schedule: (run) => {
-        this.running = Promise.resolve().then(run)
+        const worker = Promise.resolve().then(run)
+        this.running.add(worker)
+        void worker.finally(() => this.running.delete(worker))
       },
       onError
     })
@@ -38,54 +43,40 @@ export class BotMemoryMaintainer {
   enqueue(batch: BotMemoryBatch): void {
     if (this.abort.signal.aborted || !batch.conversation.trim()) return
     this.batches.enqueue(
-      "memory",
-      new Map([
-        [
-          JSON.stringify([batch.botId, batch.groupId]),
-          { ...batch, conversation: compact(batch.conversation), userText: compact(batch.userText) }
-        ]
-      ]),
-      (pending, incoming) => {
-        for (const [id, next] of incoming) {
-          const prior = pending.get(id)
-          if (!prior && pending.size >= 200) continue
-          pending.set(
-            id,
-            prior?.editVersion === next.editVersion && prior.botVersion === next.botVersion
-              ? {
-                  ...next,
-                  conversation: compact(`${prior.conversation}\n\n${next.conversation}`),
-                  userText: compact(`${prior.userText}\n\n${next.userText}`)
-                }
-              : next
-          )
+      JSON.stringify([batch.botId, batch.groupId]),
+      { ...batch, conversation: compact(batch.conversation), userText: compact(batch.userText) },
+      (prior, next) => {
+        if (prior.editVersion !== next.editVersion || prior.botVersion !== next.botVersion)
+          return prior.editVersion > next.editVersion ||
+            (prior.botVersion ?? 0) > (next.botVersion ?? 0)
+            ? prior
+            : next
+        return {
+          ...next,
+          conversation: compact(`${prior.conversation}\n\n${next.conversation}`),
+          userText: compact(`${prior.userText}\n\n${next.userText}`)
         }
-        return pending
       },
-      async (pending) => {
-        for (const batch of pending.values()) {
-          if (this.abort.signal.aborted) break
-          // Each adapter must honor this signal; close waits until its request releases resources.
-          const controller = new AbortController()
-          const stop = () => controller.abort(this.abort.signal.reason)
-          this.abort.signal.addEventListener("abort", stop, { once: true })
-          const timer = setTimeout(() => controller.abort(new Error("记忆总结超时")), 30_000)
+      (pending) =>
+        this.models.run(async () => {
+          if (this.abort.signal.aborted) return
+          const timeout = new AbortController()
+          const timer = setTimeout(() => timeout.abort(new Error("记忆总结超时")), 30_000)
           timer.unref?.()
+          const signal = AbortSignal.any([this.abort.signal, timeout.signal])
           try {
-            await this.summarize(batch, controller.signal)
+            await this.summarize(pending, signal)
           } catch (error) {
-            if (!controller.signal.aborted) this.onError(error)
+            if (!signal.aborted) throw error
           } finally {
             clearTimeout(timer)
-            this.abort.signal.removeEventListener("abort", stop)
           }
-        }
-      }
+        })
     )
   }
 
   async close(): Promise<void> {
     this.abort.abort(new Error("Bot 记忆总结正在退出"))
-    await this.running
+    await Promise.all(this.running)
   }
 }

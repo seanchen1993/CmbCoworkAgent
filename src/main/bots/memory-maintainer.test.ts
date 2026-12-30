@@ -12,7 +12,7 @@ const batch = (botId: string, conversation: string, editVersion = 1): BotMemoryB
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 describe("Bot background memory batches", () => {
-  it("serializes model calls across Bots, merges pending turns, and discards stale edit epochs", async () => {
+  it("lets unrelated Bots run while serializing each audience and discarding stale edit epochs", async () => {
     const received: BotMemoryBatch[] = []
     let release!: () => void
     const gate = new Promise<void>((resolve) => {
@@ -30,20 +30,25 @@ describe("Bot background memory batches", () => {
     maintainer.enqueue(batch("b", "after deletion", 2))
     maintainer.enqueue({ ...batch("c", "before disabling"), botVersion: 1 })
     maintainer.enqueue({ ...batch("c", "after re-enabling"), botVersion: 3 })
-    expect(received).toHaveLength(1)
+    await tick()
+    expect(received.map((item) => item.conversation)).toEqual([
+      "first",
+      "after deletion",
+      "after re-enabling"
+    ])
     release()
     await tick()
     expect(received.map((item) => item.conversation)).toEqual([
       "first",
-      "second\n\nthird",
       "after deletion",
-      "after re-enabling"
+      "after re-enabling",
+      "second\n\nthird"
     ])
     expect(received.map((item) => item.userText)).toEqual([
       "first",
-      "second\n\nthird",
       "after deletion",
-      "after re-enabling"
+      "after re-enabling",
+      "second\n\nthird"
     ])
     await maintainer.close()
   })
@@ -61,10 +66,12 @@ describe("Bot background memory batches", () => {
     maintainer.enqueue(batch("same-bot", "private"))
     maintainer.enqueue({ ...batch("same-bot", "B1"), groupId: "b" })
     maintainer.enqueue({ ...batch("same-bot", "A2"), groupId: "a" })
+    await tick()
+    expect(received.map((item) => item.userText)).toEqual(["first", "A1\n\nA2", "B1"])
     release()
     await tick()
     expect(received.slice(1).map(({ groupId, userText }) => [groupId, userText]))
-      .toEqual([["a", "A1\n\nA2"], [undefined, "private"], ["b", "B1"]])
+      .toEqual([["a", "A1\n\nA2"], ["b", "B1"], [undefined, "private"]])
     await maintainer.close()
   })
 
@@ -103,4 +110,55 @@ describe("Bot background memory batches", () => {
     expect(onError).toHaveBeenCalledTimes(1)
     await maintainer.close()
   })
+})
+
+it("drains every pending audience even when over 200 private/group scopes finish together", async () => {
+  const seen = new Set<string>()
+  const release = Promise.withResolvers<void>()
+  const maintainer = new BotMemoryMaintainer(async (input) => {
+    seen.add(input.threadId)
+    await release.promise
+  })
+  try {
+    for (let i = 0; i < 202; i++) {
+      maintainer.enqueue({
+        ...batch("bot-" + (i % 101), "entry"),
+        threadId: "t" + i,
+        groupId: i >= 101 ? "g" : undefined
+      })
+      if (!i) await tick()
+    }
+    release.resolve()
+    await tick()
+    expect(seen.size).toBe(202)
+  } finally {
+    release.resolve()
+    await maintainer.close()
+  }
+})
+
+it("stops all active extractions and never calls the model for queued scopes after close", async () => {
+  const active = new Set<string>()
+  const aborted = new Set<string>()
+  const maintainer = new BotMemoryMaintainer(async (item, signal) => {
+    active.add(item.botId)
+    await new Promise<void>((resolve) =>
+      signal.addEventListener(
+        "abort",
+        () => {
+          aborted.add(item.botId)
+          resolve()
+        },
+        { once: true }
+      )
+    )
+  })
+  for (let i = 0; i < 12; i++) maintainer.enqueue(batch(String(i), "turn"))
+  await tick()
+  const started = new Set(active)
+  await maintainer.close()
+  expect(started.size).toBeGreaterThan(1)
+  expect(started.size).toBeLessThan(12)
+  expect(active).toEqual(started)
+  expect(aborted).toEqual(started)
 })

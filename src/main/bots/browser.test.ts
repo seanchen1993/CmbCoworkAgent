@@ -3499,6 +3499,50 @@ describe("Bot browser ownership and control", () => {
     await service.takeOver("b")
     await service.giveBack("b")
   })
+  it.each(["navigate", "reload", "back", "forward"] as const)(
+    "returns control during slow human %s and never reopens a stale page",
+    async (action) => {
+      await service.takeOver("a")
+      const lease = await service.preview("a")
+      const page = context.entries[0]
+      const entered = deferred(),
+        finish = deferred()
+      const slow = async () => {
+        entered.resolve()
+        await finish.promise
+      }
+      page.goto.mockImplementationOnce(slow)
+      for (const op of [page.reload, page.goBack, page.goForward])
+        op.mockImplementationOnce(async () => {
+          await slow()
+          return null
+        })
+      const navigation =
+        action === "navigate"
+          ? service.navigateAsHuman("a", lease.pageId!, "https://example.test", lease.generation)
+          : service.operateAsHuman("a", { action, pageId: lease.pageId! }, lease.generation)
+      const settled = navigation.catch((error) => error)
+      await entered.promise
+      const back = service.giveBack("a", lease.generation)
+      try {
+        await expect(
+          Promise.race([
+            back.then(() => true),
+            new Promise((resolve) => setTimeout(() => resolve(false), 200))
+          ])
+        ).resolves.toBe(true)
+        await service.takeOver("b")
+        finish.resolve()
+        expect(await settled).toBeInstanceOf(Error)
+        expect(page.bringToFront).toHaveBeenCalledTimes(1)
+        expect((await service.preview("b")).control).toBe("human")
+        await service.giveBack("b")
+      } finally {
+        finish.resolve()
+        await Promise.allSettled([back, settled])
+      }
+    }
+  )
   it("allows manual navigation only while the matching Bot owns human control", async () => {
     const state = JSON.parse(await service.act("a", { action: "observe" }, signal()))
     await expect(

@@ -381,6 +381,16 @@ function buildScopedMemoryMd(memoryDir: string, allowedTypes: Set<MemoryType>): 
  */
 const summarizeQueues = new Map<string, Promise<void>>()
 
+/** A scoped owner collects proposals only. It serializes and validates its own
+ * commits, so inference need not occupy the directory's file-writing queue. */
+export function extractScopedMemory(
+  options: SummarizeOptions & Required<Pick<SummarizeOptions, "allowedFilenames" | "apply">>
+): Promise<void> {
+  if (!options.apply || !options.allowedFilenames)
+    throw new Error("Scoped memory extraction requires a collector and a file scope")
+  return summarizeAndSaveInner({ ...options })
+}
+
 export function summarizeAndSave(options: SummarizeOptions): Promise<void> {
   const key = options.memoryDir
   const prev = summarizeQueues.get(key) ?? Promise.resolve()
