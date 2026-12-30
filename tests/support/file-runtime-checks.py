@@ -66,6 +66,37 @@ class OutputSafety(unittest.TestCase):
             with self.subTest(xml=xml), self.assertRaises(checks["UnsafeOutput"]):
                 scan(xml)
 
+    def test_independent_and_split_word_fields(self):
+        from docx import Document
+        from docx.oxml import parse_xml
+        from docx.oxml.ns import nsdecls
+
+        def document(fields):
+            buf = BytesIO()
+            doc = Document()
+            doc.add_paragraph()._p.append(parse_xml(
+                f'<w:r {nsdecls("w", "m")}><m:oMath><m:f><m:num/><m:den/></m:f></m:oMath></w:r>'))
+            doc.add_paragraph()._p.extend(parse_xml(f'<w:p {nsdecls("w")}>{fields}</w:p>'))
+            doc.save(buf)
+            return buf
+
+        page = '<w:fldSimple w:instr="PAGE"/>'
+        checks["check_office"](document(page), "docx")
+        for blocked in ['<w:fldSimple w:instr="INCLUDETEXT https://example.org"/>',
+                        '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+                        '<w:r><w:instrText>INCLUDE</w:instrText></w:r>'
+                        '<w:r><w:instrText>TEXT https://example.org</w:instrText></w:r>'
+                        '<w:r><w:fldChar w:fldCharType="end"/></w:r>']:
+            with self.assertRaises(checks["UnsafeOutput"]) as error:
+                checks["check_office"](document(page + blocked), "docx")
+            self.assertEqual(error.exception.args, (81,))
+
+    def test_nested_validation_formula(self):
+        template = '<formula1 xmlns:x="urn:x"><x:f>{}</x:f></formula1>'
+        checks["check_office_xml"](template.format("Sheet2!A1:A10"))
+        with self.assertRaises(checks["UnsafeOutput"]):
+            checks["check_office_xml"](template.format("WEBSERVICE(A1)"))
+
     def test_regional_separators(self):
         for body in ["sep=;\nlabel;=1+1", "a; +1+1", 'a,"@test"', "a\t＝1+1"]:
             with self.subTest(body=body), self.assertRaises(ValueError):

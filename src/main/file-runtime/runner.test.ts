@@ -504,15 +504,17 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
     expect(result.report).toEqual({ ok: true })
     expect(result.artifacts[0].bytes).toEqual(input.bytes)
   }, 240000)
-  it.each(["pass", "from filekit import output\noutput('result').write_text('=1+1')"])(
-    "withholds absent and active output",
-    async (source) => {
-      expect(
-        await runFileProgram(runtime, { ...request, source }, signal).catch(programErrorCode)
-      ).toBe(source === "pass" ? "verification_failed" : sandboxFailure(84, true).message)
-    },
-    240000
-  )
+  it("withholds missing or unsafe output, then accepts a corrected script", async () => {
+    const leases = new TurnSnapshots()
+    const run = (source: string) => runFileProgram(runtime, { ...request, source }, signal, leases)
+    try {
+      await expect(run("pass")).rejects.toThrow("verification_failed")
+      await expect(run("output('result').write_text('=1+1')")).rejects.toThrow("unsafe_output")
+      expect((await run("output('result').write_text('2')")).artifacts[0].bytes.toString()).toBe("2")
+    } finally {
+      await leases.dispose()
+    }
+  }, 240000)
   it.each([
     ["csv", "safe;=1+1"],
     ["csv", "safe\t+1+1"],
@@ -541,6 +543,9 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
       "import hashlib",
       "doc=PdfWriter()",
       "for i in range(65): doc.add_blank_page(120,180)",
+      "from pypdf.generic import DictionaryObject, NameObject, ArrayObject",
+      "dest=ArrayObject([doc.pages[0].indirect_reference, NameObject('/Fit')])",
+      "doc.root_object[NameObject('/OpenAction')]=DictionaryObject({NameObject('/S'):NameObject('/GoTo'), NameObject('/D'):dest})",
       "doc.add_metadata({'/Title':'preserved'})",
       "doc.write(str(output('pages')))",
       "output('rows').write_bytes(b'partial {')",

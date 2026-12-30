@@ -77,7 +77,8 @@ def check_office_xml(data):
     # A streaming parser avoids building a worksheet tree. Expat resolves
     # character references; disallow DTDs before processing any declarations.
     parser = expat.ParserCreate(namespace_separator="}")
-    fields = []
+    fields = [[]]  # Word fields can nest and one instruction can span many runs.
+    formula_depth = 0
     formula = []
     capture = None
 
@@ -96,25 +97,44 @@ def check_office_xml(data):
                      r"FORMULA(?:\.FILL)?|SET\.NAME|FOPEN|FWRITE|SEND\.KEYS|ON\.TIME)\s*\(", code):
             raise UnsafeOutput(81)
 
+    def check_field(value):
+        if re.search(r"(?i)\b(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK|DATABASE|"
+                     r"MACROBUTTON|RD)(?:\s|$)|(?:file|javascript|data|ms-msdt):|\\\\", value):
+            raise UnsafeOutput(81)
+        link = re.match(r'(?i)\s*HYPERLINK\s+"?([^\s"]+)', value)
+        if link and link[1].lower() != r"\l" and not safe_link(link[1]):
+            raise UnsafeOutput(81)
+
     def start(name, attrs):
-        nonlocal capture
-        if capture is not None:
-            reject()
+        nonlocal capture, formula_depth
         tag = local(name)
+        # Extended spreadsheet validation wraps xm:f inside x14:formula1/2.
+        if capture is not None and not (capture is formula and tag == "f"):
+            reject()
         if tag in {"ddelink", "externalbook", "querytable", "webpr", "dbpr", "olelink",
                    "macrosheet", "dialogsheet", "oleobject", "object", "control", "altchunk",
                    "externalreference", "connection", "script", "attachedtemplate"}:
             reject()
-        if tag in {"definedname", "f"} or "formula" in tag:
+        # OMML m:f is a mathematical fraction, not spreadsheet code.
+        if tag == "definedname" or "formula" in tag or (tag == "f" and not name.endswith("/math}f")):
+            formula_depth += 1
             capture = formula
         elif tag in {"instrtext", "delinstrtext"}:
-            capture = fields
+            capture = fields[-1]
         for key, value in attrs.items():
             key = local(key)
             if "formula" in key:
                 check_formula(value)
             elif key == "instr":
-                fields.append(value)
+                check_field(value)
+            elif key == "fldchartype":
+                if value == "begin":
+                    fields.append([])
+                elif value in ("separate", "end"):
+                    check_field("".join(fields[-1]))
+                    fields[-1].clear()
+                    if value == "end" and len(fields) > 1:
+                        fields.pop()
             elif key == "contenttype" and re.search("macro|vba|activex|oleobject", value, re.I):
                 reject()
             elif key == "action" and re.search("macro|program|ole|file:", unquote(value), re.I):
@@ -131,8 +151,11 @@ def check_office_xml(data):
                 raise UnsafeOutput(81)
 
     def end(name):
-        nonlocal capture
+        nonlocal capture, formula_depth
         if capture is formula:
+            formula_depth -= 1
+            if formula_depth:
+                return
             check_formula("".join(formula))
             formula.clear()
         capture = None
@@ -142,10 +165,8 @@ def check_office_xml(data):
     parser.EndElementHandler = end
     parser.CharacterDataHandler = lambda text: capture.append(text) if capture is not None else None
     parser.Parse(data, True)
-    # Word field codes may be split across several formatted runs.
-    if fields and re.search(r"(?i)\b(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK|DATABASE|"
-                            r"MACROBUTTON|RD)\s|(?:file|javascript|data|ms-msdt):|\\\\", "".join(fields)):
-        raise UnsafeOutput(81)
+    for parts in fields:
+        check_field("".join(parts))
 
 
 def check_office(path, fmt, remaining=None):
@@ -207,10 +228,11 @@ def check_pdf(path):
                 obj = obj.get_object()
             if isinstance(obj, dict):
                 action = obj["/S"] if "/S" in obj else None
+                opening = obj["/OpenAction"] if "/OpenAction" in obj else None
                 if (any(k in obj for k in ("/JS", "/JavaScript", "/EmbeddedFiles", "/EF", "/AA",
                                            "/XFA", "/RichMediaContent")) or
                         ("/Type" in obj and obj["/Type"] in ("/EmbeddedFile", "/Filespec")) or
-                        ("/OpenAction" in obj and isinstance(obj["/OpenAction"], dict)) or
+                        (isinstance(opening, dict) and opening.get("/S") != "/GoTo") or
                         action in ("/JavaScript", "/Launch", "/SubmitForm", "/ImportData", "/GoToR",
                                    "/GoToE", "/Rendition", "/Movie", "/Sound", "/GoTo3DView") or
                         (action == "/URI" and not safe_link(str(obj["/URI"])))):

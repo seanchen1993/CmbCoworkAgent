@@ -187,7 +187,6 @@ export async function executeTask(
   const controller = new AbortController()
   const signal = AbortSignal.any([
     controller.signal,
-    // Allow an export and its isolated PDF rendering pass, including both checks.
     AbortSignal.timeout(15 * 60_000),
     ...(turn ? [turn.signal] : [])
   ])
