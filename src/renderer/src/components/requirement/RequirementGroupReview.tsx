@@ -2,6 +2,7 @@ import { useEffect, useImperativeHandle, useRef, useState, type Ref, type ReactN
 import { toast } from "sonner"
 import { Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { openCreateZhaohuGroup } from "@/lib/create-zhaohu-group"
 import { useRequirementProductStore } from "@/lib/requirement-product-store"
@@ -11,14 +12,41 @@ import type { RequirementRecord } from "./requirement-data"
 export type RequirementGroupReviewHandle = { canProceed: () => boolean }
 export type RequirementGroupAction = { label: string; disabled: boolean; title?: string; onSelect: () => void }
 
-export function RequirementGroupReview({ ref, requirement, publish, disabled, onContinue, renderAction }: {
+// 产品模式拉群暂未开放，正式上线时改为 true。
+export const REQUIREMENT_GROUP_ENABLED = false
+
+type RequirementGroupReviewProps = {
   ref: Ref<RequirementGroupReviewHandle>
   requirement: RequirementRecord
   publish: boolean
   disabled?: boolean
   onContinue: () => void
   renderAction?: (action: RequirementGroupAction) => ReactNode
-}) {
+}
+
+export function RequirementGroupHint({ children, side = "bottom" }: { children: ReactNode; side?: "bottom" | "left" }) {
+  const [open, setOpen] = useState(false)
+  return <Popover open={open} onOpenChange={setOpen}>
+    <PopoverAnchor asChild>
+      <div className={side === "bottom" ? "ml-auto shrink-0" : undefined}
+        onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>{children}</div>
+    </PopoverAnchor>
+    <PopoverContent side={side} className="pointer-events-none w-auto text-xs"
+      onOpenAutoFocus={event => event.preventDefault()} onCloseAutoFocus={event => event.preventDefault()}>
+      正在火速开发，敬请期待
+    </PopoverContent>
+  </Popover>
+}
+
+export function RequirementGroupReview(props: RequirementGroupReviewProps) {
+  if (REQUIREMENT_GROUP_ENABLED) return <EnabledRequirementGroupReview {...props} />
+  const action: RequirementGroupAction = { label: "一键拉群", disabled: true, onSelect: () => {} }
+  return props.renderAction ? props.renderAction(action) : <RequirementGroupHint>
+    <Button type="button" size="sm" variant="link" className="h-7 gap-1 px-0" disabled><Users className="size-3.5" />{action.label}</Button>
+  </RequirementGroupHint>
+}
+
+function EnabledRequirementGroupReview({ ref, requirement, publish, disabled, onContinue, renderAction }: RequirementGroupReviewProps) {
   const requirementId = requirement.id
   const saved = useRequirementProductStore(state => state.relations.requirements[requirementId]?.zhaohuGroup)
   const [legacyGroup] = useState(() => readLegacyRequirementGroup(requirementId))

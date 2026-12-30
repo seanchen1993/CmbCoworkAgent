@@ -7,7 +7,7 @@ import { listAllRequirementDesignEntries } from "@/lib/requirement-design-entry"
 import { useAppStore } from "@/lib/store"
 import { cn } from "@/lib/utils"
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
-import type { RequirementGroupAction } from "./RequirementGroupReview"
+import { REQUIREMENT_GROUP_ENABLED, RequirementGroupHint, type RequirementGroupAction } from "./RequirementGroupReview"
 import { RequirementResetDialog } from "./RequirementResetDialog"
 import type { RequirementRecord, RequirementPrdManifest } from "./requirement-data"
 
@@ -102,7 +102,8 @@ export function DraftRequirementMoreActions({ requirement, manifest, refreshing,
         <ResetMenuItem available={available.design} icon={Palette} label="重置设计"
           hint="当前没有可重置的设计会话" onSelect={() => setResetKind("design")} />
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={groupAction.disabled} title={groupAction.title} onSelect={groupAction.onSelect}><Users />{groupAction.label}</DropdownMenuItem>
+        {REQUIREMENT_GROUP_ENABLED ? <DropdownMenuItem disabled={groupAction.disabled} title={groupAction.title} onSelect={groupAction.onSelect}><Users />{groupAction.label}</DropdownMenuItem> :
+          <RequirementGroupHint side="left"><DropdownMenuItem disabled><Users />{groupAction.label}</DropdownMenuItem></RequirementGroupHint>}
       </DropdownMenuContent>
     </DropdownMenu>
     <RequirementResetDialog

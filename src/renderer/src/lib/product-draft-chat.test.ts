@@ -629,9 +629,9 @@ describe("product draft chat", () => {
     })
     const generatePrd = vi.fn()
     const handlePublishToRequirementSpace = vi.fn()
-    const generate = evaluate<() => void>(expression(file, "handleGeneratePrdClick"), { groupReviewRef: { current: { canProceed } }, generatePrd })
+    const generate = evaluate<() => void>(expression(file, "handleGeneratePrdClick"), { REQUIREMENT_GROUP_ENABLED: true, groupReviewRef: { current: { canProceed } }, generatePrd })
     const publish = (localPrd: boolean) => evaluate<() => void>(expression(file, "handleLocalPrdPublishClick"), {
-      localPrd, groupReviewRef: { current: { canProceed } }, handlePublishToRequirementSpace
+      REQUIREMENT_GROUP_ENABLED: true, localPrd, groupReviewRef: { current: { canProceed } }, handlePublishToRequirementSpace
     })()
     generate()
     publish(true)
@@ -666,6 +666,27 @@ describe("product draft chat", () => {
     expect(dialog).toContain("好的，确认拉群")
     expect(dialog).toContain("不，继续生成PRD")
     expect(dialog).toContain("不，继续发布")
+  })
+
+  it("bypasses group review entirely while product group creation is disabled", () => {
+    const file = root + "requirement/RequirementConversationView.tsx"
+    const reviewFile = root + "requirement/RequirementGroupReview.tsx"
+    const REQUIREMENT_GROUP_ENABLED = evaluate(expression(reviewFile, "REQUIREMENT_GROUP_ENABLED"), {})
+    expect(REQUIREMENT_GROUP_ENABLED).toBe(false)
+    const canProceed = vi.fn(() => false)
+    const generatePrd = vi.fn()
+    const handlePublishToRequirementSpace = vi.fn()
+    const bindings = { REQUIREMENT_GROUP_ENABLED, groupReviewRef: { current: { canProceed } }, generatePrd, handlePublishToRequirementSpace }
+    evaluate<() => void>(expression(file, "handleGeneratePrdClick"), bindings)()
+    evaluate<() => void>(expression(file, "handleLocalPrdPublishClick"), { ...bindings, localPrd: true })()
+    expect(generatePrd).toHaveBeenCalledOnce()
+    expect(handlePublishToRequirementSpace).toHaveBeenCalledOnce()
+    expect(canProceed).not.toHaveBeenCalled()
+    const review = readFileSync(reviewFile, "utf8")
+    expect(review).toContain("if (REQUIREMENT_GROUP_ENABLED) return <EnabledRequirementGroupReview")
+    expect(review).toContain("正在火速开发，敬请期待")
+    expect(review).toContain('label: "一键拉群", disabled: true')
+    expect(readFileSync(root + "requirement/DraftRequirementMoreActions.tsx", "utf8")).toContain('<RequirementGroupHint side="left"><DropdownMenuItem disabled>')
   })
 
   it("omits the PRD details panel for draft requirements only", () => {

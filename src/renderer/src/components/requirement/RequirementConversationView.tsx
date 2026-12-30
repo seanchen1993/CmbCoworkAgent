@@ -73,7 +73,7 @@ import {
   REQUIREMENT_WORKBENCH_SKILL_ID
 } from "./requirement-session-capabilities"
 import { DraftRequirementMoreActions, type DraftRequirementAction } from "./DraftRequirementMoreActions"
-import { RequirementGroupReview, type RequirementGroupReviewHandle } from "./RequirementGroupReview"
+import { REQUIREMENT_GROUP_ENABLED, RequirementGroupReview, type RequirementGroupReviewHandle } from "./RequirementGroupReview"
 import { RequirementDetailsPanel } from "./RequirementDetailsPanel"
 import { getSelectedRequirementSystem } from "./requirement-store"
 import {
@@ -1342,10 +1342,10 @@ function RequirementConversationSession({
 
   const generatePrd = () => void queuePrdGeneration().catch(error => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))
   const handleGeneratePrdClick = () => {
-    if (groupReviewRef.current?.canProceed()) generatePrd()
+    if (!REQUIREMENT_GROUP_ENABLED || groupReviewRef.current?.canProceed()) generatePrd()
   }
   const handleLocalPrdPublishClick = () => {
-    if (!localPrd || groupReviewRef.current?.canProceed()) void handlePublishToRequirementSpace()
+    if (!localPrd || !REQUIREMENT_GROUP_ENABLED || groupReviewRef.current?.canProceed()) void handlePublishToRequirementSpace()
   }
   const draftActions: DraftRequirementAction[] = []
   if (!showPrdPanel) {
