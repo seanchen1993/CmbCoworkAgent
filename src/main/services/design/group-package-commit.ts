@@ -1,7 +1,7 @@
 import path from "node:path"
 import type { DesignGroupRoute } from "../../../shared/design-group-route"
 import type { DesignGroupDeliverable } from "../../../shared/design-group-export"
-import { validateOfflineLayout, validateNoExternalResources, validateLocalDependencies, validateKeptPages } from "./group-package-validator"
+import { validateOfflineLayout, validateNoExternalResources, validateLocalDependencies, validateScreenPurity, validateKeptPages } from "./group-package-validator"
 import { rollbackStage, type PrivateGroupStage } from "./group-package-staging"
 
 export interface GroupPackageCommitStore {
@@ -37,6 +37,7 @@ export interface StagedGroupPackageCommitInput extends GroupPackageCommitInput {
   stage: PrivateGroupStage
   cleanupStage?: boolean
   validateBrowserPage?: (filePath: string, route: DesignGroupRoute) => Promise<void>
+  screenPurityPolicy?: "strict" | "allow-guide-content"
   /** Install validated files into their session packages immediately before the DB transaction. */
   installPage?: (page: { filePath: string; route: DesignGroupRoute }) => Promise<void> | void
   /** Undo filesystem/session work when installation or the DB transaction fails. */
@@ -53,7 +54,8 @@ export async function commitStagedGroupPackage(
     const checks = [
       validateOfflineLayout(input.stage.root, input.routes),
       validateNoExternalResources(input.stage.root, input.routes),
-      validateLocalDependencies(input.stage.root, input.routes)
+      validateLocalDependencies(input.stage.root, input.routes),
+      validateScreenPurity(input.stage.root, input.routes, input.screenPurityPolicy)
     ]
     const staticErrors = checks.flatMap((check) => check.errors)
     if (staticErrors.length) throw new Error(staticErrors.join("；"))

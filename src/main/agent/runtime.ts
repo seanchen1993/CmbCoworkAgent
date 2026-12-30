@@ -5611,6 +5611,13 @@ export interface CreateAgentRuntimeOptions {
   enableBotQuestionOptions?: boolean
   /** Bound only for capability-enabled Design runs. */
   designUserInputBinding?: { sessionId: string; runId: string; windowId: number }
+  /** Design-owned receipt sink for deduplicating model questions and host gates. */
+  onDesignQuestionResolved?: (receipt: {
+    requestId: string
+    answers: Record<string, unknown>
+    questionIds: string[]
+    toolName: string
+  }) => void
   /** Keep questions and approvals pending for transports supporting deferred rendering. */
   allowDeferredUserInputRenderer?: boolean
   /**
@@ -6673,7 +6680,9 @@ The workspace root is: ${fileRoot}`
   backend.setHiddenSkillDirs(getDisabledSkillDirs())
   backend.setAllowedSkillNames(sessionAllowedSkillNames)
   backend.setSkillLifecycleRegistry(
-    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources) : undefined
+    skillLifecycleSources.length > 0
+      ? new SkillLifecycleRegistry(skillLifecycleSources, sessionAllowedSkillNames)
+      : undefined
   )
   console.log("[Runtime] All skills sources combined:", allSkillsSources)
   console.log("[Runtime] All skills sources count:", allSkillsSources.length)
@@ -6831,17 +6840,18 @@ The workspace root is: ${fileRoot}`
   if (!isWorkflowMode && getDecisionTurn(threadId)?.features.tool)
     extraTools.push(createDecisionCheckTool())
   if (options.enableRequestUserInput) {
-    extraTools.push(
-      createRequestUserInputTool({
-        threadId: options.threadId,
-        abortSignal: options.abortSignal,
-        allowDeferredRenderer: options.allowDeferredUserInputRenderer,
-        enableBotQuestionOptions: options.enableBotQuestionOptions,
-        interactionWaitHooks: options.interactionWaitHooks,
-        requestUserInputConfig: options.requestUserInputConfig,
-        designBinding: options.designUserInputBinding
-      })
-    )
+    const inputContext = {
+      threadId: options.threadId,
+      abortSignal: options.abortSignal,
+      allowDeferredRenderer: options.allowDeferredUserInputRenderer,
+      enableBotQuestionOptions: options.enableBotQuestionOptions,
+      interactionWaitHooks: options.interactionWaitHooks,
+      requestUserInputConfig: options.requestUserInputConfig,
+      designBinding: options.designUserInputBinding,
+      onResolved: options.onDesignQuestionResolved
+    }
+    extraTools.push(createRequestUserInputTool(inputContext))
+    extraTools.push(createRequestUserInputTool({ ...inputContext, toolName: "AskUserQuestion" }))
   }
   if (!options.noSchedulerTool && !runtimePolicy.isProjectMode) {
     extraTools.push(

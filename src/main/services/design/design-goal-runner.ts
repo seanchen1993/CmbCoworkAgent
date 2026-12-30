@@ -313,6 +313,8 @@ export class DesignGoalRunner {
       intent: isNewDesign ? undefined : "modify",
       prompt,
       modelId: before.state.selectedModelId ?? latest.modelId ?? undefined,
+      skill: isVectorDesign ? undefined : before.state.selectedSkill ?? undefined,
+      skillPersistence: isVectorDesign || !before.state.selectedSkill ? undefined : "session",
       isIteration: Boolean(before.state.html.trim() || before.state.draftPreview?.html?.trim() || isVectorDesign),
       firstTurn: isNewDesign,
       ...(continuation

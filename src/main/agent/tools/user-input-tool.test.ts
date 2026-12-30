@@ -19,6 +19,20 @@ beforeEach(() => {
 })
 
 describe("Original user-input option normalization", () => {
+  it("supports the AskUserQuestion compatibility alias", () => {
+    expect(createRequestUserInputTool({ threadId: "alias", toolName: "AskUserQuestion" }).name).toBe("AskUserQuestion")
+  })
+
+  it("emits a normalized receipt for the compatibility alias", async () => {
+    const receipts: unknown[] = []
+    await createRequestUserInputTool({
+      threadId: "receipt",
+      toolName: "AskUserQuestion",
+      onResolved: (receipt) => receipts.push(receipt)
+    }).invoke({ questions: [{ id: "mode", header: "模式", question: "选择模式", options: [{ label: "A", description: "A" }, { label: "B", description: "B" }] }] })
+    expect(receipts[0]).toMatchObject({ requestId: "pending", questionIds: ["mode"], toolName: "request_user_input" })
+  })
+
   it.each(["owner", "caller"])("queues same-thread questions and skips a cancelled %s", async mode => {
     const input = { questions: [{
       id: "q", header: "Test", question: "Choose",

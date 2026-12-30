@@ -64,4 +64,17 @@ describe("DesignGroupRouteStore", () => {
       expect(routes.listByGroup("dg_test")).toEqual([])
     } finally { db.close() }
   })
+
+  it("persists the independent guide page role", () => {
+    const { db, routes } = store()
+    try {
+      expect(routes.register({
+        groupId: "dg_test",
+        routePath: "guide/操作说明.html",
+        sessionId: "ds_guide",
+        pageRole: "guide",
+        sourceEntryPath: "guide/操作说明.html"
+      })).toMatchObject({ pageRole: "guide", routePath: "guide/操作说明.html" })
+    } finally { db.close() }
+  })
 })

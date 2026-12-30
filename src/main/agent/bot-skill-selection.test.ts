@@ -83,6 +83,20 @@ it("filters registered file reads, catalog downloads, aliases, and exact explici
   expect(await backend.read(review)).toContain("skill is disabled")
 })
 
+it("normalizes case and plugin-qualified skill identities across registry and sandbox", async () => {
+  const review = join(source, "review", "SKILL.md")
+  const registry = new SkillLifecycleRegistry(
+    [{ sourceDir: source, pluginId: "Plugin-ID", pluginName: "Display Plugin" }],
+    ["PLUGIN:plugin-id/REVIEW"]
+  )
+  expect(registry.resolveRead(review, review)?.name).toBe("review")
+  const backend = new LocalSandbox({ rootDir: root, windowsSandbox: "none" })
+  backend.setSkillLifecycleRegistry(registry)
+  backend.setAllowedSkillNames(["plugin:plugin-id/review"])
+  expect(await backend.read(review)).toContain("review content")
+  expect(await backend.read(join(source, "deploy", "SKILL.md"))).toContain("skill is disabled")
+})
+
 it.each(["message", "trusted"] as const)(
   "rejects a disallowed %s selection before hooks or model execution",
   async (kind) => {

@@ -6,12 +6,12 @@ export async function resolveAllowedSkillRootDirs(
   allowedSkillNames: readonly string[]
 ): Promise<string[]> {
   if (allowedSkillNames.length === 0) return []
-  const allowedNames = new Set(allowedSkillNames)
+  const allowedNames = new Set(allowedSkillNames.map((name) => name.trim().toLowerCase()))
   return Array.from(
     new Map(
       (await Promise.all(sourceDirs.map((source) => discoverSkills(source))))
         .flat()
-        .filter((skill) => allowedNames.has(skill.name))
+        .filter((skill) => allowedNames.has(skill.name.trim().toLowerCase()))
         .map((skill) => [resolve(skill.rootDir), skill.rootDir])
     ).values()
   )

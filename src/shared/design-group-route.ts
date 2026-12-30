@@ -1,4 +1,4 @@
-export type DesignPageRole = "insight" | "screen" | "modal" | "canvas"
+export type DesignPageRole = "insight" | "screen" | "guide" | "modal" | "canvas"
 
 export interface DesignGroupRoute {
   groupId: string

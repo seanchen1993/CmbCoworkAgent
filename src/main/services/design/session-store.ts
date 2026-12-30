@@ -333,6 +333,29 @@ export class DesignSessionStore {
         }
       }
     })
+    runSchemaMigration(db, "design-session-group-routes-v2", () => {
+      db.run(`ALTER TABLE design_group_routes RENAME TO design_group_routes_v1;
+        DROP INDEX IF EXISTS design_group_routes_session;
+        DROP INDEX IF EXISTS design_group_routes_group;
+        CREATE TABLE design_group_routes (
+          group_id TEXT NOT NULL,
+          route_path TEXT NOT NULL,
+          session_id TEXT NOT NULL UNIQUE,
+          page_role TEXT NOT NULL CHECK (page_role IN ('insight', 'screen', 'guide', 'modal', 'canvas')),
+          source_entry_path TEXT NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (group_id, route_path)
+        );
+        INSERT INTO design_group_routes
+          (group_id, route_path, session_id, page_role, source_entry_path, revision, created_at, updated_at)
+          SELECT group_id, route_path, session_id, page_role, source_entry_path, revision, created_at, updated_at
+          FROM design_group_routes_v1;
+        DROP TABLE design_group_routes_v1;
+        CREATE INDEX design_group_routes_session ON design_group_routes (session_id);
+        CREATE INDEX design_group_routes_group ON design_group_routes (group_id, route_path);`)
+    })
     runSchemaMigration(db, "design-gate-checkpoints-v1", () => {
       db.run(`CREATE TABLE design_gate_checkpoints (
         session_id TEXT NOT NULL,

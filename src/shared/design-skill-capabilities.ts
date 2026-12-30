@@ -1,16 +1,21 @@
-export type DesignSkillArtifactMode = "single-file" | "group-package"
+export type DesignSkillArtifactMode = "auto" | "single-file" | "group-package"
 
 export interface DesignSkillCapabilities {
   artifactMode: DesignSkillArtifactMode
-  interactiveQuestions: boolean
+  interactiveQuestions: "auto" | boolean
 }
 
 export const DEFAULT_DESIGN_SKILL_CAPABILITIES: DesignSkillCapabilities = {
+  artifactMode: "auto",
+  interactiveQuestions: "auto"
+}
+
+export const SAFE_FALLBACK_DESIGN_SKILL_CAPABILITIES: DesignSkillCapabilities = {
   artifactMode: "single-file",
   interactiveQuestions: false
 }
 
-const ARTIFACT_MODES = new Set<DesignSkillArtifactMode>(["single-file", "group-package"])
+const ARTIFACT_MODES = new Set<DesignSkillArtifactMode>(["auto", "single-file", "group-package"])
 
 export function validateDesignSkillCapabilities(value: unknown): DesignSkillCapabilities {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -20,7 +25,7 @@ export function validateDesignSkillCapabilities(value: unknown): DesignSkillCapa
   if (!ARTIFACT_MODES.has(input.artifactMode as DesignSkillArtifactMode)) {
     throw new Error("设计技能 artifact_mode 无效")
   }
-  if (typeof input.interactiveQuestions !== "boolean") {
+  if (input.interactiveQuestions !== "auto" && typeof input.interactiveQuestions !== "boolean") {
     throw new Error("设计技能 interactive_questions 无效")
   }
   return {
@@ -36,16 +41,22 @@ export function parseDesignSkillCapabilities(frontmatter: unknown): DesignSkillC
     : {}
   const artifactMode = values.artifact_mode
   const interactive = values.interactive_questions
+  const validArtifactMode = typeof artifactMode === "string" && ARTIFACT_MODES.has(artifactMode as DesignSkillArtifactMode)
+  const invalidArtifactMode = artifactMode !== undefined && !validArtifactMode
+  const validInteractive = interactive === undefined || interactive === "auto" || typeof interactive === "boolean" || (typeof interactive === "string" && (interactive.toLowerCase() === "true" || interactive.toLowerCase() === "false"))
   return {
-    artifactMode: typeof artifactMode === "string" && ARTIFACT_MODES.has(artifactMode as DesignSkillArtifactMode)
-      ? artifactMode as DesignSkillArtifactMode
-      : DEFAULT_DESIGN_SKILL_CAPABILITIES.artifactMode,
-    interactiveQuestions:
-      typeof interactive === "boolean"
-        ? interactive
-        : typeof interactive === "string"
-          ? interactive.toLowerCase() === "true"
-          : DEFAULT_DESIGN_SKILL_CAPABILITIES.interactiveQuestions
+    artifactMode: invalidArtifactMode
+      ? SAFE_FALLBACK_DESIGN_SKILL_CAPABILITIES.artifactMode
+      : typeof artifactMode === "string"
+        ? artifactMode as DesignSkillArtifactMode
+        : DEFAULT_DESIGN_SKILL_CAPABILITIES.artifactMode,
+    interactiveQuestions: !validInteractive
+      ? SAFE_FALLBACK_DESIGN_SKILL_CAPABILITIES.interactiveQuestions
+      : interactive === undefined || interactive === "auto"
+        ? DEFAULT_DESIGN_SKILL_CAPABILITIES.interactiveQuestions
+        : typeof interactive === "boolean"
+          ? interactive
+          : interactive.toLowerCase() === "true"
   }
 }
 

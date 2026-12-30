@@ -131,7 +131,7 @@ import {
   type FailureFuseNoticeCallback
 } from "./failure-fuse"
 import type { HookScopeController } from "../hooks/scope"
-import type { SkillLifecycleMatch, SkillLifecycleRegistry } from "./skill-lifecycle/registry"
+import { skillIdentityKeys, type SkillLifecycleMatch, type SkillLifecycleRegistry } from "./skill-lifecycle/registry"
 import { getSkillActivationKey } from "./skill-lifecycle/activation"
 import type { SkillUseTracker } from "./skill-lifecycle/tracker"
 import type { AgentFileMutationKind } from "../services/agent-auto-commit"
@@ -2989,7 +2989,9 @@ export class LocalSandbox
 
   /** Applies to registered skill loading through file tools, not arbitrary shell access. */
   setAllowedSkillNames(names: readonly string[] | undefined): void {
-    this._allowedSkillNames = names === undefined ? undefined : new Set(names)
+    this._allowedSkillNames = names === undefined
+      ? undefined
+      : new Set(names.map((name) => name.trim().toLowerCase()).filter(Boolean))
   }
 
   setHiddenSkillDirs(skillDirs: string[]): void {
@@ -3033,7 +3035,11 @@ export class LocalSandbox
       : [resolvedPath]
     for (const candidate of candidates) {
       const skill = this._skillLifecycleRegistry?.resolveRead(candidate, candidate)
-      if (skill && this._allowedSkillNames && !this._allowedSkillNames.has(skill.name)) return true
+      if (
+        skill &&
+        this._allowedSkillNames &&
+        !skillIdentityKeys(skill.name, skill.pluginId, skill.pluginName).some((key) => this._allowedSkillNames!.has(key))
+      ) return true
       const key = this.normalizeResolvedPathKey(candidate)
       if (!key) continue
       for (const hidden of this._hiddenSkillDirKeys) {

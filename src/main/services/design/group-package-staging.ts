@@ -8,6 +8,7 @@ export interface PrivateGroupStage {
   root: string
   routesRoot: string
   insightRoot: string
+  guideRoot: string
   deliverablesRoot: string
   runId: string
   sessionId: string
@@ -23,7 +24,7 @@ export interface DiscoveredGroupStagePage {
   /** Path relative to the private stage root. */
   stagePath: string
   routePath: string
-  pageRole: "insight" | "screen"
+  pageRole: "insight" | "screen" | "guide"
   html: string
 }
 
@@ -44,12 +45,14 @@ export async function createPrivateStage(
     root,
     routesRoot: path.join(root, "routes"),
     insightRoot: path.join(root, "insight"),
+    guideRoot: path.join(root, "guide"),
     deliverablesRoot: path.join(root, "deliverables"),
     runId,
     sessionId
   }
   await fsp.mkdir(stage.routesRoot, { recursive: true })
   await fsp.mkdir(stage.insightRoot, { recursive: true })
+  await fsp.mkdir(stage.guideRoot, { recursive: true })
   await fsp.mkdir(stage.deliverablesRoot, { recursive: true })
   await fsp.writeFile(
     path.join(stage.root, ".design-group-stage.json"),
@@ -95,18 +98,21 @@ export async function discardUnselectedPages(
 ): Promise<void> {
   const normalize = (value: string) => normalizeDesignGroupRoutePath(value)
   const selected = new Set([...selectedRoutes, ...preservedRoutes].map(normalize))
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fsp.readdir(dir, { withFileTypes: true })) {
-      const target = path.join(dir, entry.name)
-      if (entry.isDirectory()) await walk(target)
-      else if (/\.html?$/i.test(entry.name)) {
-        const relative = path.relative(stage.root, target).replace(/\\/g, "/")
-        const routeRelative = relative.startsWith("routes/") ? relative.slice("routes/".length) : relative
-        if (!selected.has(relative) && !selected.has(routeRelative)) await fsp.unlink(target)
-      }
+  const htmlFiles = await walkFiles(stage.root, (relative) => /\.html?$/i.test(relative))
+  const removedRoots = new Set<string>()
+  for (const relative of htmlFiles) {
+    const routeRelative = relative.startsWith("routes/") ? relative.slice("routes/".length) : relative
+    if (selected.has(relative) || selected.has(routeRelative)) continue
+    await fsp.rm(path.join(stage.root, ...relative.split("/")), { force: true })
+    if (!relative.startsWith("routes/")) continue
+    const pageRoot = path.dirname(path.join(stage.root, ...relative.split("/")))
+    if (pageRoot === stage.routesRoot || removedRoots.has(pageRoot)) continue
+    const remaining = await walkFiles(pageRoot, (item) => /\.html?$/i.test(item))
+    if (!remaining.length) {
+      await fsp.rm(pageRoot, { recursive: true, force: true })
+      removedRoots.add(pageRoot)
     }
   }
-  await walk(stage.root)
 }
 
 async function walkFiles(root: string, predicate: (relativePath: string) => boolean): Promise<string[]> {
@@ -131,7 +137,7 @@ export async function discoverStagedHtmlPages(stage: PrivateGroupStage): Promise
   const pages: DiscoveredGroupStagePage[] = []
   for (const stagePath of files) {
     const first = stagePath.split("/", 1)[0]
-    const pageRole = first === "insight" ? "insight" : "screen"
+    const pageRole = first === "insight" ? "insight" : first === "guide" ? "guide" : "screen"
     pages.push({
       stagePath,
       routePath: normalizeDesignGroupRoutePath(stagePath),

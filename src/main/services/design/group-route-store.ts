@@ -48,7 +48,7 @@ export class DesignGroupRouteStore {
   }
 
   private assertRole(role: DesignPageRole): void {
-    if (!(["insight", "screen", "modal", "canvas"] as string[]).includes(role))
+    if (!(["insight", "screen", "guide", "modal", "canvas"] as string[]).includes(role))
       throw new Error("页面角色无效")
   }
 

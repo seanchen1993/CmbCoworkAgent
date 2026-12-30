@@ -1246,7 +1246,7 @@ export function DesignView({
   const [expandGroupTitle, setExpandGroupTitle] = useState("")
   const [expandPageTitle, setExpandPageTitle] = useState("")
   const [expandPageRoute, setExpandPageRoute] = useState("")
-  const [expandPageRole, setExpandPageRole] = useState<"screen" | "modal" | "insight">("screen")
+  const [expandPageRole, setExpandPageRole] = useState<"screen" | "guide" | "modal" | "insight">("screen")
   const [expandPagePrompt, setExpandPagePrompt] = useState("")
   const [expandingGroup, setExpandingGroup] = useState(false)
   useEffect(() => {
@@ -1800,7 +1800,10 @@ export function DesignView({
 
   const draftRunId = visibleDraft?.runId ?? null
   useEffect(() => {
-    if (!currentSessionId || !ticketBacked || !draftRunId) {
+    // Ask the host for a ticket for every draft. Ordinary single-file drafts
+    // will safely fall back to the existing srcDoc path, while a private
+    // group-stage draft receives a scoped ticket that can load local assets.
+    if (!currentSessionId || !draftRunId) {
       setDraftAssetPreview(null)
       return
     }
@@ -4626,7 +4629,7 @@ ${commentLines}${variantNote}`
         state?.selectedModelId ?? undefined,
         cleanMsg,
         undefined,
-        undefined,
+        state?.selectedSkill ?? undefined,
         state.artifactPath,
         false,
         rollbackSnapshot,
@@ -4795,7 +4798,7 @@ ${commentLines}${variantNote}`
       state?.selectedModelId ?? undefined,
       cleanMsg,
       undefined,
-      undefined,
+      state?.selectedSkill ?? undefined,
       state.artifactPath,
       false,
       rollbackSnapshot,
@@ -5727,14 +5730,11 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       const useSkillContext = selectedSkill && !templateForBrief
       // Build context suffixes — included in generation prompt but not displayed in chat
       const designOutputConstraint =
-        `IMPORTANT: Regardless of what the skill says about output format, you MUST output a complete standalone ` +
-        `<!DOCTYPE html> … </html> file (not a component file, not a code snippet). ` +
-        `Because this request explicitly uses a skill, output exactly ONE final design page. ` +
-        `Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", ` +
-        `and do NOT present alternative versions. ` +
+        `IMPORTANT: The host execution plan controls the artifact boundary. For an explicit single-file run, output one complete standalone ` +
+        `<!DOCTYPE html> … </html> file. Do NOT generate A/B variations, do NOT create elements with id="variation-a" or id="variation-b", ` +
+        `and do NOT present alternative versions. For auto or group-package runs, follow the host-provided page, route, asset and role contract instead of collapsing the result into one page. ` +
         `For new pages include declarative v2 Tweaks JSON (defaults, schema, bindings) as required by the system prompt; the host supplies its panel and runtime. Preserve the existing protocol when iterating legacy pages. ` +
-        `Apply the skill's design tokens and patterns inside that HTML file. ` +
-        `始终使用中文回答。`
+        `Apply the selected skill's design tokens and patterns. 始终使用中文回答。`
       const skillContext = templateForBrief
         ? `\n\n[所选页面模板] ${selectedSkill.name}`
         : useSkillContext
@@ -8009,6 +8009,14 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       {getSessionKindLabel(ts.sourceInfo.kind)}
     </span>
   ) : undefined
+  const sessionPageRole = currentSession?.route?.pageRole
+  const sessionPageRoleLabel = sessionPageRole === "guide"
+    ? "操作说明"
+    : sessionPageRole === "insight"
+      ? "设计洞察"
+      : sessionPageRole === "screen"
+        ? "主页面"
+        : sessionPageRole
   const hasHeaderActionGroup = Boolean(
     (currentSessionId && !isVectorCanvas) || isVectorCanvas || ts.html.trim()
   )
@@ -8149,7 +8157,7 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
             {!group && <label>设计组名称<Input value={expandGroupTitle} onChange={(event) => setExpandGroupTitle(event.target.value)} /></label>}
             <label>页面标题<Input value={expandPageTitle} onChange={(event) => setExpandPageTitle(event.target.value)} /></label>
             <label>路由路径<Input placeholder="pages/detail.html" value={expandPageRoute} onChange={(event) => setExpandPageRoute(event.target.value)} /></label>
-            <label>页面角色<select className="h-9 rounded-md border bg-background px-2" value={expandPageRole} onChange={(event) => setExpandPageRole(event.target.value as typeof expandPageRole)}><option value="screen">页面</option><option value="modal">弹窗</option><option value="insight">洞察</option></select></label>
+            <label>页面角色<select className="h-9 rounded-md border bg-background px-2" value={expandPageRole} onChange={(event) => setExpandPageRole(event.target.value as typeof expandPageRole)}><option value="screen">主页面</option><option value="guide">操作说明</option><option value="modal">弹窗</option><option value="insight">洞察</option></select></label>
             <label>可选生成提示<Input value={expandPagePrompt} onChange={(event) => setExpandPagePrompt(event.target.value)} /></label>
           </div>
           <DialogFooter>
@@ -8162,7 +8170,12 @@ ${regionBlocks || "无"}${looseSection}${variantNote}`
       <DesignWorkspaceHeader
         session={Boolean(currentSessionId)}
         parent={group}
-        title={currentSessionId ? sessionSourceBadge : <span className="truncate">新建设计</span>}
+        title={currentSessionId ? (
+          <span className="inline-flex items-center gap-1.5">
+            {sessionSourceBadge}
+            {sessionPageRoleLabel && <span className="rounded-full border px-2 py-0.5 text-[11px]">{sessionPageRoleLabel}</span>}
+          </span>
+        ) : <span className="truncate">新建设计</span>}
         context={
           <>
             {(isDraft || currentSessionId) && (

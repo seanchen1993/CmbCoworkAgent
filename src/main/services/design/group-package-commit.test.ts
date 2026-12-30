@@ -56,5 +56,26 @@ describe("group package commit", () => {
     expect(rollback).not.toHaveBeenCalled()
     expect(existsSync(stage.root)).toBe(false)
   })
+
+  it("commits an independent guide page without merging it into the screen route", async () => {
+    const root = mkdtempSync(join(tmpdir(), "group-commit-guide-test-")); roots.push(root)
+    const stage = await createPrivateStage(root, "run")
+    writeFileSync(join(stage.routesRoot, "index.html"), '<main data-design-page-role="screen">产品</main>')
+    writeFileSync(join(stage.guideRoot, "help.html"), '<main data-design-page-role="guide">点击保存</main>')
+    const routes: DesignGroupRoute[] = [
+      { groupId: "g", routePath: "routes/index.html", sessionId: "ds_home", pageRole: "screen", sourceEntryPath: "routes/index.html", revision: 1, createdAt: 1, updatedAt: 1 },
+      { groupId: "g", routePath: "guide/help.html", sessionId: "ds_guide", pageRole: "guide", sourceEntryPath: "guide/help.html", revision: 1, createdAt: 1, updatedAt: 1 }
+    ]
+    const store = { commitGroupPackage: vi.fn() }
+    const installed: string[] = []
+    await commitStagedGroupPackage(store, {
+      groupId: "g", runId: "r", sessions: [{ id: "ds_home" }, { id: "ds_guide" }], routes,
+      deliverables: [], stage, installPage: ({ filePath }) => { installed.push(readFileSync(filePath, "utf8")) }
+    })
+    expect(installed).toEqual([
+      '<main data-design-page-role="screen">产品</main>',
+      '<main data-design-page-role="guide">点击保存</main>'
+    ])
+  })
 })
 

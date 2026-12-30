@@ -11,6 +11,15 @@ import type { DesignGroupDefaults } from "../../../../shared/managed-design-sess
 import { validateDesignTitle } from "../../../../shared/design-title"
 import type { DesignGroupFlowMap } from "../../../../shared/design-group-flow"
 
+function pageRoleLabel(role: string): string {
+  if (role === "guide") return "操作说明"
+  if (role === "insight") return "设计洞察"
+  if (role === "screen") return "主页面"
+  if (role === "modal") return "弹层"
+  if (role === "canvas") return "画布"
+  return role
+}
+
 export function GroupTitle({ group }: { group: DesignGroupSummary }) {
   const [name, edit] = useState<string | null>(null)
   if (name === null)
@@ -315,7 +324,7 @@ export function DesignGroupOverview({
               >
                 {flow.nodes.map((node) => (
                   <button key={node.sessionId} type="button" className="rounded-lg border p-3 text-left hover:border-primary" onClick={() => void openDesignSession(node.sessionId)}>
-                    <div className="flex items-center justify-between gap-2"><strong className="truncate">{node.title}</strong><span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{node.pageRole}</span></div>
+                    <div className="flex items-center justify-between gap-2"><strong className="truncate">{node.title}</strong><span className="rounded bg-muted px-1.5 py-0.5 text-[10px]">{pageRoleLabel(node.pageRole)}</span></div>
                     <div className="mt-1 truncate text-xs text-muted-foreground">{node.routePath}</div>
                     {node.brokenLinks.length > 0 && <div className="mt-1 text-xs text-destructive">⚠ {node.brokenLinks.join("、")}</div>}
                   </button>
@@ -324,6 +333,27 @@ export function DesignGroupOverview({
             </div>
           )}
         </section>
+        {flow && flow.nodes.length > 0 && (
+          <section className="grid gap-4" aria-label="分组独立页面">
+            {(["screen", "guide", "insight"] as const).map((role) => {
+              const nodes = flow.nodes.filter((node) => node.pageRole === role)
+              if (!nodes.length) return null
+              return (
+                <div key={role} className="rounded-xl border p-4">
+                  <h2 className="mb-3 font-medium">{pageRoleLabel(role)}</h2>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {nodes.map((node) => (
+                      <button key={node.sessionId} type="button" className="rounded-lg border p-3 text-left hover:border-primary" onClick={() => void openDesignSession(node.sessionId)}>
+                        <strong className="block truncate">{node.title}</strong>
+                        <span className="mt-1 block truncate text-xs text-muted-foreground">{node.routePath}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
+            })}
+          </section>
+        )}
         <BatchControls directory={directory} ids={items.map((item) => item.id)} />
         {items.length ? (
           items.map((item) => (

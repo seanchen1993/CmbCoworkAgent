@@ -43,5 +43,24 @@ describe("group package staging", () => {
       await rollbackStage(stage)
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
+
+  it("discovers guide pages and removes assets owned by discarded page directories", async () => {
+    const root = mkdtempSync(join(tmpdir(), "group-stage-guide-test-"))
+    try {
+      const stage = await createPrivateStage(root, "run")
+      await writePageArtifacts(stage, [
+        { routePath: "routes/keep/keep.html", html: '<script src="./keep.js"></script>' },
+        { routePath: "routes/keep/keep.js", html: "window.keep = true" },
+        { routePath: "routes/drop/drop.html", html: '<script src="./drop.js"></script>' },
+        { routePath: "routes/drop/drop.js", html: "window.drop = true" },
+        { routePath: "guide/操作说明.html", html: '<h1 data-design-page-role="guide">说明</h1>' }
+      ])
+      await discardUnselectedPages(stage, ["routes/keep/keep.html"], ["guide/操作说明.html"])
+      expect(existsSync(join(stage.root, "routes/keep/keep.js"))).toBe(true)
+      expect(existsSync(join(stage.root, "routes/drop"))).toBe(false)
+      expect((await discoverStagedHtmlPages(stage)).find((page) => page.pageRole === "guide")?.routePath).toBe("guide/操作说明.html")
+      await rollbackStage(stage)
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
 })
 

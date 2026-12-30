@@ -63,6 +63,40 @@ export interface DesignSessionExportResult {
   error?: string
 }
 
+export type DesignSkillLoadState = "selected" | "validated" | "loaded" | "used" | "error"
+
+export interface DesignSkillIdentity {
+  name: string
+  path: string
+  rootDir?: string
+  pluginId?: string
+  source?: "skill" | "template"
+  contentHash?: string
+}
+
+export interface DesignQuestionReceipt {
+  questionId: string
+  scope: "artifact-mode" | "page-selection" | "skill" | "other"
+  requestId?: string
+  answers?: Record<string, unknown>
+  source: "host-gate" | "request_user_input"
+  createdAt: number
+}
+
+export interface DesignExecutionPlan {
+  artifactMode: "auto" | "single-file" | "group-package"
+  stageMinusOneOwner: "none" | "host" | "skill"
+  stageMinusOneAnswered?: boolean
+  stageMinusOneMode?: "insight-and-solution" | "insight-only" | "solution-only"
+  stageTwoOwner: "none" | "host" | "skill"
+  requestedRoles?: DesignPageRole[]
+  screenPurityPolicy?: "strict" | "allow-guide-content"
+  guideRequested?: boolean
+  declaredOutputs?: string[]
+  localAssetRoots?: string[]
+  questionLedger?: DesignQuestionReceipt[]
+}
+
 const MULTI_PAGE_CONCEPTS = [
   /(?:列表|清单|list)\s*页?/i,
   /(?:详情|明细|detail)\s*页?/i,
@@ -77,6 +111,13 @@ const MULTI_PAGE_CONCEPTS = [
   /(?:结算|checkout)\s*页?/i
 ] as const
 
+const GUIDE_PAGE_CONCEPTS = [
+  /(?:独立|单独|伴生)?(?:操作说明|使用说明|交互说明|使用指南|操作指南|操作指引|operation\s*(?:guide|instructions?)|usage\s*(?:guide|instructions?)|walkthrough|user\s*guide|manual|how\s*to)/i,
+  /(?:新增|补充|生成|创建).*(?:说明页|指南页|guide\s*page|manual\s*page)/i
+] as const
+const GUIDE_PRODUCT_CONCEPTS = /(?:帮助中心|文档中心|知识库|产品文档|documentation\s+(?:site|page)|help\s+center|docs\s+site)/i
+const INDEPENDENT_GUIDE_CONCEPTS = /(?:独立|单独|伴生|另一个页面|guide\s*page|operation\s*guide|操作说明页|使用说明页|交互说明页|说明页|指南页)/i
+
 /** Detects an ordinary request that names at least two distinct page concepts. */
 export function detectMultiPageDesignRequest(prompt: string): boolean {
   if (typeof prompt !== "string" || !prompt.trim()) return false
@@ -86,6 +127,18 @@ export function detectMultiPageDesignRequest(prompt: string): boolean {
     if (pattern.test(prompt)) matches.add(String(index))
   }
   return matches.size >= 2
+}
+
+/** Detects an explicit request for a separate operation-guide artifact. */
+export function detectGuideDesignRequest(prompt: string): boolean {
+  if (typeof prompt !== "string") return false
+  if (GUIDE_PRODUCT_CONCEPTS.test(prompt) && !INDEPENDENT_GUIDE_CONCEPTS.test(prompt)) return false
+  return GUIDE_PAGE_CONCEPTS.some((pattern) => pattern.test(prompt))
+}
+
+/** Help-center/documentation products may legitimately place guide content in their screen. */
+export function detectAllowGuideContentRequest(prompt: string): boolean {
+  return typeof prompt === "string" && GUIDE_PRODUCT_CONCEPTS.test(prompt) && !INDEPENDENT_GUIDE_CONCEPTS.test(prompt)
 }
 
 export interface DesignBrief {
@@ -203,6 +256,8 @@ export interface DesignRunRequest {
   imageData?: string
   mimeType?: string
   skill?: DesignSkillReference | null
+  skillIdentity?: DesignSkillIdentity | null
+  skillLoadState?: DesignSkillLoadState
   sourceArtifactPath?: string | null
   freshAgentThread?: boolean
   /** Set by the host when continuing from its durable, unfinished page. */
@@ -229,6 +284,7 @@ export interface DesignRunRequest {
     candidatePages?: string[]
     selectedPages?: string[]
   }
+  executionPlan?: DesignExecutionPlan
   /** Internal continuation metadata for a Design-scoped Goal turn. */
   goalTurn?: {
     goalId: string
@@ -796,15 +852,19 @@ export function firstDesignRunKind(
     skill?: DesignSkillReference | null
     hasExistingDesign?: boolean
     briefPending?: boolean
+    executionPlan?: DesignExecutionPlan
   } = {}
 ): "questions" | "canvas" | "image" | "agent" {
-  const { image, skill } = options
+  const { image, skill, executionPlan } = options
   if (
     options.briefPending ||
     (!options.hasExistingDesign && classifyDesignConversationIntent(prompt) === "read_only")
   )
     return "questions"
-  if (skill?.capabilities?.artifactMode === "group-package") return "questions"
+  if (
+    (skill?.capabilities?.artifactMode === "group-package" || executionPlan?.stageMinusOneOwner === "host") &&
+    executionPlan?.stageMinusOneAnswered !== true
+  ) return "questions"
   if (skill && skill.source !== "template") return "agent"
   if ((!skill || skill.source === "template") && !shouldSkipDesignQuestions(prompt))
     return "questions"
@@ -1086,6 +1146,10 @@ export function asDesignExecutionEvent(event: unknown): DesignExecutionEvent | n
             ? "error"
             : "success"
           : "running",
+    skillState:
+      raw.skillState === "selected" || raw.skillState === "validated" || raw.skillState === "loaded" || raw.skillState === "used" || raw.skillState === "error"
+        ? raw.skillState
+        : undefined,
     timestamp: typeof raw.timestamp === "number" ? raw.timestamp : Date.now()
   }
 }

@@ -25,6 +25,7 @@ import type { DesignArtifactPackageRef } from "../../../../shared/design-package
 import type { ModelInputModality } from "../../../../shared/model-catalog"
 import type { ModelRetryInfo } from "../../../../shared/model-retry-settings"
 import type { DesignSkillCapabilities } from "../../../../shared/design-skill-capabilities"
+import type { DesignSkillLoadState } from "../../../../shared/managed-design-session"
 import type { DesignReadOnlyTurn } from "../../../../shared/managed-design-session"
 
 export type FileAttachment = BaseFileAttachment & {
@@ -364,6 +365,7 @@ export interface DesignExecutionEvent {
   content?: string
   isError?: boolean
   status?: DesignExecutionStatus
+  skillState?: DesignSkillLoadState
   timestamp: number
 }
 

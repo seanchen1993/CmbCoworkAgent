@@ -119,6 +119,27 @@ export function validateLocalDependencies(root: string, routes: readonly DesignG
   return errors.length ? fail(...errors) : ok()
 }
 
+/** Validate only host-owned role markers. It deliberately avoids semantic text scanning. */
+export function validateScreenPurity(
+  root: string,
+  routes: readonly DesignGroupRoute[],
+  policy: "strict" | "allow-guide-content" = "strict"
+): GroupPackageValidationResult {
+  if (policy === "allow-guide-content") return ok()
+  const errors: string[] = []
+  for (const route of routes) {
+    const file = path.resolve(root, route.routePath)
+    if (!fs.existsSync(file)) continue
+    const html = fs.readFileSync(file, "utf8")
+    const roleMarker = html.match(/data-design-page-role\s*=\s*["']([^"']+)["']/i)?.[1]
+    if (roleMarker && roleMarker !== route.pageRole)
+      errors.push(`${route.routePath} 页面角色标记与路由不一致`)
+    if (route.pageRole === "screen" && /data-design-(?:operation-guide|guide-panel|guide-content)\s*=\s*["']?[^\s"'>]*/i.test(html))
+      errors.push(`${route.routePath} 将操作说明内容写入了 screen 页面`)
+  }
+  return errors.length ? fail(...errors) : ok()
+}
+
 export function validateOfflineLayout(root: string, routes: readonly DesignGroupRoute[]): GroupPackageValidationResult {
   return validateRouteManifest(routes).valid ? validateRelativeLinks(root, routes) : validateRouteManifest(routes)
 }

@@ -118,6 +118,13 @@ interface RequestUserInputToolContext {
   requestUserInputConfig?: HarnessRequestUserInputConfig
   enableBotQuestionOptions?: boolean
   designBinding?: { sessionId: string; runId: string; windowId: number }
+  toolName?: string
+  onResolved?: (receipt: {
+    requestId: string
+    answers: Record<string, unknown>
+    questionIds: string[]
+    toolName: string
+  }) => void
 }
 
 // The renderer has one pending question per thread. Queue only the trusted
@@ -187,6 +194,12 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           waitStarted = false
         }
         if ("autoResolved" in response) {
+          context.onResolved?.({
+            requestId: response.requestId,
+            answers: response.answers as Record<string, unknown>,
+            questionIds: input.questions.map((item) => item.id),
+            toolName: context.toolName === "AskUserQuestion" ? "request_user_input" : context.toolName ?? "request_user_input"
+          })
           return JSON.stringify(
             {
               status: "auto_resolved",
@@ -199,6 +212,12 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           )
         }
         if (response.ignored) {
+          context.onResolved?.({
+            requestId: response.requestId,
+            answers: {},
+            questionIds: input.questions.map((item) => item.id),
+            toolName: context.toolName === "AskUserQuestion" ? "request_user_input" : context.toolName ?? "request_user_input"
+          })
           return JSON.stringify(
             {
               status: "ignored",
@@ -212,6 +231,12 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             2
           )
         }
+        context.onResolved?.({
+          requestId: response.requestId,
+          answers: response.answers as Record<string, unknown>,
+          questionIds: input.questions.map((item) => item.id),
+          toolName: context.toolName === "AskUserQuestion" ? "request_user_input" : context.toolName ?? "request_user_input"
+        })
         return JSON.stringify(
           {
             status: "submitted",
@@ -257,7 +282,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
       }
     }),
     {
-      name: "request_user_input",
+      name: context.toolName ?? "request_user_input",
       description: `${
         allowAutoResolution
           ? "Request user input for one to ten short questions and wait for the response, with optional automatic resolution for non-blocking questions."

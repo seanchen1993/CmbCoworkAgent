@@ -86,6 +86,7 @@ vi.mock("electron-store", () => ({
 vi.mock("../storage", async (original) => ({
   ...(await original<typeof import("../storage")>()),
   getOpenworkDir: () => mocks.root,
+  getSkillsSources: () => [mocks.root],
   deleteThreadCheckpoint: vi.fn(),
   getCustomModelConfigs: () => [{ id: "test", apiKey: "test" }]
 }))
@@ -180,7 +181,12 @@ vi.mock("../services/design/browser-validation-runner", async (original) => ({
   validateDesignBrowserWithRetry: mocks.validate
 }))
 
-import { registerDesignHandlers } from "./design"
+import {
+  buildGroupPackageArtifactInstruction,
+  copyStagedPackageFiles,
+  parseDesignStageMinusOneOutputMode,
+  registerDesignHandlers
+} from "./design"
 
 const baseline =
   '<!DOCTYPE html><html><head><link rel="stylesheet" href="./assets/app.css"><style>body{font-family:Arial;margin:12px}.sidebar{width:180px}</style></head><body><nav id="sidebar">原导航</nav><main><h1>原页面</h1><button id="export">导出</button></main><script>window.originalBehavior=true</script></body></html>'
@@ -217,7 +223,7 @@ beforeEach(() => {
         const message = input.messages[0].content
         const draft = message.match(
           /(?:DESIGN (?:ARTIFACT FILE|CONTINUATION ARTIFACT)|唯一修复目标（文件已存在）：)\n([^\n]+)/
-        )?.[1]
+        )?.[1] ?? message.match(/For a single solution page, use this exact entry path:\n([^\n]+)/)?.[1]
         if (!draft) throw new Error("Missing working artifact path")
         const turn = { options, message, draft }
         turns.push(turn)
@@ -1012,6 +1018,104 @@ describe("local design import workspace", () => {
     expect(mocks.showOpenDialog).not.toHaveBeenCalled()
     mocks.showOpenDialog.mockResolvedValue({ canceled: true, filePaths: [] })
     await expect(stage(event, { ...request, workspacePath: boundWorkspace })).resolves.toMatchObject({ canceled: true })
+  })
+
+  it("keeps auto-mode staging questions skill-owned while group-package keeps host gates", () => {
+    const root = path.join(mocks.root, "stage-contract")
+    const stage = {
+      stageId: "stage",
+      root,
+      routesRoot: path.join(root, "routes"),
+      insightRoot: path.join(root, "insight"),
+      guideRoot: path.join(root, "guide"),
+      deliverablesRoot: path.join(root, "deliverables"),
+      runId: "run",
+      sessionId: "session"
+    }
+    const autoPrompt = buildGroupPackageArtifactInstruction(stage, {
+      artifactMode: "auto",
+      stageMinusOneOwner: "none",
+      stageTwoOwner: "skill"
+    })
+    expect(autoPrompt).toContain("Stage -1 is skill-owned")
+    expect(autoPrompt).toContain("Stage 2 is skill-owned")
+    expect(autoPrompt).toContain("request_user_input")
+    expect(autoPrompt).not.toContain("The host has completed the Stage -1 output-mode question")
+    expect(autoPrompt).not.toContain("The host owns Stage 2 page selection")
+
+    const groupPrompt = buildGroupPackageArtifactInstruction(stage, {
+      artifactMode: "group-package",
+      stageMinusOneOwner: "host",
+      stageMinusOneAnswered: true,
+      stageMinusOneMode: "insight-only",
+      stageTwoOwner: "host"
+    })
+    expect(groupPrompt).toContain("The normalized output mode is insight-only")
+    expect(groupPrompt).not.toContain("{}")
+    expect(groupPrompt).not.toContain("Stage -1 is skill-owned")
+    expect(groupPrompt).not.toContain("Stage 2 is skill-owned")
+  })
+
+  it("normalizes Stage -1 labels and preserves dynamic assets only for kept pages", () => {
+    expect(parseDesignStageMinusOneOutputMode({ output_mode: "Insight Only" })).toBe("insight-only")
+    expect(parseDesignStageMinusOneOutputMode("Solution Only")).toBe("solution-only")
+
+    const root = path.join(mocks.root, "dynamic-stage")
+    const stage = {
+      stageId: "stage",
+      root,
+      routesRoot: path.join(root, "routes"),
+      insightRoot: path.join(root, "insight"),
+      guideRoot: path.join(root, "guide"),
+      deliverablesRoot: path.join(root, "deliverables"),
+      runId: "run",
+      sessionId: "session"
+    }
+    fs.mkdirSync(path.join(root, "routes", "page-a", "assets", "icons"), { recursive: true })
+    fs.mkdirSync(path.join(root, "routes", "page-a", "chunks"), { recursive: true })
+    fs.mkdirSync(path.join(root, "routes", "page-b", "assets"), { recursive: true })
+    fs.writeFileSync(path.join(root, "routes", "page-a", "index.html"), "<main>page a</main>")
+    fs.writeFileSync(path.join(root, "routes", "page-a", "assets", "icons", "home.svg"), "<svg />")
+    fs.writeFileSync(path.join(root, "routes", "page-a", "chunks", "runtime.js"), "export default 1")
+    fs.writeFileSync(path.join(root, "routes", "page-b", "index.html"), "<main>page b</main>")
+    fs.writeFileSync(path.join(root, "routes", "page-b", "assets", "only-b.json"), "{}")
+    fs.mkdirSync(path.join(root, "routes", "assets"), { recursive: true })
+    fs.writeFileSync(path.join(root, "routes", "assets", "shared.json"), "{}")
+    fs.writeFileSync(path.join(root, "routes", "page-b", "assets", "orphan.svg"), "<svg />")
+    const destination = path.join(mocks.root, "dynamic-output")
+    copyStagedPackageFiles(stage, destination, new Set(["routes/page-a/index.html"]))
+    expect(fs.existsSync(path.join(destination, "routes/page-a/assets/icons/home.svg"))).toBe(true)
+    expect(fs.existsSync(path.join(destination, "routes/page-a/chunks/runtime.js"))).toBe(true)
+    expect(fs.existsSync(path.join(destination, "routes/page-b/index.html"))).toBe(false)
+    expect(fs.existsSync(path.join(destination, "routes/page-b/assets/only-b.json"))).toBe(false)
+    expect(fs.existsSync(path.join(destination, "routes/page-b/assets/orphan.svg"))).toBe(false)
+  })
+
+  it("stages a non-skill group request without requiring a Stage -1 gate", async () => {
+    onTurn = async (turn) => {
+      expect(turn.draft).toMatch(/[\\/]routes[\\/]index\.html$/)
+      throw new Error("stop after proving non-skill staging")
+    }
+    await expect(run({ groupPackage: { enabled: true, requestedBy: "explicit" } }, "")).rejects.toThrow(
+      "stop after proving non-skill staging"
+    )
+    expect(turns).toHaveLength(1)
+  })
+
+  it("still requires Stage -1 for an explicit group-package skill", async () => {
+    const skillPath = path.join(mocks.root, "group-skill", "SKILL.md")
+    fs.mkdirSync(path.dirname(skillPath), { recursive: true })
+    fs.writeFileSync(skillPath, "---\nname: group-skill\nartifact_mode: group-package\n---\n生成分组页面")
+
+    const events = await run({
+      skill: { name: "group-skill", path: skillPath },
+      groupPackage: { enabled: true, requestedBy: "skill" }
+    }, "")
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "error",
+      error: expect.stringContaining("请先完成 Stage -1 输出模式选择")
+    }))
+    expect(turns).toHaveLength(0)
   })
 })
 

@@ -301,7 +301,7 @@ export function DesignToRequirementDialog({
                       {page.title}
                       {page.pageRole && (
                         <span className="rounded bg-secondary px-2 py-0.5 text-xs text-secondary-foreground">
-                          {page.pageRole === "insight" ? "设计洞察" : page.pageRole === "screen" ? "页面" : page.pageRole === "modal" ? "弹层" : "画布"}
+                          {page.pageRole === "insight" ? "设计洞察" : page.pageRole === "screen" ? "主页面" : page.pageRole === "guide" ? "操作说明" : page.pageRole === "modal" ? "弹层" : "画布"}
                         </span>
                       )}
                       {page.displayLabel && page.displayLabel !== page.title && (

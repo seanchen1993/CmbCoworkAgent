@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { NativeSqliteAdapter } from "../../db/native-sqlite-adapter"
 import {
   createDesignState,
+  detectAllowGuideContentRequest,
+  detectGuideDesignRequest,
   firstDesignRunKind,
   normalizeDesignSkillReference,
   shouldUseReadOnlyAnswer,
@@ -180,6 +182,17 @@ describe("background design conversations", () => {
     const templateSkill = normalizeDesignSkillReference({ ...ref, source: "template" })!
     expect(normalizeDesignSkillReference(ref, { ...templateSkill, path: ` ${ref.path} ` })).toEqual(templateSkill)
     expect(firstDesignRunKind("html", "制作报表", { skill: ref })).toBe("agent")
+    expect(firstDesignRunKind("html", "制作报表", {
+      skill: { ...ref, capabilities: { artifactMode: "group-package", interactiveQuestions: true } },
+      executionPlan: { artifactMode: "group-package", stageMinusOneOwner: "host", stageTwoOwner: "host" }
+    })).toBe("questions")
+    expect(firstDesignRunKind("html", "制作报表", {
+      skill: { ...ref, capabilities: { artifactMode: "group-package", interactiveQuestions: true } },
+      executionPlan: { artifactMode: "group-package", stageMinusOneOwner: "host", stageMinusOneAnswered: true, stageTwoOwner: "host" }
+    })).toBe("agent")
+    expect(firstDesignRunKind("html", "制作报表", {
+      skill: { ...ref, capabilities: { artifactMode: "auto", interactiveQuestions: "auto" } }
+    })).toBe("agent")
     expect(firstDesignRunKind("html", "制作报表", { skill: templateSkill })).toBe("questions")
     expect(firstDesignRunKind("html", "直接生成报表", { skill: templateSkill })).toBe("agent")
     expect(normalizeDesignSkillReference({ ...ref, path: " " })).toBeNull()
@@ -195,6 +208,13 @@ describe("background design conversations", () => {
     h.manager.retry("ds_a", "template-retry")
     expect(h.store.get("ds_a")!.state.brief?.templateSkill).toEqual(templateSkill)
     expect(() => h.manager.setOutputMode("ds_a", "vector")).toThrow("页面模板仅支持 HTML")
+  })
+
+  it("upgrades only independent guides and preserves legitimate help-center screens", () => {
+    expect(detectGuideDesignRequest("请为订单页补充独立操作说明页")).toBe(true)
+    expect(detectGuideDesignRequest("请设计一个帮助中心页面")).toBe(false)
+    expect(detectAllowGuideContentRequest("请设计一个帮助中心页面")).toBe(true)
+    expect(detectAllowGuideContentRequest("请为订单页补充独立操作说明页")).toBe(false)
   })
 
   it.each(["html", "vector"] as const)(

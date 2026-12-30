@@ -170,7 +170,10 @@ function DesignExecutionPanel({
   const [historyPages, setHistoryPages] = useState(1)
   if (!events || events.length === 0) return null
 
-  const selectedSkills = events.filter((event) => event.kind === "used_skill" && event.name)
+  const selectedSkills = [...events.reduce((latest, event) => {
+    if (event.kind === "used_skill" && event.name) latest.set(event.name, event)
+    return latest
+  }, new Map<string, DesignExecutionEvent>()).values()]
   const resultsByToolCallId = new Map<string, DesignExecutionEvent>()
   for (const event of events) {
     if (event.kind === "tool_result" && event.toolCallId) {
@@ -242,19 +245,37 @@ function DesignExecutionPanel({
           marginBottom: calls.length > 0 ? 7 : 0,
         }}>
           <span style={{ fontSize: 12, fontWeight: 700, color: "var(--muted-foreground)" }}>技能</span>
-          {selectedSkills.map((skill) => (
-            <span key={skill.name} style={{
-              padding: "3px 8px",
-              borderRadius: 999,
-              background: "var(--background)",
-              color: "var(--foreground)",
-              border: `1px solid ${skill.status === "error" ? "var(--status-critical)" : skill.status === "success" ? "var(--status-nominal)" : "var(--status-info)"}`,
-              fontSize: 11,
-              fontWeight: 700,
-            }}>
-              {skill.name}{skill.status === "error" ? " 失败" : skill.status === "success" ? " 已读取" : " 读取中"}
-            </span>
-          ))}
+          {selectedSkills.map((skill) => {
+            const stateLabel = skill.skillState === "selected"
+              ? "已选择"
+              : skill.skillState === "validated"
+                ? "已验证"
+                : skill.skillState === "loaded"
+                  ? "已加载"
+                  : skill.skillState === "used"
+                    ? "已执行"
+                    : skill.status === "error"
+                      ? "失败"
+                      : "处理中"
+            const stateColor = skill.skillState === "error" || skill.status === "error"
+              ? "var(--status-critical)"
+              : skill.skillState === "used"
+                ? "var(--status-nominal)"
+                : "var(--status-info)"
+            return (
+              <span key={skill.name} style={{
+                padding: "3px 8px",
+                borderRadius: 999,
+                background: "var(--background)",
+                color: "var(--foreground)",
+                border: `1px solid ${stateColor}`,
+                fontSize: 11,
+                fontWeight: 700,
+              }}>
+                {skill.name} {stateLabel}
+              </span>
+            )
+          })}
         </div>
       )}
 

@@ -71,6 +71,33 @@ describe("GroupExportService", () => {
     expect(result.success).toBe(true)
   })
 
+  it("preserves the guide role in folder and ZIP manifests", async () => {
+    const root = temp()
+    const { session } = fixture(root)
+    const guideId = "ds_guide"
+    const guideArtifact = path.join(root, ".cmb-design", `${guideId}_design-main`, "index.html")
+    fs.mkdirSync(path.dirname(guideArtifact), { recursive: true })
+    fs.writeFileSync(guideArtifact, "<html><body>guide</body></html>")
+    const guide: DesignSessionSnapshot = {
+      ...session,
+      id: guideId,
+      meta: { ...session.meta, id: guideId, title: "操作说明" },
+      state: { ...createDesignState(), html: "<html><body>guide</body></html>", artifactPath: guideArtifact }
+    }
+    const route: DesignGroupRoute = {
+      groupId: "dg_export", routePath: "guide/help.html", sessionId: guideId,
+      pageRole: "guide", sourceEntryPath: "index.html", revision: 1, createdAt: 1, updatedAt: 1
+    }
+    const service = new GroupExportService({ listRoutes: () => [route], listSessions: () => [guide], fallbackRoot: root })
+    const folder = path.join(root, "guide-folder")
+    const result = await service.export({ groupId: "dg_export", format: "folder", destinationPath: folder })
+    expect(result.success).toBe(true)
+    expect(result.manifest?.routes[0]?.pageRole).toBe("guide")
+    const zip = path.join(root, "guide.zip")
+    const zipped = await service.export({ groupId: "dg_export", format: "zip", destinationPath: zip })
+    expect(zipped.manifest?.routes[0]?.pageRole).toBe("guide")
+  })
+
   it("fails clearly when a group revision changes during materialization", async () => {
     const root = temp(); const { session, route } = fixture(root); let calls = 0
     const service = new GroupExportService({
