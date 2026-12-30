@@ -30,6 +30,7 @@ export function validatePluginManifest(raw: unknown): PluginManifest | null {
   if (typeof obj.name !== "string" || !obj.name.trim()) return null
   return {
     name: obj.name,
+    ...(obj.python === "builtin" || obj.python === "system" ? { python: obj.python } : {}),
     version: typeof obj.version === "string" ? obj.version : undefined,
     description: typeof obj.description === "string" ? obj.description : undefined,
     useScenario: typeof obj.useScenario === "string" ? obj.useScenario : undefined,

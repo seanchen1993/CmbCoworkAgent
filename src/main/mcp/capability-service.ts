@@ -1,6 +1,8 @@
 import { createHash } from "crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
+import { builtinPython, pluginCommand, pluginEnv, pluginPythonMode } from "../plugins/python"
+import { resolveMarketRuntimePath } from "../services/market-content"
 import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
 import { usesBundledPlaywrightCatalog } from "../browser/cdp/browser-playwright-mcp-connector"
 import playwrightCatalog from "../browser/cdp/playwright-mcp-catalog.generated.json"
@@ -33,6 +35,8 @@ interface CapabilitySource {
   priority: number
   scope: "global" | "plugin-active" | "plugin-installed"
   pluginId?: string
+  pythonRoot?: string
+  pythonMode?: "builtin" | "system"
   fallback?: McpFallbackPolicy
   serverConfig: Record<string, unknown>
   bundledPlaywright?: boolean
@@ -55,6 +59,8 @@ function toPluginSources(): CapabilitySource[] {
     const configPath = join(plugin.path, ".mcp.json")
     const servers = parseMcpJsonFile(configPath)
     if (!servers) continue
+    const pythonMode = Object.values(servers).some(server => server.command)
+      ? pluginPythonMode(plugin.path) : undefined
 
     for (const [serverName, serverConfig] of Object.entries(servers)) {
       sources.push({
@@ -65,6 +71,8 @@ function toPluginSources(): CapabilitySource[] {
         priority: serverConfig.priority ?? 50,
         scope: serverConfig.scope ?? "plugin-active",
         pluginId: plugin.id,
+        pythonRoot: pythonMode && serverConfig.command ? plugin.path : undefined,
+        pythonMode: serverConfig.command ? pythonMode : undefined,
         fallback: normalizeFallbackPolicy(serverConfig.fallback),
         serverConfig: buildPluginServerConfig(serverConfig, userInfo)
       })
@@ -165,6 +173,8 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         priority: source.priority,
         scope: source.scope,
         pluginId: source.pluginId,
+        pythonRoot: source.pythonRoot,
+        pythonMode: source.pythonMode,
         fallback: source.fallback,
         bundledPlaywrightVersion: source.bundledPlaywright ? playwrightCatalog.version : undefined,
         serverConfig: source.serverConfig
@@ -405,9 +415,27 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
     const mcpServers: Record<string, Connection> = {}
     const browserClients = new Map<string, DeferredPlaywrightClient>()
+    // Resolve only on connection creation. A broken opt-in must not disable other servers.
+    let python: ReturnType<typeof builtinPython> | undefined
     for (const source of sources) {
       const config = source.serverConfig as Connection
-      if (source.bundledPlaywright) {
+      if (source.pythonRoot && config.transport === "stdio") {
+        try {
+          const runtime = source.pythonMode === "builtin" ? await (python ??= builtinPython()) : undefined
+          const root = resolveMarketRuntimePath(source.pythonRoot)
+          const expand = (s: string) => s.replace(/\$\{(?:CLAUDE_)?PLUGIN_ROOT\}/g, () => root)
+          mcpServers[source.providerKey] = {
+            ...config,
+            command: pluginCommand(expand(config.command), runtime),
+            args: config.args?.map(expand),
+            cwd: root,
+            env: pluginEnv(Object.fromEntries(Object.entries(config.env ?? {}).map(([key, value]) =>
+              [key, expand(value)])), runtime)
+          }
+        } catch (error) {
+          console.error("[MCP] 插件 Python 启动失败", source.providerKey, error)
+        }
+      } else if (source.bundledPlaywright) {
         browserClients.set(
           source.providerKey,
           new DeferredPlaywrightClient(source.providerKey, config)
@@ -433,6 +461,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       const seeds: McpCapabilitySeed[] = []
 
       for (const source of sources) {
+        if (source.pythonRoot && !mcpServers[source.providerKey]) continue
         const serverTools: Array<Record<string, unknown>> = source.bundledPlaywright
           ? playwrightCatalog.tools
           : await listServerTools(client!, source.providerKey)

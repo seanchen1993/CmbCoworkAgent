@@ -1,10 +1,10 @@
 import "./windows-fixture"
 import { generateKeyPairSync, sign, createHash } from "node:crypto"
-import { readFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, readFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
-import { createRuntimeDiscovery, resolveRuntime, moduleGuide } from "./environment"
+import { createRuntimeDiscovery, resolveRuntime, moduleGuide, pluginInterpreter } from "./environment"
 
 import { RuntimeCache, TurnSnapshots, verify, withRuntimeSnapshot } from "./trust"
 import { RuntimeFailure } from "./failure"
@@ -41,6 +41,40 @@ const save = async (m: unknown) => {
   await writeFile(join(root, "manifest.json"), raw)
   await writeFile(join(root, "manifest.sig"), sign(null, raw, privateKey))
 }
+it("validates plugin interpreters and rejects changed aliases or C even after reuse", async () => {
+  const m = fixture()
+  await expect(pluginInterpreter(root)).rejects.toThrow()
+  const aliases = process.platform === "win32" ? ["python.exe", "python3.exe"] : ["bin/python", "bin/python3"]
+  for (const file of aliases) {
+    await mkdir(dirname(join(root, file)), { recursive: true })
+    await writeFile(join(root, file), "exe")
+    Object.assign(m.files, { [file]: hash("exe") })
+  }
+  await save(m)
+  if (process.platform !== "win32") {
+    for (const file of [m.python, ...aliases]) await chmod(join(root, file), 0o700)
+  }
+  const run = () => pluginInterpreter(root)
+  const [first, second] = await Promise.all([run(), run()])
+  expect(first).toEqual(second)
+  expect(first).toEqual({ python: join(root, "python"), vendor: join(root, "vendor"), extra: join(root, "extra") })
+  if (process.platform !== "win32") {
+    await chmod(join(root, aliases[1]), 0o600)
+    await expect(run()).rejects.toThrow()
+    await chmod(join(root, aliases[1]), 0o700)
+  }
+  await writeFile(join(root, aliases[1]), "altered")
+  await expect(run()).rejects.toThrow()
+  await writeFile(join(root, aliases[1]), "exe")
+  await expect(run()).resolves.toEqual(first)
+  await writeFile(join(root, "extra", "numpy", "unexpected.py"), "unlisted")
+  await expect(run()).rejects.toThrow()
+  await rm(join(root, "extra", "numpy", "unexpected.py"))
+  await expect(run()).resolves.toEqual(first)
+  await writeFile(join(root, "extra", name), "altered")
+  await expect(run()).rejects.toThrow()
+})
+
 const resolve = () => resolveRuntime(root)
 const discovery = () => createRuntimeDiscovery(root, new AbortController().signal)
 beforeEach(async () => {

@@ -13,7 +13,7 @@ import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
 const root = resolve(import.meta.dirname, "../..")
 
-export async function withFormatSession({ route, direct = false, defaultTools = false, respond, onError, tls }, run) {
+export async function withFormatSession({ route, direct = false, defaultTools = false, respond, onError, tls, preparePlugins }, run) {
   const room = route === "group"
   const profile = await mkdtemp(join(tmpdir(), "matrix-"))
   const models = room ? ["image-history", "qa-text"] : ["image-history"]
@@ -103,6 +103,7 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
       ]
     })
     await new Promise((done) => server.listen(0, "127.0.0.1", done))
+    await preparePlugins?.({ profile, plugin, home: env.CMB_COWORK_AGENT_HOME })
     app = await _electron.launch({
       executablePath: packaged || (process.platform === "win32"
         ? join(root, "tests/support/electron-launcher.cmd")

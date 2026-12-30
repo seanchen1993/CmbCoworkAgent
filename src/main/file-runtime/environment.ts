@@ -1,5 +1,5 @@
 import { createHash, createPublicKey, verify as verifySignature } from "node:crypto"
-import { readFile } from "node:fs/promises"
+import { access, constants, readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { runFileProgram } from "./runner"
 
@@ -125,6 +125,39 @@ function parseCatalog(raw: Buffer, generation: string) {
   if (m.c) Object.freeze(m.c)
   parsed = { m: Object.freeze(m), generation }
   return parsed
+}
+
+// Plugin children (including long-lived MCP servers) use the installed tree,
+// never a file task's disposable sandbox snapshot. Reuse unchanged hashes.
+function pluginInventory(key: string) {
+  const index = () => ({ names: [] as string[], stamps: new Map<string, string>() })
+  return { key, stamps: new Map<string, string>(), base: index(), extra: index() }
+}
+let pluginCheck: (ReturnType<typeof pluginInventory> & { pending?: Promise<void> }) | undefined
+
+export async function pluginInterpreter(root: string) {
+  check(root)
+  const { m, generation } = await catalog(root)
+  check(m.c)
+  validatePack(m.c, m.modules)
+  const names = process.platform === "win32" ? ["python.exe", "python3.exe"] : ["bin/python", "bin/python3"]
+  check(names.every(name => Object.hasOwn(m.files, name)))
+  const key = join(root, generation)
+  if (pluginCheck?.key !== key) pluginCheck = pluginInventory(key)
+  const entry = pluginCheck
+  const extra = join(root, "extra")
+  if (!entry.pending) {
+    const pack = m.c
+    entry.pending = verify(root, m.files, true, "full", entry.stamps, "B", entry.base)
+      .then(() => verify(extra, pack.files, false, "full", entry.stamps, "C", entry.extra))
+      .finally(() => { entry.pending = undefined })
+  }
+  await entry.pending
+  // A POSIX shell skips a non-executable PATH candidate and can silently
+  // launch the system Python even if all file hashes still match.
+  if (process.platform !== "win32")
+    await Promise.all([m.python, ...names].map(name => access(join(root, name), constants.X_OK)))
+  return { python: join(root, m.python), vendor: join(root, "vendor"), extra }
 }
 
 // Advertise signed module names without reading attachment bytes, probing

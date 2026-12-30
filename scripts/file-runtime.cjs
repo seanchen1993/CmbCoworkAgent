@@ -91,6 +91,12 @@ function signMachO(root, files, identity) {
   }
 }
 
+function pythonAliases(python) {
+  if (python === "python.exe") return ["python3.exe"]
+  if (python === "bin/python3.12") return ["bin/python", "bin/python3"]
+  return []
+}
+
 function prepare(dir, source, python, extra, options = {}) {
   assert(
     source && python && extra,
@@ -125,6 +131,12 @@ function prepare(dir, source, python, extra, options = {}) {
       { stdio: "inherit" }
     )
     assert.deepEqual(inventory(stage), files, "Python changed staged files")
+    // Standalone Python strips POSIX symlinks. Keep ordinary, signed launchers
+    // so subprocesses can use either spelling without a shell wrapper.
+    for (const name of pythonAliases(python)) {
+      fs.copyFileSync(path.join(stage, python), path.join(stage, name), fs.constants.COPYFILE_EXCL)
+      files[name] = files[python]
+    }
     if (process.platform === "win32") files[sandbox.launcher] = sandbox.compile(stage)
     if (process.platform === "linux")
       Object.assign(files, require("./file-sandbox-linux.cjs").install(stage))
@@ -231,6 +243,8 @@ function verifyRuntime(dir, destination, target, required, allowCopy = true) {
   assert.deepEqual(manifest.modules, modules(lock.b))
   assert.deepEqual(manifest.c.modules, modules(lock.c))
   assert(Object.hasOwn(manifest.files, manifest.python))
+  for (const name of pythonAliases(manifest.python))
+    assert(Object.hasOwn(manifest.files, name), `Missing ${name}. Rebuild and sign the file runtime stage.`)
   const files = mergedFiles(manifest)
   // Copy approved, pre-signed binaries after extraResources transformations.
   // Re-signing the interpreter here would invalidate the digest embedded in ASAR.

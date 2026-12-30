@@ -38,6 +38,48 @@ test("only development packaging may omit the entire stage", (t) => {
   assert.throws(() => runtime.verifyRuntime(root, dest, target, false), /ENOENT/)
 })
 
+for (const [interpreter, aliases] of [
+  ["python.exe", ["python3.exe"]],
+  ["bin/python3.12", ["bin/python", "bin/python3"]]
+]) {
+  test(`plugin Python aliases for ${interpreter} are regular files in the signed inventory`, (t) => {
+    const { root, b, c, stage } = fixture(t)
+    fs.mkdirSync(join(b, "bin"))
+    fs.renameSync(join(b, "python"), join(b, interpreter))
+    t.mock.method(childProcess, "execFileSync", () => {})
+    runtime.prepare(root, b, interpreter, c)
+    const { files } = JSON.parse(fs.readFileSync(join(stage, "manifest.json")))
+    for (const name of aliases) {
+      assert.equal(files[name], files[interpreter])
+      assert.ok(fs.lstatSync(join(stage, name)).isFile())
+      assert.equal(fs.readFileSync(join(stage, name), "utf8"), "fixture")
+    }
+    // Recreate a correctly signed previous-generation stage without aliases.
+    const file = join(stage, "manifest.json")
+    const manifest = JSON.parse(fs.readFileSync(file))
+    for (const name of aliases) {
+      fs.unlinkSync(join(stage, name))
+      delete manifest.files[name]
+    }
+    const lock = JSON.parse(fs.readFileSync(join(root, "lock.json")))
+    delete manifest.id
+    manifest.id = createHash("sha256").update(JSON.stringify([lock.python, manifest])).digest("hex")
+    fs.writeFileSync(file, JSON.stringify(manifest))
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+    const pem = join(root, "runtime-public.pem")
+    fs.writeFileSync(pem, publicKey.export({ type: "spki", format: "pem" }))
+    const prev = process.env.CMB_FILE_RUNTIME_PUBLIC_KEY
+    t.after(() => {
+      if (prev === undefined) delete process.env.CMB_FILE_RUNTIME_PUBLIC_KEY
+      else process.env.CMB_FILE_RUNTIME_PUBLIC_KEY = prev
+    })
+    process.env.CMB_FILE_RUNTIME_PUBLIC_KEY = pem
+    runtime.signRuntime(root, privateKey.export({ type: "pkcs8", format: "pem" }))
+    assert.throws(() => runtime.verifyRuntime(root, stage, target, true), /Rebuild and sign/)
+
+  })
+}
+
 test("B pins C separately and rejects wrong platform, altered or extra files", async (t) => {
   const { root, b, c, dest, stage } = fixture(t)
   t.mock.method(childProcess, "execFileSync", (exe, args) => {

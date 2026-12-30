@@ -844,6 +844,7 @@ export interface HeartbeatConfig {
 // Plugin types
 export interface PluginManifest {
   name: string
+  python?: "builtin" | "system"
   version?: string
   description?: string
   useScenario?: string

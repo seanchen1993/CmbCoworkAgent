@@ -2,6 +2,7 @@ import { isModelAvailable } from "../../shared/model-catalog"
 import { getModelClientOptions } from "../models/connection"
 import { prepareMarketCommand, resolveMarketRuntimePath } from "../services/market-content"
 import { spawn } from "node:child_process"
+import { builtinPython, pluginEnv, pluginPythonMode } from "../plugins/python"
 import { ChatOpenAI } from "@langchain/openai"
 import { HumanMessage, SystemMessage } from "@langchain/core/messages"
 import { withHookBridge } from "./bridge"
@@ -1360,7 +1361,19 @@ async function executeSyncHook(
       const builtPayload = buildHookStdinPayload(event, context, hook)
       if (diagnostic) stdinPayload = builtPayload
       const cwd = getCommandCwd(context)
-      const env = buildHookEnv(event, context, hook)
+      let env = buildHookEnv(event, context, hook)
+      // A global/workspace hook may observe another plugin's skill event.
+      const owner = (hook as ScopedHook).pluginRoot
+      if (pluginPythonMode(owner) === "builtin") {
+        try {
+          env = pluginEnv(env, await waitForAbort(builtinPython(), signal ?? dispatchSignal))
+        } catch (error) {
+          signal?.throwIfAborted()
+          dispatchSignal?.throwIfAborted()
+          return commandStartFailure((error as Error).message)
+        }
+        signal?.throwIfAborted()
+      }
       if (commandWorkspaceKey && context.sessionId && event !== "SessionEnd") {
         releaseSideCommand = trackSideThreadHook(context.sessionId, commandWorkspaceKey)
       }
