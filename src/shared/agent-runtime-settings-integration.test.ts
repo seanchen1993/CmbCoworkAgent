@@ -152,7 +152,7 @@ describe("agent runtime settings integration", () => {
       ...Object.values(dependencies)
     )
     try {
-      expect(read()).toEqual(defaults)
+      expect(read()).toEqual({ ...defaults, streamReview: true })
       expect(() => handler!({ sender: { id: 8 } }, "off")).toThrow("main window")
       expect(() => handler!({ sender: { id: 7 } }, "bogus")).toThrow("Invalid")
       expect(stored.size).toBe(0)
@@ -178,6 +178,9 @@ describe("agent runtime settings integration", () => {
     expect(generalPanel).toContain("await window.electron.setDecisionFeatures(value)")
     const detection = sourceBetween(generalPanel, ">异常检测与自动恢复</h2>", ">决策模型调用</h2>")
     expect(detection).toContain("使用决策模型复核")
+    expect(detection).toContain(
+      "checked={hasDecisionModel && localDetection && decisionFeatures.streamReview}"
+    )
     expect(detection).toContain("任务提前停止检测")
     expect(generalPanel).not.toContain("仅观察记录")
     const access = sourceBetween(generalPanel, ">决策模型调用</h2>", "<ModelRetryPanel")
