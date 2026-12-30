@@ -7,6 +7,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { _electron } from "playwright"
+import { openBotChats } from "./open-bot-chats.cjs"
 import { newProject } from "./deferred-attachment-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
 
@@ -173,8 +174,8 @@ export async function withFormatSession({ route, direct = false, defaultTools = 
         return bots[0].threadId
       }, models)
       await page.reload({ waitUntil: "domcontentloaded" })
-      await page.getByText("Bots", { exact: true }).first().click()
-      await page
+      const chats = await openBotChats(page)
+      await chats
         .getByRole("button", { name: room ? "Probe Room" : "Probe image-history", exact: true })
         .filter({ visible: true })
         .first()
