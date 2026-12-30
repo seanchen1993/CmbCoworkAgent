@@ -1,12 +1,6 @@
 import { useId, useState } from "react"
 import { ArrowRight, RefreshCw } from "lucide-react"
-import {
-  botMentionHint,
-  configurablePublicationMode,
-  groupMentionHint,
-  groupPublicationOptions,
-  publicationModeLabels
-} from "@/lib/bot-group-publication"
+import { configurablePublicationMode, groupPublicationOptions, publicationModeLabels } from "@/lib/bot-group-publication"
 import type { BotDefinition } from "../../../../shared/bots/contracts"
 import { usesBotMainThread, type BotImBinding, type BotImConversation, type BotChannelMode, type BotGroupPublicationMode } from "../../../../shared/bots/im-channel"
 
@@ -135,7 +129,6 @@ export function BotGroupSyncOptions({ group, mode, busy, saveMode }:
           <span><strong>{title}</strong><small id={descriptionId}>{description}</small></span>
         </label>
       })}
-      <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{groupMentionHint}{botMentionHint}</p>
       {saveError && <p role="alert">{saveError}</p>}
     </fieldset>
 }
