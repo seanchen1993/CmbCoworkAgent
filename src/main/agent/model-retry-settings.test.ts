@@ -6,6 +6,7 @@ import {
   type ModelRetryInfo
 } from "../../shared/model-retry-settings"
 import * as storage from "../storage"
+import { extractErrorDetail } from "./failover"
 import { FileAccessError } from "../file-runtime/failure"
 import { createRetryingFetch, getModelInstance } from "./runtime"
 import { runWorkflowSubagent } from "./workflow/subagent"
@@ -144,6 +145,16 @@ describe("managed session model retries", () => {
     await expect(request(endpoint)).rejects.toThrow("待核对")
     expect(onRetry).not.toHaveBeenCalled()
     expect(send).toHaveBeenCalledOnce()
+  })
+
+  it("does not suggest changing API keys for local file revocations", () => {
+    const reason = new FileAccessError("account").message
+    for (const error of [new Error("403 " + reason), { status: 403, error: { message: reason } }]) {
+      const detail = extractErrorDetail(error)
+      expect(detail).toMatchObject({ status: 403, statusLabel: "文件任务授权已失效", reason })
+      expect(detail.hint).toBeUndefined()
+    }
+    expect(extractErrorDetail(new Error("403 Forbidden")).hint).toContain("API Key")
   })
 
   it("reports a local file revocation without retrying or forwarding arbitrary errors", async () => {

@@ -7,6 +7,11 @@ const accessErrors = {
   policy: "文件任务的执行权限已变化，请确认权限后重新发起。"
 } as const
 
+// SDK wrappers may preserve only the HTTP status and the message.
+export function fileAccessReason(message?: string) {
+  return Object.values(accessErrors).find(reason => message === reason || message === "403 " + reason)
+}
+
 export class FileAccessError extends Error {
   constructor(reason: keyof typeof accessErrors) {
     super(accessErrors[reason])

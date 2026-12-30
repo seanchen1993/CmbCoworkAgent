@@ -1,3 +1,4 @@
+import { fileAccessReason } from "../file-runtime/failure"
 import { FileModelError, getModelFetchError, MODEL_STREAM_IDLE_TIMEOUT, type FetchErrorInfo } from "../models/model-fetch-error"
 import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
@@ -648,6 +649,8 @@ export function extractErrorDetail(
   // Prefer the fetch-layer raw body (schema-independent), then the SDK's parsed
   // body, then the provider message, then the dictionary label.
   const bodyReason = extractBodyReason(fetchDetail?.rawBody) ?? reasonFromErrorObject(error)
+  const revoked = status === 403 && fileAccessReason(bodyReason ?? providerMessage)
+  if (revoked) return { code, status, statusLabel: "文件任务授权已失效", reason: revoked }
   // Unwrap errorMsg before IM removes embedded JSON. Preserve the original HTTP
   // status and hook classification, and use the rate-limit label only for this gateway code.
   const gateway = status === 485
