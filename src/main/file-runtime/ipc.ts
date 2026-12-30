@@ -140,10 +140,7 @@ export function registerFileRuntime(ipc: IpcMain, trusted: (e: IpcMainInvokeEven
 
 function saveTarget(win: BrowserWindow, name: string, format: string) {
   return dialog.showSaveDialog(win, {
-    title:
-      format === "pdf"
-        ? "另存静态 PDF（仅页面图像，不保留文字层、批注或表单）"
-        : "另存模型生成的文件（不覆盖已有文件）",
+    title: "另存模型生成的文件（不覆盖已有文件）",
     defaultPath: name,
     filters: [{ name: format, extensions: [format] }]
   })

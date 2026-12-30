@@ -22,28 +22,56 @@ def table(**formula):
     return buf
 
 
-class StaticOutputs(unittest.TestCase):
+class OutputSafety(unittest.TestCase):
     def test_plain_table(self):
         checks["check_office"](table(), "xlsx")
 
     def test_table_formulas(self):
         for field in ("calculatedColumnFormula", "totalsRowFormula"):
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                checks["check_office"](table(**{field: TableFormula(attr_text="1+1")}), "xlsx")
+            checks["check_office"](table(**{field: TableFormula(attr_text="1+1")}), "xlsx")
+            with self.subTest(field=field), self.assertRaises(checks["UnsafeOutput"]):
+                checks["check_office"](table(**{field: TableFormula(attr_text="WEBSERVICE(A1)")}), "xlsx")
 
     def test_pivot_attribute(self):
         buf = table()
         with ZipFile(buf, "a") as archive:
             archive.writestr("xl/pivotCache/pivotCacheDefinition1.xml",
-                             '<cacheField name="a" formula="1+1"/>')
+                             '<cacheField name="a" formula="RTD(1)"/>')
         with self.assertRaises(ValueError):
             checks["check_office"](buf, "xlsx")
+
+    def test_filter_and_active_content(self):
+        book = Workbook()
+        sheet = book.active
+        sheet.append(["label", "value"])
+        sheet.append(["sample", "=SUM(1,2)"])
+        sheet.auto_filter.ref = "A1:B2"
+        buf = BytesIO()
+        book.save(buf)
+        checks["check_office"](buf, "xlsx")
+        with ZipFile(buf, "a") as archive:
+            archive.writestr("xl/vbaProject.bin", b"macro")
+        with self.assertRaises(checks["UnsafeOutput"]):
+            checks["check_office"](buf, "xlsx")
+
+    def test_only_dangerous_fields(self):
+        scan = checks["check_office_xml"]
+        scan(b'<fldSimple instr="PAGE"/>')
+        scan(b'<f>TEXTJOIN("|",1,A2:B4)</f>')
+        for xml in [b'<f>cmd|something!A1</f>', b'<f>WEBSER&#86;ICE(A1)</f>',
+                    b'<definedName>[1]Sheet1!A1</definedName>',
+                    b'<p><instrText>DD</instrText><instrText>EAUTO cmd</instrText></p>',
+                    b'<Relationship Type="hyperlink" TargetMode="External" Target="file:///a"/>',
+                    b'<!DOCTYPE data><data/>']:
+            with self.subTest(xml=xml), self.assertRaises(checks["UnsafeOutput"]):
+                scan(xml)
 
     def test_regional_separators(self):
         for body in ["sep=;\nlabel;=1+1", "a; +1+1", 'a,"@test"', "a\t＝1+1"]:
             with self.subTest(body=body), self.assertRaises(ValueError):
-                checks["check_delimited"](body, ",")
-        checks["check_delimited"]("a,b\n1,-2.5", ",")
+                checks["check_delimited"](body)
+        checks["check_delimited"]("a,b\n1,-2.5")
+        checks["check_delimited"]('a,"partial')
 
 
 if __name__ == "__main__":

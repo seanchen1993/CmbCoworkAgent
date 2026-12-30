@@ -49,135 +49,208 @@ def restrict():
         raise RuntimeError()
 
 
+# This runs in a separate, read-only sandbox. Inspect security-sensitive
+# metadata only. Never execute model code, render pages or rewrite outputs.
+class UnsafeOutput(ValueError):
+    pass
+
+
+def safe_link(value):
+    from urllib.parse import urlsplit
+    url = urlsplit(value)
+    return (url.scheme in ("http", "https") and url.hostname and
+            url.username is None and "\\" not in value)
+
+
 def check_image(path, fmt):
     from PIL import Image
     with Image.open(path, formats=["PNG" if fmt == "png" else "JPEG"]) as image:
-        if image.width*image.height > 16000000 or getattr(image,"is_animated",False):
-            raise ValueError()
-        image.load()
+        if image.width * image.height > 16000000 or getattr(image, "is_animated", False):
+            raise UnsafeOutput(83)
 
 
-def check_office(path, fmt):
-    import io
+def check_office_xml(data):
     import re
-    import zipfile
-    import xml.etree.ElementTree as ET
     from urllib.parse import unquote
+    from xml.parsers import expat
+
+    # A streaming parser avoids building a worksheet tree. Expat resolves
+    # character references; disallow DTDs before processing any declarations.
+    parser = expat.ParserCreate(namespace_separator="}")
+    fields = []
+    formula = []
+    capture = None
+
+    def reject(*_):
+        raise UnsafeOutput(80)
+
+    def local(name):
+        return name.rsplit("}", 1)[-1].lower()
+
+    def check_formula(value):
+        # Local formulas, structured references, charts and defined names
+        # (including the hidden auto-filter range) do not need recalculation.
+        code = re.sub(r'"(?:[^"]|"")*"', '""', value)
+        if re.search(r"(?i)\||\[[^\]]+\][^!(),+*/-]*!|(?<![a-z0-9_])(?:WEBSERVICE|RTD|CALL|"
+                     r"REGISTER(?:\.ID)?|EXEC|EVALUATE|RUN|DDE|HYPERLINK|IMAGE|SQL\.REQUEST|"
+                     r"FORMULA(?:\.FILL)?|SET\.NAME|FOPEN|FWRITE|SEND\.KEYS|ON\.TIME)\s*\(", code):
+            raise UnsafeOutput(81)
+
+    def start(name, attrs):
+        nonlocal capture
+        if capture is not None:
+            reject()
+        tag = local(name)
+        if tag in {"ddelink", "externalbook", "querytable", "webpr", "dbpr", "olelink",
+                   "macrosheet", "dialogsheet", "oleobject", "object", "control", "altchunk",
+                   "externalreference", "connection", "script", "attachedtemplate"}:
+            reject()
+        if tag in {"definedname", "f"} or "formula" in tag:
+            capture = formula
+        elif tag in {"instrtext", "delinstrtext"}:
+            capture = fields
+        for key, value in attrs.items():
+            key = local(key)
+            if "formula" in key:
+                check_formula(value)
+            elif key == "instr":
+                fields.append(value)
+            elif key == "contenttype" and re.search("macro|vba|activex|oleobject", value, re.I):
+                reject()
+            elif key == "action" and re.search("macro|program|ole|file:", unquote(value), re.I):
+                reject()
+        if tag == "relationship":
+            target = unquote(attrs.get("Target", ""))
+            kind = attrs.get("Type", "").lower().rsplit("/", 1)[-1]
+            if kind in {"vbaproject", "oleobject", "control", "attachedtemplate", "externallink"}:
+                reject()
+            if attrs.get("TargetMode", "Internal") != "Internal":
+                if kind != "hyperlink" or not safe_link(target):
+                    raise UnsafeOutput(81)
+            elif not target or ":" in target or "//" in target or "\\" in target:
+                raise UnsafeOutput(81)
+
+    def end(name):
+        nonlocal capture
+        if capture is formula:
+            check_formula("".join(formula))
+            formula.clear()
+        capture = None
+
+    parser.StartDoctypeDeclHandler = reject
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = lambda text: capture.append(text) if capture is not None else None
+    parser.Parse(data, True)
+    # Word field codes may be split across several formatted runs.
+    if fields and re.search(r"(?i)\b(?:DDE(?:AUTO)?|INCLUDETEXT|INCLUDEPICTURE|LINK|DATABASE|"
+                            r"MACROBUTTON|RD)\s|(?:file|javascript|data|ms-msdt):|\\\\", "".join(fields)):
+        raise UnsafeOutput(81)
+
+
+def check_office(path, fmt, remaining=None):
+    import hashlib
+    import zipfile
+    embedded = remaining is not None
+    if not embedded:
+        remaining = [128 * 1024**2, 2048]
     with zipfile.ZipFile(path) as archive:
         names = set()
-        total = 0
         for item in archive.infolist():
-            name = item.filename
-            total += item.file_size
-            if total > 128*1024**2:
+            name = item.filename.lower()
+            remaining[0] -= item.file_size
+            remaining[1] -= 1
+            if min(remaining) < 0:
                 sys.exit(79)
-            if (len(names) >= 2048 or item.flag_bits & 1 or
-                name.lower() in names or name.startswith("/") or ".." in name.split("/") or
-                "\\" in name or ":" in name or item.orig_filename != name):
-                raise ValueError()
-            names.add(name.lower())
+            if (item.flag_bits & 1 or name in names or name.startswith("/") or
+                ".." in name.split("/") or "\\" in name or ":" in name or
+                item.orig_filename != item.filename):
+                raise UnsafeOutput(80)
+            names.add(name)
             if item.is_dir():
                 continue
-            data = archive.read(item)
-            if name.lower().endswith((".jpg", ".jpeg", ".png")):
-                check_image(io.BytesIO(data), name.split(".")[-1].lower())
-                continue
-            # The bundled python-pptx 1.0.2 template includes one printer settings blob.
-            if fmt == "pptx" and name == "ppt/printerSettings/printerSettings1.bin":
-                import hashlib
-                if hashlib.sha256(data).hexdigest() == "d7768f87e07d29634782e448ece1cddd05a52b9499254222b1190bc8f6dc579e":
+            if name.endswith((".jpg", ".jpeg", ".png")):
+                with archive.open(item) as image:
+                    check_image(image, name.rsplit(".", 1)[1])
+            elif name.endswith((".rels", ".xml")):
+                check_office_xml(archive.read(item))
+            elif not embedded and name.endswith(".xlsx") and "/embeddings/" in name:
+                # Native charts can include a local workbook. Share the archive budget.
+                check_office(io.BytesIO(archive.read(item)), "xlsx", remaining)
+            elif fmt == "pptx" and name == "ppt/printersettings/printersettings1.bin":
+                if hashlib.sha256(archive.read(item)).hexdigest() != "d7768f87e07d29634782e448ece1cddd05a52b9499254222b1190bc8f6dc579e":
+                    raise UnsafeOutput(80)
+            else:
+                raise UnsafeOutput(80)
+        if "[content_types].xml" not in names:
+            raise ValueError()
+
+
+def check_pdf(path):
+    from pypdf import PdfReader
+    from pypdf.generic import IndirectObject
+    # Resolve compressed object dictionaries too. Do not extract text, walk
+    # rendered pages, decode page content or impose any page-count policy.
+    with path.open("rb") as stream:
+        doc = PdfReader(stream)
+        if doc.is_encrypted:
+            raise UnsafeOutput(82)
+        pending = [doc.trailer["/Root"]]
+        seen = set()
+        while pending:
+            obj = pending.pop()
+            if isinstance(obj, IndirectObject):
+                key = (obj.idnum, obj.generation)
+                if key in seen:
                     continue
-            if not name.endswith((".rels", ".xml")):
-                raise ValueError()
-            text = data.decode("utf-8-sig")
-            if "<!" in text or "\0" in text:
-                raise ValueError()
-            if re.search(r"""<\?xml[^>]*encoding\s*=\s*["'](?!utf-8["'])""", text, re.I):
-                raise ValueError()
-            root = ET.fromstring(text)
-            for node in root.iter():
-                tag = node.tag.split("}")[-1].lower()
-                # Table columns and pivot fields can carry executable formulas
-                # outside cell <f> nodes, including namespaced attributes.
-                if "formula" in tag or any("formula" in key.split("}")[-1].lower()
-                                           for key in node.attrib):
-                    raise ValueError()
-                if tag in {"f","definedname","fldsimple","ddelink","externalbook",
-                           "querytable","webpr","dbpr","olelink","macrosheet","dialogsheet",
-                           "instrtext","fldchar","oleobject","object","control","altchunk",
-                           "externalreference","connection","hyperlink","script","hlinkclick","hlinkhover"}:
-                    raise ValueError()
-                if tag == "relationship":
-                    target = unquote(node.get("Target", ""))
-                    if (node.get("TargetMode","Internal") != "Internal" or not target or
-                        ":" in target or "//" in target or "\\" in target):
-                        raise ValueError()
-                content = node.get("ContentType","").lower()
-                if any(term in content for term in ("macro","vba","activex","oleobject")):
-                    raise ValueError()
-    if fmt == "xlsx":
-        from openpyxl import load_workbook
-        book = load_workbook(path, keep_links=False)
-        if not book.worksheets:
-            raise ValueError()
-        book.close()
-    elif fmt == "docx":
-        from docx import Document
-        Document(path)
-    else:
-        from pptx import Presentation
-        if not len(Presentation(path).slides):
-            raise ValueError()
+                seen.add(key)
+                obj = obj.get_object()
+            if isinstance(obj, dict):
+                action = obj["/S"] if "/S" in obj else None
+                if (any(k in obj for k in ("/JS", "/JavaScript", "/EmbeddedFiles", "/EF", "/AA",
+                                           "/XFA", "/RichMediaContent")) or
+                        ("/Type" in obj and obj["/Type"] in ("/EmbeddedFile", "/Filespec")) or
+                        ("/OpenAction" in obj and isinstance(obj["/OpenAction"], dict)) or
+                        action in ("/JavaScript", "/Launch", "/SubmitForm", "/ImportData", "/GoToR",
+                                   "/GoToE", "/Rendition", "/Movie", "/Sound", "/GoTo3DView") or
+                        (action == "/URI" and not safe_link(str(obj["/URI"])))):
+                    raise UnsafeOutput(82)
+                pending.extend(value for key, value in obj.items() if key != "/Contents")
+            elif isinstance(obj, list):
+                pending.extend(obj)
 
 
-def verify(path):
+def check_output(path):
     fmt = path.suffix[1:]
-    if fmt in ("png","jpg","jpeg"):
+    if fmt in ("png", "jpg", "jpeg"):
         check_image(path, fmt)
     elif fmt == "pdf":
-        import pypdfium2 as pdfium
-        with pdfium.PdfDocument(path) as doc:
-            if not 1 <= len(doc) <= 64:
-                raise ValueError()
-    elif fmt in ("xlsx","docx","pptx"):
+        check_pdf(path)
+    elif fmt in ("xlsx", "docx", "pptx"):
         check_office(path, fmt)
+    elif fmt in ("csv", "tsv"):
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for line in stream:
+                check_delimited(line)
     else:
-        text = path.read_bytes().decode("utf-8") if fmt == "jsonl" else path.read_text("utf-8-sig")
-        if "\0" in text:
-            raise ValueError()
-        if fmt == "json":
-            json.dumps(json.loads(text), allow_nan=False)
-        elif fmt == "jsonl":
-            if "\r" in text.replace("\r\n", ""):
-                raise ValueError()
-            for line in text.removesuffix("\n").split("\n"):
-                json.dumps(json.loads(line), allow_nan=False)
-        elif fmt in ("csv","tsv"):
-            check_delimited(text, "," if fmt == "csv" else "\t")
+        raise ValueError()
 
 
-def check_delimited(text, delimiter):
-    import csv
-    import io
+def check_delimited(text):
     import re
     import unicodedata
 
-    # A spreadsheet can ignore the extension and infer its own dialect.
-    # Check physical boundaries too, even inside a quoted multiline field.
+    # Spreadsheet programs may infer a different dialect. Guard the physical
+    # field boundaries without enforcing a particular CSV grammar or row shape.
     normalized = unicodedata.normalize("NFKC", text)
     normalized = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]", "", normalized)
     if re.search(r'(?im)^[^\S\n]*(?:"[^\S\n]*)?sep\s*=', normalized) or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text):
-        raise ValueError()
-    # Inspect the same physical fields without allocating a full list for large CSVs.
+        raise UnsafeOutput(84)
     for part in re.finditer(r"[^,;\t|\r\n]+", normalized):
         value = re.sub(r'^[\s"]+', '', part.group()).rstrip().rstrip('"').rstrip()
         if value.startswith(("=", "+", "-", "@")):
             if not re.fullmatch(r"[+-](?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?", value):
-                raise ValueError()
-    for row in csv.reader(io.StringIO(text), delimiter=delimiter, strict=True):
-        for cell in row:
-            if cell.lstrip().startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
-                float(cell)
+                raise UnsafeOutput(84)
 
 
 class Console(io.StringIO):
@@ -272,7 +345,9 @@ if __name__ == "__main__":
     if sys.argv[1] == "check":
         try:
             for path in outputs.values():
-                verify(path)
+                check_output(path)
+        except UnsafeOutput as error:
+            sys.exit(error.args[0])
         except MemoryError:
             sys.exit(72)
     else:

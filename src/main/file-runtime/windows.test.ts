@@ -93,8 +93,10 @@ output("b").write_text("[1]")
 report({"passed":True})`)
         expect(result.report).toEqual({ passed: true })
         expect(Buffer.from(result.artifacts[0].bytes).toString()).toBe("[1]")
+        const fragment = await run('output("b").write_text("invalid")')
+        expect(fragment.artifacts[0].bytes.toString()).toBe("invalid")
         expect(
-          await run('import filekit; filekit.output("b").write_text("invalid")').catch(
+          await run('output("b").write_bytes(bytes([0]))').catch(
             programErrorCode
           )
         ).toBe("verification_failed")

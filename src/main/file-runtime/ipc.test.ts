@@ -509,7 +509,8 @@ it.each([
   ["runtime_unavailable", "停止重试"],
   ["limit_exceeded", "分批处理"],
   ["limit_exceeded · 脚本执行超过 300 秒", "脚本执行超过 300 秒"],
-  ["verification_failed", "未通过复核"],
+  ["verification_failed", "无法安全读取"],
+  ["unsafe_output · PDF 包含主动操作、附件或加密内容", "安全检查拦截"],
   ["program_error", "修正后"]
 ])("gives appropriate recovery guidance for %s", async (code, hint) => {
   setup()

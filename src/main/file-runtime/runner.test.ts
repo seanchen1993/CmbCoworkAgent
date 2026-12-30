@@ -1,4 +1,5 @@
 import "./windows-fixture"
+import { createHash } from "node:crypto"
 import fsp from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { describe, it, expect, vi } from "vitest"
@@ -58,7 +59,7 @@ describe("file program boundary", () => {
     expect(sandboxMs(false)).toBe(300_000)
     expect(sandboxMs(true)).toBe(60_000)
     expect(sandboxFailure(75, false).message).toContain("脚本执行超过 300 秒")
-    expect(sandboxFailure(75, true).message).toContain("产物复核超过 60 秒")
+    expect(sandboxFailure(75, true).message).toContain("输出安全检查超过 60 秒")
     expect(sandboxFailure(null, false, "SIGXCPU").message).toContain("CPU 时间上限 240 秒")
     expect(sandboxFailure(0xc0000044, true).message).toContain("CPU 上限 45 秒")
     expect(sandboxFailure(76, false).message).toContain("384 MiB")
@@ -148,6 +149,41 @@ it("reclaims only marked dead jobs with private files and the same UID and PID n
   } finally {
     vi.restoreAllMocks()
     await fsp.rm(base, { recursive: true, force: true })
+  }
+})
+
+it("returns plain fragments without parsing or launching another process", async () => {
+  const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-plain-"))
+  try {
+    const outputs = ["txt", "json", "jsonl"].map((format) => ({ key: format, format }))
+    const launch = vi.fn(async () => {
+      for (const [i, out] of outputs.entries())
+        await fsp.writeFile(resolve(dir, "out" + i + "." + out.format), "片段\n{")
+    })
+    const result = await runPreparedProgram(runtime, { ...request, outputs }, signal, dir, launch, (v) => v)
+    expect(launch).toHaveBeenCalledOnce()
+    expect(result.artifacts.map((a) => a.bytes.toString())).toEqual(Array(3).fill("片段\n{"))
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
+  }
+})
+
+it("checks only risky formats in isolation and rejects mutations", async () => {
+  const dir = await fsp.mkdtemp(resolve(tmpdir(), "cmb-mixed-"))
+  try {
+    const outputs = [{ key: "text", format: "txt" }, output]
+    await expect(runPreparedProgram(runtime, { ...request, outputs }, signal, dir,
+      async (_, path, inputs, files, check) => {
+        if (check) {
+          expect(inputs).toEqual([])
+          expect(files).toEqual(["out1.csv"])
+          expect(JSON.parse(await fsp.readFile(resolve(path, "job"), "utf8")))
+            .toEqual({ outputs: { result: "out1.csv" } })
+        }
+        for (const f of files) await fsp.writeFile(resolve(path, f), check ? "changed" : "safe")
+      }, (v) => v)).rejects.toThrow("verification_failed")
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true })
   }
 })
 
@@ -473,7 +509,7 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
     async (source) => {
       expect(
         await runFileProgram(runtime, { ...request, source }, signal).catch(programErrorCode)
-      ).toBe("verification_failed")
+      ).toBe(source === "pass" ? "verification_failed" : sandboxFailure(84, true).message)
     },
     240000
   )
@@ -495,87 +531,73 @@ describe.skipIf(process.env.CMB_TEST_FILE_SANDBOX !== "1")("native file sandbox"
           { inputs: [], outputs: [{ ...output, format }], source },
           signal
         ).catch(programErrorCode)
-      ).toBe("verification_failed")
+      ).toContain("unsafe_output · 表格文本")
     },
     240000
   )
-  it("rebuilds static PDF pages without embedded files and checks JSONL records", async () => {
+  it("preserves PDF bytes and mixed JSONL fragments without rasterization", async () => {
     const source = [
       "from pypdf import PdfWriter",
+      "import hashlib",
       "doc=PdfWriter()",
-      "doc.add_blank_page(120,180)",
-      "doc.add_blank_page(180,120)",
-      "doc.add_attachment('private.txt', b'UNSAFE_PAYLOAD')",
+      "for i in range(65): doc.add_blank_page(120,180)",
+      "doc.add_metadata({'/Title':'preserved'})",
       "doc.write(str(output('pages')))",
-      "output('rows').write_text('1\\n2\\n')"
+      "output('rows').write_bytes(b'partial {')",
+      "report(hashlib.sha256(output('pages').read_bytes()).hexdigest())"
     ].join("\n")
-    const result = await runFileProgram(
-      runtime,
-      {
-        source,
-        inputs: [],
-        outputs: [
-          { key: "pages", format: "pdf" },
-          { key: "rows", format: "jsonl" }
-        ]
-      },
-      signal
-    )
-    const pdf = Buffer.from(result.artifacts[0].bytes)
-    expect(pdf.toString("latin1", 0, 5)).toBe("%PDF-")
-    expect(pdf.toString("latin1")).not.toMatch(/UNSAFE_PAYLOAD|EmbeddedFiles/)
-    expect(pdf.toString("latin1").match(/\/Type \/Page\b/g)).toHaveLength(2)
-    expect(Buffer.from(result.artifacts[1].bytes).toString().split(/\r?\n/)).toEqual(["1", "2", ""])
+    const outputs = [{ key: "rows", format: "jsonl" }, { key: "pages", format: "pdf" }]
+    const result = await runFileProgram(runtime, { source, inputs: [], outputs }, signal)
+    expect(result.artifacts[0].bytes.toString()).toBe("partial {")
+    expect(createHash("sha256").update(result.artifacts[1].bytes).digest("hex")).toBe(result.report)
   }, 240000)
-  it.each([
-    ["jsonl", "1\nnot-json"],
-    ["jsonl", "1\r2"],
-    ["jsonl", "\ufeff1"],
-    ["pdf", "invalid"]
-  ])(
-    "rejects invalid %s exports",
-    async (format, text) => {
-      const source = "output('bad').write_bytes(" + JSON.stringify(text) + ".encode())"
-      await expect(
-        runFileProgram(runtime, { inputs: [], outputs: [{ key: "bad", format }], source }, signal)
-      ).rejects.toThrow("verification_failed")
-    },
-    240000
+  it.each(["doc.add_attachment('private.txt', b'PRIVATE')", "doc.add_js('PRIVATE')"])(
+    "blocks PDF active content without echoing it",
+    async (action) => {
+      const source = [
+        "from pypdf import PdfWriter", "doc=PdfWriter()", "doc.add_blank_page(120,180)",
+        action, "doc.write(str(output('pages')))"
+      ].join("\n")
+      const outputs = [{ key: "pages", format: "pdf" }]
+      expect(await runFileProgram(runtime, { inputs: [], outputs, source }, signal).catch(programErrorCode))
+        .toBe(sandboxFailure(82, true).message)
+    }, 240000
   )
-  it("reopens ordinary B documents written to existing files", async () => {
+  it.each(["pdf", "json", "jsonl", "txt"])("blocks unreadable %s output", async (format) => {
+    const source = "output('bad').write_bytes(bytes([255,0]))"
+    await expect(runFileProgram(runtime, { inputs: [], outputs: [{ key: "bad", format }], source }, signal))
+      .rejects.toThrow("verification_failed")
+  }, 240000)
+  it("allows filtered and styled workbooks, ordinary formulas, documents and empty decks", async () => {
     const outputs = ["xlsx", "docx", "pptx"].map((format) => ({ key: format, format }))
     const source = [
-      "from filekit import output",
       "import openpyxl, docx, pptx",
-      "openpyxl.Workbook().save(output('xlsx'))",
+      "book = openpyxl.Workbook()",
+      "ws = book.active",
+      "ws.append(['header', 'value'])",
+      "ws.append(['link', '=SUM(1,2)'])",
+      "ws['A2'].hyperlink = 'https://example.org'",
+      "ws['A1'].font = openpyxl.styles.Font(bold=True)",
+      "ws.freeze_panes = 'A2'",
+      "ws.auto_filter.ref = 'A1:B2'",
+      "book.save(output('xlsx'))",
       "docx.Document().save(output('docx'))",
-      "p = pptx.Presentation()",
-      "p.slides.add_slide(p.slide_layouts[0])",
-      "p.save(output('pptx'))"
+      "pptx.Presentation().save(output('pptx'))"
     ].join("\n")
     const result = await runFileProgram(runtime, { inputs: [], outputs, source }, signal)
     expect(result.artifacts.map((v) => v.key)).toEqual(["xlsx", "docx", "pptx"])
   }, 240000)
-  it.each(["cell.value = '=1+1'", "cell.hyperlink = 'https://example.org'"])(
+  it.each(["cell.value = '=WEBSERVICE(1)'", "cell.hyperlink = 'file:///secret'"])(
     "withholds active spreadsheets",
     async (assignment) => {
       const source = [
-        "from filekit import output",
-        "import openpyxl",
-        "book = openpyxl.Workbook()",
-        "cell = book.active['A1']",
-        assignment,
-        "book.save(output('result'))"
+        "import openpyxl", "book = openpyxl.Workbook()", "cell = book.active['A1']",
+        assignment, "book.save(output('result'))"
       ].join("\n")
-      expect(
-        await runFileProgram(
-          runtime,
-          { inputs: [], outputs: [{ key: "result", format: "xlsx" }], source },
-          signal
-        ).catch(programErrorCode)
-      ).toBe("verification_failed")
-    },
-    240000
+      const outputs = [{ key: "result", format: "xlsx" }]
+      expect(await runFileProgram(runtime, { inputs: [], outputs, source }, signal).catch(programErrorCode))
+        .toContain("unsafe_output · Office")
+    }, 240000
   )
   it("loads C only on demand and runs a real dataframe reduction", async () => {
     const { discover, enable } = createRuntimeDiscovery(root, signal)

@@ -17,7 +17,7 @@ import fsp, {
 } from "node:fs/promises"
 import { join, relative, isAbsolute } from "node:path"
 import launcher from "./isolated.py?raw"
-import staticPdf from "./static-pdf.py?raw"
+import { isUtf8 } from "node:buffer"
 
 export const outputFormats = [
   "csv",
@@ -58,7 +58,7 @@ export const sandboxMs = (check: boolean) => check ? 60_000 : 300_000
 
 // Only fixed facts from the launcher protocol can reach the model.
 export function sandboxFailure(code: number | null, check: boolean, signal?: NodeJS.Signals | null) {
-  const stage = check ? "产物复核" : "脚本执行"
+  const stage = check ? "输出安全检查" : "脚本执行"
   const cpu = check ? 45 : 240
   const limit = (reason: string) => new ProgramFailure("limit_exceeded · " + stage + reason)
   if (code === 75) return limit("超过 " + sandboxMs(check) / 1000 + " 秒，请缩小单次处理范围")
@@ -66,12 +66,21 @@ export function sandboxFailure(code: number | null, check: boolean, signal?: Nod
   if (code === 72) return limit("内存不足，请分块读取或处理")
   if (code === 74) return limit("的报告超过 65536 字节，请精简 report() 返回值")
   if (code === 77 || signal === "SIGXFSZ") return limit("写入单个文件超过 " + FILE_OUTPUT_MIB + " MiB，请缩小输出")
-  if (code === 79) return limit("的 Office 文件解压后超过 128 MiB，请拆分输出")
+  if (code === 79) return limit("的 Office 文件解压后超过 128 MiB 或 2048 个条目，请拆分输出")
   if (code === 78) return limit("临时空间不足，请减少临时文件")
   if (signal === "SIGXCPU") return limit("超过 CPU 时间上限 " + cpu + " 秒，请减少计算量")
   if (code === 0xc0000044 || signal === "SIGKILL")
     return limit("被系统终止，CPU 上限 " + cpu + " 秒，内存上限 1 GiB，请分批处理")
-  if (check) return new ProgramFailure("verification_failed")
+  if (check) {
+    const risks: Record<number, string> = {
+      80: "Office 文件包含宏、嵌入程序或不支持的部件",
+      81: "Office 文件包含不安全的外部引用、公式或域",
+      82: "PDF 包含主动操作、附件或加密内容",
+      83: "图片像素超过 1600 万或含多帧",
+      84: "表格文本含疑似公式注入或控制字符"
+    }
+    return new ProgramFailure(code && risks[code] ? "unsafe_output · " + risks[code] : "verification_failed")
+  }
   if (code === 71) return new ProgramFailure("missing_module")
   if (code === 73) return new ProgramFailure("permission_denied")
   return new ProgramFailure("program_error")
@@ -351,40 +360,13 @@ export async function runFileProgram(
           ? runMacosProgram
           : runLinuxProgram
     try {
-      const result = await run(sealed, request, signal)
-      const pdfs = result.artifacts.filter((item) => item.format === "pdf")
-      if (pdfs.length) {
-        signal.throwIfAborted()
-        // Do not deliver arbitrary PDF objects, scripts or attachments. A
-        // separate job sees only the PDFs and cannot import the user's script.
-        try {
-          const exported = await run(
-            sealed,
-            {
-              source: staticPdf,
-              inputs: pdfs.map((item) => ({
-                as: item.key,
-                format: item.format,
-                bytes: item.bytes
-              })),
-              outputs: pdfs.map(({ key, format }) => ({ key, format }))
-            },
-            signal
-          )
-          for (const [i, pdf] of pdfs.entries()) pdf.bytes = exported.artifacts[i].bytes
-        } catch (error) {
-          if (error instanceof RuntimeFailure) throw error
-          if (error instanceof ProgramFailure && error.message.startsWith("limit_exceeded · "))
-            throw new ProgramFailure(error.message.replace("脚本执行", "PDF 静态化"))
-          throw new ProgramFailure(signal.aborted ? "cancelled" : "verification_failed")
-        }
-      }
-      return result
+      return await run(sealed, request, signal)
     } catch (error) {
       // A script error does not invalidate the runtime. The next launch
       // checks the sealed inventory and authenticates changed files.
       if (error instanceof ProgramFailure) {
         if (error instanceof ScriptFailure || error.message.startsWith("limit_exceeded · ") ||
+            error.message.startsWith("unsafe_output · ") ||
             ["program_error", "missing_module", "permission_denied", "verification_failed"].includes(error.message))
           return error
         throw error
@@ -477,14 +459,25 @@ export async function runPreparedProgram(
     throw new ProgramFailure("verification_failed")
   }
   const artifacts: { key: string; format: string; bytes: Buffer }[] = []
+  const inspect: string[] = []
+  const targets: Record<string, string> = Object.create(null)
   for (const [i, file] of outputs.entries()) {
-    artifacts.push({ ...request.outputs[i], bytes: await collect(file, FILE_OUTPUT_MIB * mib) })
+    const { key, format } = request.outputs[i]
+    const bytes = await collect(file, FILE_OUTPUT_MIB * mib)
+    if (["txt", "json", "jsonl"].includes(format)) {
+      requireValid(isUtf8(bytes) && !bytes.includes(0), "verification_failed")
+    } else {
+      inspect.push(file)
+      targets[key] = job.outputs[key]
+    }
+    artifacts.push({ key, format, bytes })
   }
-  if (outputs.length) {
-    await writeFile(join(dir, "job"), JSON.stringify({ outputs: job.outputs }))
-    await launch(runtime, dir, [], outputs, true, signal)
+  if (inspect.length) {
+    await writeFile(join(dir, "job"), JSON.stringify({ outputs: targets }))
+    await launch(runtime, dir, [], inspect, true, signal)
     for (const [i, file] of outputs.entries()) {
-      requireValid(artifacts[i].bytes.equals(await collect(file, FILE_OUTPUT_MIB * mib)), "verification_failed")
+      if (inspect.includes(file))
+        requireValid(artifacts[i].bytes.equals(await collect(file, FILE_OUTPUT_MIB * mib)), "verification_failed")
     }
   }
   requireValid(!signal.aborted, "cancelled")

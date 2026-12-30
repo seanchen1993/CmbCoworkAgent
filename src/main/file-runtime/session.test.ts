@@ -62,6 +62,8 @@ it("keeps the isolated protocol private, supports zero-input creation and iterat
   )
   const sent = JSON.stringify(host.complete.mock.calls)
   expect(sent).toContain("按用户问题自主选择")
+  expect(sent).toContain("safety_checked")
+  expect(sent).not.toMatch(/reopened|栅格化/)
   expect(sent).toContain("当前 generation")
   expect(sent).toContain("inputs[别名]")
   expect(sent).not.toMatch(/同一脚本内一次导入依赖|enhanced=true/)
