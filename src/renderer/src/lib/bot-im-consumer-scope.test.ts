@@ -106,6 +106,49 @@ function find(element: unknown, type: unknown, label?: string): ReactElement<Rec
 }
 
 describe("Bot conversation scoped consumers", () => {
+  it.each([false, true])("uses the same chat link on dispatch and receipt, without exposing the internal message (details=%s)", executionDetails => {
+    const id = "12345678-1234-4321-8123-123456789abc"
+    const requestId = `delegate-456789ab-1234-4567-abcd-123456789abc-${"a".repeat(24)}`
+    const task = { id, requestId, state: "completed", botId: "recipient",
+      origin: { kind: "bot", fromBotName: "小 N", fromBotId: "sender", expectsReply: true } } as BotTask
+    const reply = { ...task, id: "return", requestId: "reply-" + id, botId: "sender",
+      origin: { kind: "bot", fromBotName: "小 E", fromBotId: "recipient", expectsReply: false } } as BotTask
+    const render = (tasks: BotTask[]) => {
+      const tree = BotConversationTools({ client: { hostId: "local" } as BotClient, botId: tasks[0]?.botId ?? "recipient",
+        conversationThreadId: "main", bots: [], tasks, executionDetails, children: null })
+      return { message: find(tree, ChatMessagePresentationContext.Provider)!.props.value,
+        tool: find(tree, ChatToolPresentationContext.Provider)!.props.value }
+    }
+    const message = { role: "user", id: requestId, content: "来自 小 N 的协作消息：\n\n请检查。\n\n仅供执行的说明" }
+    const response = { role: "user", id: reply.requestId, content: [{ type: "text", text: "来自 小 E 的协作结果：\n\n内部回执" }] }
+    const pending = render([]).message
+    for (const [item, label] of [[message, "收到协作消息"], [response, "收到协作回复"],
+      [{ ...message, id: "peer-repair-" + id }, "收到协作消息"]] as const) {
+      const fallback = pending(item)
+      expect(fallback?.type).toBe("span")
+      expect(fallback.props.children).toBe(label)
+      expect(fallback.props.onClick).toBeUndefined()
+    }
+    expect(pending({ ...message, role: "assistant" })).toBeNull()
+    expect(pending({ ...message, id: "user-message" })).toBeNull()
+    expect(pending({ ...message, content: "原样展示这条普通消息" })).toBeNull()
+    expect(render([{ ...task, origin: { kind: "user" } } as BotTask]).message(message)).toBeNull()
+    const sender = render([reply])
+    const sent = sender.tool({ id: "dispatch-tool", name: "bot_delegate", args: {} },
+      { content: JSON.stringify({ taskId: task.id, botName: "小 E" }) })
+    for (const [link, label] of [
+      [sent, "已向 小 E 发送消息"],
+      [render([task]).message(message), "收到来自 小 N 的消息"],
+      [sender.message(response), "收到来自 小 E 的回复"]
+    ]) {
+      expect(link.type).toBe("button")
+      expect(link.props.className).toBe("bot-exchange-link")
+      expect(Children.toArray(find(link, "span")!.props.children).join("")).toBe(label)
+      link.props.onClick({ currentTarget: {} })
+      expect(stateWrites.pop()).toBe(id)
+    }
+  })
+
   it("keeps a project's one-off group mention visible after the composer returns to private input", () => {
     const task = { id: "turn", requestId: "post", state: "completed", botId: "bot", threadId: "project-main",
       origin: { kind: "user", mentionLabels: ["李明"] } } as BotTask

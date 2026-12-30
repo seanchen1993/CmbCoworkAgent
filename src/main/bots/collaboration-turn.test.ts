@@ -10,7 +10,7 @@ import { LocalBotHost } from "./host"
 import { BotStore } from "./store"
 import { collaborationTurn } from "./collaboration-turn"
 import { botConnectorIds } from "./connector-policy"
-import { canDeliverBotFeedback, canSteerBotTask } from "./continuation"
+import { botContinuationMessageId, canDeliverBotFeedback, canSteerBotTask } from "./continuation"
 import { createBotGroupDeliveryCheck } from "./group-delivery"
 import { isBotCommunicationTurn } from "./prompt"
 import { workUpdateAccess } from "./work-update-policy"
@@ -38,6 +38,31 @@ function room() {
 }
 
 describe("App collaboration scheduling and return routes", () => {
+  it.each(["private", "room"] as const)("keeps the received link in the original %s conversation after independent execution", scope => {
+    const { store, a, b, group, active, send, post } = room()
+    const groupId = scope === "room" ? group.id : undefined
+    const root = active(groupId ? post("room") : send("private"))
+    const peer = active(store.delegate(root.id, b.id, "检查文件", "assign"))
+    const ids = [peer.requestId]
+    const before = store.messageOrigins(b.id, ids, groupId)
+    expect(before).toMatchObject([{ id: peer.id, origin: { kind: "bot", fromBotId: a.id, expectsReply: true } }])
+    const moved = store.promoteCollaboration(peer.id, plan(peer))
+    expect(moved.threadId).not.toBe(peer.threadId)
+    const incoming = store.messageOrigins(b.id, ids, groupId)
+    expect(incoming).toEqual([{ ...before[0], state: "queued" }])
+    expect(incoming[0].origin).not.toHaveProperty("collaborationExecution")
+    expect(store.exchangeHistory(b.id, incoming[0].id, groupId).anchor.message).toBe("检查文件")
+    expect(store.messageOrigins(a.id, ids, groupId)).toEqual([])
+    expect(store.messageOrigins(b.id, ids, groupId ? undefined : group.id)).toEqual([])
+    const continuation = botContinuationMessageId(peer.id, "worker-checkpoint")
+    expect(store.messageOrigins(b.id, [continuation], groupId)).toEqual([])
+    if (moved.workId) {
+      expect(store.messageOrigins(b.id, [...ids, continuation], undefined, moved.workId)).toMatchObject([
+        { id: peer.id, origin: moved.origin }, { id: peer.id, requestId: continuation }
+      ])
+    }
+  })
+
   it("integrates a late child on the promoted caller thread and replies once to the original Bot", async () => {
     const { store, a, b } = room()
     const c = store.create({ name: "核对", instructions: "", color: "#188e87", modelRef: null })

@@ -52,7 +52,7 @@ import {
 } from "../chat/chat-presentation-context"
 import { botWorkCardIds, botWorkReceipt, loadBotWorkCards, type BotWorkCard } from "@/lib/bot-work-receipt"
 import { botWorkResultLabel } from "../../../../shared/bots/work-result"
-import { delegatedTaskReceipt } from "@/lib/bot-exchange-view"
+import { delegatedTaskReceipt, pendingExchangeLabel } from "@/lib/bot-exchange-view"
 import { BotExchangePanel } from "./BotExchangePanel"
 import { mergeBotMessageOrigins, hiddenBotTaskMessageIds } from "@/lib/bot-routine-visibility"
 import { BOT_ROUTINE_SILENT } from "../../../../shared/bots/routine-silence"
@@ -769,6 +769,10 @@ export function BotConversationTools({
     (message: Message) => {
       if (message.role !== "user") return null
       const task = taskByMessage.get(message.id)
+      if (!task) {
+        const label = pendingExchangeLabel(message)
+        return label ? <span className="bot-exchange-link">{label}</span> : null
+      }
       if (task?.origin.kind === "work" && task.origin.dispatch) {
         const text = typeof message.content === "string"
           ? message.content
