@@ -9036,11 +9036,12 @@ export class BotStore {
     const threadId = imConversationId
       ? this.exchangeScope(botId, groupId, workId, imConversationId).threadId
       : work?.threadId ?? (groupId ? `group-${groupId}-${botId}` : bot.threadId)
-    return this.messageOriginsForThread(botId, threadId, messageIds, groupId, includeHistoricalEdits ? work : undefined)
+    return this.messageOriginsForThread(botId, threadId, messageIds, groupId, includeHistoricalEdits ? work : undefined,
+      !work && !imConversationId)
   }
 
   private messageOriginsForThread(
-    botId: string, threadId: string, messageIds: string[], groupId?: string, work?: BotWorkItem
+    botId: string, threadId: string, messageIds: string[], groupId?: string, work?: BotWorkItem, includePromoted = false
   ): BotMessageOrigin[] {
     if (!messageIds.length) return []
     if (messageIds.length > 100) throw new BotError("INVALID_INPUT", "消息来源查询过多")
@@ -9056,6 +9057,18 @@ export class BotStore {
     const byRequest = new Map(rows.map((row) => [String(row.request_id), row]))
     const byId = new Map(rows.map((row) => [String(row.id), row]))
     const missing = messageIds.filter(id => !byRequest.has(id) && !byId.has(aliases.get(id) ?? ""))
+    // Promotion moves the execution, but the original dispatch stays in the recipient's
+    // transcript. Recover only that receipt, never worker continuations or private notes.
+    const dispatches = includePromoted ? missing.filter(id => id.startsWith("delegate-")) : []
+    if (dispatches.length) {
+      for (const row of this.rows(`SELECT id,request_id,state,json_remove(origin_json,'$.collaborationExecution') AS origin_json
+          FROM bot_exchange_records WHERE bot_id=? AND audience_key='desktop'
+          AND request_id IN (${dispatches.map(() => "?").join(",")})
+          AND COALESCE(json_extract(origin_json,'$.groupId'),'')=?
+          AND json_extract(origin_json,'$.kind')='bot' AND json_extract(origin_json,'$.expectsReply')=1
+          AND json_extract(origin_json,'$.collaborationExecution.parentThreadId')=?`,
+        [botId, ...dispatches, groupId ?? "", threadId])) byRequest.set(String(row.request_id), row)
+    }
     const inherited = new Map<string, BotMessageOrigin["attachmentDeliveryStatus"]>()
     const link = work?.conversation
     if (missing.length && !groupId && work && !work.source && work.audienceKey === "desktop" &&
