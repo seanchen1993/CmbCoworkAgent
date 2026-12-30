@@ -179,7 +179,6 @@ import {
 } from "@/lib/coordinator-mode-helpers"
 import { ModelSwitcher } from "./ModelSwitcher"
 import { BackgroundShellStopButton } from "./BackgroundShellStopButton"
-import { FileProgram } from "./FileProgram"
 import { AgentModeSwitcher, type ChatAgentMode } from "./AgentModeSwitcher"
 import { workflowOverviewLoaded, WorkflowCompactCard, WorkflowLaunchLink, WorkflowRunPanel, WorkflowHistoryButton } from "./WorkflowRunPanel"
 import { WorkflowRunsDialog } from "./WorkflowRunsDialog"
@@ -13646,9 +13645,6 @@ export function ChatContainer({
                           )}
                           {showComposerEnvironment && !managedTurn?.textOnlyReason && (
                             <SandboxModeSwitcher onOpenSettings={handleOpenSandboxSettings} />
-                          )}
-                          {surface === "default" && !sideComposer && !managedTurn && !composerReadOnly && currentModel && (
-                            <FileProgram key={JSON.stringify([threadId, currentModel])} model={currentModel} />
                           )}
                           {!sideComposer && !managedTurn && modelAndModeControls}
                         </div>

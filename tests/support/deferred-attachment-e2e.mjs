@@ -440,6 +440,7 @@ async function verifyDelivery(context, word) {
     const payload = JSON.stringify(textOnly[0].messages)
     assert.doesNotMatch(payload, /data:image/)
     if (hasRunner) {
+      assert.equal(await tools.chat.getByRole("button", { name: "文件编程", exact: true }).count(), 0)
       assert.doesNotMatch(payload, /Row [1-4]/)
       assert.match(payload, /附件目录/)
     } else {

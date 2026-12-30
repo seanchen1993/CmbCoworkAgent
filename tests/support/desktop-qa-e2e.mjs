@@ -6,6 +6,7 @@ import { writeFile, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { verifyLongReview } from "./document-review-e2e.mjs"
 import { setupChatFiles } from "./large-attachment-e2e.mjs"
+import { openBotChats } from "./open-bot-chats.cjs"
 import { dispatchFiles, waitForPreflight } from "./file-jobs-e2e.mjs"
 import { mixedWordDrawings, visualDocx, visualPptx } from "./document-attachment-fixtures.mjs"
 
@@ -579,7 +580,17 @@ export async function verifyDesktopQa(context) {
     await send(editor, "D6_IMAGE", /data:image\/webp;base64/)
     await capture(view + "-sent")
   }
-  const [a] = await page.evaluate(async (baseUrl) => {
+  async function checkBotDetails(label) {
+    const tabs = page.getByRole("tablist", { name: label })
+    const details = tabs.getByRole("tab", { name: "详情", exact: true })
+    await details.click({ timeout: 5000 })
+    await tabs.getByRole("tab", { name: "详情", exact: true, selected: true }).waitFor()
+    assert.equal(await page.getByText("会话附件", { exact: true }).filter({ visible: true }).count(), 0)
+    await tabs.getByRole("tab", { name: "资料库" }).click()
+    await tabs.getByRole("tab", { name: "资料库", selected: true }).waitFor()
+    await details.click()
+  }
+  const [a, qaRoom] = await page.evaluate(async (baseUrl) => {
     const api = window.api
     await api.models.setCustomConfig({
       id: "qa-text",
@@ -601,20 +612,21 @@ export async function verifyDesktopQa(context) {
       })
     const a = await make("QA visual", "custom:image-history"),
       b = await make("QA plain", "custom:qa-text")
-    await api.bots.saveGroup({ name: "QA Room", memberIds: [a.id, b.id] })
-    return [a, b]
+    const room = await api.bots.saveGroup({ name: "QA Room", memberIds: [a.id, b.id] })
+    return [a, room]
   }, baseUrl)
   await page.reload({ waitUntil: "domcontentloaded" })
-  await page.getByText("Bots", { exact: true }).first().click()
-  await button("QA visual").click()
+  const chats = await openBotChats(page)
+  await chats.getByRole("button", { name: "QA visual", exact: true }).click()
   const root = page.locator('[data-chat-surface="bot"][data-chat-thread-id="' + a.threadId + '"]')
   const box = root.locator('[role="textbox"][contenteditable="true"]')
   await box.waitFor()
   await root.getByText("Image history fixture completed.", { exact: true }).first().waitFor()
   await capture("private-empty")
-  await page.locator("summary:visible").filter({ hasText: "会话附件" }).click({ timeout: 5000 })
-  await page.getByText("暂无本机保存的附件").waitFor({ timeout: 5000 })
-  await page.locator("summary:visible").filter({ hasText: "会话附件" }).click()
+  await checkBotDetails("Bot 详情导航")
+  assert.deepEqual(await page.evaluate(({ id, threadId }) => window.api.file.attachmentQa.list({
+    scope: { kind: "bot", entry: "bot-private", fairText: true, botId: id, threadId }
+  }), a), [])
   await verifyLongReview(page, root, box, "PRIVATE")
   await add(box, root, "mixed.docx", mixed)
   await expectQuiet(root)
@@ -656,14 +668,12 @@ export async function verifyDesktopQa(context) {
     }
   }
   await nineFiles(box, root, "D6_PRIVATEBATCH", ["image-history"])
-  await button("QA Room").click()
+  await chats.getByRole("button", { name: "QA Room", exact: true }).click()
   const group = page.locator(".bot-group-composer")
   await group.getByRole("textbox").waitFor()
   await capture("group-empty")
-  await verifyPartial(app, page, capture)
-  await page.locator("summary:visible").filter({ hasText: "会话附件" }).click({ timeout: 5000 })
-  await page.getByText("暂无本机保存的附件").waitFor({ timeout: 5000 })
-  await page.locator("summary:visible").filter({ hasText: "会话附件" }).click()
+  await checkBotDetails("群聊详情导航")
+  await verifyPartial(app, page, qaRoom)
   await verifyLongReview(page, group, group.getByRole("textbox"), "GROUP")
   await add(group, group, "mixed.docx", mixed)
   await expectQuiet(group)
