@@ -1158,7 +1158,7 @@ export function createBotCollaborationTools(
       }
     ),
     tool(
-      async ({ botId, message, requestKey, outputFiles, routine, feedbackForTaskId }, config) => {
+      async ({ botId, message, requestKey, outputFiles, routine, feedbackForTaskId, requireUserReview }, config) => {
         signal.throwIfAborted()
         try {
           assertParentBot(config)
@@ -1176,17 +1176,19 @@ export function createBotCollaborationTools(
             )
           const recipient = exact ?? named[0]
           const args = [taskId, recipient.id, message, requestKey, outputFiles] as const
+          if (requireUserReview && routine) throw new Error("例行安排不支持指定独立任务验收方式。")
           if (feedbackForTaskId) {
             if (group || !allowPrivateFeedback || routine || outputFiles.length)
               throw new Error("只能补充原协作，不能新增例行任务或文件要求。")
-            const feedback = host.delegate(...args, undefined, feedbackForTaskId)
+            const feedback = requireUserReview ? host.delegate(...args, undefined, feedbackForTaskId, true)
+              : host.delegate(...args, undefined, feedbackForTaskId)
             return JSON.stringify({ taskId: feedbackForTaskId, botId: recipient.id, botName: recipient.name,
               state: feedback.state, feedbackId: feedback.id,
               delivery: "Feedback for the original task only. Queued input is not proof it was applied. Do not delegate again." })
           }
           const task = routine ? host.delegate(...args, {
             userQuote: routine.userQuote, schedule: parseSchedule({ ...routine, enabled: true })
-          }) : host.delegate(...args)
+          }) : requireUserReview ? host.delegate(...args, undefined, undefined, true) : host.delegate(...args)
           return JSON.stringify({
             taskId: task.id,
             botId: recipient.id,
@@ -1240,6 +1242,8 @@ export function createBotCollaborationTools(
           message: z.string().min(1).max(30_000),
           requestKey: z.string().min(1).max(100),
           ...(allowPrivateFeedback && !group ? {
+            requireUserReview: z.boolean().optional().describe(
+              "Set true when the user reserves final acceptance or wants to review the result personally."),
             feedbackForTaskId: z.string().min(1).max(128).optional().describe(
               "For a user correction to a live assignment sent by this chat, use its exact prior bot_delegate taskId. This updates only that run; do not start another. Use outputFiles: [] and omit routine.")
           } : {}),

@@ -1,4 +1,5 @@
 import { canReadBotFeatures } from "./mock-runtime-policy"
+import { collaborationTurn } from "./collaboration-turn"
 import { MAX_ATTACHMENT_PICKER_FILES } from "../../shared/file-attachment"
 import { tool } from "langchain"
 import { BOT_WORK_RESULT_SELECTED_ATTACHMENT_LIMIT } from "./work-result-settlement"
@@ -116,7 +117,7 @@ export function createBotWorkTools(
   const invoke = async (
     name: string,
     config: { toolCall?: { id?: string; args?: Record<string, unknown> } },
-    action: (host: LocalBotHost) => unknown | Promise<unknown>
+    action: (host: LocalBotHost, peerAcceptance: boolean) => unknown | Promise<unknown>
   ) => {
     const callId = config.toolCall?.id
     const args = config.toolCall?.args
@@ -135,9 +136,12 @@ export function createBotWorkTools(
       const reference = current?.origin?.kind === "user" ? current.origin.workReference : undefined
       if (reference && (name === "bot_work_create" || (args?.workId && args.workId !== reference.workId)))
         throw new Error("请使用本条消息已引用的原任务，不能新建或改投其他任务。")
-      if (current && typeof args?.workId === "string")
+      // The caller can accept only the host's bound submission. Never query
+      // another Bot's work (including feature ownership) by a supplied ID.
+      const peerAcceptance = name === "bot_work_complete" && current?.origin?.kind === "bot" && collaborationTurn(current) === "report"
+      if (current && typeof args?.workId === "string" && !peerAcceptance)
         host.assertOrdinaryWorkToolTarget(current, args.workId.trim())
-      const receipt = await action(host)
+      const receipt = await action(host, peerAcceptance)
       const envelope = { kind: "bot-work-receipt", operation: name, receipt }
       if (attempt?.isRetry) {
         const outcome = receipt as { outcome?: string; accepted?: boolean; continued?: boolean; reviewPaused?: boolean; cleanupPending?: boolean } | null
@@ -729,8 +733,8 @@ export function createBotWorkTools(
     ...(["complete", "continue"] as const).map((action) =>
       tool(
         async ({ requestKey, workId, expectedVersion }, config) =>
-          invoke(`bot_work_${action}`, config, async (host) => {
-            if (action === "complete" && task.origin?.kind === "work_result")
+          invoke(`bot_work_${action}`, config, async (host, peerAcceptance) => {
+            if (action === "complete" && (task.origin?.kind === "work_result" || peerAcceptance))
               return host.acceptWorkResult(taskId, workId, expectedVersion)
             const work = await host.changeWorkFromTool(
               { taskId, callId: config.toolCall!.id!, key: requestKey },
@@ -794,7 +798,8 @@ export function createBotWorkResultTools(
     try {
       signal.throwIfAborted()
       if (!callId) throw new Error("只有原主 Bot 的当前结果回合可以处理此结果。")
-      if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "review" || getHookAgentIdFromRequest(config))
+      const peerRepair = name === "bot_work_result_continue" && collaborationTurn(task) === "report"
+      if ((!peerRepair && (task.origin.kind !== "work_result" || task.origin.review?.phase !== "review")) || getHookAgentIdFromRequest(config))
         return botToolControlMessage("result_tool_outside_review", { id: callId, name })
       const receipt = await action()
       if (attempt?.isRetry && receipt && typeof receipt === "object" &&
@@ -863,6 +868,7 @@ export function createBotWorkResultTools(
     tool(async (input, config) => invoke("bot_work_result_continue", config, () =>
       // Existing commit validates the live request, cancellation, takeover,
       // newer input, repeated gaps and persisted follow-up budget atomically.
+      task.origin.kind === "bot" ? getHost().continuePeerSubmission(task.id, input) :
       getHost().commitWorkResultReview(task.id,
         { kind: "repair", gap: input.gap, instruction: input.instruction, evidenceIds: [] }, [], [], undefined, undefined, true)), {
       name: "bot_work_result_continue", metadata,

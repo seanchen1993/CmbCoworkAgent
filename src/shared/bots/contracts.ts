@@ -272,6 +272,8 @@ export type BotTaskOrigin = {
     title: string
     goal: string
     corrections?: { kind: "group" | "bot"; message: string }[]
+    /** Bound by the host on a retry of this same private execution. */
+    repair?: { repairs: number; lastRepairFingerprint: string; expectedVersion: number }
   }
 } & (
   | { kind: "mock"; bindingId: string; eventId: string }
@@ -355,6 +357,8 @@ export type BotTaskOrigin = {
   | {
       kind: "bot"
       fromBotId: string
+      /** The user reserved acceptance when the caller delegated this assignment. */
+      requireUserReview?: true
       /** Exact routine authorized at the direct user turn; never inherited by children. */
       requestedRoutine?: BotScheduleInput
       /** Captured by the host at delivery, never supplied by the receiving model. */

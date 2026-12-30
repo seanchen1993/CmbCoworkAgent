@@ -197,6 +197,7 @@ import {
   type BotWorkResultExecutionEvidence,
   type BotWorkResultPublication,
   type BotWorkAcceptance,
+  type PeerWorkDelivery,
   type BotWorkResultPublicationChoice,
   type BotWorkResultSource,
   describeUnavailableWorkService,
@@ -465,6 +466,12 @@ type StoredWorkResultReview = BotWorkResultReviewRecord & {
   resultDecisionSuperseded?: boolean
   boardComment?: { executionId: string; key: string; body: string }
   boardOutcome?: { executionId: string; summary?: string; status: "ready_for_review" | "waiting_external" | "blocked"; actionHint?: string }
+}
+
+function workResultRepair(decision: { gap: string; instruction: string }) {
+  const fingerprint = createHash("sha256").update(JSON.stringify([decision.gap.trim(), decision.instruction.trim()])).digest("hex")
+  const message = literalWorkAttachments(`补齐原已授权交办中的具体缺口，不改变目标或扩大权限。\n缺口：${decision.gap}\n修订：${decision.instruction}`)
+  return { fingerprint, message }
 }
 
 function mergeObservedCommandOutcomes(...outcomes: unknown[]): ObservedCommandOutcome | undefined {
@@ -2697,7 +2704,9 @@ export class BotStore {
   boardHandoffsSince(cursor: number) {
     return this.rows(`SELECT e.id,e.work_id,e.to_status,e.body,w.task_key,w.title,w.thread_id
       FROM bot_work_events e JOIN bot_work_items w ON w.id=e.work_id
-      WHERE e.id>? AND e.unread=1 AND ${VISIBLE_BOARD_WORK} ORDER BY e.id`, [cursor]).map(row => ({
+      WHERE e.id>? AND e.unread=1 AND ${VISIBLE_BOARD_WORK}
+        AND (e.to_status!='in_review' OR json_extract(w.review_info_json,'$.peerSubmission') IS NULL)
+      ORDER BY e.id`, [cursor]).map(row => ({
       eventId: Number(row.id), workId: String(row.work_id), threadId: String(row.thread_id),
       taskKey: String(row.task_key), title: String(row.title), status: row.to_status as WorkImMilestone,
       summary: String(row.body)
@@ -9809,6 +9818,7 @@ export class BotStore {
           !request.title.trim() || request.title.length > 120 || !request.goal.trim() || request.goal.length > 4000)
         throw new BotError("CONFLICT", "原协作请求已变化，未转入独立执行。")
       const origin = task.origin
+      let botReview = false
       if (origin.kind === "bot") {
         const root = this.getTask(origin.rootTaskId)
         const sender = this.getBot(origin.fromBotId)
@@ -9816,6 +9826,9 @@ export class BotStore {
             root.mockSource || root.spaceId || root.workId || root.origin.appGroupBindingId ||
             botTaskGroupId(root) !== room || (!room && !this.privateCollaborationRequest(root)))
           throw new BotError("CONFLICT", "本次协作无法确认原用户交办，未创建独立任务。")
+        // Only a direct App return has a receipt for the final user-facing delivery.
+        botReview = !room && !origin.requireUserReview && !origin.upstreamTaskId && !origin.rootWorkId &&
+          origin.fromBotId === root.botId && process.env.CMB_BOT_WORK_RESULT_REVIEW !== "0"
       }
       let work: BotWorkItem | undefined
       if (room) {
@@ -9828,7 +9841,7 @@ export class BotStore {
           throw new BotError("CONFLICT", "原私聊会话已变化，未创建独立任务。")
         const id = randomUUID()
         this.insertWorkItem(id, bot.id, task.threadId, request.title, request.goal, undefined, undefined,
-          { syncToGroup: false, imOwnerBinding: "" })
+          { syncToGroup: false, imOwnerBinding: "", botReview })
         work = this.getWork(bot.id, id)
         this.workInvalidations.mark(id)
       }
@@ -10838,7 +10851,8 @@ export class BotStore {
     outputFiles: string[] = [],
     feedbackForTaskId?: string,
     feedbackMessageId?: string,
-    routineRequest?: { userQuote: string; schedule: BotScheduleInput }
+    routineRequest?: { userQuote: string; schedule: BotScheduleInput },
+    requireUserReview = false
   ): BotTask {
     const outputs = parseBotOutputFiles(outputFiles)
     return this.transaction(() => {
@@ -10921,6 +10935,8 @@ export class BotStore {
       if (prior) {
         const previous = this.getTask(String(prior.id))
         const origin = previous.origin
+        if (origin.kind === "bot" && !!origin.requireUserReview !== requireUserReview)
+          throw new BotError("CONFLICT", "同一交办标识的验收要求已改变")
         if (origin.kind === "bot" && JSON.stringify(origin.requestedRoutine) !== JSON.stringify(requestedRoutine))
           throw new BotError("CONFLICT", "同一交办的例行安排已改变")
         if ((feedbackForTaskId || (origin.kind === "bot" && origin.feedbackForTaskId)) &&
@@ -10955,6 +10971,7 @@ export class BotStore {
           kind: "bot",
           fromBotId: source.botId,
           fromBotName: this.getBot(source.botId).name,
+          ...(requireUserReview ? { requireUserReview: true as const } : {}),
           ...(requestedRoutine ? { requestedRoutine } : {}),
           rootTaskId,
           ...(source.mockSource?.transport === "im" || source.origin.appGroupBindingId ? { sourceTaskId: source.id } : {}),
@@ -11211,7 +11228,12 @@ export class BotStore {
     explicitGroupMessages = false,
     runTerminal?: AgentRunTerminal,
     dispatchAcknowledged = false,
-    board?: { quietCheck: boolean; settle: (source: BotTask) => void }
+    board?: {
+      quietCheck: boolean
+      settle: (source: BotTask) => void
+      peerDelivery?: PeerWorkDelivery
+      accepted?: ReadonlyMap<string, BotWorkAcceptance>
+    }
   ): void {
     this.transaction(() => {
       const source = this.getTask(id)
@@ -11233,6 +11255,12 @@ export class BotStore {
       this.settle(id, state, error, result, files, explicitGroupMessages, runTerminal, dispatchAcknowledged, board?.quietCheck)
       if (runTerminal && source.origin.kind === "notification") this.recordNotificationTerminal(id, runTerminal)
       board?.settle(source)
+      if (state === "completed" && source.state === "running" && source.origin.kind === "bot" &&
+          board?.peerDelivery && board.accepted?.size === 1 && splitBotInlineReasoning(result ?? "").body.trim() &&
+          !isBotGroupPass(result) && !isBotRoutineSilent(result)) {
+        for (const accepted of board.accepted.values())
+          this.finishPeerReview(source, accepted, board.peerDelivery)
+      }
     })
   }
 
@@ -12287,13 +12315,127 @@ export class BotStore {
     return this.prepareWorkResultReview(this.getLiveWorkResultReview(taskId))
   }
 
-  private canAcceptSubmission(work: BotWorkItem, review: StoredWorkResultReview): boolean {
+  private allowsBotReview(work: BotWorkItem): boolean {
     return work.completionPolicy === "bot_review" && work.taskOriginKind === "chat" && !work.featureSlug &&
-      work.state === "active" && work.boardStatus === "in_progress" && !work.userControl && !work.dispatchStopped &&
-      !work.deletionPending && !work.deletionCommitted && !review.deliveryOnly && !review.delivery?.requireUserReview &&
+      work.state === "active" && !work.userControl && !work.dispatchStopped &&
+      !work.deletionPending && !work.deletionCommitted && !this.hasWorkFollowup(work.id)
+  }
+
+  /** Only an actual, addressed outbox receipt can transfer review of a submission.
+   * Keep the ordinary review screen available if the caller never accepts it. */
+  peerSubmission(task: BotTask, work: BotBoardWorkItem): BotWorkReviewInfo["peerSubmission"] {
+    const origin = task.origin
+    if (origin.kind !== "bot" || !origin.expectsReply || !origin.collaborationExecution ||
+        origin.requireUserReview || origin.feedbackForTaskId || origin.upstreamTaskId || origin.rootWorkId ||
+        origin.groupId || task.mockSource || task.spaceId || work.id !== task.workId || work.botId !== task.botId ||
+        work.boardStatus !== "in_progress" || !this.allowsBotReview(work) || !this.submissionIdle(work) ||
+        work.lastExecution?.taskId !== task.id || work.lastExecution.state !== "completed") return
+    if (!this.rows(`SELECT 1 FROM bot_reply_outbox WHERE task_id=? AND target_bot_id=? AND blocked=0
+        AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE injected_into=? AND json_extract(origin_json,'$.kind')='user')
+        AND NOT EXISTS (SELECT 1 FROM bot_tasks WHERE json_extract(origin_json,'$.feedbackForTaskId')=?
+          AND json_extract(origin_json,'$.requireUserReview')=1)`,
+      [task.id, origin.fromBotId, task.id, task.id]).length) return
+    // The in_review transition below advances the version exactly once.
+    return { executionTaskId: task.id, expectedVersion: work.version + 1 }
+  }
+
+  /** Resolve from the host-generated return route only. Never look up a foreign
+   * work by an ID chosen by the model, or expose the worker's thread or history. */
+  private peerReviewTarget(report: BotTask) {
+    const origin = report.origin
+    if (process.env.CMB_BOT_WORK_RESULT_REVIEW === "0" ||
+        origin.kind !== "bot" || origin.expectsReply || origin.feedbackForTaskId || origin.upstreamTaskId ||
+        origin.groupId || origin.requireUserReview || collaborationTurn(report) !== "report" ||
+        !report.requestId.startsWith("reply-")) return
+    const row = this.rows(`SELECT worker.* FROM bot_tasks worker
+      JOIN bot_tasks caller ON caller.id=? AND caller.bot_id=? AND caller.thread_id=? AND caller.state='completed'
+      JOIN bots a ON a.id=caller.bot_id AND a.thread_id=caller.thread_id AND a.archived=0 AND a.deleting=0
+      JOIN bots b ON b.id=worker.bot_id AND b.archived=0 AND b.deleting=0
+        AND b.thread_id=json_extract(worker.origin_json,'$.collaborationExecution.parentThreadId')
+      WHERE worker.id=? AND worker.bot_id=? AND worker.state='completed'
+        AND worker.work_id IS NOT NULL AND worker.mock_source_json IS NULL
+        AND caller.work_id IS NULL AND caller.mock_source_json IS NULL AND caller.space_id IS NULL`,
+      [origin.rootTaskId, report.botId, report.threadId, report.requestId.slice("reply-".length), origin.fromBotId])[0]
+    if (!row) return
+    const worker = this.task(row)
+    const assignment = worker.origin
+    if (!worker.workId || assignment.kind !== "bot" || !assignment.expectsReply ||
+        !assignment.collaborationExecution || assignment.fromBotId !== report.botId ||
+        assignment.rootTaskId !== origin.rootTaskId || assignment.requireUserReview ||
+        assignment.upstreamTaskId || assignment.groupId || assignment.rootWorkId) return
+    const work = this.boardSettlementWork(worker.workId, worker.botId)
+    const submission = work?.reviewInfo?.peerSubmission
+    if (!work || !submission || submission.executionTaskId !== worker.id || submission.expectedVersion !== work.version ||
+        work.boardStatus !== "in_review" || work.boardEpoch !== worker.claimedBoardEpoch ||
+        work.threadId !== worker.threadId || work.parentThreadId !== assignment.collaborationExecution.parentThreadId ||
+        work.audienceKey !== "desktop" || work.source || work.spaceId || work.conversation ||
+        work.lastExecution?.taskId !== worker.id || work.lastExecution.state !== "completed" ||
+        !this.allowsBotReview(work) || !this.submissionIdle(work)) return
+    const files = origin.replyFiles ?? []
+    if (files.some(file => !file.attachmentPath) || assignment.outputFiles?.some(name =>
+      !files.some(file => file.filePath === origin.replyOutputBindings?.[name]))) return
+    return { work, candidate: { workId: work.id, ...submission }, files, assignment }
+  }
+
+  peerCompletionCandidate(report: BotTask): BotWorkAcceptance | undefined {
+    return report.state === "running" ? this.peerReviewTarget(report)?.candidate : undefined
+  }
+
+  continuePeerSubmission(reportId: string, request: { gap: string; instruction: string }) {
+    return this.transaction(() => {
+      const report = this.getTask(reportId)
+      const target = report.state === "running" && this.peerReviewTarget(report)
+      if (!target || !target.assignment.collaborationExecution)
+        throw new BotError("CONFLICT", "本次协作提交已变化，不能继续补修。")
+      const { work, assignment } = target
+      const execution = target.assignment.collaborationExecution
+      const { fingerprint, message } = workResultRepair(request)
+      const repairs = execution.repair?.repairs ?? 0
+      if (repairs >= BOT_WORK_RESULT_REPAIR_LIMIT || execution.repair?.lastRepairFingerprint === fingerprint)
+        throw new BotError("CONFLICT", "自动跟进已达上限或重复；请汇报已有成果和未解决的问题。")
+      if (!this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_review", "in_progress",
+        { actor: "bot", bumpEpoch: true })) throw new BotError("CONFLICT", "任务已变化，未提交补修。")
+      // The transition and enqueue each advance the version once. Reuse the
+      // worker's original route and execution scope, never the caller's workspace.
+      this.enqueue({ botId: work.botId, workId: work.id, requestId: `peer-repair-${report.id}`, message },
+        { ...assignment, sourceTaskId: report.id, collaborationExecution: { ...execution, repair: {
+          repairs: repairs + 1, lastRepairFingerprint: fingerprint, expectedVersion: work.version + 2
+        } } })
+      return { state: "repair" as const }
+    })
+  }
+
+  canStartPeerRepair(task: BotTask): boolean {
+    const origin = task.origin
+    const repair = origin.collaborationExecution?.repair
+    if (!repair) return true
+    // The caller may have stopped just this return turn while its repair was queued.
+    if (origin.kind !== "bot" || !origin.sourceTaskId || !this.rows(`SELECT 1 FROM bot_tasks caller
+        JOIN bots a ON a.id=caller.bot_id AND a.thread_id=caller.thread_id AND a.archived=0 AND a.deleting=0
+        WHERE caller.id=? AND caller.bot_id=? AND caller.state IN ('running','completed')
+          AND json_extract(caller.origin_json,'$.rootTaskId')=? AND json_extract(caller.origin_json,'$.fromBotId')=?`,
+      [origin.sourceTaskId, origin.fromBotId, origin.rootTaskId, task.botId]).length) return false
+    const work = task.workId && this.boardSettlementWork(task.workId, task.botId)
+    return !!work && work.threadId === task.threadId && work.boardEpoch === task.claimedBoardEpoch &&
+      work.boardStatus === "in_progress" && this.allowsBotReview(work) &&
+      (work.version === repair.expectedVersion || !!this.taskCheckpoint(task.id))
+  }
+
+  private finishPeerReview(report: BotTask, accepted: BotWorkAcceptance, delivered: PeerWorkDelivery): void {
+    if (!delivered.messageId.trim()) return
+    const target = this.peerReviewTarget(report)
+    if (!target || target.candidate.workId !== accepted.workId ||
+        target.candidate.executionTaskId !== accepted.executionTaskId ||
+        target.candidate.expectedVersion !== accepted.expectedVersion ||
+        !target.files.every(file => delivered.files.some(sent => sameBotDeliveredFile(sent, file)))) return
+    this.closeAcceptedSubmission(target.work, target.work.reviewInfo?.summary ?? target.work.title, true)
+  }
+
+  private canAcceptSubmission(work: BotWorkItem, review: StoredWorkResultReview): boolean {
+    return work.boardStatus === "in_progress" && !review.deliveryOnly && !review.delivery?.requireUserReview &&
       !review.resultDecisionSuperseded && review.outcome?.state === "completed" &&
       review.boardOutcome?.executionId === review.executionTaskId && review.boardOutcome.status === "ready_for_review" &&
-      !this.hasWorkFollowup(work.id)
+      this.allowsBotReview(work)
   }
 
   private hasWorkFollowup(workId: string): boolean {
@@ -12964,7 +13106,7 @@ export class BotStore {
           }
           if (!["completed", "failed"].includes(context.outcome.state) || selected.length)
             throw new BotError("CONFLICT", "本次结果不能继续自动补修")
-          const attempt = createHash("sha256").update(JSON.stringify([decision.gap.trim(), decision.instruction.trim()])).digest("hex")
+          const { fingerprint: attempt, message } = workResultRepair(decision)
           if (review.repairs >= BOT_WORK_RESULT_REPAIR_LIMIT || attempt === review.lastRepairFingerprint) {
             if (reportRejectionInCurrentTurn) throw new BotError("CONFLICT", "自动跟进已达上限或重复；请汇报已有成果和未解决的问题。")
             const publication = this.queueUnverifiedWorkReviewPublication(work, review, "blocked",
@@ -12983,7 +13125,7 @@ export class BotStore {
           }
           const repair = this.enqueue({
             botId: task.botId, workId: work.id, requestId: `work-result-repair-${review.requestTaskId}-${review.repairs + 1}`,
-            message: literalWorkAttachments(`补齐原已授权交办中的具体缺口，不改变目标或扩大权限。\n缺口：${decision.gap}\n修订：${decision.instruction}`)
+            message
           }, { kind: "work", dispatch: "repair", sourceTaskId: task.id, reviewRequestTaskId: review.requestTaskId,
             ...(review.delivery ? { delivery: review.delivery } : {}) }, task.mockSource)
           if (task.mockSource) this.im.registerContinuation(repair, task)
@@ -13305,14 +13447,17 @@ export class BotStore {
     return execution
   }
 
+  private submissionIdle(work: BotBoardWorkItem): boolean {
+    return !work.backgroundBusy && !work.pendingPeers && !this.getPendingWorkUserInput(work.id) && !this.boardWorkPending(work)
+  }
+
   private canCloseAcceptedSubmission(work: BotBoardWorkItem, review: StoredWorkResultReview,
     packet: BotWorkResultPublication): boolean {
     const accepted = packet.accepted?.find(item => item.workId === work.id && item.executionTaskId === review.executionTaskId)
     if (!accepted || !this.canAcceptSubmission(work, review) || packet.unavailableDependency ||
         !["reported", "ready"].includes(packet.kind) ||
         review.phase !== "settled" || review.incarnation !== packet.incarnation ||
-        !this.isCurrentWorkResult(work, packet) || this.getPendingWorkUserInput(work.id) ||
-        this.boardWorkPending(work) || work.backgroundBusy || work.pendingPeers) return false
+        !this.isCurrentWorkResult(work, packet) || !this.submissionIdle(work)) return false
     // An explicit release approval is the only extra turn permitted after the worker's submission.
     if (work.version !== accepted.expectedVersion + Number(work.lastExecution?.taskId !== packet.executionTaskId)) return false
     const leadId = packet.sources?.[0]?.workId ?? packet.workId
@@ -13321,10 +13466,10 @@ export class BotStore {
     return (this.reviewRequiredFiles(review) ?? []).every(name => files.has(name))
   }
 
-  private closeAcceptedSubmission(work: BotBoardWorkItem, summary: string): boolean {
+  private closeAcceptedSubmission(work: BotBoardWorkItem, summary: string, peer = false): boolean {
     const now = this.now()
-    return this.transitionBoardStatusWithCas(work.id, work.boardEpoch, "in_progress", "done", {
-      actor: "bot", bumpEpoch: true,
+    return this.transitionBoardStatusWithCas(work.id, work.boardEpoch, peer ? "in_review" : "in_progress", "done", {
+      actor: "bot", bumpEpoch: true, silent: peer,
       lastCheck: { status: "progressed", summary, checkedAt: now, lastSuccessAt: now }
     })
   }
