@@ -275,6 +275,32 @@ try {
   await page.getByText("1 / 2 页 · 36条").waitFor()
   await page.getByText("指标为累计数据；当前范围不受顶部日期限制", { exact: true }).waitFor()
   assert.equal(await tableRows.count(), 20)
+  const column = async (name) => {
+    const index = await page.getByRole("columnheader", { name }).evaluate((th) => th.cellIndex)
+    return tableRows.locator(`td:nth-child(${index + 1})`)
+  }
+  const noSkillCells = await column(/^本轮未记录 Skill/)
+  const adoptionCells = await column(/^提交采纳率/)
+  const activeCells = await column(/^活跃运行天数/)
+  const effectiveCells = await column(/^有效运行天数/)
+  const analysisSort = page.getByRole("combobox", { name: "分析排序", exact: true })
+  const advancedFilters = page.getByRole("button", { name: "更多筛选", exact: true })
+  await analysisSort.selectOption("effectiveDays")
+  assert.equal(await effectiveCells.first().innerText(), "2天")
+  await advancedFilters.click()
+  await page.getByRole("spinbutton", { name: "活跃运行天数数值（天）" }).fill("5")
+  assert.equal(await tableRows.count(), 0, "No individual feature ran on five days")
+  await page.getByRole("button", { name: "按项目", exact: true }).click()
+  assert.ok((await tableRows.count()) > 0)
+  for (const value of await activeCells.allTextContents()) assert.equal(value, "5天")
+  await page.getByRole("spinbutton", { name: "有效运行天数数值（天）" }).fill("3")
+  await analysisSort.selectOption("activeDays")
+  assert.ok((await tableRows.count()) > 0)
+  for (const value of await effectiveCells.allTextContents()) assert.equal(value, "3天")
+  await page.getByRole("button", { name: "清除全部筛选", exact: true }).click()
+  await advancedFilters.click()
+  await page.getByRole("button", { name: "按特性", exact: true }).click()
+  await analysisSort.selectOption("idle")
   await page.evaluate(() => window.runQA.setActive(false))
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)))
   await page.evaluate(() => window.runQA.setActive(true))
@@ -302,7 +328,7 @@ try {
     "custom"
   )
   assert.ok((await tableRows.count()) > 0)
-  for (const value of await tableRows.locator("td:nth-child(8)").allTextContents())
+  for (const value of await noSkillCells.allTextContents())
     assert.match(value, /20轮共 30 轮主对话/)
   assert.equal(
     await page.evaluate(() => window.runQA.calls.filter((c) => c.type === "load").length),
@@ -319,7 +345,7 @@ try {
     assert.equal(await tableRows.count(), Math.min(expected, 20))
     assert.equal(await page.getByRole("table").count(), 1, "One consistent metrics table")
     if (key === "adoption") {
-      const rates = (await tableRows.locator("td:nth-child(5) button").allTextContents()).map((v) =>
+      const rates = (await adoptionCells.locator("button").allTextContents()).map((v) =>
         parseFloat(v)
       )
       assert.deepEqual(
@@ -359,7 +385,7 @@ try {
   assert.equal(await page.getByRole("columnheader", { name: /^提交采纳率/ }).count(), 1)
   assert.equal(await page.getByRole("columnheader", { name: /^入库采纳率/ }).count(), 1)
   await page.getByRole("combobox", { name: "分析排序", exact: true }).selectOption("pushAdoption")
-  const pushCells = tableRows.locator("td:nth-child(6) button")
+  const pushCells = (await column(/^入库采纳率/)).locator("button")
   const pushRates = (await pushCells.allTextContents())
     .filter((v) => v.includes("%"))
     .map(parseFloat)
@@ -381,8 +407,7 @@ try {
   if ((await moreFilters.getAttribute("aria-expanded")) === "false") await moreFilters.click()
   await page.getByRole("combobox", { name: "入库采纳率比较方式" }).selectOption("lt")
   await page.getByRole("spinbutton", { name: "入库采纳率数值（%）" }).fill("15")
-  for (const text of await tableRows.locator("td:nth-child(6) button").allTextContents())
-    assert.ok(parseFloat(text) < 15)
+  for (const text of await pushCells.allTextContents()) assert.ok(parseFloat(text) < 15)
   await page.getByRole("button", { name: "清除全部筛选", exact: true }).click()
   const exportButton = page.getByRole("button", { name: "导出Excel", exact: true })
   await page.evaluate(() => {
@@ -526,6 +551,9 @@ try {
     defval: null
   })
   assert.equal(exportedProjects.length, 12)
+  const overlapping = exportedProjects.find((row) => row.项目编号 === "LEAN-000002")
+  assert.equal(overlapping.活跃运行天数, 5)
+  assert.equal(overlapping.有效运行天数, 3)
   assert.equal(exportedProjects.find((row) => row.项目编号 === "LEAN-000003").是否精益项目, "是")
   assert.equal(
     exportedProjects.find((row) => row.项目名称.endsWith("客户经营平台 1")).是否精益项目,
@@ -737,8 +765,7 @@ try {
   await page.getByRole("combobox", { name: "未使用 Skill 主对话比较方式" }).selectOption("lt")
   await page.getByRole("spinbutton", { name: "未使用 Skill 主对话数值（轮）" }).fill("19")
   assert.ok((await tableRows.count()) > 0)
-  for (const value of await tableRows.locator("td:nth-child(8)").allTextContents())
-    assert.doesNotMatch(value, /20轮/)
+  for (const value of await noSkillCells.allTextContents()) assert.doesNotMatch(value, /20轮/)
   await page.getByRole("combobox", { name: "有效生成行数比较方式" }).selectOption("between")
   await page.getByRole("spinbutton", { name: "有效生成行数下限（行）" }).fill("100")
   await page.getByRole("spinbutton", { name: "有效生成行数上限（行）" }).fill("10")

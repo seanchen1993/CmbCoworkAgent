@@ -415,6 +415,13 @@ describe("project list lifetime IPC flow", () => {
     }
     expect(await api.fetchProjectRunAnalysis(range, options)).toMatchObject({ membership: "all" })
     const allScope = fetchAnalysis.mock.calls[0][0]
+    const codeQuery = { bool: { filter: allScope.codeFilters } }
+    const testCode = { eventName: "code_test_gen", upperOrgLv1: "本室" }
+    expect(matches(testCode, codeQuery)).toBe(true)
+    expect(matches({ ...testCode, upperOrgLv1: "其他室" }, codeQuery)).toBe(false)
+    expect(matches({ ...testCode, properties: { source: "external" } }, codeQuery)).toBe(false)
+    const generation = allScope.codeAggs.code_gen as { filter: Record<string, unknown> }
+    expect(matches(testCode, generation.filter)).toBe(false)
     const archived = {
       eventName: "harness.project.snapshot",
       upperOrgLv1: "本室",

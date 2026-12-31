@@ -13,6 +13,8 @@ import {
 } from "../../renderer/src/components/dashboard/project-run-analysis-view"
 
 import { aggregate, matches, type Doc } from "./es-aggregation-test-fixture"
+import { buildRunAnalysisWorkbook } from "./project-run-analysis-workbook"
+import * as XLSX from "xlsx"
 
 const range = { from: "2026-10-19T00:00:00Z", to: "2026-10-25T23:59:59Z" }
 const scope = (membership: RunAnalysisScope["membership"] = "active"): RunAnalysisScope => ({
@@ -27,7 +29,7 @@ const scope = (membership: RunAnalysisScope["membership"] = "active"): RunAnalys
   ],
   traceFilters: [{ term: { room: "allowed" } }],
   codeFilters: [
-    { terms: { eventName: ["code_gen", "code_adopt"] } },
+    { terms: { eventName: ["code_gen", "code_adopt", "code_test_gen"] } },
     { term: { room: "allowed" } }
   ],
   codeAggs: {
@@ -119,6 +121,135 @@ function harness(events: Doc[], traces: Doc[], stripNullKeys = false) {
 }
 
 describe("运行分析独立场景验收", () => {
+  it("运行天数按北京时间累计，跨特性、阶段、主子轮次和两类写入信号去重", async () => {
+    const change = (eventName: string, eventTime: string, props: Doc = {}) => ({
+      eventName,
+      eventTime,
+      room: "allowed",
+      properties: { harnessProjectId: "p", harnessFeatureSlug: "b", lineCount: 10, ...props }
+    })
+    const events = [
+      snapshot("p", ["a", "b", "empty"], { adapterName: "plugin" }),
+      snapshot("q", ["a"], { adapterName: "plugin" }),
+      change("code_gen", "2026-10-22T09:00:00Z", { tool: "execute" }),
+      change("code_gen", "2026-10-22T09:02:00Z"),
+      change("code_test_gen", "2026-10-23T09:03:00Z"),
+      change("code_adopt", "2026-10-24T09:04:00Z"),
+      change("code_gen", "2026-10-25T09:00:00Z", { source: "external" }),
+      { ...change("code_gen", "2026-10-26T09:00:00Z"), room: "denied" }
+    ]
+    const traces = [
+      trace("read", {
+        harnessFeatureSlug: "a",
+        startedAt: "2026-10-20T15:59:59Z",
+        toolNames: ["read_file", "execute"]
+      }),
+      trace("write", {
+        harnessFeatureSlug: "a",
+        startedAt: "2026-10-20T16:00:00Z",
+        toolNames: ["write_file"],
+        harnessNodeName: "design"
+      }),
+      trace("child", {
+        harnessFeatureSlug: "a",
+        startedAt: "2026-10-21T11:00:00Z",
+        traceKind: "subagent",
+        toolUsage: [{ name: "edit_file", count: 2 }]
+      }),
+      trace("edit", {
+        harnessFeatureSlug: "b",
+        startedAt: "2026-10-21T11:00:00Z",
+        toolUsage: [{ name: "edit_file", count: 1 }]
+      }),
+      trace("shell", { harnessFeatureSlug: "b", toolNames: ["execute"] }),
+      trace("old", { harnessFeatureSlug: "b", startedAt: "2026-09-01T09:00:00Z" }),
+      trace("other", { harnessFeatureSlug: "a", harnessProjectId: "q" })
+    ]
+    for (const includeStages of [false, true]) {
+      const h = harness(events, traces, true)
+      const data = await fetchRunAnalysis({ ...scope("executed"), includeStages }, h.query)
+      const all = filterRunAnalysis(data, DEFAULT_RUN_ANALYSIS_FILTERS, "effectiveDays", true)
+      expect(
+        all.map(({ row }) => [row.projectId, row.featureSlug, row.activeDays, row.effectiveDays])
+      ).toEqual([
+        ["p", "b", 4, 3],
+        ["p", "a", 2, 1],
+        ["q", "a", 1, 0]
+      ])
+      expect(all[0].row.codeStats?.generatedLines).toBe(30)
+      const groups = groupRunAnalysis(data, all, "activeDays", false)
+      expect(groups.map(({ row }) => [row.projectId, row.activeDays, row.effectiveDays])).toEqual([
+        ["q", 1, 0],
+        ["p", 5, 3]
+      ])
+      expect(h.peak()).toBeLessThanOrEqual(2)
+      const filters = {
+        ...DEFAULT_RUN_ANALYSIS_FILTERS,
+        numeric: {
+          activeDays: { operator: "gte", value: 5 },
+          effectiveDays: { operator: "between", value: 2, upper: 3 }
+        }
+      } as const
+      expect(filterRunAnalysis(data, filters, "activeDays", true)).toHaveLength(0)
+      expect(filterRunAnalysis(data, filters, "activeDays", true, "project")).toHaveLength(2)
+      if (!includeStages) continue
+      const { buffer } = buildRunAnalysisWorkbook(data, {
+        mode: "project",
+        filters,
+        sort: "activeDays",
+        desc: true
+      })
+      const book = XLSX.read(buffer, { type: "buffer" })
+      const rows = (name: string) => XLSX.utils.sheet_to_json<Doc>(book.Sheets[name])
+      expect(rows("项目汇总")).toMatchObject([{ 活跃运行天数: 5, 有效运行天数: 3 }])
+      for (const name of ["匹配特性", "插件-plugin"]) {
+        expect(rows(name).map((r) => [r.特性名称, r.活跃运行天数, r.有效运行天数])).toEqual([
+          ["b", 4, 3],
+          ["a", 2, 1]
+        ])
+      }
+    }
+  })
+
+  it("未关联特性、测试代码和写入重叠只计一天，不改变采纳统计", async () => {
+    const h = harness(
+      [
+        snapshot("p", ["same", "empty"]),
+        {
+          room: "allowed",
+          eventName: "code_test_gen",
+          eventTime: "2026-10-22T02:00:00Z",
+          properties: { harnessProjectId: "p", lineCount: 40 }
+        }
+      ],
+      [
+        trace("root", { toolNames: ["edit_file"] }),
+        trace("no-feature", { harnessFeatureSlug: undefined })
+      ],
+      true
+    )
+    const data = await fetchRunAnalysis(scope(), h.query)
+    expect(data.rows.find((r) => r.featureSlug === null)).toMatchObject({
+      activeDays: 1,
+      effectiveDays: 1,
+      codeStats: null
+    })
+    expect(data.rows.find((r) => r.featureSlug === "empty")).toMatchObject({
+      activeDays: 0,
+      effectiveDays: 0
+    })
+    const matching = filterRunAnalysis(
+      data,
+      { ...DEFAULT_RUN_ANALYSIS_FILTERS, keyword: "empty" },
+      "activeDays",
+      true
+    )
+    expect(groupRunAnalysis(data, matching, "activeDays", true)[0].row).toMatchObject({
+      activeDays: 1,
+      effectiveDays: 1
+    })
+  })
+
   it("按项目、特性和开始阶段分别计数，保留未知阶段和历史字段覆盖数", async () => {
     const h = harness(
       [
@@ -441,14 +572,83 @@ describe("运行分析独立场景验收", () => {
     const slugs = Array.from({ length: 1001 }, (_, i) => `f${String(i).padStart(4, "0")}`)
     const h = harness(
       [snapshot("p", slugs)],
-      slugs.map((slug, i) => trace(`t${i}`, { harnessFeatureSlug: slug }))
+      slugs.map((slug, i) =>
+        trace(`t${i}`, {
+          harnessFeatureSlug: slug,
+          toolNames: i === 1000 ? ["write_file"] : ["read_file"]
+        })
+      ),
+      true
     )
     const result = await fetchRunAnalysis(scope(), h.query)
     expect(result.rows).toHaveLength(1001)
     expect(result.rows.reduce((n, r) => n + r.noSkillConversationCount, 0)).toBe(1001)
     expect(result.rows.at(-1)?.featureSlug).toBe("f1000")
+    expect(result.rows.at(-1)?.effectiveDays).toBe(1)
+    expect(result.rows[0].projectRunDays).toEqual({ activeDays: 1, effectiveDays: 1 })
     expect(h.peak()).toBeLessThanOrEqual(2)
     expect(h.requests.length).toBeLessThan(15)
+  })
+
+  it("日期桶过多时缩小失败页，沿用游标且不重算已完成页", async () => {
+    const slugs = Array.from({ length: 503 }, (_, i) => String(i).padStart(3, "0"))
+    const h = harness(
+      [snapshot("p", slugs)],
+      slugs.map((slug) =>
+        trace(slug, {
+          harnessFeatureSlug: slug,
+          toolNames: ["edit_file"],
+          startedAt: slug === "502" ? "2026-10-23T01:00:00Z" : "2026-10-22T01:00:00Z"
+        })
+      ),
+      true
+    )
+    const pages: Doc[] = []
+    const data = await fetchRunAnalysis(scope(), async (index, body: Doc) => {
+      const { composite, aggs } = body.aggs.rows
+      if (aggs.execution_days && composite.sources.length === 2) {
+        pages.push(composite)
+        if (composite.after && composite.size > 250) {
+          throw new Error("ES 400", { cause: { message: "too_many_buckets_exception" } })
+        }
+      }
+      return h.query(index, body)
+    })
+    expect(pages.map((p) => [p.size, p.after?.feature])).toEqual([
+      [500, undefined],
+      [500, "499"],
+      [250, "499"],
+      [250, "502"]
+    ])
+    expect(data.rows.reduce((n, r) => n + r.traceCount, 0)).toBe(503)
+    expect(data.rows[0].projectRunDays).toEqual({ activeDays: 2, effectiveDays: 2 })
+  })
+
+  it("老索引不支持嵌套工具统计时仍按 toolNames 识别写入，其他错误不能降级为零", async () => {
+    const h = harness(
+      [snapshot("p", ["same"])],
+      [trace("write", { toolNames: ["edit_file"] })],
+      true
+    )
+    let rejected = 0
+    const data = await fetchRunAnalysis(scope(), async (index, body: Doc) => {
+      if (JSON.stringify(body).includes('"nested"')) {
+        rejected++
+        throw new Error("ES 400", {
+          cause: { message: "[nested] nested object under path [toolUsage] is not of nested type" }
+        })
+      }
+      return h.query(index, body)
+    })
+    expect(rejected).toBe(1)
+    expect(data.rows[0]).toMatchObject({ activeDays: 1, effectiveDays: 1 })
+    await expect(
+      fetchRunAnalysis(scope(), async (index, body: Doc) => {
+        const result: Doc = await h.query(index, body)
+        for (const b of result.aggregations.rows.buckets) if (b.writes) delete b.writes.days
+        return result
+      })
+    ).rejects.toThrow("运行天数聚合缺失")
   })
 
   it("采纳率保留未测量分母，Vibe占比排除未归因；项目比率按行数加权且导出不限当前页", async () => {

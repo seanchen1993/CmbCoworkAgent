@@ -78,6 +78,7 @@ const duration = (n: number | null | undefined) =>
       : `${(n / 3600000).toFixed(1)}小时`
 const date = (s: string | null) => (s ? new Date(s).toLocaleString("zh-CN") : "—")
 const days = (n: number | null) => (n == null ? "—" : `${n.toFixed(1)}天`)
+const runDays = (n: number) => (n == null ? "—" : `${count(n)}天`)
 const noSkillLabel = (row: { conversationCount: number; noSkillConversationCount: number }) =>
   row.conversationCount
     ? `${row.noSkillConversationCount}/${row.conversationCount}轮 (${percent(row.noSkillConversationCount / row.conversationCount)})`
@@ -264,8 +265,8 @@ export function ProjectRunAnalysis({
     }
   }, [key, active, loadData, refresh, refreshKey])
   const matches = useMemo(
-    () => (data ? filterRunAnalysis(data, filters, sort, desc) : []),
-    [data, filters, sort, desc]
+    () => (data ? filterRunAnalysis(data, filters, sort, desc, mode) : []),
+    [data, filters, sort, desc, mode]
   )
   const groups = useMemo(
     () => (data ? groupRunAnalysis(data, matches, sort, desc) : []),
@@ -482,6 +483,8 @@ export function ProjectRunAnalysis({
             累计 {duration(r.totalDurationMs)}
           </div>
         </td>
+        <td className="px-3 py-3 whitespace-nowrap tabular-nums">{runDays(r.activeDays)}</td>
+        <td className="px-3 py-3 whitespace-nowrap tabular-nums">{runDays(r.effectiveDays)}</td>
         <td className="px-3 py-3 whitespace-nowrap" title={date(r.lastExecutedAt)}>
           {data && r.lastExecutedAt ? `${days(idleDays(r, data.dataAsOf))}前` : "—"}
           <div className="mt-1 text-[11px] text-muted-foreground">
@@ -901,17 +904,19 @@ export function ProjectRunAnalysis({
           </div>
           {mode === "project" && (
             <p className="text-[11px] text-muted-foreground">
-              包含符合条件特性；指标为项目累计。展开项目查看匹配特性。
+              运行天数按名单内全部特性合并去重后筛选，其他条件按特性筛选。展开项目查看匹配特性。
             </p>
           )}
           <div className="max-w-full overflow-x-auto rounded-md border">
-            <table className="w-full min-w-[1180px] text-left text-xs">
+            <table className="w-full min-w-[1420px] text-left text-xs">
               <thead className="bg-muted/40 text-muted-foreground">
                 <tr>
                   {[
                     ["项目 / 特性", ""],
                     ["当前阶段 / 状态", "当前阶段与状态来自最近上报快照，不代表实时运行状态。"],
                     ["执行跨度", RUN_ANALYSIS_NOTES.span],
+                    ["活跃运行天数", RUN_ANALYSIS_NOTES.activeDays],
+                    ["有效运行天数", RUN_ANALYSIS_NOTES.effectiveDays],
                     [
                       "最近执行",
                       "从最近一次执行开始时间到数据截至时间的间隔，鼠标悬停可查看完整时间。"
@@ -928,7 +933,7 @@ export function ProjectRunAnalysis({
                     ],
                     ["工具 / 模型调用", RUN_ANALYSIS_NOTES.cost]
                   ].map(([label, note]) => (
-                    <th key={label} className="px-3 py-2 font-medium">
+                    <th key={label} className="px-3 py-2 font-medium whitespace-nowrap">
                       {label}
                       {note && <Hint note={note} />}
                     </th>
@@ -942,7 +947,7 @@ export function ProjectRunAnalysis({
                     {renderRow(match, mode === "project")}
                     {mode === "project" && expanded === match.row.projectId && (
                       <tr>
-                        <td colSpan={11} className="border-t bg-muted/20 p-3">
+                        <td colSpan={13} className="border-t bg-muted/20 p-3">
                           <div className="mb-2 font-medium">匹配特性</div>
                           <div className="flex flex-wrap gap-2">
                             {(match as RunAnalysisProjectMatch).features.map((f) => (
@@ -954,6 +959,10 @@ export function ProjectRunAnalysis({
                               >
                                 <div className="text-primary">
                                   {f.row.featureTitle} · {f.row.currentStage ?? "阶段未记录"}
+                                </div>
+                                <div className="mt-1 text-muted-foreground">
+                                  活跃 {runDays(f.row.activeDays)} · 有效{" "}
+                                  {runDays(f.row.effectiveDays)}
                                 </div>
                                 <div className="mt-1 text-[10px] text-muted-foreground">
                                   {f.reasons.join("；") || "符合当前筛选"}
@@ -1093,6 +1102,9 @@ function RunAnalysisDiagnosis({
             <div>最近 {date(row.lastExecutedAt)}</div>
             <div>结束 {date(row.lastEndedAt)}</div>
             <div>累计耗时 {duration(row.totalDurationMs)}</div>
+            <div>
+              活跃运行 {runDays(row.activeDays)} · 有效运行 {runDays(row.effectiveDays)}
+            </div>
           </div>
           <div className="space-y-1">
             <div className="font-medium">

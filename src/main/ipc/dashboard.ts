@@ -15301,7 +15301,13 @@ async function fetchProjectRunAnalysis(
         bool: {
           should: [
             { bool: { filter: code.codeGenFilters } },
-            { bool: { filter: code.codeAdoptFilters } }
+            { bool: { filter: code.codeAdoptFilters } },
+            {
+              bool: {
+                filter: [{ term: { eventName: "code_test_gen" } }, ...(org ? [org] : [])],
+                must_not: [{ exists: { field: "properties.source" } }]
+              }
+            }
           ],
           minimum_should_match: 1
         }

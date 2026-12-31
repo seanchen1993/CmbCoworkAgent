@@ -2,6 +2,7 @@ import { sumRunAnalysisMetrics } from "../../shared/project-run-analysis-metrics
 import { runAnalysisKey } from "../../shared/project-run-analysis"
 import type {
   RunAnalysisData,
+  RunDayCounts,
   RunAnalysisFeature,
   RunAnalysisFeatureTarget,
   StageTurnCounts,
@@ -22,6 +23,9 @@ import { normalizeCodeStatsFromContainer } from "./dashboard-code-stats"
 import { STAGE_DONE_LABEL } from "../../shared/harness-stage-bucket"
 import { readDashboardTracePages } from "./dashboard-trace-pages"
 import { assertProjectModeResultComplete } from "./project-mode-query-scope"
+import { isNestedMappingError } from "./dashboard-es-nested-mapping"
+import { generationDays, RunDayCollector, traceDayAggs } from "./project-run-days"
+import { DASHBOARD_ES_RESPONSE_TOO_LARGE } from "../services/dashboard-es-protocol"
 
 type Json = Record<string, unknown>
 export type RunAnalysisQuery = (index: string, body: Json) => Promise<unknown>
@@ -143,6 +147,20 @@ export async function forEachRunAnalysisBucket(
   }
 }
 
+function pageExceedsBudget(error: unknown): boolean {
+  // The worker serializes ES errors and the IPC layer wraps their causes.
+  for (let depth = 0; depth < 5 && error; depth++) {
+    const cause = record(error)
+    if (
+      cause.code === DASHBOARD_ES_RESPONSE_TOO_LARGE ||
+      text(cause.message)?.includes("too_many_buckets_exception")
+    )
+      return true
+    error = cause.cause
+  }
+  return false
+}
+
 async function forEachPresentRunAnalysisBucket(
   query: RunAnalysisQuery,
   index: string,
@@ -152,23 +170,34 @@ async function forEachPresentRunAnalysisBucket(
   consume: (bucket: Json) => void
 ): Promise<void> {
   let after: Json | undefined
+  let pageSize = RUN_ANALYSIS_PAGE_SIZE
   const cursors = new Set<string>()
   const keys = new Set<string>()
   const names = sources.map((s) => Object.keys(s)[0])
   for (;;) {
-    const raw = record(
-      await query(index, {
-        size: 0,
-        track_total_hits: false,
-        query: { bool: { filter: filters } },
-        aggs: {
-          rows: {
-            composite: { size: RUN_ANALYSIS_PAGE_SIZE, sources, ...(after ? { after } : {}) },
-            aggs
+    let raw: Json
+    try {
+      raw = record(
+        await query(index, {
+          size: 0,
+          track_total_hits: false,
+          query: { bool: { filter: filters } },
+          aggs: {
+            rows: {
+              composite: { size: pageSize, sources, ...(after ? { after } : {}) },
+              aggs
+            }
           }
-        }
-      })
-    )
+        })
+      )
+    } catch (error) {
+      // Long-lived features may generate many daily buckets. Keep the exact
+      // cursor and shrink only the page that exceeded the ES or worker limit.
+      if (pageSize <= 1 || !(aggs.execution_days || aggs.generation) || !pageExceedsBudget(error))
+        throw error
+      pageSize = Math.floor(pageSize / 2)
+      continue
+    }
     assertProjectModeResultComplete(raw)
     const page = record(record(raw.aggregations).rows)
     if (!Array.isArray(page.buckets) || Number(page.sum_other_doc_count) > 0)
@@ -188,8 +217,7 @@ async function forEachPresentRunAnalysisBucket(
     }
     if (!page.buckets.length) break
     if (page.after_key == null) {
-      if (page.buckets.length >= RUN_ANALYSIS_PAGE_SIZE)
-        throw new Error("运行分析分页游标缺失，请重试")
+      if (page.buckets.length >= pageSize) throw new Error("运行分析分页游标缺失，请重试")
       break
     }
     const next = record(page.after_key)
@@ -399,6 +427,9 @@ export async function fetchRunAnalysis(
     const p = record(snapshot.properties)
     return {
       ...emptyRunAnalysisMetrics(),
+      activeDays: 0,
+      effectiveDays: 0,
+      projectRunDays: { activeDays: 0, effectiveDays: 0 },
       projectId,
       projectName: text(p.name) ?? projectId,
       projectCode: text(p.projectCode),
@@ -476,8 +507,28 @@ export async function fetchRunAnalysis(
   )
   const ids = [...projects.keys()]
   const projectThreadCounts = new Map<string, number>()
+  const projectDays = new Map<string, RunDayCounts>()
+  // On older indices toolUsage may be an object rather than nested. Retry just
+  // the rejected page with toolNames, keeping its filters and composite cursor.
+  let useNested = true
+  const queryMetrics: RunAnalysisQuery = async (index, body) => {
+    if (useNested) {
+      try {
+        return await query(index, body)
+      } catch (error) {
+        if (!isNestedMappingError(error, "toolUsage")) throw error
+        useNested = false
+      }
+    }
+    const rowsAgg = record(record(body.aggs).rows)
+    return query(index, {
+      ...body,
+      aggs: { rows: { ...rowsAgg, aggs: { ...record(rowsAgg.aggs), ...traceDayAggs(false) } } }
+    })
+  }
   for (let offset = 0; offset < ids.length; offset += RUN_ANALYSIS_BATCH_SIZE) {
     const batch = ids.slice(offset, offset + RUN_ANALYSIS_BATCH_SIZE)
+    const runDays = new RunDayCollector()
     const traceFilters: Json[] = [...scope.traceFilters, { terms: { harnessProjectId: batch } }]
     const eventFilters: Json[] = [
       ...scope.codeFilters,
@@ -517,16 +568,18 @@ export async function fetchRunAnalysis(
     const sources = featureSources()
     if (byStage) sources.push(source("stage", "harnessNodeName", true))
     let hasChildren = false
-    // Two independent scalar aggregations in flight at most; batches are sequential.
+    // Two aggregations in flight at most. A project's dates never span batches.
     await Promise.all([
       forEachRunAnalysisBucket(
-        query,
+        queryMetrics,
         scope.traceIndex,
         traceFilters,
         sources,
-        runAnalysisMetricAggs(scope.range),
+        { ...runAnalysisMetricAggs(scope.range), ...traceDayAggs() },
         (b) => {
           const row = identify(b)
+          runDays.collect(row, record(b.execution_days), false)
+          runDays.collect(row, record(record(b.writes).days), true)
           const metrics = readRunAnalysisMetrics(b)
           if (byStage) {
             const stages = byStage.get(row) ?? []
@@ -545,6 +598,7 @@ export async function fetchRunAnalysis(
         featureSources("properties."),
         {
           ...scope.codeAggs,
+          generation: generationDays,
           harness: {
             filter: stageBucketCodeFilterClause("plugin_constrained"),
             aggs: { adopted: { sum: { field: "properties.adoptedLineCount" } } }
@@ -556,6 +610,13 @@ export async function fetchRunAnalysis(
         },
         (b) => {
           const row = identify(b)
+          runDays.collect(row, record(record(b.generation).days), true)
+          // Test-code events contribute dates only, never production code statistics.
+          if (
+            !number(record(b.code_gen).doc_count) &&
+            !number(record(b.code_adopt_measured).doc_count)
+          )
+            return
           row.codeStats = normalizeCodeStatsFromContainer(b)
           row.harnessAdoptedLines = value(record(b.harness).adopted)
           row.vibeAdoptedLines = value(record(b.vibe).adopted)
@@ -582,6 +643,7 @@ export async function fetchRunAnalysis(
         )
       }
     }
+    runDays.finish(projectDays, scope.membership === "executed")
     // No child documents in this batch: avoid all optional-field inventory partitions.
     if (!hasChildren) continue
     // Exact distinct thread inventory, no cardinality estimates and no trace bodies.
@@ -619,8 +681,10 @@ export async function fetchRunAnalysis(
   }
   const populated = new Set([...rows.values()].map((row) => row.projectId))
   for (const id of ids) if (!populated.has(id)) get(id, null)
-  for (const row of rows.values())
+  for (const row of rows.values()) {
     row.projectSubagentCount = projectThreadCounts.get(row.projectId) ?? 0
+    row.projectRunDays = projectDays.get(row.projectId) ?? row.projectRunDays
+  }
   const allRows = [...rows.values()]
   const selected =
     scope.membership === "executed" ? allRows.filter((r) => r.executedInRange) : allRows

@@ -9,6 +9,8 @@ import { RUN_ANALYSIS_MEMBERSHIP_LABELS } from "./project-run-analysis"
 export const NUMERIC_FILTERS = {
   idleDays: { label: "距最近执行", unit: "天", factor: 1 },
   spanDays: { label: "执行跨度", unit: "天", factor: 1 },
+  activeDays: { label: "活跃运行天数", unit: "天", factor: 1 },
+  effectiveDays: { label: "有效运行天数", unit: "天", factor: 1 },
   adoptionRate: { label: "提交采纳率", unit: "%", factor: 100 },
   pushAdoptionRate: { label: "入库采纳率", unit: "%", factor: 100 },
   codeLines: { label: "有效生成行数", unit: "行", factor: 1 },
@@ -234,6 +236,9 @@ export function numericFilterValue(
       return idleDays(row, asOf)
     case "spanDays":
       return row.executionSpanMs === null ? null : row.executionSpanMs / 86400000
+    case "activeDays":
+    case "effectiveDays":
+      return row[key] ?? null
     case "adoptionRate":
       return row.codeStats?.inclusiveAdoptionRate ?? null
     case "pushAdoptionRate":
@@ -258,7 +263,8 @@ export function idleDays(row: RunAnalysisFeature, asOf: string): number | null {
 export function attentionReasons(
   row: RunAnalysisFeature,
   f: RunAnalysisFilters,
-  asOf: string
+  asOf: string,
+  mode: RunAnalysisExportRequest["mode"] = "feature"
 ): string[] | null {
   const q = f.keyword.trim().toLocaleLowerCase()
   if (
@@ -279,9 +285,14 @@ export function attentionReasons(
   const reasons: string[] = []
   for (const [key, condition] of Object.entries(f.numeric)) {
     if (!condition || !numericConditionActive(condition)) continue
-    if (!matchesNumeric(numericFilterValue(row, key as NumericFilterKey, asOf), condition))
-      return null
-    reasons.push(numericFilterLabel(key as NumericFilterKey, condition))
+    const projectDays = mode === "project" && (key === "activeDays" || key === "effectiveDays")
+    const value = projectDays
+      ? (row.projectRunDays?.[key] ?? null)
+      : numericFilterValue(row, key as NumericFilterKey, asOf)
+    if (!matchesNumeric(value, condition)) return null
+    reasons.push(
+      (projectDays ? "项目" : "") + numericFilterLabel(key as NumericFilterKey, condition)
+    )
   }
   return reasons
 }
@@ -289,6 +300,8 @@ export function attentionReasons(
 export const RUN_ANALYSIS_SORT_LABELS = {
   idle: "距最近执行",
   span: "执行跨度",
+  activeDays: "活跃运行天数",
+  effectiveDays: "有效运行天数",
   duration: "累计耗时",
   adoption: "提交采纳率",
   pushAdoption: "入库采纳率",
@@ -320,6 +333,7 @@ export function runAnalysisSortValue(
   key: RunAnalysisSort,
   asOf: string
 ): number | null {
+  if (key === "activeDays" || key === "effectiveDays") return row[key] ?? null
   return key === "idle"
     ? idleDays(row, asOf)
     : key === "span"
@@ -365,12 +379,13 @@ export function filterRunAnalysis(
   data: RunAnalysisData,
   filters: RunAnalysisFilters,
   sort: RunAnalysisSort,
-  desc: boolean
+  desc: boolean,
+  mode: RunAnalysisExportRequest["mode"] = "feature"
 ): RunAnalysisMatch[] {
   if (runAnalysisFilterErrors(filters).length) return []
   return data.rows
     .flatMap((row) => {
-      const reasons = attentionReasons(row, filters, data.dataAsOf)
+      const reasons = attentionReasons(row, filters, data.dataAsOf, mode)
       return reasons === null ? [] : [{ row, reasons }]
     })
     .sort((a, b) => compareRunAnalysis(a.row, b.row, sort, desc, data.dataAsOf))
@@ -509,6 +524,7 @@ export function groupRunAnalysis(
         currentStatus: null,
         featureStatus: null,
         ...sumRunAnalysisMetrics(rows),
+        ...head.projectRunDays,
         subagentCount: head.projectSubagentCount,
         codeStats: sumRunAnalysisCode(rows),
         harnessAdoptedLines: harness,
@@ -576,6 +592,8 @@ export function runAnalysisExportRows(
     最近执行时间: formatRunAnalysisExportTime(r.lastExecutedAt),
     最晚结束时间: formatRunAnalysisExportTime(r.lastEndedAt),
     "执行跨度（天）": r.executionSpanMs === null ? null : r.executionSpanMs / 86400000,
+    活跃运行天数: r.activeDays,
+    有效运行天数: r.effectiveDays,
     "累计执行耗时（小时）": r.totalDurationMs === null ? null : r.totalDurationMs / 3600000,
     "距最近执行（天）": idleDays(r, data.dataAsOf),
     "主Agent对话（轮）": r.conversationCount,
