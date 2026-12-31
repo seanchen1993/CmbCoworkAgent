@@ -19,6 +19,9 @@ vi.mock("../components/bots/BotDeleteDialog", () => ({ BotDeleteDialog: () => nu
 vi.mock("../components/bots/BotAvatar", () => ({ BotAvatar: () => null }))
 import { BotGroupEditor } from "../components/bots/BotGroupEditor"
 import { BotImGroupConnection } from "../components/bots/BotImGroupConnection"
+import { BotImChannelDialog } from "../components/bots/BotImChannelDialog"
+import { BotGroupChatStart } from "../components/bots/BotGroupChatStart"
+import { groupStartDraft } from "../components/bots/use-group-start-selection"
 import { ImGroupComposer } from "../components/bots/ImGroupComposer"
 import { BotContextBanner } from "../components/bots/BotContextBanner"
 import { configurablePublicationMode } from "./bot-group-publication"
@@ -71,6 +74,32 @@ const room: BotImConversation = {
 }
 const bot = { id: "xiaor", name: "小 R" } as BotDefinition
 
+it("offers the main DM after direct group linking and never promises to remove it", () => {
+  vi.stubGlobal("localStorage", { getItem: () => null })
+  const linked = { ...bot, threadId: "main", threadContext: {
+    threadId: "main", revision: 1, groupScopeId: room.id, mode: "connect_current" as const
+  } }
+  const renderDialog = (values: Partial<BotImConversation>) => renderToStaticMarkup(
+    createElement(BotImChannelDialog, {
+      bot: linked, client: { hostId: "local", im: {} } as BotClient,
+      group: { ...room, bindingVersion: 1, threadId: "main", ...values },
+      onClose: vi.fn(), onOpenWork: vi.fn()
+    })
+  )
+  expect(renderDialog({})).toContain('aria-label="接入招乎私聊"')
+  expect(renderDialog({ ownerDm: { connected: true } })).toContain('aria-label="管理招乎私聊"')
+  expect(renderDialog({ contextMode: "independent", threadId: "separate" })).toContain('aria-label="接入招乎私聊"')
+  for (const item of [{ state: "revoked" }, { contextMode: "reuse_bot_thread" }, { spaceProjectId: "p" }] as const)
+    expect(renderDialog(item)).not.toContain('aria-label="接入招乎私聊"')
+  const start = renderToStaticMarkup(createElement(BotGroupChatStart, {
+    bot, works: undefined, draft: { ...groupStartDraft(), start: "current" },
+    workIds: [], summary: "", noRecentRuns: true, recentFailed: false, disabled: false,
+    legacyTaskRetry: false, onChange: vi.fn(), onRetry: vi.fn()
+  }))
+  expect(start).toContain("将群接到当前 Bot 对话")
+  expect(start).not.toContain("原招乎私聊连接会解除")
+})
+
 it("keeps the discussion header clear while retaining sync and legacy sharing notices", () => {
   const banner = (mode: "connect_current" | "reuse_bot_thread", sync = false) =>
     renderToStaticMarkup(createElement(BotContextBanner, {
@@ -120,6 +149,7 @@ it("describes what group members receive when syncing, without implying access t
   expect(synced.match(/type="radio"/g)).toHaveLength(3)
   expect(synced).toMatch(/checked=""[^>]*\/><span><strong>同步工作交流/)
   expect(synced).toContain("开启同步前的聊天记录不会补发")
+  expect(synced).toContain("关联的招乎私聊")
   expect(synced).not.toContain("原话不会自动发群")
   const separate = connection({ ...room, contextMode: "independent", publicationMode: "sync_conversation" })
   expect(separate.match(/type="radio"/g)).toHaveLength(3)

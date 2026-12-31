@@ -23,6 +23,12 @@ export function usesBotMainThread(mode: unknown): mode is "connect_current" | "r
   return mode === "connect_current" || mode === "reuse_bot_thread"
 }
 
+/** Main and dedicated group chats can both receive an owner's private replies.
+ * The legacy shared thread is read-only until it is disconnected. */
+export function supportsGroupPersonalChannel(mode: BotThreadContext["mode"]): boolean {
+  return mode === "independent" || mode === "connect_current"
+}
+
 /** Local to this Bot binding. The gateway does not interpret publication preferences. */
 export type BotGroupPublicationMode = "key_updates" | "sync_conversation" | "manual"
 /** Only migrated bindings may retain the old combination of chat on and progress off. */

@@ -365,23 +365,6 @@ export class BotImChannelService {
     this.recoveringCommands.set(key, run)
     return run
   }
-  private readonly revokingPersonal = new Map<string, Promise<BotImBinding>>()
-  private retirePersonal(route: StoredBotImBinding): Promise<BotImBinding> {
-    const { binding, principal } = route
-    const key = JSON.stringify([this.epoch, route.id, binding.version])
-    const current = this.revokingPersonal.get(key)
-    if (current) return current
-    const epoch = this.epoch
-    const operation = this.client.botBindingCommand({ action: "revoke", bindingId: binding.id, expectedVersion: binding.version })
-      .then(value => {
-        if ("items" in value || epoch !== this.epoch || principal !== this.identity() || value.kind !== "dm" ||
-            value.id !== binding.id || value.botId !== binding.botId || value.state !== "revoked")
-          throw new BotError("CONFLICT", "未能确认原招乎私聊已解除，请刷新连接。")
-        return this.register(value, principal)
-      }).finally(() => this.revokingPersonal.delete(key))
-    this.revokingPersonal.set(key, operation)
-    return operation
-  }
   private async register(binding: BotImBinding, principal: string): Promise<BotImBinding> {
     const host = this.getHost(), epoch = this.epoch
     host.getBot(binding.botId)
@@ -464,16 +447,6 @@ export class BotImChannelService {
             ? group?.peerLabel || "群专属会话" : host.getBot(binding.botId).name }
       } else {
         install()
-      }
-      // The group only replaces this Bot's personal channel after local activation.
-      // Reconciliation repeats cleanup on retry, including a DM proof consumed out of order.
-      if ((binding.kind === "dm" || intention?.target.mode === "connect_current") &&
-          host.getBot(binding.botId).threadContext?.mode === "connect_current") {
-        const dm = binding.kind === "dm" ? route : host.imGateway.personalGrant(binding.botId)
-        if (dm && dm.realm === this.realm && dm.principal === principal) {
-          const result = await this.retirePersonal(dm)
-          if (binding.kind === "dm") return result
-        }
       }
       assertCurrent()
       host.setImOnline(binding.botId, route.id, true)
@@ -835,8 +808,6 @@ export class BotImChannelService {
         throw new Error("连接已变化，请刷新绑定")
     }
     const host = this.getHost()
-    if (kind === "dm" && bot.threadContext?.mode === "connect_current")
-      throw new BotError("CONFLICT", "当前对话已接到招乎群，请先解除本群接入。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
     if (dmGroup) host.requireDmGroup(bot.id, dmGroup, this.realm, principal)
@@ -1134,10 +1105,6 @@ export class BotImChannelService {
         })
         return
       }
-    }
-    if (payload.route.kind === "dm" && host.getBot(payload.route.botId).threadContext?.mode === "connect_current") {
-      await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
-      return
     }
     const valid = (installed: boolean) => {
       if (!this.currentSession(epoch, principal)) return false

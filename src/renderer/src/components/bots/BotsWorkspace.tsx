@@ -3256,6 +3256,7 @@ function BotWorkspaceForHost({ client, hasReturn, surfaceSwitcher }: { client: B
             client={client}
             bot={imBot}
             group={imGroup}
+            mainGroup={imBot.id === selected?.id && channels?.linkedMain ? channels.group?.conversation : undefined}
             initialKind={imEntry?.initialKind}
             onOpenSettings={() => useAppStore.getState().setShowCustomizeView(true, "robot")}
             onOpenConversation={async (bindingId) => {

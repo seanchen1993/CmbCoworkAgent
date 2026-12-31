@@ -74,14 +74,20 @@ describe("Bot 消息渠道", () => {
     expect(model.dm).toBeUndefined()
     expect(model.label).toBeUndefined()
   })
-  it("群接到主对话后排除私聊和其他群，切换期间不推断投递目标", () => {
+  it("群接到主对话后保留本人私聊，切换期间不推断群投递目标", () => {
     const shared = { ...bot, threadContext: { mode: "connect_current", threadId: bot.threadId, revision: 2 } } as BotDefinition
     expect(botMessageChannels(shared, channels)).toMatchObject({ unavailable: true, label: "群连接不可用" })
     const current = { ...room, id: "main-group", contextMode: "connect_current", threadId: bot.threadId } as const
     const model = botMessageChannels(shared, { ...channels, imConversations: [current, room] })
-    expect(model.summary).toBe("App · 招乎群 · 1 个独立招乎群")
+    expect(model.summary).toBe("App · 招乎私聊 · 招乎群 · 1 个独立招乎群")
     expect(model.label).toBe("同步至支付协作群")
-    expect(model.dm).toBeUndefined()
+    expect(model.dm?.connected).toBe(true)
+    expect(botMessageChannels(shared, { ...channels,
+      personalIm: [{ botId: bot.id, connected: true, dmGroup: { id: room.id, version: 2 } }]
+    }).dm).toBeUndefined()
+    expect(botMessageChannels(shared, { ...channels,
+      personalIm: [{ botId: bot.id, connected: true, projectId: "p" }]
+    }).dm).toBeUndefined()
     expect(botMessageChannels(shared, { ...channels, imConversations: [{ ...current, publicationMode: "key_updates" }] }).label)
       .toBe("仅本人")
   })

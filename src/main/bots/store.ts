@@ -10,7 +10,7 @@ import {
   type BotWorkFollowupResult
 } from "./task-wakeup"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
-import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
+import { supportsGroupPersonalChannel, usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { dispatchedWorkDelivery, mergeWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
 import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
@@ -2041,12 +2041,15 @@ export class BotStore {
   }
 
   private personalDestination(bindingId: string, botId: string) {
-    const group = this.imGateway.dmGroup(bindingId)
+    const channel = this.imGateway.personalChannel(botId, Number.MAX_SAFE_INTEGER)
     const project = this.spaceImProject(bindingId, botId)
-    const grant = this.imGateway.personalBinding(botId, Number.MAX_SAFE_INTEGER, project?.spaceId, group?.id)
-    if (grant?.id !== bindingId || (project && !project.mainThreadId))
+    if (channel?.route.id !== bindingId || channel.spaceId !== project?.spaceId || (project && !project.mainThreadId))
       throw new BotError("CONFLICT", "私聊接入已变化，请在 App 中重新选择会话。")
-    const target = group && this.requireDmGroup(botId, group, grant.realm, grant.principal)
+    const { route: grant, group, dedicated } = channel
+    const target = dedicated ? this.requireDmGroup(botId, dedicated, grant.realm, grant.principal)
+      : group && this.appGroup(botId, group.id)
+    if (target && target.scope.grantVersion !== group?.version)
+      throw new BotError("CONFLICT", "群接入已变化，请在 App 中重新选择私聊会话。")
     return { group, target, project, grant, threadId: target?.threadId ?? project?.mainThreadId ?? this.getBot(botId).threadId }
   }
 
@@ -7863,8 +7866,9 @@ export class BotStore {
           groupReplySource: this.pendingGroupReply(targetWork) }
       }
       if (mockSource?.personal && targetWork?.threadContext?.groupScopeId && origin.kind === "work") {
-        const group = this.imGateway.dmGroup(mockSource.bindingId)
-        if (!group || this.personalThread(mockSource.bindingId, input.botId) !== targetWork.parentThreadId)
+        const { group, threadId } = this.personalDestination(mockSource.bindingId, input.botId)
+        if (!group || threadId !== targetWork.parentThreadId ||
+            this.contexts.forBinding(input.botId, group.id)?.groupScopeId !== targetWork.threadContext.groupScopeId)
           throw new BotError("CONFLICT", "私聊与原任务不在同一群会话。")
         origin = { ...origin, appGroupBindingId: group.id, appGroupGrantVersion: group.version }
       }
@@ -8227,10 +8231,12 @@ export class BotStore {
         ? { threadId, revision: peerScope.revision, groupScopeId: peerScope.groupScopeId,
             nativeConversationId: peerScope.nativeConversationId, mode: "independent" as const }
         : this.contexts.forNewTask(bot.id, threadId, threadId)
-      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
-          (mockSource?.transport !== "im" || mockSource.personal ||
-            this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
-        throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
+      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock")) {
+        const bindingId = mockSource?.personal ? origin.appGroupBindingId : mockSource?.bindingId
+        if (mockSource?.transport !== "im" || !bindingId ||
+            this.contexts.forBinding(bot.id, bindingId)?.groupScopeId !== context.groupScopeId)
+          throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
+      }
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
         throw new BotError("CONFLICT", "请先在招乎接入中解除本群接入，再继续私聊。")
       if (
@@ -14317,7 +14323,7 @@ export class BotStore {
       ? projectedWorkTitle(work.title, flags) : "原任务"
     const origin: BotWorkResultOrigin = {
       kind: "work_result",
-      ...(task.origin.appGroupBindingId && task.threadContext?.mode === "independent" ? {
+      ...(task.origin.appGroupBindingId && supportsGroupPersonalChannel(task.threadContext?.mode) ? {
         appGroupBindingId: task.origin.appGroupBindingId, appGroupGrantVersion: task.origin.appGroupGrantVersion
       } : {}),
       workId: work.id,

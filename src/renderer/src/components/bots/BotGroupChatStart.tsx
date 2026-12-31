@@ -90,12 +90,11 @@ export function BotGroupChatStart({ bot, works, draft, workIds, summary, noRecen
             <span>
               <strong id={id + "-current"}>将群接到当前 Bot 对话</strong>
               <span id={id + "-current-note"}>{shared ? `当前对话已接到「${bot.threadContext?.groupLabel || "招乎群"}」，解除后可换群。` :
-                "群里 @Bot 可接着聊，回复可能参考私聊记录。App 讨论默认不逐条发群。"}
+                "群里 @Bot 可接着聊，回复可能参考私聊记录。App 和招乎私聊默认不逐条发群。"}
               </span>
               {draft.start === "current" && wasShared && !shared && (
                 <span>这段对话曾接入其他群。Bot 在新群回答时可以参考之前的私聊和群聊记录。</span>
               )}
-              {draft.start === "current" && <span>接入成功后，原招乎私聊连接会解除。</span>}
             </span>
           </label>
         </div>

@@ -47,6 +47,7 @@ function fixture(execute?: (task: BotTask, host: LocalBotHost, signal: AbortSign
     onAvailable: () => () => {},
     boardProjects: async () => projectIds.map(projectId => ({ projectId, name: projectNames[projectId], archived: false })),
     prepareProjectMainThread: () => {},
+    withContextTransition: async (_bot, _thread, apply) => apply("native/1"),
     workspaces: {
       resolve: async (_botId, request) => request?.kind === "project" ? {
         kind: "project", path: "/workspace", projectId: request.projectId,
@@ -984,6 +985,40 @@ describe("M4 project Zhaohu channels", () => {
     expect(f.store.personalThread(f.scopeId(dm.id), f.bot.id)).toBe(f.bot.threadId)
     expect(f.remote.get(group.id)?.state).toBe("active")
     expect(f.remote.get(independent.id)?.state).toBe("active")
+  })
+
+  it.each(["project", "dedicated"] as const)("linking the main group never moves the DM selected for a %s conversation", async destination => {
+    const f = fixture()
+    await f.prepare()
+    const botId = f.bot.id
+    const dm = await f.bind(null, "本人", "owner")
+    const personal = f.scopeId(dm.id)
+    const projectGroup = await f.bind("alpha", "项目群", "project")
+    const dedicated = await f.service.create(botId, "group", "separate")
+    f.remote.set(dedicated.id, { ...dedicated, state: "active", conversationKey: "独立群" })
+    await f.service.list(botId)
+    const independent = { id: f.scopeId(dedicated.id), version: dedicated.version }
+    if (destination === "project") await f.host.movePersonal(dm, undefined, "alpha")
+    else await f.host.movePersonal(dm, independent)
+    const expected = f.store.personalThread(personal, botId)
+    const selected = f.host.snapshot().personalIm
+    const main = await f.service.create(botId, "group", "main", undefined, { mode: "connect_current" })
+    f.remote.set(main.id, { ...main, state: "active", conversationKey: "主对话群" })
+    await f.service.list(botId)
+    const groupId = f.scopeId(main.id)
+    f.host.setGroupPublicationMode(botId, groupId, "sync_conversation")
+    f.advanceClock(1000)
+    expect(f.host.snapshot().personalIm).toEqual(selected)
+    expect(f.host.snapshot().imConversations?.find(c => c.id === groupId)?.ownerDm).toBeUndefined()
+    await f.send(dm, "private", "只发给原会话")
+    await vi.waitFor(() => expect(f.received.find(t => t.message === "只发给原会话")?.threadId).toBe(expected))
+    expect(f.store.personalThread(personal, botId)).toBe(expected)
+    expect(f.database.prepare("SELECT 1 FROM bot_im_outbox WHERE binding_id=?").get(groupId)).toBeUndefined()
+    await f.service.revoke(botId, main.id, main.version)
+    expect(f.host.snapshot().personalIm).toEqual(selected)
+    expect(f.store.personalThread(personal, botId)).toBe(expected)
+    expect(f.remote.get(projectGroup.id)?.state).toBe("active")
+    expect(f.remote.get(dm.id)?.state).toBe("active")
   })
 
   it("C02 moves the personal DM to one project without changing the previous project group", async () => {
