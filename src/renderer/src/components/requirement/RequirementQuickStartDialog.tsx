@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { ArrowRight, ArrowUpRight, Check } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { useRequirementProductStore } from "@/lib/requirement-product-store"
@@ -11,7 +11,6 @@ import {
 } from "./requirement-persona"
 
 export type RequirementQuickStartSelection = "prd" | "space" | "design" | "development"
-export const REQUIREMENT_PERSONA_SELECT_EVENT = "requirement:select-persona"
 
 const personas: Array<{
   value: RequirementPersona
@@ -103,15 +102,6 @@ export function RequirementQuickStartDialog({ open, onOpenChange }: {
   onOpenChange: (open: boolean) => void
 }): React.JSX.Element | null {
   const [persona, setPersona] = useState<RequirementPersona | null>(readStoredRequirementPersona)
-
-  useEffect(() => {
-    const openPersonaSelection = (): void => {
-      setPersona(readStoredRequirementPersona())
-      onOpenChange(true)
-    }
-    window.addEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
-    return () => window.removeEventListener(REQUIREMENT_PERSONA_SELECT_EVENT, openPersonaSelection)
-  }, [onOpenChange])
 
   const changeOpen = (nextOpen: boolean): void => {
     if (!nextOpen) {

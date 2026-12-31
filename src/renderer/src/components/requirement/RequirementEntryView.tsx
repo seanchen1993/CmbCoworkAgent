@@ -1338,10 +1338,10 @@ export function RequirementEntryView({
     <>
       {screen === "init" && (
         <div className="relative flex min-h-0 flex-1 flex-col">
-          {!initThreadId && <NewRequirementChatWelcome />}
+          {!initThreadId && <NewRequirementChatWelcome userName={currentUser?.name} />}
           {initError && <button type="button" className="mx-auto mt-4 text-sm underline" onClick={() => setInitAttempt(value => value + 1)}>初始化失败，点击重试</button>}
           {initThreadId && <ChatContainer threadId={initThreadId} draftCreation={{
-            header: <NewRequirementChatWelcome centeredComposer />,
+            header: <NewRequirementChatWelcome userName={currentUser?.name} centeredComposer />,
             footer: <RequirementQuickStartLinks onSelect={selectQuickStartSource} />,
             workspacePicker: <DraftWorkspacePicker threadId={initThreadId} parent={draftWorkDir} preparing={draftWorkspacePreparing} onParentSelected={(workDir) => setDraftWorkDir(workDir)} />,
             submissionBlocked: draftWorkspacePreparing || !requirementsLoaded,
@@ -1492,6 +1492,7 @@ export function RequirementEntryView({
       {screen === "conversation" && selectedRequirement && (
         <RequirementConversationView
           requirement={selectedRequirement}
+          userName={currentUser?.name}
           selectedThreadId={selectedRequirementThreadId}
           onSelectRequirement={openRequirement}
           onRequirementUpdated={replaceRequirement}

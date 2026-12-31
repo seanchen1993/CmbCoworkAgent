@@ -183,6 +183,7 @@ function buildRequirementInitializationMessage(
 
 function RequirementConversationSession({
   requirement,
+  userName,
   selectedThreadId: activeThreadId,
   onSelectRequirement,
   onRequirementUpdated,
@@ -194,6 +195,7 @@ function RequirementConversationSession({
   decideWithoutQuestions,
 }: {
   requirement: RequirementRecord
+  userName?: string
   selectedThreadId: string | null
   onSelectRequirement: (requirement: RequirementRecord, threadId?: string, intent?: RequirementConversationIntent) => Promise<void>
   onRequirementUpdated: (requirement: RequirementRecord) => void
@@ -1458,7 +1460,7 @@ function RequirementConversationSession({
             </div>
             {threadId ? (
               <div className="relative flex min-h-0 flex-1 flex-col">
-                {messageCount === 0 && !historyLoading && !conversationLoading && <NewRequirementChatWelcome />}
+                {messageCount === 0 && !historyLoading && !conversationLoading && <NewRequirementChatWelcome userName={userName} />}
                 <ChatContainer key={threadId} threadId={threadId}
                   surface={isUnrestrictedDraftChat ? "default" : "requirement-session"}
                 />
@@ -1560,6 +1562,7 @@ function RequirementConversationSession({
 
 export function RequirementConversationView({
   requirement,
+  userName,
   selectedThreadId,
   onSelectRequirement,
   onRequirementUpdated,
@@ -1571,6 +1574,7 @@ export function RequirementConversationView({
   decideWithoutQuestions = false,
 }: {
   requirement: RequirementRecord
+  userName?: string
   selectedThreadId: string | null
   onSelectRequirement: (requirement: RequirementRecord, threadId?: string, intent?: RequirementConversationIntent) => Promise<void>
   onRequirementUpdated: (requirement: RequirementRecord) => void
@@ -1587,6 +1591,7 @@ export function RequirementConversationView({
     <RequirementConversationSession
       key={`${requirement.id}:${selectedThreadId ?? requirement.threadIds[0] ?? ""}`}
       requirement={requirement}
+      userName={userName}
       selectedThreadId={selectedThreadId}
       onSelectRequirement={onSelectRequirement}
       onRequirementUpdated={onRequirementUpdated}

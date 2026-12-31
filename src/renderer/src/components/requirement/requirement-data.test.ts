@@ -4,6 +4,7 @@ import {
   fromPersistedRequirement,
   getRequirementSourceDocumentFiles,
   getRequirementPrototypeStatus,
+  getRequirementDeletionSummary,
   normalizeRequirementSpaceManifest,
   sortRequirementsByTime,
   sortRequirementsByUpdatedAt,
@@ -105,5 +106,42 @@ describe("requirement table time sorting", () => {
     expect(ids(sortRequirementsByTime(rows, "createdAt", "desc"))).toEqual(["b", "d", "a", "c"])
     expect(ids(sortRequirementsByTime(rows, "createdAt", "asc"))).toEqual(["a", "b", "d", "c"])
     expect(ids(rows)).toEqual(["a", "b", "c", "d"])
+  })
+})
+
+describe("local requirement deletion summary", () => {
+  it("counts manifest artifacts, function prototype bindings, and unique conversations", () => {
+    const prdManifest = normalizeRequirementSpaceManifest({
+      prd: { status: "generated", file: "prd.md" },
+      functions: Array.from({ length: 6 }, (_, index) => ({
+        fr: `FR-00${index + 1}`,
+        ...(index === 1 || index === 2 || index === 4 ? { htmlId: `design-${index}`, htmlFile: `/prototype-${index}.html` } : {})
+      }))
+    })
+    expect(getRequirementDeletionSummary({ prdManifest, threadIds: ["a", " b ", "a", ""] })).toEqual({
+      prdCount: 1,
+      functionCount: 6,
+      prototypeLabels: ["FR-002", "FR-003", "FR-005"],
+      conversationCount: 2
+    })
+  })
+
+  it("includes design-only relations but does not count manifest bindings again", () => {
+    const prdManifest = normalizeRequirementSpaceManifest({
+      prd: { htmlId: "full" },
+      functions: [{ fr: "FR-001", htmlFile: "/prototype.html" }]
+    })
+    expect(getRequirementDeletionSummary({ prdManifest, threadIds: [] }, {
+      full: { htmlId: "full" },
+      duplicate: { htmlId: "fn", htmlFile: "/prototype.html" },
+      pending: { htmlId: "pending", functionName: "FR-002" }
+    })).toEqual({
+      prdCount: 0,
+      functionCount: 1,
+      prototypeLabels: ["完整 PRD", "FR-001", "FR-002"],
+      conversationCount: 0
+    })
+    expect(getRequirementDeletionSummary({ prdManifest: normalizeRequirementSpaceManifest({}), threadIds: [] }))
+      .toEqual({ prdCount: 0, functionCount: 0, prototypeLabels: [], conversationCount: 0 })
   })
 })

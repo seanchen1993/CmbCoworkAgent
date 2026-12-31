@@ -217,6 +217,36 @@ export function getRequirementPrototypeStatus(
   }
 }
 
+/** Uses the current manifest and local design relations; never inspects or deletes files. */
+export function getRequirementDeletionSummary(
+  requirement: Pick<RequirementRecord, "prdManifest" | "threadIds">,
+  designSessions: Record<string, { htmlId?: string; htmlFile?: string; functionName?: string }> = {}
+) {
+  const { prd, functions } = requirement.prdManifest
+  const targets = [
+    { ...prd, label: "完整 PRD" },
+    ...functions.map((fn) => ({ ...fn, label: fn.fr.trim() || fn.name.trim() || "未命名功能" }))
+  ].filter((entry) => entry.htmlId.trim() || entry.htmlFile.trim())
+  const ids = new Set(targets.map((entry) => entry.htmlId.trim()).filter(Boolean))
+  const files = new Set(targets.map((entry) => entry.htmlFile.trim()).filter(Boolean))
+  const prototypeLabels = targets.map((entry) => entry.label)
+  // A design can exist before the manifest is updated. Don't count the same binding twice.
+  for (const entry of Object.values(designSessions)) {
+    const id = entry.htmlId?.trim()
+    const file = entry.htmlFile?.trim()
+    if (!(id || file) || (id && ids.has(id)) || (file && files.has(file))) continue
+    if (id) ids.add(id)
+    if (file) files.add(file)
+    prototypeLabels.push(entry.functionName?.trim() || "其他原型")
+  }
+  return {
+    prdCount: prd.file.trim() ? 1 : 0,
+    functionCount: functions.length,
+    prototypeLabels,
+    conversationCount: getRequirementThreadIds(requirement).length
+  }
+}
+
 type RequirementTimeField = "createdAt" | "updatedAt"
 export type RequirementTimeSort = { field: RequirementTimeField; direction: "asc" | "desc" }
 export const DEFAULT_REQUIREMENT_TIME_SORT: RequirementTimeSort = { field: "updatedAt", direction: "desc" }

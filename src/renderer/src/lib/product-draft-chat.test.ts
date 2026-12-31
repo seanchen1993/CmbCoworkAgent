@@ -169,26 +169,23 @@ describe("product draft chat", () => {
     expect(readFileSync(file, "utf8")).toContain("overflow-x-auto scrollbar-hide whitespace-nowrap")
   })
 
-  it("shows the saved role in the welcome and changes roles without creating a new draft", () => {
+  it("shows the existing current user name in the draft welcome without a role switch", () => {
     const file = root + "requirement/NewRequirementChatWelcome.tsx"
-    const label = expression(file, "personaLabel")
-    expect(evaluate(label, { persona: "business" })).toBe("产品经理")
-    expect(evaluate(label, { persona: "development" })).toBe("developer")
-    expect(evaluate(label, { persona: "design" })).toBe("UI设计师")
-    expect(evaluate(label, { persona: null })).toBe("选择角色")
-    const saveRequirementPersonaSettings = vi.fn()
-    const changeOpen = vi.fn()
-    const selectSource = vi.fn()
-    const setStep = vi.fn()
-    const continuePersona = expression(root + "requirement/RequirementQuickStartDialog.tsx", "continueWithPersona")
-    evaluate<() => void>(continuePersona, { persona: "business", skipPersonaSelection: true,
-      saveRequirementPersonaSettings, window: { dispatchEvent: vi.fn() }, REQUIREMENT_PERSONA_CHANGED_EVENT: "changed",
-      manualPersonaSelectionRef: { current: true }, changeOpen, selectSource, setStep })()
-    expect(saveRequirementPersonaSettings).toHaveBeenCalledWith("business")
-    expect(changeOpen).toHaveBeenCalledWith(false)
-    expect(selectSource).not.toHaveBeenCalled()
-    expect(setStep).not.toHaveBeenCalled()
-    expect(readFileSync(file, "utf8")).toContain('aria-label="切换角色"')
+    const name = expression(file, "name")
+    expect(evaluate(name, { userName: " 张三 " })).toBe("张三")
+    expect(evaluate(name, { userName: undefined })).toBeUndefined()
+    const welcome = readFileSync(file, "utf8")
+    expect(welcome).toContain('你好，<span className="text-primary">{name}</span>！')
+    expect(welcome).toContain('一句话开启新需求')
+    expect(welcome).not.toContain("<button")
+    expect(welcome).not.toContain("persona")
+    const entry = readFileSync(root + "requirement/RequirementEntryView.tsx", "utf8")
+    expect(entry).toContain("<NewRequirementChatWelcome userName={currentUser?.name} />")
+    expect(entry).toContain("<NewRequirementChatWelcome userName={currentUser?.name} centeredComposer />")
+    expect(entry).toContain("userName={currentUser?.name}\n          selectedThreadId=")
+    const conversation = readFileSync(root + "requirement/RequirementConversationView.tsx", "utf8")
+    expect(conversation).toContain("<NewRequirementChatWelcome userName={userName} />")
+    expect(readFileSync(root + "requirement/RequirementQuickStartDialog.tsx", "utf8")).not.toContain("REQUIREMENT_PERSONA_SELECT_EVENT")
   })
 
   it("reuses role-specific quick start actions under the composer and keeps role selection on init", () => {

@@ -41,6 +41,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils"
 import {
   getRequirementPrototypeStatus,
+  getRequirementDeletionSummary,
   isRequirementGenerated,
   isRequirementPublished,
   sortRequirementsByTime,
@@ -203,6 +204,7 @@ export function RequirementHistoryList({
   const [toOpen, setToOpen] = useState<RequirementRecord | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState<string | null>(null)
+  const deletionSummary = toDelete ? getRequirementDeletionSummary(toDelete, requirementRelations[toDelete.id]?.designSessions) : null
   const page = pageState.filterKey === filterKey ? pageState.page : 1
 
   const usesServerPagination = serverPage !== undefined && onServerPageChange !== undefined
@@ -766,11 +768,23 @@ export function RequirementHistoryList({
           }
         }}
       >
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>确认删除需求</DialogTitle>
-            <DialogDescription className="leading-6">
-              确定删除「{toDelete?.title ?? ""}」吗？相关需求文件夹也会被删除，且不可恢复。
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader className="text-left">
+            <DialogTitle className="break-words text-base leading-6">删除需求「{toDelete?.title ?? ""}」？</DialogTitle>
+            <DialogDescription asChild>
+              <div className="space-y-1 text-sm leading-6">
+                <p>会一并删除需求目录及以下内容：</p>
+                {deletionSummary && (
+                  <ul className="list-disc space-y-0.5 pl-5">
+                    <li>PRD {deletionSummary.prdCount} 份、功能清单 {deletionSummary.functionCount} 项</li>
+                    <li className="break-words">原型关联 {deletionSummary.prototypeLabels.length} 项
+                      {deletionSummary.prototypeLabels.length > 0 && <>（{deletionSummary.prototypeLabels.slice(0, 5).join("、")}{deletionSummary.prototypeLabels.length > 5 ? " 等" : ""}）</>}
+                    </li>
+                    <li>对话 {deletionSummary.conversationCount} 个</li>
+                  </ul>
+                )}
+                <p>删除后无法恢复。</p>
+              </div>
             </DialogDescription>
           </DialogHeader>
           {deleteError ? (
@@ -786,7 +800,7 @@ export function RequirementHistoryList({
               type="button"
               variant="outline"
               disabled={isDeleting}
-              onClick={() => setToDelete(null)}
+              onClick={() => { setToDelete(null); setDeleteError(null) }}
             >
               取消
             </Button>
@@ -796,12 +810,8 @@ export function RequirementHistoryList({
               disabled={isDeleting}
               onClick={() => void confirmDelete()}
             >
-              {isDeleting ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : (
-                <Trash2 className="size-4" />
-              )}
-              确认删除
+              {isDeleting && <Loader2 className="size-4 animate-spin" />}
+              删除
             </Button>
           </DialogFooter>
         </DialogContent>
