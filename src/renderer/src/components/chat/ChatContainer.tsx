@@ -1023,31 +1023,26 @@ export type ChatSurface =
   | "bot"
 
 interface ChatSurfaceConfig {
-  showWelcomeHeadline: boolean
   showWelcomeSkillTabs: boolean
   showHarnessDialogTips: boolean
 }
 
 const CHAT_SURFACE_CONFIG: Record<ChatSurface, ChatSurfaceConfig> = {
-  btw: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
-  bot: { showWelcomeHeadline: false, showWelcomeSkillTabs: false, showHarnessDialogTips: false },
+  btw: { showWelcomeSkillTabs: false, showHarnessDialogTips: false },
+  bot: { showWelcomeSkillTabs: false, showHarnessDialogTips: false },
   "requirement-session": {
-    showWelcomeHeadline: false,
     showWelcomeSkillTabs: false,
     showHarnessDialogTips: false
   },
   default: {
-    showWelcomeHeadline: true,
     showWelcomeSkillTabs: true,
     showHarnessDialogTips: false
   },
   "harness-project": {
-    showWelcomeHeadline: false,
     showWelcomeSkillTabs: true,
     showHarnessDialogTips: true
   },
   "harness-feature-session": {
-    showWelcomeHeadline: false,
     showWelcomeSkillTabs: false,
     showHarnessDialogTips: false
   }
@@ -1302,21 +1297,6 @@ async function revalidateOrdinaryBotReply(thread: Pick<Thread, "thread_id" | "cr
   )
 }
 
-const ROTATING_WORDS = [
-  "编写代码",
-  "调试问题",
-  "创建技能",
-  "管理任务",
-  "重构项目",
-  "解答疑惑",
-  "审查代码",
-  "优化性能",
-  "编写测试",
-  "设计方案",
-  "分析日志",
-  "部署上线"
-]
-
 const getMessageText = (content: Message["content"]): string => {
   if (typeof content === "string") return content
   if (!Array.isArray(content)) return ""
@@ -1482,50 +1462,6 @@ function getMessageForkCheckpointHint(errorMessage?: string): string {
   if (!message)
     return `该消息附近没有可精确 fork 的稳定 checkpoint。${MESSAGE_FORK_CHECKPOINT_HINT}`
   return `${message} ${MESSAGE_FORK_CHECKPOINT_HINT}`
-}
-
-function RotatingHeadline() {
-  const [wordIndex, setWordIndex] = useState(0)
-  const [displayed, setDisplayed] = useState("")
-  const [phase, setPhase] = useState<"typing" | "showing" | "erasing">("typing")
-
-  useEffect(() => {
-    const word = ROTATING_WORDS[wordIndex]
-    let timer: ReturnType<typeof setTimeout> | undefined
-
-    if (phase === "typing") {
-      if (displayed.length < word.length) {
-        timer = setTimeout(() => setDisplayed(word.slice(0, displayed.length + 1)), 150)
-      } else {
-        timer = setTimeout(() => setPhase("showing"), 0)
-      }
-    } else if (phase === "showing") {
-      timer = setTimeout(() => setPhase("erasing"), 2000)
-    } else if (phase === "erasing") {
-      if (displayed.length > 0) {
-        timer = setTimeout(() => setDisplayed(displayed.slice(0, -1)), 80)
-      } else {
-        timer = setTimeout(() => {
-          setWordIndex((i) => (i + 1) % ROTATING_WORDS.length)
-          setPhase("typing")
-        }, 0)
-      }
-    }
-
-    return () => {
-      if (timer) clearTimeout(timer)
-    }
-  }, [displayed, phase, wordIndex])
-
-  return (
-    <div className="mb-6 flex items-center justify-start">
-      <div className="text-2xl md:text-3xl font-bold tracking-tight leading-none">
-        <span className="text-foreground">为你</span>
-        <span className="text-[#D97757] mx-3">{">"}</span>
-        <span className="text-[#D97757]">{displayed}</span>
-      </div>
-    </div>
-  )
 }
 
 interface HarnessFeatureBinding {
@@ -1921,7 +1857,6 @@ export function ChatContainer({
   const readOnlyRef = useRef(readOnly)
   readOnlyRef.current = readOnly
   const canAnswerUserInput = !readOnly || (surface === "bot" && allowUserInputInReadOnly)
-  const shouldShowWelcomeHeadline = surfaceConfig.showWelcomeHeadline && !isDraftRequirement
   const shouldShowWelcomeSkillTabs = surfaceConfig.showWelcomeSkillTabs && !hideWelcomeSkillTabs && !isDraftRequirement
   const shouldShowHarnessDialogTips = surfaceConfig.showHarnessDialogTips && !readOnly
   const modelTrigger = useRef<HTMLButtonElement>(null)
@@ -7041,7 +6976,7 @@ export function ChatContainer({
     [clearCapabilityQuery, setSelectedBuiltinBrowser, setSelectedSkill, slashResetSelection]
   )
 
-  const ownsDesignHandoffComposer = useAppStore(
+  const ownsThreadComposer = useAppStore(
     (state) =>
       state.mainView === "thread" &&
       state.currentThreadId === threadId &&
@@ -7050,7 +6985,7 @@ export function ChatContainer({
   const designHandoffReady =
     surface === "default" &&
     visible &&
-    ownsDesignHandoffComposer &&
+    ownsThreadComposer &&
     !readOnly &&
     !managedTurn &&
     Boolean(workspacePath) &&
@@ -10880,20 +10815,16 @@ export function ChatContainer({
       <div className="pt-6">
         {(shouldShowHarnessDialogTips || shouldShowNextActionDialogTips) && harnessDialogTips ? (
           <DialogTipsMarkdown content={harnessDialogTips} />
-        ) : !shouldShowWelcomeHeadline || harnessFeatureBinding ? null : (
-          <RotatingHeadline />
-        )}
+        ) : null}
       </div>
     )
   }, [
     displayMessages.length,
     harnessDialogTips,
-    harnessFeatureBinding,
     historyLoading,
     isLoading,
     shouldShowHarnessDialogTips,
-    shouldShowNextActionDialogTips,
-    shouldShowWelcomeHeadline
+    shouldShowNextActionDialogTips
   ])
 
   const extractMessageText = useCallback((content: Message["content"]): string => {
@@ -11597,13 +11528,16 @@ export function ChatContainer({
       setMenuTokenCaret(current => current === token ? null : current)
     })
   }
-  const showHomepage = surface === "default" && !sideComposer && !managedTurn && !isDraftCreation &&
-    visible && !showCustomizeView && !deferWorkflowCardReads &&
+  const homepageCandidate = surface === "default" && !sideComposer && !managedTurn && !isDraftCreation &&
+    visible && !showCustomizeView &&
     !restoredBotDraft && !restoredBotDraftError &&
     !currentThread?.metadata?.botId && !currentThread?.metadata?.requirementId &&
     !currentThread?.metadata?.botWorkId && !currentThread?.metadata?.botLocalConversation &&
-    displayMessages.length === 0 && !isLoading && !historyLoading && !historyRestorationPending &&
+    displayMessages.length === 0 && !isLoading &&
     !composerReadOnly && !pendingApproval && !pendingUserInput && !goalUi.goal
+  // Wait only for the first history page to confirm an empty conversation.
+  const showHomepage = homepageCandidate && (!deferWorkflowCardReads || !ownsThreadComposer) &&
+    (historyConversationPresence === "empty" || (!historyLoading && !historyRestorationPending))
 
   return React.createElement(
     ChatReplyActionsContext.Provider,
@@ -12441,6 +12375,7 @@ export function ChatContainer({
                 goalUi.goal ? "pt-1" : "pt-0",
                 reserveLeftSpace && "md:pl-[20px]",
                 showHomepage && "my-auto w-full pt-4",
+                homepageCandidate && !showHomepage && "invisible",
                 isDraftCreation && "absolute inset-0 flex flex-col overflow-y-auto py-6"
               )}
             >

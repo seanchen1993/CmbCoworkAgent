@@ -106,3 +106,6 @@
 
 /* An unlinked task has no Bot relationship to display on the empty homepage. */
 [data-thread-floating-chat="true"]:has([data-homepage="true"]) > [data-thread-floating-header] > [data-bot-task-link-entry] { display: none; }
+
+/* Keep the task-switch shield interactive without visually interrupting the homepage. */
+[data-workspace-surface]:has([data-homepage="true"]) > [data-thread-switch-shield="true"] { opacity: 0; }

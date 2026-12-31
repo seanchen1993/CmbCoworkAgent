@@ -1670,6 +1670,7 @@ function App(): React.JSX.Element {
             )}
             {renderRoutePending && (
               <div
+                data-thread-switch-shield={renderedMainView === "thread" && mainView === "thread" || undefined}
                 className="pointer-events-auto absolute inset-0 z-50 flex items-center justify-center bg-background/20 backdrop-blur-[1px]"
                 role="status"
                 aria-live="polite"

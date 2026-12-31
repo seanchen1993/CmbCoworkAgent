@@ -1,5 +1,5 @@
 import { ArrowUpRight } from "lucide-react"
-import { useEffect, useRef, type ReactNode } from "react"
+import { useLayoutEffect, useRef, type ReactNode } from "react"
 import { useAppStore } from "@/lib/store"
 import thinkImage from "@/assets/think.webp"
 import { openWelcomeMode } from "./welcome-home-actions"
@@ -37,7 +37,7 @@ export function Homepage({ active, hasMessages, threadId, children }: {
   active: boolean; hasMessages: boolean; threadId: string; children: ReactNode
 }) {
   const enteredHomepage = useRef(false)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const state = useAppStore.getState()
     if (state.mainView !== "thread" || state.currentThreadId !== threadId) return
     if (active) {
