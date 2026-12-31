@@ -106,7 +106,7 @@ export function buildRunAnalysisWorkbook(
   data: RunAnalysisData,
   { filters, sort, desc, mode }: RunAnalysisExportRequest
 ) {
-  const matches = filterRunAnalysis(data, filters, sort, desc)
+  const matches = filterRunAnalysis(data, filters, sort, desc, mode)
   if (!matches.length) throw new Error("当前筛选范围已无匹配记录，请刷新项目分析")
   const groups = mode === "project" ? groupRunAnalysis(data, matches, sort, desc) : undefined
   const book = XLSX.utils.book_new()
@@ -168,6 +168,15 @@ export function buildRunAnalysisWorkbook(
       说明: "同一轮可以同时计入两项。该特性在该阶段没有主对话时填 0。有主对话时，按已上报的节点状态或 Skill 归因计数，对应字段全部缺失时留空。"
     },
     { 项目: "执行跨度", 说明: RUN_ANALYSIS_NOTES.span },
+    { 项目: "活跃运行天数", 说明: RUN_ANALYSIS_NOTES.activeDays },
+    { 项目: "有效运行天数", 说明: RUN_ANALYSIS_NOTES.effectiveDays },
+    {
+      项目: "运行天数筛选",
+      说明:
+        mode === "project"
+          ? "按名单内同一项目的全部特性合并日期去重后筛选，特性明细仍列出各自的天数。"
+          : "按各特性的累计天数筛选。"
+    },
     { 项目: "采纳率", 说明: RUN_ANALYSIS_NOTES.adoption },
     { 项目: "调用次数", 说明: RUN_ANALYSIS_NOTES.cost },
     {

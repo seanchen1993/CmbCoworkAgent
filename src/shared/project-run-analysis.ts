@@ -56,7 +56,13 @@ export interface RunAnalysisMetrics {
   subagentKinds: Record<string, number>
   executedInRange: boolean
 }
-export interface RunAnalysisFeature extends RunAnalysisMetrics {
+export interface RunDayCounts {
+  activeDays: number
+  effectiveDays: number
+}
+export interface RunAnalysisFeature extends RunAnalysisMetrics, RunDayCounts {
+  /** 在名单范围内跨特性去重，不能把各特性的天数相加。 */
+  projectRunDays: RunDayCounts
   projectId: string
   projectName: string
   /** Project metadata code (the enterprise project code when linked); absent in legacy snapshots. */
@@ -149,6 +155,10 @@ export const RUN_ANALYSIS_NOTES = {
   scope:
     "日期仅用于确定名单；指标均为项目/特性累计数据。默认所选日期内有执行（含归档）；全部项目含已归档项目，不受日期限制。名单范围不受顶部“仅本期新建”影响。",
   span: "执行跨度=已上报记录最早执行开始至最晚执行结束，不代表业务完成或阶段停留时长；缺少边界时显示 —。累计执行耗时仅累加主动触发的主 Agent 轮次，避免父子重复。",
+  activeDays:
+    "按北京时间统计有执行记录或原生代码生成记录的自然日。执行按轮次开始日，代码按事件发生日。含主、子 Agent，同一项目内跨特性同日只计一天。",
+  effectiveDays:
+    "活跃日中，有写入或编辑文件工具调用，或有原生代码变更（含测试代码）的天数。只执行命令不计入。工具调用可能失败，历史漏报也可能低估天数。",
   skill:
     "统计本轮未记录 Skill 的主动触发主 Agent 对话。仅沿用同一会话先前 Skill 的轮次也计入。历史记录缺少 Skill 字段时同样计入，阶段按轮次开始时的节点归属。",
   completedNode: "主 Agent 轮次开始时，当前节点已经完成。按已上报节点状态累计次数。",

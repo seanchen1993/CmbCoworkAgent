@@ -7,6 +7,10 @@ const field = (doc: Doc, path: string): unknown =>
   path.split(".").reduce<unknown>((v, k) => (v as Doc | null)?.[k], doc)
 export function matches(doc: Doc, query: Doc): boolean {
   if (query.match_all) return true
+  if (query.nested) {
+    const { path, query: child } = query.nested
+    return list(field(doc, path)).some((v) => matches({ [path]: v }, child))
+  }
   if (query.term || query.terms) {
     const [key, wanted] = Object.entries(query.term ?? query.terms)[0]
     return list(field(doc, key)).some((v) => list(wanted).includes(v))
@@ -48,6 +52,25 @@ export function aggregate(docs: Doc[], definitions: Doc): Doc {
   return Object.fromEntries(
     Object.entries(definitions).map(([name, raw]) => {
       const agg = raw as Doc
+      if (agg.date_histogram) {
+        const config = agg.date_histogram
+        if (
+          config.calendar_interval !== "day" ||
+          config.time_zone !== "Asia/Shanghai" ||
+          config.min_doc_count !== 1
+        )
+          throw new Error("Expected sparse Beijing calendar days")
+        const counts = new Map<number, number>()
+        for (const doc of docs) {
+          const stamp = field(doc, config.field)
+          if (stamp == null) continue
+          const ms = typeof stamp === "number" ? stamp : Date.parse(String(stamp))
+          const offset = 8 * 3600000
+          const key = Math.floor((ms + offset) / 86400000) * 86400000 - offset
+          counts.set(key, (counts.get(key) ?? 0) + 1)
+        }
+        return [name, { buckets: [...counts].map(([key, doc_count]) => ({ key, doc_count })) }]
+      }
       if (agg.filter) {
         const selected = docs.filter((doc) => matches(doc, agg.filter))
         return [name, { doc_count: selected.length, ...aggregate(selected, agg.aggs ?? {}) }]

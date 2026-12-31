@@ -21,6 +21,34 @@ const range = { from: "2026-01-01T00:00:00.000Z", to: "2026-12-31T23:59:59.999Z"
 const data = makeMockRunAnalysis(range)
 
 describe("runtime analysis full-range presentation", () => {
+  it.each(["activeDays", "effectiveDays"] as const)(
+    "sorts %s in both directions and applies filters at the selected level, including zero",
+    (key) => {
+      for (const desc of [false, true]) {
+        const matches = filterRunAnalysis(data, DEFAULT_RUN_ANALYSIS_FILTERS, key, desc)
+        const projects = groupRunAnalysis(data, matches, key, desc)
+        for (const result of [matches, projects]) {
+          const values = result.map(({ row }) => row[key])
+          expect(new Set(values).size).toBeGreaterThan(1)
+          expect(values).toEqual([...values].sort((a, b) => (desc ? b - a : a - b)))
+        }
+      }
+      const zero: RunAnalysisFilters = {
+        ...DEFAULT_RUN_ANALYSIS_FILTERS,
+        numeric: { [key]: { operator: "eq", value: 0 } }
+      }
+      expect(filterRunAnalysis(data, zero, key, true)).toHaveLength(6)
+      expect(filterRunAnalysis(data, zero, key, true, "project")).toHaveLength(0)
+      const filters: RunAnalysisFilters = {
+        ...DEFAULT_RUN_ANALYSIS_FILTERS,
+        keyword: "LEAN-000002",
+        numeric: { [key]: { operator: "lt", value: key === "activeDays" ? 5 : 3 } }
+      }
+      expect(filterRunAnalysis(data, filters, key, true)).toHaveLength(3)
+      expect(filterRunAnalysis(data, filters, key, true, "project")).toHaveLength(0)
+    }
+  )
+
   it("filters and sorts Push adoption with unknown values last and aggregates by generated lines", () => {
     const sample = structuredClone(data)
     const known = sample.rows.filter((row) => row.codeStats)
