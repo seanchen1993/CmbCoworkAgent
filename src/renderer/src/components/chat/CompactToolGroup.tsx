@@ -1208,6 +1208,8 @@ function WindowedGroupItems({
     }
     lastScrollTop.current = el.scrollTop
     positioned.current = true
+    // react-window starts at row zero. Sync the restored range before the first paint.
+    if (initial && lastScrollTop.current > 0) el.dispatchEvent(new Event("scroll"))
   }, [expanded, items, rows, getScrollPosition, rememberScroll, revealKey, revealVersion, searchPosition, target, trackScroll])
   const setList = useCallback(
     (api: ListImperativeAPI | null) => {

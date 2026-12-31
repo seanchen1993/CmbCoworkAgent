@@ -700,6 +700,9 @@ async function main() {
     await render(500, false, 0)
     await entry(0).locator("[data-chat-search-context-hit]").waitFor()
     await render(500)
+    await viewport.locator("[data-compact-search-hit]").waitFor({ state: "detached" })
+    // Let the expanded first row update the estimated list height before jumping to the end.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
     await viewport.evaluate((el) => (el.scrollTop = el.scrollHeight))
     await entry(499).waitFor()
     await viewport.hover()
@@ -785,6 +788,21 @@ async function main() {
     })
     await shortViewport.evaluate(el => { el.style.maxHeight = "" })
     await page.waitForFunction(shortTailIsPinned)
+
+    await render(63, true)
+    await entry(62).waitFor()
+    await page.waitForFunction(shortTailIsPinned)
+    await render(64, true)
+    // Check the first virtual frame, without waiting for a later scroll event to repair it.
+    const firstFrame = await page.waitForFunction(() => {
+      const list = document.querySelector(".compact-virtual-items")
+      if (!list) return
+      const tail = list.querySelector('[data-compact-call-key="m63:0"]')?.getBoundingClientRect()
+      const bounds = list.getBoundingClientRect()
+      return { visible: !!tail && tail.top < bounds.bottom && tail.bottom > bounds.top }
+    })
+    assert.ok((await firstFrame.jsonValue())?.visible, "The pinned tail must be visible on the first virtual frame")
+
     await render(3)
     await entry(2).getByRole("button", { name: /查看详情/ }).press("Enter")
     await entry(2).locator(".compact-entry-detail").waitFor()
@@ -1298,6 +1316,7 @@ async function main() {
     const failedRawResult = `${failedOutput}\n[stderr] test error\n[Command failed with exit code 7]\n${truncated}`
     await page.evaluate((result) => window.sampleReferenceRows(true, result), failedRawResult)
     const failure = reference(8).getByRole("button", { name: "执行失败", exact: true })
+    await failure.waitFor()
     const previousViewport = page.viewportSize()!
     await page.setViewportSize({ width: 320, height: previousViewport.height })
     assert.ok(await reference(8).locator(".compact-target > span").evaluate(
