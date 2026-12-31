@@ -499,7 +499,7 @@ async function main() {
         ]
         const projection = createCompactToolProjector()({enabled:true, threadId:"workflow-parent", messages,
           visibleMessageIndexes:messages.map((_, i) => i), changedMessages:[], workspacePath:"/repo",
-          structureVersion:1, isLoading:false, agentStream:{}})
+          structureVersion:1, isLoading:false, openHistoryKeys:new Set(["history:workflow-user"])})
         const groups = [...projection.rows.values()].flatMap(row => [...row.beforeBody, ...row.afterBody])
         const results = new Map([
           "Successfully wrote to '/repo/exact.ts'",

@@ -440,7 +440,7 @@ export function PetPanel(): React.JSX.Element {
           <div>
             <div className="text-sm font-medium">显示桌面宠物</div>
             <div className="text-xs text-muted-foreground">
-              点击右侧开关可开启或关闭；关闭后进入 App 也不会展示宠物窗口。
+              开启或关闭桌面宠物；开启后会额外占用内存。
             </div>
           </div>
           <button

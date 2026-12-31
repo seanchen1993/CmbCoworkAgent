@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => ({
   hasPersonalBrowserScope: vi.fn(),
   browserAudience: undefined as ((viewer: string, scope: string) => boolean) | undefined,
   getWork: vi.fn(),
+  restoreCombinedPublications: vi.fn(() => 0),
   desktopDeliveryWorks: vi.fn(),
   inputProjections: vi.fn(),
   browserWorkspace: undefined as ((scope: string) => string) | undefined,
@@ -24,6 +25,7 @@ const fixture = vi.hoisted(() => ({
   databaseClose: vi.fn(),
   getThread: vi.fn(),
   getMessages: vi.fn(),
+  nativeHistoryRows: vi.fn<(_sql: string) => unknown[]>(() => []),
   getFollowingMessages: vi.fn(),
   readReply: undefined as ((...args: unknown[]) => unknown) | undefined,
   readReactions: undefined as ((...args: unknown[]) => unknown) | undefined,
@@ -35,6 +37,7 @@ const fixture = vi.hoisted(() => ({
   trace: [] as string[]
 }))
 vi.mock("../db", () => ({
+  getDb: () => ({ exec: fixture.nativeHistoryRows }),
   getThreadCore: fixture.getThread,
   getThreadMessagesByIds: fixture.getMessages,
   getThreadMessagesAfterAnyId: fixture.getFollowingMessages
@@ -50,6 +53,7 @@ vi.mock("../db/native-sqlite-adapter", async (importOriginal) => ({
 }))
 vi.mock("./store", () => ({
   BotStore: class {
+    restoreCombinedPublications = fixture.restoreCombinedPublications
     constructor(...args: unknown[]) {
       fixture.readReactions = args[6] as typeof fixture.readReactions
       fixture.readReply = args[3] as typeof fixture.readReply
@@ -129,16 +133,26 @@ beforeEach(() => {
 })
 
 describe("Bot local service shutdown", () => {
+  it("wires shared result recovery once for the local host", async () => {
+    const service = await import("./local-service")
+    try {
+      service.getLocalBotHost()
+      service.getLocalBotHost()
+      expect(fixture.restoreCombinedPublications).toHaveBeenCalledExactlyOnceWith(expect.any(Function))
+    } finally { await service.stopLocalBotHost() }
+  })
+
   it("wires exact installed skill validation into the production Bot Host", async () => {
     const service = await import("./local-service")
     service.getLocalBotHost()
+    const bot = { id: "test", allowedSkillNames: ["review"] } as import("../../shared/bots/contracts").BotDefinition
     const selection = { name: "review", path: "/registered/review/SKILL.md" }
     fixture.validateExplicitSkillReference.mockResolvedValueOnce(null).mockResolvedValueOnce("原技能不可用")
     try {
-      await expect(fixture.validateSkillSelection!(selection)).resolves.toBeUndefined()
-      await expect(fixture.validateSkillSelection!(selection)).rejects.toThrow("原技能不可用")
+      await expect(fixture.validateSkillSelection!(selection, bot)).resolves.toBeUndefined()
+      await expect(fixture.validateSkillSelection!(selection, bot)).rejects.toThrow("原技能不可用")
       expect(fixture.validateExplicitSkillReference.mock.calls).toEqual([
-        [selection, undefined, undefined, true], [selection, undefined, undefined, true]
+        [selection, undefined, ["review"], true], [selection, undefined, ["review"], true]
       ])
     } finally { await service.stopLocalBotHost() }
   })
@@ -209,6 +223,9 @@ describe("Bot local service shutdown", () => {
     expect(fixture.readReply!("owned-thread", "source")).toBeNull()
     fixture.getThread.mockReturnValue({ created_at: 20, metadata: JSON.stringify({ cmb_thread_incarnation: "replacement" }) })
     expect(fixture.readReply!("owned-thread", "source")).toMatchObject({ text: "PRIVATE-OLD" })
+    fixture.nativeHistoryRows.mockImplementation(sql => sql.includes("FROM chat_image_messages")
+      ? [{ values: [["source", "v4:test", JSON.stringify({ phase: "failed", images: [], deliveryStatus: "rejected" })]] }] : [])
+    expect(fixture.readReply!("owned-thread", "source")).toBeNull()
     await service.stopLocalBotHost()
   })
 

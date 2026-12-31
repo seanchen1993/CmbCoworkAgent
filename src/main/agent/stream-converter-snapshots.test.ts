@@ -9,6 +9,52 @@ import {
 } from "../../renderer/src/lib/subagent-transcripts"
 import type { Message } from "../../renderer/src/types"
 
+describe("attachment messages in live snapshots", () => {
+  const visible = "📎 report.docx能看到吗"
+  const meta = {
+    cmb_visible_user_message: visible,
+    cmb_attachment_layout_version: 2,
+    cmb_attachment_label_ranges: [[0, 14]],
+    cmb_attachment_controls: { browser: true }
+  }
+  const message = {
+    id: ["langchain", "schema", "messages", "HumanMessage"],
+    kwargs: { id: "question", content: "DOC_BODY\uFFF9image:slot:1\uFFFB", additional_kwargs: meta }
+  }
+  const expected = {
+    id: "question", role: "user", content: [{ type: "text", text: visible,
+      attachmentLayoutVersion: 2, attachmentLabelRanges: [[0, 14]],
+      attachmentControls: { browser: true, skill: false } }]
+  }
+
+  it.each(["full", "append", "tail"] as const)("projects the %s snapshot and retry", kind => {
+    const converter = new StreamConverter()
+    const data = { messages: [message] }
+    const events = converter.processChunk("values", data, {
+      valuesSnapshotScope: "turn", valuesSnapshotKind: kind
+    })
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "turn-messages", messages: [expect.objectContaining(expected)]
+    }))
+    expect(converter.resetStreamAttempt(data).messages).toMatchObject([{ ...expected, type: "human" }])
+    expect(JSON.stringify(events)).not.toContain("DOC_BODY")
+    expect(data.messages[0].kwargs.content).toContain("DOC_BODY")
+  })
+
+  it("avoids raw fallback for incomplete V2 metadata and preserves legacy and assistant text", () => {
+    const { messages } = new StreamConverter().resetStreamAttempt({ messages: [
+      { ...message, kwargs: { ...message.kwargs, additional_kwargs: { cmb_attachment_layout_version: 2 } } },
+      { ...message, kwargs: { id: "legacy", content: "literal" } },
+      { id: ["AIMessage"], kwargs: { id: "answer", content: "response", additional_kwargs: meta } }
+    ] })
+    expect(messages).toMatchObject([
+      { role: "user", content: [{ text: "", attachmentLayoutVersion: 2 }] },
+      { role: "user", content: "literal" },
+      { role: "assistant", content: "response" }
+    ])
+  })
+})
+
 describe("scheduled subagent snapshots", () => {
   it("bootstraps a content-only snapshot without clearing hydrated reasoning", () => {
     const tracker: Parameters<typeof projectSchedulerSubagentMessage>[0] = { currentMsgId: null }

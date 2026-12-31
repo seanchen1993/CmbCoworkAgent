@@ -16,6 +16,8 @@ export interface ImFeatureGrantIdentity {
 
 export interface ImThreadGrantRecord extends ImGrantRouteIdentity {
   kind: "thread"
+  subjectKind?: "design"
+  workspaceRevision?: number
   grantId: string
   threadId: string
   titleSnapshot: string
@@ -43,6 +45,8 @@ export interface ImFeatureGrantRecord extends ImFeatureGrantIdentity {
 }
 
 interface ThreadGrantRow {
+  subject_kind: "thread" | "design"
+  workspace_revision: number | null
   grant_id: string
   principal_id: string
   conversation_key: string
@@ -105,6 +109,7 @@ function featureIdentity(input: ImFeatureGrantIdentity): ImFeatureGrantIdentity 
 function hydrateThread(row: ThreadGrantRow): ImThreadGrantRecord {
   return {
     kind: "thread",
+    ...(row.subject_kind === "design" && { subjectKind: "design", workspaceRevision: Number(row.workspace_revision) }),
     grantId: row.grant_id,
     principalId: row.principal_id,
     conversationKey: row.conversation_key,
@@ -147,11 +152,11 @@ export class ImRemoteGrantStore {
     private readonly createId: () => string = randomUUID
   ) {}
 
-  getThreadGrant(threadId: string): ImThreadGrantRecord | null {
+  getThreadGrant(threadId: string, subjectKind: "thread" | "design" = "thread"): ImThreadGrantRecord | null {
     const row = readOne<ThreadGrantRow>(
       this.dependencies.getDatabase(),
-      "SELECT * FROM im_thread_grants WHERE thread_id = ?",
-      [required(threadId, "threadId")]
+      "SELECT * FROM im_thread_grants WHERE subject_kind = ? AND thread_id = ?",
+      [subjectKind, required(threadId, "threadId")]
     )
     return row ? hydrateThread(row) : null
   }
@@ -209,34 +214,36 @@ export class ImRemoteGrantStore {
     route: ImGrantRouteIdentity
     threadId: string
     title: string
+    subjectKind?: "thread" | "design"
+    workspaceRevision?: number
   }): Promise<ImThreadGrantRecord> {
     const identity = route(input.route)
     const threadId = required(input.threadId, "threadId")
     const title = required(input.title, "title")
     const database = this.dependencies.getDatabase()
-    const existing = this.getThreadGrant(threadId)
+    const existing = this.getThreadGrant(threadId, input.subjectKind)
     const now = this.dependencies.now()
     if (!existing) {
       database.run(
         `INSERT INTO im_thread_grants (
-           grant_id, principal_id, conversation_key, thread_id,
+           grant_id, principal_id, conversation_key, thread_id, subject_kind, workspace_revision,
            title_snapshot, state, grant_version, suspend_reason, created_at, updated_at, revoked_at
-         ) VALUES (?, ?, ?, ?, ?, 'active', 1, NULL, ?, ?, NULL)`,
-        [this.createId(), identity.principalId, identity.conversationKey, threadId, title, now, now]
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, NULL, ?, ?, NULL)`,
+        [this.createId(), identity.principalId, identity.conversationKey, threadId, input.subjectKind ?? "thread", input.workspaceRevision ?? null, title, now, now]
       )
     } else {
       database.run(
         `UPDATE im_thread_grants
-         SET principal_id = ?, conversation_key = ?, title_snapshot = ?,
+         SET principal_id = ?, conversation_key = ?, title_snapshot = ?, workspace_revision = ?,
              state = 'active', grant_version = grant_version + 1, suspend_reason = NULL,
              updated_at = ?, revoked_at = NULL
          WHERE grant_id = ?`,
-        [identity.principalId, identity.conversationKey, title, now, existing.grantId]
+        [identity.principalId, identity.conversationKey, title, input.workspaceRevision ?? null, now, existing.grantId]
       )
     }
     this.dependencies.markDirty()
     await this.dependencies.flushStrict()
-    return this.getThreadGrant(threadId)!
+    return this.getThreadGrant(threadId, input.subjectKind)!
   }
 
   /**
@@ -314,14 +321,14 @@ export class ImRemoteGrantStore {
     return this.getFeatureGrant(projectId, featureSlug)!
   }
 
-  async revokeThreadGrant(threadId: string): Promise<ImThreadGrantRecord | null> {
-    const existing = this.getThreadGrant(threadId)
+  async revokeThreadGrant(threadId: string, subjectKind: "thread" | "design" = "thread"): Promise<ImThreadGrantRecord | null> {
+    const existing = this.getThreadGrant(threadId, subjectKind)
     if (!existing || existing.state === "revoked") {
       await this.dependencies.flushStrict()
       return existing
     }
     await this.updateGrantState("thread", existing.grantId, "revoked")
-    return this.getThreadGrant(threadId)
+    return this.getThreadGrant(threadId, subjectKind)
   }
 
   async revokeFeatureGrant(
@@ -350,13 +357,14 @@ export class ImRemoteGrantStore {
     grantVersion: number
     route: ImGrantRouteIdentity
     threadId: string
+    subjectKind?: "thread" | "design"
   }): ImThreadGrantRecord {
     const grant = this.getThreadGrantById(input.grantId)
     this.assertActive(grant, input.grantVersion)
     if (!sameRoute(grant!, route(input.route))) {
       throw new ImRemoteGrantError("GRANT_ROUTE_MISMATCH", "Remote grant route changed")
     }
-    if (grant!.threadId !== input.threadId) {
+    if (grant!.threadId !== input.threadId || (grant!.subjectKind ?? "thread") !== (input.subjectKind ?? "thread")) {
       throw new ImRemoteGrantError("GRANT_ROUTE_MISMATCH", "Thread grant target differs")
     }
     return grant!

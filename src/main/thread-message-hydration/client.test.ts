@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { Worker } from "node:worker_threads"
 import { DatabaseSync } from "node:sqlite"
 import { build } from "esbuild"
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import {
   THREAD_MESSAGE_HYDRATION_MAX_ACTIVE_REQUESTS,
   THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS,
@@ -21,6 +21,7 @@ import { THREAD_MESSAGE_TEXT_LIMIT } from "../../shared/thread-message-content"
 import { WORKFLOW_NOTIFICATION_MARKER_PREFIX } from "../../shared/transcript-visibility"
 import {
   getBackwardThreadMessageCandidatesSql,
+  readThreadMessagesPage,
   THREAD_CONVERSATION_PRESENCE_SCAN_BYTE_BUDGET,
   THREAD_CONVERSATION_PRESENCE_SCAN_LIMIT
 } from "./page-reader"
@@ -258,6 +259,31 @@ afterEach(async () => {
 })
 
 describe("thread message hydration worker", () => {
+  it("reads WAL commits and the requested database after shrinking its idle cache", async () => {
+    const { path, database } = createDatabase()
+    const other = createDatabase()
+    let selectedPath = path
+    const worker = new Worker(workerBundlePath)
+    const factory = vi.fn(async () => worker)
+    const client = new ThreadMessageHydrationClient(factory, () => selectedPath)
+    clients.push(client)
+    try {
+      expect((await client.readPage("shape")).messages).toHaveLength(0)
+      database.exec("PRAGMA busy_timeout = 0")
+      expect(() => database.exec("PRAGMA journal_mode = DELETE")).toThrow(/locked|busy/i)
+      worker.postMessage({ type: "shrink-database" })
+      insertShapeFixture(database)
+      expect((await client.readPage("shape")).messages).toHaveLength(3)
+      worker.postMessage({ type: "shrink-database" })
+      selectedPath = other.path
+      expect((await client.readPage("shape")).messages).toHaveLength(0)
+      expect(factory).toHaveBeenCalledOnce()
+    } finally {
+      database.close()
+      other.database.close()
+    }
+  })
+
   it("runs oversized-row parsing inside a bounded worker heap", () => {
     expect(THREAD_MESSAGE_HYDRATION_WORKER_RESOURCE_LIMITS).toEqual({
       maxOldGenerationSizeMb: 256,
@@ -634,6 +660,47 @@ describe("thread message hydration worker", () => {
     })
   }, 30_000)
 
+  it("does not fetch private snapshots while paging, including targeted and side-context reads", () => {
+    const { database, path } = createDatabase()
+    insertShapeFixture(database)
+    // Count actual SQLite evaluations. Checking only the returned messages would miss
+    // a worker that loads every snapshot and then drops it during projection.
+    let reads = 0
+    database.function("read_snapshot", () => {
+      reads++
+      return "private preview"
+    })
+    database.exec(`
+      ALTER TABLE thread_messages RENAME TO source_messages;
+      CREATE VIEW thread_messages AS
+        SELECT *, 1 AS recovery_integrity, read_snapshot() AS desktop_attachment_preview,
+               read_snapshot() AS bot_input_projection
+        FROM source_messages;
+    `)
+    const read = (options: Parameters<typeof readThreadMessagesPage>[1]["options"]) =>
+      readThreadMessagesPage(database, {
+        type: "read-page",
+        requestId: 1,
+        threadId: "shape",
+        databasePath: path,
+        options,
+        cancellationBuffer: new SharedArrayBuffer(4)
+      }).page.messages
+    expect(read({ limit: 128 })[0]).toMatchObject({
+      id: "m-0", content: "oldest", recovery_integrity: "verified"
+    })
+    expect(read({ targetMessageId: "m-1", limit: 500 }).map(row => row.id)).toEqual(["m-0", "m-1"])
+    expect(read({ beforeOrdinal: 1, beforeMessageId: "m-1", limit: 1 })[0].id).toBe("m-0")
+    expect(read({ anchorMessageId: "m-0", limit: 1 })[0].id).toBe("m-1")
+    expect(read({ sideContextTextByteBudget: 1024 }).length).toBeGreaterThan(0)
+    expect(reads).toBe(0)
+    const row = database.prepare(
+      "SELECT desktop_attachment_preview FROM thread_messages WHERE thread_id=? AND message_id=?"
+    ).get("shape", "m-0")
+    expect(row?.desktop_attachment_preview).toBe("private preview")
+    expect(reads).toBe(1)
+  })
+
   it("preserves cursor, fragment, structured, date, and tool fields", async () => {
     const { database, path } = createDatabase()
     insertShapeFixture(database)
@@ -674,6 +741,7 @@ describe("thread message hydration worker", () => {
       limit: 2
     })
     expect(older.messages.map((message) => message.id)).toEqual(["m-0"])
+    expect(older.messages[0].recovery_integrity).toBe("unverified")
     expect(older.hasMore).toBe(false)
     expect(older.beforeOrdinal).toBeNull()
     expect(older.beforeMessageId).toBeNull()

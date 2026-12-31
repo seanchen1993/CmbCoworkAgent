@@ -50,9 +50,12 @@ export type StableBoundedReadFailure = "initial-too-large" | "grew-too-large" | 
 /** Structured failure from a bounded capability read so callers can preserve
  * their own domain-specific error/warning text without duplicating the I/O. */
 export class StableBoundedReadError extends Error {
+  readonly failure: StableBoundedReadFailure
+  readonly observedSize: number
+
   constructor(
-    readonly failure: StableBoundedReadFailure,
-    readonly observedSize: number
+    failure: StableBoundedReadFailure,
+    observedSize: number
   ) {
     super(
       failure === "initial-too-large"
@@ -61,6 +64,8 @@ export class StableBoundedReadError extends Error {
           ? `File grew beyond the read limit (${observedSize} bytes observed)`
           : "File changed while it was being read"
     )
+    this.failure = failure
+    this.observedSize = observedSize
     this.name = "StableBoundedReadError"
   }
 }
@@ -481,7 +486,8 @@ export async function openStableFileHandle(
  */
 export async function readStableFileHandleBounded(
   opened: StableFileHandle,
-  maxBytes: number
+  maxBytes: number,
+  signal?: AbortSignal
 ): Promise<Buffer> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new TypeError("maxBytes must be a non-negative safe integer")
@@ -493,9 +499,11 @@ export async function readStableFileHandleBounded(
   // One byte beyond the authorized initial size is enough to detect any growth;
   // the final fstat tells us whether that growth crossed maxBytes. Do not reserve
   // the caller's entire cap for a tiny file (some consumers allow 128 MiB).
+  signal?.throwIfAborted()
   const buffer = Buffer.allocUnsafe(opened.size + 1)
   let total = 0
   while (total < buffer.byteLength) {
+    signal?.throwIfAborted()
     const { bytesRead } = await opened.handle.read(
       buffer,
       total,

@@ -1,5 +1,5 @@
 import { ipcMain, type IpcMain, type IpcMainInvokeEvent } from "electron"
-import { WORKFLOW_CARD_LIMIT, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../shared/workflow-card"
+import { WORKFLOW_CARD_LIMIT, workflowResultIsString, type ArchivedWorkflowCard, type WorkflowCardAttempt } from "../../shared/workflow-card"
 import { pendingNotificationScheduler } from "../agent/pending-notification-scheduler"
 import { handleAutoModeAgentCancelled } from "../harness-board/auto-mode-controller"
 import { setWorkflowAgentStreamInterest, workflowRunManager } from "../agent/workflow/run-manager"
@@ -427,8 +427,9 @@ export function registerWorkflowHandlers(
           (agent.endedAt !== undefined && typeof agent.endedAt !== "string") ||
           (agent.error !== undefined && typeof agent.error !== "string")
         )) continue
-        const agents = run.agents.map(({ index, label, phase, status, outputTokens, startedAt, endedAt, error }) => ({
+        const agents = run.agents.map(({ index, label, phase, status, outputTokens, startedAt, endedAt, error, resultPreview }) => ({
           agentIndex: index, label, phase, status, outputTokens,
+          resultIsString: workflowResultIsString({ resultPreview }),
           durationMs: endedAt ? Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)) || 0 : 0,
           error
         }))
@@ -605,6 +606,7 @@ export function registerWorkflowHandlers(
         interested
       }: { threadId: string; runId: string; agentIndex: number; interested: boolean }
     ): boolean => {
+      if (interested && !canReadThreadHistory(event, threadId)) return false
       // Pass the calling webContents so interest is keyed per-window and self-purges on
       // that window's reload / crash / close (robust to a hard reload that skips the
       // renderer's unmount cleanup).

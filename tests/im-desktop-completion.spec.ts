@@ -6,9 +6,12 @@ import type { ThreadRow } from "../src/main/db"
 import { ImConversationStateStore } from "../src/main/services/im/conversation-state"
 import { ImDesktopCompletionObserver } from "../src/main/services/im/desktop-completion"
 import { ImEventStore } from "../src/main/services/im/event-store"
+import { unavailableImGatewayClient } from "../src/main/services/im/gateway-client"
 import type { ImPersistenceDependencies } from "../src/main/services/im/persistence"
 import { ImRemoteGrantStore } from "../src/main/services/im/remote-grant-store"
+import { ImReplyClient } from "../src/main/services/im/reply-client"
 import { ensureImServiceSchema } from "../src/main/services/im/schema"
+import type { RemoteImReplyV1 } from "../src/shared/im-gateway-contract"
 
 async function createContext(options: { sendFails?: boolean } = {}) {
   const SQL = await initSqlJs()
@@ -61,6 +64,7 @@ async function createContext(options: { sendFails?: boolean } = {}) {
   })
   return {
     database,
+    thread,
     conversations,
     grants,
     events,
@@ -93,6 +97,121 @@ async function testStableDesktopDeliveryIsDurableAndIdempotent(): Promise<void> 
     assert.equal(outbox[0].contentFormat, "markdown")
     assert.equal(outbox[0].eventId, null)
     assert(context.persistence.flushCount > 0, "proactive outbox must cross a strict flush")
+  } finally {
+    context.database.close()
+  }
+}
+
+async function testDesktopFailureNoticesAreDeliveredOncePerRun(): Promise<void> {
+  const context = await createContext()
+  try {
+    const failure = {
+      source: "desktop" as const,
+      threadId: "thread-1",
+      failedRunId: "run-1",
+      retryable: true,
+      detail: {
+        status: 504,
+        statusLabel: "访问超时",
+        reason: "模型响应超过等待时间。\nAuthorization: Bearer test-only-diagnostic-secret"
+      }
+    }
+    const first = await context.observer.observe(failure)
+    assert.deepEqual(first, {
+      status: "enqueued",
+      deliveryId: "desktop-turn-failed:thread-1:run-1"
+    })
+    assert.deepEqual(await context.observer.observe(failure), first)
+    await context.observer.observe({
+      ...failure,
+      failedRunId: "run-2",
+      retryable: false,
+      detail: { status: 401, statusLabel: "认证失败", reason: "模型凭证已过期。" }
+    })
+
+    const sent: RemoteImReplyV1[] = []
+    const client = new ImReplyClient(
+      {
+        ...unavailableImGatewayClient,
+        submitReply: async (reply) => {
+          sent.push(reply)
+          return { state: "accepted" }
+        }
+      },
+      context.events
+    )
+    await client.sendPending("conversation-1")
+
+    assert.deepEqual(
+      sent.map(({ conversationKey, message }) => ({ conversationKey, message })),
+      [
+        {
+          conversationKey: "conversation-1",
+          message: {
+            type: "text",
+            content:
+              "【会话：桌面会话】\n本轮处理失败（504 访问超时）。\n错误原因：模型响应超过等待时间。\n可以在 App 查看详情并重试。"
+          }
+        },
+        {
+          conversationKey: "conversation-1",
+          message: {
+            type: "text",
+            content:
+              "【会话：桌面会话】\n本轮处理失败（401 认证失败）。\n错误原因：模型凭证已过期。\n请在 App 查看详情。"
+          }
+        }
+      ]
+    )
+    assert.deepEqual(
+      context.events.listOutbox().map((reply) => reply.state),
+      ["sent", "sent"]
+    )
+  } finally {
+    context.database.close()
+  }
+}
+
+async function testDesktopFailureRoutingExcludesBotAndRequiresAnActiveGrant(): Promise<void> {
+  const context = await createContext()
+  try {
+    const failure = {
+      source: "desktop" as const,
+      threadId: "thread-1",
+      failedRunId: "run-1",
+      retryable: false,
+      detail: { reason: "私人任务失败原因" }
+    }
+    for (const source of ["im", "bot"] as const) {
+      assert.deepEqual(await context.observer.observe({ ...failure, source }), {
+        status: "skipped",
+        reasonCode: "SOURCE_NOT_DESKTOP"
+      })
+    }
+    await context.grants.revokeThreadGrant("thread-1")
+    assert.deepEqual(await context.observer.observe(failure), {
+      status: "skipped",
+      reasonCode: "THREAD_GRANT_INACTIVE"
+    })
+
+    const groupRoute = { principalId: "principal-1", conversationKey: "bot-group" }
+    await context.conversations.ensureConversation(groupRoute)
+    await context.grants.enableThreadGrant({
+      route: groupRoute,
+      threadId: "thread-1",
+      title: "私人 Bot"
+    })
+    context.thread.metadata = JSON.stringify({
+      workspacePath: "/workspace",
+      botId: "private",
+      botHostId: "local"
+    })
+    assert.deepEqual(await context.observer.observe(failure), {
+      status: "skipped",
+      reasonCode: "BOT_THREAD_OWNS_DELIVERY"
+    })
+    assert.equal(context.events.listOutbox().length, 0)
+    assert.equal(context.sendCount(), 0)
   } finally {
     context.database.close()
   }
@@ -441,6 +560,8 @@ async function testASuspendedBindingOnThisVeryThreadStaysQuiet(): Promise<void> 
 async function main(): Promise<void> {
   for (const test of [
     testStableDesktopDeliveryIsDurableAndIdempotent,
+    testDesktopFailureNoticesAreDeliveredOncePerRun,
+    testDesktopFailureRoutingExcludesBotAndRequiresAnActiveGrant,
     testADesktopResultFromAnotherThreadSaysSo,
     testADesktopResultFromTheBoundThreadStaysQuiet,
     testASuspendedBindingStillGetsTheNotice,

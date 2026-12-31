@@ -2,8 +2,11 @@ import { BrowserWindow, type IpcMain } from "electron"
 import type { UserInputResponse } from "../types"
 import {
   acknowledgeUserInputRequest,
+  getPendingUserInput,
   getPendingUserInputForThread,
-  submitUserInputResponse
+  rebindDesignUserInputRequest,
+  submitUserInputResponse,
+  submitUserInputResponseWithResult
 } from "../services/user-input"
 
 export function isUserInputResponse(value: unknown): value is UserInputResponse {
@@ -28,6 +31,45 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
     return getPendingUserInputForThread(threadId)
   })
 
+  ipcMain.handle(
+    "userInput:rebindDesignRequest",
+    (event, value: unknown) => {
+      if (!value || typeof value !== "object") return false
+      const input = value as {
+        requestId?: unknown
+        sessionId?: unknown
+        runId?: unknown
+      }
+      if (
+        typeof input.requestId !== "string" ||
+        typeof input.sessionId !== "string" ||
+        typeof input.runId !== "string"
+      )
+        return false
+      const senderWindow = BrowserWindow.getAllWindows().find(
+        (win) => win.webContents.id === event.sender.id
+      )
+      if (!senderWindow) return false
+      const rebound = rebindDesignUserInputRequest(
+        input.requestId,
+        { sessionId: input.sessionId, runId: input.runId },
+        senderWindow.webContents.id,
+        () => true
+      )
+      return rebound ? getPendingUserInput(input.requestId) : null
+    }
+  )
+
+  ipcMain.handle("userInput:submit", (event, response: unknown) => {
+    const senderWindow = BrowserWindow.getAllWindows().find((win) => win.webContents.id === event.sender.id)
+    if (!senderWindow) return { accepted: false, code: "unauthorized" }
+    if (!isUserInputResponse(response)) return { accepted: false, code: "invalid_answers" }
+    return submitUserInputResponseWithResult(response, {
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      windowId: senderWindow.webContents.id
+    })
+  })
+
   ipcMain.on("userInput:ack", (event, ack: unknown) => {
     const senderWindow = BrowserWindow.getAllWindows().find(
       (win) => win.webContents.id === event.sender.id
@@ -47,24 +89,25 @@ export function registerUserInputHandlers(ipcMain: IpcMain): void {
     }
   })
 
-  ipcMain.on("userInput:response", (event, response: unknown) => {
+  ipcMain.handle("userInput:response", (event, response: unknown) => {
     const senderWindow = BrowserWindow.getAllWindows().find(
       (win) => win.webContents.id === event.sender.id
     )
     if (!senderWindow) {
       console.warn("[UserInput] Rejected response from unknown sender:", event.sender.id)
-      return
+      return false
     }
 
     if (!isUserInputResponse(response)) {
       console.warn("[UserInput] Rejected malformed response")
-      return
+      return false
     }
 
-    if (!submitUserInputResponse(response, {
-      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame)
-    })) {
-      console.warn("[UserInput] Received response for unknown request:", response.requestId)
-    }
+    return submitUserInputResponse(response, {
+      desktopMainFrame: Boolean(event.senderFrame && event.senderFrame === event.sender.mainFrame),
+      windowId: senderWindow.webContents.id,
+      notifyRenderer: true,
+      reason: "问题已处理。"
+    })
   })
 }

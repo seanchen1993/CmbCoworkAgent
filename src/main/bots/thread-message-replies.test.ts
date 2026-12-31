@@ -68,6 +68,8 @@ function fixture() {
   const host = {
     getBot: store.getBot.bind(store),
     getWork: store.getWork.bind(store),
+    projectConfigForThread: store.projectConfigForThread.bind(store),
+    projectMessageOrigins: vi.fn(store.projectMessageOrigins.bind(store)),
     messageOrigins: vi.fn(store.messageOrigins.bind(store))
   }
   const row = db.getThreadCore(work.threadId)!
@@ -164,6 +166,30 @@ describe("beta search in independent work conversations", () => {
         getWork: () => ({ ...linked, conversation: { ...linked.conversation, state: "detaching" } })
       })
     ).toBeUndefined()
+  })
+  it("searches the visible project reply without matching its hidden quoted text", () => {
+    const f = fixture()
+    const botId = f.bot.id
+    const projectId = "search-project"
+    f.store.setProjectConfig(projectId, botId)
+    const config = f.store.ensureProjectMainThread(projectId, () => {})
+    const threadId = config.mainThreadId!
+    const metadata = { botId, botHostId: "local", botSpaceId: config.spaceId }
+    db.createThread(threadId, metadata)
+    const quote = f.store.messageReply(botId, "quoted", undefined, false, threadId)
+    const input = f.store.enqueue({ botId, requestId: "project-reply", replyToId: quote.id,
+      message: formatBotMessageReply("new-body", quote) }, { kind: "user" }, undefined, threadId)
+    db.upsertThreadMessages(threadId, [
+      { id: input.requestId, role: "user", created_at: new Date(1), content: input.message }
+    ])
+    const row = db.getThreadCore(threadId)!
+    const resolve = createBotThreadReplyResolver(threadId, row, metadata, f.host)
+    expect(resolve).toBeDefined()
+    expect(db.searchThreadMessages(threadId, "quoted-only", {}, resolve).matches).toEqual([])
+    expect(db.searchThreadMessages(threadId, "new-body", {}, resolve).matches).toHaveLength(1)
+    expect(f.host.projectMessageOrigins).toHaveBeenCalledWith(botId, [input.requestId], threadId)
+    expect(f.host.messageOrigins).not.toHaveBeenCalled()
+    expect(createBotThreadReplyResolver(threadId, row, { ...metadata, botSpaceId: "other" }, f.host)).toBeUndefined()
   })
   it("does not borrow another task's or the main conversation's quote origins", () => {
     const f = fixture()

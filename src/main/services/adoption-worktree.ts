@@ -1,4 +1,4 @@
-import { backgroundGitExecutable } from "./background-git"
+import { ADOPTION_GIT_TIMEOUT_MS, backgroundGitExecutable } from "./background-git"
 import { execFile, type ExecFileException } from "child_process"
 import { readFile, realpath, stat } from "fs/promises"
 import { dirname, join, resolve } from "path"
@@ -59,7 +59,7 @@ export class AdoptionWorktrees {
     return within(Promise.resolve().then(operation).finally(release), 1500)
   }
 
-  private async probe(dir: string, hasMarker = false): Promise<WorktreeMembership> {
+  private async probe(dir: string, timeout: number, hasMarker = false): Promise<WorktreeMembership> {
     // Persist overflow as unknown; never queue an unbounded number of child processes.
     if (this.activeGitProbes >= 4 || Date.now() < this.pauseGitUntil) return "unknown"
     this.activeGitProbes++
@@ -68,7 +68,7 @@ export class AdoptionWorktrees {
       const executable = await backgroundGitExecutable()
       const { stdout } = await exec(executable, ["rev-parse", "--is-inside-work-tree"], {
         cwd: dir,
-        timeout: 5000,
+        timeout,
         killSignal: "SIGKILL",
         maxBuffer: 8192,
         windowsHide: true,
@@ -122,7 +122,7 @@ export class AdoptionWorktrees {
   async check(file: string, mode: "capture" | "retry" = "capture"): Promise<WorktreeMembership> {
     const dir = dirname(file)
     try {
-      const lookup = this.lookup(dir)
+      const lookup = this.lookup(dir, mode === "retry" ? ADOPTION_GIT_TIMEOUT_MS : 5000)
       return await (mode === "retry" ? lookup : within(lookup, CAPTURE_WAIT_MS))
     } catch (error) {
       if (error !== INSPECTION_BUSY && Date.now() - this.lastFsErrorLog >= UNKNOWN_RETRY_MS) {
@@ -136,20 +136,20 @@ export class AdoptionWorktrees {
     }
   }
 
-  private async lookup(dir: string): Promise<WorktreeMembership> {
+  private async lookup(dir: string, timeout: number): Promise<WorktreeMembership> {
     const physical = await this.read(() => realpath(dir))
     if (physical.split(/[\\/]/).some((part) => key(part) === ".git")) return "outside"
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_CEILING_DIRECTORIES) {
-      return this.probe(physical)
+      return this.probe(physical, timeout)
     }
-    return this.directory(physical)
+    return this.directory(physical, timeout)
   }
 
-  private directory(dir: string): Promise<WorktreeMembership> {
+  private directory(dir: string, timeout: number): Promise<WorktreeMembership> {
     const id = key(dir)
     const cached = this.directories.get(id)
     if (cached && cached.until > Date.now()) return cached.result
-    const result = this.inspect(dir)
+    const result = this.inspect(dir, timeout)
     const entry = { until: Date.now() + FRESH_MS, result }
     if (this.directories.size >= 512) this.directories.delete(this.directories.keys().next().value!)
     this.directories.set(id, entry)
@@ -166,7 +166,7 @@ export class AdoptionWorktrees {
     return result
   }
 
-  private async inspect(dir: string): Promise<WorktreeMembership> {
+  private async inspect(dir: string, timeout: number): Promise<WorktreeMembership> {
     const marker = join(dir, ".git")
     const entry = await this.read(() => metadata(marker))
     if (entry) {
@@ -183,11 +183,11 @@ export class AdoptionWorktrees {
       }
       // Unregistered or stale marker. Git runs at most once per verified root
       // during a burst of edits, including edits from different case directories.
-      return this.probe(dir, true)
+      return this.probe(dir, timeout, true)
     }
     // A bare repository nested in a working tree is its own Git boundary.
-    if ((await this.read(() => metadata(join(dir, "HEAD"))))?.isFile()) return this.probe(dir)
+    if ((await this.read(() => metadata(join(dir, "HEAD"))))?.isFile()) return this.probe(dir, timeout)
     const parent = dirname(dir)
-    return parent === dir ? "outside" : this.directory(parent)
+    return parent === dir ? "outside" : this.directory(parent, timeout)
   }
 }

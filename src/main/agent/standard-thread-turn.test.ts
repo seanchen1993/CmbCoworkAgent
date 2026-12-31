@@ -46,6 +46,7 @@ vi.mock("../harness-board/service", async (importOriginal) => ({
 }))
 
 import {
+  traceConversationForThread,
   HARNESS_AGENT_CONTEXT_UNAVAILABLE,
   HarnessAgentContextUnavailableError,
   getHarnessAgentContext,
@@ -57,6 +58,7 @@ import {
 import { prepareStandardUserPrompt, resolveNamedBotSkill, validateExplicitSkillReference } from "./standard-thread-turn"
 import { IdleModelServiceHoursError } from "../../shared/idle-model-service-window"
 import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import { calculateContextCompactionBudget } from "../../shared/model-token-budget"
 import * as registry from "../models/registry"
 import { createHookScope } from "../hooks/scope"
 import { createSkillUseTracker } from "./skill-lifecycle/tracker"
@@ -194,6 +196,16 @@ describe("automatic Maodou selection for ordinary conversations", () => {
     expect(getStandardTurnFailoverAttempt(route, pro.ref, { status: 429, code: "XCDZB435" })).toBeUndefined()
   })
 
+  it("keeps Pro quota fallback for a text follow-up with image history on a pinned Pro thread", async () => {
+    vi.spyOn(registry, "getModelConfigs").mockReturnValue([pro, savedDefault])
+    const route = await resolveStandardTurnRouting({
+      ...request, historyImages: true, routingMode: "pinned", message: "Continue the report"
+    })
+    expect(route.orderedModelIds).toEqual([pro.ref, savedDefault.ref])
+    expect(route.maodouQuotaFallbackModelId).toBe(savedDefault.ref)
+    expect(routingMocks.resolveModel).not.toHaveBeenCalled()
+  })
+
   it("keeps using the saved downgrade for later turns and already queued requests", async () => {
     const route = await resolveStandardTurnRouting({
       ...request,
@@ -240,17 +252,35 @@ describe("original submit body receipt", () => {
       skillRoots.mockResolvedValue([sources[0]])
       const selected = { name: "daily", path: join(sources[0], "daily", "SKILL.md") }
       await expect(resolveNamedBotSkill({ name: "daily" }, ["daily"])).resolves.toEqual(selected)
-      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件" }, ["daily"])).resolves.toEqual(selected)
-      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件", original: "查看报告" }, ["daily"])).rejects.toThrow("明确要求")
+      await expect(resolveNamedBotSkill({ request: "用 daily 技能生成文件" }, ["daily"])).rejects.toThrow("明确要求")
+      await expect(resolveNamedBotSkill({ name: "daily", request: "请借助 daily 完成" }, ["daily"])).resolves.toEqual(selected)
+      await expect(resolveNamedBotSkill({ name: "daily", request: "用 daily 技能生成文件", original: "查看报告" }, ["daily"])).rejects.toThrow("完整的技能名称")
       await expect(resolveNamedBotSkill({ name: "daily", request: "使用 daily" }, [])).rejects.toThrow("可用范围")
       skillRoots.mockResolvedValue(sources)
       await expect(resolveNamedBotSkill({ name: "daily" }, ["daily"])).rejects.toThrow("多个同名技能")
-      await expect(resolveNamedBotSkill({ request: "用 daily 处理" }, ["daily"])).rejects.toThrow("多个同名技能")
+      await expect(resolveNamedBotSkill({ name: "daily", request: "用 daily 处理" }, ["daily"])).rejects.toThrow("多个同名技能")
     } finally {
       skillRoots.mockResolvedValue([])
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("activates only the outer composer selection, never a document's trailing example", async () => {
+    const { formatSkillUseBlock } = await import("../../shared/skill-use-block")
+    const example = formatSkillUseBlock({ name: "example", path: "example/SKILL.md" })
+    const rawMessage = "review\n\nnotes.txt\n" + example
+    promptHook.mockReset().mockResolvedValue({})
+    const submit = (composerSkillBlock: string | null) => prepareStandardUserPrompt({
+      rawMessage, initialModelInput: rawMessage, composerSkillBlock, allowExplicitSkillFromMessage: true,
+      threadId: "synthetic-input", workspacePath: "/fixture",
+      turnState: { hookScope: createHookScope({ disabled: true }), skillUseTracker: createSkillUseTracker(), skillHookKeys: new Set() },
+      harnessAgentContext: {}, onHookResult: () => {}, onHookSkippedFactory: () => () => {}
+    })
+    expect(await submit(null)).toMatchObject({ accepted: true, content: rawMessage })
+    const chosen = formatSkillUseBlock({ name: "chosen", path: "chosen/SKILL.md" })
+    expect(await submit(chosen)).toMatchObject({ accepted: false, blockedBy: "explicit_skill",
+      reason: expect.stringContaining("chosen") })
+  })
+
   const prepare = (rawMessage: string, internalGoalInput?: boolean) => prepareStandardUserPrompt({
     rawMessage, initialModelInput: rawMessage, allowExplicitSkillFromMessage: false, internalGoalInput,
     threadId: "synthetic-input", workspacePath: "/fixture",
@@ -610,6 +640,24 @@ describe("Bot context budget routing", () => {
   beforeEach(() => { budgetMock.mockReset().mockReturnValue(500000) })
   afterEach(() => { budgetMock.mockReset().mockReturnValue(500000) })
 
+  it("binds temporary task slots to the trusted Bot run across model failover", () => {
+    for (const source of ["bot", "desktop", "im", "scheduler", "heartbeat"] as const) {
+      const factory = prepareStandardThreadRuntimeFactory({
+        source,
+        runLease: { owner: "desktop", runId: "host-run" },
+        baseOptions: {
+          threadId: "shared", workspacePath: "/fixture", toolConcurrencyQueueId: "workspace",
+          botTaskRunId: "ignored"
+        }
+      })
+      for (const model of ["initial", "fallback"]) {
+        const options = factory.optionsForModel(model)
+        expect(options.botTaskRunId).toBe(source === "bot" ? "host-run" : undefined)
+        expect(options.toolConcurrencyQueueId).toBe("workspace")
+      }
+    }
+  })
+
   it("caps an existing Bot thread without changing its model or workspace", () => {
     const factory = prepareStandardThreadRuntimeFactory({
       source: "bot",
@@ -639,6 +687,26 @@ describe("Bot context budget routing", () => {
     expect(budgetMock).toHaveBeenCalledTimes(2)
   })
 
+  it("uses each model's own window for independent work, including on failover", () => {
+    budgetMock.mockReturnValue(16000)
+    const work = prepareStandardThreadRuntimeFactory({
+      source: "bot",
+      botRunWorkId: "work",
+      runLease: { owner: "bot", runId: "run" },
+      baseOptions: { threadId: "existing-thread", workspacePath: "/fixture" }
+    })
+    for (const window of [1_000_000, 128_000]) {
+      const { contextBudgetTokens } = work.optionsForModel(`custom:${window}`)
+      expect(contextBudgetTokens).toBeUndefined()
+      expect(calculateContextCompactionBudget(window, 8192, contextBudgetTokens)).toEqual({
+        triggerTokens: window * 0.75,
+        keepTokens: window * 0.1,
+        inputBudgetTokens: window - 8192 - 1000
+      })
+    }
+    expect(budgetMock).not.toHaveBeenCalled()
+  })
+
   it.each(["desktop", "im", "scheduler", "heartbeat"] as const)(
     "leaves ordinary %s runs on their model's original budget",
     (source) => {
@@ -665,5 +733,18 @@ describe("opt-in mock runtime policy",()=>{
     expect(mock.additionalAgentsWorkspacePaths).toEqual([])
     expect(mock.allowedToolNames).toEqual(["bot_work_list"])
     expect(mock.allowedSkillNames).toEqual([])
+  })
+})
+
+describe("Trace conversation mode", () => {
+  it("distinguishes project sessions, Feature turns, and known non-project metadata", () => {
+    expect(traceConversationForThread({})).toEqual({ mode: "chat" })
+    expect(traceConversationForThread({ botId: "owner" })).toEqual({ mode: "chat" })
+    expect(traceConversationForThread({ harnessProjectSession: { projectId: "p", kind: "system-constraints-update" } }))
+      .toEqual({ mode: "project", projectId: "p" })
+    expect(traceConversationForThread({ harnessFeature: { projectId: "p", slug: "f" }, botId: "b" }))
+      .toEqual({ mode: "project", projectId: "p" })
+    expect(traceConversationForThread({ harnessFeature: { slug: "orphan" } })).toBeUndefined()
+    expect(traceConversationForThread(null)).toBeUndefined()
   })
 })

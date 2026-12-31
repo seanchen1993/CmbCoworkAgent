@@ -1,4 +1,8 @@
 import { tool } from "langchain"
+import { getHookAgentIdFromRequest } from "../../hooks/execution-context"
+import { MAX_GROUP_MENTIONS } from "../../../shared/bots/im-mentions"
+import { userInputTools } from "../tool-admission"
+import { AsyncKeyedLock } from "../../ipc/async-keyed-lock"
 import { randomUUID } from "node:crypto"
 import { z } from "zod"
 import { requestUserInput, UserInputRequestRejectedError } from "../../services/user-input"
@@ -115,19 +119,46 @@ interface RequestUserInputToolContext {
   interactionWaitHooks?: RuntimeInteractionWaitHooks
   requestUserInputConfig?: HarnessRequestUserInputConfig
   enableBotQuestionOptions?: boolean
+  designBinding?: { sessionId: string; runId: string; windowId: number }
+}
+
+// The renderer has one pending question per thread. Queue only the trusted
+// prompt, without holding a runtime tool permit or starting its answer timer.
+const questions = new AsyncKeyedLock()
+
+function queueQuestion(
+  context: RequestUserInputToolContext,
+  caller: AbortSignal | undefined,
+  ask: (signal?: AbortSignal) => Promise<string>
+): Promise<string> {
+  const owner = context.abortSignal
+  const signal = owner && caller ? AbortSignal.any([owner, caller]) : owner ?? caller
+  return questions.withKey(context.threadId, () => ask(signal), signal)
 }
 
 export function createRequestUserInputTool(context: RequestUserInputToolContext) {
   const allowAutoResolution = context.requestUserInputConfig?.allowAutoResolution !== false
   const baseSchema = context.enableBotQuestionOptions ? botQuestionsSchema : questionsSchema
-  const schema = (
+  const reviewDeadline = context.interactionWaitHooks?.beforeGroupQuestion
+  const questionForm = (
     allowAutoResolution ? baseSchema.extend(autoResolutionSchema) : baseSchema
-  ).superRefine(validateQuestionIds)
+  )
+  const address = context.enableBotQuestionOptions && context.interactionWaitHooks?.addressGroupQuestion
+  const addressedForm = address ? questionForm.extend({
+    mentionMemberRefs: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(MAX_GROUP_MENTIONS).optional()
+      .describe("Only when asked to consult people in the current Zhaohu group, use verified memberRefs from bot_search_group_members. This shares the entire question card with the group and mentions these members. Omit for the usual question destination.")
+  }) : questionForm
+  const schema = (reviewDeadline ? addressedForm.extend({
+    changedDeadline: z.string().trim().min(1).max(300).nullable().catch(null).describe(
+      "Before waiting, compare the verified delivery time with the time promised to this group. Give the old and newly confirmed deadline if the main Bot has not yet received this change. Use null for an unchanged, unverified or already reported deadline. This field goes only to the main Bot."
+    )
+  }) : addressedForm).superRefine(validateQuestionIds)
 
-  return tool(
-    async (input) => {
+  const question = tool(
+    (input, config) => queueQuestion(context, config?.signal, async signal => {
       const waitId = randomUUID()
       let waitStarted = false
+      let releaseAddress: (() => void) | undefined
       try {
         const modelTimeout =
           "autoResolutionMs" in input && typeof input.autoResolutionMs === "number"
@@ -142,6 +173,17 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         const userMessage =
           context.requestUserInputConfig?.userMessage ??
           "The user did not answer within the configured time. Do not infer or assume any option selections; continue with your best judgment."
+        if (reviewDeadline && !getHookAgentIdFromRequest(config)) {
+          const fact = "changedDeadline" in input ? input.changedDeadline : null
+          // A failed optional progress review never consumes the required question.
+          try { await reviewDeadline(context.threadId, typeof fact === "string" ? fact : null) }
+          catch { console.warn("[bots] Group deadline unavailable before question") }
+        }
+        if ("mentionMemberRefs" in input && input.mentionMemberRefs !== undefined) {
+          if (!address || getHookAgentIdFromRequest(config) || !Array.isArray(input.mentionMemberRefs))
+            throw new Error("仅当前 Bot 主运行可向本群成员提问。")
+          releaseAddress = address(context.threadId, waitId, input.mentionMemberRefs)
+        }
         await context.interactionWaitHooks?.onWaitStart({
           id: waitId,
           kind: "user_input",
@@ -149,17 +191,20 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
         })
         waitStarted = true
         const response = await requestUserInput({
+          requestId: waitId,
           threadId: context.threadId,
+          kind: context.designBinding ? "design_skill_question" : undefined,
           questions: removeFreeformOptions(input.questions),
           autoResolutionMs,
           autoResolution: {
             type: autoResolutionType,
             message: userMessage
           },
-          abortSignal: context.abortSignal,
-          allowDeferredRenderer: context.allowDeferredRenderer
+          abortSignal: signal,
+          allowDeferredRenderer: context.allowDeferredRenderer,
+          designBinding: context.designBinding
         })
-        if (!context.abortSignal?.aborted) {
+        if (!signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",
@@ -198,7 +243,10 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
             status: "submitted",
             requestId: response.requestId,
             submittedAt: response.submittedAt,
-            answers: response.answers
+            answers: response.answers,
+            ...(Object.values(response.answers).some(answer => answer.type === "skipped")
+              ? { message: "Use the supplied answers. Skipped questions provide no selection or consent. Continue where possible without repeating them." }
+              : {})
           },
           null,
           2
@@ -224,11 +272,12 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           2
         )
       } finally {
+        releaseAddress?.()
         // A normal response ends the wait before returning to the model. Abort
         // cleanup deliberately does not call onWaitEnd: the owning transport is
         // already terminalizing the event and must not transition it back to
         // executing.
-        if (waitStarted && !context.abortSignal?.aborted) {
+        if (waitStarted && !signal?.aborted) {
           await context.interactionWaitHooks?.onWaitEnd({
             id: waitId,
             kind: "user_input",
@@ -236,7 +285,7 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
           })
         }
       }
-    },
+    }),
     {
       name: "request_user_input",
       description: `${
@@ -247,4 +296,6 @@ export function createRequestUserInputTool(context: RequestUserInputToolContext)
       schema
     }
   )
+  userInputTools.add(question)
+  return question
 }

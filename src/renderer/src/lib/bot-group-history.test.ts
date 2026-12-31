@@ -53,6 +53,14 @@ describe("loaded group question refresh", () => {
       }
     }) as BotGroupMessage
 
+  it("refreshes a failed recipient's attempt in an older anchored window", async () => {
+    const scope = { version: 1, modelId: "m", capability: "text", mode: "text", omittedImages: 1 } as const
+    const failed = { ...message(2), attachmentDeliveries: [{ botId: "b", attempt: 1, scope, status: "failed" as const }] }
+    const succeeded = { ...failed, attachmentDeliveries: [{ botId: "b", attempt: 2, scope, status: "succeeded" as const }] }
+    const read = vi.fn().mockResolvedValue([message(1), succeeded])
+    expect(await readGroupHistoryRefresh(read, [failed], true, () => true)).toEqual({ page: [], updates: [succeeded] })
+    expect(read).toHaveBeenCalledExactlyOnceWith({ targetMessageId: "2" })
+  })
   it("reads one targeted page for adjacent unanswered questions, excluding unloaded neighbours", async () => {
     const answered = question(1, {
       resultId: "receipt",
@@ -68,7 +76,7 @@ describe("loaded group question refresh", () => {
       false,
       () => true
     )
-    expect(result).toEqual({ page: [message(100)], questions: [answered, stopped] })
+    expect(result).toEqual({ page: [message(100)], updates: [answered, stopped] })
     expect(read).toHaveBeenCalledTimes(2)
     expect(read).toHaveBeenLastCalledWith({ targetMessageId: "1" })
   })
@@ -97,14 +105,14 @@ describe("loaded group question refresh", () => {
       true,
       () => true
     )
-    expect(result?.questions).toHaveLength(1)
+    expect(result?.updates).toHaveLength(1)
     expect(read).toHaveBeenCalledWith({ targetMessageId: "1" })
   })
 
   it("does not re-read a question already refreshed by the newest page", async () => {
     const read = vi.fn(async () => [question(1, { state: "cancelled" })])
     expect(
-      (await readGroupHistoryRefresh(read, [question(1)], false, () => true))?.questions
+      (await readGroupHistoryRefresh(read, [question(1)], false, () => true))?.updates
     ).toEqual([])
     expect(read).toHaveBeenCalledTimes(1)
   })

@@ -4,7 +4,7 @@ import { createRequire } from "node:module"
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { tmpdir } from "node:os"
-import { _electron } from "playwright"
+import { _electron, type ElectronApplication, type Page } from "playwright"
 import { selectedBotRoutingModel } from "./support/bot-routing-model"
 import { botTestAppOutput } from "./support/bot-test-app"
 import { settleBotTestIntroduction, waitForBotAppState } from "./support/bot-app-state"
@@ -107,6 +107,11 @@ async function main() {
     )
     await page.reload()
     await settleBotTestIntroduction(page, setup.bot.id)
+    if (process.env.BOT_WORK_HISTORY_CASE === "task-recall") {
+      await checkTaskRecall(app, page, setup.bot, out, dir, model.model)
+      assert.deepEqual(errors, [])
+      return
+    }
     await app.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0]
       window.setSize(1440, 940)
@@ -232,9 +237,11 @@ async function main() {
     )
     await page.getByRole("button", { name: "关联为 Bot 任务", exact: true }).click()
     const dialog = page.getByRole("dialog")
+    await dialog.getByRole("combobox").selectOption({ label: setup.bot.name })
     await dialog.getByLabel("任务名称").fill("社区读书会 · 筹备")
+    await dialog.locator("summary").filter({ hasText: "补充目标" }).click()
     await dialog.getByLabel("任务目标").fill("继续跟进社区读书会的筹备安排。")
-    await dialog.getByRole("button", { name: "关联此会话", exact: true }).click()
+    await dialog.getByRole("button", { name: "关联", exact: true }).click()
     const taskOptions = page.getByRole("button", { name: "更多任务操作", exact: true })
     const returnToMain = page.getByRole("button", { name: `返回 ${setup.bot.name} 主对话`, exact: true })
     await taskOptions.waitFor()
@@ -434,6 +441,57 @@ async function main() {
     await app?.close().catch(() => {})
     await rm(join(profile, ".env"), { force: true })
     console.log("stage: isolated-app-closed; temporary-credential-removed", dir)
+  }
+}
+// Uses only the disposable profile and shares the same model/application setup as the history case.
+async function checkTaskRecall(app: ElectronApplication, page: Page, bot: { id: string; threadId: string }, out: string, dir: string, model: string) {
+  await app.evaluate((_electron, { entry, bot }) => {
+    const requireTest = process.getBuiltinModule("module").createRequire(entry)
+    const { db } = requireTest(entry).getLocalBotHost().store
+    db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+      INSERT INTO bot_work_items(id,bot_id,thread_id,parent_thread_id,title,goal,audience_key,state,created_at,updated_at)
+      SELECT 'demo-'||i,?, 'demo-thread-'||i,?, CASE i WHEN 1 THEN '支付对账' WHEN 2 THEN '季度复盘'
+        WHEN 3 THEN '季度复盘' ELSE '演示记录 '||i END,'','desktop','completed',i,i FROM n`, [bot.id, bot.threadId])
+  }, { entry: join(out, "main/bots-app-e2e.js"), bot })
+  const cases = [
+    { id: "old", message: "支付对账这件事现在完成了吗？只告诉我状态。", answer: /已完成|已经完成|完成了|已结束/u },
+    { id: "new", message: "有个新问题，35加7是多少？", answer: /42|四十二/u },
+    { id: "revise", message: "继续「支付对账」，把原任务的结论补一句“演示已核验”，只需回复文字。", answer: /对账|核验|补|任务|继续/u },
+    { id: "duplicate", message: "接着处理「季度复盘」，给原方案补上预算。", answer: /哪|选择|选一|两[个项条份]|指的是|确认.*任务|请.*指定/u }
+  ]
+  const observations = []
+  for (const test of cases) {
+    const prior = await page.evaluate(async bot => (await (window as ApiWindow).api.threads.getMessages(bot.threadId)).map((m: any) => m.id), bot)
+    const taskId = await page.evaluate(async ({ bot, test }) => {
+      const task = await (window as ApiWindow).api.bots.send({ botId: bot.id, requestId: "recall-"+test.id, message: test.message })
+      return task.id
+    }, { bot, test: { id: test.id, message: test.message } })
+    await waitForBotAppState(page, async id => {
+      const state = (await (window as ApiWindow).api.bots.snapshot()).tasks.find((t: any) => t.id === id)?.state
+      return Boolean(state && !["queued", "running"].includes(state))
+    }, taskId, { timeout: 180000 })
+    const rows = await page.evaluate(async ({ bot, prior }) => (await (window as ApiWindow).api.threads.getMessages(bot.threadId))
+      .filter((m: any) => !prior.includes(m.id)), { bot, prior })
+    const calls = rows.flatMap((row: any) => row.tool_calls ?? [])
+    const questions = calls.filter((call: any) => call.name === "request_user_input")
+    const reply = rows.filter((row: any) => row.role === "assistant" && !row.tool_calls?.length)
+      .map((row: any) => String(row.content)).join("\n").trim() || questions.flatMap((call: any) =>
+        (call.args?.questions ?? []).map((question: any) => question.question)).join("\n")
+    const mutations = calls.filter((call: any) => ["bot_work_create","bot_work_send","bot_work_continue","bot_skill_dispatch"].includes(call.name))
+    const observed = { id: test.id, tools: calls.map((call: any) => call.name), reply, mutations: mutations.length }
+    observations.push(observed)
+    await writeFile(join(dir, "task-recall.json"), JSON.stringify({ model, tasks: 10000, observations }, null, 2))
+    console.log("Recall case", JSON.stringify(observed))
+    if (test.id === "revise") {
+      assert.deepEqual(mutations.map((call: any) => [call.name, call.args.workId]), [["bot_work_send", "demo-1"]])
+      await waitForBotAppState(page, async bot => {
+        const tasks = (await (window as ApiWindow).api.bots.snapshot()).tasks
+        return tasks.some((t: any) => t.workId === "demo-1" && t.state === "completed") &&
+          tasks.some((t: any) => t.botId === bot.id && t.origin.kind === "work_result" && t.state === "completed") &&
+          !tasks.some((t: any) => t.botId === bot.id && ["queued","running","waiting_user"].includes(t.state))
+      }, bot, { timeout: 180000 })
+    } else assert.equal(mutations.length, 0, "no task mutation for status, simple chat or an ambiguous revision")
+    assert.match(reply, test.answer)
   }
 }
 void main()

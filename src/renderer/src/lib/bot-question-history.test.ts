@@ -234,6 +234,17 @@ describe("Bot pending question ownership", () => {
 })
 
 describe("Bot settled question history", () => {
+  it("keeps explicit skips separate from user answers, and rejects unmarked omissions", () => {
+    const batch = { ...tool, args: { questions: [question, { ...question, id: "note", question: "补充说明？" }] } }
+    const delivery = { type: "other", questionId: question.id, text: "表格" }
+    const result = receipt("submitted", { delivery, note: { type: "skipped", questionId: "note" } })
+    const history = botQuestionHistory(batch, result)!
+    expect(history.questions[0].answer?.text).toBe("表格")
+    expect(history.questions[1].skipped).toBe(true)
+    expect(history.questions[1].answer).toBeUndefined()
+    expect(botQuestionHistory(batch, receipt("submitted", { delivery }))).toBeNull()
+  })
+
   it("retains only the choices actually offered by the original tool for ignored history", () => {
     const history = botQuestionHistory(tool, receipt("ignored"))
     expect(history?.questions[0]).toMatchObject({

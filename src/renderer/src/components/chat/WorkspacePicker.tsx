@@ -377,6 +377,7 @@ function WorkspacePickerImpl({
     setWorktreeError(null)
     try {
       const result = await window.api.workspace.createWorktree(threadId, gitRoot, branchName.trim())
+      if (result.canceled) return
       if (!result.success || !result.path || !result.branch) {
         setWorktreeError(result.error ?? "创建失败")
         return

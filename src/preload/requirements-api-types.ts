@@ -1,23 +1,36 @@
+import type { SidebarQuery } from "../shared/chat-sidebar"
+import type { ThreadSummaryPage } from "../main/types"
+import type {
+  BindRequirementDesignPrototypeRequest, CreateRequirementDesignSourceRequest, DesignRequirementPageSummary,
+  DesignRequirementSourceErrorCode, RefreshRequirementDesignSourceRequest, RequirementDesignSourceStatusRequest,
+  RequirementDesignSourceStatusResult, SyncBoundRequirementDesignPrototypeRequest
+} from "../shared/requirement-design-source"
 import type { RequirementRuntimeItem } from "../main/ipc/requirements"
 
 type RequirementResult = {
   success: boolean
   requirement?: RequirementRuntimeItem
   error?: string
+  code?: DesignRequirementSourceErrorCode
 }
 
 type RequirementManifestResult = RequirementResult & {
   manifest?: RequirementRuntimeItem["prdManifest"]
+  manifestHash?: string
 }
 
 export interface RequirementsApi {
-  list: () => Promise<RequirementRuntimeItem[]>
-  getToken: () => Promise<{ success: boolean; token: string; error?: string }>
-  saveToken: (token: string) => Promise<{ success: boolean; error?: string }>
+  onIndexChanged: (listener: () => void) => () => void
+  list: (knownTopicIds?: string[]) => Promise<RequirementRuntimeItem[]>
+  sidebarSession: () => Promise<string>
+  sidebarPage: (query: SidebarQuery, session: string) => Promise<ThreadSummaryPage>
   create: (payload: {
+    creationEntry?: "draft" | "local"
     systemId: string
+    domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string }
     title: string
     workDir: string
+    allowedSkillNames?: string[]
     source: {
       type: "file" | "text" | "link"
       fileName: string
@@ -26,12 +39,18 @@ export interface RequirementsApi {
       content?: string
       bytes?: ArrayBuffer
       initialDescription?: string
+      skillInstructions?: string
       attachments?: Array<{ fileName: string; bytes: ArrayBuffer }>
       backgroundUrls?: string[]
+      design?: CreateRequirementDesignSourceRequest
     }
-  }) => Promise<RequirementResult>
+  }) => Promise<RequirementResult & { generationId?: string; existingRequirementIds?: string[] }>
+  getDesignSourceStatus: (payload: RequirementDesignSourceStatusRequest) => Promise<RequirementDesignSourceStatusResult>
+  refreshDesignSource: (payload: RefreshRequirementDesignSourceRequest) => Promise<
+    RequirementResult & { generationId?: string; draft?: string; pages?: DesignRequirementPageSummary[] }
+  >
   getWorkDir: () => Promise<string | null>
-  createDesignWorkspace: (payload: { requirementId: string; title: string }) => Promise<{
+  createDesignWorkspace: (payload: { requirementId: string; title: string; workspacePath?: string }) => Promise<{
     success: boolean
     workspacePath?: string | null
     error?: string
@@ -55,6 +74,7 @@ export interface RequirementsApi {
     reqId: string
     threadId: string
     development?: boolean
+    bindDesignGenerationId?: string
   }) => Promise<RequirementResult>
   detachThread: (payload: { reqId: string; threadId: string }) => Promise<RequirementResult>
   resetDevelopment: (reqId: string) => Promise<
@@ -66,8 +86,8 @@ export interface RequirementsApi {
     success: boolean
     error?: string
   }>
-  rename: (payload: { reqId: string; title: string }) => Promise<RequirementResult>
-  updateSystem: (payload: { reqId: string; systemId: string }) => Promise<RequirementResult>
+  rename: (payload: { reqId: string; title: string; threadId?: string }) => Promise<RequirementResult & { threadUpdatedAt?: number }>
+  updateSystem: (payload: { reqId: string; systemId: string; domainSelection?: { domain: { id: string; type: "DIGITAL_PRODUCT" | "IT_GROUP" | "TROOP"; name: string }; epicRequirementCode?: string; epicRequirementTitle?: string } }) => Promise<RequirementResult>
   saveDesignState: (payload: {
     reqId: string
     needDesign: "" | "0" | "1"
@@ -130,10 +150,12 @@ export interface RequirementsApi {
     prdFilePath: string
     prototypeFilePath: string
     workspacePath: string
-  }) => Promise<{
+  } | SyncBoundRequirementDesignPrototypeRequest) => Promise<{
     success: boolean
     relativePath?: string
+    sourceRevision?: "live" | "snapshot"
     error?: string
+    code?: DesignRequirementSourceErrorCode
   }>
   getFunctionHtml: (payload: { workspacePath: string; requirementFilePath: string }) => Promise<{
     success: boolean
@@ -149,11 +171,10 @@ export interface RequirementsApi {
     htmlFile?: string
     htmlId: string
     fullPrd?: boolean
-  }) => Promise<{
-    success: boolean
+  } | BindRequirementDesignPrototypeRequest) => Promise<RequirementManifestResult & {
     htmlFile?: string
     htmlId?: string
-    error?: string
+    prototypeDesignPageKey?: string
   }>
   syncManifest: (payload: {
     reqId: string

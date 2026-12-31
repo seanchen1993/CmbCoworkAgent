@@ -1,3 +1,8 @@
+import { runSchemaMigration } from "./schema-migration"
+import { initializeFileJobReceipts } from "./file-job-receipts"
+import { initializeSidebar, forgetThreadPins } from "./sidebar-pins"
+import { DESIGN_PUSH_GRANTS_SCHEMA } from "../services/design/capabilities/push-grant-repository"
+import { readPathProvenance, type PathProvenance } from "../services/workspace-metadata"
 import { closeChatProjectSnapshots, initializeChatProjectTables, saveChatBinding, saveWorkspaceProject, workspaceProject } from "./chat-project"
 import { chatGenerationMode, type ChatProject } from "../../shared/chat-project"
 import { TURN_FILES_SCHEMA } from "../services/turn-file-schema"
@@ -5,10 +10,11 @@ import {
   initializeTurnFileCaptureSidecars,
   prepareTurnFileCaptureCleanup
 } from "../services/turn-file-sidecars"
-import { publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
+import { notifySidebarDeletion, publishThreadDirectoryIdentityChanged } from "./thread-directory-lifecycle"
 import { ensureManagedRunSchedulesSchema } from "./managed-run-schedules"
 import { installThreadSearchSchema } from "../thread-search/schema"
 import { THREAD_DIRECTORY_VISIBLE_SQL } from "../thread-metadata-hydration/summary-sql"
+import { THREAD_TRANSCRIPT_COLUMNS } from "./thread-transcript-columns"
 import { publishedThreadMessageFragmentsSql } from "./thread-message-fragment-storage"
 import { ensureAppNotificationsSchema } from "./app-notifications-schema"
 import { ensureUiGuideSchema } from "./ui-guide-store"
@@ -459,6 +465,7 @@ export async function initializeDatabase(): Promise<NativeSqliteAdapter> {
 
 function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): void {
   initializeChatProjectTables(db)
+  initializeFileJobReceipts(db)
 
   // Create tables if they don't exist
   db.run(`
@@ -509,6 +516,12 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
       request_digest TEXT NOT NULL,
       images_json TEXT NOT NULL,
       PRIMARY KEY (thread_id, message_id)
+    )
+  `)
+  db.run(`
+    CREATE TABLE IF NOT EXISTS chat_attachment_parser_key (
+      id INTEGER PRIMARY KEY CHECK(id=1),
+      secret BLOB NOT NULL
     )
   `)
   db.run(`
@@ -592,58 +605,30 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  db.run(`
-    CREATE TABLE IF NOT EXISTS db_schema_migrations (
-      migration_id TEXT PRIMARY KEY,
-      applied_at INTEGER NOT NULL
-    )
-  `)
-  const runSchemaMigration = (migrationId: string, migrate: () => void): void => {
-    const applied = db.exec(
-      "SELECT 1 AS present FROM db_schema_migrations WHERE migration_id = ? LIMIT 1",
-      [migrationId]
-    )[0]?.values.length
-    if (applied) return
-    db.run("BEGIN")
-    try {
-      migrate()
-      db.run("INSERT INTO db_schema_migrations (migration_id, applied_at) VALUES (?, ?)", [
-        migrationId,
-        Date.now()
-      ])
-      db.run("COMMIT")
-    } catch (error) {
-      try {
-        db.run("ROLLBACK")
-      } catch {
-        // Preserve the original migration error.
-      }
-      throw error
-    }
-  }
+  runSchemaMigration(db, "design-push-grants-v1", () => db!.run(DESIGN_PUSH_GRANTS_SCHEMA))
 
-  runSchemaMigration("turn-files-predecessor-v1", () => {
+  runSchemaMigration(db, "turn-files-predecessor-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "predecessor")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN predecessor TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-recovery-path-v1", () => {
+  runSchemaMigration(db, "turn-files-recovery-path-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "recovery_path")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN recovery_path TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-text-encodings-v1", () => {
+  runSchemaMigration(db, "turn-files-text-encodings-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_changes)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "text_encodings")) {
       db.run("ALTER TABLE turn_file_changes ADD COLUMN text_encodings TEXT")
     }
   })
 
-  runSchemaMigration("turn-files-edit-evidence-v1", () => {
+  runSchemaMigration(db, "turn-files-edit-evidence-v1", () => {
     const columns = db.exec("PRAGMA table_info(turn_file_capture_events)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "edit_counts")) {
       db.run("ALTER TABLE turn_file_capture_events ADD COLUMN edit_counts TEXT")
@@ -655,7 +640,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   })
 
   // Early summary previews included inferred Shell effects. Only file-tool evidence belongs here.
-  runSchemaMigration("turn-files-drop-inferred-shell-v1", () => {
+  runSchemaMigration(db, "turn-files-drop-inferred-shell-v1", () => {
     // A preview build could also leave an overflow sentinel on an exclusively Shell turn.
     db.run(`DELETE FROM turn_file_changes AS marker WHERE marker.path=''
       AND EXISTS (SELECT 1 FROM turn_file_changes f WHERE f.thread=marker.thread AND f.turn=marker.turn AND f.shell=1)
@@ -665,7 +650,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     db.run("DELETE FROM turn_file_changes WHERE shell=1 AND note<>'混有 Shell 和文件工具的修改'")
   })
 
-  runSchemaMigration("thread-message-reasoning-v1", () => {
+  runSchemaMigration(db, "thread-message-reasoning-v1", () => {
     const columns = db.exec("PRAGMA table_info(thread_messages)")[0]?.values ?? []
     if (!columns.some((column) => column[1] === "reasoning")) {
       db.run("ALTER TABLE thread_messages ADD COLUMN reasoning TEXT")
@@ -779,7 +764,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  runSchemaMigration("thread-message-buckets-v1", () => {
+  runSchemaMigration(db, "thread-message-buckets-v1", () => {
     // One-time idempotent repair. The marker commits with the summary rows, so
     // CREATE-table/crash cannot make a non-empty transcript look empty forever.
     db.run(`
@@ -842,7 +827,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     )
   `)
 
-  runSchemaMigration("thread-subagent-buckets-v1", () => {
+  runSchemaMigration(db, "thread-subagent-buckets-v1", () => {
     // Same transactional marker for the sidecar buckets. Ordinary startup
     // after this one-time repair touches only O(bucket-count) metadata rows.
     db.run(`
@@ -952,6 +937,9 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   }
 
   const threadMessageColumns = db.exec("PRAGMA table_info(thread_messages)")?.[0]?.values ?? []
+  if (!threadMessageColumns.some(row => row[1] === "desktop_attachment_preview")) {
+    db.run("ALTER TABLE thread_messages ADD COLUMN desktop_attachment_preview TEXT")
+  }
   if (!threadMessageColumns.some((row) => row[1] === "bot_input_projection")) {
     // Private, sparse Fork metadata. Never accepted from renderer messages.
     db.run("ALTER TABLE thread_messages ADD COLUMN bot_input_projection TEXT")
@@ -1004,6 +992,7 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
   }
 
   ensureLegacyMessageTimeArchive(db)
+  initializeSidebar(db)
   db.run(`CREATE INDEX IF NOT EXISTS idx_threads_updated_at ON threads(updated_at)`)
   db.run(`CREATE INDEX IF NOT EXISTS idx_threads_feature_sessions ON threads(
     json_extract(metadata, '$.harnessFeature.projectId'),
@@ -1077,6 +1066,14 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     );
     CREATE TRIGGER IF NOT EXISTS delete_task_commit_receipts AFTER DELETE ON threads
     BEGIN DELETE FROM task_commit_receipts WHERE thread_id = OLD.thread_id; END;
+    CREATE TABLE IF NOT EXISTS bot_work_git_roots (
+      thread_id TEXT NOT NULL, path_key TEXT NOT NULL, owner TEXT NOT NULL,
+      root TEXT NOT NULL, checkout TEXT NOT NULL, PRIMARY KEY(thread_id,path_key)
+    );
+    CREATE TRIGGER IF NOT EXISTS delete_bot_work_git_roots AFTER DELETE ON threads
+    BEGIN
+      DELETE FROM bot_work_git_roots WHERE thread_id=OLD.thread_id;
+    END;
     CREATE TABLE IF NOT EXISTS task_commit_bindings (
       thread_id TEXT PRIMARY KEY, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
       version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT
@@ -1086,18 +1083,20 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
       DELETE FROM task_commit_bindings WHERE thread_id = OLD.thread_id;
     END;
   `)
-  runSchemaMigration("task-commit-binding-scope-v2", () => {
+  runSchemaMigration(db, "task-commit-binding-scope-v2", () => {
     const installedDefinition = () =>
       db.exec(
         "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'invalidate_task_commit_workspace'"
       )[0]?.values[0]?.[0]
     const previous = installedDefinition()
+    const hasSubject = db.exec("PRAGMA table_info(task_commit_bindings)")[0]?.values.some((row) => row[1] === "subject_kind")
+    const scope = hasSubject ? "subject_kind = 'thread' AND " : ""
     db.run("DROP TRIGGER IF EXISTS invalidate_task_commit_workspace")
     db.run(`
     CREATE TRIGGER invalidate_task_commit_workspace AFTER UPDATE OF metadata ON threads
-    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE thread_id = NEW.thread_id)
+    WHEN EXISTS (SELECT 1 FROM task_commit_bindings WHERE ${scope}thread_id = NEW.thread_id)
     BEGIN
-      DELETE FROM task_commit_bindings WHERE thread_id = NEW.thread_id AND (
+      DELETE FROM task_commit_bindings WHERE ${scope}thread_id = NEW.thread_id AND (
         workspace IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.workspacePath')
         OR json_extract(CASE WHEN json_valid(OLD.metadata) THEN OLD.metadata END, '$.isWorktree')
           IS NOT json_extract(CASE WHEN json_valid(NEW.metadata) THEN NEW.metadata END, '$.isWorktree')
@@ -1118,7 +1117,58 @@ function initializeDatabaseSchema(db: NativeSqliteAdapter, recovered: boolean): 
     `)
     // Compare SQLite's stored forms, including case-sensitive JSON paths. Old grants
     // have no record of scope transitions that the previous trigger failed to observe.
-    if (previous !== installedDefinition()) db.run("DELETE FROM task_commit_bindings")
+    const installed = installedDefinition()
+    if (previous !== installed && previous !== String(installed).replaceAll(scope || "\0", "")) {
+      db.run(hasSubject ? "DELETE FROM task_commit_bindings WHERE subject_kind = 'thread'" : "DELETE FROM task_commit_bindings")
+    }
+  })
+  runSchemaMigration(db, "task-commit-design-subject-v1", () => {
+    const tables = [
+      {
+        name: "task_commit_bindings",
+        columns: "thread_id, incarnation, workspace, version, card, repositories, dirty_at_selection, guards",
+        definition: `thread_id TEXT NOT NULL, incarnation TEXT NOT NULL, workspace TEXT NOT NULL,
+          version TEXT NOT NULL, card TEXT, repositories TEXT, dirty_at_selection TEXT, guards TEXT`,
+        key: "thread_id",
+        trigger: "delete_task_commit_binding"
+      },
+      {
+        name: "task_commit_receipts",
+        columns: "thread_id, call_id, digest, candidate, result, recorded",
+        definition: `thread_id TEXT NOT NULL, call_id TEXT NOT NULL, digest TEXT NOT NULL,
+          candidate TEXT, result TEXT, recorded INTEGER NOT NULL DEFAULT 0`,
+        key: "thread_id, call_id",
+        trigger: "delete_task_commit_receipts"
+      },
+      {
+        name: "task_commit_edits",
+        columns: "thread_id, version, path, before_hash, after_hash",
+        definition: `thread_id TEXT NOT NULL, version TEXT NOT NULL, path TEXT NOT NULL,
+          before_hash TEXT, after_hash TEXT`,
+        key: "thread_id, version, path",
+        trigger: "delete_task_commit_edits"
+      }
+    ]
+    const workspaceTrigger = String(db.exec(
+      "SELECT sql FROM sqlite_schema WHERE name = 'invalidate_task_commit_workspace'"
+    )[0]?.values[0]?.[0])
+    db.run("DROP TRIGGER invalidate_task_commit_workspace")
+    for (const { name, columns, definition, key, trigger } of tables) {
+      db.run(`
+        DROP TRIGGER IF EXISTS ${trigger};
+        ALTER TABLE ${name} RENAME TO ${name}_before_subject;
+        CREATE TABLE ${name} (
+          subject_kind TEXT NOT NULL DEFAULT 'thread' CHECK(subject_kind IN ('thread','design')),
+          ${definition}, PRIMARY KEY(subject_kind, ${key})
+        );
+        INSERT INTO ${name} (${columns}) SELECT ${columns} FROM ${name}_before_subject;
+        DROP TABLE ${name}_before_subject;
+        CREATE TRIGGER ${trigger} AFTER DELETE ON threads
+        BEGIN DELETE FROM ${name} WHERE subject_kind = 'thread' AND thread_id = OLD.thread_id; END;
+      `)
+    }
+    db.run(workspaceTrigger.replaceAll("WHERE thread_id = NEW.thread_id",
+      "WHERE subject_kind = 'thread' AND thread_id = NEW.thread_id"))
   })
   ensureUiGuideSchema(db)
   ensureManagedRunSchedulesSchema(db)
@@ -1156,7 +1206,12 @@ export interface ThreadRow {
 
 export type ThreadSummaryRow = Omit<ThreadRow, "thread_values">
 
+// Reads exclude private data. Replacing a row (rename/merge or rollback)
+// requires a complete preimage, including the published fragment generation.
+const transcriptColumns = THREAD_TRANSCRIPT_COLUMNS.join(", ")
+
 interface ThreadMessageRow {
+  desktop_attachment_preview?: string | null
   bot_input_projection?: string | null
   bot_fork_reply_origin?: string | null
   thread_id: string
@@ -1384,7 +1439,7 @@ export class ThreadMessageStreamAttempt {
   capture(messageId: string): void {
     if (this.before.has(messageId)) return
     const database = getDb()
-    const row = getThreadMessageRows(database, this.threadId, [messageId]).get(messageId)
+    const row = getThreadMessageRows(database, this.threadId, [messageId], "message_id", "complete").get(messageId)
     if (!row) {
       this.before.set(messageId, null)
       return
@@ -1847,7 +1902,8 @@ function getThreadMessageRows(
   database: NativeSqliteAdapter,
   threadId: string,
   messageIds: readonly string[],
-  column: "message_id" | "fork_replay_key" = "message_id"
+  column: "message_id" | "fork_replay_key" = "message_id",
+  mode: "transcript" | "complete" = "transcript"
 ): Map<string, ThreadMessageRow> {
   const rows = new Map<string, ThreadMessageRow>()
   const uniqueIds = Array.from(new Set(messageIds.filter(Boolean)))
@@ -1857,7 +1913,7 @@ function getThreadMessageRows(
     const batch = uniqueIds.slice(offset, offset + maxIdsPerQuery)
     const placeholders = batch.map(() => "?").join(", ")
     const stmt = database.prepare(
-      `SELECT * FROM thread_messages WHERE thread_id = ? AND ${column} IN (${placeholders})`
+      `SELECT ${mode === "complete" ? "*" : transcriptColumns} FROM thread_messages WHERE thread_id = ? AND ${column} IN (${placeholders})`
     )
     stmt.bind([threadId, ...batch])
     try {
@@ -1943,8 +1999,8 @@ function getOrRepairThreadMessageBucket(
   }
 }
 
-/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
-export function getThreadMessageCount(threadId: string): number {
+/** Persist the initial bucket so repeated reads of an empty transcript have the same watermark. */
+export function getThreadTranscriptWatermark(threadId: string): Readonly<ThreadMessageBucketRow> {
   const database = getDb()
   const repaired = getOrRepairThreadMessageBucket(database, threadId)
   if (repaired.create) {
@@ -1960,7 +2016,12 @@ export function getThreadMessageCount(threadId: string): number {
       ]
     )
   }
-  return repaired.bucket.message_count
+  return repaired.bucket
+}
+
+/** O(1) durable transcript cardinality on current databases; never reads message bodies/fragments. */
+export function getThreadMessageCount(threadId: string): number {
+  return getThreadTranscriptWatermark(threadId).message_count
 }
 
 export function hasThreadMessages(threadId: string): boolean {
@@ -2263,7 +2324,7 @@ export function getThreadMessages(threadId: string): Message[] {
   const database = getDb()
   return database.withReadSnapshot(() => {
     const stmt = database.prepare(
-      "SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY ordinal ASC, created_at ASC, message_id ASC"
+      `SELECT ${transcriptColumns} FROM thread_messages WHERE thread_id = ? ORDER BY ordinal ASC, created_at ASC, message_id ASC`
     )
     stmt.bind([threadId])
     const rows: ThreadMessageRow[] = []
@@ -2649,6 +2710,13 @@ function getThreadSubagentBucketRow(
   }
 }
 
+/** The UI can already have saved the current prompt before dispatch.
+ * Any older bucket or a bucket with replies could belong to a different task. */
+export function hasPriorSubagentTranscript(threadId: string, owner: string, since: number): boolean {
+  const bucket = getThreadSubagentBucketRow(getDb(), threadId, owner)
+  return !!bucket && (bucket.updated_at < since || bucket.message_count > 1)
+}
+
 function getThreadSubagentMessageRowsByIds(
   database: NativeSqliteAdapter,
   threadId: string,
@@ -2907,6 +2975,7 @@ export function appendThreadSubagentManifestTextDeltas(
   if (!existingRow || !isJsonRecord(existing) || existing.role !== "assistant") {
     return undefined
   }
+  if (existing.repetition_interrupted === true) return existing
 
   const next: Record<string, unknown> = {
     ...mergeSubagentTextSnapshots(existing, incoming),
@@ -3080,6 +3149,7 @@ export function patchThreadSubagentManifestPreservingTextJournal(
   if (!existingRow || !isJsonRecord(existing) || existing.role !== "assistant") {
     return undefined
   }
+  if (existing.repetition_interrupted === true) return existing
   const states = new Map<ThreadSubagentTextField, ThreadSubagentTextFragmentStateRow>()
   for (const field of ["content", "reasoning"] as const) {
     const state = getThreadSubagentTextFragmentState(
@@ -3323,8 +3393,17 @@ export function upsertThreadSubagentManifestMessages(
       const orderedTargets = [...targetRows.values()].sort(
         (left, right) => left.ordinal - right.ordinal
       )
+      // A renderer snapshot may have been compacting while the main process
+      // retracted this provisional row. Never resurrect its text or blob refs.
+      const existing = orderedTargets.map(parseSubagentManifestRow)
+      const interrupted = existing.find(row =>
+        isJsonRecord(row) && row.id === messageId && row.repetition_interrupted === true)
+      if (interrupted) {
+        persisted.push(interrupted)
+        continue
+      }
       const mergedTargets = mergeSubagentTranscriptManifestMessages(
-        orderedTargets.map(parseSubagentManifestRow),
+        existing,
         [{ ...incoming, id: messageId }]
       )
       const mergedMessage = mergedTargets.find(
@@ -3609,6 +3688,41 @@ export function insertLegacyThreadSubagentManifestBatch(
       // Preserve the original transaction error.
     }
     throw error
+  }
+}
+
+/** Keep the first projection for an ordinary chat off both transcript Workers.
+ * SQLite obtains octet_length from the record header without reading overflow
+ * pages. The migration Worker still owns all large or ambiguous legacy values. */
+export function getSubagentTranscriptStartupSource(
+  threadId: string
+): "missing" | "check-legacy" | "buckets" | "empty" {
+  const stmt = getDb().prepare(
+    `SELECT octet_length(thread_values) AS value_bytes,
+            CASE WHEN octet_length(thread_values) <= 4096 THEN thread_values END AS small_values,
+            EXISTS (SELECT 1 FROM thread_subagent_buckets
+                     WHERE thread_id = threads.thread_id) AS has_buckets
+       FROM threads WHERE thread_id = ?`
+  )
+  try {
+    stmt.bind([threadId])
+    if (!stmt.step()) return "missing"
+    const row = stmt.getAsObject()
+    if (row.value_bytes !== null) {
+      if (typeof row.small_values !== "string") return "check-legacy"
+      try {
+        const values: unknown = JSON.parse(row.small_values)
+        if (!values || typeof values !== "object" || Array.isArray(values) ||
+            Object.prototype.hasOwnProperty.call(values, "subagentTranscripts")) {
+          return "check-legacy"
+        }
+      } catch {
+        return "check-legacy"
+      }
+    }
+    return row.has_buckets ? "buckets" : "empty"
+  } finally {
+    stmt.free()
   }
 }
 
@@ -4597,7 +4711,7 @@ function readThreadMessageIdentityContext(database: NativeSqliteAdapter, threadI
   }
 
   const tailStmt = database.prepare(
-    `SELECT * FROM thread_messages
+    `SELECT ${transcriptColumns} FROM thread_messages
      WHERE thread_id = ?
      ORDER BY ordinal DESC, created_at DESC, message_id DESC
      LIMIT ?`
@@ -4615,7 +4729,7 @@ function readThreadMessageIdentityContext(database: NativeSqliteAdapter, threadI
 
   for (const boundaryRole of ["user", "tool"] as const) {
     const boundaryStmt = database.prepare(
-      `SELECT * FROM thread_messages
+      `SELECT ${transcriptColumns} FROM thread_messages
        WHERE thread_id = ? AND role = ?
        ORDER BY ordinal DESC, created_at DESC, message_id DESC
        LIMIT 1`
@@ -4645,7 +4759,7 @@ function readThreadMessageIdentityContext(database: NativeSqliteAdapter, threadI
         }
       }
       readOccurrenceCandidate(
-        `SELECT * FROM thread_messages
+        `SELECT ${transcriptColumns} FROM thread_messages
          WHERE thread_id = ? AND provider_source_id = ? AND role = ?
            AND provider_occurrence = ?
          ORDER BY ordinal DESC, created_at DESC, message_id DESC
@@ -4654,7 +4768,7 @@ function readThreadMessageIdentityContext(database: NativeSqliteAdapter, threadI
       )
       if (occurrence === 1) {
         readOccurrenceCandidate(
-          `SELECT * FROM thread_messages
+          `SELECT ${transcriptColumns} FROM thread_messages
            WHERE thread_id = ? AND provider_source_id = ? AND role = ?
              AND provider_occurrence IS NULL
            ORDER BY ordinal DESC, created_at DESC, message_id DESC
@@ -4673,7 +4787,7 @@ function readThreadMessageIdentityContext(database: NativeSqliteAdapter, threadI
     }
 
     const providerStmt = database.prepare(
-      `SELECT * FROM thread_messages
+      `SELECT ${transcriptColumns} FROM thread_messages
        WHERE thread_id = ? AND provider_source_id = ? AND role = ?
        ORDER BY provider_occurrence DESC, ordinal DESC, created_at DESC, message_id DESC
        LIMIT 1`
@@ -4721,13 +4835,13 @@ function readThreadMessagesAfterAnyId(database: NativeSqliteAdapter, threadId: s
   const stmt =
     maxBoundaryOrdinal >= 0
       ? database.prepare(
-          `SELECT * FROM thread_messages
+          `SELECT ${transcriptColumns} FROM thread_messages
            WHERE thread_id = ? AND ordinal > ?
            ORDER BY ordinal ASC, created_at ASC, message_id ASC
            ${boundedLimit === undefined ? "" : "LIMIT ?"}`
         )
       : database.prepare(
-          `SELECT * FROM thread_messages
+          `SELECT ${transcriptColumns} FROM thread_messages
            WHERE thread_id = ?
            ORDER BY ordinal ASC, created_at ASC, message_id ASC
            ${boundedLimit === undefined ? "" : "LIMIT ?"}`
@@ -4768,22 +4882,22 @@ function getThreadMessageProviderOccurrenceRows(
 
   const rows = new Map<string, ThreadMessageRow>()
   const providerStmt = database.prepare(
-    `SELECT * FROM thread_messages
+    `SELECT ${transcriptColumns} FROM thread_messages
      WHERE thread_id = ? AND provider_source_id = ? AND role = ?
        AND provider_occurrence = ?`
   )
   const implicitSourceStmt = database.prepare(
-    `SELECT * FROM thread_messages
+    `SELECT ${transcriptColumns} FROM thread_messages
      WHERE thread_id = ? AND message_id = ? AND provider_source_id IS NULL AND role = ?
        AND provider_occurrence = ?`
   )
   const legacyProviderFirstStmt = database.prepare(
-    `SELECT * FROM thread_messages
+    `SELECT ${transcriptColumns} FROM thread_messages
      WHERE thread_id = ? AND provider_source_id = ? AND role = ?
        AND provider_occurrence IS NULL`
   )
   const legacyImplicitFirstStmt = database.prepare(
-    `SELECT * FROM thread_messages
+    `SELECT ${transcriptColumns} FROM thread_messages
      WHERE thread_id = ? AND message_id = ? AND provider_source_id IS NULL AND role = ?
        AND provider_occurrence IS NULL`
   )
@@ -4825,7 +4939,7 @@ function mergeThreadMessageOrdinalsWithIncomingOrder(
 ): void {
   const rows: ThreadMessageRow[] = []
   const stmt = database.prepare(
-    "SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY ordinal ASC, created_at ASC, message_id ASC"
+    `SELECT ${transcriptColumns} FROM thread_messages WHERE thread_id = ? ORDER BY ordinal ASC, created_at ASC, message_id ASC`
   )
   stmt.bind([threadId])
   try {
@@ -5853,7 +5967,7 @@ export function replaceThreadMessageId(
 
   const database = getDb()
   const result = database.withImmediateWriteTransaction(() => {
-    const rows = getThreadMessageRows(database, threadId, [fromId, toId])
+    const rows = getThreadMessageRows(database, threadId, [fromId, toId], "message_id", "complete")
     const source = rows.get(fromId)
     const target = rows.get(toId)
     if (role && source && source.role !== role) {
@@ -5966,6 +6080,12 @@ export function replaceThreadMessageId(
     if (!source) return { aliasRole, changed: false }
 
     if (source.role === "user") {
+      if (target && (source.desktop_attachment_preview || target.desktop_attachment_preview) &&
+          (target.role !== "user" || source.content_json !== target.content_json ||
+            (source.bot_input_projection != null && target.bot_input_projection != null &&
+              source.bot_input_projection !== target.bot_input_projection) ||
+            (source.desktop_attachment_preview && target.desktop_attachment_preview &&
+              source.desktop_attachment_preview !== target.desktop_attachment_preview))) return false
       const bindings = database.exec(
         "SELECT message_id, request_digest, images_json FROM chat_image_messages WHERE thread_id = ? AND message_id IN (?, ?)",
         [threadId, fromId, toId]
@@ -6061,6 +6181,7 @@ export function replaceThreadMessageId(
              is_error = ?, content_priority = ?, goal_id = ?, active_window_id = ?, created_at = ?, start_at = ?,
              end_at = ?, ordinal = ?, recovery_integrity = ?, stream_authority = ?, fork_replay_key = ?,
              bot_input_projection = COALESCE(bot_input_projection, ?),
+             desktop_attachment_preview = COALESCE(desktop_attachment_preview, ?),
              bot_fork_reply_origin = COALESCE(bot_fork_reply_origin, ?)
          WHERE thread_id = ? AND message_id = ?`,
         [
@@ -6100,6 +6221,9 @@ export function replaceThreadMessageId(
           replayKey,
           source.role === "user" && target.role === "user"
             ? source.bot_input_projection ?? null
+            : null,
+          source.role === "user" && target.role === "user"
+            ? source.desktop_attachment_preview ?? null
             : null,
           source.role === "user" && target.role === "user"
             ? source.bot_fork_reply_origin ?? null
@@ -6232,6 +6356,31 @@ export interface PersistedThreadWorkspaceBinding {
   worktreeBranch: string | null
 }
 
+export function getRendererReadableThreadWorkspacePaths(): PathProvenance[] {
+  const stmt = getDb().prepare(
+    `SELECT DISTINCT
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePath') AS workspace_path,
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance.path') AS bound_path,
+       json_extract(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance.canonicalPath') AS canonical_path
+     FROM threads
+     WHERE json_type(CASE WHEN json_valid(metadata) THEN metadata END, '$.workspacePathProvenance') = 'object'`
+  )
+  const roots: PathProvenance[] = []
+  try {
+    while (stmt.step()) {
+      const row = stmt.getAsObject()
+      const provenance = readPathProvenance(row.workspace_path, {
+        path: row.bound_path,
+        canonicalPath: row.canonical_path
+      })
+      if (provenance) roots.push(provenance)
+    }
+  } finally {
+    stmt.free()
+  }
+  return roots
+}
+
 /**
  * Read only durable workspace identity fields for destructive worktree guards.
  * SQL JSON projection keeps transcript/thread-values and the remainder of large
@@ -6328,6 +6477,17 @@ export function getThreadRowLifetime(threadId: string): string | null {
   )
   const token = result[0]?.values[0]?.[0]
   return typeof token === "string" ? token : null
+}
+
+/** Notification recovery reads only metadata. Selecting title as well can force
+ * SQLite to traverse the preceding thread_values overflow pages. */
+export function getThreadMetadataRow(threadId: string): Pick<ThreadRow, "metadata"> | null {
+  const stmt = getDb().prepare("SELECT metadata FROM threads WHERE thread_id = ?", [threadId])
+  try {
+    return stmt.step() ? stmt.getAsObject() as Pick<ThreadRow, "metadata"> : null
+  } finally {
+    stmt.free()
+  }
 }
 
 /** Metadata/status projection for hot main-process paths. */
@@ -6785,11 +6945,14 @@ export function deleteThread(threadId: string): void {
     ])
     database.run("DELETE FROM thread_goal_events WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM thread_goals WHERE thread_id = ?", [threadId])
+    database.run("DELETE FROM file_job_handoffs WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_messages WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM chat_image_input_owners WHERE thread_id = ?", [threadId])
     database.run("DELETE FROM turn_file_changes WHERE thread = ?", [threadId])
     database.run("DELETE FROM turn_file_capture_events WHERE thread = ?", [threadId])
     database.run("DELETE FROM turn_file_guidance WHERE thread = ?", [threadId])
+    database.run("DELETE FROM design_push_grants WHERE thread_id = ?", [threadId])
+    forgetThreadPins(database, threadId)
     database.run("DELETE FROM threads WHERE thread_id = ?", [threadId])
     database.run("COMMIT")
   } catch (error) {
@@ -6803,6 +6966,7 @@ export function deleteThread(threadId: string): void {
   cleanupFileCaptures?.()
   saveToDisk()
   publishThreadDirectoryIdentityChanged(threadId)
+  notifySidebarDeletion()
 }
 
 export interface ThreadGoalEventRow {

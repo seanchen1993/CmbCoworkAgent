@@ -1,6 +1,13 @@
+import { botChannelPolicy } from "../../../../shared/bots/channel-policy"
+import { botWorkTitle } from "../../../../shared/message-title"
+import { WorkReferenceChip } from "./BotWorkReference"
+import { BotShareWorkResult } from "./BotShareWorkResult"
+import { BotGroupPublicationNotice } from "./BotGroupPublicationNotice"
 import "./bots.css"
+import "./bot-im-conversation.css"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { CircleAlert, Loader2, X } from "lucide-react"
+import type { BotChannelHint } from "@/lib/bot-message-channels"
 import { toast } from "sonner"
 import { ChatContainer, type ManagedChatTurn } from "@/components/chat/ChatContainer"
 import { useAppStore } from "@/lib/store"
@@ -22,23 +29,35 @@ import {
   type BotSchedule,
   type BotTask
 } from "../../../../shared/bots/contracts"
-import type { BotImConversation, BotGroupTarget } from "../../../../shared/bots/im-channel"
-import type { BotWorkApproval, BotWorkItem, BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
-import type { BotSkillSelection } from "../../../../shared/bots/skill-selection"
-import { botTaskPreview } from "@/lib/bot-task-view"
+import type { BotImConversation } from "../../../../shared/bots/im-channel"
+import { privateAppGroupTargets } from "../../../../shared/bots/message-mentions"
+import { botWorkInputBlockedReason, canCompactBotWork, canReactToBotWork, supportsBotWorkReactions, type BotWorkItem, type BotWorkWorkspaceRequest } from "../../../../shared/bots/work"
+import { isBotSkill, type BotSkillSelection } from "../../../../shared/bots/skill-selection"
+import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
+import { botTaskPreview, botVisualAdmissions } from "@/lib/bot-task-view"
 import { ensureBotWorkThreadSummary, matchesBoundBotWorkThreadSummary } from "@/lib/bot/work-thread-summary"
 import { BotConversationTools } from "./BotConversationTools"
 import { BotMessageFilePreview } from "./BotMessageFilePreview"
 import { BotMessageReactionsProvider } from "./BotMessageReactions"
 import { BotWorkControl, botWorkControlColor } from "./BotWorkControl"
-import { BotSkillTargetDialog } from "./BotSkillTargetDialog"
-import { BotWorkQuestions } from "./BotWorkQuestions"
+import { projectBotDraftId } from "@/lib/bot-draft-storage"
+import { BotSkillTargetDialog, ProjectBotSkillTargetDialog } from "./BotSkillTargetDialog"
 import type { useBotWorks } from "./use-bot-works"
 const active = (task: BotTask) => task.state === "running" || task.state === "waiting_user"
+
+import { ImGroupComposer } from "./ImGroupComposer"
+import { useProjectGroupMention } from "./ProjectGroupMention"
+import { useImGroupExecution } from "./use-im-group-execution"
+import type { ImComposerTarget } from "./use-im-group-reply"
+import { BotContextBanner } from "./BotContextBanner"
 
 export function BotConversation({
   bot,
   work,
+  projectConversation,
+  projectGroup,
+  projectGroupBound,
+  channelHint,
   workRevision = 0,
   bots,
   groups = [],
@@ -49,20 +68,22 @@ export function BotConversation({
   collaborationPending = false,
   client,
   workDirectory,
-  workQuestionTasks,
   onReadyChange,
-  onOpenWorkApproval,
   onConfigureModel,
   onOpenWork,
   onOpenWorkConversation,
   captureWorkNavigation,
   onPreviewWork,
-  linkControlOwner = false,
+  inChatMode = false,
   onOpenBot,
   onOpenGroup
 }: {
   bot: BotDefinition
   work?: BotWorkItem | null
+  projectConversation?: { projectId: string; spaceId: string; threadId: string }
+  projectGroup?: import("../../../../shared/bots/im-channel").BotImConversation
+  projectGroupBound?: boolean
+  channelHint?: BotChannelHint
   workRevision?: number
   bots: BotDefinition[]
   groups?: readonly BotGroup[]
@@ -73,37 +94,61 @@ export function BotConversation({
   collaborationPending?: boolean
   client: BotClient
   workDirectory?: ReturnType<typeof useBotWorks>
-  workQuestionTasks?: readonly BotTask[]
   onReadyChange?(ready: boolean): void
-  onOpenWorkApproval?(approval: BotWorkApproval, isCurrent: () => boolean): void | Promise<void>
   onConfigureModel?(): void
   onOpenWork(workId: string): void
   onOpenWorkConversation?(workId: string): void
   captureWorkNavigation?(): () => boolean
   onPreviewWork?(workId: string, trigger: HTMLButtonElement, title: string): void
-  linkControlOwner?: boolean
+  inChatMode?: boolean
   onOpenBot?(botId: string): void
-  onOpenGroup?(groupId: string, source?: "app" | "zhaohu"): void
+  onOpenGroup?(groupId: string): void
 }) {
-  const mentionGroups = useMemo<BotGroupTarget[]>(() => {
-    const activeBots = new Map(bots.filter(peer => peer.hostId === bot.hostId && !peer.archived && !peer.deleting).map(peer => [peer.id,peer]))
-    return [
-      ...groups.filter(group => !group.deleting && group.hostId === bot.hostId && group.memberIds.includes(bot.id))
-        .map(group => ({ id: group.id, source: "app" as const, name: group.name, available: true,
-          description: group.memberIds.map(id => activeBots.get(id)?.name).filter(Boolean).join("、") })),
-      ...imGroups.filter(group => group.state === "active" && activeBots.has(group.botId))
-        .map(group => ({ id: group.id, source: "zhaohu" as const, name: group.title,
-          description: `服务 Bot · ${activeBots.get(group.botId)!.name}`, available: group.connected }))
-    ]
-  }, [groups, imGroups, bots, bot.hostId, bot.id])
-  const threadId = work?.threadId ?? bot.threadId
+  const mentionGroups = useMemo(
+    () => privateAppGroupTargets({ id: bot.id, hostId: bot.hostId }, groups, bots),
+    [groups, bots, bot.id, bot.hostId]
+  )
+  const ordinaryGroup = !projectConversation && !work && bot.threadContext?.mode === "connect_current"
+  const threadContext = useThreadContext()
+  const projectMention = useProjectGroupMention(client,
+    !projectGroupBound && !work && projectConversation && projectGroup?.threadId === projectConversation.threadId &&
+      projectGroup.spaceProjectId === projectConversation.projectId && projectGroup.botId === bot.id &&
+      projectGroup.state === "active" && !bot.archived && !bot.deleting ? projectGroup : undefined,
+    projectConversation?.threadId ?? bot.threadId, threadContext, channelHint)
+  const directGroup = Boolean(projectGroupBound || ordinaryGroup || projectMention.active)
+  const destination = projectGroup ?? (ordinaryGroup ? imGroups.find(group => group.botId === bot.id && group.threadId === bot.threadId &&
+    group.contextMode === "connect_current" && group.state === "active") : undefined)
+  const projectId = projectConversation?.projectId
+  const projectMainThreadId = projectConversation?.threadId
+  const projectSpaceId = projectConversation?.spaceId
+  const threadId = projectConversation?.threadId ?? work?.threadId ?? bot.threadId
+  const imComposer: ImComposerTarget | undefined = directGroup && destination && !bot.archived && !bot.deleting
+    ? {
+        conversation: destination,
+        intent: projectGroupBound ? "group" : botChannelPolicy(destination.publicationMode).conversation ? "sync" : "app"
+      }
+    : undefined
+  const sendMessage = useCallback<BotClient["send"]>(async input => {
+    const reference = input.workReference
+    if (reference && (work || directGroup || reference.parentThreadId !== threadId || reference.botId !== bot.id))
+      throw new Error("这条引用属于其他对话，请返回原对话。")
+    if (!projectId) return client.send(input)
+    const receipt = await client.send(input, projectId, threadId)
+    if (receipt.threadId !== threadId || receipt.spaceId !== projectSpaceId) throw new Error("项目会话的发送回执不一致。")
+    return receipt
+  }, [client, projectId, threadId, projectSpaceId, bot.id, directGroup, work?.id])
   const source = work?.source
-  const schedulesReadOnly = Boolean(bot.archived || bot.deleting || (
+  const speakerGroup = source?.transport === "im" && !source.personal && !work?.spaceId
+    ? imGroups.find(group => group.id === source.bindingId && group.bindingVersion === source.grantVersion &&
+      group.botId === bot.id && group.state === "active")
+    : undefined
+  const schedulesReadOnly = Boolean((projectId && directGroup) || bot.archived || bot.deleting || (
     source?.transport === "im" && !source.personal &&
     !imGroups.some(group => group.id === source.bindingId && group.botId === bot.id && group.state === "active")
   ))
+  const reactionsEnabled = !(projectId && directGroup) && (!work || supportsBotWorkReactions(work))
   const reactionIdsKey = useThreadStateSelector(threadId, (state) =>
-    JSON.stringify(
+    reactionsEnabled && JSON.stringify(
       state.messages
         .filter((message) => message.role === "user" || message.role === "assistant")
         .map((message) => message.id)
@@ -111,16 +156,20 @@ export function BotConversation({
   )
   // The host rejects unpersisted rows; task completion refreshes the same IDs.
   const reactionIds = useMemo(
-    () => JSON.parse(reactionIdsKey ?? "[]") as string[],
+    () => JSON.parse(reactionIdsKey || "[]") as string[],
     [reactionIdsKey]
   )
   const [ready, setReady] = useState(false)
   useEffect(() => { onReadyChange?.(ready) }, [onReadyChange, ready])
   const [error, setError] = useState<string | null>(null)
+  const hasBackgroundActivity = backgroundBusy || collaborationPending
+  const { execution: groupExecution } = useImGroupExecution(
+    client, imComposer?.conversation, tasks, ordinaryGroup, hasBackgroundActivity, setError
+  )
   const [draftStorageError, setDraftStorageError] = useState<string | null>(null)
+  const savedDraftError = useRef<string | null>(null)
   const [workSettingsError, setWorkSettingsError] = useState<string | null>(null)
   const [workSettingsRetry, setWorkSettingsRetry] = useState(0)
-  const threadContext = useThreadContext()
   const [sendingRevision, setSendingRevision] = useState(0)
   const [controlFocusRequest, setControlFocusRequest] = useState<{ id: number; target: "composer" | "control" }>()
   const [skillDraft, setSkillDraft] = useState<{
@@ -129,29 +178,39 @@ export function BotConversation({
     retry?: QueuedMessage["botSkillTarget"]
   } | null>(null)
   const mounted = useRef(true)
-  const currentWork = useRef(work)
-  currentWork.current = work
-  const userOwnsComposer = Boolean(work?.userControl && !work.userControl.stopping)
-  // Older tasks may need binding before their settings can be changed. Input uses the existing task directly.
-  const settingsWorkId = client.hostId === "local" && userOwnsComposer && work?.audienceKey === "desktop" &&
+  const workInputReason = botWorkInputBlockedReason(work ?? undefined)
+  const completedChat = client.hostId === "local" && work?.state === "completed" && !workInputReason
+  const readOnlyReason = work?.boardStatus === "cancelled" ? "任务已取消。"
+    : directGroup ? "请使用上方输入框。"
+    : bot.archived ? "Bot 已归档，恢复后可以继续对话。"
+    : bot.deleting ? "Bot 正在删除。"
+    : completedChat ? null
+    : work?.boardStatus === "done" && !workDirectory ? "任务已完成。可在任务看板重新打开。"
+    : work?.state === "completed" ? "任务已完成。请选择「继续处理」。"
+    : null
+  // Drafts and queued retries must respect the latest task and Bot state.
+  const blocked = work ? workInputReason ?? readOnlyReason ?? undefined : undefined
+  const currentWork = useRef({ work, blocked })
+  currentWork.current = { work, blocked }
+  // Opening a native task must not create an ordinary conversation binding.
+  const userOwnsComposer = Boolean(work && !work.source && !blocked)
+  const settingsWorkId = client.hostId === "local" && userOwnsComposer && work?.audienceKey === "desktop" && (work.conversation?.state === "bound" || work.userControl) &&
     (!work.userControl?.settling || work.conversation?.state === "bound") &&
     !work.source && !work.deletionPending && !work.deletionCommitted &&
     work.conversation?.state !== "detaching" && work.conversation?.state !== "detached"
     ? work.id : undefined
   const hasBoundWorkSettings = useAppStore(state => Boolean(settingsWorkId && work &&
     state.threads.some(thread => matchesBoundBotWorkThreadSummary(thread, work))))
-  const inputBlockedReason = () => {
-    const target = currentWork.current
-    if (!target || target.source || target.audienceKey !== "desktop") return null
-    if (target.userControl?.stopping) return "正在停止原任务，草稿已保留。"
-    if (!target.userControl) return "此任务由 Bot 管理，请先获取控制权，或回主对话补充要求。"
-    return null
-  }
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
   const queue = useMemo(() => threadContext.getThreadActions(threadId), [threadContext, threadId])
+  const draftReference = useThreadStateSelector(threadId, state => state.draftBotWorkReference)
+  const workReference = !work && !directGroup ? draftReference ?? undefined : undefined
+  useEffect(() => {
+    if (workReference) setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+  }, [workReference])
   const sender = useMemo(
     () =>
       new BotDraftSender(
@@ -161,11 +220,32 @@ export function BotConversation({
         setError,
         () => setSendingRevision((revision) => revision + 1),
         Date.now,
-        work ? { botId: bot.id, workId: work.id } : undefined
+        work ? { botId: bot.id, workId: work.id } : undefined,
+        undefined,
+        sendMessage,
+        projectMainThreadId
       ),
-    [client, bot.id, queue, work?.id]
+    [client, bot.id, queue, work?.id, sendMessage, projectMainThreadId]
   )
+  const [templateCatalog, setTemplateCatalog] = useState<BotSkillSelection[]>([])
+  useEffect(() => {
+    let live = true
+    setTemplateCatalog(old => old.length ? [] : old)
+    if (bot.templateSource && client.templates) {
+      void client.templates.catalog(bot.id).then(
+        list => { if (live) setTemplateCatalog(list) },
+        () => { /* The Host validates the selection again when sending. */ }
+      )
+    }
+    return () => { live = false }
+  }, [bot.id, bot.templateSource?.digest, client.templates])
   const validateSkill = useCallback(async (selection: BotSkillSelection): Promise<boolean> => {
+    if (!isBotSkill(selection)) throw new Error("浏览网页请直接告诉 Bot，它会交给独立任务处理。")
+    if (bot.templateSource && client.templates) {
+      const own = await client.templates.catalog(bot.id)
+      if (own.some(s => s.path === selection.path && s.name === selection.name))
+        return bot.allowedSkillNames == null || bot.allowedSkillNames.includes(selection.name)
+    }
     const catalog = await revalidateSkillCatalog(useAppStore.getState().pluginVersion).catch(() => {
       throw new Error("暂时无法核对原技能，草稿已保留，请重试。")
     })
@@ -176,7 +256,7 @@ export function BotConversation({
     if (!findEnabledSkillSelection(selection, skills, disabledSkillIds))
       throw new Error("原技能已不可用，草稿已保留。")
     return true
-  }, [])
+  }, [bot.id, bot.templateSource, bot.allowedSkillNames, client.templates])
   const dispatchSkill = useCallback(async (draft: QueuedMessage) => {
     const target = draft.botSkillTarget
     if (!target || target.kind === "main") return sender.send(draft, validateSkill)
@@ -187,8 +267,10 @@ export function BotConversation({
     let canRetarget = !draft.handoffRequestedAt && !draft.botHandoffTarget
     try {
       if (target.kind === "work") {
-        const destination = await client.works.get(bot.id, target.workId)
-        if (destination.botId !== bot.id || destination.id !== target.workId || destination.audienceKey !== "desktop" || destination.source)
+        const destination = await client.works.get(bot.id, target.workId, ...(projectMainThreadId ? [projectMainThreadId] : []))
+        if (destination.botId !== bot.id || destination.id !== target.workId || destination.source ||
+            (projectId ? destination.parentThreadId !== threadId || destination.projectId !== projectId ||
+              destination.audienceKey !== `space:${projectSpaceId}` : destination.audienceKey !== "desktop"))
           throw new Error("所选任务已不可用。")
         if (canRetarget && (destination.state === "completed" || destination.deletionPending ||
             destination.deletionCommitted || destination.userControl?.settling ||
@@ -197,26 +279,29 @@ export function BotConversation({
         if (canRetarget && client.works.validateSkillWorkspace) {
           if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
           await client.works.validateSkillWorkspace(bot.id, {
-            kind: "work", workId: destination.id, threadId: destination.threadId
+            kind: "work", workId: destination.id, threadId: destination.threadId,
+            ...(projectMainThreadId ? { projectMainThreadId } : {})
           })
         }
         if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
         canRetarget = false
         await new BotDraftSender(botWorkClient(client, destination), bot.id, queue, setError,
-          () => {}, Date.now, { botId: bot.id, workId: destination.id }, bot.threadId).send(draft, validateSkill, client)
+          () => {}, Date.now, { botId: bot.id, workId: destination.id }, threadId, undefined, projectMainThreadId).send(draft, validateSkill, client)
         if (mounted.current && !queue.getQueuedMessage(draft.id) && isNavigationCurrent?.() !== false)
           onOpenWork(destination.id)
         return
       }
       if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
       setError(null)
-      const { message, inputFileIds, explicitSkill, mentions } = getQueuedBotWorkCreationInput(draft)
+      const { message, inputFileIds, explicitSkill, mentions, attachmentSubmission } = getQueuedBotWorkCreationInput(draft)
       if (message.length > 30_000) throw new Error("新任务的交办正文不能超过 30000 字符。")
       const workspace: BotWorkWorkspaceRequest | undefined = "projectId" in target
         ? { kind: "project", projectId: target.projectId }
         : target.path ? { kind: "directory", path: target.path } : undefined
+      if (projectId && (workspace?.kind !== "project" || workspace.projectId !== projectId))
+        throw new Error("请在当前项目中交办技能任务。")
       // Read-only check before recording a possible send. Creation still revalidates the target.
-      if (canRetarget && workspace && client.works.validateSkillWorkspace) {
+      if (canRetarget && workspace && !projectId && client.works.validateSkillWorkspace) {
         await client.works.validateSkillWorkspace(bot.id, workspace)
         if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
       }
@@ -226,7 +311,7 @@ export function BotConversation({
       if (!mounted.current || queue.getQueuedMessage(draft.id) !== draft) return
       if (canRetarget && draft.botReplyTo?.role === "user") {
         try {
-          await assertCurrentBotUserQuote(draft, bot.id, client)
+          await assertCurrentBotUserQuote(draft, bot.id, client, projectMainThreadId)
         } catch (cause) {
           if (mounted.current && queue.getQueuedMessage(draft.id) === draft)
             setError(botErrorMessage(cause))
@@ -243,10 +328,13 @@ export function BotConversation({
       if (!committed) return
       const result = await client.works.create({
         botId: bot.id, operationId: draft.id, title: target.title, goal: message, inputFileIds, explicitSkill,
+        ...(projectMainThreadId ? { projectMainThreadId } : {}),
+        ...(attachmentSubmission ? { attachmentSubmission } : {}),
         ...(mentions?.length ? { mentions } : {}),
         ...(workspace ? { workspace } : {})
       })
       if (result.work.botId !== bot.id || result.task.workId !== result.work.id ||
+        (projectId && (result.work.parentThreadId !== threadId || result.work.spaceId !== projectSpaceId)) ||
         result.task.origin.kind !== "user" || result.task.origin.explicitSkill?.name !== explicitSkill?.name ||
         result.task.origin.explicitSkill?.path !== explicitSkill?.path ||
         (workspace?.kind === "project" && (result.work.workspace?.kind !== "project" ||
@@ -274,10 +362,10 @@ export function BotConversation({
       sender.sending.delete(draft.id)
       if (mounted.current) setSendingRevision(value => value + 1)
     }
-  }, [bot.id, bot.threadId, captureWorkNavigation, client, onOpenWork, queue, sender, validateSkill])
+  }, [bot.id, threadId, projectId, projectMainThreadId, projectSpaceId, captureWorkNavigation, client, onOpenWork, queue, sender, validateSkill])
   const submitDraft = useCallback<NonNullable<ManagedChatTurn["submitDraft"]>>(
     async (draft) => {
-      const blocked = inputBlockedReason()
+      const { blocked } = currentWork.current
       if (blocked) {
         // A lost acknowledgement can still be recovered while details are
         // read-only. Reconciliation never dispatches the retained draft.
@@ -299,13 +387,13 @@ export function BotConversation({
           return
         }
       }
-      if (draft.botExplicitSkill && !work && workDirectory && client.hostId === "local") {
+      if (draft.botExplicitSkill && !work && (workDirectory || projectId) && client.hostId === "local") {
         // Only previously targeted drafts need the target-specific recovery path.
         if (draft.botSkillTarget) return dispatchSkill(draft)
       }
       return sender.send(draft, client.hostId === "local" ? validateSkill : undefined, client)
     },
-    [sender, work, workDirectory, client.hostId, dispatchSkill, validateSkill]
+    [sender, work, workDirectory, projectId, client, dispatchSkill, validateSkill]
   )
   const chooseSkillTarget = (target: NonNullable<QueuedMessage["botSkillTarget"]>) => {
     if (!skillDraft) return
@@ -342,10 +430,15 @@ export function BotConversation({
     let disposed = false
     let unbindDraft: (() => void) | undefined
     setReady(false)
-    client
-      .open(bot.id)
-      .then(async () => {
-        await useAppStore.getState().loadThreads()
+    const opened = projectId ? Promise.resolve(undefined) : client.open(bot.id)
+    void opened
+      .then(async (receipt) => {
+        if (disposed) return
+        const summary = receipt?.threadSummary
+        // Older hosts do not include a summary. A changed incarnation also needs an authoritative refresh.
+        const directory = useAppStore.getState()
+        if (client.hostId !== "local" || summary?.thread_id !== threadId || !directory.adoptThreadSummary(summary))
+          await directory.loadThreads()
         if (!disposed && work?.conversation?.state === "bound" && client.hostId === "local") {
           await ensureBotWorkThreadSummary(threadId, () => !disposed)
         }
@@ -356,9 +449,12 @@ export function BotConversation({
             bot.id,
             threadId,
             (message) => {
-              if (!disposed) setDraftStorageError(message)
+              if (!disposed) {
+                savedDraftError.current = message
+                setDraftStorageError(message)
+              }
             },
-            workId,
+            projectId ? projectBotDraftId(threadId) : workId,
             draftThreadCreatedAt === undefined ? undefined : {
               kind: "local_thread", threadId,
               incarnation: { token: draftThreadToken ?? null, legacyCreatedAt: draftThreadCreatedAt }
@@ -374,19 +470,16 @@ export function BotConversation({
       disposed = true
       unbindDraft?.()
     }
-  }, [bot.id, threadId, bot.modelRef, client, threadContext, workId, draftThreadToken, draftThreadCreatedAt])
+  }, [bot.id, threadId, bot.modelRef, client, projectId, threadContext, workId, draftThreadToken, draftThreadCreatedAt])
   const refreshWorks = workDirectory?.refresh
   useEffect(() => {
     if (!ready || !settingsWorkId || hasBoundWorkSettings) return
-    const target = currentWork.current
+    const { work: target } = currentWork.current
     if (!target || target.id !== settingsWorkId || target.threadId !== threadId) return
     let disposed = false
     const isCurrent = () => {
-      const latest = currentWork.current
-      return !disposed && latest?.id === settingsWorkId && latest.threadId === threadId &&
-        Boolean(latest.userControl && !latest.userControl.stopping) &&
-        !latest.deletionPending && !latest.deletionCommitted &&
-        latest.conversation?.state !== "detaching" && latest.conversation?.state !== "detached"
+      const { work: latest, blocked } = currentWork.current
+      return !disposed && latest?.id === settingsWorkId && latest.threadId === threadId && !blocked
     }
     setWorkSettingsError(null)
     void (async () => {
@@ -410,20 +503,15 @@ export function BotConversation({
   const conversationTasks = workId ? tasks : tasks.filter(task =>
     task.origin.kind !== "work_result" || !task.origin.review)
   const running = conversationTasks.find(active)
-  const queued = conversationTasks.filter((task) => task.state === "queued")
-  const visualAdmissions = useMemo(() => {
-    const states = new Map(sender.visualAdmissions)
-    for (const task of tasks) {
-      if (task.threadId !== threadId) continue
-      if (task.origin.kind !== "user" || task.origin.imageAdmission !== "pending")
-        states.delete(task.requestId)
-      else if (task.state === "queued") states.set(task.requestId, "queued")
-      else if (task.state === "running" || task.state === "waiting_user")
-        states.set(task.requestId, "admitting")
-      else states.delete(task.requestId)
-    }
-    return states
-  }, [sender, sendingRevision, tasks, threadId])
+  const drafts = useThreadStateSelector(threadId, state => state.queuedMessages)
+  // Pending attachment drafts already have a queue row with receipt-aware withdrawal.
+  const queued = conversationTasks.filter(task => task.state === "queued" &&
+    !(task.origin.kind === "user" && task.origin.imageAdmission === "pending" &&
+      drafts?.some(draft => draft.id === task.requestId && draft.botInputFileIds?.length)))
+  const visualAdmissions = useMemo(
+    () => botVisualAdmissions(tasks, threadId, sender.visualAdmissions, sender.sending),
+    [sender, sendingRevision, tasks, threadId]
+  )
   const submit = useCallback<ManagedChatTurn["submit"]>(
     async (input, options) => {
       const messages = input?.messages
@@ -432,19 +520,19 @@ export function BotConversation({
         setError("此请求不能作为 Bot 消息发送，请从当前审批卡片操作。")
         return
       }
-      const blocked = inputBlockedReason()
+      const { blocked } = currentWork.current
       if (blocked) throw new Error(blocked)
       const visibleId = options?.config?.configurable?.hook_turn_id
       const requestId = typeof visibleId === "string" ? visibleId : crypto.randomUUID()
       setError(null)
       try {
-        await client.send({ botId: bot.id, requestId, message })
+        await sendMessage({ botId: bot.id, requestId, message })
       } catch (cause) {
         setError(botErrorMessage(cause))
         throw cause
       }
     },
-    [bot.id, threadId, client, threadContext]
+    [bot.id, sendMessage]
   )
   const cancelConversation = useCallback(async () => {
     sender.stopPreparing()
@@ -456,7 +544,7 @@ export function BotConversation({
       await client.cancel(running.id)
       return
     }
-    if ((!workId || userOwnsComposer) && backgroundBusy) {
+    if (!projectId && hasBackgroundActivity) {
       try {
         await client.stopConversation(bot.id, undefined, workId, "background")
       } catch (cause) {
@@ -466,30 +554,49 @@ export function BotConversation({
     }
     if (workId) return cancelConversation()
     throw new Error("任务状态已变化，请根据当前状态重试")
-  }, [sender, client, bot.id, workId, userOwnsComposer, running, backgroundBusy, cancelConversation])
-  const readAttachmentImages = useCallback(async (inputId: string) =>
-    await client.readAttachmentImages?.(bot.id, inputId) ?? [], [bot.id, client])
+  }, [sender, client, bot.id, workId, running, hasBackgroundActivity, cancelConversation, projectId])
+  const readAttachmentImages = useCallback(async (inputId: string, query: import("../../../../shared/attachment-preview").PreviewPixels) =>
+    await client.previewFigures?.({ kind: "draft", botId: bot.id, inputId, projectMainThreadId }, query) ?? [], [bot.id, client, projectMainThreadId])
+  const preflightAttachments = useCallback<NonNullable<ManagedChatTurn["preflightAttachments"]>>(
+    (files, userText, allowTextOnly, displayOnly) => client.preflightAttachments({
+      botId: bot.id, workId, projectMainThreadId, inputIds: files.flatMap(file => file.botInputId ? [file.botInputId] : []),
+      userText, allowTextOnly, ...(displayOnly ? { displayOnly } : {}), ...botDraftExcerpts(files)
+    }), [client, bot.id, workId, projectMainThreadId])
+  const inspectWorkspaceMention = useCallback((fileId: string, maxChars: number, existingBytes: number) =>
+    client.inspectWorkspaceMention!(bot.id, threadId, fileId, maxChars, undefined, existingBytes), [client, bot.id, threadId])
+  const backgroundStopLabel = !projectId && !running && hasBackgroundActivity
+    ? backgroundBusy ? "停止后台活动" : "停止协作"
+    : undefined
   const managedTurn = useMemo<ManagedChatTurn>(
     () => ({
+      independentWork: Boolean(work),
+      activeWorkRequestId: work && running?.state === "running" ? running.requestId : undefined,
+      ...(!work ? { controlFocusRequest } : {}),
+      ...(workReference ? {
+        workReference,
+        composerHeader: <WorkReferenceChip reference={workReference} onClear={() => {
+          queue.setDraftBotWorkReference(null)
+          setControlFocusRequest(previous => ({ id: (previous?.id ?? 0) + 1, target: "composer" }))
+        }} />
+      } : {}),
+      templateSkills: templateCatalog,
       allowedSkillNames: bot.allowedSkillNames,
-      ...(work?.source && work.source.transport !== "im"
-        ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
-        : {}),
+      manualCompactionWorkId: client.hostId === "local" && work && work.botId === bot.id &&
+        !bot.archived && !bot.deleting && canCompactBotWork(work) ? work.id : undefined,
       ownerConversation: work?.conversation?.state === "bound" && (!userOwnsComposer || hasBoundWorkSettings),
-      ...(work && !work.source ? {
-        composerHeader: <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={linkControlOwner ? onOpenBot : undefined}
-          onStopReply={running && !work.userControl ? cancel : undefined}
+      inChatMode,
+      ...(work && !work.source && work.boardStatus !== "cancelled" ? {
+        composerHeader: work.userControl && <BotWorkControl key={work.id} bot={bot} work={work} client={client} onOpenBot={inChatMode ? onOpenBot : undefined}
           beforeChange={() => sender.stopPreparing()}
-          onControlChanged={changed => setControlFocusRequest(previous => ({
-            id: (previous?.id ?? 0) + 1, target: changed.userControl ? "composer" : "control"
+          onControlChanged={() => setControlFocusRequest(previous => ({
+            id: (previous?.id ?? 0) + 1, target: "composer"
           }))} />,
         controlFocusRequest,
-        composerReadOnlyReason: inputBlockedReason() ?? undefined,
+        composerReadOnlyReason: blocked,
         userOwnsComposer,
-        controlColor: botWorkControlColor(bot.color)
+        controlColor: work.userControl ? botWorkControlColor(bot.color) : undefined
       } : {}),
-      ...(!work
-        ? {
+      ...(!work ? {
             mentionOptions: {
               bots: bots.filter(
                 (peer) =>
@@ -501,15 +608,20 @@ export function BotConversation({
               groups: mentionGroups
             }
           }
-        : {}),
+        : work.source && work.source.transport !== "im"
+          ? { textOnlyReason: "模拟渠道仅支持文字和同受众工作，不支持附件、技能或本机资源。" }
+          : { mentionOptions: { filesOnly: true, bots: [], groups: [] } }),
       submit,
       submitDraft,
-      chooseSkillTarget: !work && workDirectory && client.hostId === "local" ? draft => {
+      preflightAttachments,
+      attachmentRecipient: { id: bot.id, modelRef: bot.modelRef },
+      chooseSkillTarget: !directGroup && !work && (workDirectory || projectId) && client.hostId === "local" ? draft => {
         if (draft.botExplicitSkill && !draft.botSkillTarget && !draft.handoffRequestedAt && !draft.botHandoffTarget && queue.getQueuedMessage(draft.id) === draft) setSkillDraft({ draft })
       } : undefined,
       discardDraft: (draft) => { void sender.discard(draft, visualAdmissions.get(draft.id) === "queued") },
-      validateDraft: draft => inputBlockedReason() ?? validateBotDraft(draft),
+      validateDraft: draft => currentWork.current.blocked ?? validateBotDraft(draft),
       reconcileDrafts,
+      activeAttachmentDraftId: running?.origin.kind === "user" ? running.requestId : undefined,
       sendingDraftIds: new Set([...sender.sending, ...Array.from(visualAdmissions).flatMap(([id, state]) =>
         state === "admitting" ? [id] : [])]),
       queuedVisualDraftIds: new Set(Array.from(visualAdmissions).flatMap(([id, state]) =>
@@ -519,20 +631,28 @@ export function BotConversation({
         const admission = task.origin.kind === "user" ? task.origin.imageAdmission ?? "" : ""
         return `${task.id}:${task.updatedAt}:${task.state}:${admission}`
       }).join("|"),
-      attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars),
-      attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars),
-      ...(client.readAttachmentImages ? { readAttachmentImages } : {}),
+      ...(client.hostId === "local" && !work?.source ? {
+        fileJobScope: { kind: "bot" as const, botId: bot.id, threadId, ...(work ? { workId: work.id } : {}) },
+        fileDraftSaveError: () => savedDraftError.current
+      } : {}),
+      attachFiles: (maxFiles, maxChars) => client.attachFiles(bot.id, maxFiles, maxChars, undefined, undefined, projectMainThreadId),
+      attachFileBytes: (files, maxChars) => client.attachFileBytes(bot.id, files, maxChars, undefined, undefined, projectMainThreadId),
+      ...(client.previewFigures ? { readAttachmentImages } : {}),
+      ...(client.hostId === "local" && !work?.source && client.inspectWorkspaceMention ? {
+        inspectWorkspaceMention
+      } : {}),
       ...(client.hostId === "local" && !work?.source && client.attachWorkspaceFile ? {
         attachWorkspaceFile: (fileId: string, maxChars: number) =>
           client.attachWorkspaceFile!(bot.id, threadId, fileId, maxChars)
       } : {}),
       cancel,
       ...(work?.conversation?.state === "bound" ? {} : { configureModel: onConfigureModel }),
-      busy: Boolean(running) || backgroundBusy,
-      ...((!workId || userOwnsComposer) && !running && backgroundBusy ? { stopLabel: "停止后台活动" } : {}),
+      busy: Boolean(running),
+      stopLabel: backgroundStopLabel,
       busySubmitLabel: "发送消息",
       canReplyToQuestionsInComposer: Boolean(running && botTaskAcceptsUserInput(running)),
-      placeholder: `给 ${bot.name} 发消息…`
+      placeholder: completedChat ? "追问或补充要求，任务仍为「已完成」"
+        : work || workReference ? "询问进展，或补充要求…" : `给 ${bot.name} 发消息…`
     }),
     [
       submit,
@@ -540,8 +660,14 @@ export function BotConversation({
       bots,
       mentionGroups,
       work,
+      blocked,
+      completedChat,
       bot.hostId,
+      preflightAttachments,
+      inspectWorkspaceMention,
       bot.allowedSkillNames,
+      templateCatalog,
+      bot.modelRef,
       reconcileDrafts,
       work?.source,
       work?.conversation?.state,
@@ -550,13 +676,15 @@ export function BotConversation({
       sender,
       sendingRevision,
       workRevision,
+      workReference,
+      queue,
       controlFocusRequest,
       tasks,
       visualAdmissions,
       readAttachmentImages,
       cancel,
       running,
-      backgroundBusy,
+      backgroundStopLabel,
       bot.id,
       bot.name,
       bot.color,
@@ -565,12 +693,21 @@ export function BotConversation({
       bot.deleting,
       threadId,
       client,
+      projectId,
+      projectMainThreadId,
+      directGroup,
+      workDirectory,
       onConfigureModel,
       onOpenBot,
-      linkControlOwner
+      inChatMode
     ]
   )
-  const workReactionsReadOnly = Boolean(managedTurn.composerReadOnlyReason)
+  const skillTarget = skillDraft?.draft.botExplicitSkill && !directGroup ? {
+    defaultTitle: botWorkTitle(skillDraft.draft.text || skillDraft.draft.botExplicitSkill.name),
+    skill: skillDraft.draft.botExplicitSkill.name,
+    error: skillDraft.error, retry: skillDraft.retry, close: () => setSkillDraft(null), choose: chooseSkillTarget
+  } : null
+  const workReactionsReadOnly = Boolean(work && !canReactToBotWork(work))
   if (!ready)
     return (
       <div className="bot-empty">
@@ -579,14 +716,13 @@ export function BotConversation({
     )
   return (
     <>
-      {workQuestionTasks && (
-        <BotWorkQuestions client={client} botId={bot.id} tasks={workQuestionTasks} onOpenApproval={onOpenWorkApproval} />
-      )}
-      {skillDraft?.draft.botExplicitSkill && workDirectory && (
-        <BotSkillTargetDialog key={skillDraft.draft.id} skill={skillDraft.draft.botExplicitSkill.name} directory={workDirectory}
-          error={skillDraft.error} retry={skillDraft.retry}
-          close={() => setSkillDraft(null)} choose={chooseSkillTarget} />
-      )}
+      {ordinaryGroup && destination && <BotGroupPublicationNotice key={destination.id} client={client} group={destination} />}
+      {!projectId && !work && <BotContextBanner bot={bot} sync={!channelHint && botChannelPolicy(destination?.publicationMode).conversation} />}
+      {work?.resultPublicationId && <BotShareWorkResult key={work.resultPublicationId} client={client} work={work} groups={imGroups} />}
+      {skillTarget && (projectConversation
+        ? <ProjectBotSkillTargetDialog key={skillDraft?.draft.id} {...skillTarget} client={client} botId={bot.id}
+            project={projectConversation} revision={workRevision} />
+        : workDirectory && <BotSkillTargetDialog key={skillDraft?.draft.id} {...skillTarget} directory={workDirectory} />)}
       {draftStorageError && (
         <div role="alert" className="bot-notice">
           {draftStorageError}
@@ -608,34 +744,35 @@ export function BotConversation({
           </button>
         </div>
       )}
-      {collaborationPending && !running && !backgroundBusy && (
-        <div className="bot-queue">
-          <span>协作任务仍在进行</span>
-          <button
-            onClick={() => void cancel().catch((cause) => toast.error(botErrorMessage(cause)))}
-          >
-            停止协作
-          </button>
-        </div>
+      {projectId && collaborationPending && !groupExecution && !running && !backgroundBusy && (
+        <div className="bot-queue" role="status">协作任务仍在进行</div>
       )}
       <BotMessageReactionsProvider
         client={client}
-        target={{ kind: "bot", botId: bot.id, ...(work ? { workId: work.id } : {}) }}
+        target={projectId ? { kind: "project", botId: bot.id, projectId, threadId }
+          : { kind: "bot", botId: bot.id, ...(work ? { workId: work.id } : {}) }}
         messageIds={reactionIds}
-        enabled={!work?.source}
+        enabled={reactionsEnabled}
         readOnly={workReactionsReadOnly}
         refreshKey={`${running?.id ?? ""}:${running?.state ?? "idle"}:${workReactionsReadOnly}`}
       >
         <BotConversationTools
+          publicationGroups={imGroups}
+          publicationWorkId={work?.id}
           client={client}
           botId={bot.id}
           conversationThreadId={threadId}
+          projectMainThreadId={projectConversation?.threadId}
           desktopWorkId={work && !work.source && work.audienceKey === "desktop" ? work.id : undefined}
           workRevision={workRevision}
           onOpenWork={onOpenWorkConversation ?? onOpenWork}
           onPreviewWork={onPreviewWork}
-          scheduleAudience={work?.audienceKey}
+          scheduleAudience={projectConversation ? `space:${projectConversation.spaceId}` : work?.audienceKey}
+          projectOwnerThreadId={work?.spaceId && work.audienceKey === `space:${work.spaceId}` ? work.parentThreadId : projectMainThreadId}
           schedulesReadOnly={schedulesReadOnly}
+          allowReplies={!directGroup || !!imComposer}
+          imComposer={imComposer}
+          speakerGroup={speakerGroup}
           onOpenBot={onOpenBot}
           onOpenGroup={onOpenGroup}
           groups={mentionGroups}
@@ -646,9 +783,19 @@ export function BotConversation({
           <ChatContainer
             threadId={threadId}
             surface="bot"
-            managedTurn={managedTurn}
-            composerNotice={
-              queued.length > 0 && (
+            allowUserInputInReadOnly={directGroup}
+            managedTurn={directGroup ? { ...managedTurn, composerReadOnlyReason: "通过群消息输入框发送",
+              composerHeader: imComposer
+                ? <ImGroupComposer key={JSON.stringify([imComposer.conversation.id, imComposer.conversation.bindingVersion, imComposer.intent])}
+                    client={client} botName={bot.name} execution={groupExecution} channelHint={channelHint}
+                    onClearRecipients={projectMention.active ? projectMention.cancel : undefined} {...imComposer} />
+                : <p className="bot-context-note">群聊连接已断开，请在{channelHint ? "消息渠道" : "招乎接入"}中查看连接。</p> }
+              : projectMention.action || projectMention.sendAction
+                ? { ...managedTurn, composerAction: projectMention.action, composerSendAction: projectMention.sendAction }
+                : managedTurn}
+            composerNotice={<>
+              {!projectId && !work && bot.threadContext?.mode === "reuse_bot_thread" && <div className="bot-context-note">要继续私聊，请在消息渠道中解除本群接入。</div>}
+              {queued.length > 0 && (
                 <div className="bot-queue bot-composer-queue" role="status" aria-live="polite">
                   <span>
                     {queued.length} 条{running ? "补充待接收" : "待办"}
@@ -667,19 +814,15 @@ export function BotConversation({
                     撤回
                   </button>
                 </div>
-              )
-            }
-            readOnlyReason={
-              bot.archived
-                ? "Bot 已归档，恢复后可以继续对话。"
-                : work?.state === "completed"
-                  ? "任务已完成。打开任务菜单，选择「继续处理」。"
-                  : null
-            }
+              )}
+            </>}
+            readOnlyReason={readOnlyReason}
           />
         </BotConversationTools>
       </BotMessageReactionsProvider>
-      <BotMessageFilePreview botId={bot.id} threadId={threadId} name={bot.name} client={client} />
+      <BotMessageFilePreview projectMainThreadId={work?.spaceId ? work.parentThreadId : projectMainThreadId}
+        projectWorkId={work?.spaceId ? work.id : undefined}
+        botId={bot.id} threadId={threadId} name={bot.name} client={client} />
     </>
   )
 }

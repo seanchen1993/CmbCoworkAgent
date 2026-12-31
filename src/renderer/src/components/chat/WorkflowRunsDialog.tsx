@@ -31,6 +31,7 @@ import {
   indexWorkflowDetailPhases,
   newerWorkflowWorktree,
   toWorktreeView,
+  workflowResultIsString,
   type PersistedWorkflowRunDTO,
   type WorkflowRunSummaryDTO
 } from "@/lib/workflow-run-view"
@@ -225,6 +226,7 @@ function AgentDetail({
               label: agent.label,
               status: agent.status,
               durationMs,
+              resultIsString: workflowResultIsString(agent),
               error: agent.error
             })
             onClose()

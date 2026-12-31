@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import type { EvolutionCandidate } from "@/api/evolution"
+import { evolutionApi, type EvolutionCandidate } from "@/api/evolution"
 import {
   canPresentReviewCandidateNotification,
   markReviewCandidatesNotified,
@@ -41,7 +41,24 @@ describe("skill evolution review notifications", () => {
   })
 
   afterEach(() => {
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it("loads the installed catalog only when published candidates need matching", async () => {
+    const published = { ...candidate("release", "my-skill", "published"), target_version: "2.0" }
+    const feed = vi.spyOn(evolutionApi, "listCandidates").mockResolvedValue([])
+    const loadSkills = vi.fn(async () => [{ name: "my-skill", version: "1.0" }])
+    evolutionApi.markCandidateAdopted({
+      candidate_id: "old", skill_name: "adopted", adopted_at: "yesterday", backup_id: "saved"
+    })
+    expect(await evolutionApi.listAvailableUpdates(loadSkills)).toMatchObject([{ candidate_id: "old" }])
+    feed.mockRejectedValueOnce(new Error("offline"))
+    expect(await evolutionApi.listAvailableUpdates(loadSkills)).toMatchObject([{ candidate_id: "old" }])
+    expect(loadSkills).not.toHaveBeenCalled()
+    feed.mockResolvedValue([published])
+    expect(await evolutionApi.listAvailableUpdates(loadSkills)).toContainEqual(published)
+    expect(loadSkills).toHaveBeenCalledTimes(1)
   })
 
   it("only treats a visible and focused renderer as a delivered notification surface", () => {

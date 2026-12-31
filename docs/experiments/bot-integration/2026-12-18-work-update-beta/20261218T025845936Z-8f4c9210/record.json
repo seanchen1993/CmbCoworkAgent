@@ -1,0 +1,198 @@
+{
+  "start": "2026-12-18T02:58:45.937Z",
+  "scenario": "race",
+  "injectBusy": false,
+  "branch": "codex/merge-uat-into-bot-beta",
+  "head": "bf875c08e78a94216a32cdf8d65c0c883a7b14ee",
+  "platform": "darwin",
+  "arch": "arm64",
+  "node": "v22.23.5",
+  "electron": "39.8.10",
+  "main": "dffadd17355cfa5a01188028e3d556659bca74ec45360b5212f185ab42ab6f20",
+  "runner": "f163d2e38ed87ea42c89380c9741ad66a11690de098e79a7947990074507be24",
+  "srcDiff": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "policy": null,
+  "requests": [
+    {
+      "phase": "race",
+      "role": "worker",
+      "time": "2026-12-18T02:58:50.063Z",
+      "offered": [
+        "bot_work_update"
+      ],
+      "system": "5630bc7943a040b4e42e9197564d72a9f71c9f9423a86eac3640e9d4ffa2dac7",
+      "tools": "b04090f62f4f08c052b521e76695dc2bfde336e4082e029afabb376b38160388",
+      "board": null,
+      "reporting": null,
+      "reminder": false,
+      "lastGuard": false,
+      "staleReceipt": false,
+      "reminderMode": null,
+      "reminderBlocked": false,
+      "permitsResubmission": true,
+      "http": 200,
+      "source": "real",
+      "finished": "2026-12-18T02:58:51.616Z"
+    },
+    {
+      "phase": "race",
+      "role": "worker",
+      "time": "2026-12-18T02:58:51.676Z",
+      "offered": [
+        "bot_work_update"
+      ],
+      "system": "5630bc7943a040b4e42e9197564d72a9f71c9f9423a86eac3640e9d4ffa2dac7",
+      "tools": "b04090f62f4f08c052b521e76695dc2bfde336e4082e029afabb376b38160388",
+      "board": null,
+      "reporting": null,
+      "reminder": false,
+      "lastGuard": false,
+      "staleReceipt": true,
+      "reminderMode": null,
+      "reminderBlocked": false,
+      "permitsResubmission": true,
+      "http": 200,
+      "source": "real",
+      "finished": "2026-12-18T02:58:52.594Z"
+    },
+    {
+      "phase": "race",
+      "role": "worker",
+      "time": "2026-12-18T02:58:52.659Z",
+      "offered": [
+        "bot_work_update"
+      ],
+      "system": "5630bc7943a040b4e42e9197564d72a9f71c9f9423a86eac3640e9d4ffa2dac7",
+      "tools": "b04090f62f4f08c052b521e76695dc2bfde336e4082e029afabb376b38160388",
+      "board": null,
+      "reporting": null,
+      "reminder": false,
+      "lastGuard": false,
+      "staleReceipt": true,
+      "reminderMode": null,
+      "reminderBlocked": false,
+      "permitsResubmission": true,
+      "http": 200,
+      "source": "real",
+      "finished": "2026-12-18T02:58:53.354Z"
+    },
+    {
+      "phase": "race",
+      "role": "worker",
+      "time": "2026-12-18T02:58:53.447Z",
+      "offered": [
+        "bot_work_update"
+      ],
+      "system": "5630bc7943a040b4e42e9197564d72a9f71c9f9423a86eac3640e9d4ffa2dac7",
+      "tools": "b04090f62f4f08c052b521e76695dc2bfde336e4082e029afabb376b38160388",
+      "board": null,
+      "reporting": null,
+      "reminder": false,
+      "lastGuard": false,
+      "staleReceipt": false,
+      "reminderMode": null,
+      "reminderBlocked": false,
+      "permitsResubmission": true,
+      "http": 200,
+      "source": "real",
+      "finished": "2026-12-18T02:58:54.064Z"
+    },
+    {
+      "phase": "race",
+      "role": "worker",
+      "time": "2026-12-18T02:58:54.137Z",
+      "offered": [
+        "bot_work_update"
+      ],
+      "system": "5630bc7943a040b4e42e9197564d72a9f71c9f9423a86eac3640e9d4ffa2dac7",
+      "tools": "b04090f62f4f08c052b521e76695dc2bfde336e4082e029afabb376b38160388",
+      "board": null,
+      "reporting": null,
+      "reminder": false,
+      "lastGuard": false,
+      "staleReceipt": false,
+      "reminderMode": null,
+      "reminderBlocked": false,
+      "permitsResubmission": true,
+      "http": 200,
+      "source": "real",
+      "finished": "2026-12-18T02:58:55.061Z"
+    }
+  ],
+  "steps": [
+    {
+      "label": "race",
+      "input": "清单里有 12 件甲类和 35 件乙类。请核对总件数，写出算式及总数，在任务进展里提交验收。无需读写文件。",
+      "started": "2026-12-18T02:58:49.816Z",
+      "executions": [
+        {
+          "origin": "user",
+          "dispatch": null,
+          "state": "failed",
+          "bound": "in_progress",
+          "epoch": 1
+        }
+      ],
+      "elapsedMs": 6302,
+      "board": "blocked",
+      "epoch": 2,
+      "blocked": "business",
+      "result": null,
+      "newCalls": [
+        {
+          "name": "bot_work_update",
+          "status": "in_review",
+          "error": true,
+          "recorded": null,
+          "code": "STALE",
+          "retryable": null,
+          "action": null
+        },
+        {
+          "name": "bot_work_update",
+          "status": "in_review",
+          "error": true,
+          "recorded": null,
+          "code": "STALE",
+          "retryable": null,
+          "action": null
+        },
+        {
+          "name": "bot_work_list",
+          "status": null,
+          "error": false,
+          "recorded": null,
+          "code": null,
+          "retryable": null,
+          "action": null
+        },
+        {
+          "name": "bot_work_update",
+          "status": null,
+          "error": true,
+          "recorded": null,
+          "code": "OTHER",
+          "retryable": null,
+          "action": null
+        },
+        {
+          "name": "bot_work_update",
+          "status": "in_progress",
+          "error": true,
+          "recorded": null,
+          "code": "STALE",
+          "retryable": null,
+          "action": null
+        }
+      ],
+      "commentNumbers": [],
+      "reviewNumbers": [],
+      "replyNumbers": [],
+      "narratedError": false
+    }
+  ],
+  "exitCode": 0,
+  "model": "deepseek-v4-flash",
+  "externalChange": true,
+  "end": "2026-12-18T02:58:56.195Z"
+}

@@ -1,4 +1,8 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { commandExitStatus, rejectedCommandReceipt } from "../../../../shared/command-result"
+import { isLegacyTruncatedWorkflowIdentity as isTruncatedWorkflowString } from "../../../../shared/workflow-agent-snapshot"
+import type { AgentToolBatch } from "../../../../shared/tool-phase"
+import { agentToolStates } from "@/lib/live-tool-phases"
 import type { Message, ToolCallState } from "@/types"
 import { workflowAgentLayoutMessages } from "@/lib/workflow-agent-message-projection"
 import { createCompactToolProjector, type CompactGroup } from "@/lib/compact-tool-projection"
@@ -6,6 +10,29 @@ import { buildToolResultAssociations, getWorkerToolUiKey } from "@/lib/worker-to
 import { buildVisibleMessageLayout, messageRendersNothing } from "@/lib/message-display-visibility"
 import { getCompactToolResultStatus } from "@/lib/tool-call-display-state"
 import type { CompactBubblePresentation } from "./MessageBubble"
+
+// A launcher error has no exit code. Other responses without a code include background handoffs.
+const sandboxLaunchFailure =
+  /^错误：沙箱启动失败，命令未执行。\r?\n原因：[^\r\n]*\r?\n请检查沙箱配置或在设置中关闭沙箱模式后重试。$/
+function commandDisplayStatus(
+  output: unknown,
+  isError?: boolean
+): ToolCallState["status"] | undefined {
+  if (typeof output !== "string") return undefined
+  if (rejectedCommandReceipt.test(output)) return "rejected"
+  if (sandboxLaunchFailure.test(output)) return "failed"
+  // Old workflow snapshots used the same truncation marker for IDs and content.
+  if (isTruncatedWorkflowString(output)) return isError ? "failed" : "result_unloaded"
+  // The SDK numbers long previews. Normalize a bounded copy without changing the receipt.
+  if (
+    output.startsWith("Tool result too large, the result of this tool call ") &&
+    output.includes(" was saved in the filesystem at this path: /large_tool_results/")
+  ) {
+    const tail = " " + output.slice(-256).replace(/\n {0,5}[1-9]\d*\t/g, "\n")
+    if (commandExitStatus(tail) === "failed") return "failed"
+  }
+  return undefined
+}
 
 const plainCompactReply: CompactBubblePresentation = { hideAssistantHead: true }
 
@@ -17,16 +44,20 @@ const CompactWorkedHeader = lazy(() =>
 )
 
 export function useAgentStreamPresentation({
-  compact, messages, scope, threadId, workspacePath, isRunning, isTailWindow,
+  liveBatch, workerTurn, compact, messages, scope, threadId, workspacePath, isRunning, isCompleted, isTailWindow, resultIsString,
   durationMs, useRecordedDuration, nextMessageRole, toolResultMessages, transcriptFilePreview, openAgentFile, hasExtraRow
 }: {
+  liveBatch?: AgentToolBatch
+  workerTurn?: number
   compact: boolean
   messages: Message[]
   scope: string
   threadId: string
   workspacePath?: string | null
   isRunning: boolean
+  isCompleted: boolean
   isTailWindow: boolean
+  resultIsString?: boolean
   durationMs?: number
   useRecordedDuration?: boolean
   nextMessageRole?: Message["role"]
@@ -42,7 +73,6 @@ export function useAgentStreamPresentation({
     previousLayout.current = liveCompact ? layoutMessages : undefined
   }, [liveCompact, layoutMessages])
   const resultSource = toolResultMessages ?? layoutMessages
-  const toolResults = useMemo(() => buildToolResultAssociations(resultSource), [resultSource])
   const { visibleMessageLayout, visibleIndexes } = useMemo(() => {
     const visibleIndexes: number[] = []
     const visibleMessageLayout = buildVisibleMessageLayout(layoutMessages, (message, index) => {
@@ -52,26 +82,82 @@ export function useAgentStreamPresentation({
     })
     return { visibleIndexes, visibleMessageLayout }
   }, [layoutMessages, hasExtraRow])
-  const compactToolStates = useMemo(() => {
-    if (!compact) return undefined
-    const activeBatch = isRunning && isTailWindow ? layoutMessages[visibleMessageLayout.lastVisibleMessageIndex] : undefined
-    if (!toolResults.size && !activeBatch?.tool_calls?.length) return undefined
+  // An independent tool closes the preceding compact group even while siblings await receipts.
+  const activeBatch =
+    compact && isRunning && isTailWindow
+      ? layoutMessages[visibleMessageLayout.lastVisibleMessageIndex]
+      : undefined
+  const { toolResults, displayStates } = useMemo(() => {
+    const results = buildToolResultAssociations(resultSource)
     let states: Map<string, ToolCallState> | undefined
-    for (const message of toolResults.size ? layoutMessages : [activeBatch!]) {
+    const rows = results.size
+      ? layoutMessages
+      : activeBatch?.tool_calls?.length
+        ? [activeBatch]
+        : []
+    for (const message of rows) {
       message.tool_calls?.forEach((call, slot) => {
+        if (!compact && call.name !== "execute") return
         const key = getWorkerToolUiKey(message.id, call.id, slot)
-        const result = toolResults.get(key)
-        // An independent tool closes the preceding group even while siblings await receipts.
-        const status = result ? getCompactToolResultStatus(call, result) : message === activeBatch ? "running" : undefined
+        const result = results.get(key)
+        let status = result
+          ? getCompactToolResultStatus(call, result)
+          : message === activeBatch
+            ? "running"
+            : undefined
+        if (result && call.name === "execute") {
+          status = result.commandOutcome ?? commandDisplayStatus(result.content, result.is_error) ?? status
+          if (!status && result.is_error) status = "failed"
+          // Details read is_error separately. Change only this fresh association, never the message.
+          if (status === "failed" || status === "rejected" || status === "interrupted") {
+            result.is_error = true
+          }
+        }
         if (status) {
-          (states ??= new Map()).set(key, { id: call.id, status, updatedAt: message.created_at })
+          states ??= new Map()
+          states.set(key, { id: call.id, status, updatedAt: message.created_at })
         }
       })
     }
-    return states
-  }, [compact, isRunning, isTailWindow, layoutMessages, toolResults, visibleMessageLayout.lastVisibleMessageIndex])
-  const [closedHistory, setClosedHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
-  const closedHistoryKeys = closedHistory?.scope === scope ? closedHistory.keys : undefined
+    return { toolResults: results, displayStates: states }
+  }, [resultSource, layoutMessages, compact, activeBatch])
+  const liveStates = useMemo(
+    () =>
+      isRunning && isTailWindow
+        ? agentToolStates(layoutMessages, liveBatch, toolResults, workerTurn)
+        : undefined,
+    [isRunning, isTailWindow, layoutMessages, liveBatch, toolResults, workerTurn]
+  )
+  const toolStates = useMemo(() => {
+    if (!liveStates || !displayStates) return liveStates ?? displayStates
+    return new Map([...displayStates, ...liveStates])
+  }, [displayStates, liveStates])
+  // Compact groups consume their own states. Leave ungrouped compact tools on the live path.
+  const toolCallStates = compact ? liveStates : toolStates
+  const [openHistory, setOpenHistory] = useState<{ scope: string; keys: ReadonlySet<string> }>()
+  const openHistoryKeys = openHistory?.scope === scope ? openHistory.keys : undefined
+  const keepLastTurnOpen = isTailWindow ? !isCompleted : nextMessageRole !== "user"
+  // A schema-bound workflow agent ends on the accepted submission, without a text reply.
+  let finalSubmissionKey: string | undefined
+  let submissionText: string | undefined
+  if (compact && isCompleted && isTailWindow && !isRunning) {
+    const last = layoutMessages[visibleMessageLayout.lastVisibleMessageIndex]
+    const calls = last?.tool_calls
+    const call = calls?.at(-1)
+    // Earlier sibling tools are work. Multiple submissions in one batch are ambiguous.
+    if (call?.name === "structured_output" && calls && calls.findIndex(c => c.name === call.name) === calls.length - 1) {
+      const key = getWorkerToolUiKey(last.id, call.id, calls.length - 1)
+      const result = toolResults.get(key)
+      if (result && !getCompactToolResultStatus(call, result)) {
+        finalSubmissionKey = key
+        // Only a JSON-encoded string result confirms a scalar wrapper. {value: "..."} can itself be the requested object.
+        if (resultIsString) {
+          const values = Object.values(call.args ?? {})
+          if (values.length === 1 && typeof values[0] === "string") submissionText = values[0]
+        }
+      }
+    }
+  }
   const projectTools = useMemo(
     () => compact ? createCompactToolProjector() : undefined,
     [compact, scope]
@@ -85,15 +171,17 @@ export function useAgentStreamPresentation({
     workspacePath,
     structureVersion: 0,
     isLoading: isRunning && isTailWindow,
-    agentStream: { closedHistoryKeys }
-  }), [closedHistoryKeys, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
+    openHistoryKeys,
+    finalSubmissionKey,
+    keepLastTurnOpen
+  }), [openHistoryKeys, finalSubmissionKey, keepLastTurnOpen, threadId, isRunning, isTailWindow, layoutMessages, projectTools, visibleIndexes, workspacePath])
   const compactBubbles = useMemo(() => {
     if (!compactProjection) return undefined
     const toggleHistory = (key: string): void => {
-      const keys = new Set(closedHistoryKeys)
+      const keys = new Set(openHistoryKeys)
       if (keys.has(key)) keys.delete(key)
       else keys.add(key)
-      setClosedHistory({ scope, keys })
+      setOpenHistory({ scope, keys })
     }
     const renderGroup = (group: CompactGroup) => (
       <Suspense key={JSON.stringify([scope, group.key])} fallback={null}>
@@ -101,7 +189,7 @@ export function useAgentStreamPresentation({
           group={group}
           messages={layoutMessages}
           threadId={threadId}
-          toolStates={compactToolStates}
+          toolStates={toolStates}
           toolResults={toolResults}
           onOpenAgentFile={openAgentFile}
           transcriptFilePreview={transcriptFilePreview}
@@ -136,6 +224,7 @@ export function useAgentStreamPresentation({
       })
       const { history } = layout
       bubbles.set(index, {
+        submissionText: index === visibleMessageLayout.lastVisibleMessageIndex ? submissionText : undefined,
         finalBody: layout.finalBody,
         hideBody: !layout.showBody,
         hideReasoning: layout.hideReasoning,
@@ -159,7 +248,7 @@ export function useAgentStreamPresentation({
       })
     }
     return bubbles
-  }, [closedHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, compactToolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults])
+  }, [openHistoryKeys, durationMs, useRecordedDuration, isTailWindow, nextMessageRole, compactProjection, toolStates, threadId, scope, layoutMessages, openAgentFile, transcriptFilePreview, toolResults, submissionText, visibleMessageLayout.lastVisibleMessageIndex])
 
-  return { compactProjection, compactBubbles, toolResults, visibleMessageLayout, visibleIndexes }
+  return { compactProjection, compactBubbles, toolCallStates, toolResults, visibleMessageLayout, visibleIndexes }
 }

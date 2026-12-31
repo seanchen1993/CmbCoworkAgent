@@ -8,6 +8,9 @@ declare global {
   interface Window {
     overlayFixture: {
       detachCalls: number
+      events: string[]
+      confirm: (id: string) => void
+      closeBrowser: () => void
       rightModules: string[]
       setProps: (patch: {
         renderedMainView?: string
@@ -40,8 +43,9 @@ async function main(): Promise<void> {
 import { useState } from "react"
 import { createRoot } from "react-dom/client"
 import { ResourcePanelOverlay } from "./src/renderer/src/components/panels/ResourcePanelOverlay"
+import { closeResourcePanelOverlay, openResourcePanelOverlay } from "./src/renderer/src/lib/resource-panel-overlay-events"
+import { clearBrowserPageConfirmation, setBrowserPageConfirmation } from "./src/renderer/src/lib/browser-page-confirmation"
 import { GitChangeNotice } from "./src/renderer/src/components/git/GitChangeNotice"
-import { openResourcePanelOverlay } from "./src/renderer/src/lib/resource-panel-overlay-events"
 import { emitOpenResourcePreview } from "./src/renderer/src/lib/resource-preview-events"
 import { useAppStore } from "@/lib/store"
 
@@ -61,6 +65,7 @@ window.api = {
     },
     detach: async () => {
       window.overlayFixture.detachCalls += 1
+      window.overlayFixture.events.push("detach")
     },
     setBounds: async () => {},
     disposeAllForRendererUnload: () => {}
@@ -69,6 +74,16 @@ window.api = {
 
 window.overlayFixture = {
   detachCalls: 0,
+  events: [],
+  confirm: (id) => setBrowserPageConfirmation({
+    id, phase: "capturing", message: "抓取中", onConfirm: () => {}, onEditUrl: () => {},
+    onCancel: ({ closeDrawer = true } = {}) => {
+      window.overlayFixture.events.push("cancel:" + id)
+      clearBrowserPageConfirmation(id)
+      if (closeDrawer) closeResourcePanelOverlay("browser")
+    }
+  }),
+  closeBrowser: () => closeResourcePanelOverlay("browser"),
   rightModules: [],
   setProps: () => {},
   openOverlay: (mode, options) => openResourcePanelOverlay(mode, options),
@@ -258,6 +273,7 @@ export const useAppStore = create(() => ({
       previewFile: ""
     })
 
+    await page.evaluate(() => window.overlayFixture.confirm("user"))
     await browserDialog.getByRole("button", { name: "关闭面板" }).click()
     await browserDialog.waitFor({ state: "detached" })
     assert.equal(await page.evaluate(() => window.overlayFixture.detachCalls), 1)
@@ -268,9 +284,14 @@ export const useAppStore = create(() => ({
       })
     )
     await browserDialog.waitFor()
-    await page.evaluate(() => window.overlayFixture.requestPanelClose())
+    await page.evaluate(() => {
+      window.overlayFixture.confirm("native")
+      window.overlayFixture.requestPanelClose()
+    })
     await browserDialog.waitFor({ state: "detached" })
     assert.equal(await page.evaluate(() => window.overlayFixture.detachCalls), 2)
+    assert.deepEqual(await page.evaluate(() => window.overlayFixture.events),
+      ["cancel:user", "detach", "cancel:native", "detach"])
 
     // 2. Thread view with auxiliary btw pane: parent vs side ownership & browser request gating
     await page.evaluate(() => {
@@ -348,6 +369,20 @@ export const useAppStore = create(() => ({
       { detachCalls: 3, rightModules: ["browser"] }
     )
 
+    await page.evaluate(() => window.overlayFixture.setProps({ renderedMainView: "design" }))
+    for (const exit of ["programmatic", "replacement"]) {
+      await page.evaluate(() => window.overlayFixture.openOverlay("browser"))
+      await browserDialog.waitFor()
+      await page.evaluate((kind) => {
+        window.overlayFixture.confirm(kind)
+        if (kind === "programmatic") window.overlayFixture.closeBrowser()
+        else window.overlayFixture.openOverlay("preview")
+      }, exit)
+      await browserDialog.waitFor({ state: "detached" })
+      assert.deepEqual(await page.evaluate(() => window.overlayFixture.events.slice(-2)),
+        [`cancel:${exit}`, "detach"])
+    }
+    await page.evaluate(() => window.overlayFixture.setProps({ renderedMainView: "thread" }))
     // A collapsed main panel opens the same file in the mode's own layout.
     const drawerPanel = previewDialog.locator("[data-overlay-drawer-panel]")
     await page.evaluate(() => {

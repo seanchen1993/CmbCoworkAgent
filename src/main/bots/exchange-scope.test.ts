@@ -102,3 +102,56 @@ it("retains audience isolation across history pages and refreshes", () => {
   expect(f.store.exchange(f.a.id, older.items[0].taskId, undefined, undefined, one[0].route.id).message).toBe("one CONTENT")
   expect(() => f.store.exchangeHistory(f.a.id, one.at(-1)!.child.id, undefined, two.child.id, undefined, one[0].route.id)).toThrow("当前会话")
 })
+
+it("keeps project handoffs, replies, cursors and archived history apart for the same Bot pair", () => {
+  const f = fixture()
+  const main = (id: string) => {
+    f.store.setProjectConfig(id, f.a.id)
+    return f.store.ensureProjectMainThread(id, () => {}).mainThreadId!
+  }
+  const a = main("alpha"), b = main("beta")
+  const dispatch = (thread: string, message: string) => {
+    const parent = f.store.enqueue({ botId: f.a.id, requestId: message, message }, { kind: "user" }, undefined, thread)
+    f.store.transition(parent.id, "running")
+    const peer = f.store.delegate(parent.id, f.b.id, message, message)
+    f.store.settle(parent.id, "completed", null, "")
+    f.finish(peer.id)
+    f.store.flushReplies()
+    const reply = f.store.recentTasks().find(task => task.requestId === "reply-" + peer.id)!
+    expect(reply.threadId).toBe(thread)
+    f.finish(reply.id)
+    return peer.id
+  }
+  const own = f.privateDispatch()
+  f.finish(own.id)
+  f.store.flushReplies()
+  f.finish(f.store.recentTasks().find(task => task.requestId === "reply-" + own.id)!.id)
+  const first = dispatch(a, "first")
+  const other = dispatch(b, "other")
+  const last = Array.from({ length: 30 }, (_, i) => dispatch(a, "more-" + i)).at(-1)!
+  const history = (thread: string, id: string, before?: string) =>
+    f.store.exchangeHistory(f.a.id, id, undefined, before, undefined, undefined, thread)
+  const check = () => {
+    const latest = history(a, last)
+    expect(latest.items).toHaveLength(30)
+    expect(history(a, last, latest.before).items.map(item => item.taskId)).toEqual([first])
+    expect(history(b, other).items.map(item => item.taskId)).toEqual([other])
+    expect(f.store.exchangeHistory(f.a.id, own.id).items.map(item => item.taskId)).toEqual([own.id])
+    expect(() => f.store.exchange(f.a.id, first)).toThrow("当前会话")
+    expect(() => history(a, other)).toThrow("当前会话")
+    expect(() => history(a, last, other)).toThrow("当前会话")
+    expect(() => history(b, own.id)).toThrow("当前会话")
+    expect(() => f.store.exchange(f.a.id, first, "group", undefined, undefined, a)).toThrow("范围冲突")
+  }
+  // Simulate pre-upgrade dispatches. The original sender turn can later be pruned.
+  f.native.prepare("UPDATE bot_tasks SET origin_json=json_remove(origin_json,'$.returnProjectThreadId') WHERE id=?").run(first)
+  check()
+  f.tail()
+  f.age()
+  while (f.store.pruneTaskHistory()) { /* archive all expired records */ }
+  expect(f.native.prepare("SELECT id FROM bot_exchange_archive WHERE id=?").get(first)).toBeDefined()
+  f.reopen()
+  check()
+  f.store.setProjectConfig("alpha", null)
+  expect(() => history(a, first)).toThrow("归属")
+})

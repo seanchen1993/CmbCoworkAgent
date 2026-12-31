@@ -687,7 +687,9 @@ async function main(): Promise<void> {
     assert.equal(await dateInput.inputValue(), "2026-09-01")
     pass("dashboard preserves its date controls and in-progress filter input")
 
-    await page.getByRole("tab", { name: "项目模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+
+    await page.getByRole("option", { name: "项目模式", exact: true }).click()
     await page.getByText("暂无项目", { exact: true }).waitFor()
     assert.equal(await page.locator("#harness-sidebar-portal").count(), 1)
     await page
@@ -710,7 +712,8 @@ async function main(): Promise<void> {
     )
     await page.getByText("暂无项目", { exact: true }).waitFor()
     pass("project mode exposes settings button, single portal host, and focus restoration after settings")
-    await page.getByRole("tab", { name: "对话模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await page.getByRole("option", { name: "对话模式", exact: true }).click()
 
     const currentThread = page.locator("[data-chat-thread-id]")
     const previousThread = await currentThread.count()

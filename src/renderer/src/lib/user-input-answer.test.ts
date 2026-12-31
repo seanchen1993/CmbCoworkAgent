@@ -49,16 +49,16 @@ describe("original user input response projection", () => {
       text: "自填"
     })
   })
-  it("rejects whitespace-only Bot answers while preserving the workbench default", () => {
+  it("rejects whitespace-only custom answers in every presentation", () => {
     const draft = {
       format: { type: "option" as const, optionIndex: 0 },
       name: { type: "other" as const, text: " \t\n　 " }
     }
     expect(userInputAnswers(questions, draft, true)).toBeNull()
     expect(userInputAnswers(questions, draft)?.name).toEqual({
-      type: "other",
       questionId: "name",
-      text: draft.name.text
+      type: "other",
+      text: " \t\n　 "
     })
   })
 

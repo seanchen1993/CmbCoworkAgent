@@ -42,6 +42,19 @@ describe("workspace thread selection", () => {
     expect(isRegularChatThread(null)).toBe(false)
     expect(findFirstChatThread([chat, older])).toBe(chat)
   })
+
+  it("does not select requirement conversations for the ordinary workbench", () => {
+    const requirement = thread("requirement", { requirementId: "req-1" })
+    const chat = thread("chat")
+    expect(isRegularChatThread(requirement)).toBe(false)
+    expect(findFirstChatThread([requirement, chat])).toBe(chat)
+    expect(findFirstChatThread([requirement])).toBeNull()
+    const provisional = thread("provisional", { productDraftInit: true, workspacePath: null })
+    expect(isRegularChatThread(provisional)).toBe(false)
+    expect(findFirstChatThread([provisional, requirement, chat])).toBe(chat)
+    expect(findFirstChatThread([provisional])).toBeNull()
+    expect(isRegularChatThread(thread("regular", { productDraftInit: false }))).toBe(true)
+  })
 })
 
 it("includes IM independent tasks, including legacy IM metadata, but not channel main threads or simulations", () => {

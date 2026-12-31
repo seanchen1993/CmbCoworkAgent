@@ -1,3 +1,8 @@
+import { openConversationMode } from "@/lib/conversation-mode-navigation"
+import {
+  DEFAULT_BOT_VIEW, botMainConversationSelection, boardWorkConversation, restoreBoardReturn, useBotViewStore, type HarnessBoardReturn
+} from "@/components/bots/view-store"
+import type { OpenWorkThread } from "@/components/task-board/board-actions"
 import { BtwPane, BTW_LAUNCHER_TAB } from "./components/panels/BtwPane"
 import { setFullSideView, useBtwChat, useDesktopBtwViewport } from "./lib/btw-chat"
 import { ProjectAgentWorkspaceHost } from "@/components/dashboard/ProjectAgentWorkspaceHost"
@@ -23,7 +28,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
-  PanelRightOpen
+  PanelRightOpen,
+  Search
 } from "lucide-react"
 import { ThreadSidebar } from "@/components/sidebar/ThreadSidebar"
 import { SettingsOverlay } from "@/components/customize/SettingsOverlay"
@@ -31,15 +37,19 @@ import { CmbDevClawLogo } from "@/components/branding/CmbDevClawLogo"
 import { TabbedPanel } from "@/components/tabs"
 import { RightPanel } from "@/components/panels/RightPanel"
 import { RightPanelModuleSelect } from "@/components/panels/RightPanelModuleSelect"
+import { invalidateOpenResourcePreviewIntent } from "@/lib/resource-preview-events"
 import { getWorkflowBrowserPanelFlex, useRightPanelLayout } from "@/components/panels/useRightPanelLayout"
 import { useRightPanelModule } from "@/components/panels/useRightPanelModule"
 import { useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { WorkerStreamPanel } from "@/components/chat/WorkerStreamPanel"
 import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { WorkflowAgentStreamPanel } from "@/components/chat/WorkflowAgentStreamPanel"
-import { ProductModeNavigation } from "@/components/requirement/ProductModeNavigation"
-import { useProductModeController } from "@/components/requirement/useProductModeController"
-const BotsWorkspace = lazy(() => import("@/components/bots/BotsWorkspace").then(m => ({ default: m.BotsWorkspace })))
+import { ProductModeView } from "@/components/requirement/ProductModeView"
+import { DesignModeEntryView } from "@/components/design/DesignModeEntryView"
+import { guardDesignNavigation, useDesignWorkspaceController, useDesignMarketIntent } from "@/components/design/use-design-workspace-controller"
+import { activateDesignMode, closeDraftResourcePanel } from "@/components/requirement/useProductModeController"
+import { hasOpenModalDialog } from "@/lib/modal-dialog"
+const BotsHubView = lazy(() => import("@/components/task-board/BotsHubView").then(m => ({ default: m.BotsHubView })))
 const KanbanView = lazy(() =>
   import("@/components/kanban").then((m) => ({ default: m.KanbanView }))
 )
@@ -60,37 +70,26 @@ const ScheduledPanel = lazy(() =>
 const MarketPanel = lazy(() =>
   import("@/components/customize/MarketPanel").then((m) => ({ default: m.MarketPanel }))
 )
-const DesignMarketPanel = lazy(() =>
-  import("@/components/design/market/DesignMarketPanel").then((m) => ({
-    default: m.DesignMarketPanel
-  }))
-)
 const DashboardView = lazy(() =>
   import("@/components/dashboard/DashboardView").then((m) => ({ default: m.DashboardView }))
 )
-const DesignModeEntryView = lazy(() =>
-  import("@/components/design/DesignModeEntryView").then((m) => ({
-    default: m.DesignModeEntryView
-  }))
-)
-const RequirementEntryView = lazy(() =>
-  import("@/components/requirement/RequirementEntryView").then((m) => ({
-    default: m.RequirementEntryView
-  }))
-)
 import { ResizeHandle } from "@/components/ui/resizable"
+import { DocumentPreviewSlot } from "@/components/panels/DocumentPreviewSlot"
+import { closeDocumentPanel, useDocumentPanel } from "@/lib/document-preview-panel"
+import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
 import { ResourcePanelOverlay } from "@/components/panels/ResourcePanelOverlay"
 import { closeResourcePanelOverlay, openResourcePanelOverlay } from "@/lib/resource-panel-overlay-events"
 import { PetStateBridge } from "@/components/pet/PetStateBridge"
-import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, useAppStore } from "@/lib/store"
+import { DEFAULT_BROWSER_CDP_CONFIG, initializeStartupWorkspace, observeLastChat, useAppStore } from "@/lib/store"
 import { useGitChangeNoticeListener } from "@/components/git/GitChangeNotice"
 import { ThreadProvider } from "@/lib/thread-context"
-import { openConversationMode } from "@/lib/conversation-mode-navigation"
 import { BotConversationTransitions } from "@/components/bots/BotConversationTransitions"
 import { ElectronIPCTransport } from "@/lib/electron-transport"
 import { getThemeDefinition } from "@/lib/theme-registry"
 import { getThemePreference, subscribeThemePreference } from "@/lib/theme-preference"
 import { initMMJ, updateMMJUserInfo } from "../js/mmjUtils"
+import { useZhaohuGroupRequest } from "@/lib/create-zhaohu-group"
+import { AttachmentConfirmationDialog } from "@/components/chat/AttachmentConfirmationDialog"
 import { toast, Toaster } from "sonner"
 import { useShallow } from "zustand/react/shallow"
 import { evolutionApi } from "@/api/evolution"
@@ -111,6 +110,7 @@ import {
   configureAppCatalogLoaders,
   ensureDisabledSkillsChangedInvalidationSource,
   ensureSkillsChangedInvalidationSource,
+  invalidateMarketSkillCatalog,
   revalidateSkillCatalog
 } from "@/lib/app-catalog-cache"
 import { loadPluginCatalogPages, loadSkillCatalogPages } from "@/lib/skill-plugin-catalog"
@@ -223,15 +223,13 @@ function AnimatedThreadSidebar({
   activeChatSidebar = false,
   sidebarMode,
   width,
-  onResize,
-  onSelectProductMode
+  onResize
 }: {
   hidden: boolean
   activeChatSidebar?: boolean
   sidebarMode?: "chat" | "project"
   width: number
   onResize: (totalDelta: number) => void
-  onSelectProductMode: () => void
 }): React.JSX.Element {
   return (
     <div
@@ -244,10 +242,27 @@ function AnimatedThreadSidebar({
       style={{ width: hidden ? 0 : width + LEFT_RESIZE_HANDLE_WIDTH }}
     >
       <div style={{ width }} className="shrink-0">
-        <ThreadSidebar activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} onSelectProductMode={onSelectProductMode} />
+        <ThreadSidebar hidden={hidden} activeChatSidebar={activeChatSidebar && !hidden} sidebarMode={sidebarMode} />
       </div>
       <ResizeHandle onDrag={onResize} />
     </div>
+  )
+}
+
+const ZhaohuGroupDialog = lazy(() => import("@/components/bots/ZhaohuGroupDialog"))
+
+function ZhaohuGroupDialogHost() {
+  const request = useZhaohuGroupRequest(state => state.pending)
+  if (!request) return null
+  return (
+    <Suspense fallback={null}>
+      <ZhaohuGroupDialog key={request.id} client={window.api.bots} request={request} onOpen={(botId, conversationId) => {
+        const hostId = window.api.bots.hostId
+        const views = useBotViewStore.getState()
+        views.update(hostId, { ...botMainConversationSelection(views.hosts[hostId], botId, conversationId), showArchived: false })
+        useAppStore.getState().setMainView("bots")
+      }} />
+    </Suspense>
   )
 }
 
@@ -313,10 +328,15 @@ function App(): React.JSX.Element {
   )
   const { ownedSkillKeys } = useMyUploadedSkills()
 
+  useEffect(() => {
+    if (mainView === "design-market") useAppStore.getState().setMainView("design-market")
+  }, [mainView])
+
   useEffect(
     () =>
       window.api.models.onUserInfoChanged(() => {
         // Discard only account-owned pages/requests; workspace and drafts stay intact.
+        invalidateMarketSkillCatalog()
         useAppStore.setState((state) => ({
           accountRevision: state.accountRevision + 1,
           dashboardAllowed: null
@@ -344,12 +364,33 @@ function App(): React.JSX.Element {
   const [isLoading, setIsLoading] = useState(true)
   const [leftWidth, setLeftWidth] = useState(LEFT_DEFAULT)
   const [workerSplitLeftPercent, setWorkerSplitLeftPercent] = useState(50)
+  const [harnessBoardEntry, setHarnessBoardEntry] = useState<HarnessBoardReturn>()
+  const clearHarnessBoardEntry = useCallback(() => setHarnessBoardEntry(undefined), [])
+  const openHarnessBoardEntry = useCallback((entry: HarnessBoardReturn) => {
+    setHarnessBoardEntry(entry)
+    useAppStore.getState().setMainView("harness")
+  }, [])
+  const openHarnessBoardWork = useCallback((work: Parameters<OpenWorkThread>[0], target: HarnessBoardReturn,
+    destination: Parameters<OpenWorkThread>[1]) => {
+    const hostId = window.api.bots.hostId
+    const store = useBotViewStore.getState()
+    store.update(hostId, boardWorkConversation(work, destination, store.hosts[hostId] ?? DEFAULT_BOT_VIEW, target))
+    useAppStore.getState().setMainView("bots")
+  }, [])
   const [harnessSessionThreadId, setHarnessSessionThreadId] = useState<string | null>(null)
   // Version and local-IP metadata belong to the application lifetime, not to a
   // ChatContainer. Keeping these listeners here avoids repeating IPC requests
   // and user-info refreshes every time a thread surface remounts.
   useEffect(() => {
     const { ipcRenderer } = window.electron
+    const removeBoardListener = ipcRenderer.on("bots:board:open", (hostId, workId) => {
+      if (hostId !== window.api.bots.hostId || typeof workId !== "string" || !workId) return
+      useBotViewStore.getState().update(window.api.bots.hostId, {
+        ...restoreBoardReturn(null), boardScope: "all", boardProjectId: null,
+        boardProjectTab: "tasks", selectedBoardWorkId: workId
+      })
+      useAppStore.getState().setMainView("bots")
+    })
     const removeVersionListener = ipcRenderer.on("version", (version: unknown) => {
       if (typeof version !== "string" || !version) return
       localStorage.setItem("version", version)
@@ -374,6 +415,7 @@ function App(): React.JSX.Element {
     ])
 
     return () => {
+      if (typeof removeBoardListener === "function") removeBoardListener()
       if (typeof removeVersionListener === "function") removeVersionListener()
       if (typeof removeIpListener === "function") removeIpListener()
     }
@@ -389,15 +431,6 @@ function App(): React.JSX.Element {
     "group inline-flex h-7 items-center justify-center gap-1.5 rounded-md border border-transparent px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 outline-none focus-visible:ring-1 focus-visible:ring-border focus-visible:ring-offset-0 active:scale-95"
   const sidebarToggleText = sidebarCollapsed ? "显示侧边栏" : "隐藏侧边栏"
   const rightPanelToggleText = rightPanelCollapsed ? "显示右侧面板" : "隐藏右侧面板"
-  const {
-    activeModeTab,
-    productEntryKey,
-    openDesignGallery,
-    productNavigationVisible,
-    setProductNavigationVisible,
-    selectRequirementHistory,
-    selectProductModeTab
-  } = useProductModeController()
   // Keep the route consumed by the expensive center/right surfaces atomic. A
   // task click updates the lightweight sidebar immediately, while React may
   // finish the old surface and yield before committing the new task/mode as a
@@ -425,12 +458,35 @@ function App(): React.JSX.Element {
   const renderedRoute = useDeferredValue(selectedRenderRoute)
   const renderRoutePending = renderedRoute !== selectedRenderRoute
   const renderedMainView = renderedRoute.mainView
+  useDesignMarketIntent(activateDesignMode)
+  const designActive = renderedMainView === "design"
+  const [productDraftThreadId, setProductDraftThreadId] = useState<string | null>(null)
+  const focusDesignSearch = useDesignWorkspaceController(state => state.focusDesignSearch)
+  useEffect(() => {
+    if (!designActive) return
+    const handleShortcut = (event: KeyboardEvent): void => {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.key.toLowerCase() !== "k" ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        hasOpenModalDialog()
+      ) return
+      event.preventDefault()
+      focusDesignSearch()
+    }
+    window.addEventListener("keydown", handleShortcut)
+    return () => window.removeEventListener("keydown", handleShortcut)
+  }, [designActive, focusDesignSearch])
   const renderedThreadId = renderedRoute.threadId
   const renderedHarnessSessionThreadId = renderedRoute.harnessSessionThreadId
   const listenForRenderedThreadPreview = mainView === "thread" && currentThreadId === renderedThreadId
   const activeRightPanelThreadId = mainView === "harness" ? harnessSessionThreadId : currentThreadId
   const renderedRightPanelThreadId =
     renderedMainView === "harness" ? renderedHarnessSessionThreadId : renderedThreadId
+  const draftPanelThreadId = renderedMainView === "product" && productDraftThreadId === renderedRightPanelThreadId
+    ? productDraftThreadId : null
   const restoreThreadPreview = useCompactToolDisplay()
   useEffect(() => {
     void window.api.turnFiles?.setCompactEditCapture?.(restoreThreadPreview).catch(error => {
@@ -476,9 +532,17 @@ function App(): React.JSX.Element {
     threadPreviewSidebarWidth: restoreThreadPreview && renderedMainView === "thread"
       ? threadSidebarWidth + LEFT_RESIZE_HANDLE_WIDTH : undefined,
     // A docked preview uses the same fullscreen layout in both tool displays.
-    previewFullscreenScope: restoreThreadPreview || !rightPanelCollapsed
+    previewFullscreenScope: draftPanelThreadId ? JSON.stringify([draftPanelThreadId, panelModule]) : restoreThreadPreview || !rightPanelCollapsed
       ? JSON.stringify([renderedMainView, renderedRightPanelThreadId, rightPanelCollapsed]) : undefined
   })
+
+  const draftPanelVisible = Boolean(draftPanelThreadId && (panelModule === "browser" || panelModule === "preview"))
+  const listenForDraftPreview = mainView === "product" && currentThreadId === draftPanelThreadId
+  const closeDraftPanel = useCallback(() => {
+    if (draftPanelThreadId) closeDraftResourcePanel(draftPanelThreadId)
+    setPreviewFullscreen(false)
+    setBrowserFullscreen(false)
+  }, [draftPanelThreadId, setPreviewFullscreen, setBrowserFullscreen])
 
   const isThreadWorkerFocusActive =
     renderedMainView === "thread" &&
@@ -530,11 +594,32 @@ function App(): React.JSX.Element {
         ? crypto.randomUUID()
         : `${Date.now()}-${Math.random().toString(36).slice(2)}`
     let cancelled = false
-    const transport = new ElectronIPCTransport()
+    let transport = new ElectronIPCTransport()
     workerFocusTransportRef.current = transport
 
     const unsubscribe = window.api.agent.onCoordinatorWorkerStream(threadId, (event) => {
       if (workerFocusTransportRef.current !== transport) return
+      if (event.type === "worker_tool_phases") {
+        const state = useAppStore.getState()
+        if (event.focusToken !== focusToken || event.workerThreadId !== workerThreadId ||
+            state.workerFocusView?.threadId !== threadId ||
+            state.workerFocusView.workerThreadId !== workerThreadId ||
+            (state.workerToolPhases?.workerTurn ?? 0) > event.workerTurn) return
+        useAppStore.setState({ workerToolPhases: event.phases ? event : undefined })
+        return
+      }
+      if (event.resetWorkerDraft) {
+        const state = useAppStore.getState()
+        if (event.resetWorkerDraft.workerThreadId !== workerThreadId || state.workerFocusView?.workerThreadId !== workerThreadId) return
+        const prefix = transport.workerPrefixForReset(event, state.workerFocusMessages)
+        transport = new ElectronIPCTransport()
+        workerFocusTransportRef.current = transport
+        useAppStore.setState({
+          workerToolPhases: undefined,
+          workerFocusMessages: prefix,
+          workerFocusMessagesContentVersion: state.workerFocusMessagesContentVersion + 1
+        })
+      }
       const messages = transport.convertFocusedCoordinatorWorkerIPCEvent(event, threadId)
       if (messages.length > 0) {
         useAppStore.getState().appendWorkerFocusMessages(workerThreadId, messages, {
@@ -664,8 +749,12 @@ function App(): React.JSX.Element {
   // Set platform-specific titlebar insets and track zoom
   useLayoutEffect(() => {
     const platform = window.electron?.process?.platform
+    const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
 
     const updateInsets = (zoom: number): void => {
+      // Only the macOS window controls overlap the top of the web content.
+      const topInset = platform === "darwin" ? Math.ceil(TRAFFIC_LIGHT_BOTTOM_SCREEN / zoom) : 0
+      document.documentElement.style.setProperty("--titlebar-inset-top", `${topInset}px`)
       if (platform === "darwin") {
         const TRAFFIC_LIGHT_X = 16
         const TRAFFIC_LIGHT_WIDTH = 70
@@ -688,7 +777,6 @@ function App(): React.JSX.Element {
       if (detectedZoom > 0.5 && detectedZoom < 3) {
         setZoomLevel(detectedZoom)
 
-        const TRAFFIC_LIGHT_BOTTOM_SCREEN = 40
         const TITLEBAR_HEIGHT_CSS = 36
         const titlebarScreenHeight = TITLEBAR_HEIGHT_CSS * detectedZoom
         const extraPaddingScreen = Math.max(0, TRAFFIC_LIGHT_BOTTOM_SCREEN - titlebarScreenHeight)
@@ -717,6 +805,11 @@ function App(): React.JSX.Element {
     [leftWidth, leftMinWidth]
   )
 
+  const handleLeftWidthChange = useCallback((width: number) => {
+    dragStartWidths.current = null
+    setLeftWidth(Math.min(LEFT_MAX, Math.max(LEFT_MIN, width)))
+  }, [])
+
   const handleWorkerSplitResize = useCallback(
     (totalDelta: number) => {
       if (!workerSplitStartRef.current) {
@@ -739,7 +832,10 @@ function App(): React.JSX.Element {
   )
 
   const selectPreviewModule = useCallback(() => openResourcePanelOverlay("preview"), [])
-  const selectWorkModule = useCallback(() => setRightModule("work"), [setRightModule])
+  const selectWorkModule = useCallback(() => {
+    if (activeRightPanelThreadId) invalidateOpenResourcePreviewIntent(activeRightPanelThreadId)
+    setRightModule("work")
+  }, [activeRightPanelThreadId, setRightModule])
 
   const requestThreadPreviewModule = useCallback(() => {
     const route = useAppStore.getState()
@@ -768,12 +864,24 @@ function App(): React.JSX.Element {
       ? { fullSideView: null }
       : s)
   }, [fullSideView, fullSideHasTab])
+  const documentInPanel = !rightPanelCollapsed && !showBtwTabs &&
+    ((renderedMainView === "thread" && !isAgentFocusActive) ||
+      (renderedMainView === "harness" && !!renderedHarnessSessionThreadId && !isHarnessAgentFocusActive))
+  const showDocument = useCallback(() => {
+    closeResourcePanelOverlay()
+    if (documentInPanel) setRightModule("preview")
+  }, [documentInPanel, setRightModule])
+  const documentOpen = useDocumentPanel(
+    JSON.stringify([mainView, activeRightPanelThreadId, showCustomizeView]),
+    documentInPanel, panelModule, showDocument
+  )
   const sideFull = showBtwTabs && fullSideView?.parentId === renderedThreadId
   const mainTabVisible = sideFull && fullSideView.showMain
   const sideChatSplit = showBtwTabs && !sideFull
   const sidePanelStyle = sideFull ? undefined : fullscreenRightPanelStyle
   const closeStandardBrowser = useCallback(() => {
     if (useAppStore.getState().rightModule !== "browser") return
+    if (activeRightPanelThreadId) invalidateOpenResourcePreviewIntent(activeRightPanelThreadId)
     const side = useBtwChat.getState()
     const selectedSideTab = activeRightPanelThreadId ? side.selected[activeRightPanelThreadId] : undefined
     setRightModule(mainView === "thread" && selectedSideTab ? "btw" : "work")
@@ -834,6 +942,8 @@ function App(): React.JSX.Element {
     return () => document.removeEventListener("mouseup", handleMouseUp)
   }, [])
 
+  useEffect(observeLastChat, [])
+
   useEffect(() => {
     let disposed = false
     async function init(): Promise<void> {
@@ -865,8 +975,9 @@ function App(): React.JSX.Element {
 
     const checkOptimizedSkillUpdates = async (): Promise<void> => {
       try {
-        const installedSkills = (await revalidateSkillCatalog(pluginVersion)).localSkills
-        const updates = await evolutionApi.listAvailableUpdates(installedSkills)
+        const updates = await evolutionApi.listAvailableUpdates(async () =>
+          cancelled ? [] : (await revalidateSkillCatalog(pluginVersion)).localSkills
+        )
         if (cancelled) return
 
         setCloudEvolutionUpdates(updates)
@@ -1049,7 +1160,7 @@ function App(): React.JSX.Element {
   return (
     <ThreadProvider>
       <BotConversationTransitions />
-      <ThreadSearchDialog activateChat={() => {
+      <ThreadSearchDialog focusDesignSearch={designActive ? focusDesignSearch : undefined} activateChat={() => {
         if (restoreThreadPreview && previewFullscreen && rightPanelCollapsed) {
           closeResourcePanelOverlay("preview")
           setPreviewFullscreen(false)
@@ -1076,7 +1187,7 @@ function App(): React.JSX.Element {
         <div
           className={`${renderedMainView === "bots" && !showCustomizeView ? "hidden" : "flex"} h-9 w-full shrink-0 app-drag-region items-center border-b border-border`}
         >
-          {/* Left: sidebar toggle, conversation search, and mode navigation */}
+          {/* Left: sidebar toggle and conversation search */}
           <div
             className="flex flex-1 h-9 min-w-0 items-center"
             style={{ marginLeft: "var(--titlebar-inset-left, 0px)" }}
@@ -1109,15 +1220,23 @@ function App(): React.JSX.Element {
                     />
                   )}
                 </button>
-                <ThreadSearchButton
-                  className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
-                />
-                {renderedMainView === "design" && (
+                {designActive ? (
                   <button
                     type="button"
-                    onClick={openConversationMode}
-                    className={`${panelToggleBaseClass} text-muted-foreground hover:bg-muted/45 hover:text-foreground`}
+                    className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
+                    onClick={focusDesignSearch}
+                    title="搜索设计"
+                    aria-label="搜索设计"
                   >
+                    <Search size={16} strokeWidth={1.8} />
+                  </button>
+                ) : (
+                  <ThreadSearchButton
+                    className={`${panelToggleBaseClass} text-muted-foreground/75 hover:bg-muted/45 hover:text-foreground`}
+                  />
+                )}
+                {designActive && (
+                  <button type="button" onClick={() => void guardDesignNavigation(openConversationMode)} className={`${panelToggleBaseClass} text-muted-foreground hover:bg-muted/45 hover:text-foreground`}>
                     <MoveLeft size={16} strokeWidth={1.8} aria-hidden="true" />
                     <span>返回对话模式</span>
                   </button>
@@ -1191,6 +1310,7 @@ function App(): React.JSX.Element {
         */}
         <div className="relative flex min-h-0 flex-1 overflow-hidden">
           <div
+            ref={draftPanelThreadId ? rightPanelSplitRef : undefined}
             className={`relative flex min-h-0 flex-1 overflow-hidden${showCustomizeView ? " opacity-0 pointer-events-none" : ""}`}
             inert={showCustomizeView ? true : undefined}
             aria-hidden={showCustomizeView || undefined}
@@ -1207,7 +1327,8 @@ function App(): React.JSX.Element {
             {renderedMainView !== "claudecode" &&
             renderedMainView !== "dashboard" &&
             renderedMainView !== "harness" &&
-            renderedMainView !== "design" ? (
+            renderedMainView !== "design" &&
+            renderedMainView !== "product" ? (
               <div
                 ref={rightPanelSplitRef}
                 className="relative flex flex-1 overflow-hidden bg-grid-subtle"
@@ -1220,12 +1341,12 @@ function App(): React.JSX.Element {
                     activeChatSidebar={renderedMainView === "thread" && !showCustomizeView}
                     width={leftWidth}
                     onResize={handleLeftResize}
-                    onSelectProductMode={selectRequirementHistory}
                   />
                 )}
 
                 {renderedMainView === "bots" ? (
-                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsWorkspace /></Suspense>
+                  <Suspense fallback={<div className="flex flex-1 items-center justify-center"><Loader2 className="size-5 animate-spin" /></div>}><BotsHubView onReturnToHarness={openHarnessBoardEntry}
+                    onOpenWorkbench={() => useAppStore.getState().setMainView("thread")} /></Suspense>
                 ) : renderedMainView === "kanban" ? (
                   <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
                     <Suspense
@@ -1239,8 +1360,7 @@ function App(): React.JSX.Element {
                     </Suspense>
                   </main>
                 ) : renderedMainView === "scheduled" ||
-                  renderedMainView === "market" ||
-                  renderedMainView === "design-market" ? (
+                  renderedMainView === "market" ? (
                   <main className="relative flex flex-1 min-w-0 overflow-hidden bg-background">
                     <Suspense
                       fallback={
@@ -1251,14 +1371,6 @@ function App(): React.JSX.Element {
                     >
                       {renderedMainView === "scheduled" ? (
                         <ScheduledPanel />
-                      ) : renderedMainView === "design-market" ? (
-                        <DesignMarketPanel
-                          key={accountRevision}
-                          mode="standalone"
-                          onOpenNewDesign={(systemLocalId) =>
-                            useAppStore.getState().openNewDesignFromMarket(systemLocalId)
-                          }
-                        />
                       ) : (
                         <MarketPanel key={accountRevision} />
                       )}
@@ -1328,6 +1440,7 @@ function App(): React.JSX.Element {
                           <RightPanel
                             threadId={renderedThreadId}
                             moduleMode={panelModule}
+                            showDocument={documentOpen && documentInPanel}
                             restoreThreadPreview={restoreThreadPreview}
                             listenForResourcePreview={listenForRenderedThreadPreview}
                             onRequestPreviewMode={requestThreadPreviewModule}
@@ -1354,37 +1467,29 @@ function App(): React.JSX.Element {
               </div>
             ) : null}
 
-            {renderedMainView === "design" && (
-              <div className="relative flex flex-1 overflow-hidden bg-grid-subtle">
-                <main className="relative flex flex-1 flex-col min-w-0 overflow-hidden">
-                  {productNavigationVisible ? (
-                    <ProductModeNavigation
-                      activeTab={activeModeTab}
-                      onTabChange={selectProductModeTab}
-                    />
-                  ) : null}
-                  <Suspense
-                    fallback={
-                      <div className="flex flex-1 items-center justify-center">
-                        <Loader2 className="size-6 animate-spin text-muted-foreground" />
-                      </div>
-                    }
-                  >
-                    {activeModeTab === "requirements" ? (
-                      <RequirementEntryView
-                        key={productEntryKey}
-                        onListVisibilityChange={setProductNavigationVisible}
-                      />
-                    ) : (
-                      <DesignModeEntryView
-                        initialScreen={openDesignGallery ? "gallery" : "restore"}
-                        onListVisibilityChange={setProductNavigationVisible}
-                      />
-                    )}
-                  </Suspense>
-                </main>
-              </div>
-            )}
+            {renderedMainView === "product" && <>
+              <section ref={draftPanelThreadId ? rightPanelMainRef : undefined}
+                className="relative flex min-w-0 flex-1 overflow-hidden"
+                style={draftPanelVisible ? (previewFullscreen ? { display: "none" } : fullscreenMainStyle) : undefined}>
+                <ProductModeView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed}
+                  onSidebarResize={handleLeftResize} onDraftThreadChange={setProductDraftThreadId} />
+              </section>
+              {draftPanelThreadId && <>
+                {draftPanelVisible && showRightResizeHandle && <ResizeHandle onDragStart={handleRightResizeStart}
+                  onDrag={handleRightResize} onDragEnd={handleRightResizeEnd} />}
+                <div ref={rightPanelContainerRef} style={fullscreenRightPanelStyle}
+                  className={draftPanelVisible ? fullscreenRightPanelClassName : "hidden"}>
+                  <RightPanel threadId={draftPanelThreadId} moduleMode={panelModule} hideTabs
+                    listenForResourcePreview={listenForDraftPreview}
+                    observeCompletedResources={false}
+                    onRequestPreviewMode={selectPreviewModule} onRequestWorkMode={closeDraftPanel}
+                    onClosePanel={closeDraftPanel} onPreviewFullscreenChange={setPreviewFullscreen}
+                    onBrowserFullscreenChange={setBrowserFullscreen} />
+                </div>
+              </>}
+            </>}
+
+            {renderedMainView === "design" && <DesignModeEntryView sidebarWidth={leftWidth} sidebarCollapsed={sidebarCollapsed} onSidebarResize={handleLeftResize} onSidebarWidthChange={handleLeftWidthChange} />}
 
             {/* Dashboard 面板 */}
             {renderedMainView === "dashboard" && dashboardAllowed === true && (
@@ -1396,7 +1501,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar sidebarMode="chat" onSelectProductMode={selectRequirementHistory} />
+                      <ThreadSidebar sidebarMode="chat" />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>
@@ -1428,7 +1533,6 @@ function App(): React.JSX.Element {
                     sidebarMode="project"
                     width={leftWidth}
                     onResize={handleLeftResize}
-                    onSelectProductMode={selectRequirementHistory}
                   />
                 )}
                 <main
@@ -1459,6 +1563,9 @@ function App(): React.JSX.Element {
                   >
                     <HarnessBoardView
                       onActiveSessionThreadChange={handleHarnessActiveSessionThreadChange}
+                      initialBoardEntry={harnessBoardEntry}
+                      onBoardEntryHandled={clearHarnessBoardEntry}
+                      onOpenBoardWork={openHarnessBoardWork}
                     />
                     <PageEntryGuide
                       active={!showCustomizeView}
@@ -1505,6 +1612,7 @@ function App(): React.JSX.Element {
                           threadId={renderedHarnessSessionThreadId}
                           compactSessionDiff={restoreThreadPreview}
                           moduleMode={panelModule}
+                          showDocument={documentOpen && documentInPanel}
                           showSystemConstraints={renderedMainView === "harness"}
                           onRequestPreviewMode={selectPreviewModule}
                           onRequestWorkMode={selectWorkModule}
@@ -1534,7 +1642,7 @@ function App(): React.JSX.Element {
                       style={{ width: leftWidth }}
                       className="relative z-[60] shrink-0"
                     >
-                      <ThreadSidebar sidebarMode="chat" onSelectProductMode={selectRequirementHistory} />
+                      <ThreadSidebar sidebarMode="chat" />
                     </div>
                     <ResizeHandle onDrag={handleLeftResize} />
                   </>
@@ -1553,6 +1661,12 @@ function App(): React.JSX.Element {
                   </Suspense>
                 </main>
               </div>
+            )}
+            {documentOpen && !documentInPanel && (
+              <OverlayDrawer open title="文件预览" onClose={closeDocumentPanel} nonModal
+                dockedSidebarWidth={renderedMainView === "thread" ? threadSidebarWidth : 0}>
+                <DocumentPreviewSlot />
+              </OverlayDrawer>
             )}
             {renderRoutePending && (
               <div
@@ -1575,6 +1689,7 @@ function App(): React.JSX.Element {
                 restoreThreadPreview={restoreThreadPreview}
                 renderedMainView={renderedMainView}
                 renderedPanelThreadId={renderedRightPanelThreadId}
+                draftPanelThreadId={draftPanelThreadId}
                 btwTabsVisible={showBtwTabs}
                 btwPaneVisible={showBtwTabs && !mainTabVisible}
                 sideChatSplit={sideChatSplit}
@@ -1602,6 +1717,8 @@ function App(): React.JSX.Element {
         accountRevision={accountRevision}
         enabled={dashboardAllowed === true}
       />
+      <ZhaohuGroupDialogHost />
+      <AttachmentConfirmationDialog />
       <Toaster position="top-center" richColors duration={2200} theme={toastTheme} />
     </ThreadProvider>
   )

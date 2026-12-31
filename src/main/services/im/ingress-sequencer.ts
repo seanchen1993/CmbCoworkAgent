@@ -8,7 +8,7 @@ import { imConversationStateStore, type ImConversationStateStore } from "./conve
 import { imEventStore, type ImEventRecord, type ImEventStore } from "./event-store"
 import { imInboxService, type ImInboxService } from "./inbox-service"
 import { createHash } from "node:crypto"
-import { buildImEventReplies, buildImProactiveReplies, eventShortCode } from "./reply-segmentation"
+import { buildImEventReplies, buildImProactiveReplies } from "./reply-segmentation"
 import { ImReplyClient } from "./reply-client"
 
 export interface ImIngressResult {
@@ -238,7 +238,7 @@ export class ImIngressSequencer {
         })
       } catch (error) {
         console.error("[IM] Control command failed:", error)
-        const text = `指令处理失败。事件短码：${eventShortCode(received.event.eventId)}。请在桌面查看详情。`
+        const text = "指令处理失败。请在桌面查看详情。"
         terminal = await this.eventStore.finalizeEventWithReplies({
           eventId: received.event.eventId,
           state: "failed",

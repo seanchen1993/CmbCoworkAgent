@@ -41,6 +41,7 @@ function CustomIcon({ className }: { className?: string }): React.JSX.Element {
 }
 
 interface ModelSwitcherProps {
+  triggerRef?: React.Ref<HTMLButtonElement>
   threadId: string
   variant?: "composer" | "menu"
   onSelect?(): void
@@ -55,6 +56,7 @@ const selectRoutingResult = (state: ThreadState): ThreadState["routingResult"] =
 export const ModelSwitcher = memo(ModelSwitcherImpl)
 
 function ModelSwitcherImpl({
+  triggerRef,
   threadId,
   variant = "composer",
   onSelect,
@@ -252,6 +254,7 @@ function ModelSwitcherImpl({
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger asChild>
         <Button
+          ref={triggerRef}
           variant="ghost"
           size="sm"
           className={

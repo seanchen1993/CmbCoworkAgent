@@ -1,55 +1,37 @@
-import { useEffect, useState } from "react"
-import { ImageOff } from "lucide-react"
-import { AttachmentPreviewButton } from "./AttachmentPreviewButton"
-import {
-  attachmentImages,
-  type DraftAttachmentImage,
-  type FileAttachment
-} from "../../../../shared/file-attachment"
+import { useMemo, useState } from "react"
+import { botPreviewFigureId, type PreviewFigure, type PreviewPixels } from "../../../../shared/attachment-preview"
+import { attachmentImages, MAX_CHAT_IMAGE_REFERENCES, type FileAttachment } from "../../../../shared/file-attachment"
+import { sharePreviewReads } from "@/lib/load-visible-message-images"
+import { FigurePage } from "./AttachmentFigureList"
+import { DraftDocumentPreview } from "./DraftDocumentPreview"
 
-type ImageReader = (attachment: FileAttachment) => Promise<DraftAttachmentImage[]>
+export type DraftFigureReader = (file: FileAttachment, query: PreviewPixels) => Promise<PreviewFigure[]>
 
-export function AttachmentImagePreview({
-  attachment,
-  read
-}: {
+export function AttachmentImagePreview({ attachment, read, preview }: {
   attachment: FileAttachment
-  read: ImageReader
+  read: DraftFigureReader
+  preview: FileAttachment
 }) {
-  const visual =
-    attachmentImages(attachment).length > 0 ||
-    Boolean(
-      attachment.botInputId &&
-      (attachment.embeddedImageCount || /^image\/(png|jpeg|webp)$/.test(attachment.mimeType))
-    )
-  const [result, setResult] = useState<{
-    attachment: FileAttachment
-    read: ImageReader
-    images: DraftAttachmentImage[]
-  }>()
-  useEffect(() => {
-    if (!visual) return
-    let current = true
-    const setImages = (images: DraftAttachmentImage[]) => {
-      if (current) setResult({ attachment, read, images })
-    }
-    void read(attachment).then(setImages, () => setImages([]))
-    return () => {
-      current = false
-    }
-  }, [attachment, read, visual])
-
-  if (!visual || result?.attachment !== attachment || result.read !== read) return null
-  if (!result.images.length)
-    return (
-      <ImageOff className="size-4 shrink-0 text-muted-foreground" aria-label="图片预览不可用" />
-    )
-
-  return (
-    <span className="inline-flex shrink-0 gap-1">
-      {result.images.map((image, index) => (
-        <AttachmentPreviewButton key={index} image={image} />
-      ))}
-    </span>
-  )
+  const source = useMemo(() => {
+    const refs = attachmentImages(attachment)
+    const input = attachment.botInputId
+    const recorded = input ? attachment.embeddedImageCount ?? 0 : attachment.embeddedImages?.length ?? 0
+    const count = Number.isInteger(recorded) && recorded > 0 && recorded <= MAX_CHAT_IMAGE_REFERENCES ? recorded : 0
+    const direct = input ? /^image\/(png|jpeg|webp)$/.test(attachment.mimeType) : Boolean(attachment.image)
+    const figures = Array.from({ length: count || (direct ? 1 : 0) }, (_, index): PreviewFigure => ({
+      id: input ? botPreviewFigureId(input, index) : refs[index].id, available: true,
+      filename: refs[index]?.filename ?? (count ? attachment.filename + " · 图片 " + (index + 1) : attachment.filename),
+      ...(count ? { group: attachment.filename, parentAttachmentId: input ?? refs[0].id, figureIndex: index } : {})
+    }))
+    return { direct, figures, pixels: sharePreviewReads(query => read(attachment, query)) }
+  }, [attachment, read])
+  const [binding, setBinding] = useState({ source, version: 0 })
+  if (binding.source !== source) {
+    setBinding({ source, version: binding.version + 1 })
+    return null
+  }
+  if (source.direct) return <FigurePage key={binding.version} figures={source.figures}
+    read={source.pixels} inline={false} tile />
+  return <DraftDocumentPreview key={binding.version} file={attachment} fallback={preview}
+    figures={source.figures} read={source.pixels} />
 }

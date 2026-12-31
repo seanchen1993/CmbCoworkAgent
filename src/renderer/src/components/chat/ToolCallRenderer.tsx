@@ -88,6 +88,8 @@ function getStatusBadge(
   className?: string
 } {
   switch (status) {
+    case "returned":
+      return { variant: "outline", label: "已返回，等待汇总" }
     case "result_unloaded":
       return { variant: "outline", label: "结果未载入" }
     case "completed":
@@ -616,6 +618,7 @@ export function ToolCallRenderer({
       }
 
       case "execute": {
+        if (status === "result_unloaded") return null
         // When expanded, output is shown in CommandDisplay - just show status
         // When collapsed, show the output preview
         // Uses the outer `executeOutput` so we only pay safeStringify once

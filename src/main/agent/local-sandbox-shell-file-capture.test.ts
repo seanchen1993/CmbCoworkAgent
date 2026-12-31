@@ -138,7 +138,7 @@ describe.skipIf(process.platform === "win32")("LocalSandbox Shell generation pip
       await writeFile(path.join(cwd, "source.ts"), "nested source\n")
       if (orchestrated) installOrchestrator(sandbox, true)
       expect((await sandbox.execute("mv source.ts moved.ts", cwd)).exitCode).toBe(0)
-      expect(recordShellFileOps).toHaveBeenCalledWith("mv source.ts moved.ts", cwd, 0)
+      expect(recordShellFileOps).toHaveBeenCalledWith("mv source.ts moved.ts", cwd, 0, "posix")
       expect(mutation).toHaveBeenCalledWith(path.join(cwd, "moved.ts"), "shell")
       expect(recordShellEdit).not.toHaveBeenCalled()
     }
@@ -184,6 +184,45 @@ describe.skipIf(process.platform === "win32")("LocalSandbox Shell generation pip
       expect(LocalSandbox.hasActiveBackgroundTasks("shell-thread")).toBe(false)
     )
     expect(recordShellEdit).not.toHaveBeenCalled()
+  })
+
+  it("records a background move only after its final successful attempt, with the effective cwd", async () => {
+    const { sandbox, root } = await fixture(false)
+    const cwd = path.join(root, "nested")
+    await mkdir(cwd)
+    const raw = Promise.withResolvers<{ output: string; exitCode: number; truncated: boolean }>()
+    vi.spyOn(sandbox, "runPreToolUseHookForTool").mockResolvedValueOnce({
+      exitCode: 0,
+      stdout: "",
+      stderr: "",
+      blocked: false,
+      updatedInput: { command: "mv a.ts b.ts", cwd }
+    })
+    vi.spyOn(sandbox, "executeRaw").mockReturnValueOnce(raw.promise)
+    const started = await sandbox.executeBackground("echo original", root)
+    const id = started.match(/id: ([a-f0-9-]+)/)?.[1]
+    expect(id).toBeTruthy()
+    expect(recordShellFileOps).not.toHaveBeenCalled()
+    raw.resolve({ output: "", exitCode: 0, truncated: false })
+    await sandbox.waitForTaskOutput(id!)
+    await sandbox.waitForTaskOutput(id!)
+    expect(recordShellFileOps).toHaveBeenCalledExactlyOnceWith("mv a.ts b.ts", cwd, 0, "posix")
+    expect(recordShellEdit).not.toHaveBeenCalled()
+  })
+
+  it("does not publish file operations for failed or cancelled background commands", async () => {
+    const { sandbox } = await fixture(false)
+    const raw = Promise.withResolvers<{ output: string; exitCode: number; truncated: boolean }>()
+    vi.spyOn(sandbox, "executeRaw")
+      .mockResolvedValueOnce({ output: "exit", exitCode: 1, truncated: false })
+      .mockReturnValueOnce(raw.promise)
+    const failed = await sandbox.executeBackground("rm a.ts")
+    await sandbox.waitForTaskOutput(failed.match(/id: ([a-f0-9-]+)/)![1])
+    await sandbox.executeBackground("mv a.ts b.ts")
+    LocalSandbox.cancelBackgroundTasks(sandbox.runId)
+    raw.resolve({ output: "", exitCode: 0, truncated: false })
+    await LocalSandbox.cancelBackgroundTasksAndWait(sandbox.runId)
+    expect(recordShellFileOps).not.toHaveBeenCalled()
   })
 
   it("observes the post-Hook command but does not count Hook-side writes", async () => {

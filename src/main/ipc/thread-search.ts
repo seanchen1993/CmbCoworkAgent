@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import { matchesThreadIncarnationSnapshot } from "../../shared/thread-incarnation"
 import { scheduleSearchBackfill, stopSearchBackfill } from "../thread-search/coverage"
 import { THREAD_SEARCH_GOAL_EVENT_SQL } from "../thread-search/goal-event"
@@ -39,6 +40,7 @@ interface SessionHandle {
   id: string
   active: boolean
   flag: Int32Array
+  expiry?: NodeJS.Timeout
   lastAccess: number
   results: Map<string, SearchDestination>
   catalogGeneration?: string
@@ -66,10 +68,12 @@ const navigationTickets = new Map<number, {
 }>()
 const summaryRequests = new Map<number, symbol>()
 const sessionTtl = 5 * 60_000
+const idle = new WorkerIdleRetirement()
 let worker: Promise<Worker> | undefined
 
 function release(owner: number, handle: SessionHandle) {
   if (handles.get(owner) !== handle) return
+  clearTimeout(handle.expiry)
   handles.delete(owner)
   handle.stopCatalogObservation?.()
   if (handle.catalogInvalidation) Atomics.store(new Int32Array(handle.catalogInvalidation), 0, 1)
@@ -107,6 +111,7 @@ async function whileHistoryIsPaused<T>(threadId: string, read: () => Promise<T>)
 }
 
 export async function closeThreadSearchWorker() {
+  idle.stop()
   const backfill = stopSearchBackfill()
   navigationTickets.clear()
   summaryRequests.clear()
@@ -114,13 +119,14 @@ export async function closeThreadSearchWorker() {
   worker = undefined
   for (const [owner, handle] of handles) release(owner, handle)
   if (closing) await closing.then((instance) => instance.terminate()).catch(() => {})
-  await backfill
+  await Promise.all([backfill, idle.waitForRetirement()])
 }
 
 function getWorker() {
   if (worker) return worker
-  const opening = import("../thread-search/thread-search-worker?nodeWorker").then(
+  const opening: Promise<Worker> = idle.open(() => import("../thread-search/thread-search-worker?nodeWorker").then(
     ({ default: spawn }) => {
+      if (worker !== opening) throw new Error("SEARCH_UNAVAILABLE")
       const instance = spawn({
         name: "thread-search",
         resourceLimits: { maxOldGenerationSizeMb: 256 },
@@ -160,10 +166,18 @@ function getWorker() {
       }
       instance.on("error", onExit)
       instance.on("exit", onExit)
+      idle.watch(instance, () => {
+        if (worker !== opening) return false
+        for (const handle of handles.values()) {
+          if (handle.pending || handle.active) return false
+        }
+        worker = undefined
+        return true
+      })
       instance.unref()
       return instance
     }
-  )
+  ))
   worker = opening
   void opening.catch(() => {
     if (worker === opening) void closeThreadSearchWorker()
@@ -410,7 +424,10 @@ export function registerThreadSearchHandlers(ipc: IpcMain) {
       lastAccess: now,
       active: true
     }
-    handles.set(sender.id, handle)
+    const owner = sender.id
+    handle.expiry = setTimeout(() => release(owner, handle), sessionTtl)
+    handle.expiry.unref()
+    handles.set(owner, handle)
     handle.verifyOrdinaryRoute = scope.kind === "all"
     const catalog = scope.kind === "ordinary" ? null : await readProjectSearchCatalog()
     if (handles.get(sender.id) !== handle) throw new Error("SEARCH_CURSOR_EXPIRED")
@@ -441,6 +458,7 @@ export function registerThreadSearchHandlers(ipc: IpcMain) {
     const handle = getSession(sender.id)
     if (!handle || !cursor.startsWith(handle.id + ".")) throw new Error("SEARCH_CURSOR_EXPIRED")
     handle.lastAccess = Date.now()
+    handle.expiry?.refresh()
     return dispatch(sender.id, handle, { type: "continue", id: handle.id, cursor })
   })
   ipc.handle("threads:search-cancel", ({ sender }, sessionId?: string) => {

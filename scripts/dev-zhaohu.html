@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>模拟招乎</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font:
+        15px/1.55 system-ui,
+        sans-serif;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: Canvas;
+      color: CanvasText;
+    }
+    main {
+      max-width: 640px;
+      margin: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      gap: 12px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0;
+    }
+    select,
+    textarea,
+    button {
+      font: inherit;
+      color: inherit;
+      border: 1px solid #8888;
+      border-radius: 8px;
+      background: Canvas;
+      padding: 7px 10px;
+    }
+    select {
+      max-width: 100%;
+      text-overflow: ellipsis;
+    }
+    section {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      border-block: 1px solid #8885;
+      padding: 12px 0;
+    }
+    article {
+      margin-bottom: 12px;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    small {
+      display: block;
+      color: GrayText;
+    }
+    p {
+      margin: 0;
+    }
+    form {
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    textarea {
+      flex: 1;
+      width: 0;
+      resize: vertical;
+    }
+    button {
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.5;
+    }
+  </style>
+  <main>
+    <header>
+      <h1>模拟招乎</h1>
+      <select aria-label="测试会话" id="room"></select>
+    </header>
+    <p id="status" role="status"></p>
+    <section aria-label="最近消息" id="history"></section>
+    <form>
+      <textarea
+        aria-label="消息"
+        rows="2"
+        placeholder="粘贴接入指令，或向 Bot 提问"
+        maxlength="4000"
+        required
+      ></textarea
+      ><button>发送</button>
+    </form>
+    <p role="alert" id="error"></p>
+  </main>
+  <script>
+    const room = document.querySelector("select"),
+      historyPane = document.querySelector("section"),
+      input = document.querySelector("textarea"),
+      form = document.querySelector("form"),
+      feedback = document.querySelector("#error")
+    let generation = 0,
+      previous = "",
+      sending = false
+    async function loadRooms(current) {
+      const response = await fetch("rooms")
+      if (!response.ok) throw Error("请重新打开模拟招乎")
+      const rooms = await response.json()
+      if (current !== generation) return
+      const selected = room.value
+      room.replaceChildren(...rooms.map(([id, name]) => new Option(name, id)))
+      if (selected) room.value = selected
+    }
+    async function refresh(post) {
+      const current = ++generation,
+        target = room.value
+      if (!target) return
+      try {
+        const response = await fetch(
+          "messages?room=" + encodeURIComponent(target),
+          post ? { method: "POST", body: post } : undefined
+        )
+        if (!response.ok) throw Error((await response.text()) || "请重新打开模拟招乎")
+        const value = await response.json()
+        if (room.value !== target || generation !== current) return
+        document.querySelector("#status").textContent = !value.connected
+          ? "App 已离线"
+          : value.bot
+            ? "已连接 · " + value.bot
+            : "请在 App 的「招乎接入」复制指令，然后粘贴到这里。"
+        if (post) {
+          input.value = ""
+          feedback.textContent = ""
+        }
+        if (value.roomCount !== room.options.length) await loadRooms(current)
+        if (room.value !== target || generation !== current) return
+        const snapshot = JSON.stringify([target, value.messages])
+        if (previous !== snapshot) {
+          const atEnd =
+            historyPane.scrollHeight - historyPane.clientHeight - historyPane.scrollTop < 24
+          historyPane.replaceChildren(
+            ...value.messages.map((message) => {
+              const item = document.createElement("article"),
+                sender = document.createElement("small")
+              sender.textContent = message.sender
+              item.append(sender)
+              if (message.fileId) {
+                const link = document.createElement("a")
+                link.href = "file?" + new URLSearchParams({ room: target, id: message.fileId })
+                link.download = message.text
+                link.textContent = message.text
+                item.append(link)
+              } else item.append(document.createTextNode(message.text))
+              return item
+            })
+          )
+          if (atEnd || post) historyPane.scrollTop = historyPane.scrollHeight
+          previous = snapshot
+        }
+      } catch (e) {
+        if (current === generation) feedback.textContent = e.message
+      }
+    }
+    async function openFromApp() {
+      const current = ++generation
+      try {
+        await loadRooms(current)
+        if (current !== generation) return
+        if (location.hash) {
+          const args = new URLSearchParams(location.hash.slice(1))
+          if (args.has("room")) room.value = args.get("room")
+          if (args.get("kind") === "dm") room.value = "dm"
+          input.value = args.get("command") || ""
+          window.history.replaceState(null, "", location.pathname)
+        }
+        if (!room.value) throw Error("未找到这个会话，请选择测试会话。")
+        feedback.textContent = ""
+        await refresh()
+      } catch (e) {
+        if (current === generation) feedback.textContent = e.message
+      }
+    }
+    openFromApp()
+    window.addEventListener("hashchange", openFromApp)
+    form.onsubmit = async (event) => {
+      event.preventDefault()
+      if (sending || !room.value || !input.value.trim()) return
+      sending = true
+      form.querySelector("button").disabled = true
+      room.disabled = true
+      try {
+        await refresh(input.value.trim())
+      } finally {
+        sending = false
+        room.disabled = false
+        form.querySelector("button").disabled = false
+      }
+    }
+    room.onchange = () => {
+      if (!input.value.startsWith("/绑定Bot ")) input.value = ""
+      feedback.textContent = ""
+      refresh()
+    }
+    setInterval(() => {
+      if (!document.hidden && !sending && room.value) refresh()
+    }, 1500)
+  </script>
+</html>

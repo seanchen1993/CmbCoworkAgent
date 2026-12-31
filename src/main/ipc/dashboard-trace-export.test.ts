@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest"
 import { loadTraceExportDetails, type TraceExportRecord } from "./dashboard-trace-export"
 import { isDashboardEsResponseTooLarge } from "../services/dashboard-es-client"
+import { readDashboardTraceBatch } from "./dashboard-trace-pages"
+import type { DashboardTraceCursor } from "../../shared/dashboard-thread-trace-scope"
 
 const org = { term: { upperOrgLv1: "本室" } }
 const preview = (traceId: string, threadId = "root"): TraceExportRecord => ({
@@ -55,6 +57,46 @@ function fixture(count: number) {
       })
   }
 }
+
+describe("interactive Bot conversation pagination", () => {
+  it.each(["asc", "desc"] as const)(
+    "reads 219 equal-timestamp rounds exactly once in %s order",
+    async (order) => {
+      const rows = Array.from({ length: 219 }, (_, i) => ({
+        sort: [123, `t${String(i).padStart(3, "0")}`] as DashboardTraceCursor
+      }))
+      if (order === "desc") rows.reverse()
+      const query = vi.fn(async (body: Record<string, unknown>) => {
+        const after = body.search_after as DashboardTraceCursor | undefined
+        const from = after ? rows.findIndex((row) => row.sort[1] === after[1]) + 1 : 0
+        expect(body.sort).toEqual([
+          { startedAt: { order, missing: "_last" } },
+          { traceId: { order } }
+        ])
+        return { hits: { hits: rows.slice(from, from + Number(body.size)) } }
+      })
+      const read: unknown[] = []
+      let after: DashboardTraceCursor | undefined
+      do {
+        const page = await readDashboardTraceBatch(
+          {
+            filters: [org],
+            sourceIncludes: ["traceId"],
+            order,
+            query,
+            isResponseTooLarge: () => false
+          },
+          after
+        )
+        expect(page.hits.length).toBeLessThanOrEqual(8)
+        read.push(...page.hits)
+        after = page.nextCursor
+      } while (after)
+      expect(read).toEqual(rows)
+      expect(query).toHaveBeenCalledTimes(28)
+    }
+  )
+})
 
 describe("complete trace export", () => {
   it("exports all 235 parent and child traces, rather than 50 previews or 200 detail rows", async () => {

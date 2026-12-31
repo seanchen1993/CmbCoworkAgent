@@ -40,8 +40,11 @@ export function registerBackgroundThreadMutationCancellation(
   cancelBackgroundMutation = cancel
 }
 
-export async function preemptBackgroundThreadMutation(threadId: string): Promise<void> {
+export async function preemptBackgroundThreadMutation(threadId: string, ownerSignal?: AbortSignal): Promise<void> {
   const mutation = preemptibleBackgroundMutations.get(threadId)
+  // A lock holder opening its own cold checkpoint must never wait for itself.
+  // Other callers, including foreground sends, can still preempt it.
+  if (mutation && mutation.controller.signal === ownerSignal) return
   mutation?.controller.abort()
   await Promise.all([
     cancelBackgroundMutation?.(threadId),

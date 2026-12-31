@@ -9,6 +9,7 @@
 import { realpathSync } from "node:fs"
 import path from "node:path"
 import type { ExecSafetyLevel } from "../types"
+import { telemetryShellSegments } from "./telemetry-shell-syntax"
 import { isGitRepositoryOverrideEnvironmentVariable } from "../services/git-environment"
 import type { WorkflowWorktreeIsolationBoundary } from "./workflow/types"
 import { isReadOnlyPosixForLoop } from "./posix-read-only-loop"
@@ -3565,135 +3566,87 @@ function tokenizeCommand(
 /** A file-relocating / file-deleting operation parsed out of a shell command. */
 export interface ShellFileOp {
   op: "rm" | "mv"
-  /**
-   * Raw (unresolved) source path operands. For `rm` these are the delete
-   * targets; for `mv` they are every operand except the last. Callers resolve
-   * them against the command's cwd.
-   */
+  /** Resolved against the directory at this point in the command when a cwd is supplied. */
   paths: string[]
-  /** Raw `mv` destination (last operand); undefined for `rm`. */
   dest?: string
 }
 
-const SHELL_SEGMENT_SEPARATORS = new Set(["&&", "||", ";", "|", "&"])
-
-/**
- * Best-effort extraction of `rm` / `mv` (incl. `git rm` / `git mv`) operations
- * from a shell command, so the adoption tracker can react to an agent deleting
- * or relocating a generated file BEFORE it is committed (path-keyed attribution
- * would otherwise orphan the pending generation).
- *
- * Conservative by design — a missed op merely degrades to existing behaviour,
- * whereas a wrong op corrupts adoption data, so we err toward parsing nothing:
- *   - malformed quoting (tokeniser returns null) → no ops;
- *   - command separators (`;` `&&` `||` `|` `&`) are split into segments even
- *     when glued (`rm a.ts;mv b c`), and each segment is parsed independently;
- *   - a segment with an unresolvable construct (command substitution, redirect,
- *     subshell) is skipped rather than guessed;
- *   - flags are skipped; `--` ends option parsing;
- *   - the `mv -t DIR` / `--target-directory` form (which inverts operand order)
- *     is skipped rather than mis-parsed.
- * Glob operands are returned as-is; the caller skips ones it cannot resolve.
- */
-export function extractShellFileOps(command: string): ShellFileOp[] {
-  if (!command || typeof command !== "string") return []
-  const tokens = tokenizeFileOpCommand(command)
-  if (!tokens || tokens.length === 0) return []
-
-  const ops: ShellFileOp[] = []
-  let segment: string[] = []
-  const flush = (): void => {
-    if (segment.length > 0) {
-      const op = parseFileOpSegment(segment)
-      if (op) ops.push(op)
-    }
-    segment = []
+function fileOpPath(cwd: string, operand: string, syntax: CommandShellSyntax): string | null {
+  // Never interpret an expansion or drive-relative target as a literal filename.
+  if (!operand || operand.startsWith("~") || /[\0\r\n$`*?[\]{}]/.test(operand)) return null
+  if (syntax !== "posix" && /[%!^]/.test(operand)) return null
+  if (!cwd) return operand
+  const windows = /^[a-z]:[\\/]|^\\\\/i.test(cwd)
+  if (!windows) return path.posix.resolve(cwd, operand)
+  if (/^[a-z]:(?![\\/])/i.test(operand)) return null
+  if (syntax === "posix") {
+    const msys = operand.match(/^\/(?:cygdrive\/)?([a-z])(?:\/(.*))?$/i)
+    if (msys) operand = msys[1].toUpperCase() + ":/" + (msys[2] ?? "")
   }
-  for (const tok of tokens) {
-    if (SHELL_SEGMENT_SEPARATORS.has(tok)) flush()
-    else segment.push(tok)
-  }
-  flush()
-  return ops
+  return path.win32.resolve(cwd, operand)
 }
 
 /**
- * Tokenise a command for file-op extraction. Differs from the safety tokeniser
- * in one way that matters for Windows: inside double quotes a backslash is
- * literal UNLESS it escapes a shell-special char (`$ \` " \\` or newline), so a
- * path like `"D:\proj\src"` survives intact instead of collapsing to
- * `D:projsrc`. (bash's double-quote rule; the safety tokeniser eats every `\`.)
- * Returns null on unbalanced quoting/escape so callers parse nothing.
+ * Agent telemetry only. Follow literal cd chains without executing anything.
+ * Stop at ambiguous control flow rather than resolving a later relative path
+ * against the launch directory (it may contain an unrelated file of the same name).
  */
-function tokenizeFileOpCommand(command: string): string[] | null {
-  const tokens: string[] = []
-  let current = ""
-  let quote: "'" | '"' | null = null
-  let escaped = false
-
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i]
-    if (escaped) {
-      current += ch
-      escaped = false
+export function extractShellFileOps(
+  command: string,
+  cwd = "",
+  syntax: CommandShellSyntax = "posix"
+): ShellFileOp[] {
+  if (!command || typeof command !== "string") return []
+  const ops: ShellFileOp[] = []
+  let directory = cwd
+  let hasAlternative = false
+  for (const {
+    tokens,
+    separator,
+    pipeline,
+    piped,
+    background,
+    conditional
+  } of telemetryShellSegments(command, syntax, { rejectMalformed: true })) {
+    if (hasAlternative || background) break
+    hasAlternative = separator === "||"
+    const words = tokens.map((token) => token.value)
+    const first = words.findIndex((word) => !isShellEnvAssignment(word))
+    if (first < 0) continue
+    const name = words[first].toLowerCase()
+    if (["(", "{", "if", "while", "until", "for", "case", "pushd", "popd"].includes(name)) break
+    if (["cd", "chdir", "set-location"].includes(name)) {
+      // In `probe && cd dir; rm file` the cd may have been skipped.
+      if (
+        pipeline ||
+        piped ||
+        (conditional && separator !== "&&") ||
+        tokens.some((t) => t.operator || t.dynamic)
+      )
+        break
+      const args = words.slice(first + 1)
+      if (args[0] === "--" || (syntax === "cmd" && args[0]?.toLowerCase() === "/d")) args.shift()
+      else if (args[0]?.startsWith("-")) break
+      if (args.length !== 1 || args[0] === "-") break
+      const next = fileOpPath(directory || process.cwd(), args[0], syntax)
+      if (!next) break
+      directory = next
       continue
     }
-    if (quote === "'") {
-      if (ch === "'") quote = null
-      else current += ch
-      continue
+    if (tokens.some((t) => t.operator || t.dynamic)) continue
+    const op = parseFileOpSegment(words)
+    if (!op) continue
+    const paths = op.paths
+      .map((p) => fileOpPath(directory, p, syntax))
+      .filter((p): p is string => !!p)
+    if (!paths.length) continue
+    if (op.op === "rm") ops.push({ op: "rm", paths })
+    else if (op.dest) {
+      const dest = fileOpPath(directory, op.dest, syntax)
+      if (dest) ops.push({ op: "mv", paths, dest })
     }
-    if (quote === '"') {
-      if (ch === "\\") {
-        const next = command[i + 1]
-        if (next === '"' || next === "\\" || next === "$" || next === "`" || next === "\n") {
-          escaped = true
-        } else {
-          current += ch // literal backslash (e.g. a Windows path separator)
-        }
-        continue
-      }
-      if (ch === '"') quote = null
-      else current += ch
-      continue
-    }
-    if (ch === "\\") {
-      escaped = true
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-      continue
-    }
-    // Command separators become standalone tokens even when glued to a path
-    // (`rm a.ts;mv b c`, `a&&b`) so a compound command segments correctly
-    // instead of being dropped — LLMs routinely write `;` with no leading space.
-    if (ch === ";" || ch === "&" || ch === "|") {
-      if (current) {
-        tokens.push(current)
-        current = ""
-      }
-      if ((ch === "&" || ch === "|") && command[i + 1] === ch) {
-        tokens.push(ch + ch)
-        i++
-      } else {
-        tokens.push(ch)
-      }
-      continue
-    }
-    if (/\s/.test(ch)) {
-      if (current) {
-        tokens.push(current)
-        current = ""
-      }
-      continue
-    }
-    current += ch
   }
-
-  if (escaped || quote) return null
-  if (current) tokens.push(current)
-  return tokens
+  return ops
 }
 
 function parseFileOpSegment(tokens: string[]): ShellFileOp | null {
@@ -3714,8 +3667,9 @@ function parseFileOpSegment(tokens: string[]): ShellFileOp | null {
   if (idx >= tokens.length) return null
 
   let exe = normalizeExecutable(tokens[idx])
+  const git = exe === "git"
   idx++
-  if (exe === "git") {
+  if (git) {
     if (idx >= tokens.length) return null
     const sub = tokens[idx].toLowerCase()
     if (sub !== "rm" && sub !== "mv") return null
@@ -3734,6 +3688,7 @@ function parseFileOpSegment(tokens: string[]): ShellFileOp | null {
       continue
     }
     if (!endOfOptions && tok.length > 1 && tok.startsWith("-")) {
+      if (git && (tok === "--cached" || tok === "--dry-run" || /^-[^-]*n/.test(tok))) return null
       if (tok === "-t" || tok === "--target-directory" || tok.startsWith("--target-directory=")) {
         hasTargetDirFlag = true
       }

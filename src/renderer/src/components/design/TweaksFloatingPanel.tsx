@@ -154,6 +154,7 @@ export function TweaksFloatingPanel({
         <div
           style={{
             background: "var(--background-elevated)",
+            border: "1px solid var(--border)",
             borderRadius: 20,
             boxShadow: "0 8px 40px rgba(0,0,0,0.14), 0 2px 8px rgba(0,0,0,0.06)",
             padding: "20px 22px 18px",

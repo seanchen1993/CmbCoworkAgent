@@ -38,6 +38,26 @@ function aiChunk(
 }
 
 describe("stream message side-effect buffer", () => {
+  it("commits accepted siblings without publishing or seeding traces with a discarded draft", () => {
+    const buffer = createStreamMessageSideEffectBuffer()
+    const push = (row: string, text: string, accepted: boolean) => {
+      const draft = { discarded: false, deferTask: false, child: { owner: "worker", row, accepted } }
+      buffer.push(aiChunk(text, {
+        reasoning: text, metadata: { cmb_subagent_draft_id: row, [STREAM_MESSAGE_REASONING_MODE_KEY]: "delta" }
+      }), draft)
+      return draft
+    }
+    const bad = push("first", "stale", false)
+    push("other", "sibling", true)
+    expect(buffer.drain().map(getPremergedStreamSideEffectReasoning)).toEqual(["sibling"])
+    bad.discarded = true
+    push("second", "new", true)
+    const output = buffer.drain()
+    expect(output.map(getPremergedStreamSideEffectReasoning)).toEqual(["new"])
+    expect(JSON.stringify(output)).not.toContain("stale")
+    expect(buffer.pendingItemCount).toBe(0)
+  })
+
   it("appends repeated reasoning tokens when their protocol is explicitly delta", () => {
     const buffer = createStreamMessageSideEffectBuffer()
     for (const reasoning of ["ha", "ha", "haha"]) {

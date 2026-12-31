@@ -7,6 +7,7 @@ import { TURN_COMPLETION_GATE_MARKER_PREFIX } from "../../shared/checkpoint-tran
 import type { BotTask } from "../../shared/bots/contracts"
 import { createBotIntroductionDeliveryCheck } from "./introduction-delivery"
 import {
+  DEFAULT_MAX_COMPLETION_RETRIES,
   clearTurnCompletionGateState,
   createTurnCompletionGateMiddleware,
   readTurnCompletionGateReport
@@ -53,7 +54,7 @@ const check = createBotIntroductionDeliveryCheck(task, () => true)
 
 describe("Bot introduction choice delivery", () => {
   it.each(["length", "max_tokens", "max_output_tokens", "model_length", "content_filter_length", "stop"])(
-    "keeps the real completion budget after an answered choice and %s final",
+    "allows only one truncation retry after an answered choice and none on a normal stop (%s)",
     async (finish) => {
       class ChoiceFollowupModel extends BaseChatModel {
         calls = 0
@@ -80,10 +81,11 @@ describe("Bot introduction choice delivery", () => {
           { messages: [begin, call(), receipt()] },
           { configurable: { thread_id: task.threadId } }
         )
-        expect(model.calls).toBe(finish === "stop" ? 1 : 3)
+        const retries = finish === "stop" ? 0 : 1
+        expect(model.calls).toBe(1 + retries)
         expect(result.messages.filter((message) => ToolMessage.isInstance(message))).toHaveLength(1)
         const report = readTurnCompletionGateReport(task.threadId, runId)
-        expect(report?.retriesUsed).toBe(finish === "stop" ? 0 : 2)
+        expect(report?.retriesUsed).toBe(retries)
         if (finish === "stop") expect(report?.unresolved).toBeNull()
         else expect(report?.unresolved).toMatchObject({ defect: "missing_delivery" })
       } finally {
@@ -236,7 +238,7 @@ describe("Bot introduction choice delivery", () => {
     }
   })
 
-  it("uses only the original two completion retries when the model keeps omitting the choice", async () => {
+  it("uses the shared completion retry budget when the model keeps omitting the choice", async () => {
     class GreetingOnlyModel extends BaseChatModel {
       calls = 0
       _llmType() {
@@ -265,9 +267,9 @@ describe("Bot introduction choice delivery", () => {
     })
     try {
       await agent.invoke({ messages: [begin] }, { configurable: { thread_id: task.threadId } })
-      expect(model.calls).toBe(3)
+      expect(model.calls).toBe(1 + DEFAULT_MAX_COMPLETION_RETRIES)
       expect(readTurnCompletionGateReport(task.threadId, runId)).toMatchObject({
-        retriesUsed: 2,
+        retriesUsed: DEFAULT_MAX_COMPLETION_RETRIES,
         unresolved: { defect: "missing_delivery" }
       })
     } finally {

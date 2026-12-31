@@ -259,10 +259,14 @@ function testTheRunBodyStillHonoursWhatTheBridgeDependsOn(): void {
   // Every error branch has to carry the original error, or retryability is lost.
   for (const code of ["hook_halt", "failure_fuse", "provider_error"]) {
     assert(
-      new RegExp(`markAutoModeTerminal\\("error", "${code}"[^)]*, error\\)`).test(agent),
+      new RegExp(`markAutoModeTerminal\\("error", "${code}"[^)]*, error(?:, errorDetail)?\\)`).test(agent),
       `the ${code} branch must pass the original error to the terminal report`
     )
   }
+  assert(
+    agent.includes('markAutoModeTerminal("error", "provider_error", errMsg, error, errorDetail)'),
+    "the provider failure's extracted reason must also reach the terminal report"
+  )
 }
 
 async function testTurnInputMapsOntoTheRunContext(): Promise<void> {

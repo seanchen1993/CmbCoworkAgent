@@ -372,6 +372,25 @@ export interface HarnessProjectReviewResult {
   reviews: HarnessProjectReviewItem[]
 }
 
+export type HarnessProjectRequirementCandidateType = "fr" | "pr"
+
+export interface HarnessProjectRequirementCandidateItem {
+  type: HarnessProjectRequirementCandidateType
+  code: string
+  title: string
+  creatorSapId: string
+  creatorName: string
+}
+
+export interface HarnessProjectRequirementCandidatesInput {
+  projectCode: string
+}
+
+export interface HarnessProjectRequirementCandidatesResult {
+  tokenConfigured: boolean
+  items: HarnessProjectRequirementCandidateItem[]
+}
+
 export interface HarnessFeatureCreateInput {
   sessionWorkspace: HarnessSessionWorkspace
   projectId: string

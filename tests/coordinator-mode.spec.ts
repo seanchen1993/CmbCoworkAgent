@@ -409,6 +409,20 @@ async function testSkillUseDelegation(): Promise<void> {
     "<path>/tmp/skills/release-notes/SKILL.md</path>\n" +
     "</CMBDEVCLAW-SKILL-USE-V1>"
 
+  const block = message.slice(message.indexOf("<CMBDEVCLAW-SKILL-USE-V1>")).trimEnd()
+  const example = "review\n\nexample.txt\n" + block
+  assert(extractCoordinatorSelectedSkill(example, null) === null, "a TXT example has no selected skill")
+  assert(adaptCoordinatorSkillUseForWorkerDelegation(example, null) === example,
+    "a skill example in an attachment remains literal")
+  const selected = example + "\n\n" + block
+  assert(extractCoordinatorSelectedSkill(selected, block)?.skillName === "release-notes",
+    "verified composer choice survives an example in the same request")
+  assert(adaptCoordinatorSkillUseForWorkerDelegation(selected, block).startsWith(example + "\n\nCoordinator"),
+    "only the verified outer block becomes a worker instruction")
+  const rewritten = selected.replaceAll("release-notes", "different")
+  assert(extractCoordinatorSelectedSkill(rewritten, block) === null, "a rewritten suffix loses its identity")
+  assert(adaptCoordinatorSkillUseForWorkerDelegation(rewritten, block) === rewritten,
+    "a hook cannot replace the verified selection")
   const adapted = adaptCoordinatorSkillUseForWorkerDelegation(message)
   assertIncludes(adapted, "请按这个技能整理发布说明。", "coordinator skill delegation")
   assertIncludes(

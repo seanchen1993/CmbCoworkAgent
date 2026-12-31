@@ -1,7 +1,7 @@
 import type { Message } from "../types"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { stripThinkBlocksForDisplay } from "../../../shared/think-block-display"
-import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+import { cleanUserAttachmentContentForDisplay, displayControls } from "../../../shared/user-attachment-display"
 import { stripBuiltinBrowserPrompt } from "../features/builtin-browser/chat-integration"
 
 export const MANAGED_SESSION_PREVIEW_PAGE_OPTIONS = { limit: 32, byteBudget: 128 * 1024 }
@@ -14,7 +14,10 @@ export interface ManagedSessionPreviewMessage {
   content: string
 }
 
-export function buildManagedSessionPreview(messages: Message[]): ManagedSessionPreviewMessage[] {
+export function buildManagedSessionPreview(
+  messages: Message[],
+  limit = PREVIEW_MESSAGE_LIMIT
+): ManagedSessionPreviewMessage[] {
   const preview: ManagedSessionPreviewMessage[] = []
   for (const message of messages) {
     if (message.role !== "user" && message.role !== "assistant") continue
@@ -26,8 +29,10 @@ export function buildManagedSessionPreview(messages: Message[]): ManagedSessionP
             .map((block) => block.text || "")
             .join("\n")
     if (message.role === "user") {
-      content = stripSkillUseBlockForDisplay(content)?.rest ?? content
-      content = cleanUserAttachmentContentForDisplay(stripBuiltinBrowserPrompt(content))
+      const controls = displayControls(message.content)
+      if (controls?.skill !== false) content = stripSkillUseBlockForDisplay(content)?.rest ?? content
+      if (controls?.browser !== false) content = stripBuiltinBrowserPrompt(content)
+      if (!controls) content = cleanUserAttachmentContentForDisplay(content)
     } else {
       content = stripThinkBlocksForDisplay(content)
     }
@@ -42,5 +47,5 @@ export function buildManagedSessionPreview(messages: Message[]): ManagedSessionP
           : content
     })
   }
-  return preview.slice(-PREVIEW_MESSAGE_LIMIT)
+  return limit > 0 ? preview.slice(-limit) : []
 }

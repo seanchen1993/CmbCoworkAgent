@@ -1,4 +1,7 @@
+import { readConversationRounds, type ConversationRounds } from "../../../../shared/dashboard-conversation-rounds"
+import type { BotTraceAttribution } from "../../../../shared/bots/telemetry"
 import type { ProjectMetricGroup } from "../../../../shared/project-metrics"
+import type { StreamHealthMetric } from "../../../../shared/stream-health-metrics"
 import type {
   EfficiencyDevComputeResult,
   EfficiencyPluginFilter
@@ -27,7 +30,7 @@ import type { DashboardKnowledgeCommitRate } from "../../../../shared/dashboard-
 
 export type Granularity = "day" | "week" | "month" | "custom"
 export type DashboardTraceViewMode = "thread" | "trace"
-export type DashboardTraceTriggerScope = "active" | "all"
+export type DashboardTraceTriggerScope = import("../../../../shared/dashboard-thread-trace-scope").DashboardTraceTriggerScope
 
 export interface TimeRange {
   from: string
@@ -35,6 +38,7 @@ export interface TimeRange {
 }
 
 export interface OverviewData {
+  conversationRounds?: ConversationRounds
   toolUsageCoverage?: DashboardToolUsageCoverage
   totalCalls: number
   activeUsers: number
@@ -144,7 +148,7 @@ export interface DashboardTraceNode {
   metadata?: Record<string, unknown>
 }
 
-export interface DashboardTraceDetail {
+export interface DashboardTraceDetail extends Partial<BotTraceAttribution> {
   threadSkillUsage?: import("../../../../shared/dashboard-thread-skills").DashboardThreadSkill[]
   threadSkillUsageError?: string
   traceId: string
@@ -413,6 +417,7 @@ export interface DashboardUserListData {
 }
 
 export interface DashboardUserDetail {
+  threadCategories?: import("../../../../shared/dashboard-thread-trace-scope").UserThreadCategories
   sapId: string
   ystId?: string
   userName: string
@@ -437,60 +442,6 @@ export interface DashboardUserDetail {
   total: number
   traceViewMode?: DashboardTraceViewMode
   traceTriggerScope?: DashboardTraceTriggerScope
-}
-
-/**
- * 技能贡献奖候选（逐 Skill）：跨室使用数 + 整体 AI 代码入库率。
- * skillKey 与前端传入的「个人构建」技能名一致，供 join 应用市场展示字段（构建者等）。
- */
-export interface DashboardAwardSkillContribution {
-  skillKey: string
-  /** 使用过该技能的去重室（upperOrgLv1）数；评分标准①「跨 ≥2 室」。 */
-  crossOrgCount: number
-  /** 使用过该技能的去重用户数。 */
-  userCount: number
-  /** 该技能的调用（trace）数。 */
-  callCount: number
-  /** 该技能命中代码的整体入库统计（含 inclusivePushedAdoptionRate）。 */
-  codeStats: DashboardCodeStats | null
-}
-
-/** 技能应用奖榜（逐个人）：深度使用指标 + 个人 AI 代码入库率。不自动排名。 */
-export interface DashboardAwardUserApplication {
-  sapId: string
-  ystId?: string
-  userName: string
-  orgName?: string
-  upperOrgLv0?: string
-  upperOrgLv1?: string
-  callCount: number
-  /** 用过的去重技能种类数。 */
-  skillCount: number
-  /** 用技能的总次数（含同技能重复）。 */
-  skillUsageCount: number
-  toolCallCount: number
-  threadCount: number
-  featureCount: number
-  codeStats: DashboardCodeStats | null
-}
-
-/** 团队标杆奖一行（室级或其下组级）。贡献技能数 / 覆盖室数由前端按市场作者归属补齐。 */
-export interface DashboardAwardTeamBenchmarkRow {
-  shi: string
-  /** 组（upperOrgLv0）；室级行为空。 */
-  group?: string
-  usageCount: number
-  userCount: number
-  /** 本行（室/组）人均使用次数。 */
-  perCapitaUsage: number
-  /** 总量人均使用次数（全员基线），每行相同。 */
-  totalPerCapitaUsage: number
-  /** 本行内使用次数超过「本行人均」的用户数。 */
-  aboveAvgUserCount: number
-  skillUsageCount: number
-  distinctSkillsUsed: number
-  codeStats: DashboardCodeStats | null
-  children?: DashboardAwardTeamBenchmarkRow[]
 }
 
 export interface DashboardProjectModeFeature {
@@ -693,6 +644,7 @@ export interface DashboardProjectModeProject {
   elapsedMs?: number | null
   lastExecutedAt?: string | null
   projectId: string
+  projectCode?: string
   name: string
   description?: string
   systemName?: string
@@ -911,10 +863,12 @@ export interface AdvancedFeatureItem {
   label: string
   count: number
   tone: AdvancedFeatureTone
+  metric?: StreamHealthMetric
 }
 
 export interface AdvancedFeatureCard {
   key: string
+  metric?: StreamHealthMetric
   label: string
   /** Core-usage count headlined on the card. */
   value: number
@@ -1554,6 +1508,7 @@ function parseOverview(raw: any, granularity: Granularity): OverviewData {
   const toolUsage = parseToolUsageAggs(aggs)
 
   return {
+    conversationRounds: readConversationRounds(aggs.conversation_rounds),
     totalCalls,
     activeUsers,
     avgDurationMs,

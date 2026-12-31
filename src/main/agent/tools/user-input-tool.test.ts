@@ -19,6 +19,35 @@ beforeEach(() => {
 })
 
 describe("Original user-input option normalization", () => {
+  it.each(["owner", "caller"])("queues same-thread questions and skips a cancelled %s", async mode => {
+    const input = { questions: [{
+      id: "q", header: "Test", question: "Choose",
+      options: ["Yes", "No"].map(label => ({ label, description: label }))
+    }] }
+    const hold = Promise.withResolvers<Awaited<ReturnType<typeof fixture.request>>>()
+    fixture.request.mockReturnValueOnce(hold.promise)
+    const ask = (threadId: string, abortSignal?: AbortSignal) =>
+      createRequestUserInputTool({ threadId, abortSignal }).invoke(input)
+    const first = ask("same")
+    await vi.waitFor(() => expect(fixture.request).toHaveBeenCalledOnce())
+    const stop = new AbortController()
+    const cancelled = createRequestUserInputTool({
+      threadId: "same",
+      abortSignal: mode === "owner" ? stop.signal : new AbortController().signal
+    }).invoke(input, { signal: mode === "caller" ? stop.signal : undefined }).catch(() => "cancelled")
+    const next = ask("same")
+    try {
+      await ask("other")
+      expect(fixture.request.mock.calls.map(([req]) => req.threadId)).toEqual(["same", "other"])
+      stop.abort()
+      await cancelled
+    } finally {
+      hold.resolve({ requestId: "first", ignored: true, answers: {} })
+      await Promise.all([first, next])
+    }
+    expect(fixture.request.mock.calls.map(([req]) => req.threadId)).toEqual(["same", "other", "same"])
+  })
+
   it("offers native multi and one-to-six choices only for trusted Bot callers", async () => {
     const question = {
       id: "formats",
@@ -66,6 +95,18 @@ describe("Original user-input option normalization", () => {
       })
     ).rejects.toThrow()
   })
+  it("passes only a verified deadline to the owning Bot and always registers the original question", async () => {
+    const beforeGroupQuestion = vi.fn(async () => { throw Error("optional publication unavailable") })
+    const onWaitStart = vi.fn()
+    const tool = createRequestUserInputTool({ threadId: "group-work", enableBotQuestionOptions: true,
+      interactionWaitHooks: { beforeGroupQuestion, onWaitStart, onWaitEnd: vi.fn() } })
+    const questions = [{ id: "batch", header: "数量", question: "第二批多少件？", options: [{ label: "三件" }] }]
+    for (const changedDeadline of ["今天 16:30", null, undefined]) await tool.invoke({ questions, changedDeadline })
+    expect(beforeGroupQuestion.mock.calls).toEqual([["group-work", "今天 16:30"], ["group-work", null], ["group-work", null]])
+    expect(fixture.request).toHaveBeenCalledTimes(3)
+    expect(fixture.request.mock.calls[0][0]).toMatchObject({ requestId: onWaitStart.mock.calls[0][0].id, threadId: "group-work" })
+    expect(fixture.request.mock.calls[0][0]).not.toHaveProperty("changedDeadline")
+  })
   it.each([true, false])(
     "keeps filtering and ignored receipts with auto resolution %s",
     async (allowAutoResolution) => {
@@ -87,4 +128,15 @@ describe("Original user-input option normalization", () => {
       expect(JSON.parse(result)).toMatchObject({ status: "ignored", answers: {} })
     }
   )
+  it("passes the Design owner binding while leaving ordinary Bot requests unchanged", async () => {
+    const question = { id: "choice", header: "选择", question: "选一个", options: [{ label: "A", description: "A" }, { label: "B", description: "B" }] }
+    await createRequestUserInputTool({
+      threadId: "design-thread",
+      enableBotQuestionOptions: true,
+      designBinding: { sessionId: "ds", runId: "run-1", windowId: 7 }
+    }).invoke({ questions: [question] })
+    expect(fixture.request.mock.lastCall?.[0].designBinding).toEqual({ sessionId: "ds", runId: "run-1", windowId: 7 })
+    await createRequestUserInputTool({ threadId: "bot", enableBotQuestionOptions: true }).invoke({ questions: [question] })
+    expect(fixture.request.mock.lastCall?.[0].designBinding).toBeUndefined()
+  })
 })

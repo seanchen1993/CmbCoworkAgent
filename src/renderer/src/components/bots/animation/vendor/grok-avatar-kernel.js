@@ -7501,12 +7501,13 @@ function mM(e) {
   const t = e.flat().sort((n, r) => n - r);
   return t.filter((n, r) => r === 0 || n - t[r - 1] > dM);
 }
-function gM(e, t, n) {
-  const r = EM(e, t),
-    o = AM(n.map((s) => PM(r, t, s)));
-  return n.map((s, i) => [
-    t[0] + Math.cos(s) * o[i],
-    t[1] + Math.sin(s) * o[i],
+function gM(loops, center, angles) {
+  const buckets = EM(loops, center);
+  const radii = angles.map(angle => PM(buckets, angle, Math.cos(angle), Math.sin(angle)));
+  const outline = radii.some(Number.isNaN) ? AM(radii) : radii;
+  return angles.map((angle, index) => [
+    center[0] + Math.cos(angle) * outline[index],
+    center[1] + Math.sin(angle) * outline[index],
   ]);
 }
 function yM(e, t, n) {
@@ -7570,6 +7571,7 @@ function vM(e) {
   return t.filter((n, r) => r === 0 || n - t[r - 1] > fM);
 }
 function Th(e) {
+  if (e.length === 1 && e[0].weight === 1) return e[0].outline;
   const t = e.reduce((r, o) => r + o.weight, 0),
     [n] = e;
   return n == null || t === 0
@@ -7609,37 +7611,48 @@ function TM(e) {
   }
   return t / 2;
 }
-function EM(e, t) {
-  const n = Array.from({ length: tn }, () => []);
-  for (const r of e)
-    for (let o = 0; o < r.length; o++) {
-      const s = r[o],
-        i = r[(o + 1) % r.length],
-        a = us(t, s[0], s[1]);
-      let c = us(t, i[0], i[1]) - a;
-      (c > Math.PI && (c -= ut), c < -Math.PI && (c += ut));
-      const u = Math.floor(((c < 0 ? a + c : a) / ut) * tn) - 1,
-        l = Math.floor(((c < 0 ? a : a + c) / ut) * tn) + 1;
-      for (let d = u; d <= l; d++) n[((d % tn) + tn) % tn].push([s, i]);
+// Each projected edge covers multiple neighboring ray buckets. Prepare its
+// intersection coefficients once and share the record across those buckets.
+function EM(loops, center) {
+  const buckets = new Array(tn);
+  for (const points of loops) {
+    if (!points.length) continue;
+    let angle = us(center, ...points[0]);
+    for (let index = 0; index < points.length; index++) {
+      const [x, y] = points[index];
+      const [nextX, nextY] = points[(index + 1) % points.length];
+      const nextAngle = us(center, nextX, nextY);
+      let span = nextAngle - angle;
+      if (span > Math.PI) span -= ut;
+      if (span < -Math.PI) span += ut;
+      const first = Math.floor(((span < 0 ? angle + span : angle) / ut) * tn) - 1;
+      const last = Math.floor(((span < 0 ? angle : angle + span) / ut) * tn) + 1;
+      const dx = nextX - x, dy = nextY - y;
+      const px = x - center[0], py = y - center[1];
+      const edge = { dx, dy, px, py, cross: px * dy - py * dx };
+      for (let bucket = first; bucket <= last; bucket++) {
+        const slot = ((bucket % tn) + tn) % tn;
+        (buckets[slot] ??= []).push(edge);
+      }
+      angle = nextAngle;
     }
-  return n;
-}
-function PM(e, [t, n], r) {
-  const o = Math.cos(r),
-    s = Math.sin(r);
-  let i = Number.NaN;
-  for (const [[a, c], [u, l]] of e[Math.floor((r / ut) * tn) % tn]) {
-    const d = u - a,
-      f = l - c,
-      h = o * f - s * d;
-    if (Math.abs(h) < 1e-12) continue;
-    const p = a - t,
-      g = c - n,
-      m = (p * f - g * d) / h,
-      y = (p * s - g * o) / h;
-    m >= 0 && y >= -rd && y <= 1 + rd && !(m <= i) && (i = m);
   }
-  return i;
+  return buckets;
+}
+function PM(buckets, angle, cos, sin) {
+  const edges = buckets[Math.floor((angle / ut) * tn) % tn];
+  let farthest = Number.NaN;
+  if (!edges) return farthest;
+  for (const edge of edges) {
+    const denominator = cos * edge.dy - sin * edge.dx;
+    if (Math.abs(denominator) < 1e-12) continue;
+    const distance = edge.cross / denominator;
+    const fraction = (edge.px * sin - edge.py * cos) / denominator;
+    if (distance >= 0 && fraction >= -rd && fraction <= 1 + rd && !(distance <= farthest)) {
+      farthest = distance;
+    }
+  }
+  return farthest;
 }
 function us(e, t, n) {
   const r = Math.atan2(n - e[1], t - e[0]);
@@ -7661,8 +7674,13 @@ function AM(e) {
 function IM(e, t) {
   const n = e.length;
   if (n === 0) return 0;
-  let r = e.findIndex((c) => c.angle >= t);
-  r < 0 && (r = 0);
+  let low = 0, high = n;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (e[mid].angle < t) low = mid + 1;
+    else high = mid;
+  }
+  const r = low === n ? 0 : low;
   const o = e[r],
     s = e[(r - 1 + n) % n],
     i = (o.angle - s.angle + ut) % ut;

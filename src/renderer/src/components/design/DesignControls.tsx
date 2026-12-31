@@ -1,4 +1,5 @@
 import React from "react"
+import type { DesignOutputMode } from "../../../../shared/managed-design-session"
 import {
   Check,
   ChevronDown,
@@ -7,7 +8,7 @@ import {
   Globe,
   Key,
   LayoutTemplate,
-  PenLine,
+  PenLine, Figma, Archive,
   Plus
 } from "lucide-react"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -15,26 +16,67 @@ import { findDesignCatalogModel } from "../../../../shared/design-model-selectio
 import { S } from "./styles"
 import type { DesignApprovalDecision, DesignApprovalRequest, ModelOption } from "./types"
 
-export function EmptyState() {
+export function DesignOutputSelector({
+  mode,
+  onChange,
+  vectorConstraint,
+  disabled,
+  compact = false
+}: {
+  mode: DesignOutputMode
+  onChange: (mode: DesignOutputMode) => void
+  vectorConstraint?: string | null
+  disabled?: boolean
+  compact?: boolean
+}) {
+  return (
+    <div role="group" aria-label="输出格式" className={`flex min-w-0 flex-wrap items-center ${compact ? "gap-1" : "gap-2"} text-xs`}>
+      <span className="text-muted-foreground">输出格式</span>
+      {(["html", "vector"] as const).map((value) => (
+        <button
+          key={value}
+          type="button"
+          aria-pressed={mode === value}
+          disabled={disabled || (value === "vector" && Boolean(vectorConstraint))}
+          className={`rounded-md border border-border ${compact ? "min-h-7 px-2 py-1" : "px-3 py-1.5"} aria-pressed:border-primary aria-pressed:bg-primary/10 disabled:opacity-50`}
+          onClick={() => onChange(value)}
+        >
+          {value === "html" ? "HTML" : "矢量图"}
+        </button>
+      ))}
+      {vectorConstraint && (
+        <span
+          className={`min-w-0 text-muted-foreground ${compact ? "max-w-40 truncate" : ""}`}
+          title={vectorConstraint}
+          aria-label={vectorConstraint}
+        >
+          {vectorConstraint}
+        </span>
+      )}
+    </div>
+  )
+}
+
+export function EmptyState({ mode = "html" }: { mode?: DesignOutputMode }) {
   return (
     <div className="design-welcome-header">
       <span className="design-welcome-icon" aria-hidden="true">
         <PenLine size={22} />
       </span>
       <h2>想设计什么？</h2>
-      <p>描述你的想法，或导入一个现有页面，我们从这里开始。</p>
+      <p>{mode === "vector" ? "描述需求让 AI 生成矢量图，或直接开始绘制。" : "描述你的想法，或直接打开画布绘制。"}</p>
     </div>
   )
 }
 
 export function DesignStartActions({
-  onSelectTemplate,
-  templateSelected,
-  templateDisabled,
-  onAttachCode,
-  onImportUrl,
-  onImportHtml
+  mode = "html", onImportFig, onImportPixso, disabled,
+  onSelectTemplate, templateSelected, templateDisabled, onAttachCode, onImportUrl, onImportHtml
 }: {
+  mode?: DesignOutputMode
+  onImportFig: () => void
+  onImportPixso: () => void
+  disabled?: boolean
   onSelectTemplate: () => void
   templateSelected: boolean
   templateDisabled: boolean
@@ -42,17 +84,17 @@ export function DesignStartActions({
   onImportUrl: () => void
   onImportHtml: () => void
 }) {
+  const vector = mode === "vector"
+  const busy = disabled
   return (
     <div role="group" aria-label="设计开始方式" className="design-start-actions">
-      <ContextCard
-        icon={<LayoutTemplate size={14} />}
-        label={templateSelected ? "更换模板" : "选择模板"}
-        onClick={onSelectTemplate}
-        disabled={templateDisabled}
-      />
-      <ContextCard icon={<Globe size={14} />} label="通过内置浏览器打开" onClick={onImportUrl} />
-      <ContextCard icon={<FileCode2 size={14} />} label="导入 HTML / ZIP" onClick={onImportHtml} />
-      <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} />
+      <ContextCard icon={<Figma size={14} />} label="导入 .fig" onClick={onImportFig} disabled={busy} />
+      <ContextCard icon={<Archive size={14} />} label="导入 Pixso" onClick={onImportPixso} disabled={busy} />
+      {!vector && <ContextCard icon={<LayoutTemplate size={14} />} label={templateSelected ? "更换模板" : "选择模板"}
+        onClick={onSelectTemplate} disabled={busy || templateDisabled} />}
+      <ContextCard icon={<Globe size={14} />} label={vector ? "从网页导入画板" : "从网页导入"} onClick={onImportUrl} disabled={busy} />
+      <ContextCard icon={<FileCode2 size={14} />} label={vector ? "HTML / ZIP 转画板" : "导入 HTML / ZIP"} onClick={onImportHtml} disabled={busy} />
+      {!vector && <ContextCard icon={<FolderCode size={14} />} label="关联代码" onClick={onAttachCode} disabled={busy} />}
     </div>
   )
 }
@@ -230,17 +272,19 @@ export function ContextPill({
   label,
   title,
   badge,
-  color,
+  statusColor,
   onRemove,
-  onClick
+  onClick,
+  removeLabel = "移除"
 }: {
   icon: string
   label: string
   title?: string
   badge?: string
-  color: { bg: string; border: string; text: string; dot: string }
+  statusColor: string
   onRemove?: () => void
   onClick?: () => void
+  removeLabel?: string
 }) {
   return (
     <div
@@ -249,8 +293,9 @@ export function ContextPill({
         display: "inline-flex",
         alignItems: "center",
         gap: 5,
-        background: color.bg,
-        border: `1px solid ${color.border}`,
+        background: "var(--background)",
+        color: "var(--foreground)",
+        border: `1px solid color-mix(in srgb, ${statusColor} 35%, var(--border))`,
         borderRadius: 6,
         padding: "3px 6px 3px 8px",
         cursor: onClick ? "pointer" : "default"
@@ -258,10 +303,12 @@ export function ContextPill({
       onClick={onClick}
     >
       <span style={{ fontSize: 12 }}>{icon}</span>
-      <span style={{ fontSize: 12, fontWeight: 600, color: color.text }}>{label}</span>
-      {badge && <span style={{ fontSize: 10, color: color.text, opacity: 0.6 }}>{badge}</span>}
+      <span style={{ fontSize: 12, fontWeight: 600 }}>{label}</span>
+      {badge && <span style={{ fontSize: 10 }}>{badge}</span>}
       {onRemove && (
         <button
+          aria-label={removeLabel}
+          title={removeLabel}
           onClick={(e) => {
             e.stopPropagation()
             onRemove()
@@ -270,9 +317,9 @@ export function ContextPill({
             width: 14,
             height: 14,
             borderRadius: "50%",
-            background: color.dot,
+            background: "color-mix(in srgb, var(--foreground) 14%, transparent)",
             border: "none",
-            color: "#fff",
+            color: "var(--foreground)",
             fontSize: 9,
             cursor: "pointer",
             display: "flex",
@@ -348,7 +395,7 @@ export function ModelSelector({
           <ChevronDown size={12} />
         </button>
       </PopoverTrigger>
-      <PopoverContent align="start" sideOffset={6} className="w-[260px] p-2">
+      <PopoverContent data-cmb-canvas-popover align="start" sideOffset={6} className="w-[260px] p-2">
         <div className="max-h-56 space-y-0.5 overflow-y-auto">
           {models.length > 0 ? (
             models.map((model) => {
@@ -437,6 +484,7 @@ export function ToolbarIcon({
         background: "none",
         border: "none",
         borderRadius: 6,
+        color: "var(--foreground)",
         cursor: "pointer",
         fontSize: 15
       }}
@@ -461,6 +509,8 @@ export function TweaksBtn({
     <button
       onClick={onClick}
       title={label}
+      aria-pressed={active}
+      className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
       style={{
         display: "flex",
         alignItems: "center",
@@ -471,7 +521,7 @@ export function TweaksBtn({
         fontWeight: 500,
         color: active ? "var(--foreground)" : "var(--muted-foreground)",
         background: active ? "var(--border)" : "transparent",
-        border: active ? "1px solid var(--border-emphasis)" : "1px solid transparent",
+        border: active ? "1px solid var(--foreground)" : "1px solid transparent",
         borderRadius: 7,
         cursor: "pointer",
         fontFamily: "inherit",

@@ -1,3 +1,4 @@
+import { maskFramedAttachmentBodies } from "./user-attachment-display"
 import { SKILL_USE_TAG_NAME } from "./skill-use-block"
 
 // ── Composer-injected transport decorations ───────────────────────────────────
@@ -74,7 +75,7 @@ export function stripUserInputTransportDecorations(content: string): string {
   } else {
     text = stripLegacyBuiltinBrowserInstructions(text) ?? text
   }
-  return text
+  return maskFramedAttachmentBodies(text)
     .replace(COORDINATOR_PREFIX_PATTERN, "")
     .replace(SLASH_COMMAND_PATTERN, "")
     .replace(SKILL_USE_BLOCK_PATTERN, " ")

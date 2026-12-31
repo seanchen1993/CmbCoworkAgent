@@ -8,7 +8,7 @@ export interface SubagentTaskInvocationIdentityInput {
   taskArgs?: unknown
 }
 
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (value === undefined) return "undefined"
   if (value === null || typeof value !== "object") return JSON.stringify(value)
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`

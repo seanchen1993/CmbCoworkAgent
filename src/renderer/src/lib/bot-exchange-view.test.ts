@@ -3,6 +3,18 @@ import { delegatedTaskReceipt, exchangeMessages } from "./bot-exchange-view"
 import type { BotExchange } from "../../../shared/bots/contracts"
 const tool = { id: "call", name: "bot_delegate", args: { taskId: "untrusted" } }
 describe("Bot exchange links", () => {
+  it("keeps filenames separate from Markdown and does not repeat a name already in the reply", () => {
+    const author = { id: "a", name: "A", color: "#123456", shape: "drop" as const }
+    const result = exchangeMessages([{
+      taskId: "one", sender: author, recipient: { ...author, id: "b" }, createdAt: 1,
+      message: "Check", state: "completed",
+      reply: { message: "已核对 `report.png`。", createdAt: 2, delivered: true,
+        fileNames: ["report.png", "[说明](example).md"] }
+    }])
+    expect(result[0]).not.toHaveProperty("fileNames")
+    expect(result[1]).toMatchObject({ message: "已核对 `report.png`。", fileNames: ["[说明](example).md"] })
+  })
+
   it("orders late replies between dispatches and keeps their identity across delivery", () => {
     const author = { id: "a", name: "A", color: "#123456", shape: "drop" as const }
     const first: BotExchange = {

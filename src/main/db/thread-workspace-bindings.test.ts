@@ -63,4 +63,17 @@ describe("persisted thread workspace bindings", () => {
       /task thread-malformed has invalid metadata/i
     )
   })
+  it("projects matching renderer provenance and skips malformed and stale bindings", () => {
+    const workspace = join(temporaryDirectory, "repo")
+    const approval = { path: workspace, canonicalPath: workspace }
+    threadDb.createThread("renderer-approved", { workspacePath: workspace, workspacePathProvenance: approval })
+    threadDb.createThread("renderer-mismatch", {
+      workspacePath: join(temporaryDirectory, "other"), workspacePathProvenance: approval
+    })
+    threadDb.createThread("renderer-relative", {
+      workspacePath: workspace, workspacePathProvenance: { path: workspace, canonicalPath: "relative" }
+    })
+    expect(threadDb.getRendererReadableThreadWorkspacePaths()).toEqual([approval])
+  })
+
 })

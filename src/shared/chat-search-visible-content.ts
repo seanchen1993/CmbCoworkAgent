@@ -3,6 +3,7 @@ import { readBtwReferences } from "./btw-references"
 import { projectMarkdownVisibleText, type MarkdownSearchProjection } from "./markdown-visible-text"
 import { buildStreamingMarkdownPreview } from "./streaming-markdown-preview"
 import { getSystemNoticePresentation, projectGoalNoticeVisibleText, systemNoticeBlockText } from "./goal-notice-presentation"
+import { displayControls, type DisplayControls } from "./user-attachment-display"
 import { parseSkillUseBlock } from "./skill-use-block"
 import { createChatSearchPlan } from "./chat-search-plan"
 import {
@@ -24,16 +25,17 @@ function projectSystemNoticeSearchText(text: string, trackSource = false): Markd
   return projectMarkdownVisibleText(notice.text, trackSource)
 }
 
-function parseUserTransportText(content: string): {
+function parseUserTransportText(content: string, controls?: DisplayControls): {
   visibleText: string
   skillName: string
   browserSelected: boolean
 } {
-  const skill = parseSkillUseBlock(content)
+  const skill = controls?.skill === false ? null : parseSkillUseBlock(content)
   let visibleText = skill?.rest ?? content
   const skillName = skill?.skillName ?? ""
 
   let browserSelected = false
+  if (controls?.browser === false) return { visibleText, skillName, browserSelected }
   const wrappedText = stripBuiltinBrowserInstructions(visibleText)
   if (wrappedText !== null) {
     browserSelected = true
@@ -113,7 +115,7 @@ export function projectVisibleChatSearchContentWithMetadata(
   }
   if (options.includeFoldedContent) {
     const plan = createChatSearchPlan(role, content)
-    const segments = plan.segments.map((segment) => projectChatSearchFragment(role, segment.raw))
+    const segments = plan.segments.map((segment) => projectChatSearchFragment(role, segment.raw, { controls: plan.attachmentControls }))
     return {
       text: segments.map((segment) => segment.text).join("\n"),
       truncated: plan.truncated || segments.some((segment) => segment.truncated)
@@ -148,7 +150,8 @@ export function projectVisibleChatSearchContentWithMetadata(
       truncated: projectedBlocks.some((block) => block.truncated)
     }
   }
-  const projected = blocks.map(parseUserTransportText)
+  const controls = displayControls(content)
+  const projected = blocks.map(text => parseUserTransportText(text, controls))
   const visibleText = projected.map((block) => block.visibleText).join("\n")
   const goalText = projectGoalUserText(visibleText)
   if (goalText) return { text: goalText, truncated: false }
@@ -159,11 +162,11 @@ export function projectVisibleChatSearchContentWithMetadata(
 export function projectChatSearchFragment(
   role: string,
   text: string,
-  { trackSource = false, sideUserContent }: { trackSource?: boolean; sideUserContent?: "text" | "blocks" } = {}
+  { trackSource = false, sideUserContent, controls }: { controls?: DisplayControls; trackSource?: boolean; sideUserContent?: "text" | "blocks" } = {}
 ): MarkdownSearchProjection {
   if (role === "system") return projectSystemNoticeSearchText(text, trackSource)
   if (role === "user") {
-    const { visibleText } = parseUserTransportText(text)
+    const { visibleText } = parseUserTransportText(text, controls)
     if (sideUserContent) return { text: sideUserContent === "text" ? readBtwReferences(visibleText).body : visibleText, truncated: false }
     return { text: projectGoalUserText(visibleText) ?? visibleText, truncated: false }
   }

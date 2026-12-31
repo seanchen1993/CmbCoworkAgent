@@ -2,6 +2,8 @@ import { existsSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import type { BotTask } from "../../shared/bots/contracts"
+import { botMemoryContext, botMemoryScopeLabel } from "../../shared/bots/memory-scope"
 import { BotMemoryService } from "./memory"
 import { botDirectory } from "./paths"
 
@@ -20,6 +22,34 @@ afterEach(async () => {
 })
 
 describe("Bot private memory", () => {
+  it("shares only shared memories across two projects and desktop private chat, preserving IM group scope", async () => {
+    const { memory } = setup()
+    const botId = "bot-a"
+    const task: BotTask = { id: "task", botId, threadId: "desktop", requestId: "request",
+      message: "Sapphire", state: "running", error: null, createdAt: 1, updatedAt: 1, origin: { kind: "user" } }
+    const scopes = [
+      botMemoryContext({ ...task, spaceId: "alpha" }),
+      botMemoryContext({ ...task, spaceId: "beta" }),
+      botMemoryContext(task)
+    ]
+    expect(scopes).toEqual([{ groupId: "space:alpha" }, { groupId: "space:beta" }, {}])
+    const shared = memory.write(botId, { name: "Sapphire shared", content: "Sapphire common", scope: { kind: "shared" } })
+    const own = scopes.map((context, index) =>
+      memory.writeInContext(botId, { name: `Sapphire ${index}`, content: `Sapphire fact ${index}` }, context))
+    expect(own.map(fact => botMemoryScopeLabel(fact.scope))).toEqual(["项目内", "项目内", "仅私聊"])
+    expect(botMemoryScopeLabel(shared.scope)).toBe("Bot 共享")
+    for (const [index, context] of scopes.entries()) {
+      const permitted = [shared.id, own[index].id].sort()
+      expect(memory.list(botId, context).map(fact => fact.id).sort()).toEqual(permitted)
+      expect((await memory.search(botId, "Sapphire", context)).map(fact => fact.id).sort()).toEqual(permitted)
+    }
+    expect(botMemoryContext({ ...task, spaceId: "alpha", mockSource: {
+      transport: "im", bindingId: "im-group", grantVersion: 1, conversationId: "group", audienceKey: "im:group",
+      eventId: "event", messageId: "message", senderId: "sender"
+    } })).toEqual({ groupId: "space:alpha" })
+    expect(botMemoryScopeLabel({ kind: "group", groupId: "im-group" })).toBe("群内")
+  })
+
   it("filters scope before search ranking and keeps both shared facts and each group's own facts", async () => {
     const { memory } = setup()
     const shared = memory.write("bot-a", {
@@ -409,4 +439,48 @@ describe("Bot private memory", () => {
     expect(() => memory.list("bot-a")).toThrow("格式")
     await expect(memory.search("bot-a", "sensitive")).rejects.toThrow("格式")
   })
+})
+
+it("a manual edit in one group leaves a private summary valid", () => {
+  const { memory } = setup()
+  const version = memory.editVersion("bot-a")
+  memory.writeInContext("bot-a", { name: "Test", content: "team" }, { groupId: "g" })
+  memory.applySummary("bot-a", version, [
+    {
+      action: "create",
+      type: "user",
+      filename: "user_a.md",
+      name: "name",
+      description: "test",
+      content: "personal"
+    }
+  ])
+  expect(memory.list("bot-a", {}).map((entry) => entry.content.trim())).toEqual(["personal"])
+})
+
+it("moving a memory invalidates summaries in both affected groups only", () => {
+  const { memory } = setup()
+  const initial = memory.write("a", {
+    name: "name",
+    content: "fact",
+    scope: { kind: "group", groupId: "g1" }
+  })
+  const epoch = (group: string) => memory.editVersion("a", group)
+  const before = [epoch("g1"), epoch("g2"), epoch("g3")]
+  const saved = memory.write("a", {
+    ...initial,
+    expectedVersion: initial.version,
+    scope: { kind: "group", groupId: "g2" }
+  })
+  expect(epoch("g1")).toBeGreaterThan(before[0])
+  expect(epoch("g2")).toBeGreaterThan(before[1])
+  expect(epoch("g3")).toBe(before[2])
+  const second = epoch("g2")
+  memory.remove("a", saved.id, saved.version)
+  expect(epoch("g2")).toBeGreaterThan(second)
+  expect(epoch("g3")).toBe(before[2])
+  const shared = memory.write("a", { name: "name", content: "shared", scope: { kind: "shared" } })
+  expect(epoch("g3")).toBeGreaterThan(before[2])
+  expect(memory.editVersion("a")).toEqual(epoch("g3"))
+  memory.remove("a", shared.id, shared.version)
 })

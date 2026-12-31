@@ -4,7 +4,9 @@ import { refreshDesignSnapshotRuntime } from "../../../shared/design-capture-run
 
 self.onmessage = (event: MessageEvent<string>) => {
   try {
-    self.postMessage({ html: decorateDesignNodes(ensureEditMode(refreshDesignSnapshotRuntime(event.data))) })
+    self.postMessage({
+      html: decorateDesignNodes(ensureEditMode(refreshDesignSnapshotRuntime(event.data)), { preview: true })
+    })
   } catch (error) {
     self.postMessage({ error: error instanceof Error ? error.message : String(error) })
   }

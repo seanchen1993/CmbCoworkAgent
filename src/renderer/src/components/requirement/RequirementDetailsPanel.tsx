@@ -1,3 +1,9 @@
+import type {
+  RefreshRequirementDesignSourceRequest,
+  RequirementDesignPageRecord,
+  RequirementDesignSourceStatusResult
+} from "../../../../shared/requirement-design-source"
+import { RequirementDesignPagePreview, RequirementDesignSourceCard } from "./RequirementDesignSourceCard"
 import { useEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
@@ -12,10 +18,8 @@ import {
   PanelRightClose,
   RotateCcw,
   Send,
-  Trash2,
   WandSparkles
 } from "lucide-react"
-import { SubagentStreamPanel } from "@/components/chat/SubagentStreamPanel"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -45,7 +49,7 @@ import type {
   RequirementPrdManifest,
   RequirementRecord
 } from "./requirement-data"
-import { getRequirementPrototypeFunctionKey, isRequirementSpacePublished } from "./requirement-data"
+import { getRequirementPrototypeFunctionKey, isCanvasPrototypeFile } from "./requirement-data"
 import {
   RequirementFunctionCard,
   RequirementPrototypeAction,
@@ -54,6 +58,7 @@ import {
 import { RequirementFunctionWorkspace } from "./RequirementFunctionWorkspace"
 import { RequirementPrdSummaryCard } from "./RequirementPrdSummaryCard"
 import { RequirementStatusTags } from "./RequirementStatusTags"
+import { RequirementResetDialog } from "./RequirementResetDialog"
 import { RequirementDevelopmentActions } from "./RequirementDevelopmentActions"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { REQUIREMENT_SPACE_LIST_EVENT } from "./requirement-navigation"
@@ -63,7 +68,7 @@ function normalizeClickableRequirementUrl(value: string): string {
   return value.trim().replace(/[。！？，；、]+$/u, "")
 }
 
-export type RequirementPreviewTab = "expert-process" | "source" | "prd"
+export type RequirementPreviewTab = "source" | "prd"
 export type RequirementPrototypeStatus = {
   functionInfo: RequirementPrdManifest["functions"][number]
   prototypePath: string
@@ -85,12 +90,17 @@ type RequirementDetailsPanelProps = {
   sourcePreviewLoading: boolean
   sourcePreviewError: string | null
   sourceDocumentFiles: Array<{ path: string; size?: number }>
+  designStatus: RequirementDesignSourceStatusResult | null
+  designRefreshing: boolean
+  manifestHash?: string
+  onLoadDesignStatus: () => Promise<void>
+  onRefreshDesignSource: (replacements?: RefreshRequirementDesignSourceRequest["replacements"]) => Promise<void>
+  onBindDesignPage: (functionInfo: RequirementPrdManifest["functions"][number], pageKey: string) => Promise<void>
+  onOpenDesignSource: (page: RequirementDesignPageRecord) => void
   manifestLoading: boolean
   manifestError: string | null
   statusRefreshing: boolean
   conversationLoading: boolean
-  tokenSaving: boolean
-  publishRequestQueued: boolean
   prdGenerationCompleted: boolean
   prototypeCompleted: boolean
   fullPrdDesignEntry: RequirementDesignEntry | null
@@ -100,10 +110,8 @@ type RequirementDetailsPanelProps = {
   generatedPrototypeCount: number
   skippedPrototypeCount: number
   prdPreviewReloadToken: number
-  showExpertProcess: boolean
   onPreviewTabChange: (tab: RequirementPreviewTab) => void
   onFunctionWorkspaceChange: (open: boolean) => void
-  onFocusExpertProcess: () => void
   onRefreshStatus: () => void | Promise<void>
   onCollapse: () => void
   onReloadSource: () => void | Promise<void>
@@ -225,12 +233,14 @@ function PrototypeHtmlPreview({
   filePath,
   reloadToken,
   workspacePath,
+  onOpenDesign,
   fit = "thumbnail"
 }: {
   threadId: string
   filePath: string
   reloadToken: number
   workspacePath: string
+  onOpenDesign?: () => void
   fit?: "thumbnail" | "fill"
 }): React.JSX.Element {
   const previewKey = `${threadId}:${filePath}:${reloadToken}`
@@ -240,6 +250,7 @@ function PrototypeHtmlPreview({
     error: false
   })
   useEffect(() => {
+    if (isCanvasPrototypeFile(filePath)) return
     let cancelled = false
     void readRequirementWorkspaceTextFile(threadId, filePath, {
       lanePrefix: "requirement-prototype-html",
@@ -256,6 +267,12 @@ function PrototypeHtmlPreview({
       cancelled = true
     }
   }, [filePath, previewKey, threadId])
+  if (isCanvasPrototypeFile(filePath)) {
+    return <div className="flex h-full flex-col items-center justify-center gap-2 px-3 text-center text-xs text-muted-foreground">
+      <p>画布原型请前往设计模式预览</p>
+      {onOpenDesign && <Button size="sm" onClick={onOpenDesign}>前往设计模式</Button>}
+    </div>
+  }
   if (preview.key === previewKey && preview.error) {
     return (
       <div className="flex h-full items-center justify-center px-3 text-center text-[11px] text-destructive">
@@ -334,13 +351,15 @@ function FullPrdPrototypeCard({
   threadId,
   reloadToken,
   workspacePath,
-  description
+  description,
+  onOpenDesign
 }: {
   filePath: string
   threadId: string
   reloadToken: number
   workspacePath: string
   description: string
+  onOpenDesign: () => void
 }): React.JSX.Element {
   return (
     <section className="overflow-hidden rounded-xl border border-violet-500/30 bg-background-elevated shadow-sm">
@@ -357,6 +376,7 @@ function FullPrdPrototypeCard({
           threadId={threadId}
           reloadToken={reloadToken}
           workspacePath={workspacePath}
+          onOpenDesign={onOpenDesign}
           fit="fill"
         />
       </div>
@@ -376,12 +396,17 @@ export function RequirementDetailsPanel({
   sourcePreviewLoading,
   sourcePreviewError,
   sourceDocumentFiles,
+  designStatus,
+  designRefreshing,
+  manifestHash,
+  onLoadDesignStatus,
+  onRefreshDesignSource,
+  onBindDesignPage,
+  onOpenDesignSource,
   manifestLoading,
   manifestError,
   statusRefreshing,
   conversationLoading,
-  tokenSaving,
-  publishRequestQueued,
   prdGenerationCompleted,
   prototypeCompleted,
   fullPrdDesignEntry,
@@ -391,10 +416,8 @@ export function RequirementDetailsPanel({
   generatedPrototypeCount,
   skippedPrototypeCount,
   prdPreviewReloadToken,
-  showExpertProcess,
   onPreviewTabChange,
   onFunctionWorkspaceChange,
-  onFocusExpertProcess,
   onRefreshStatus: handleRefreshStatus,
   onCollapse,
   onReloadSource: loadSourcePreview,
@@ -448,6 +471,26 @@ export function RequirementDetailsPanel({
           getRequirementPrototypeFunctionKey(selectedFunction)
       )
     : undefined
+  const activeFunction = selectedPrototypeStatus?.functionInfo ?? selectedFunction
+  const selectedBoundPage = requirement.designSource?.pages.find(page => page.pageKey === activeFunction?.prototypeDesignPageKey)
+  const controlledStatus = designStatus?.success ? designStatus.pages : []
+  const selectedPageStatus = controlledStatus.find(page => page.pageKey === selectedBoundPage?.pageKey)
+  const selectedPageUnavailable = selectedPageStatus?.state === "missing" || selectedPageStatus?.state === "replaced"
+  const renderBoundPage = (page: RequirementDesignPageRecord, functionInfo: RequirementPrdManifest["functions"][number]) => {
+    const status = controlledStatus.find(entry => entry.pageKey === page.pageKey)
+    const unavailable = status?.state === "missing" || status?.state === "replaced"
+    return <RequirementDesignPagePreview
+      key={`${page.pageKey}:${status?.state ?? ""}:${status?.snapshotHash ?? ""}:${page.reviewSnapshot?.generationId ?? ""}:${functionInfo.htmlFile}`}
+      reqId={requirement.id} page={page}
+      view={unavailable ? "snapshot" : "live"} fallback
+      onOpenDesign={unavailable ? undefined : () => requestPrototypeDesign(functionInfo)}
+    />
+  }
+  const sourceCard = requirement.designSource ? <RequirementDesignSourceCard
+    requirement={requirement} manifest={requirementSpaceManifest} status={designStatus}
+    refreshing={designRefreshing} onLoad={onLoadDesignStatus} onRefresh={onRefreshDesignSource}
+    onOpenWorkspaceFile={openWorkspaceFilePreview} onOpenDesign={onOpenDesignSource}
+  /> : null
   const hasFullPrdDesignSession = Boolean(fullPrdDesignEntry?.htmlId)
   const fullPrdPrototypeGenerated = Boolean(fullPrdDesignEntry?.htmlFile?.trim())
   const prototypeDesignCompleted = hasFullPrdDesignSession
@@ -571,12 +614,9 @@ export function RequirementDetailsPanel({
         value={previewTab}
         onValueChange={(value) => {
           const nextTab: RequirementPreviewTab =
-            value === "expert-process" ? "expert-process" : value === "prd" ? "prd" : "source"
+            value === "prd" ? "prd" : "source"
           onPreviewTabChange(nextTab)
           setSelectedFunction(null)
-          if (nextTab === "expert-process") {
-            onFocusExpertProcess()
-          }
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
@@ -590,11 +630,6 @@ export function RequirementDetailsPanel({
                 {
                   value: "source",
                   label: "初始需求信息",
-                  enabled: true
-                },
-                {
-                  value: "expert-process",
-                  label: "专家思考过程",
                   enabled: true
                 },
                 {
@@ -714,11 +749,21 @@ export function RequirementDetailsPanel({
                 : undefined
             }
           />
-        ) : selectedFunction ? (
+        ) : selectedFunction && activeFunction ? (
           <RequirementFunctionWorkspace
+            key={getRequirementPrototypeFunctionKey(activeFunction)}
             requirement={requirement}
-            title={selectedFunction.name || "未命名功能"}
-            filePath={normalizeRequirementPrdFilePath(selectedFunction.file)}
+            title={activeFunction.name || "未命名功能"}
+            filePath={normalizeRequirementPrdFilePath(activeFunction.file)}
+            prototypeDesignPageKey={activeFunction.prototypeDesignPageKey}
+            prototypeKind={selectedBoundPage?.selector.kind}
+            manifestHash={manifestHash}
+            onStaleManifest={loadRequirementSpaceManifest}
+            prototypeBinding={requirement.designSource ? (
+              <DesignPageBindingPicker functionInfo={activeFunction} source={requirement.designSource}
+                status={designStatus} disabled={!manifestHash || conversationLoading}
+                onBind={onBindDesignPage} />
+            ) : undefined}
             threadId={threadId}
             prototypeGenerated={
               (selectedPrototypeStatus?.generated ?? false) ||
@@ -738,6 +783,7 @@ export function RequirementDetailsPanel({
             }
             workspacePath={workspacePath}
             prototypePreview={
+              selectedBoundPage ? renderBoundPage(selectedBoundPage, activeFunction) :
               selectedPrototypeStatus?.generated && threadId ? (
                 <PrototypeHtmlPreview
                   threadId={threadId}
@@ -797,45 +843,19 @@ export function RequirementDetailsPanel({
                 : undefined
             }
             onRequestPrototypeDesign={
-              hasFullPrdDesignSession
+              hasFullPrdDesignSession || selectedPageUnavailable || (requirement.designSource && !selectedBoundPage)
                 ? undefined
                 : () => {
                     const startDesign = (): void => {
-                      if (selectedPrototypeStatus?.skipped) {
-                        updatePrototypeFunctionDesign(selectedFunction, "1")
-                      }
-                      requestPrototypeDesign(selectedFunction)
+                      if (selectedPrototypeStatus?.skipped) updatePrototypeFunctionDesign(activeFunction, "1")
+                      requestPrototypeDesign(activeFunction)
                     }
-                    if (selectedFunction.htmlId?.trim()) startDesign()
+                    if (activeFunction.htmlId?.trim()) startDesign()
                     else confirmWorkflowStart("design", startDesign)
                   }
             }
           />
         ) : null}
-
-        <TabsContent
-          value="expert-process"
-          className={cn(
-            "m-0 min-h-0 flex-1 overflow-hidden bg-background-elevated",
-            (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
-          )}
-        >
-          {showExpertProcess ? (
-            <SubagentStreamPanel showCloseButton={false} />
-          ) : (
-            <div className="flex h-full min-h-[260px] items-center justify-center px-6 py-10 text-center">
-              <div className="flex max-w-xs flex-col items-center">
-                <div className="mb-4 flex size-14 items-center justify-center rounded-full border border-status-info/25 bg-status-info/10 text-status-info">
-                  <Brain className="size-7" strokeWidth={1.7} />
-                </div>
-                <div className="text-sm font-semibold text-foreground">暂无专家执行记录</div>
-                <div className="mt-1.5 text-xs leading-5 text-muted-foreground">
-                  Agent 分析启动后，执行过程会显示在这里；简单需求可能直接完成，不产生专家思考记录
-                </div>
-              </div>
-            </div>
-          )}
-        </TabsContent>
 
         <TabsContent
           value="source"
@@ -844,6 +864,7 @@ export function RequirementDetailsPanel({
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
+          {previewTab === "source" && sourceCard && <div className="px-4 pt-4">{sourceCard}</div>}
           {sourcePreviewLoading ? (
             <div className="flex h-full min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-primary" />
@@ -878,7 +899,7 @@ export function RequirementDetailsPanel({
                         等模型。
                       </li>
                       <li>
-                        开启 YOLO 模式（对话框右上角 →
+                        开启 YOLO 模式（中间底部的输入对话框的右上角 →
                         更多会话设置）后，文件写入将自动执行，无需逐次审批。
                       </li>
                     </ol>
@@ -974,6 +995,7 @@ export function RequirementDetailsPanel({
             (selectedFunction || fullPrdWorkspaceOpen) && "hidden"
           )}
         >
+          {previewTab === "prd" && sourceCard && <div className="px-4 pt-4">{sourceCard}</div>}
           {manifestLoading && !prdGenerationCompleted ? (
             <div className="flex h-full min-h-[260px] items-center justify-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin text-primary" />
@@ -1020,11 +1042,6 @@ export function RequirementDetailsPanel({
               <RequirementPrdSummaryCard
                 prd={requirementSpaceManifest.prd}
                 fallbackName={requirement.title}
-                onOpenFile={() =>
-                  openWorkspaceFilePreview(
-                    normalizeRequirementPrdFilePath(requirementSpaceManifest.prd.file)
-                  )
-                }
                 onRevealFile={() => revealRequirementFile(requirementSpaceManifest.prd.file)}
                 onOpenDetails={() => setFullPrdWorkspaceOpen(true)}
               >
@@ -1061,7 +1078,7 @@ export function RequirementDetailsPanel({
                           type="button"
                           variant="outline"
                           size="sm"
-                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:bg-destructive/10 hover:text-destructive"
+                          className="h-7 gap-1 px-2 text-[11px] text-destructive hover:text-destructive"
                           hint={REQUIREMENT_ACTION_HINTS.resetDesign}
                           disabled={batchStarting || clearStarting}
                           onClick={() => {
@@ -1069,11 +1086,11 @@ export function RequirementDetailsPanel({
                             setClearDialogOpen(true)
                           }}
                         >
-                          <Trash2 className="size-3" />
-                          重置原型
+                          <RotateCcw className="size-3" />
+                          重置
                         </RequirementActionButton>
                       ) : null}
-                      <RequirementActionButton
+                      {!requirement.designSource && <RequirementActionButton
                         type="button"
                         size="sm"
                         className="h-7 gap-1 px-2 text-[11px]"
@@ -1112,8 +1129,8 @@ export function RequirementDetailsPanel({
                             ? "查看原型设计"
                             : "继续原型设计"
                           : "批量设计原型"}
-                      </RequirementActionButton>
-                      {!hasPrototypeDesignSession ? (
+                      </RequirementActionButton>}
+                      {!requirement.designSource && !hasPrototypeDesignSession ? (
                         <Button
                           type="button"
                           variant="outline"
@@ -1137,26 +1154,22 @@ export function RequirementDetailsPanel({
                       <span
                         className={cn(
                           "inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold",
-                          isRequirementSpacePublished(requirementSpaceManifest)
+                          requirementSpaceManifest.prd.prDetailUrl?.trim()
                             ? "bg-status-nominal/10 text-status-nominal"
                             : "bg-amber-500/10 text-status-warning"
                         )}
                       >
-                        {isRequirementSpacePublished(requirementSpaceManifest)
-                          ? "已发布"
-                          : publishRequestQueued
-                            ? "发布中"
-                            : "待发布"}
+                        {requirementSpaceManifest.prd.prDetailUrl?.trim() ? "已发布" : "待发布"}
                       </span>
                     </div>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      {isRequirementSpacePublished(requirementSpaceManifest)
+                      {requirementSpaceManifest.prd.prDetailUrl?.trim()
                         ? "需求已写入需求空间3.0，可进入详情页查看。"
                         : "发布之后，其他同事可在【需求空间3.0Tab】里选择到你的需求～"}
                     </p>
                   </div>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                    {isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
@@ -1182,37 +1195,22 @@ export function RequirementDetailsPanel({
                         </Tooltip>
                       </TooltipProvider>
                     ) : null}
-                    {!isRequirementSpacePublished(requirementSpaceManifest) ? (
+                    {prdGenerationCompleted && !requirementSpaceManifest.prd.prDetailUrl?.trim() ? (
                       <TooltipProvider delayDuration={180}>
                         <Tooltip>
                           <TooltipTrigger asChild>
-                            <span className="inline-flex">
-                              <Button
-                                type="button"
-                                size="sm"
-                                disabled={tokenSaving || publishRequestQueued}
-                                className="h-7 gap-1 rounded-md px-2 text-[11px]"
-                                onClick={handlePublishToRequirementSpace}
-                              >
-                                {tokenSaving || publishRequestQueued ? (
-                                  <Loader2 className="size-3 animate-spin" />
-                                ) : (
-                                  <Send className="size-3" />
-                                )}
-                                {tokenSaving
-                                  ? "验证身份中"
-                                  : publishRequestQueued
-                                    ? "发布请求已发送"
-                                    : "发布到需求空间3.0"}
-                              </Button>
-                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-7 gap-1 rounded-md px-2 text-[11px]"
+                              onClick={handlePublishToRequirementSpace}
+                            >
+                              <Send className="size-3" />
+                              发布到需求空间3.0
+                            </Button>
                           </TooltipTrigger>
                           <TooltipContent side="top" className="max-w-64 text-xs leading-relaxed">
-                            {tokenSaving
-                              ? "正在验证身份令牌，请稍候。"
-                              : publishRequestQueued
-                                ? "发布请求已提交到当前会话，请等待处理完成。"
-                                : "发布规范化 PRD 到需求空间3.0。已有身份令牌时直接发布，未配置时将先引导填写。"}
+                            发布规范化 PRD 到需求空间3.0。进度请在对话中查看。
                           </TooltipContent>
                         </Tooltip>
                       </TooltipProvider>
@@ -1239,7 +1237,7 @@ export function RequirementDetailsPanel({
                   <div>
                     <h4 className="text-xs font-semibold text-foreground">需求开发</h4>
                     <p className="mt-1 text-[11px] leading-4 text-muted-foreground">
-                      基于当前需求内容进入开发流程。
+                      携带当前需求内容，进入项目模式，开启开发流程
                     </p>
                   </div>
                   <RequirementDevelopmentActions
@@ -1260,6 +1258,7 @@ export function RequirementDetailsPanel({
                   reloadToken={prdPreviewReloadToken}
                   workspacePath={workspacePath}
                   description="基于完整 PRD 生成，不属于某个单独功能"
+                  onOpenDesign={() => void runBatchPrototypeDesign([], "full-prd")}
                 />
               ) : null}
 
@@ -1278,14 +1277,12 @@ export function RequirementDetailsPanel({
                       const prototypeStatus = prototypeStatusByFunction.get(
                         getRequirementPrototypeFunctionKey(functionInfo)
                       )
+                      const boundPage = requirement.designSource?.pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)
                       return (
                         <RequirementFunctionCard
                           key={`${functionInfo.fr}-${functionInfo.file}`}
                           functionInfo={functionInfo}
                           onRevealFile={revealRequirementFile}
-                          onPreviewFile={(filePath) =>
-                            openWorkspaceFilePreview(normalizeRequirementPrdFilePath(filePath))
-                          }
                           onOpenDetails={
                             functionInfo.file ? () => setSelectedFunction(functionInfo) : undefined
                           }
@@ -1294,15 +1291,13 @@ export function RequirementDetailsPanel({
                               <FullPrdModeFunctionNotice />
                             ) : prototypeStatus?.generated && threadId && !selectedFunction ? (
                               <div className="absolute inset-0 overflow-hidden bg-background-elevated">
-                                <PrototypeHtmlPreview
+                                {boundPage ? renderBoundPage(boundPage, functionInfo) : <PrototypeHtmlPreview
                                   filePath={prototypeStatus.prototypePath}
                                   threadId={threadId}
                                   reloadToken={prdPreviewReloadToken}
                                   workspacePath={workspacePath}
-                                />
-                                <div className="absolute left-1.5 top-1.5 z-10">
-                                  <PrototypeScopeBadge scope="function" />
-                                </div>
+                                  onOpenDesign={() => requestPrototypeDesign(functionInfo)}
+                                />}
                                 <RequirementPrototypeMenu
                                   needDesign={functionInfo.needDesign}
                                   disabled={false}
@@ -1310,6 +1305,15 @@ export function RequirementDetailsPanel({
                                     updatePrototypeFunctionDesign(functionInfo, needDesign)
                                   }
                                   onDesign={() => {
+                                    if (boundPage) {
+                                      const status = controlledStatus.find(page => page.pageKey === boundPage.pageKey)
+                                      if (status?.state === "missing" || status?.state === "replaced") {
+                                        setSelectedFunction(functionInfo)
+                                        return
+                                      }
+                                      requestPrototypeDesign(functionInfo)
+                                      return
+                                    }
                                     const startDesign = (): void => {
                                       updatePrototypeFunctionDesign(functionInfo, "1")
                                       requestPrototypeDesign(functionInfo)
@@ -1324,6 +1328,8 @@ export function RequirementDetailsPanel({
                                   className="absolute right-1 top-1 z-10 bg-background-elevated/90 shadow-sm backdrop-blur-sm"
                                 />
                               </div>
+                            ) : requirement.designSource ? (
+                              <Button variant="outline" size="sm" onClick={() => setSelectedFunction(functionInfo)}>关联设计页面</Button>
                             ) : (
                               <RequirementPrototypeAction
                                 needDesign={functionInfo.needDesign}
@@ -1394,7 +1400,9 @@ export function RequirementDetailsPanel({
                 : "确认开始原型设计？"}
             </DialogTitle>
             <DialogDescription className="pt-2 leading-6">
-              {"请确认当前 PRD 已完整、规范，并可作为后续工作的基准。开始原型设计或开发后，若重新规范 PRD，已有的原型设计和开发会话也会被重置，请谨慎操作。"}
+              {requirement.designSource && workflowConfirmKind === "development"
+                ? "请确认以已同步的 PRD 作为本次开发的基准。"
+                : "请确认当前 PRD 已完整、规范，并可作为后续工作的基准。开始原型设计或开发后，若重新规范 PRD，已有的原型设计和开发会话也会被重置，请谨慎操作。"}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1422,64 +1430,55 @@ export function RequirementDetailsPanel({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <Dialog
-        open={clearDialogOpen}
-        onOpenChange={(open) => {
-          if (!clearStarting) setClearDialogOpen(open)
-        }}
-      >
-        <DialogContent className="rounded-2xl sm:max-w-[460px]">
-          <DialogHeader>
-            <DialogTitle>
-              {clearTargetFunction ? "确认重置这个功能的设计？" : "确认重置全部设计？"}
-            </DialogTitle>
-            <DialogDescription className="pt-2 leading-6">
-              {clearTargetFunction
-                ? "重置后将删除工作区中与这个功能原型相关的文件和文件夹，同时删除关联的设计会话及全部历史记录。此操作不可恢复。"
-                : "重置后将删除工作区中与当前需求原型相关的文件和文件夹，同时删除所有关联的设计会话及全部历史记录。此操作不可恢复。"}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={clearStarting}
-              onClick={() => setClearDialogOpen(false)}
-            >
-              取消
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={clearStarting}
-              onClick={() => {
-                setClearStarting(true)
-                void Promise.resolve(
-                  clearTargetFunction
-                    ? clearPrototypeFunction(clearTargetFunction)
-                    : clearPrototypeDesign()
-                )
-                  .then(() => {
-                    setClearDialogOpen(false)
-                    toast.success("设计已重置")
-                  })
-                  .catch((error) => {
-                    console.error("[RequirementDetailsPanel] Failed to clear design:", error)
-                    toast.error(error instanceof Error ? error.message : "重置设计失败")
-                  })
-                  .finally(() => setClearStarting(false))
-              }}
-            >
-              {clearStarting ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="size-3.5" />
-              )}
-              确认重置
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RequirementResetDialog open={clearDialogOpen} onOpenChange={setClearDialogOpen}
+        kind="design" functionOnly={Boolean(clearTargetFunction)} preserveDesign={Boolean(requirement.designSource)}
+        onBusyChange={setClearStarting}
+        onReset={() => clearTargetFunction ? clearPrototypeFunction(clearTargetFunction) : clearPrototypeDesign()} />
     </aside>
+  )
+}
+
+function DesignPageBindingPicker({ functionInfo, source, status, disabled, onBind }: {
+  functionInfo: RequirementPrdManifest["functions"][number]
+  source: NonNullable<RequirementRecord["designSource"]>
+  status: RequirementDesignSourceStatusResult | null
+  disabled: boolean
+  onBind: (functionInfo: RequirementPrdManifest["functions"][number], pageKey: string) => Promise<void>
+}): React.JSX.Element {
+  const [selection, setSelection] = useState("")
+  const [binding, setBinding] = useState(false)
+  const busy = useRef(false)
+  const pages = status?.success ? status.pages : []
+  const boundStatus = pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)
+  const pickable = new Set(pages.filter(page => page.livePreviewAvailable &&
+    !["missing", "replaced", "busy"].includes(page.state)).map(page => page.pageKey))
+  const selected = pickable.has(selection) ? selection : ""
+  return (
+    <div className="space-y-1 border-b p-2 text-xs">
+      {boundStatus?.state === "moved" && <p>来源工作区已移动，可重新关联当前页面更新位置。</p>}
+      {boundStatus?.state === "missing" && <p>来源页面已缺失，可选择其他已验证页面或查看已同步快照。</p>}
+      {boundStatus?.state === "replaced" && <p>来源页面已替换，请在「设计来源」确认新页面后重新生成需求。</p>}
+      <div className="flex items-center gap-2">
+        <select aria-label="关联设计页面" className="min-w-0 flex-1 rounded border bg-background p-1.5"
+          disabled={disabled || binding || Boolean(source.pendingGeneration)} value={selected}
+          onChange={event => setSelection(event.target.value)}>
+          <option value="">{source.pages.find(page => page.pageKey === functionInfo.prototypeDesignPageKey)?.title ?? "选择设计来源页面"}</option>
+          {source.pages.filter(page => pickable.has(page.pageKey)).map(page =>
+            <option key={page.pageKey} value={page.pageKey}>{page.title}</option>
+          )}
+        </select>
+        <Button size="sm" variant="outline" disabled={!selected || disabled || binding || Boolean(source.pendingGeneration)}
+          onClick={() => {
+            if (busy.current) return
+            busy.current = true
+            setBinding(true)
+            void onBind(functionInfo, selected).then(() => {
+              setSelection("")
+              toast.success("设计页面已关联")
+            }).catch(error => toast.error(error instanceof Error ? error.message : String(error)))
+              .finally(() => { busy.current = false; setBinding(false) })
+          }}>{binding ? "正在关联…" : "关联设计页面"}</Button>
+      </div>
+    </div>
   )
 }

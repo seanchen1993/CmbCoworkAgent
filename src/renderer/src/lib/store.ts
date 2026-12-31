@@ -1,3 +1,9 @@
+import type { BotMarketItem } from "../../../shared/bots/templates"
+import { compareCursors, isSidebarChat, SIDEBAR_EXACT_FIELDS, type SidebarCursor } from "../../../shared/chat-sidebar"
+import { matchesPin, sidebarIdentity } from "./chat-sidebar-directory"
+import { invalidateSidebarRow } from "./chat-sidebar-events"
+import { forgetChatVisit, recordChatVisit } from "./chat-visits"
+import type { SidebarGuard } from "../../../shared/chat-sidebar"
 import type { ChatProject, ChatProjectChange } from "../../../shared/chat-project"
 import {
   compatibleWorkerProviderIdentity,
@@ -37,7 +43,8 @@ import {
   mergeThreadDirectoryFirstPage
 } from "./thread-directory-pagination"
 import { queueStorageKey } from "./queued-message-content"
-import { botConversationDraftKey, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
+import { clearBotWorkDrafts, botThreadDraftKey, clearOrdinaryImageDrafts } from "./bot-draft-storage"
+import { clearBotEditorLayout } from "./bot-editor-layout"
 import { LOCAL_BOT_HOST_ID } from "../../../shared/bots/contracts"
 import type { BotConversationDeletionOutcome } from "../../../shared/bots/conversation"
 import {
@@ -60,9 +67,11 @@ import { DEFAULT_STARTUP_VIEW, type StartupView } from "../../../shared/startup-
 import { useChatSourceNavigation } from "./chat-source-navigation"
 import { isBtwThreadId } from "../../../shared/btw-chat"
 import type { WorkflowAgentView, WorkflowRunView } from "./workflow-run-view"
+import { workflowResultIsString } from "../../../shared/workflow-card"
 import { isCompactToolDisplayEnabled } from "./compact-tool-preference"
 import type { OrdinaryPreviewSession } from "../components/panels/RightPanel"
 import { compactWorkspaceRequestPath } from "./resource-preview-paths"
+import type { MarketPanelTab } from "../../../shared/market-navigation"
 
 const MAX_WORKER_FOCUS_MESSAGES = 2_000
 const MAX_WORKER_SIGNATURE_CHARS = 512
@@ -85,7 +94,7 @@ export function applyCommittedBotWorkDeletion(work: NonNullable<BotConversationD
   runBestEffortCommittedDeletionCleanups([
     {
       label: "Failed to remove deleted Bot work draft",
-      run: () => globalThis.localStorage.removeItem(botConversationDraftKey(LOCAL_BOT_HOST_ID, work.botId, work.workId))
+      run: () => clearBotWorkDrafts(LOCAL_BOT_HOST_ID, work.botId, work.workId)
     }
   ])
 }
@@ -99,6 +108,10 @@ export function retireRendererThread(threadId: string, deferDirectoryUpdate = fa
     {
       label: "Failed to remove deleted thread queue",
       run: () => window.localStorage.removeItem(queueStorageKey(threadId))
+    },
+    {
+      label: "Failed to remove deleted Bot editor layout",
+      run: () => clearBotEditorLayout("private:" + threadId)
     },
     {
       label: "Failed to remove deleted thread draft",
@@ -150,6 +163,8 @@ export function applyCommittedThreadDeletion(
 ): void {
   // Advance the epoch again at commit so a stale page cannot resurrect the row.
   if (!isBtwThreadId(threadId)) markThreadDirectoryMutation(threadId)
+  invalidateSidebarRow(threadId, true)
+  forgetChatVisit(threadId)
   const retiredChildren = new Set(deletedSideThreadIds)
   for (const child of useAppStore.getState().sideThreads.values()) {
     if (child.metadata?.btwParentId === threadId) retiredChildren.add(child.thread_id)
@@ -182,6 +197,7 @@ function getThreadDirectoryIndex(threads: readonly Thread[]): ReadonlyMap<string
 }
 
 function markThreadDirectoryMutation(threadId: string): void {
+  invalidateSidebarRow(threadId)
   threadDirectoryMutationEpoch += 1
   threadDirectoryMutationEpochById.set(threadId, threadDirectoryMutationEpoch)
 }
@@ -982,6 +998,7 @@ type MainView =
   | "market"
   | "design-market"
   | "kanban"
+  | "product"
   | "design"
   | "harness"
   | "claudecode"
@@ -993,10 +1010,12 @@ interface ThreadNavigationOptions {
 
 interface ThreadCreationOptions extends ThreadNavigationOptions {
   newWorkspaceProject?: ChatProject
+  sidebarGuard?: SidebarGuard
   selectIf?: () => boolean
 }
 
 interface ThreadDirectoryLoadOptions {
+  waitForLatest?: boolean
   selectInitialThread?: boolean
   canSelectInitialThread?: () => boolean
 }
@@ -1050,6 +1069,9 @@ export type RightModule = "work" | "preview" | "git" | "browser" | "btw"
 /** Focus on one dynamic-workflow subagent's live tool stream. Keyed by the PARENT
  * threadId (the live panel's thread) + the run's agentIndex. Display-only. */
 export interface WorkflowAgentFocusView {
+  resultIsString?: boolean
+  /** Read only when live progress clears. Files share their originating tab's reference. */
+  finished?: { current?: Pick<WorkflowAgentView, "status" | "durationMs" | "error" | "resultIsString"> }
   runStartedAtMs?: number
   /** An inspector tab stays on the selected attempt when switching display modes. */
   pinnedAttempt?: true
@@ -1193,6 +1215,27 @@ export function workflowInspectorTabId(focus: WorkflowInspectorFocus): string {
   return JSON.stringify([focus.runId, focus.kind === "phase" ? null : focus.agentIndex])
 }
 
+// A follow-up clears the live run. Keep the final display fields on tabs opened while it ran.
+export function rememberFinishedWorkflowAgents(
+  threadId: string, run: Pick<WorkflowRunView, "runId" | "startedAtMs" | "agents">
+): void {
+  const { workflowInspectorTabs: tabs, workflowAgentFocusView: active } = useAppStore.getState()
+  // Replacing a focus object navigates away from an auxiliary conversation.
+  const finish = (view: WorkflowInspectorFocus): void => {
+    const focus = view.kind === "file" ? view.agent : view
+    if (focus.kind !== undefined || !focus.finished || focus.finished.current ||
+        focus.runId !== run.runId || focus.runStartedAtMs !== run.startedAtMs) return
+    const agent = run.agents.find(item => item.agentIndex === focus.agentIndex)
+    if (!agent || agent.status === "running") return
+    focus.finished.current = { status: agent.status, durationMs: agent.durationMs,
+      error: agent.error, resultIsString: workflowResultIsString(agent) }
+  }
+  if (active?.threadId === threadId) finish(active)
+  if (tabs?.threadId !== threadId) return
+  for (const tab of tabs.open) finish(tab.focus)
+  for (const tab of tabs.closed) finish(tab.focus)
+}
+
 function addWorkflowInspectorTab(
   saved: WorkflowInspectorTabs | null | undefined,
   focus: WorkflowInspectorFocus,
@@ -1238,6 +1281,8 @@ interface AppState {
   threads: Thread[]
   sideThreads: ReadonlyMap<string, Thread>
   currentThreadId: string | null
+  chatSelectionRevision: number
+  automaticChatSelection?: boolean
   threadDirectoryHasMore: boolean
   threadDirectoryLoadingMore: boolean
 
@@ -1261,6 +1306,7 @@ interface AppState {
 
   // Split view for inspecting a single coordinator worker stream.
   workerFocusView: WorkerFocusView | null
+  workerToolPhases?: import("../../../types").WorkerToolPhaseEvent
   workerFocusMessagesThreadId: string | null
   workerFocusMessages: Message[]
   workerFocusMessagesContentVersion: number
@@ -1337,10 +1383,12 @@ interface AppState {
   marketInitialSkillSearchQuery: string | null
   marketInitialSkillDetailName: string | null
   marketInitialSkillFilters: string[] | null
-  marketInitialTab: string | null
+  marketInitialBotTemplate: BotMarketItem | null
+  marketInitialTab: MarketPanelTab | null
 
   // Thread actions
   loadThreads: (options?: ThreadDirectoryLoadOptions) => Promise<void>
+  adoptThreadSummary: (thread: Thread) => boolean
   addThreadSummary: (thread: Thread) => void
   loadMoreThreads: () => Promise<void>
   touchThreadSummaries: (threadIds: Iterable<string>, updatedAt: Date) => void
@@ -1349,14 +1397,17 @@ interface AppState {
     options?: ThreadCreationOptions
   ) => Promise<Thread>
   forkThread: (params: ThreadForkParams, options?: ThreadNavigationOptions) => Promise<Thread>
-  listForkableCheckpoints: (threadId: string) => Promise<ForkableCheckpoint[]>
-  selectThread: (threadId: string, options?: ThreadNavigationOptions) => Promise<void>
+  listForkableCheckpoints: (threadId: string, guard?: SidebarGuard) => Promise<ForkableCheckpoint[]>
+  selectThread: (
+    threadId: string,
+    options?: ThreadNavigationOptions & { remember?: boolean; automatic?: boolean }
+  ) => Promise<void>
   deleteThread: (
     threadId: string,
     options?: ThreadDeleteOptions & { deferDirectoryUpdate?: boolean }
   ) => Promise<void>
   finalizeThreadDeletions: (threadIds: Iterable<string>) => void
-  updateThread: (threadId: string, updates: Partial<Thread>) => Promise<void>
+  updateThread: (threadId: string, updates: Partial<Thread>, guard?: SidebarGuard) => Promise<void>
   patchThreadMetadata: (threadId: string, patch: ThreadMetadataPatch) => Promise<void>
   generateTitleForFirstMessage: (
     threadId: string,
@@ -1399,12 +1450,11 @@ interface AppState {
   setShowKanbanView: (show: boolean) => void
   setShowSubagentsInKanban: (show: boolean) => void
   //design actions
-  showDesignView: boolean
   setShowDesignView: (show: boolean) => void
   designMarketCreateNonce: number
   designMarketPendingCreate: { systemLocalId?: string | null } | null
   openNewDesignFromMarket: (systemLocalId?: string | null) => void
-  consumeDesignMarketPendingCreate: () => { systemLocalId?: string | null } | null
+  consumeDesignMarketPendingCreate: (nonce: number) => { systemLocalId?: string | null } | null
 
   // Harness board actions
   setShowHarnessBoardView: (show: boolean) => void
@@ -1416,7 +1466,7 @@ interface AppState {
   setMarketInitialSkillDetailName: (name: string | null) => void
   setMainView: (view: MainView) => void
   setMarketInitialSkillFilters: (filters: string[] | null) => void
-  setMarketInitialTab: (tab: string | null) => void
+  setMarketInitialTab: (tab: MarketPanelTab | null) => void
 
   // Plugin state sync — increment to trigger RightPanel refresh
   pluginVersion: number
@@ -1488,6 +1538,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   threads: [],
   sideThreads: new Map(),
   currentThreadId: null,
+  chatSelectionRevision: 0,
   threadDirectoryHasMore: false,
   threadDirectoryLoadingMore: false,
   models: [],
@@ -1505,6 +1556,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   rightPanelWorkRequest: null,
   workerFocusView: null,
   workerFocusMessagesThreadId: null,
+  workerToolPhases: undefined,
   workerFocusMessages: [],
   workerFocusMessagesContentVersion: 0,
   subagentFocusView: null,
@@ -1515,7 +1567,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   mainView: "thread",
   showKanbanView: false,
   showSubagentsInKanban: true,
-  showDesignView: false,
   designMarketCreateNonce: 0,
   designMarketPendingCreate: null,
   showHarnessBoardView: false,
@@ -1531,6 +1582,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   marketInitialSkillSearchQuery: null,
   marketInitialSkillDetailName: null,
   marketInitialSkillFilters: null,
+  marketInitialBotTemplate: null,
   marketInitialTab: null,
   pluginVersion: 0,
   evolutionTab: "candidates",
@@ -1595,6 +1647,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     })()
     threadDirectoryLatestLoadPromise = loadPromise
 
+    if (options?.waitForLatest && !bootstrap) return waitForAppliedThreadDirectoryLoad(loadPromise)
     return bootstrap
       ? waitForAppliedThreadDirectoryLoad(loadPromise).finally(() => {
           if (threadDirectoryBootstrapSelection === bootstrap) threadDirectoryBootstrapSelection = null
@@ -1684,6 +1737,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
+  adoptThreadSummary: (thread) => adoptThreadDirectorySummary(thread),
+
   addThreadSummary: (thread) => {
     if (isBtwThreadId(thread.thread_id)) {
       if (isThreadDeletionPending(thread.thread_id)) return
@@ -1700,7 +1755,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   createThread: async (metadata?: Record<string, unknown>, options?: ThreadCreationOptions) => {
-    const thread = await window.api.threads.create(metadata, options?.newWorkspaceProject)
+    const thread = options?.sidebarGuard
+      ? await window.api.threads.create(metadata, options.newWorkspaceProject, options.sidebarGuard)
+      : await window.api.threads.create(metadata, options?.newWorkspaceProject)
     if (options?.selectIf?.() === false) {
       get().addThreadSummary(thread)
       return thread
@@ -1712,11 +1769,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
+      automaticChatSelection: Boolean(options?.selectIf),
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
             showKanbanView: false,
-            showDesignView: false,
             showHarnessBoardView: false,
             showCustomizeView: false,
             showClaudeCodeView: false,
@@ -1725,6 +1783,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             mainView: "thread" as const,
             workerFocusView: null,
             workerFocusMessagesThreadId: null,
+            workerToolPhases: undefined,
             workerFocusMessages: [],
             subagentFocusView: null,
             workflowAgentFocusView: null,
@@ -1746,6 +1805,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.threads.filter((item) => item.thread_id !== thread.thread_id)
       ]),
       currentThreadId: thread.thread_id,
+      chatSelectionRevision: state.chatSelectionRevision + 1,
+      automaticChatSelection: false,
       ...(options?.preserveView
         ? { workflowInspectorTabs: inspectorAfterThreadSelection(state.workflowInspectorTabs, thread.thread_id) }
         : {
@@ -1758,6 +1819,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             mainView: "thread" as const,
             workerFocusView: null,
             workerFocusMessagesThreadId: null,
+            workerToolPhases: undefined,
             workerFocusMessages: [],
             subagentFocusView: null,
             workflowAgentFocusView: null,
@@ -1767,11 +1829,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     return thread
   },
 
-  listForkableCheckpoints: async (threadId: string) => {
-    return window.api.threads.listForkableCheckpoints(threadId)
+  listForkableCheckpoints: async (threadId: string, guard?: SidebarGuard) => {
+    return window.api.threads.listForkableCheckpoints(threadId, guard)
   },
 
-  selectThread: async (threadId: string, options?: ThreadNavigationOptions) => {
+  selectThread: async (threadId, options) => {
     if (options?.preserveView) {
       set((state) => ({
         currentThreadId: threadId,
@@ -1782,8 +1844,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const tabs = get().workflowInspectorTabs
     set({
       currentThreadId: threadId,
+      ...(options?.remember === false
+        ? {}
+        : {
+            chatSelectionRevision: get().chatSelectionRevision + 1,
+            automaticChatSelection: Boolean(options?.automatic)
+          }),
       showKanbanView: false,
-      showDesignView: false,
       showHarnessBoardView: false,
       showCustomizeView: false,
       showClaudeCodeView: false,
@@ -1792,6 +1859,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       mainView: "thread",
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       subagentFocusView: null,
       workflowAgentFocusView: null,
@@ -1812,9 +1880,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const result = await window.api.threads.delete(
         threadId,
-        options?.requireIdle === undefined && options?.groupGuard === undefined
+        options?.requireIdle === undefined && options?.groupGuard === undefined && !options?.sidebarGuard
           ? undefined
-          : { requireIdle: options?.requireIdle, groupGuard: options?.groupGuard }
+          : { requireIdle: options?.requireIdle, groupGuard: options?.groupGuard, ...(options?.sidebarGuard ? { sidebarGuard: options.sidebarGuard } : {}), ...(options?.sidebarSession ? { sidebarSession: options.sidebarSession } : {}) }
       )
       if (result?.deletionError !== undefined) {
         for (const id of result.deletedSideThreadIds ?? []) retireRendererThread(id)
@@ -1886,6 +1954,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? {
               workerFocusView: null,
               workerFocusMessagesThreadId: null,
+              workerToolPhases: undefined,
               workerFocusMessages: []
             }
           : {}),
@@ -1896,16 +1965,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     })
   },
 
-  updateThread: async (threadId: string, updates: Partial<Thread>) => {
+  updateThread: async (threadId: string, updates: Partial<Thread>, guard?: SidebarGuard) => {
     if (isThreadDeletionPending(threadId)) return
     if (isBtwThreadId(threadId)) {
-      const updated = await window.api.threads.update(threadId, updates)
+      const updated = await window.api.threads.update(threadId, updates, guard)
       if (get().sideThreads.has(threadId)) get().addThreadSummary(updated)
       return
     }
     markThreadDirectoryMutation(threadId)
-    const updated = await window.api.threads.update(threadId, updates)
+    const updated = await window.api.threads.update(threadId, updates, guard)
     if (isThreadDeletionPending(threadId)) return
+    invalidateSidebarRow(threadId)
     set((state) => {
       const index = getThreadDirectoryIndex(state.threads).get(threadId)
       if (index === undefined) return state
@@ -1924,6 +1994,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     markThreadDirectoryMutation(threadId)
     const updated = await window.api.threads.patchMetadata(threadId, patch)
+    invalidateSidebarRow(threadId)
     set((state) => {
       const index = getThreadDirectoryIndex(state.threads).get(threadId)
       if (index === undefined) return state
@@ -2068,6 +2139,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       workerFocusView: view,
       workerFocusMessagesThreadId: view.workerThreadId,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workerFocusMessagesContentVersion: 0,
       subagentFocusView: null,
@@ -2080,6 +2152,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workerFocusMessagesContentVersion: 0
     })
@@ -2090,6 +2163,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       subagentFocusView: view,
       workerFocusView: null,
       workerFocusMessagesThreadId: null,
+      workerToolPhases: undefined,
       workerFocusMessages: [],
       workflowAgentFocusView: null,
       workflowInspectorTabs: null
@@ -2113,6 +2187,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const remembered = compact && tabs?.threadId === view.threadId && tabs.collapsedWorkspacePath !== undefined ? tabs : null
       const savedAgent = remembered?.open.find((tab) => tab.id === workflowInspectorTabId(view))?.focus
       const origin = source ?? (savedAgent && savedAgent.kind === undefined ? savedAgent.returnTo : undefined)
+      if (view.status === "running" && view.runStartedAtMs !== undefined && !view.finished) {
+        view = { ...view, finished: {} }
+      }
       const focus = compact && view.runStartedAtMs !== undefined
         ? { ...view, pinnedAttempt: true as const, returnTo: origin ?? view.returnTo }
         : origin ? { ...view, returnTo: origin } : view
@@ -2136,6 +2213,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...(sameAgent ? {} : { workflowAgentFocusSnapshot: undefined }),
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null
       }
@@ -2159,6 +2237,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         workflowAgentFocusSnapshot: undefined,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null
       }
@@ -2887,7 +2966,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         showClaudeCodeView: true,
         showKanbanView: false,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showDashboardView: false,
@@ -2896,6 +2974,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -2944,7 +3023,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         showDashboardView: true,
         showClaudeCodeView: false,
         showKanbanView: false,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         mainView: "dashboard",
@@ -2952,6 +3030,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -2976,7 +3055,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showKanbanView: true,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -2986,6 +3064,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         previousThreadId: prev,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3008,36 +3087,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setShowDesignView: (show) => {
-    if (show) {
-      const prev = get().previousThreadId || get().currentThreadId
-      set({
-        mainView: "design",
-        showDesignView: true,
-        showCustomizeView: false,
-        showKanbanView: false,
-        showHarnessBoardView: false,
-        showClaudeCodeView: false,
-        showDashboardView: false,
-        rightPanelCollapsed: true,
-        previousThreadId: prev,
-        currentThreadId: null,
-        workerFocusView: null,
-        workerFocusMessagesThreadId: null,
-        workerFocusMessages: [],
-        subagentFocusView: null,
-        workflowAgentFocusView: null,
-        workflowInspectorTabs: null
-      })
-    } else {
-      const restored = get().previousThreadId
-      const chatThreadId = resolveChatThreadId(get().threads, restored)
-      set({
-        mainView: "thread",
-        showDesignView: false,
-        currentThreadId: chatThreadId,
-        previousThreadId: null
-      })
-    }
+    get().setMainView(show ? "design" : "thread")
   },
 
   // Harness board actions
@@ -3046,7 +3096,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const prev = get().previousThreadId || get().currentThreadId
       set({
         showHarnessBoardView: true,
-        showDesignView: false,
         showKanbanView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -3056,6 +3105,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         previousThreadId: prev,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3066,7 +3116,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       const chatThreadId = resolveChatThreadId(get().threads, restored)
       set({
         showHarnessBoardView: false,
-        showDesignView: false,
         mainView: "thread",
         currentThreadId: chatThreadId,
         previousThreadId: null
@@ -3109,39 +3158,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openNewDesignFromMarket: (systemLocalId = null) => {
-    const prev = get().previousThreadId || get().currentThreadId
     set((state) => ({
-      mainView: "design",
-      showDesignView: true,
-      showCustomizeView: false,
-      showKanbanView: false,
-      showHarnessBoardView: false,
-      showClaudeCodeView: false,
-      showDashboardView: false,
-      previousThreadId: prev,
-      currentThreadId: null,
-      workerFocusView: null,
-      workerFocusMessagesThreadId: null,
-      workerFocusMessages: [],
-      subagentFocusView: null,
-      workflowAgentFocusView: null,
-      workflowInspectorTabs: null,
       designMarketCreateNonce: state.designMarketCreateNonce + 1,
       designMarketPendingCreate: { systemLocalId }
     }))
   },
 
-  consumeDesignMarketPendingCreate: () => {
+  consumeDesignMarketPendingCreate: (nonce) => {
+    if (get().designMarketCreateNonce !== nonce) return null
     const pending = get().designMarketPendingCreate
     if (pending) set({ designMarketPendingCreate: null })
     return pending
   },
 
   setMainView: (view) => {
-    if (view === "scheduled" || view === "market" || view === "design-market" || view === "bots") {
+    if (view === "design-market") {
       set({
-        mainView: view,
-        showDesignView: false,
+        mainView: "market",
+        marketInitialTab: "design",
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3151,6 +3185,27 @@ export const useAppStore = create<AppState>((set, get) => ({
         customizeInitialSection: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+      return
+    }
+    if (view === "scheduled" || view === "market" || view === "bots") {
+      set({
+        mainView: view,
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        customizeInitialTab: null,
+        customizeInitialSection: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3163,7 +3218,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "kanban",
         showKanbanView: true,
-        showDesignView: false,
         showHarnessBoardView: false,
         showCustomizeView: false,
         showClaudeCodeView: false,
@@ -3171,6 +3225,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3189,11 +3244,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       return
     }
 
-    if (view === "design") {
+    if (view === "product") {
       const prev = get().previousThreadId || get().currentThreadId
       set({
-        mainView: "design",
-        showDesignView: true,
+        mainView: "product",
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3203,6 +3257,29 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
+        workerFocusMessages: [],
+        subagentFocusView: null,
+        workflowAgentFocusView: null,
+        workflowInspectorTabs: null
+      })
+      return
+    }
+
+    if (view === "design") {
+      const prev = get().previousThreadId || get().currentThreadId
+      set({
+        mainView: "design",
+        showCustomizeView: false,
+        showKanbanView: false,
+        showHarnessBoardView: false,
+        showClaudeCodeView: false,
+        showDashboardView: false,
+        previousThreadId: prev,
+        currentThreadId: null,
+        workerFocusView: null,
+        workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3216,7 +3293,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "dashboard",
         showDashboardView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3225,6 +3301,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3238,7 +3315,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "claudecode",
         showClaudeCodeView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showHarnessBoardView: false,
@@ -3247,6 +3323,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3260,7 +3337,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         mainView: "harness",
         showHarnessBoardView: true,
-        showDesignView: false,
         showCustomizeView: false,
         showKanbanView: false,
         showClaudeCodeView: false,
@@ -3269,6 +3345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         currentThreadId: null,
         workerFocusView: null,
         workerFocusMessagesThreadId: null,
+        workerToolPhases: undefined,
         workerFocusMessages: [],
         subagentFocusView: null,
         workflowAgentFocusView: null,
@@ -3278,18 +3355,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const { mainView, previousThreadId, currentThreadId, threads } = get()
-    // Preserve the active chat when already on thread or returning from Bots
-    // (Bots leaves the active chat selected while its workspace is open).
+    // Markets, scheduled tasks and Bots keep the active chat while open.
     const restored =
       mainView === "thread"
         ? (currentThreadId ?? previousThreadId)
-        : (previousThreadId ?? (mainView === "bots" ? currentThreadId : null))
+        : (previousThreadId ?? currentThreadId)
     const chatThreadId = resolveChatThreadId(threads, restored)
     set({
       mainView: "thread",
       showCustomizeView: false,
       showKanbanView: false,
-      showDesignView: false,
       showHarnessBoardView: false,
       showClaudeCodeView: false,
       showDashboardView: false,
@@ -3382,6 +3457,123 @@ function isUnselectedWorkbench(state: AppState): boolean {
   return state.mainView === "thread" && !state.currentThreadId && !state.showCustomizeView
 }
 
+/** Track the workbench even if its sidebar is collapsed. Never persist a Bot or project route. */
+export function observeLastChat() {
+  const api = window.api.threads
+  if (!api.sidebarEnabled) return
+  let sequence = 0
+  let awaitingSummary: string | undefined
+  return useAppStore.subscribe((state, previous) => {
+    const id = state.currentThreadId
+    // Returning from another view can change currentThreadId without choosing a chat.
+    const selected = state.chatSelectionRevision !== previous.chatSelectionRevision
+    if (
+      !id ||
+      state.mainView !== "thread" ||
+      state.showCustomizeView ||
+      state.accountRevision !== previous.accountRevision
+    ) {
+      awaitingSummary = undefined
+      return
+    }
+    if (!selected && (awaitingSummary !== id || state.threads === previous.threads)) return
+    const row = selectThreadSummary(state, id)
+    awaitingSummary = row ? undefined : id
+    if (!row || !isSidebarChat(id, row.metadata ?? {}) || isThreadDeletionPending(id)) return
+    const request = ++sequence
+    const { accountRevision } = state
+    const target = sidebarIdentity(row)
+    void api
+      .sidebarPreferences()
+      .then((prefs) => {
+        if (
+          request !== sequence ||
+          prefs.unavailable ||
+          isThreadDeletionPending(id) ||
+          accountRevision !== useAppStore.getState().accountRevision
+        )
+          return
+        if (!state.automaticChatSelection) recordChatVisit(prefs.session, target)
+        if (prefs.temporary) return
+        return state.automaticChatSelection
+          ? api.rememberSidebarChat(target, prefs.session, true)
+          : api.rememberSidebarChat(target, prefs.session)
+      })
+      .catch(() => console.warn("无法保存上次会话位置"))
+  })
+}
+
+async function startupRead<T>(read: Promise<T>, deadline: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("会话恢复超时")),
+          Math.max(0, deadline - Date.now())
+        )
+      })
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** A failed lookup can show a fallback but must not replace the saved identity. */
+async function restoreStartupChat(canSelect: () => boolean) {
+  const api = window.api.threads
+  const deadline = Date.now() + 3000
+  const prefs = await startupRead(api.sidebarPreferences(true), deadline)
+  if (!canSelect()) return
+  const { lastChat, sort, session } = prefs
+  let provisional = Boolean(prefs.unavailable)
+  if (lastChat) {
+    // Reserve part of the startup budget for the sorted fallback.
+    const page = await startupRead(
+      api.sidebarPage({ sort, ids: [lastChat.id] }, session),
+      deadline - 1500
+    ).catch(() => null)
+    if (!canSelect()) return
+    const row = page?.threads.find((thread) => matchesPin(thread, lastChat))
+    if (row && admitSidebarThread(row)) {
+      if (canSelect()) await useAppStore.getState().selectThread(row.thread_id, { automatic: true })
+      return
+    }
+    provisional ||= !page || Boolean(page.sidebar?.skipped) || Boolean(row)
+  }
+
+  // A physical page can contain only filtered project/Bot rows.
+  let before: SidebarCursor | undefined
+  while (canSelect() && Date.now() < deadline) {
+    const page = await startupRead(api.sidebarPage({ sort, before }, session), deadline)
+    if (!canSelect()) return
+    provisional ||= Boolean(page.sidebar?.skipped)
+    for (const thread of page.threads) {
+      if (!admitSidebarThread(thread)) {
+        provisional = true
+        continue
+      }
+      if (!canSelect()) return
+      await useAppStore.getState().selectThread(thread.thread_id, {
+        remember: !prefs.temporary && !provisional,
+        automatic: true
+      })
+      return
+    }
+    if (!page.hasMore) {
+      if (!provisional && canSelect()) {
+        await useAppStore.getState().createThread(undefined, { selectIf: canSelect })
+      }
+      return
+    }
+    const cursor = page.sidebar?.cursor
+    if (!cursor || (before && compareCursors(cursor, before) <= 0))
+      throw new Error("无效的会话分页游标")
+    before = cursor
+  }
+}
+
 /** A launch preference is only a fallback for an untouched route. */
 export async function initializeStartupWorkspace(isCurrent: () => boolean): Promise<void> {
   if (!isCurrent()) return
@@ -3389,7 +3581,12 @@ export async function initializeStartupWorkspace(isCurrent: () => boolean): Prom
   const unsubscribe = useAppStore.subscribe((state) => {
     if (!isUnselectedWorkbench(state)) untouched = false
   })
-  const canSelect = () => isCurrent() && untouched && !useChatSourceNavigation.getState().target
+  const account = useAppStore.getState().accountRevision
+  const canSelect = () =>
+    isCurrent() &&
+    untouched &&
+    account === useAppStore.getState().accountRevision &&
+    !useChatSourceNavigation.getState().target
   try {
     let view: StartupView = DEFAULT_STARTUP_VIEW
     const navigation = window.performance?.getEntriesByType("navigation")[0] as
@@ -3405,6 +3602,16 @@ export async function initializeStartupWorkspace(isCurrent: () => boolean): Prom
     if (!isCurrent()) return
     const state = useAppStore.getState()
     if (view === "bots" && canSelect()) state.setMainView("bots")
+    if (window.api.threads.sidebarEnabled) {
+      await state.loadThreads({ waitForLatest: true })
+      if (canSelect()) {
+        await restoreStartupChat(canSelect).catch(() => {
+          // The public page has a different order and may not even contain the target.
+          console.warn("未能恢复上次会话，保留原有位置")
+        })
+      }
+      return
+    }
     await state.loadThreads({ selectInitialThread: true, canSelectInitialThread: canSelect })
     if (canSelect() && useAppStore.getState().threads.length === 0) {
       await state.createThread(undefined, { selectIf: canSelect })
@@ -3474,16 +3681,56 @@ export function selectThreadSummary(state: Pick<AppState, "threads" | "sideThrea
   return index === undefined ? undefined : state.threads[index]
 }
 
+/** Overlay rows must not reorder startup selection or change directory pagination. */
+export function admitSidebarThread(thread: Thread): boolean {
+  const id = thread.thread_id
+  if (isThreadDeletionPending(id)) return false
+  const state = useAppStore.getState()
+  const current = selectThreadSummary(state, id)
+  if (current) {
+    if ((current.metadata?.[THREAD_INCARNATION_METADATA_KEY] ?? null) !==
+        (thread.metadata?.[THREAD_INCARNATION_METADATA_KEY] ?? null) ||
+        +new Date(current.created_at) !== +new Date(thread.created_at)) return false
+    // Keep resident file history and live state, but don't open an outdated workspace.
+    const newer = +new Date(thread.updated_at) > +new Date(current.updated_at)
+    if (newer || SIDEBAR_EXACT_FIELDS.some(key =>
+      JSON.stringify(thread.metadata?.[key]) !== JSON.stringify(current.metadata?.[key]))) {
+      const metadata = newer ? { ...current.metadata, ...thread.metadata } : { ...current.metadata }
+      for (const key of newer ? THREAD_LIST_PRIORITY_KEYS : SIDEBAR_EXACT_FIELDS) {
+        if (!Object.hasOwn(thread.metadata ?? {}, key)) delete metadata[key]
+        else metadata[key] = thread.metadata?.[key]
+      }
+      const next = [...state.threads]
+      next[getThreadDirectoryIndex(state.threads).get(id)!] = { ...current, ...(newer ? thread : {}), metadata }
+      markThreadDirectoryMutation(id)
+      useAppStore.setState({ threads: adoptThreadDirectorySnapshot(next) })
+    }
+    return true
+  }
+  markThreadDirectoryMutation(id)
+  useAppStore.setState({ threads: adoptThreadDirectorySnapshot([...state.threads, thread]) })
+  return true
+}
+
 export function adoptThreadSearchSummary(thread: Thread, identity: ThreadIncarnationSnapshot): boolean {
+  return adoptThreadDirectorySummary(thread, identity)
+}
+
+function adoptThreadDirectorySummary(thread: Thread, identity?: ThreadIncarnationSnapshot): boolean {
   if (isThreadDeletionPending(thread.thread_id)) return false
   const state = useAppStore.getState()
   const existing = state.threads.find((item) => item.thread_id === thread.thread_id)
   if (existing) {
     const token = existing.metadata?.[THREAD_INCARNATION_METADATA_KEY]
     // Some legacy summaries omit the private token; retain the richer row when creation agrees.
+    const incomingToken = thread.metadata?.[THREAD_INCARNATION_METADATA_KEY]
+    const expected = identity ?? {
+      token: typeof incomingToken === "string" ? incomingToken : null,
+      legacyCreatedAt: +new Date(thread.created_at)
+    }
     const same = typeof token === "string"
-      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, identity)
-      : +new Date(existing.created_at) === identity.legacyCreatedAt
+      ? matchesThreadIncarnationSnapshot({ token, legacyCreatedAt: +new Date(existing.created_at) }, expected)
+      : +new Date(existing.created_at) === expected.legacyCreatedAt
     if (!same) return false
     if (+new Date(thread.updated_at) > +new Date(existing.updated_at)) {
       const metadata = { ...existing.metadata, ...thread.metadata }

@@ -117,11 +117,11 @@ async function queryNode(
 ): Promise<{ value: unknown; sourceBytes: number; outputBytes: number; node: string }> {
   throwIfCancelled(cancellation)
   const controller = new AbortController()
-  const timeout = setTimeout(
+  const timeout = request.timeoutMs === 0 ? undefined : setTimeout(
     () => controller.abort(new Error("Dashboard ES request timed out")),
     request.timeoutMs
   )
-  timeout.unref()
+  timeout?.unref()
   const cancellationPoll = setInterval(() => {
     if (isCancelled(cancellation)) controller.abort(new Error("Dashboard request was cancelled"))
   }, CANCELLATION_POLL_MS)

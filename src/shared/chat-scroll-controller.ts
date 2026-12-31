@@ -25,11 +25,11 @@ export type ChatScrollToBottomReason =
 
 export type ChatBottomScrollWriter = "virtual-index" | "viewport"
 
-export interface ChatViewportBottomObservation {
+export interface ChatViewportScrollObservation {
   distanceToBottom: number
   movementDelta: number
   atBottomThreshold: number
-  detachDelta: number
+  upwardIntentActive: boolean
   detached: boolean
   downwardIntentActive: boolean
   scrollbarPointerActive: boolean
@@ -41,17 +41,28 @@ export interface ChatScrollToBottomEffect {
   generation: number
 }
 
-/**
- * A scrollbar thumb drag owns scrollTop until the pointer is released. Confirming the bottom while
- * the thumb is still held lets streaming layout updates start a competing programmatic scroll.
- */
-export function shouldConfirmChatViewportBottom(
-  observation: ChatViewportBottomObservation
-): boolean {
-  if (observation.distanceToBottom > observation.atBottomThreshold) return false
-  if (!observation.detached) return true
-  if (observation.scrollbarPointerActive) return false
-  return observation.movementDelta > observation.detachDelta && observation.downwardIntentActive
+export function resolveChatViewportScrollEvent(
+  observation: ChatViewportScrollObservation
+): ChatScrollEvent | null {
+  const { movementDelta, distanceToBottom, atBottomThreshold } = observation
+
+  // Fine wheels can move only one CSS pixel per event. Check actual movement before
+  // the near-bottom threshold, but ignore a shrinking list clamping us to its end.
+  if (observation.upwardIntentActive && movementDelta < 0 && distanceToBottom > 0) {
+    return { type: "USER_DETACH", source: "user-input" }
+  }
+
+  if (distanceToBottom > atBottomThreshold) return null
+  if (observation.detached) {
+    // The scrollbar owns the viewport until release. Layout compensation alone
+    // must never resume following, even when it moves the viewport down.
+    if (observation.scrollbarPointerActive || !observation.downwardIntentActive) return null
+    if (movementDelta <= 0) return null
+    // Keep the existing near-bottom behavior for larger steps. For fine steps
+    // require the actual end, allowing for rounded scrollHeight/clientHeight.
+    if (movementDelta <= 1 && distanceToBottom > 1) return null
+  }
+  return { type: "BOTTOM_CONFIRMED" }
 }
 
 /**

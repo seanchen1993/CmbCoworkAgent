@@ -1,12 +1,24 @@
-import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+import { attachmentDisplayBlock, cleanUserAttachmentContentForDisplay, maskFramedAttachmentBodies } from "../../../shared/user-attachment-display"
 import { parseBotMessageReply } from "../../../shared/bots/message-reply"
-import { botTaskGroupId, type BotDefinition, type BotTask } from "../../../shared/bots/contracts"
+import { botTaskGroupId, usesBotAttachmentLayout, type BotDefinition, type BotTask } from "../../../shared/bots/contracts"
 import { projectVisibleChatSearchContent } from "../../../shared/chat-search-visible-content"
 import { projectMarkdownVisibleText } from "../../../shared/markdown-visible-text"
 import type { ThreadStateSummary } from "./thread-context"
-import { BOT_REPLY_FILES_PREFIX } from "../../../shared/bots/file-delivery"
+import { visiblePeerReply } from "../../../shared/bots/peer-reply"
 import { stripSkillUseBlockForDisplay } from "../../../shared/skill-use-block"
 import { botWorkResultLabel } from "../../../shared/bots/work-result"
+
+export const BOT_TASK_STATE_LABELS: Record<BotTask["state"], string> = {
+  queued: "等待执行",
+  running: "正在处理",
+  waiting_user: "等待你确认",
+  completed: "已完成",
+  failed: "执行失败",
+  cancelled: "已停止",
+  interrupted: "已中断",
+  superseded: "已由新消息接续",
+  outcome_unknown: "需要核对结果"
+}
 
 /** Background work outlives the launching Bot turn; reuse the Runtime's sidebar summary. */
 export function botConversationState(
@@ -33,6 +45,39 @@ export function botConversationState(
   return tasks.some((task) => task.state === "queued") ? "queued" : null
 }
 
+/** Transport confirmation is an HTTP receipt, not completion of the answer. */
+export function botAttachmentProgress(task?: BotTask): string | undefined {
+  if (task?.state !== "running" || task.origin.kind !== "user") return
+  const { attachmentDelivery, attachmentDeliveryConfirmed, attachmentTransport,
+    attachmentTargetTaskId, imageAdmission } = task.origin
+  if (!attachmentDelivery || attachmentTargetTaskId || imageAdmission === "withdrawn") return
+  if (attachmentDeliveryConfirmed) return "正在生成回复"
+  if (attachmentTransport === "started") return "正在等待模型响应"
+  return attachmentTransport ? undefined : "正在准备附件"
+}
+
+/** A freshly submitted task passes through queued before the scheduler first
+ * runs. Only advertise a queue after the send returns or on a restored draft. */
+export function botVisualAdmissions(
+  tasks: readonly BotTask[],
+  threadId: string,
+  receipts: ReadonlyMap<string, "queued" | "admitting">,
+  sending: ReadonlySet<string>
+) {
+  const states = new Map(receipts)
+  for (const task of tasks) {
+    if (task.threadId !== threadId) continue
+    if (task.origin.kind !== "user" || task.origin.imageAdmission !== "pending")
+      states.delete(task.requestId)
+    else if (task.state === "queued") {
+      if (!sending.has(task.requestId)) states.set(task.requestId, "queued")
+    } else if (task.state === "running" || task.state === "waiting_user")
+      states.set(task.requestId, "admitting")
+    else states.delete(task.requestId)
+  }
+  return states
+}
+
 /** File scans follow settled turns, not token updates or unrelated Bot activity. */
 export function botFileRefreshKey(tasks: readonly BotTask[]): string {
   return tasks
@@ -48,6 +93,9 @@ export function botTaskPreview(task: BotTask): string {
   if (task.origin.kind === "user" && task.origin.replyTo)
     text = parseBotMessageReply(text)?.message ?? text
   if (task.origin.kind === "user") {
+    if (usesBotAttachmentLayout(task.origin))
+      return projectVisibleChatSearchContent("user", [attachmentDisplayBlock(text)]).replace(/\s+/g, " ").trim()
+    text = maskFramedAttachmentBodies(text)
     text = stripSkillUseBlockForDisplay(text)?.rest ?? text
     // Snapshots are bounded before reaching the UI: their final attachment may be partial.
     const opening = text.lastIndexOf("<attachment ")
@@ -67,9 +115,7 @@ export function botTaskPreview(task: BotTask): string {
       const end = text.indexOf("）。\n", prefix.length)
       if (end >= 0) text = text.slice(end + 3)
     }
-    const appendix = text.indexOf(BOT_REPLY_FILES_PREFIX)
-    if (appendix >= 0) text = text.slice(0, appendix)
-    text = `${task.origin.fromBotName ?? "其他 Bot"}：${text}`
+    text = `${task.origin.fromBotName ?? "其他 Bot"}：${visiblePeerReply(text, task.origin.replyFiles).message}`
   }
   return projectMarkdownVisibleText(text).text
 }

@@ -45,9 +45,10 @@ function visit(node: ts.Node): void {
 visit(source)
 if (!routingInput) throw new Error("Agent invocation routing entry not found")
 const inputFor = new Function("runExecutionContext", "getGlobalRoutingMode", "requestedModelId",
-  "routingDecisionMessage", "effectiveMessage", "threadId", "metadata", `const managedExecution = false; return (${routingInput})`) as
+  "routingDecisionMessage", "effectiveMessage", "threadId", "metadata", "hasHistoryImages", `const managedExecution = false; return (${routingInput})`) as
   (context: Partial<AgentRunExecutionContext>, globalMode: () => string, model: string,
-    routingMessage: string, message: string, thread: string, metadata?: Record<string, unknown>) => StandardTurnRoutingInput
+    routingMessage: string, message: string, thread: string, metadata?: Record<string, unknown>,
+    historyImages?: boolean) => StandardTurnRoutingInput
 
 beforeEach(() => { state.models[0].apiKey = "fixture" })
 it.each(["bot", "desktop", "im"] as const)("retains global auto routing without an opt-in (%s)", async (source) => {
@@ -57,6 +58,14 @@ it.each(["bot", "desktop", "im"] as const)("retains global auto routing without 
   const result = await resolveStandardTurnRouting(input)
   expect(result.effectiveModelId).toBe("custom:auto-choice")
 })
+it("routes a text follow-up with its final prompt and metadata after all visual models disappear", async () => {
+  const metadata = { model: "custom:bot-choice" }
+  const input = inputFor({ source: "desktop" }, () => "auto", metadata.model,
+    "你好", "other effective message", "thread", metadata, true)
+  expect(input).toMatchObject({ historyImages: true, message: "你好", threadMetadata: metadata })
+  expect((await resolveStandardTurnRouting(input)).effectiveModelId).toBe("custom:auto-choice")
+})
+
 it("keeps the explicit Bot model as the only candidate under global auto routing", async () => {
   const result = await resolveStandardTurnRouting(inputFor({ source: "bot", modelRoutingMode: "pinned" },
     () => "auto", "custom:bot-choice", "你好", "你好", "thread"))

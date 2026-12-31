@@ -387,7 +387,7 @@ export function DesignMarketTemplateEditor({
             <h2 className="text-2xl font-semibold text-foreground">
               {isCreate ? "上传模板" : "编辑模板"}
             </h2>
-            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-800">
+            <span className="rounded border border-status-warning/40 bg-background px-2 py-0.5 text-xs font-medium text-foreground">
               草稿
             </span>
           </div>
@@ -412,9 +412,9 @@ export function DesignMarketTemplateEditor({
       </div>
 
       {conflict && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-xs text-amber-900">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-warning/40 bg-background px-4 py-3 text-xs text-foreground">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="size-4 shrink-0" />
+            <AlertTriangle aria-hidden="true" className="size-4 shrink-0 text-status-warning" />
             <span>模板草稿已在其他窗口更新（已保留你当前的表单输入）。</span>
           </div>
           <Button type="button" size="sm" variant="outline" onClick={() => void reloadOnConflict()}>
@@ -430,7 +430,7 @@ export function DesignMarketTemplateEditor({
       )}
 
       {warnings.map((w) => (
-        <p key={w} className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-900">
+        <p key={w} className="rounded-lg border border-status-warning/40 bg-background px-4 py-2 text-xs text-foreground">
           {w}
         </p>
       ))}
@@ -473,7 +473,7 @@ export function DesignMarketTemplateEditor({
                   aria-label="最低适配版本"
                   value={minSystemVersion}
                   onChange={(event) => setMinSystemVersion(event.target.value)}
-                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
+                  className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
                 >
                   {parentVersions.map((ver) => (
                     <option key={ver.versionId} value={ver.version}>
@@ -521,7 +521,7 @@ export function DesignMarketTemplateEditor({
                 defaultValue=""
                 disabled={busy}
                 onChange={(event) => void stageFromLocalImported(event.target.value)}
-                className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs"
+                className="h-8 w-full rounded-md border border-border bg-background px-2.5 text-xs text-foreground"
               >
                 <option value="" disabled>
                   或从本地已导入模板带入…
@@ -542,7 +542,7 @@ export function DesignMarketTemplateEditor({
                 aria-label="默认入口"
                 value={defaultEntryPath}
                 onChange={(event) => setDefaultEntryPath(event.target.value)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
               >
                 {pages.length === 0 ? (
                   <option value="">请先上传模板包</option>
@@ -561,7 +561,7 @@ export function DesignMarketTemplateEditor({
                 aria-label="模板场景"
                 value={scenario}
                 onChange={(event) => setScenario(event.target.value as DesignMarketScenario)}
-                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs"
+                className="flex h-9 w-full rounded-md border border-input bg-background px-3 text-xs text-foreground"
               >
                 {DESIGN_MARKET_SCENARIOS.map((item) => (
                   <option key={item} value={item}>
@@ -639,7 +639,7 @@ export function DesignMarketTemplateEditor({
                 替换封面
               </Button>
             </div>
-            <div className="overflow-hidden rounded-lg border border-border bg-white">
+            <div className="overflow-hidden rounded-lg border border-border bg-muted/20">
               {coverDataUrl ? (
                 <img src={coverDataUrl} alt="模板静态封面预览" className="w-full object-contain" />
               ) : (

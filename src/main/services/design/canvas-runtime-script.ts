@@ -1,8 +1,11 @@
 import { DESIGN_TWEAKS_RUNTIME } from "../../../shared/design-tweaks"
+import { DESIGN_COMMENT_HOVER_STYLE } from "../../../shared/design-canvas-bridge"
 import { DESIGN_PREVIEW_NAVIGATION_SCRIPT } from "../../../renderer/src/lib/design-preview-navigation"
 import { designLivePatchRuntime } from "../../../renderer/src/lib/design-live-patch"
 import { designDirectEditRuntime } from "../../../renderer/src/lib/design-direct-edit-runtime"
 import { draftRuntime } from "../../../renderer/src/lib/design-progressive-preview"
+import { snapshotDesignConversionPreview } from "../../../shared/design-conversion-preview"
+import { DESIGN_CONVERSION_HTML_MAX_BYTES } from "../../../shared/design-canvas"
 
 /** Closure-free host bridge executed inside the single-layer cross-origin canvas iframe. */
 function designCanvasBridge(
@@ -10,7 +13,10 @@ function designCanvasBridge(
   navCode: string,
   livePatchFnSource: string,
   draftFnSource: string,
-  directEditFnSource: string
+  directEditFnSource: string,
+  commentHoverStyle: string,
+  conversionPreviewSource: string,
+  conversionPreviewMaxBytes: number
 ): void {
   const w = window as unknown as {
     __cmbCanvasInstalled?: boolean
@@ -443,8 +449,7 @@ function designCanvasBridge(
         const sty = document.createElement("style")
         sty.id = "__cm_sty"
         sty.setAttribute("data-design-host-runtime", "comment")
-        sty.textContent =
-          ".__cm_h{outline:2px solid rgba(245,158,11,0.7)!important;outline-offset:1px!important;cursor:crosshair!important;transition:outline 0.08s;}"
+        sty.textContent = commentHoverStyle
         document.head.appendChild(sty)
       }
       document.addEventListener("mouseover", onCommentOver, true)
@@ -534,6 +539,16 @@ function designCanvasBridge(
   window.addEventListener("message", (event) => {
     const msg = event.data
     if (event.source !== window.parent || !msg || msg.previewInstanceId !== previewInstanceId) {
+      return
+    }
+    if (msg.type === "__design_query_conversion_preview") {
+      const revision = Number(root.dataset.designArtifactRevision || 0)
+      const snapshot = !isDraft && revision === msg.artifactRevision
+        ? new Function("doc", "maxBytes", "return (" + conversionPreviewSource + ")(doc,maxBytes)")(
+            document, conversionPreviewMaxBytes
+          )
+        : null
+      postToParent({ type: "__design_conversion_preview_reply", requestId: msg.requestId, snapshot })
       return
     }
     if (msg.type === "__design_scroll_to") {
@@ -716,7 +731,10 @@ export function buildDesignCanvasRuntimeScript(): string {
     JSON.stringify(DESIGN_PREVIEW_NAVIGATION_SCRIPT),
     JSON.stringify(designLivePatchRuntime.toString()),
     JSON.stringify(draftRuntime.toString()),
-    JSON.stringify(designDirectEditRuntime.toString())
+    JSON.stringify(designDirectEditRuntime.toString()),
+    JSON.stringify(DESIGN_COMMENT_HOVER_STYLE),
+    JSON.stringify(snapshotDesignConversionPreview.toString()),
+    JSON.stringify(DESIGN_CONVERSION_HTML_MAX_BYTES)
   ].join(",")
   cachedCanvasRuntimeScript = `;(${designCanvasBridge.toString()})(${args});\n`
   return cachedCanvasRuntimeScript

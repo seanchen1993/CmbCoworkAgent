@@ -2,7 +2,7 @@ import { Children, createElement, isValidElement, type ReactElement, type ReactN
 import { renderToStaticMarkup } from "react-dom/server"
 import { afterEach, expect, it, vi } from "vitest"
 import type { BotWorkConversationResolution } from "../../../../shared/bots/conversation"
-import { ConversationTaskControls } from "@/components/bots/ConversationTaskControls"
+import { ConversationTaskControls, ConversationTaskTrail } from "@/components/bots/ConversationTaskControls"
 import { bindBotConversationDraft } from "../bot-conversation-draft"
 import type { FileAttachment } from "../../../../shared/file-attachment"
 import type { ThreadDraftSkill } from "../thread-context"
@@ -157,6 +157,63 @@ const boundTask = {
   workspacePath: "/project"
 } as BotWorkConversationResolution
 
+it.each([
+  { executionState: "running", label: "进行中 · 正在执行" },
+  { executionState: "waiting_user", label: "进行中 · 待你处理" },
+  { executionState: "failed", label: "进行中" },
+  { executionState: "completed", label: "进行中" }
+] as const)("shows $label for a still-open task with execution state $executionState", ({ executionState, label }) => {
+  vi.stubGlobal("window", { api: { bots: {} } })
+  const html = renderToStaticMarkup(createElement(ConversationTaskControls, {
+    threadId: boundTask.work.threadId,
+    link: { ...boundTask, work: { ...boundTask.work, executionState } },
+    refresh: vi.fn()
+  }))
+  expect(html).toContain(`>${label}</span>`)
+  expect(html).toContain('aria-label="返回「Bot A」的任务"')
+})
+
+it("keeps a long Bot name in the accessible back action and gives the task title its own space", () => {
+  const name = "日常运营数据分析与核对助手"
+  const backLabel = `返回「${name}」的任务`
+  const html = renderToStaticMarkup(createElement(ConversationTaskTrail, {
+    work: { ...boundTask.work, boardStatus: "in_review", executionState: "completed" },
+    bot: { ...boundTask.bot, name }, originName: name, backLabel, onBack: vi.fn()
+  }))
+  expect(html).toContain(`aria-label="${backLabel}"`)
+  expect(html).toContain(`title="${backLabel}"`)
+  expect(html.replace(/<[^>]+>/g, "")).not.toContain(name)
+  expect(html).toContain(">原任务</h2>")
+  expect(html).toContain('data-icon="review"')
+  expect(html).toContain(">审核中</span>")
+})
+
+it("returns from a cancelled project task through the supplied board action", () => {
+  const onBack = vi.fn()
+  const props = {
+    work: {
+      ...boundTask.work, spaceId: "space-a", entityType: "harness_project",
+      entityId: "project-a", projectId: "project-a", audienceKey: "space:space-a",
+      boardStatus: "cancelled", state: "completed"
+    } as const,
+    bot: boundTask.bot,
+    originName: "项目甲",
+    backLabel: "返回项目模式",
+    onBack
+  }
+  const html = renderToStaticMarkup(createElement(ConversationTaskTrail, props))
+  expect(html).toContain('class="workbench-task-trail"')
+  expect(html).toContain('aria-label="返回项目模式"')
+  expect(html).toContain('title="返回项目模式"')
+  expect(html).toContain(">项目甲</span>")
+  expect(html).toContain("lucide-arrow-left")
+  expect(html).toContain(">已取消</span>")
+  controlElement<{ "aria-label": string; onClick(): void }>(ConversationTaskTrail(props), element =>
+    element.props["aria-label"] === props.backLabel).onClick()
+  expect(onBack).toHaveBeenCalledOnce()
+  expect(views.update).not.toHaveBeenCalled()
+})
+
 it("opens the linked task's original computer directly from the workbench menu", () => {
   const stop = vi.fn()
   vi.stubGlobal("window", { api: { bots: { works: { stop } } } })
@@ -169,6 +226,7 @@ it("opens the linked task's original computer directly from the workbench menu",
     .find(item => Children.toArray(item.props.children).includes("打开原电脑"))
   button!.props.onClick()
   expect(views.update).toHaveBeenCalledExactlyOnceWith("local", {
+    surface: "bots", destination: null, returnTarget: null,
     selectedId: "bot-a", groupId: null, imConversationId: null, showArchived: false, detailOpen: true, detailTab: "computer",
     activeWorkIdByBot: { "bot-a": "work-a", "bot-b": "another-work" }
   })

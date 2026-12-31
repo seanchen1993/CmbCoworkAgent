@@ -97,6 +97,8 @@ class FakeTracer {
 }
 
 const parent: TraceContext = {
+  botTrace: { botId: "bot", botTaskId: "dispatch", botChannel: "zhaohu_group", botRunKind: "work", botControlMode: "automatic" },
+  triggerSource: "internal_notification",
   traceId: "root-trace",
   threadId: "root-thread",
   rootNodeId: "trace:root-trace",
@@ -238,6 +240,8 @@ describe("SoloTaskTraceManager", () => {
         handoffAction: "task",
         handoffSourceAgent: "main",
         handoffTargetAgent: "Explore",
+        botTrace: parent.botTrace,
+        triggerSource: parent.triggerSource,
         harnessFeature: parent.harnessFeature,
         includeSkillEval: false
       }
@@ -309,7 +313,13 @@ describe("SoloTaskTraceManager", () => {
     })
     expect(tracer.usedSkills.at(-1)).toEqual(["repo-review-v1.2.3"])
 
+    const usage = { prompt_tokens: 11, completion_tokens: 3, total_tokens: 14 }
+    expect(manager.recordDiscardedUsage("task/call:1", usage)).toBe(true)
+    expect(tracer.modelCalls.at(-1)).toMatchObject({
+      truncated: true, outputMessage: { content: "" }, tokenUsage: { totalTokens: 14 }
+    })
     manager.finishTask("task/call:1", "success", "done")
+    expect(manager.recordDiscardedUsage("task/call:1", usage)).toBe(false)
     manager.finishTask("task/call:1", "success", "duplicate")
     expect(manager.getTraceContextForOwner("task/call:1")).toBeUndefined()
     expect(tracer.terminals).toHaveLength(1)

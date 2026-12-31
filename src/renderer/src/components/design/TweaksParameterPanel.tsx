@@ -30,8 +30,21 @@ export function TweaksParameterPanel({
     border: "1px solid var(--border)",
     borderRadius: 6,
     padding: "5px 7px",
+    background: "var(--background-secondary)",
+    color: "var(--foreground)",
     font: "inherit"
   }
+  const controlBtnStyle = (isDisabled?: boolean) => ({
+    padding: "4px 8px",
+    borderRadius: 6,
+    border: "1px solid var(--border)",
+    background: "var(--background-secondary)",
+    color: "var(--foreground)",
+    cursor: isDisabled ? "default" : "pointer",
+    opacity: isDisabled ? 0.45 : 1,
+    fontFamily: "inherit",
+    fontSize: 12
+  })
   return (
     <aside
       aria-label="设计参数"
@@ -40,6 +53,7 @@ export function TweaksParameterPanel({
         width: 248,
         flexShrink: 0,
         background: "var(--background-elevated)",
+        color: "var(--foreground)",
         borderLeft: "1px solid var(--border)",
         padding: 16,
         overflowY: "auto",
@@ -55,18 +69,34 @@ export function TweaksParameterPanel({
         }}
       >
         <strong style={{ fontSize: 14 }}>微调</strong>
-        <span style={{ color: error ? "var(--status-critical)" : "var(--muted-foreground)" }}>
+        <span
+          className={
+            error ? "border-s-2 border-status-critical ps-2 text-foreground" : "text-muted-foreground"
+          }
+        >
           {error ? "未保存" : unsaved ? "保存中…" : "已保存"}
         </span>
       </div>
       <div style={{ display: "flex", gap: 8, marginBottom: 16 }}>
-        <button disabled={disabled || !state.past.length} onClick={() => onCommand("undo")}>
+        <button
+          style={controlBtnStyle(disabled || !state.past.length)}
+          disabled={disabled || !state.past.length}
+          onClick={() => onCommand("undo")}
+        >
           撤销
         </button>
-        <button disabled={disabled || !state.future.length} onClick={() => onCommand("redo")}>
+        <button
+          style={controlBtnStyle(disabled || !state.future.length)}
+          disabled={disabled || !state.future.length}
+          onClick={() => onCommand("redo")}
+        >
           重做
         </button>
-        <button disabled={disabled} onClick={() => onCommand("reset")}>
+        <button
+          style={controlBtnStyle(disabled)}
+          disabled={disabled}
+          onClick={() => onCommand("reset")}
+        >
           重置全部
         </button>
       </div>
@@ -176,12 +206,16 @@ export function TweaksParameterPanel({
         )
       })}
       {!!Object.keys(state.orphaned).length && (
-        <p style={{ color: "var(--status-warning)" }}>部分旧参数已不适用于当前页面，已保留其值。</p>
+        <p className="border-s-2 border-status-warning ps-2 text-foreground">
+          部分旧参数已不适用于当前页面，已保留其值。
+        </p>
       )}
       {!!error && (
-        <div role="alert" style={{ color: "var(--status-critical)" }}>
+        <div role="alert" className="border-s-2 border-status-critical ps-2 text-foreground">
           {error}
-          <button onClick={onCommit}>重试保存</button>
+          <button style={{ ...controlBtnStyle(false), marginLeft: 8 }} onClick={onCommit}>
+            重试保存
+          </button>
         </div>
       )}
     </aside>

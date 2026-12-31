@@ -1,7 +1,17 @@
+import { THREAD_ATTACHMENT_SURFACES } from "./composer-file-jobs"
+import { appendBtwReferences } from "../../../shared/btw-references"
+import { parseCompactCommand } from "../../../shared/context-compaction-events"
+import { attachmentSourceBudgetError } from "../../../shared/file-attachment"
+import { botSubmissionParts, clearBotEditorLayout, saveBotEditorLayout } from "./bot-editor-layout"
 import { readFileSync } from "node:fs"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
+import { ContextCompactionCard } from "../components/chat/ContextCompactionCard"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
 import type { FileAttachment } from "../../../shared/file-attachment"
+import { isGoalSlashCommandInput } from "../features/slash-commands/useSlashCommands"
+import { classifyGuidedMessage } from "./queued-message-content"
 import { projectChatSkillCatalog, type SkillCatalogSnapshot } from "./app-catalog-cache"
 
 const chat = source("../components/chat/ChatContainer.tsx")
@@ -59,6 +69,41 @@ const forkStore = (
   ) as ts.PropertyAssignment
 ).initializer
 
+it.each(["bot", "chat"] as const)("allows cancellation only for running manual compaction on %s", surface => {
+  const render = (phase: "started" | "completed" | "failed", manualThreadId?: string) =>
+    renderToStaticMarkup(createElement(ContextCompactionCard, {
+      surface, compaction: { id: "run", phase, manualThreadId, startedAt: Date.now() }
+    }))
+  expect(render("started", "thread")).toContain("取消压缩")
+  expect(render("started")).not.toContain("取消压缩")
+  expect(render("completed", "thread")).not.toContain("取消压缩")
+  expect(render("failed", "thread")).not.toContain("取消压缩")
+})
+
+describe("editing a guided workbench draft before it returns to the queue", () => {
+  it.each(["/goal clear", "/compact 保留待办", "updated"])("checks the edit before releasing the handoff (%s)", async text => {
+    const message = { id: "draft", text: "original", handoffRequestedAt: new Date(), updated_at: new Date() }
+    const updateQueuedMessage = vi.fn(), toast = { message: vi.fn(), error: vi.fn() }
+    const reconcileCurrentRunQueuedMessages = vi.fn().mockResolvedValue({ pendingIds: [], injectedIds: [], durableIds: [] })
+    const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
+      editingQueueId: message.id, editingQueueText: text, getQueuedMessage: () => message,
+      managedTurn: undefined, sideComposer: false, appendBtwReferences, isGoalSlashCommandInput, parseCompactCommand,
+      guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000, toast,
+      queuedEditRequestRef: { current: 0 }, setQueueEdit: vi.fn(), threadId: "thread",
+      window: { api: { agent: { reconcileCurrentRunQueuedMessages } } }, classifyGuidedMessage, updateQueuedMessage
+    })
+    await save()
+    if (text !== "updated") {
+      if (text === "/goal clear") expect(toast.message).toHaveBeenCalledOnce()
+      else expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("/compact"))
+      expect(reconcileCurrentRunQueuedMessages).not.toHaveBeenCalled()
+      expect(updateQueuedMessage).not.toHaveBeenCalled()
+    } else {
+      expect(updateQueuedMessage).toHaveBeenCalledExactlyOnceWith(message.id, { text, handoffRequestedAt: undefined })
+    }
+  })
+})
+
 describe("retained Bot handoff editing after unlink", () => {
   it.each([false, true])("does not edit a Bot handoff through the ordinary queue (managed=%s)", async managed => {
     const message = { id: "draft", text: "original", handoffRequestedAt: new Date(),
@@ -76,15 +121,17 @@ describe("retained Bot handoff editing after unlink", () => {
   })
 
   it("keeps editing an unsent ordinary draft available", async () => {
-    const updateQueuedMessage = vi.fn()
+    const replaceQueuedDraft = vi.fn()
     const save = compile<() => Promise<void>>(callback("saveEditingQueuedMessage"), chat, {
-      editingQueueId: "draft", editingQueueText: "updated",
+      editingQueueId: "draft", editingQueueText: "updated", sideComposer: false, appendBtwReferences,
+      isGoalSlashCommandInput, parseCompactCommand,
       getQueuedMessage: () => ({ id: "draft", text: "original" }), managedTurn: undefined,
       guidingQueuedMessageIdsRef: { current: new Set() }, MAX_INPUT_CHARS: 1000,
-      setEditingQueueId: vi.fn(), setEditingQueueText: vi.fn(), updateQueuedMessage
+      replaceQueuedDraft
     })
     await save()
-    expect(updateQueuedMessage).toHaveBeenCalledExactlyOnceWith("draft", { text: "updated" })
+    expect(replaceQueuedDraft).toHaveBeenCalledExactlyOnceWith({ id: "draft", text: "original" },
+      { id: "draft", text: "updated", updated_at: expect.any(Date) })
   })
 })
 
@@ -106,7 +153,7 @@ describe("replacing a text-only Bot draft attachment", () => {
       replacement: FileAttachment) => Promise<void>>(callback("addManagedAttachments"), chat, {
       managedAttachmentPendingRef: { current: false }, attachmentLoading: false, threadId: "thread",
       threadContext: { getThreadState: () => draft }, attachmentsRef: { current: draft.draftAttachments },
-      mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
+      attachmentSourceBudgetError, mentionedFilesRef: { current: draft.draftMentionedWorkspaceFiles }, MAX_ATTACHMENTS: 3, MAX_TOTAL_CHARS: 24_000,
       setError, setAttachmentLoading: vi.fn(), clearError: vi.fn(), chatViewMountedRef: { current: true },
       workspacePathRef: { current: "/work" }, normalizeWorkspacePathKey: (path: string) => path,
       currentThreadIdRef, managedTurnRef: { current: { attachFiles: vi.fn() } }, setAttachments
@@ -121,6 +168,27 @@ describe("replacing a text-only Bot draft attachment", () => {
     await f.add(pick, original)
     expect(pick).toHaveBeenCalledExactlyOnceWith(1, 23_987)
     expect(f.setAttachments).toHaveBeenCalledExactlyOnceWith([replacement, selected])
+  })
+
+  it("reuses only the linked excerpt position and submits the newly selected receipt there", async () => {
+    const f = fixture()
+    const key = "private:reselected"
+    const attachmentId = "bf984ce5-b422-4cd4-965d-991eb5d79481"
+    const excerpt = { ...original, attachmentId }
+    f.draft.draftAttachments = [excerpt]
+    const left = { type: "text", text: "left" } as const
+    const right = { type: "text", text: "right" } as const
+    saveBotEditorLayout(key, { doc: { type: "doc" }, text: "leftright", mentions: [], from: 1, to: 1,
+      parts: [left, { type: "attachment", attachmentId }, right] })
+    try {
+      await f.add(async () => [selected], excerpt)
+      expect(f.setAttachments).toHaveBeenCalledExactlyOnceWith([{ ...selected, attachmentId }])
+      expect(botSubmissionParts(key, "leftright", f.setAttachments.mock.calls[0][0])).toEqual([
+        left, { type: "attachment", attachmentId: selected.botInputId }, right
+      ])
+    } finally {
+      clearBotEditorLayout(key)
+    }
   })
 
   it("retains the original on cancellation, failure, concurrent draft edits or conversation switch", async () => {
@@ -141,6 +209,35 @@ describe("replacing a text-only Bot draft attachment", () => {
 })
 
 describe("Bot and Harness chat surface boundaries", () => {
+  it.each(["default", "requirement-session", "harness-project", "harness-feature-session", "btw", "bot"])(
+    "routes %s through the appropriate attachment preflight", async surface => {
+      const declaration = find(chat, node =>
+        ts.isVariableDeclaration(node) && node.name.getText(chat) === "desktopImageSurface") as ts.VariableDeclaration
+      const desktopImageSurface = compile<boolean>(declaration.initializer!, chat, { surface, THREAD_ATTACHMENT_SURFACES })
+      const preflightAttachmentDelivery = vi.fn(async () => ({ mode: "images", fileSummaries: [] }))
+      const botPreflight = surface === "bot" ? vi.fn(async () => []) : undefined
+      const preflight = compile<(files: unknown[], text: string, allow: boolean) => Promise<unknown>>(
+        callback("preflightFiles"), chat, {
+          desktopImageSurface, managedUpload: !!botPreflight, botPreflight,
+          botPreflightFiles: (files: unknown[]) => files, anchorOrder: "[]",
+          threadId: "thread", workspacePath: "/work", currentModel: "vision",
+          ordinarySubmissionFile: (file: unknown) => file, deliveryScope: (result: unknown) => result,
+          threadContext: { getThreadState: () => ({ tokenUsage: { inputTokens: 1234 } }) },
+          window: { api: { file: { preflightAttachmentDelivery } } }
+        })
+      const files = [{ filename: "image.png", mimeType: "image/png" }]
+      const result = preflight(files, "what", false)
+      if (surface === "btw") await expect(result).rejects.toThrow("当前会话无法核对")
+      else await result
+      if (botPreflight) expect(botPreflight).toHaveBeenCalledOnce()
+      if (surface === "btw" || botPreflight) expect(preflightAttachmentDelivery).not.toHaveBeenCalled()
+      else expect(preflightAttachmentDelivery).toHaveBeenCalledExactlyOnceWith({
+        threadId: "thread", workspacePath: "/work", modelId: "vision", files, userText: "what", allowTextOnly: false,
+        usedInputTokens: 1234
+      })
+    }
+  )
+
   it.each([
     ["default", false, ["bound", "other", "shared"]],
     ["bot", false, ["bound", "other", "shared"]],
@@ -178,6 +275,7 @@ describe("Bot and Harness chat surface boundaries", () => {
       const preferredPlugin = bound ? { id: "bound", name: "Bound" } : null
       const bindings = {
         historyOnly: false,
+        selectThreadSummary: () => undefined,
         useAppStore: { getState: () => ({ threads: [], pluginVersion: 1 }) },
         getHarnessFeatureBinding: () => binding,
         getCachedHarnessPreferredPlugin: () => preferredPlugin,
@@ -244,6 +342,7 @@ describe("Bot and Harness chat surface boundaries", () => {
         {
           window: { api: { threads: { fork: forkApi } } },
           markThreadDirectoryMutation: vi.fn(),
+          inspectorAfterThreadSelection: () => null,
           adoptThreadDirectorySnapshot: (threads: unknown) => threads,
           set: (update: (previous: typeof state) => Partial<typeof state>) => {
             state = { ...state, ...update(state) }

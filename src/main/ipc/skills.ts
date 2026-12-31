@@ -29,8 +29,8 @@ import {
   MARKET_CONTENT_MARKER
 } from "../services/market-content"
 import AdmZip from "adm-zip"
-import { BrowserWindow, IpcMain, shell } from "electron"
-import { randomUUID } from "node:crypto"
+import { BrowserWindow, IpcMain } from "electron"
+import { createHash, randomUUID } from "node:crypto"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "fs"
@@ -71,6 +71,7 @@ import {
   resolveSkillPreviewInWorker
 } from "../skill-plugin-catalog/client"
 import { normalizeSkillPluginCatalogKind } from "../skill-plugin-catalog/protocol"
+import { parseDesignSkillCapabilities } from "../../shared/design-skill-capabilities"
 import {
   beginSkillCatalogTopologyMutation,
   getSkillCatalogTopologyRevision,
@@ -517,12 +518,8 @@ interface VerifiedShortcutUpload {
 }
 
 function isShortcutSourceFile(relativePath: string): boolean {
-  return (
-    path.posix
-      .basename(normalizeSkillRelativePath(relativePath))
-      .replace(/[. ]+$/, "")
-      .toLowerCase() === MARKET_SHORTCUT_SOURCE_FILE
-  )
+  const base = path.posix.basename(normalizeSkillRelativePath(relativePath)).replace(/[. ]+$/, "").toLowerCase()
+  return base === MARKET_SHORTCUT_SOURCE_FILE || base === ".cmb-bot-dependency.json"
 }
 
 async function readMarketShortcutSkill(
@@ -637,6 +634,7 @@ interface MarketplaceSkillMetadata {
 
 interface SkillUploadOptions {
   origin?: "market" | "local"
+  templateDependency?: { version?: string; skillId?: number; versionId?: number }
   marketplace?: MarketSourceIdentity
   allowNestedNameDuplicates?: boolean
 }
@@ -862,6 +860,7 @@ async function loadSkills(
           allowedTools: frontmatter["allowed-tools"]
             ? frontmatter["allowed-tools"].split(/\s+/)
             : undefined,
+          capabilities: parseDesignSkillCapabilities(frontmatter),
           pluginId: options.pluginId,
           pluginName: options.pluginName,
           ...(options.isProjectModePlugin === undefined
@@ -1127,7 +1126,7 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
       const skillDir = path.dirname(resolved)
       const customResolved = path.resolve(getCustomSkillsDir())
       const rel = path.relative(customResolved, skillDir)
-      if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
         return { success: false, error: "只能删除自定义技能" }
       }
       if (!existsSync(skillDir)) {
@@ -1137,7 +1136,8 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
         const cleanupDisabledSkills = prepareDisabledSkillsCleanupForSkillDir(skillDir)
         const endTopologyMutation = beginSkillCatalogTopologyMutation()
         try {
-          await shell.trashItem(skillDir)
+          // 参考 deepseek-harness 的 skill-filesystem 实现方式：skill 是文件系统目录，
+          await fs.rm(skillDir, { recursive: true })
           cleanupDisabledSkills()
           invalidateEnabledSkillsCache()
           notifyHooksChanged("skill-deleted")
@@ -1713,6 +1713,15 @@ export function registerSkillsHandlers(ipcMain: IpcMain): void {
         if (shortcut && !shortcut.isCurrent()) marketShortcutChanged()
         if (options.origin === "market" && !canWriteOriginal) protectMarketDirectory(skillDir)
         else await fs.writeFile(path.join(skillDir, ORIGINAL_UPLOAD_MARKER), "{}")
+        if (options.origin === "market" && options.templateDependency) {
+          const ids = options.templateDependency
+          const sha256 = createHash("sha256").update(new Uint8Array(buffer)).digest("hex")
+          const info = ids.skillId && ids.versionId
+            ? { kind:"organization", skillId:ids.skillId, versionId:ids.versionId, sha256 }
+            : options.marketplace?.id && ids.version
+              ? { kind:"market", ...options.marketplace, version:ids.version, sha256 } : undefined
+          if (info) await fs.writeFile(path.join(skillDir, ".cmb-bot-dependency.json"), JSON.stringify(info), { flag:"wx" })
+        }
         if (sourceItemId) {
           await fs.writeFile(
             path.join(skillDir, MARKET_SHORTCUT_SOURCE_FILE),

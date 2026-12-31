@@ -1,4 +1,5 @@
-import { createHash } from "node:crypto"
+import { deliveredHistoryInputs } from "./provider-input-projection"
+import { decodeCursor, encodeCursor, historyScope } from "./history-cursor"
 import { BotError } from "../../shared/bots/contracts"
 import { botThreadHistoryHref, type BotOrdinaryThreadsPort, type BotOrdinaryThreadRef,
   type BotThreadSummary, type BotThreadHistoryPage } from "../../shared/bots/thread-history"
@@ -11,31 +12,17 @@ import { captureThreadIncarnation, matchesThreadIncarnation } from "../services/
 import { isOrdinaryBotConversation } from "./ordinary-thread-policy"
 import { localWorkConversationRef } from "./conversation-link-validation"
 import { botHistoryMessageBody, hasUnmigratedConversationHistory } from "./work-history"
+import { admittedTranscriptContent } from "../../shared/user-attachment-display"
 import { botHistoricalMessageReader, botHistoryHidesTitle, renamedBotHistoryTitleMetadata } from "./history-input-projection"
 import type { LocalBotHost } from "./host"
 
 const unavailable = () => new BotError("CONFLICT", "原会话已变化或不属于普通本机会话，请重新查询。")
-function decodeCursor(cursor: string | undefined, scope: string): [number, string] | undefined {
-  if (cursor === undefined) return undefined
-  try {
-    if (typeof cursor !== "string" || cursor.length > 2048) throw 0
-    const [saved, ordinal, id] = JSON.parse(Buffer.from(cursor, "base64url").toString())
-    if (saved !== scope || !Number.isSafeInteger(ordinal) || ordinal < 0 ||
-        typeof id !== "string" || !id || id.length > 512) throw 0
-    return [ordinal, id]
-  } catch { throw new BotError("INVALID_INPUT", "历史分页已失效，请重新查询。") }
-}
-function encodeCursor(scope: string, ordinal: number | null, id: string | null, more: boolean) {
-  return more && ordinal !== null && id
-    ? Buffer.from(JSON.stringify([scope, ordinal, id])).toString("base64url") : null
-}
 function boundedText(value: string | undefined, max: number): string | undefined {
   if (value === undefined) return undefined
   if (typeof value !== "string" || !value.trim() || value.length > max)
     throw new BotError("INVALID_INPUT", "查询条件无效")
   return value.trim()
 }
-const stamp = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 
 /** Bounded ordinary desktop history. This never links, creates or executes a task. */
 export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdinaryThreadsPort {
@@ -96,7 +83,7 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
     },
     async list(input) {
       const query = boundedText(input.query, 160), workspacePath = boundedText(input.workspacePath, 4096)
-      const scope = stamp(["list", query ?? null, workspacePath ?? null])
+      const scope = historyScope(["list", query ?? null, workspacePath ?? null])
       const cursor = decodeCursor(input.cursor, scope)
       const page = await readThreadSummaryPageInWorker({
         limit: 32, byteBudget: 128 * 1024,
@@ -122,12 +109,13 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
       const thread = target(ref.threadId, ref)
       const query = boundedText(input.query, 256), messageId = boundedText(input.messageId, 512)
       if (messageId && (query || input.cursor)) throw new BotError("INVALID_INPUT", "消息定位不能与搜索或分页混用")
-      const scope = stamp(["read", ref, query ?? null]), cursor = decodeCursor(input.cursor, scope)
+      const scope = historyScope(["read", ref, query ?? null]), cursor = decodeCursor(input.cursor, scope)
       const before = cursor ? { beforeOrdinal: cursor[0], beforeMessageId: cursor[1] } : {}
       const source = (id: string) => ({ conversation: ref, messageId: id })
       const row = getThreadCore(ref.threadId)
       if (!row || !matchesThreadIncarnation(row, ref.incarnation)) throw unavailable()
-      const projections = (ids: readonly string[]) => getHost().ordinaryThreadInputProjections(ref.threadId, ids, row)
+      const projections = (ids: readonly string[]) => deliveredHistoryInputs(ref.threadId, ids,
+        keys => getHost().ordinaryThreadInputProjections(ref.threadId, keys, row))
       const origins = botHistoricalMessageReader(ref.threadId, () => row)
       const replies = origins ? (ids: string[]) => new Map([...origins(ids)].flatMap(([id, origin]) =>
         origin.replyTo ? [[id, origin.replyTo] as const] : [])) : undefined
@@ -157,7 +145,8 @@ export function createBotOrdinaryThreads(getHost: () => LocalBotHost): BotOrdina
         entries = rows.flatMap(message => {
           const accepted = message.role === "user" ? prepared.get(message.id) : undefined
           if (accepted === null || accepted === "") return []
-          const body = botHistoryMessageBody(typeof accepted === "string" ? { ...message, content: accepted } : message,
+          const body = botHistoryMessageBody(typeof accepted === "string"
+            ? { ...message, content: admittedTranscriptContent(message.content, accepted) } : message,
             replyOrigins?.get(message.id))
           if (!body || !Number.isSafeInteger(message.ordinal)) return []
           return [{ source: source(message.id), href: botThreadHistoryHref(source(message.id)),

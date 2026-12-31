@@ -1,0 +1,339 @@
+{
+  "startedAt": "2026-12-10T03:14:02.555Z",
+  "mode": "manual",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "c5e5e32902173ce1b360485360a2b0105ddbee54dc860dda4f73582cb111baf8",
+  "scenario": "composer",
+  "status": "passed",
+  "error": "",
+  "steps": [
+    {
+      "name": "ui-1",
+      "input": "核对第1批草稿：20件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:08.078Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第1批草稿剩余 12 件（20 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 7661
+    },
+    {
+      "name": "ui-2",
+      "input": "核对第2批草稿：21件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:15.745Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第2批草稿剩余 13 件（21 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5068
+    },
+    {
+      "name": "ui-3",
+      "input": "核对第3批草稿：22件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:20.819Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第3批草稿剩余 14 件（22 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5089
+    },
+    {
+      "name": "ui-4",
+      "input": "核对第4批草稿：23件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:25.915Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第4批草稿剩余 15 件（23 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4340
+    },
+    {
+      "name": "ui-5",
+      "input": "核对第5批草稿：24件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:30.260Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第5批草稿剩余 16 件（24 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5040
+    },
+    {
+      "name": "ui-6",
+      "input": "核对第6批草稿：25件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:35.306Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第6批草稿剩余 17 件（25 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4354
+    },
+    {
+      "name": "ui-7",
+      "input": "核对第7批草稿：26件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:39.665Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第7批草稿剩余 18 件（26 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4393
+    },
+    {
+      "name": "ui-8",
+      "input": "核对第8批草稿：27件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:44.064Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第8批草稿剩余 19 件（27 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4750
+    },
+    {
+      "name": "ui-9",
+      "input": "核对第9批草稿：28件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:48.821Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第9批草稿剩余 20 件（28 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4695
+    },
+    {
+      "name": "ui-10",
+      "input": "核对第10批草稿：29件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:14:53.523Z",
+      "composerLabel": "给 演练助手 发消息…",
+      "settled": true,
+      "appReplies": [
+        "第10批草稿剩余 21 件（29 − 8）。"
+      ],
+      "groupMessages": [],
+      "outbox": [],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5049
+    }
+  ],
+  "requests": [
+    {
+      "phase": "setup",
+      "start": 1796872447956,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-1",
+      "start": 1796872451077,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-2",
+      "start": 1796872455911,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-3",
+      "start": 1796872461016,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-4",
+      "start": 1796872466086,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-5",
+      "start": 1796872470415,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-6",
+      "start": 1796872475460,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-7",
+      "start": 1796872479832,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-8",
+      "start": 1796872484229,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-9",
+      "start": 1796872488962,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-10",
+      "start": 1796872493668,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "tenRounds": true,
+    "noProgressReview": true
+  }
+}

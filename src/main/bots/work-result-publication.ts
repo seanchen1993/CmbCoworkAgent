@@ -6,6 +6,23 @@ import { BOT_FIXED_REMINDER_DELAY_MS, delayedBotReminderText, scheduledDesktopMe
 import { mirrorStandardTurnStreamToRenderer } from "../agent/renderer-stream-mirror"
 import { emitAppAttention } from "../app-attention-events"
 import { notifyIfBackground } from "../services/notify"
+import { normalWorkResultSummary, workResultFooter, type BotWorkResultPublication } from "./work-result-settlement"
+
+/** Only replace the exact host-generated footer of an acknowledged local reply. Never replay delivery. */
+export function restoreCombinedResultLinks(threadId: string, packet: BotWorkResultPublication): boolean {
+  const id = packet.responseMessageId ?? packet.id
+  const existing = getThreadMessagesByIds(threadId, [id])[0]
+  if (!existing || existing.role !== "assistant" || typeof existing.content !== "string" || !packet.sources?.length)
+    return false
+  const summary = packet.responseMessageId ? normalWorkResultSummary(packet.summary, packet.workId, packet) : packet.summary
+  const footer = workResultFooter({ ...packet, sources: undefined })
+  const original = footer ? summary + "\n\n" + footer : summary
+  const next = summary + "\n\n" + workResultFooter(packet)
+  if (existing.content === next) return true
+  if (existing.content !== original) return false
+  completeBotResultMessage(threadId, id, original.trim(), next, existing)
+  return true
+}
 
 /** The original transcript is the desktop receipt. Retry only the same committed message. */
 export function persistBotResultMessage(
@@ -82,6 +99,7 @@ export async function announceBotResultMessage(input: {
   notificationTitle: string
   notificationBody: string
   petTitle?: string
+  notify?: boolean
   mirrorTranscript?: boolean
   preserveActiveTurn?: boolean
 }): Promise<void> {
@@ -94,10 +112,12 @@ export async function announceBotResultMessage(input: {
         messages: [{ id, role: "assistant", content }]
       })
       if (!input.preserveActiveTurn) mirrorStandardTurnStreamToRenderer(threadId, { type: "done" })
-    }]),
+    }])
+  ]
+  if (input.notify !== false) send.push(
     () => emitAppAttention({ kind: input.attention, threadId, key: `bot:${id}` }),
     () => notifyIfBackground(input.notificationTitle, input.notificationBody)
-  ]
+  )
   if (input.petTitle) {
     const title = input.petTitle
     send.push(async () => {

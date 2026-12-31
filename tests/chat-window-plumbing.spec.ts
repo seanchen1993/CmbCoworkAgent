@@ -53,10 +53,12 @@ async function main(): Promise<void> {
   assert.match(threadProjectionCache, /createIncrementalToolDerivationProjector/)
   assert.doesNotMatch(container, /useStableToolDerivationMessages\(displayMessages\)/)
 
-  assert.match(virtualList, /CHAT_MESSAGE_VIRTUALIZATION_THRESHOLD = 100/)
+  assert.doesNotMatch(container, /虚拟列表已启用/)
+  assert.match(container, /<ChatMessageVirtualList\b/)
   assert.match(virtualList, /const DETACHED_HOOK_LOG_WINDOW_SIZE = 80/)
   assert.match(virtualList, /data-chat-history-boundary="older"/)
-  assert.match(virtualList, /data=\{visibleMessageIndexes\}/)
+  assert.match(virtualList, /const renderedIndexes = compactProjection\?\.visibleMessageIndexes \?\? visibleMessageIndexes/)
+  assert.match(virtualList, /data=\{renderedIndexes\}/)
   assert.match(virtualList, /rangeChanged=\{handleVirtualRangeChanged\}/)
   assert.match(
     virtualList,
@@ -68,11 +70,9 @@ async function main(): Promise<void> {
   assert.match(container, /pendingDurableHistoryAnchorRef/)
   assert.match(container, /if \(!target && anchor\.attempt === 0 && visibleIndex !== undefined\)/)
   assert.match(container, /pendingDurableHistoryAnchorRef\.current = null[\s\S]*RESTORE_END/)
-  assert.equal(
-    (container.match(/const displayId = resolveDisplayMessageId\(anchor\.messageId\)/g) ?? []).length,
-    2,
-    "Both history anchors must resolve the mounted row after replay folding"
-  )
+  // Both restore paths resolve the replay alias and then the compact view's mounted row.
+  assert.match(container, /const displayMessageId = resolveDisplayMessageId\(anchor\.messageId\)\s+const displayId = getRenderedId\(displayMessageId\)/)
+  assert.match(container, /const displayId = getRenderedId\(resolveDisplayMessageId\(anchor\.messageId\)\)/)
   assert.match(
     container,
     /const cancelPendingHistoryAnchorFromUserGesture[\s\S]*generation: anchor\.generation/,

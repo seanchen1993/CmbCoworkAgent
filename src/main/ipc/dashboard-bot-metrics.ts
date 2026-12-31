@@ -2,12 +2,14 @@ import {
   BOT_CHANNELS,
   BOT_EVENTS,
   BOT_METRICS_VERSION,
+  BOT_OVERVIEW_EVENTS,
   BOT_RUN_KINDS,
   type BotActiveUsersPage,
   type BotOverviewData
 } from "../../shared/bots/telemetry"
+import { HARNESS_PROJECT_SNAPSHOT_EVENT } from "./project-mode-snapshot-filters"
 
-type RecordValue = Record<string, any>
+type RecordValue = Record<string, unknown>
 const record = (v: unknown): RecordValue =>
   v && typeof v === "object" && !Array.isArray(v) ? (v as RecordValue) : {}
 const label = (v: unknown): string => {
@@ -61,7 +63,7 @@ function botMetricsScope(filters: Record<string, unknown>[]) {
 
 function completeAggregations(raw: unknown) {
   const root = record(raw)
-  if (root.timed_out || (record(root._shards).failed ?? 0) > 0)
+  if (root.timed_out || Number(record(root._shards).failed ?? 0) > 0)
     throw new Error("Bot 统计查询未完整完成，请重试")
   const aggs = record(root.aggregations)
   if (!Object.keys(aggs).length) throw new Error("Bot 统计返回数据不完整")
@@ -70,7 +72,16 @@ function completeAggregations(raw: unknown) {
 
 /** One size:0 request. No transcript scans, per-user joins, top-N totals or runtime scripts.
  * Access and selected-org filters are supplied by the authenticated dashboard handler. */
-export function buildBotMetricsQuery(filters: Record<string, unknown>[]) {
+export function buildBotMetricsQuery(scope: RecordValue[], range: { from: string; to: string }) {
+  const period = { gte: range.from, lte: range.to }
+  const activity = { terms: { eventName: Object.values(BOT_OVERVIEW_EVENTS) } }
+  const snapshot = event(HARNESS_PROJECT_SNAPSHOT_EVENT)
+  // The reporter upserts one document per project. Its eventTime is a refresh
+  // timestamp, not the binding time. Only the activity branch has a Bot version.
+  const sources = [
+    botMetricsScope([activity, { range: { eventTime: period } }]),
+    { bool: { filter: [snapshot, { exists: { field: "properties.projectId" } }] } }
+  ] as const
   const ended = {
     completed: outcome(["completed"]),
     failed: outcome(["failed", "interrupted", "outcome_unknown"]),
@@ -80,9 +91,21 @@ export function buildBotMetricsQuery(filters: Record<string, unknown>[]) {
   return {
     size: 0,
     track_total_hits: false,
-    query: botMetricsScope([{ terms: { eventName: Object.values(BOT_EVENTS) } }, ...filters]),
+    query: { bool: { filter: scope, should: sources, minimum_should_match: 1 } },
     aggs: {
-      observed: { value_count: { field: "eventId" } },
+      observed: { filter: activity },
+      projects: {
+        filter: snapshot,
+        aggs: {
+          known: {
+            filter: { exists: { field: "properties.botManaged" } },
+            aggs: {
+              first_bound: { filter: { range: { "properties.botFirstBoundAt": period } } },
+              bound: { filter: { term: { "properties.botManaged": true } } }
+            }
+          }
+        }
+      },
       created: metric(BOT_EVENTS.created),
       started: {
         ...metric(BOT_EVENTS.started),
@@ -136,22 +159,36 @@ export function parseBotMetrics(raw: unknown): BotOverviewData {
     kinds = record(record(started.kinds).buckets)
   const completed = count("completed"),
     failed = count("failed")
-  const duration = record(record(aggs.duration).ms).value
-  if (duration !== null) number(duration)
+  // In a snapshot-only period the gateway may strip the null value of an empty average.
+  const ms = record(aggs.duration).ms
+  const value = record(ms).value
+  const duration = value === undefined && ms != null && count("duration") === 0 ? null : value
+  const known = record(record(aggs.projects).known)
+  const projects = count("projects")
+  const reported = number(known.doc_count)
+  const firstBound = number(record(known.first_bound).doc_count)
+  const bound = number(record(known.bound).doc_count)
+  if (
+    ![projects, reported, firstBound, bound].every(Number.isSafeInteger) ||
+    reported > projects || firstBound > reported || bound > reported
+  )
+    throw new Error("项目绑定统计返回数据不完整")
   return {
     source: "es",
-    hasData: number(record(aggs.observed).value) > 0,
+    hasData: count("observed") > 0 || reported > 0,
     activeBots: number(record(started.bots).value),
     activeOwners: number(record(record(started.owners).distinct).value),
     createdBots: count("created"),
+    newProjectBindings: reported ? firstBound : null,
+    boundProjects: reported ? bound : null,
+    unknownProjectBindings: projects - reported,
     started: count("started"),
     completed,
     failed,
     cancelled: count("cancelled"),
     superseded: count("superseded"),
     successRate: completed + failed > 0 ? completed / (completed + failed) : null,
-    avgDurationMs:
-      typeof duration === "number" && Number.isFinite(duration) && duration >= 0 ? duration : null,
+    avgDurationMs: duration === null ? null : number(duration),
     worksCreated: count("works_created"),
     worksCompleted: count("works_completed"),
     worksReopened: count("works_reopened"),
@@ -177,6 +214,27 @@ function isSapId(value: unknown): value is string {
 
 function validateCursor(cursor: string | undefined): void {
   if (cursor !== undefined && !isSapId(cursor)) throw new Error("活跃用户分页游标无效")
+}
+
+/** An awards candidate may only have bound a group or assigned work in this period. */
+export function awardBotAggregation(filters: Record<string, unknown>[]) {
+  return {
+    query: botMetricsScope([
+      activeOwner,
+      ...filters,
+      {
+        bool: {
+          should: [event(BOT_EVENTS.started), groupBindingEvent, event(BOT_EVENTS.workCreated)],
+          minimum_should_match: 1
+        }
+      }
+    ]),
+    aggs: {
+      chat: { filter: { bool: { filter: [event(BOT_EVENTS.started), runKind("chat")] } } },
+      bindings: { filter: groupBindingEvent },
+      works: metric(BOT_EVENTS.workCreated)
+    }
+  }
 }
 
 /** Load a page of start-event accounts with counts and latest activity fields. */
@@ -222,12 +280,18 @@ export function parseBotActiveUsers(raw: unknown, cursor?: string): BotActiveUse
     if (!isSapId(sapId) || !advances(sapId, previous)) throw new Error("活跃用户列表返回顺序无效")
     previous = sapId
     const started = bucket.doc_count
-    if (!Number.isSafeInteger(started) || started <= 0) throw new Error("活跃用户处理轮次无效")
+    if (typeof started !== "number" || !Number.isSafeInteger(started) || started <= 0)
+      throw new Error("活跃用户处理轮次无效")
     const chatRuns = record(bucket.chat_runs).doc_count
-    if (!Number.isSafeInteger(chatRuns) || chatRuns < 0 || chatRuns > started)
+    if (
+      typeof chatRuns !== "number" ||
+      !Number.isSafeInteger(chatRuns) ||
+      chatRuns < 0 ||
+      chatRuns > started
+    )
       throw new Error("活跃用户对话处理轮次无效")
     const activeBots = record(bucket.bots).value
-    if (!Number.isSafeInteger(activeBots) || activeBots < 0)
+    if (typeof activeBots !== "number" || !Number.isSafeInteger(activeBots) || activeBots < 0)
       throw new Error("活跃用户 Bot 数无效")
     const hits = record(record(bucket.latest_user).hits).hits
     const latest = record(Array.isArray(hits) ? hits[0] : undefined)
@@ -302,10 +366,18 @@ export function addBotActiveUserActivityCounts(
     items: page.items.map((item) => {
       const bucket = record(buckets[item.sapId])
       const zhaohuGroupBindings = record(bucket.group_bindings).doc_count
-      if (!Number.isSafeInteger(zhaohuGroupBindings) || zhaohuGroupBindings < 0)
+      if (
+        typeof zhaohuGroupBindings !== "number" ||
+        !Number.isSafeInteger(zhaohuGroupBindings) ||
+        zhaohuGroupBindings < 0
+      )
         throw new Error("招乎群聊绑定数无效")
       const assignedWorks = record(bucket.assigned_works).doc_count
-      if (!Number.isSafeInteger(assignedWorks) || assignedWorks < 0)
+      if (
+        typeof assignedWorks !== "number" ||
+        !Number.isSafeInteger(assignedWorks) ||
+        assignedWorks < 0
+      )
         throw new Error("交办任务数无效")
       return { ...item, zhaohuGroupBindings, assignedWorks }
     })
@@ -348,6 +420,9 @@ export function makeMockBotOverview(
     activeBots,
     activeOwners: Math.round(activeBots * 0.7),
     createdBots: Math.min(activeBots, Math.round(3 * days * weight)),
+    newProjectBindings: Math.round(2 * Math.sqrt(days) * weight),
+    boundProjects: Math.round(36 * weight),
+    unknownProjectBindings: 0,
     started,
     completed,
     failed,

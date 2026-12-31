@@ -5,7 +5,8 @@ import { splitBotInlineReasoning } from "../../../shared/bots/inline-reasoning"
 import {
   botContinuationTaskId,
   isBotCommandNotificationMessageId,
-  isBotReactionNotificationMessageId
+  isBotReactionNotificationMessageId,
+  isBotWorkReviewInput
 } from "../../../shared/bots/task-continuation"
 
 /** Preserve invisible task boundaries even before source lookup or after history hydration. */
@@ -18,9 +19,12 @@ export function hiddenBotTaskMessageIds(
   for (const message of messages) {
     if (showExecutionDetails && (message.role === "tool" || (message.role === "assistant" && message.tool_calls?.length)))
       hidden.delete(message.id)
+    const origin = origins.get(message.id)?.origin
     if (
       message.role === "user" &&
-      (botContinuationTaskId(message.id) ||
+      ((origin?.kind === "work_result" && origin.review?.previewInWork) ||
+        (!origin && isBotWorkReviewInput(message.id, message.content)) ||
+        botContinuationTaskId(message.id) ||
         isBotCommandNotificationMessageId(message.id) ||
         isBotReactionNotificationMessageId(message.id))
     )
@@ -37,10 +41,11 @@ export function mergeBotMessageOrigins(
   const current = new Map(tasks.map((task) => [task.id, task]))
   return new Map(
     [
-      ...origins.map((origin) => ({
-        ...origin,
-        state: current.get(origin.id)?.state ?? origin.state
-      })),
+      ...origins.map((origin) => {
+        const live = current.get(origin.id)
+        return live ? { ...origin, state: live.state,
+          ...(live.attachmentDeliveryStatus ? { attachmentDeliveryStatus: live.attachmentDeliveryStatus } : {}) } : origin
+      }),
       ...tasks
     ].map((origin) => [origin.requestId, origin])
   )
@@ -59,7 +64,23 @@ export function quietBotTurnMessageIds(
   let start = -1
   const finish = (end: number) => {
     if (start < 0) return
-    const origin = origins.get(messages[start].id)
+    const input = messages[start]
+    const origin = origins.get(input.id)
+    // A failed execution can trigger a private decision before there is a
+    // report. The approval preview may be in the task thread without origins.
+    if (origin ? origin.origin.kind === "work_result" && origin.origin.review?.phase === "review" &&
+        origin.origin.executionState === "failed" : isBotWorkReviewInput(input.id, input.content)) {
+      const last = messages[end - 1]
+      const body = last.role === "assistant" && !last.tool_calls?.length && typeof last.content === "string"
+        ? splitBotInlineReasoning(last.content).body.trim() : ""
+      if (body === BOT_ROUTINE_SILENT) {
+        for (let i = start; i < end; i++) hidden.add(messages[i].id)
+      } else if (origin && ["queued", "running", "waiting_user"].includes(origin.state)) {
+        hidden.add(input.id)
+        if (body && BOT_ROUTINE_SILENT.startsWith(body)) hidden.add(last.id)
+      }
+      return
+    }
     if (
       origin?.origin.kind !== "schedule" &&
       !(

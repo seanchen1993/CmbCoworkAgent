@@ -1,5 +1,15 @@
 import type { AgentRunExecutionContext } from "../agent/agent-run-service"
 import type { RemoteTurnPolicy } from "../agent/standard-thread-turn"
+import { botTaskAudience, type BotTask } from "../../shared/bots/contracts"
+
+type FeatureToolTask = Pick<BotTask, "workId" | "spaceId" | "mockSource" | "threadContext">
+
+/** Authenticated IM uses Space permissions. The text-only simulation has no native Feature access. */
+export function canReadBotFeatures(task: FeatureToolTask): boolean {
+  return (!task.mockSource || task.mockSource.transport === "im") &&
+    Boolean(task.spaceId || (!task.workId && botTaskAudience(task) === "desktop"))
+}
+
 export const BOT_MOCK_TOOL_NAMES = [
   "bot_work_list",
   "bot_work_create",
@@ -14,12 +24,19 @@ export const BOT_SCOPED_MEMORY_TOOLS = [
   "bot_remember",
   "bot_forget"
 ]
+// The dispatch allowlist must include old calls. The model catalog exposes
+// only the protocol chosen by the host for this execution.
+const WORK_UPDATES = ["bot_work_update", "bot_work_report_outcome", "bot_work_comment_add"]
 export function botMockRemotePolicy(
   memoryEnabled = false,
-  allowUserInput = false
+  allowUserInput = false,
+  allowWorkOutcome = false,
+  allowWorkFollowup = false
 ): RemoteTurnPolicy {
   const policy = botTextOnlyRemotePolicy([
     ...BOT_MOCK_TOOL_NAMES,
+    ...(allowWorkOutcome ? WORK_UPDATES : []),
+    ...(allowWorkFollowup ? ["bot_work_set_followup"] : []),
     ...(allowUserInput ? ["request_user_input"] : []),
     ...(memoryEnabled ? BOT_SCOPED_MEMORY_TOOLS : [])
   ])
@@ -84,6 +101,7 @@ export function assertBotMockThreadEntry(
         ![
           ...BOT_MOCK_TOOL_NAMES,
           ...BOT_SCOPED_MEMORY_TOOLS,
+          ...(typeof metadata.botWorkId === "string" ? [...WORK_UPDATES, "bot_work_set_followup"] : []),
           ...(!policy.disableRequestUserInput ? ["request_user_input"] : [])
         ].includes(name)
     )

@@ -1,3 +1,5 @@
+import type { BotTraceAttribution } from "../../shared/bots/telemetry"
+import type { DecisionTurn } from "../decision/config"
 import type { BotSkillDispatch } from "./bot-skill-dispatch"
 import type { BrowserWindow } from "electron"
 import { AsyncLocalStorage } from "node:async_hooks"
@@ -9,9 +11,24 @@ import type { CreateAgentRuntimeOptions, RuntimeInteractionWaitHooks } from "./r
 import type { RemoteTurnPolicy, StandardTurnSource } from "./standard-thread-turn"
 import type { LocalThreadRunOwner } from "./thread-run-lease"
 import type { CurrentRunQueuedMessage } from "./current-run-message-queue"
+import type { ApiErrorSummary } from "./failover"
 
 /** Model-facing request text from trusted Bot preparation. The visible transcript is separate. */
 export const BOT_PREPARED_USER_REQUEST_KEY = "cmb_bot_prepared_user_request"
+
+export class BotAttachmentHistoryUnavailableError extends Error {
+  constructor() { super("Bot 消息附件回执暂不可用，请稍后重试。") }
+}
+
+export const BOT_ATTACHMENT_INPUT_KEY = "cmb_bot_attachment_input"
+
+/** Receipt identity is supplied only by the host. A legacy prepared string alone is ambiguous. */
+export function botAttachmentOrigin(metadata: Record<string, unknown> | undefined): "attachment" | "ambiguous" | undefined {
+  if (metadata?.cmb_chat_images_source === "bot" || metadata?.[BOT_ATTACHMENT_INPUT_KEY] === true) return "attachment"
+  if (metadata?.[BOT_ATTACHMENT_INPUT_KEY] === false) return
+  const prepared = metadata?.[BOT_PREPARED_USER_REQUEST_KEY]
+  return typeof prepared === "string" && /<attachment(?:\s|>)/i.test(prepared) ? "ambiguous" : undefined
+}
 
 export interface AgentRunSteerRequest {
   threadId: string
@@ -56,7 +73,18 @@ const runDeliveryStorage = new AsyncLocalStorage<{
   source: StandardTurnSource
   channel: string
   delivery: AgentRunDelivery
+  decision?: DecisionTurn
 }>()
+
+export function setCurrentDecisionTurn(decision?: DecisionTurn): void {
+  const run = runDeliveryStorage.getStore()
+  if (run?.source === "desktop") run.decision = decision
+}
+
+export function currentDecisionTurn(threadId?: string): DecisionTurn | undefined {
+  const run = runDeliveryStorage.getStore()
+  return !threadId || threadId === run?.threadId ? run?.decision : undefined
+}
 
 export function canDisplayTaskCommitReview(): boolean {
   const current = runDeliveryStorage.getStore()
@@ -110,6 +138,8 @@ export interface AgentRunTerminal {
   code: string
   message?: string
   error?: unknown
+  /** Same reason shown by the renderer, including diagnostics captured before SDK normalization. */
+  errorDetail?: ApiErrorSummary
   /** The coordinator notification input was saved; never retry that queue item. */
   coordinatorNotificationDelivered?: boolean
 }
@@ -131,8 +161,14 @@ export interface AgentGoalControlResult {
  * that their lease or security policy belongs to the desktop.
  */
 export interface AgentRunExecutionContext {
+  /** Assigned by the Bot host, never accepted from an invoke payload. */
+  botTrace?: BotTraceAttribution
+  /** Work executing this turn. A result reported to the main Bot has only a trace reference. */
+  botRunWorkId?: string
   /** Real renderer transports revalidate their originating document before sending pixels. */
   validateChatDocument?: () => void
+  /** Captured from the invoking desktop frame, never from request data or a transport shim. */
+  attachmentOwner?: number
   source: StandardTurnSource
   /** Opt-in per-run model pin from a trusted caller; omitted callers keep global routing. */
   modelRoutingMode?: "pinned"
@@ -225,18 +261,34 @@ export interface AgentRunExecutionContext {
     memoryUserText?: string
     extraSystemPrompt?: string
   } | undefined
+  botAttachmentInput?: boolean
+  /** Visible order resolved from the Bot host’s authorized originals for this turn. */
+  botAttachmentPresentation?: string
+  botAttachmentLabelRanges?: number[][]
+  botFileInfoPositions?: number[]
+  botAttachmentBrowser?: boolean
+  botAttachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onBotAttachmentDeliveryConfirmed?: () => void
+  onBotAttachmentDeliveryAttempt?: () => void
+  onBotAttachmentDeliveryRejected?: (status: number) => void
   /** Main-process Bot admission only. Resolve the Hook-approved submission against its input receipts. */
   prepareBotChatImages?: (submittedBody: string, signal: AbortSignal) =>
     Promise<import("../../shared/file-attachment").SubmittedChatImage[]>
   /** Revalidate live ownership immediately before a provider request uses a prepared Bot image. */
   resumeBotChatImageMessageId?: string
+  recalledBotImageSource?: () => string | undefined
+  /** Turn-scoped image lookup. No bytes or additional messages enter the checkpoint. */
+  botImageViewer?: import("../bots/view-image").BotImageViewer
   onBotChatImageAdmission?: () => void
   validateBotChatImageAccess?: () => void
   /** Trusted Bot history only. Missing ids stay unchanged; null excludes an unaccepted input. */
-  persistedUserInputProjections?: (messageIds: readonly string[]) => ReadonlyMap<string, string | null>
+  persistedUserInputProjections?: import("../bots/provider-input-projection").ProviderInputProjection
+  projectHistoryOwner?: string
+  projectGroupHistory?: CreateAgentRuntimeOptions["projectGroupHistory"]
   /** Trusted Bot inbox only: the exact active main-model round can be superseded.
    * Undefined ends that opportunity; tools, compaction and leaf models do not expose it. */
-  onModelRequestState?: (interrupt: (() => boolean) | undefined) => void
+  onModelRequestState?: (interrupt: (() => boolean) | undefined, checkpointId?: string) => void
+  restartWorkId?: string
   /** Trusted local Bot only. Resume its exact yielded model checkpoint without adding a message. */
   resumeCheckpointId?: string
   /** Trusted local Bot continuation. Keep newer completed conversation history instead of restoring its old branch. */
@@ -261,7 +313,14 @@ type AgentRunImplementation = (
 
 type ActiveAgentRunInspector = (threadId: string) => boolean
 
-type ActiveAgentRunCanceller = (threadId: string) => boolean
+type ActiveAgentRunCanceller = (threadId: string, expectedRunId?: string) => boolean
+
+type RunControls = { canSteer: boolean; backgroundShell: boolean; managedRunId?: string }
+let inspectControls: (threadId: string) => RunControls = () => ({ canSteer: false, backgroundShell: false })
+
+export function inspectAgentRunControls(threadId: string): RunControls {
+  return inspectControls(threadId)
+}
 
 type AgentGoalControlImplementation = (
   request: AgentGoalControlRequest,
@@ -308,7 +367,8 @@ export function registerAgentGoalControlImplementation(
   agentGoalControlImplementation = implementation
 }
 
-export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector): void {
+export function registerActiveAgentRunInspector(inspector: ActiveAgentRunInspector, controls?: typeof inspectControls): void {
+  if (controls) inspectControls = controls
   activeAgentRunInspector = inspector
 }
 
@@ -331,8 +391,8 @@ export function registerActiveAgentRunCanceller(canceller: ActiveAgentRunCancell
  *
  * Returns whether a run was actually aborted.
  */
-export function cancelActiveAgentRun(threadId: string): boolean {
-  return activeAgentRunCanceller(threadId)
+export function cancelActiveAgentRun(threadId: string, expectedRunId?: string): boolean {
+  return activeAgentRunCanceller(threadId, expectedRunId)
 }
 
 export function createBrowserWindowAgentRunDelivery(window: BrowserWindow): AgentRunDelivery {

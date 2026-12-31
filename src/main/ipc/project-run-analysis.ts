@@ -1,10 +1,9 @@
+import { sumRunAnalysisMetrics } from "../../shared/project-run-analysis-metrics"
 import { runAnalysisKey } from "../../shared/project-run-analysis"
 import type {
   RunAnalysisData,
   RunAnalysisFeature,
   RunAnalysisFeatureTarget,
-  RunAnalysisStageExportRequest,
-  RunAnalysisPluginStages,
   StageTurnCounts,
   RunAnalysisMetrics,
   RunAnalysisRange,
@@ -270,61 +269,6 @@ function readStageTurnCounts(main: Json): StageTurnCounts {
   }
 }
 
-export function groupRunAnalysisExportTargets(
-  rows: RunAnalysisFeature[],
-  targets: RunAnalysisStageExportRequest["targets"]
-) {
-  const available = new Map(
-    rows.map((row) => [runAnalysisKey(row.projectId, row.featureSlug), row])
-  )
-  const plugins = new Map<string | null, RunAnalysisFeature[]>()
-  for (const target of targets) {
-    const key = runAnalysisKey(target.projectId, target.featureSlug)
-    const row = available.get(key)
-    if (!row || row.featureSlug !== target.featureSlug || row.adapterName !== target.adapterName)
-      throw new Error("项目分析名单已变化，请刷新后重新导出")
-    available.delete(key)
-    const group = plugins.get(row.adapterName)
-    if (group) group.push(row)
-    else plugins.set(row.adapterName, [row])
-  }
-  return plugins
-}
-
-export async function fetchRunAnalysisPluginStages(
-  query: RunAnalysisQuery,
-  index: string,
-  filters: Json[],
-  targets: RunAnalysisFeatureTarget[],
-  asOf: string
-): Promise<RunAnalysisPluginStages["stages"]> {
-  if (!Number.isFinite(Date.parse(asOf)))
-    throw new Error("项目分析数据截至时间无效，请刷新后重新导出")
-  // Keep legacy traces without a start timestamp in the same population as the feature list.
-  const cutoff = { bool: { must_not: [{ range: { startedAt: { gt: asOf } } }] } }
-  const stages: RunAnalysisPluginStages["stages"] = []
-  for (let start = 0; start < targets.length; start += RUN_ANALYSIS_BATCH_SIZE) {
-    const batch = targets.slice(start, start + RUN_ANALYSIS_BATCH_SIZE)
-    await forEachRunAnalysisBucket(
-      query,
-      index,
-      [...filters, cutoff, runAnalysisPairFilter(batch)],
-      [...featureSources(), source("stage", "harnessNodeName", true)],
-      mainAgentConversationAggs(mainTurnStatusAggs),
-      (bucket) => {
-        const key = record(bucket.key)
-        stages.push({
-          projectId: key.project as string,
-          featureSlug: key.feature as string | null,
-          nodeName: key.stage as string | null,
-          ...readStageTurnCounts(readMainAgentConversations(bucket))
-        })
-      }
-    )
-  }
-  return stages
-}
-
 export function runAnalysisMetricAggs(range: RunAnalysisRange): Json {
   return {
     first_execution: { min: { field: "startedAt" } },
@@ -404,6 +348,7 @@ export function readRunAnalysisMetrics(bucket: Json): RunAnalysisMetrics {
 }
 
 export interface RunAnalysisScope {
+  includeStages?: boolean
   eventIndex: string
   traceIndex: string
   snapshotFilters: Json[]
@@ -566,6 +511,11 @@ export async function fetchRunAnalysis(
         throw new Error("运行分析聚合超出请求范围")
       return get(id, slug)
     }
+    // For exports, derive the feature totals and plugin columns from the very same buckets.
+    // Composite pagination covers historical and missing stages without a top-N cutoff.
+    const byStage = scope.includeStages ? new Map<RunAnalysisFeature, RunAnalysisStage[]>() : null
+    const sources = featureSources()
+    if (byStage) sources.push(source("stage", "harnessNodeName", true))
     let hasChildren = false
     // Two independent scalar aggregations in flight at most; batches are sequential.
     await Promise.all([
@@ -573,11 +523,18 @@ export async function fetchRunAnalysis(
         query,
         scope.traceIndex,
         traceFilters,
-        featureSources(),
+        sources,
         runAnalysisMetricAggs(scope.range),
         (b) => {
+          const row = identify(b)
           const metrics = readRunAnalysisMetrics(b)
-          Object.assign(identify(b), metrics)
+          if (byStage) {
+            const stages = byStage.get(row) ?? []
+            stages.push({ ...metrics, nodeName: record(b.key).stage as string | null })
+            byStage.set(row, stages)
+          } else {
+            Object.assign(row, metrics)
+          }
           hasChildren ||= metrics.subagentTurns > 0
         }
       ),
@@ -607,6 +564,24 @@ export async function fetchRunAnalysis(
         }
       )
     ])
+    if (byStage) {
+      for (const [row, stages] of byStage) {
+        Object.assign(row, sumRunAnalysisMetrics(stages))
+        row.stageTurns = stages.map(
+          ({
+            nodeName,
+            conversationCount,
+            completedNodeConversationCount,
+            unattributedSkillConversationCount
+          }) => ({
+            nodeName,
+            conversationCount,
+            completedNodeConversationCount,
+            unattributedSkillConversationCount
+          })
+        )
+      }
+    }
     // No child documents in this batch: avoid all optional-field inventory partitions.
     if (!hasChildren) continue
     // Exact distinct thread inventory, no cardinality estimates and no trace bodies.

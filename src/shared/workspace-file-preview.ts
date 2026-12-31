@@ -14,6 +14,35 @@ export const OFFICE_PREVIEW_MAX_NODES = 2_000
 export const OFFICE_PREVIEW_MAX_ROWS = 200
 export const OFFICE_PREVIEW_MAX_COLUMNS = 50
 export const OFFICE_PREVIEW_MAX_SHEETS = 20
+// Re-encoded pixels travel separately from the 64 KiB semantic document.
+export const OFFICE_PREVIEW_MAX_IMAGES = 32
+export const OFFICE_PREVIEW_MAX_IMAGE_BYTES = 256 * 1024
+export const OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES = 4 * 1024 * 1024
+export const OFFICE_PREVIEW_IMAGE_EDGE = 1024
+
+/** Only single-frame, simple lossy WebP from our encoder. No URLs or arbitrary media. */
+export function isOfficePreviewImage(value: unknown): value is ArrayBuffer {
+  if (
+    !(value instanceof ArrayBuffer) ||
+    value.byteLength < 30 ||
+    value.byteLength > OFFICE_PREVIEW_MAX_IMAGE_BYTES
+  )
+    return false
+  const data = new DataView(value)
+  const width = data.getUint16(26, true) & 0x3fff
+  const height = data.getUint16(28, true) & 0x3fff
+  return (
+    data.getUint32(0) === 0x52494646 &&
+    data.getUint32(4, true) === value.byteLength - 8 &&
+    data.getUint32(8) === 0x57454250 &&
+    data.getUint32(12) === 0x56503820 &&
+    data.getUint8(23) === 0x9d &&
+    data.getUint16(24) === 0x012a &&
+    width > 0 &&
+    height > 0 &&
+    Math.max(width, height) <= OFFICE_PREVIEW_IMAGE_EDGE
+  )
+}
 
 export const WORKSPACE_FILE_PREVIEW_ERROR_CODES = {
   CANCELLED: "cancelled",
@@ -48,6 +77,10 @@ export type WorkspaceFilePreviewSource =
       workspacePathKind?: WorkspaceFilePreviewWorkspacePathKind
       /** Bot group previews resolve the retained shared directory, not a member's thread. */
       botGroupId?: string
+      /** A project main thread and Bot must still be bound at the time of a library read. */
+      botProjectOwnerId?: string
+      /** Ordinary task links retain the task thread. Its parent determines the live project. */
+      botProjectWork?: { workId: string; parentThreadId: string }
       externalGrant?: never
       knowledgeBaseId?: never
     }
@@ -57,6 +90,8 @@ export type WorkspaceFilePreviewSource =
       filePath: string
       threadId?: never
       botGroupId?: never
+      botProjectOwnerId?: never
+      botProjectWork?: never
       workspacePathKind?: never
     }
   | {
@@ -64,6 +99,8 @@ export type WorkspaceFilePreviewSource =
       filePath: string
       threadId?: never
       botGroupId?: never
+      botProjectOwnerId?: never
+      botProjectWork?: never
       externalGrant?: never
       workspacePathKind?: never
     }
@@ -119,7 +156,7 @@ export type ToolFilePreviewGrantResult =
     }
 
 export type WorkspaceOfficePreviewData =
-  | { kind: "docx"; html: string }
+  | { kind: "docx"; html: string; images?: ArrayBuffer[] }
   | {
       kind: "spreadsheet"
       sheets: { name: string; rows: string[][]; truncated: boolean }[]

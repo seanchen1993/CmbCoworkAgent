@@ -1,3 +1,4 @@
+import { acceptPanelRequest } from "./document-preview-panel"
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   invalidateOpenResourcePreviewIntent,
@@ -35,7 +36,7 @@ export function useResourcePreviewRequest(
           threadId,
           detail.intentId,
           latestAcceptedIntentIdRef.current
-        )
+        ) || !acceptPanelRequest(detail.intentId)
       ) {
         return
       }

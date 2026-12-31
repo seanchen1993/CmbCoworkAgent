@@ -25,8 +25,9 @@ type SubmitOptions = NonNullable<Parameters<UseStreamCustom<StreamValues>["submi
 type AssistantSnapshot = Extract<Message, { type: "ai" }> & { id: string }
 
 export interface ElectronStreamOptions {
-  transport: UseStreamTransport
+  transport: UseStreamTransport & { readonly protectedStream?: AbortSignal }
   threadId: string
+  onTurnStart?: () => void
   compactOutcomeEnabled?: () => boolean
   onCustomEvent?: (data: unknown) => void
   onError?: (error: unknown, userMessageId?: string) => void
@@ -234,12 +235,14 @@ class SnapshotMessageTupleManager extends MessageTupleManager {
   }
 }
 
+type StreamCallbacks = Pick<ElectronStreamOptions, "onTurnStart" | "onCustomEvent" | "onError">
+
 /** The app uses a fixed thread and custom IPC transport, not the SDK's HTTP
  * history/branch hook. Keep its streaming engine and callbacks, while owning
  * the snapshot boundary through public SDK APIs (no node_modules patch).
  */
 export function createElectronStream(options: ElectronStreamOptions) {
-  let callbacks: Pick<ElectronStreamOptions, "onCustomEvent" | "onError"> = options
+  let callbacks: StreamCallbacks = options
   const tuples = new SnapshotMessageTupleManager()
   const manager = new StreamManager<StreamValues>(tuples, { throttle: false })
   let authoritativeOrder: Array<string | undefined> = []
@@ -293,6 +296,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
       trackCompactOutcome || options.compactOutcomeEnabled?.() ? getVisibleWorkUserMessageId() : undefined
     const settled = manager.start(
       async (signal) => {
+        // Reset prior errors when this queued submission actually starts. A
+        // loading-state effect can run after a fast failure from this turn.
+        callbacks.onTurnStart?.()
         // StreamManager queues submissions. Stop must refer to the one that actually started.
         activeSubmission = initialUserMessageId || trackCompactOutcome ? submission : undefined
         tuples.clear()
@@ -317,7 +323,7 @@ export function createElectronStream(options: ElectronStreamOptions) {
           for await (const transportEvent of events) {
             // ElectronIPCTransport owns the wire conversion. As with the SDK's
             // custom hook, bridge its open event name to StreamManager's union here.
-            const event = transportEvent as EventStreamEvent<
+            let event = transportEvent as EventStreamEvent<
               StreamValues,
               Partial<StreamValues>,
               unknown
@@ -333,8 +339,8 @@ export function createElectronStream(options: ElectronStreamOptions) {
               submitOptions?.onPromptAccepted?.(typeof custom.workspacePath === "string" ? custom.workspacePath : undefined)
               continue
             }
-            if ((initialUserMessageId || trackCompactOutcome) && custom?.type === "current_run_user_injected" && Array.isArray(custom.messages)) {
-              // A committed steer starts a visible segment inside this submission.
+            if (custom?.type === "current_run_user_injected" && Array.isArray(custom.messages)) {
+              // A committed guide establishes an owner even when approval resumed without a prompt ID.
               let workUserMessageIds: Set<string> | undefined
               for (const guide of custom.messages) {
                 if (!guide || typeof guide !== "object" || typeof guide.id !== "string" ||
@@ -356,6 +362,15 @@ export function createElectronStream(options: ElectronStreamOptions) {
               }
               if (workUserMessageIds) submission.workUserMessageIds = workUserMessageIds
             }
+            if (custom?.type === "repetition_failed") {
+              // The failed draft may already be gone. Its latest guide or resume
+              // still owns the failure. Keep the admitted prompt id for image receipts.
+              const workUserMessageId = submission.visibleUserMessageId
+              if (workUserMessageId && workUserMessageId !== custom.userMessageId) {
+                yield { event: "custom", data: { ...custom, workUserMessageId } }
+                continue
+              }
+            }
             if (
               custom?.type === "model_retry" &&
               typeof custom.attempt === "number" &&
@@ -363,7 +378,8 @@ export function createElectronStream(options: ElectronStreamOptions) {
             ) {
               if (custom.phase !== "requesting") {
                 retryBaseline = captureModelRetryBaseline(
-                  readMessages(manager.values), custom.retryKind === "completion_gate"
+                  readMessages(manager.values),
+                  custom.retryKind === "completion_gate" || custom.retryKind === "repetition"
                 )
               } else if (retryBaseline?.completionGate) {
                 retryBaseline = undefined
@@ -441,10 +457,14 @@ export function createElectronStream(options: ElectronStreamOptions) {
                     if (typeof id === "string") assistantWorkOwners?.delete(id)
                   }
                 }
+                // Every reset belongs to the latest accepted prompt or guide.
+                if (submission.visibleUserMessageId) {
+                  event = { event: "custom", data: { ...custom, workUserMessageId: submission.visibleUserMessageId } }
+                }
               }
               if (custom?.type === "coordinator_ai_snapshot_message") {
                 const snapshot = custom.assistantMessage as Partial<Message> | undefined
-                // Reasoning-only snapshots can omit content and skip the tuple update below.
+                // Reasoning-only snapshots may omit content while still replacing the visible reasoning.
                 if (retryBaseline?.completionGate && snapshot?.type === "ai") {
                   snapshotProgress = hasModelRetryProgress(retryBaseline, [snapshot])
                 }
@@ -452,7 +472,9 @@ export function createElectronStream(options: ElectronStreamOptions) {
                   snapshot?.type === "ai" &&
                   typeof snapshot.id === "string" &&
                   snapshot.id &&
-                  (typeof snapshot.content === "string" || Array.isArray(snapshot.content))
+                  (typeof snapshot.content === "string" ||
+                    Array.isArray(snapshot.content) ||
+                    typeof (snapshot as { reasoning?: unknown }).reasoning === "string")
                 ) {
                   rememberAssistantWork(snapshot as AssistantSnapshot)
                   manager.setStreamValues({
@@ -513,9 +535,19 @@ export function createElectronStream(options: ElectronStreamOptions) {
     })
   }
 
+  const stop = async (cancel?: () => Promise<unknown>) => {
+    // Main flushes the retained draft or sends stream_retry_reset before
+    // acknowledging Stop. Keep this subscription until that ordering point.
+    const pending = options.transport.protectedStream
+    if (pending && cancel) {
+      await cancel().catch(() => {})
+      if (options.transport.protectedStream !== pending) return
+    }
+    await manager.stop({}, {})
+  }
   return {
     subscribe: manager.subscribe,
-    setCallbacks(next: Pick<ElectronStreamOptions, "onCustomEvent" | "onError">) {
+    setCallbacks(next: StreamCallbacks) {
       callbacks = next
     },
     getSnapshot: manager.getSnapshot,
@@ -539,11 +571,14 @@ export function createElectronStream(options: ElectronStreamOptions) {
       ? activeSubmission.visibleUserMessageId : undefined,
     getActiveWorkUserMessageIds: () => manager.isLoading ? activeSubmission?.workUserMessageIds : undefined,
     submit,
-    stop: () => manager.stop({}, {}),
-    stopWithOutcome: async (onStoppedBeforeGuideReply?: (id: string, originId: string) => void) => {
+    stop,
+    stopWithOutcome: async (
+      onStoppedBeforeGuideReply?: (id: string, originId: string) => void,
+      cancel?: () => Promise<unknown>
+    ) => {
       const submission = manager.isLoading ? activeSubmission : undefined
       if (submission) submission.stopRequested = true
-      await manager.stop({}, {})
+      await stop(cancel)
       // The transport drains durable prompt/steer receipts queued before abort.
       await submission?.settled?.catch(() => {})
       if (submission?.stoppedBeforeGuideReplyOrigin && submission.stoppedUserMessageId) {

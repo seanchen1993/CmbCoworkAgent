@@ -35,7 +35,7 @@ import { createMiddleware } from "langchain"
 import { randomUUID } from "crypto"
 import type { SkillUseBlockMetadata } from "../../shared/skill-use-block"
 import type { Message } from "../types"
-import { BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
+import { BOT_ATTACHMENT_INPUT_KEY, BOT_PREPARED_USER_REQUEST_KEY } from "./agent-run-service"
 import {
   getCheckpointTranscriptMessageIdentity,
   isInternalNotificationMessage,
@@ -69,6 +69,7 @@ export interface CurrentRunQueuedMessage {
   allowTrustedTransportSkillMarker?: boolean
   /** Set only after the Bot's trusted submit preparation. Empty means omit the request anchor. */
   botPreparedUserRequest?: string
+  botAttachmentInput?: boolean
   /** Trusted Bot-only data, never a user instruction or permission grant. */
   peerFeedback?: { senderBotId: string; sourceTaskId: string; targetTaskId: string }
   /** Optional Bot work authority for admission and foreground command handoff. */
@@ -593,10 +594,11 @@ async function drainCurrentRunMessagesForInjection(
                   cmb_peer_feedback_source: message.peerFeedback
                 }
               }
-            : visibleContent !== message.content || message.botPreparedUserRequest !== undefined
+            : visibleContent !== message.content || message.botPreparedUserRequest !== undefined || message.botAttachmentInput !== undefined
               ? {
                 additional_kwargs: {
                   ...(visibleContent !== message.content ? { [VISIBLE_USER_MESSAGE_KEY]: visibleContent } : {}),
+                  ...(message.botAttachmentInput !== undefined ? { [BOT_ATTACHMENT_INPUT_KEY]: message.botAttachmentInput } : {}),
                   ...(message.botPreparedUserRequest !== undefined
                     ? { [BOT_PREPARED_USER_REQUEST_KEY]: message.botPreparedUserRequest } : {})
                 }
@@ -910,9 +912,10 @@ function assignScopedGraphAssistantIdentity(
  * run, even though they all share this exact middleware. */
 export function createCurrentRunMessageQueueMiddleware(
   ownerRunToken?: string,
-  onModelRequestState?: (active: boolean) => void,
+  onModelRequestState?: (active: boolean, checkpointId?: string) => void,
   loadGraphProviderOccurrence?: GraphProviderOccurrenceLoader,
-  prepareScopedProviderHistory?: (threadId: string, scopedTurn: boolean) => Promise<void> | undefined
+  prepareScopedProviderHistory?: (threadId: string, scopedTurn: boolean) => Promise<void> | undefined,
+  onUserInjection?: (completedReply?: AIMessage) => void
 ): ReturnType<typeof createMiddleware> {
   return createMiddleware({
     name: "currentRunMessageQueue",
@@ -934,7 +937,10 @@ export function createCurrentRunMessageQueueMiddleware(
           }
         }
       }
-      onModelRequestState?.(true)
+      // LangGraph supplies the root checkpoint which scheduled this physical model call.
+      // A tool or subgraph checkpoint must never be selected by a restart.
+      const rootCheckpoint = request.runtime?.configurable?.checkpoint_map?.[""]
+      onModelRequestState?.(true, typeof rootCheckpoint === "string" ? rootCheckpoint : undefined)
       try {
         const notificationIdentity =
           threadId && ownerRunToken
@@ -983,6 +989,7 @@ export function createCurrentRunMessageQueueMiddleware(
         "beforeModel",
         { anchorMessage }
       )
+      if (injection) onUserInjection?.()
       return injection ? { messages: injection.messages } : undefined
     },
     afterModel: {
@@ -1038,6 +1045,7 @@ export function createCurrentRunMessageQueueMiddleware(
           }
         }
         if (!injection) return undefined
+        onUserInjection?.(completedAssistantMessage ? lastMessage : undefined)
         // Persist a new object for the renamed reply. The checkpoint saver uses
         // immutable message-prefix reuse; mutating its previous object alone
         // keeps the old provider ID on disk and duplicates the reply on reload.

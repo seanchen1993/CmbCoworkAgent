@@ -14,26 +14,18 @@ import {
   MAX_IMAGE_BYTES,
   MAX_TURN_EVENTS,
   MAX_TURN_FILES,
-  TURN_FILE_CHECKOUT_TIMEOUT_MS,
-  TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS,
   TURN_FILE_PATCH_TIMEOUT_MS,
   TURN_FILE_REQUEST_TIMEOUT_MS,
   safeRelativePath,
   threadIncarnationSql,
-  type FileIdentity,
   type TurnFileCaptureOptions,
   type TurnFileObserver,
   type TurnFileWrite
 } from "./turn-file-schema"
 import {
-  canKeepTurnFileSnapshot,
-  filePathGuard,
-  findFileGitRoot,
-  HISTORY_DISK_TIMEOUT_MS,
-  matchesWindowsWrittenFile,
+  snapshotCaptureFailure,
   verifyTurnFileCapture,
   type CaptureMarker,
-  type CaptureRepository,
   type FileObservation,
   type TurnFileVerification
 } from "./turn-file-store"
@@ -55,14 +47,10 @@ const QUEUE_ADMISSION_TIMEOUT_MS = 5000 + MAX_QUEUED_HISTORY_REQUESTS * TURN_FIL
 const WORKER_STARTUP_TIMEOUT_MS = 5000
 // Preserve the former 5s database wait plus the 2s recovery window off the main thread.
 const MARKER_TIMEOUT_MS = 7000
-const WINDOWS_WRITE_HANDOFF_TIMEOUT_MS =
-  TURN_FILE_REQUEST_TIMEOUT_MS + WORKER_STARTUP_TIMEOUT_MS + TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS
 const MAX_PENDING_BYTES = 8 * 1024 * 1024
 let starting: Promise<Worker> | undefined
 let retiring: { exit: Promise<unknown>; timedOut: boolean } | undefined
-const evidenceBusy = new WeakSet<Worker>()
 const workerReady = new WeakMap<Worker, Promise<boolean>>()
-const delayedObservations = new WeakMap<Worker, number>()
 let idle: NodeJS.Timeout | undefined
 let saveRecovery: { owner: Promise<Worker>; timer: NodeJS.Timeout } | undefined
 let outstanding = 0
@@ -78,35 +66,6 @@ export function setCompactEditCaptureEnabled(enabled: boolean): void {
 
 const pendingCaptures = new Map<string, Set<Promise<void>>>()
 const pendingCaptureAdmissions = new Map<string, Promise<void>>()
-const pendingWindowsWriteProofs = new Map<string, Promise<void>>()
-type TurnFileGitLookup = { result?: CaptureRepository | null; absentParent?: string }
-const pendingGitDiscovery = new Map<string, TurnFileGitLookup>()
-
-function waitForDeferredIdentity(pending: Promise<FileIdentity | undefined>) {
-  const budget = new AbortController()
-  return Promise.race([
-    pending,
-    delay(TURN_FILE_REQUEST_TIMEOUT_MS, undefined, { signal: budget.signal, ref: false })
-  ]).catch(() => undefined).finally(() => budget.abort())
-}
-
-function discoverGitForWrite(root: string, relative: string) {
-  const parent = path.dirname(path.join(root, relative))
-  const pending = pendingGitDiscovery.get(parent)
-  if (pending) return pending
-  if (pendingGitDiscovery.size >= MAX_TURN_FILES) return
-  const next: TurnFileGitLookup = {}
-  pendingGitDiscovery.set(parent, next)
-  void findFileGitRoot(root, relative, (missing) => {
-    // Creating a file changes its parent even when we already checked for .git there.
-    next.absentParent ??= missing
-  }).then(
-    (repository) => { next.result = repository ?? null },
-    () => {}
-  ).finally(() => pendingGitDiscovery.delete(parent))
-  return next
-}
-
 function clearSaveRecovery(owner: Promise<Worker>) {
   if (saveRecovery?.owner !== owner) return
   clearTimeout(saveRecovery.timer)
@@ -131,36 +90,32 @@ function discard(owner: Promise<Worker>) {
 function scheduleIdle(owner: Promise<Worker>) {
   clearTimeout(idle)
   idle = setTimeout(() => {
-    void owner.then((worker) => {
-      if (outstanding === 0 && !evidenceBusy.has(worker)) discard(owner)
-    }).catch(() => {})
+    if (outstanding === 0) discard(owner)
   }, 5000)
   idle.unref()
 }
 
 type HistoryRequest = { change: FileObservation } | { captureMarker: CaptureMarker } | { review: object }
 
-async function request<T>(payload: HistoryRequest, identityChecked?: () => void): Promise<T> {
+async function request<T>(payload: HistoryRequest): Promise<T> {
   const timeoutMs = "captureMarker" in payload ? MARKER_TIMEOUT_MS : TURN_FILE_REQUEST_TIMEOUT_MS
   if ("review" in payload) {
     if (outstandingReviews >= MAX_REVIEW_REQUESTS) throw new Error("文件历史请求过多")
     return sendRequest<T>(payload, timeoutMs)
   }
   return withHistoryAdmission(() => {
-    // A save can wait for checkout evidence before its SQLite work begins.
     const queueMs = "change" in payload
-      ? TURN_FILE_CHECKOUT_TIMEOUT_MS + outstandingObservations * TURN_FILE_PATCH_TIMEOUT_MS
+      ? outstandingObservations * TURN_FILE_PATCH_TIMEOUT_MS
       : 0
-    return sendRequest<T>(payload, timeoutMs + queueMs, identityChecked)
-  }, identityChecked)
+    return sendRequest<T>(payload, timeoutMs + queueMs)
+  })
 }
 
-async function withHistoryAdmission<T>(run: () => Promise<T>, onQueued?: () => void): Promise<T> {
+async function withHistoryAdmission<T>(run: () => Promise<T>): Promise<T> {
   if (outstandingHistory >= MAX_ACTIVE_HISTORY_REQUESTS + MAX_QUEUED_HISTORY_REQUESTS) {
     throw new Error("文件历史请求过多")
   }
   const queued = outstandingHistory++ >= MAX_ACTIVE_HISTORY_REQUESTS
-  if (queued) onQueued?.()
   const admissionTimeout = queued ? AbortSignal.timeout(QUEUE_ADMISSION_TIMEOUT_MS) : undefined
   try {
     return await historyRequests.run(run, admissionTimeout)
@@ -175,12 +130,11 @@ async function withHistoryAdmission<T>(run: () => Promise<T>, onQueued?: () => v
 }
 
 async function sendRequest<T>(
-  payload: HistoryRequest, timeoutMs: number, identityChecked?: () => void
+  payload: HistoryRequest, timeoutMs: number
 ): Promise<T> {
   if (retiring?.timedOut) throw new Error("文件历史处理超时")
   const review = "review" in payload
   const observation = "change" in payload
-  const delayed = observation && payload.change.verifyDelayedIdentity
   const save = observation || "captureMarker" in payload
   clearTimeout(idle)
   outstanding++
@@ -198,13 +152,8 @@ async function sendRequest<T>(
       const ready = Promise.withResolvers<boolean>()
       workerReady.set(worker, ready.promise)
       worker.on("error", () => discard(owner))
-      worker.on("message", (message: { ready?: boolean; evidenceBusy?: boolean }) => {
-        if (message.ready === true) ready.resolve(true)
-        else if (message.evidenceBusy === true) evidenceBusy.add(worker)
-        else if (message.evidenceBusy === false) {
-          evidenceBusy.delete(worker)
-          if (outstanding === 0 && starting === owner) scheduleIdle(owner)
-        }
+      worker.on("message", (message: { ready?: boolean }) => {
+        if (message.ready) ready.resolve(true)
       })
       worker.once("exit", () => {
         ready.resolve(false)
@@ -214,7 +163,6 @@ async function sendRequest<T>(
       worker.unref()
       return worker
     }))
-  let delayedWorker: Worker | undefined
   try {
     return await new Promise<T>((resolve, reject) => {
       const { port1, port2 } = new MessageChannel()
@@ -242,12 +190,8 @@ async function sendRequest<T>(
         clearTimeout(timeout)
         port1.close()
       }
-      port1.on("message", (reply: { error?: string; value?: T; identityChecked?: true }) => {
+      port1.on("message", (reply: { error?: string; value?: T }) => {
         if (finished) return
-        if (reply.identityChecked) {
-          identityChecked?.()
-          return
-        }
         close()
         if (save) clearSaveRecovery(owner)
         if (reply.error) reject(new Error(reply.error))
@@ -265,18 +209,9 @@ async function sendRequest<T>(
           if (!ready || starting !== owner) throw new Error("文件历史处理已中断")
           // Module loading and opening SQLite use the startup budget. Only
           // start the request deadline once the worker can handle messages.
-          const pendingDelayed = delayedObservations.get(worker) ?? 0
-          // The worker starts evidence probes in parallel, then saves in FIFO order.
-          const evidenceMs = observation && (delayed || pendingDelayed > 0)
-            ? TURN_FILE_DELAYED_IDENTITY_TIMEOUT_MS + HISTORY_DISK_TIMEOUT_MS : 0
-          if (delayed) {
-            delayedObservations.set(worker, pendingDelayed + 1)
-            delayedWorker = worker
-          }
-          const requestTimeoutMs = timeoutMs + evidenceMs
           clearTimeout(timeout)
-          timeout = setTimeout(expire, requestTimeoutMs)
-          const deadline = Date.now() + requestTimeoutMs
+          timeout = setTimeout(expire, timeoutMs)
+          const deadline = Date.now() + timeoutMs
           submitted = true
           worker.postMessage({ ...payload, deadline, port: port2 }, [port2])
         })
@@ -289,11 +224,6 @@ async function sendRequest<T>(
   } finally {
     if (review) outstandingReviews--
     if (observation) outstandingObservations--
-    if (delayedWorker) {
-      const pendingDelayed = delayedObservations.get(delayedWorker) ?? 1
-      if (pendingDelayed === 1) delayedObservations.delete(delayedWorker)
-      else delayedObservations.set(delayedWorker, pendingDelayed - 1)
-    }
     const active = starting
     if (--outstanding === 0 && active) scheduleIdle(active)
     void owner.catch(() => {
@@ -379,7 +309,7 @@ async function recordedFilePath(
   root: string,
   relative: string,
   { read, signal }: TurnFileVerification
-): Promise<{ relative: string; physicalPath?: string }> {
+): Promise<{ relative: string; physicalPath?: string; physicalRoot?: string }> {
   const file = path.join(root, relative)
   let physicalPath: string | undefined
   try {
@@ -392,7 +322,15 @@ async function recordedFilePath(
     ])
     physicalPath = physicalFile ?? path.join(await read(() => realpath(path.dirname(file))), path.basename(file))
     const recorded = path.relative(physicalRoot, physicalPath)
-    if (recorded === relative || !safeRelativePath(recorded)) return { relative, physicalPath }
+    if (!safeRelativePath(recorded)) return { relative, physicalPath }
+    const dataRoot = getCmbCoworkAgentDataRoot()
+    const privateRoot = await read(() => realpath(dataRoot).catch(() => dataRoot))
+    if (isPrivateTurnFile(physicalPath, privateRoot)) return { relative, physicalPath }
+    if (physicalFile) {
+      const entry = await read(() => lstat(file))
+      if (!entry.isFile() || entry.nlink !== 1) return { relative, physicalPath }
+    }
+    if (recorded === relative) return { relative, physicalPath, physicalRoot }
 
     // Use the filesystem's spelling on case-insensitive volumes. Keep a symlink's
     // original spelling so the path guard can reject it, even for an in-root target.
@@ -402,7 +340,7 @@ async function recordedFilePath(
       entry = path.join(entry, part)
       if ((await read(() => lstat(entry))).isSymbolicLink()) return { relative, physicalPath }
     }
-    return { relative: recorded, physicalPath }
+    return { relative: recorded, physicalPath, physicalRoot }
   } catch {
     signal.throwIfAborted()
     return { relative, physicalPath }
@@ -476,12 +414,11 @@ export function createFileObserver(
     }
   }
 
-  async function queueSave(
-    change: Omit<FileObservation, "target">,
+  function queueSave(
+    change: FileObservation,
     finish: () => void,
-    admit?: () => Promise<boolean>,
-    pendingIdentity?: Promise<FileIdentity | undefined>
-  ): Promise<void> {
+    admit?: () => Promise<boolean>
+  ): void {
     const before = change.before?.byteLength ?? 0
     const after = change.after?.byteLength ?? 0
     let weight = before + after
@@ -495,53 +432,9 @@ export function createFileObserver(
       weight = 0
     }
     pendingBytes += weight
-    // Still under the file lock. A subsequent edit or PostToolUse hook may
-    // change these stats while the prior observation is waiting to be stored.
-    const expected = change.after
-    function verifyTarget(written: FileIdentity | undefined) {
-      if (change.before === undefined || expected === undefined) return Promise.resolve(null)
-      return verifyTurnFileCapture(root, async (verification) => {
-        const guard = await filePathGuard(root, change.path, false, { deferMarketCheck: true, verification })
-        if (process.platform !== "win32" || expected === null || !written || !guard.file) return guard
-
-        // The writable handle supplied the inode. Adopt the final timestamps
-        // only if that same file still contains the exact bytes we wrote.
-        const [device, inode, changedNs, modifiedNs] = guard.file
-        if (device !== written[0] || inode !== written[1]) return null
-        if (changedNs === written[2] && modifiedNs === written[3]) return guard
-        if (!(await matchesWindowsWrittenFile(root, change.path, guard, written, expected, verification))) return null
-        change.closedIdentity = guard.file
-        return guard
-      }).catch(() => null)
-    }
-    // Start the timeout as soon as each write completes, even when a prior
-    // observation of the same path is still waiting for evidence.
-    const deferred = pendingIdentity && change.before !== undefined && expected !== undefined
-      ? waitForDeferredIdentity(pendingIdentity) : undefined
     const key = JSON.stringify([thread, root, change.path])
     const previous = pendingCaptureAdmissions.get(key)
-    // The first edit can return while Windows finishes closing the handle. Keep
-    // the next tool on the same file from overwriting this version before proof.
-    // Skip the handoff if the save must wait for earlier history work.
-    const physical = deferred && process.platform === "win32" && change.baseline && !admit && !previous
-      ? path.join(change.baseline.identity[0], change.path) : undefined
-    const identityProof = physical ? Promise.withResolvers<void>() : undefined
-    let proofTimeout: NodeJS.Timeout | undefined
-    const identityChecked = physical && identityProof ? () => {
-      clearTimeout(proofTimeout)
-      identityProof.resolve()
-      if (pendingWindowsWriteProofs.get(physical) === identityProof.promise) {
-        pendingWindowsWriteProofs.delete(physical)
-      }
-    } : undefined
-    if (physical && identityProof && identityChecked) {
-      pendingWindowsWriteProofs.set(physical, identityProof.promise)
-      proofTimeout = setTimeout(identityChecked, WINDOWS_WRITE_HANDOFF_TIMEOUT_MS)
-      proofTimeout.unref()
-    }
-    const target = deferred ? null : await verifyTarget(change.identity)
     const settled = () => {
-      identityChecked?.()
       pendingBytes -= weight
       finish()
     }
@@ -549,48 +442,23 @@ export function createFileObserver(
       // A durable pending event blocks rewind even if the worker or app exits.
       console.warn("[TurnFiles] Could not save file change", error)
     }
-    const dispatch = (
-      verifiedTarget: FileObservation["target"],
-      captureFailure?: FileObservation["captureFailure"],
-      delayedIdentity?: FileIdentity
-    ) => {
-      const hasCandidate = !!(verifiedTarget || delayedIdentity)
-      const missingIdentity = !hasCandidate && change.before !== undefined && change.after !== undefined
-      const observation: FileObservation = {
-        ...change,
-        ...(delayedIdentity && { identity: delayedIdentity, verifyDelayedIdentity: true }),
-        before: hasCandidate ? change.before : undefined,
-        after: hasCandidate ? change.after : undefined,
-        target: verifiedTarget,
-        captureFailure: captureFailure ?? (missingIdentity ? "identity" : undefined)
-      }
-      if (!delayedIdentity) identityChecked?.()
-      void request<void>({ change: observation }, identityChecked).catch(warn).finally(settled)
-    }
-    // Enqueue under the file lock to keep same-path observations in write
-    // order. The tool result does not wait for marker recovery or the recheck.
-    if (!admit && !previous && !target && !deferred) {
-      dispatch(null)
-      return
-    }
+    // Enqueue under the file lock in write order, without waiting for SQLite.
     const admission = (previous ?? Promise.resolve()).then(async () => {
       if (admit && !(await admit())) {
         settled()
         return
       }
-      const identity = deferred ? await deferred : undefined
-      if (identity) {
-        // The history worker owns the late disk check. It must leave the
-        // workspace's foreground evidence slot available for the next edit.
-        dispatch(null, undefined, identity)
-        return
+      const { physicalRoot } = change
+      const hasImages = physicalRoot && change.before !== undefined && change.after !== undefined
+      change.captureFailure = hasImages ? await withHistoryAdmission(() =>
+        snapshotCaptureFailure(change.root, change.path, physicalRoot)
+      ).catch(() => "unverified" as const) : undefined
+      if (!hasImages || change.captureFailure) {
+        change.before = undefined
+        change.after = undefined
+        change.physicalRoot = undefined
       }
-      const snapshotTarget = target
-      const allowed = snapshotTarget ? await withHistoryAdmission(() =>
-        canKeepTurnFileSnapshot(change.root, change.path, snapshotTarget)
-      ).catch(() => null) : true
-      const marketProtection = allowed === null ? "unverified" : allowed ? undefined : "protected"
-      dispatch(allowed ? snapshotTarget : null, marketProtection)
+      void request<void>({ change }).catch(warn).finally(settled)
     }).catch((error) => {
       warn(error)
       settled()
@@ -609,29 +477,19 @@ export function createFileObserver(
     signal?: AbortSignal,
     options?: TurnFileCaptureOptions
   ): Promise<TurnFileWrite | undefined> {
-    // A pending optional Git discovery must not delay the tool's write.
-    let gitLookup: TurnFileGitLookup | undefined
-    if (snapshotAvailable && (capturedPaths.get(lexical) ?? capturedPaths.size < MAX_TURN_FILES)) {
-      // mkdir reports the first newly created directory. The worker checks
-      // the actual file's parent again before allowing undo.
-      const firstCreated = options?.firstCreatedParent
-      const knownExistingParent = firstCreated && targetPath(
-        path.join(path.dirname(firstCreated), path.basename(lexical))
-      )
-      gitLookup = discoverGitForWrite(root, knownExistingParent || lexical)
-    }
     const recorded = await verifyTurnFileCapture(root, async (verification) => {
-      const { relative, physicalPath } = await recordedFilePath(root, lexical, verification)
+      const { relative, physicalPath, physicalRoot } = await recordedFilePath(root, lexical, verification)
       if (relative !== lexical && !targetPath(path.join(root, relative))) return null
       if (!options?.marketChecked && await verification.read(() =>
         findProtectedMarketRootAsync(path.join(root, lexical), physicalPath, verification.signal)
       )) return null
-      return relative
+      return { relative, physicalRoot }
     }, signal).catch(() => undefined)
     if (recorded === null || signal?.aborted || (recorded === undefined && !options?.marketChecked)) return
     // The tool already authorized this lexical path. If its optional capture
     // lookup stalls, retain only an unverifiable record and let the write run.
-    const relative = recorded ?? lexical
+    const relative = recorded?.relative ?? lexical
+    const physicalRoot = recorded?.physicalRoot
     let fallback: FallbackCapture | undefined
     try {
       const database = getDb()
@@ -654,38 +512,13 @@ export function createFileObserver(
         if (readIncarnation(database, thread) !== owner || signal?.aborted) return
         fallback = await reserveIncompleteCapture(thread, turn, owner, event)
       }
-      const captureImage = admission !== "overflow" && recorded !== undefined && snapshotAvailable &&
+      const captureImage = admission !== "overflow" && !!physicalRoot && snapshotAvailable &&
         (capturedPaths.get(relative) ?? capturedPaths.size < MAX_TURN_FILES)
       if (captureImage) capturedPaths.set(relative, true)
-      const original = captureImage
-        ? await verifyTurnFileCapture(
-            root,
-            (verification) => filePathGuard(root, relative, true, { deferMarketCheck: true, verification }),
-            signal
-          ).catch(() => null)
-        : null
-      const directParent = path.dirname(path.join(root, lexical))
-      let siblingLookup: TurnFileGitLookup | undefined
-      function sampleCheckout() {
-        // Sibling writes can already have checked the actual parent for .git.
-        siblingLookup ??= pendingGitDiscovery.get(directParent)
-        const ownGitRoot = gitLookup?.result
-        const gitRoot = ownGitRoot !== undefined ? ownGitRoot : siblingLookup?.result
-        const startedAt = Date.now()
-        return {
-          checkoutAt: original && gitRoot !== undefined ? { gitRoot, startedAt } : undefined,
-          windowsEditStartedAt: process.platform === "win32" && original?.file ? startedAt : undefined,
-          absentGitParent: siblingLookup?.absentParent ?? gitLookup?.absentParent
-        }
-      }
-      let checkout = sampleCheckout()
       let settled = false
       return {
-        canSnapshot: !!original,
-        beforeWrite() {
-          checkout = sampleCheckout()
-        },
-        async complete(before, after, identity, beforeIdentity, encoding) {
+        canSnapshot: captureImage,
+        async complete(before, after, encoding) {
           if (settled) return
           settled = true
           // A failed write may have changed the file. Keep the pending marker
@@ -710,19 +543,16 @@ export function createFileObserver(
           if (!snapshotAvailable && (capturedPaths.has(relative) || capturedPaths.size < MAX_TURN_FILES)) {
             capturedPaths.set(relative, false)
           }
-          await queueSave({
+          queueSave({
             thread,
             turn,
             incarnation: owner,
             event,
             root,
             path: relative,
-            before: original ? before : undefined,
-            after: original ? after : undefined,
-            baseline: original,
-            ...checkout,
-            identity: identity instanceof Promise ? undefined : identity,
-            beforeIdentity,
+            before: captureImage ? before : undefined,
+            after: captureImage ? after : undefined,
+            physicalRoot,
             encoding,
             edit: options?.edit && compactEditCaptureEnabled ? { call, capturedAt: Date.now() } : undefined
           }, finish, fallback && (async () => {
@@ -736,7 +566,7 @@ export function createFileObserver(
             } finally {
               fallback?.keep()
             }
-          }), identity instanceof Promise ? identity : undefined)
+          }))
         },
         cancel(): void | Promise<void> {
           if (settled) return
@@ -788,18 +618,5 @@ export function createFileObserver(
     }
   }
 
-  function waitForPendingWrite(physicalPath: string, signal?: AbortSignal) {
-    if (process.platform !== "win32" || signal?.aborted) return
-    // The lock supplies the filesystem spelling before folding its key.
-    const pending = pendingWindowsWriteProofs.get(physicalPath)
-    if (!pending) return
-    const budget = new AbortController()
-    const deadline = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal
-    return Promise.race([
-      pending,
-      delay(WINDOWS_WRITE_HANDOFF_TIMEOUT_MS, undefined, { signal: deadline, ref: false })
-    ]).catch(() => undefined).finally(() => budget.abort())
-  }
-
-  return { begin, waitForPendingWrite }
+  return { begin }
 }

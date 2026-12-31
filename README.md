@@ -26,6 +26,8 @@
 | ChatX 机器人 | WebSocket 收消息、Agent 处理、HTTP 回传结果，支持多机器人并发配置 |
 | 可视化视图 | Thread 视图、Kanban 视图、自定义中心（技能/MCP/插件/沙箱/自优化等） |
 
+[Bot 关联项目与跟进 Feature](docs/bot-project-mode-integration.md) 涵盖 Bot 在私聊和群聊中的多项目关联、独立任务选项目，以及看板 Feature 的执行与回传。
+
 ## 技术架构
 
 ### 分层设计
@@ -119,9 +121,10 @@ flowchart LR
 ```
 
 单位为 token，接受不少于 16000 的整数；未配置、值不合法或文件读取失败时使用 500000，异常会记录日志。
-Bot 私聊、群聊及独立任务共用此预算，普通会话不变。实际预算取配置值与模型窗口的较小值，
+此预算仅用于 Bot 私聊、群聊和项目主会话，包括主 Bot 汇总任务结果时。实际预算取配置值与模型窗口的较小值，
 通常在约 75% 时压缩（500K 对应约 375K），最大输出预留可能使压缩更早发生。
-它控制提前压缩，不会删除聊天记录，也不是对每次请求强制截断。每次 Bot 运行读取配置，正在执行的运行沿用开始时的预算。
+每次主会话运行开始时读取配置，运行中切换模型时沿用该值。提前压缩不会删除聊天记录。
+独立任务（含历史任务和关联普通会话的任务）与普通会话按各自模型的上下文窗口压缩，不受此配置限制。
 
 ## 项目结构
 
@@ -153,14 +156,17 @@ npm run dev
 
 ### 打包构建
 
+构建前需要安装 `apps/design-canvas` 的依赖。
+
 ```bash
+npm --prefix apps/design-canvas ci --ignore-scripts --include=optional
 npm run build
 npm run dist
 ```
 
 Windows 打包会下载并校验固定版本的 MinGit，供系统 Git 较旧时执行任务提交。安装包包含完整的 MinGit 及其许可证。使用旧版 Git 进行本地开发或 E2E 测试前，运行 `npm run prepare:task-commit-git` 准备同一份运行时。[Git for Windows 官方发行包](https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.1)
 
-Apple Silicon Mac（ARM64，macOS 13+）本地可使用 `npm run dist:mac` 生成 DMG 和应用 ZIP；CI、签名、公证及包内校验说明见 [macOS 打包说明](docs/macos-packaging.md)。
+Apple Silicon Mac（ARM64，macOS 12.0+）可使用 `npm run dist:mac` 生成 DMG 和应用 ZIP。本地打包与 CI 使用 `MACOSX_DEPLOYMENT_TARGET=12.0`。如果旧版提示需要 macOS 13.0，请从新版 DMG 或 ZIP 直接安装应用。[macOS 打包说明](docs/macos-packaging.md)
 
 macOS ARM64 也可通过 **Build Electron App** 构建面向在线更新的完整应用 ZIP 与元数据清单，并复用应用内“检查更新”完成下载、重启和整包替换；发布配置与验收步骤见 [macOS 在线更新发布](docs/macos-online-update.md)。
 

@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertCircle,
+  ArrowUpRight,
+  Bot,
+  Cpu,
   Gauge,
   ListCollapse,
+  MessageSquarePlus,
   Loader2,
   PanelTopClose,
   PanelTopOpen,
+  PlayCircle,
+  ScanSearch,
   Settings2,
   TimerReset,
-  Trash2
+  Trash2,
+  Webhook,
+  type LucideIcon
 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -22,14 +30,17 @@ import {
   SelectValue
 } from "@/components/ui/select"
 import { isWindowCloseBehavior, type WindowCloseBehavior } from "../../../../shared/close-to-tray"
+import type { NewThreadModelPriority } from "../../../../shared/new-thread-model-priority"
 import { isStartupView, type StartupView } from "../../../../shared/startup-view"
 import {
   AGENT_GRAPH_RECURSION_LIMIT_DEFAULT,
   AGENT_GRAPH_RECURSION_LIMIT_MAX,
   AGENT_GRAPH_RECURSION_LIMIT_MIN,
   AGENT_TOOL_STRATEGY_DEFAULT,
+  DECISION_FEATURES_DEFAULT,
   isAgentToolStrategy,
   type AgentToolStrategy,
+  type DecisionFeatures,
   isAgentGraphRecursionLimit,
   isWorkflowWorktreeRemoveTimeoutMinutes,
   isWorkflowWorktreeTimeoutMinutes,
@@ -40,10 +51,137 @@ import {
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MAX,
   WORKFLOW_WORKTREE_TIMEOUT_MINUTES_MIN
 } from "../../../../shared/agent-runtime-limits"
+import type { DecisionCatalog } from "../../../../shared/decision-model"
 import { setCompactToolDisplay, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { useAppStore } from "@/lib/store"
+import { CustomModelDialog } from "../chat/CustomModelDialog"
 import { ModelRetryPanel } from "./ModelRetryPanel"
 import { SettingRowIcon } from "./SettingRowIcon"
+
+function ChatSettingChoices<T extends string | boolean>({
+  name, labelId, value, options, disabled, onChange
+}: {
+  name: string
+  labelId: string
+  value: T
+  options: { value: T; title: string }[]
+  disabled?: boolean
+  onChange: (value: T) => void
+}): React.JSX.Element {
+  return (
+    <div role="radiogroup" aria-labelledby={labelId + "-title"} aria-describedby={labelId + "-hint"}
+      className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
+      {options.map((option) => (
+        <label key={option.title}
+          className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-aria-disabled:cursor-wait has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
+          <input type="radio" name={name} className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle"
+            checked={value === option.value} aria-disabled={disabled}
+            onChange={() => { if (!disabled) onChange(option.value) }} />
+          {option.title}
+        </label>
+      ))}
+    </div>
+  )
+}
+
+function NewThreadModelSetting(): React.JSX.Element {
+  const [priority, setPriority] = useState<NewThreadModelPriority | null>(null)
+  const [busy, setBusy] = useState(true)
+
+  const load = useCallback(async () => {
+    setBusy(true)
+    try {
+      setPriority(await window.electron.getNewThreadModelPriority())
+    } catch {
+      toast.error("无法读取新会话模型设置，请重试。")
+    } finally {
+      setBusy(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const save = async (next: NewThreadModelPriority) => {
+    if (busy || next === priority) return
+    setBusy(true)
+    try {
+      setPriority(await window.electron.setNewThreadModelPriority(next))
+      toast.success("已保存，从下一个新会话开始生效")
+    } catch {
+      toast.error("新会话模型设置保存失败，请重试。")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 border-t border-border/60 px-5 py-5">
+      <div className="flex min-w-0 flex-[1_1_13rem] items-start gap-3">
+        <SettingRowIcon icon={MessageSquarePlus} />
+        <div>
+          <div id="new-thread-model-title" className="text-sm font-medium text-foreground">新会话模型优先级</div>
+          <p id="new-thread-model-hint" className="mt-1 text-xs leading-5 text-balance text-muted-foreground">
+            {priority === "maodou"
+              ? "优先使用码豆 PRO，额度用尽时尝试切换到默认模型。"
+              : priority === "default"
+                ? "优先使用你设置的默认模型。开启智能路由时，由系统按任务选择模型。"
+                : "仅影响新建会话。"}
+          </p>
+        </div>
+      </div>
+      {priority ? (
+        <ChatSettingChoices<NewThreadModelPriority>
+          name="new-thread-model-priority"
+          labelId="new-thread-model"
+          value={priority}
+          disabled={busy}
+          options={[{ value: "maodou", title: "码豆优先" }, { value: "default", title: "默认模型优先" }]}
+          onChange={save}
+        />
+      ) : busy ? (
+        <Loader2 className="size-4 animate-spin text-muted-foreground" aria-label="正在加载" />
+      ) : (
+        <Button variant="outline" size="sm" onClick={load}>重试</Button>
+      )}
+    </div>
+  )
+}
+
+function RuntimeSwitch({
+  icon,
+  label,
+  description,
+  checked,
+  disabled,
+  onCheckedChange
+}: {
+  icon: LucideIcon
+  label: string
+  description?: string
+  checked: boolean
+  disabled: boolean
+  onCheckedChange: (checked: boolean) => void
+}): React.JSX.Element {
+  return (
+    <label className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 last:border-b-0">
+      <div className="flex min-w-0 items-center gap-3">
+        <SettingRowIcon icon={icon} />
+        <div>
+          <div className="text-sm font-medium text-foreground">{label}</div>
+          {description && (
+            <p className="mt-1 text-xs leading-5 text-muted-foreground">{description}</p>
+          )}
+        </div>
+      </div>
+      <Switch
+        aria-label={label}
+        checked={checked}
+        disabled={disabled}
+        onCheckedChange={onCheckedChange}
+      />
+    </label>
+  )
+}
 
 export function GeneralPanel({
   targetSection
@@ -60,7 +198,12 @@ export function GeneralPanel({
   const [startupViewError, setStartupViewError] = useState<string | null>(null)
   const [recursionLimit, setRecursionLimit] = useState<number | null>(null)
   const [toolStrategy, setToolStrategy] = useState<AgentToolStrategy>(AGENT_TOOL_STRATEGY_DEFAULT)
+  const [decisionDialogOpen, setDecisionDialogOpen] = useState(false)
+  const [decisionModel, setDecisionModel] = useState<DecisionCatalog["models"][number] | null>()
+  const [decisionFeatures, setDecisionFeatures] =
+    useState<DecisionFeatures>(DECISION_FEATURES_DEFAULT)
   const [toolStrategySaving, setToolStrategySaving] = useState(false)
+  const [decisionFeaturesSaving, setDecisionFeaturesSaving] = useState(false)
   const [recursionLimitDraft, setRecursionLimitDraft] = useState("")
   const [worktreeTimeoutMinutes, setWorktreeTimeoutMinutes] = useState<number | null>(null)
   const [worktreeTimeoutDraft, setWorktreeTimeoutDraft] = useState("")
@@ -68,6 +211,9 @@ export function GeneralPanel({
     null
   )
   const [worktreeRemoveTimeoutDraft, setWorktreeRemoveTimeoutDraft] = useState("")
+  const [guardEnabled, setGuardEnabled] = useState(true)
+  const [garbledEnabled, setGarbledEnabled] = useState(false)
+  const [guardSaving, setGuardSaving] = useState(false)
   const [runtimeSettingsLoading, setRuntimeSettingsLoading] = useState(true)
   const [runtimeSettingsSaving, setRuntimeSettingsSaving] = useState(false)
   const [worktreeTimeoutSaving, setWorktreeTimeoutSaving] = useState(false)
@@ -145,7 +291,10 @@ export function GeneralPanel({
     setWorktreeSettingsError(null)
     try {
       const settings = await window.electron.getAgentRuntimeSettings()
+      setGuardEnabled(settings.repetitionGuardEnabled !== false)
+      setGarbledEnabled(settings.garbledGuardEnabled === true)
       setToolStrategy(settings.toolStrategy ?? AGENT_TOOL_STRATEGY_DEFAULT)
+      setDecisionFeatures(settings.decisionFeatures ?? DECISION_FEATURES_DEFAULT)
       setRecursionLimit(settings.recursionLimit)
       setRecursionLimitDraft(String(settings.recursionLimit))
       setWorktreeTimeoutMinutes(settings.workflowWorktreeTimeoutMinutes)
@@ -164,6 +313,44 @@ export function GeneralPanel({
   useEffect(() => {
     void loadRuntimeSettings()
   }, [loadRuntimeSettings])
+
+  useEffect(() => {
+    if (decisionDialogOpen) return
+    let cancelled = false
+    void window.api.models.decisions
+      .list()
+      .then(({ activeId, models }) => {
+        if (!cancelled) setDecisionModel(models.find((m) => m.id === activeId) ?? null)
+      })
+      .catch(() => {
+        if (cancelled) return
+        setDecisionModel(null)
+        toast.error("无法读取决策模型配置")
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [decisionDialogOpen])
+
+  const hasDecisionModel = !!decisionModel?.hasApiKey
+  const localDetection = guardEnabled || garbledEnabled
+  const runtimeDisabled = runtimeSettingsLoading || recursionLimit === null
+  const decisionsDisabled = !hasDecisionModel || runtimeDisabled || decisionFeaturesSaving
+
+  async function handleDecisionFeaturesChange(key: keyof DecisionFeatures, checked: boolean) {
+    if (decisionsDisabled || decisionFeatures[key] === checked) return
+    setDecisionFeaturesSaving(true)
+    try {
+      const value = { ...decisionFeatures, [key]: checked }
+      const settings = await window.electron.setDecisionFeatures(value)
+      setDecisionFeatures(settings.decisionFeatures)
+    } catch (saveError) {
+      console.error("[GeneralPanel] Failed to save decision features:", saveError)
+      toast.error("决策模型设置保存失败，原设置未改变")
+    } finally {
+      setDecisionFeaturesSaving(false)
+    }
+  }
 
   const handleToolStrategyChange = useCallback(
     async (value: string): Promise<void> => {
@@ -415,9 +602,7 @@ export function GeneralPanel({
           </div>
           <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-3 px-5 py-5">
             <div className="flex min-w-0 flex-[1_1_13rem] items-start gap-3">
-              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-md bg-background/80 text-muted-foreground shadow-sm ring-1 ring-border/60">
-                <ListCollapse aria-hidden="true" className="size-4" />
-              </div>
+              <SettingRowIcon icon={ListCollapse} />
               <div>
                 <div id="conversation-steps-title" className="text-sm font-medium text-foreground">会话步骤</div>
                 <p id="conversation-steps-hint" className="mt-1 text-xs leading-5 text-balance text-muted-foreground">
@@ -425,34 +610,24 @@ export function GeneralPanel({
                 </p>
               </div>
             </div>
-            <div role="radiogroup" aria-labelledby="conversation-steps-title" aria-describedby="conversation-steps-hint"
-              className="inline-flex shrink-0 items-center rounded-full border border-border/70 bg-muted/50 p-0.5">
-              {[
-                { compact: true, title: "简洁" },
-                { compact: false, title: "详细" }
-              ].map(({ compact, title }) => (
-                <label key={title}
-                  className="relative cursor-pointer rounded-full px-3 py-1 text-sm text-muted-foreground hover:text-foreground has-checked:bg-background-elevated has-checked:font-medium has-checked:text-foreground has-checked:shadow-sm has-checked:ring-1 has-checked:ring-border has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-ring">
-                  <input type="radio" name="tool-display-mode" className="sr-only forced-colors:not-sr-only forced-colors:me-1.5 forced-colors:align-middle" checked={compactToolDisplay === compact}
-                    onChange={() => {
-                      try {
-                        setCompactToolDisplay(compact)
-                      } catch {
-                        toast.error("工具展示设置保存失败")
-                      }
-                    }}
-                  />
-                  {title}
-                </label>
-              ))}
-            </div>
+            <ChatSettingChoices
+              name="tool-display-mode"
+              labelId="conversation-steps"
+              value={compactToolDisplay}
+              options={[{ value: true, title: "简洁" }, { value: false, title: "详细" }]}
+              onChange={(compact) => {
+                try {
+                  setCompactToolDisplay(compact)
+                } catch {
+                  toast.error("工具展示设置保存失败")
+                }
+              }}
+            />
           </div>
+          <NewThreadModelSetting />
         </section>
 
-        <section
-          id="git-change-notice-settings"
-          className="overflow-hidden rounded-xl border border-border/70 bg-muted/20"
-        >
+        <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">任务运行</h2>
           </div>
@@ -566,9 +741,119 @@ export function GeneralPanel({
           )}
         </section>
 
-        <ModelRetryPanel />
+        <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
+            <h2 className="text-sm font-semibold text-foreground">异常检测与自动恢复</h2>
+          </div>
+          <RuntimeSwitch
+            icon={TimerReset}
+            label="死循环检测"
+            description="检测持续重复的输出和工具调用，尝试重新生成。"
+            checked={guardEnabled}
+            disabled={guardSaving || runtimeDisabled}
+            onCheckedChange={async (enabled) => {
+              setGuardSaving(true)
+              try {
+                setGuardEnabled(await window.electron.setRepetitionGuardEnabled(enabled))
+              } catch {
+                toast.error("死循环检测设置保存失败，请重试")
+              } finally {
+                setGuardSaving(false)
+              }
+            }}
+          />
+          <RuntimeSwitch
+            icon={AlertCircle}
+            label="乱码检测"
+            checked={garbledEnabled}
+            disabled={guardSaving || runtimeDisabled}
+            onCheckedChange={async (enabled) => {
+              setGuardSaving(true)
+              try {
+                setGarbledEnabled(await window.electron.setGarbledGuardEnabled(enabled))
+              } catch {
+                toast.error("乱码检测设置保存失败，请重试")
+              } finally {
+                setGuardSaving(false)
+              }
+            }}
+          />
+          <RuntimeSwitch
+            icon={ScanSearch}
+            label="使用决策模型复核"
+            description={
+              localDetection
+                ? "复核本地检测发现的可疑输出，减少误判。"
+                : "请先开启死循环检测或乱码检测。"
+            }
+            checked={hasDecisionModel && localDetection && decisionFeatures.streamReview}
+            disabled={decisionsDisabled || guardSaving || !localDetection}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("streamReview", checked)}
+          />
+          <RuntimeSwitch
+            icon={PlayCircle}
+            label="任务提前停止检测"
+            description="由决策模型识别已承诺但未执行的操作，尝试继续任务。"
+            checked={hasDecisionModel && decisionFeatures.turnCompletion}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("turnCompletion", checked)}
+          />
+        </section>
 
         <section className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+          <div className="flex items-center justify-between gap-3 border-b border-border/60 bg-muted/35 px-5 py-3">
+            <h2 className="text-sm font-semibold text-foreground">决策模型调用</h2>
+            <Button
+              variant="link"
+              size="sm"
+              className="h-7 gap-1 px-0"
+              onClick={() => setDecisionDialogOpen(true)}
+            >
+              {decisionModel ? "管理模型" : "配置模型"}
+              <ArrowUpRight className="size-3.5" />
+            </Button>
+          </div>
+          <div className="flex items-center justify-between gap-4 border-b border-border/60 px-5 py-5 text-sm">
+            <div className="flex shrink-0 items-center gap-3 font-medium">
+              <SettingRowIcon icon={Cpu} />
+              当前模型
+            </div>
+            <span className="truncate text-muted-foreground" title={decisionModel?.model}>
+              {decisionModel === undefined
+                ? "正在加载…"
+                : !decisionModel
+                  ? "尚未启用决策模型"
+                  : decisionModel.hasApiKey
+                    ? decisionModel.name
+                    : "缺少 API 密钥"}
+            </span>
+          </div>
+          <RuntimeSwitch
+            icon={Bot}
+            label="允许智能体调用决策模型"
+            checked={hasDecisionModel && decisionFeatures.tool}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("tool", checked)}
+          />
+          <RuntimeSwitch
+            icon={Webhook}
+            label="允许钩子调用决策模型"
+            checked={hasDecisionModel && decisionFeatures.hooks}
+            disabled={decisionsDisabled}
+            onCheckedChange={(checked) => handleDecisionFeaturesChange("hooks", checked)}
+          />
+        </section>
+
+        {decisionDialogOpen && (
+          <CustomModelDialog open initialDecisionTab onOpenChange={setDecisionDialogOpen} />
+        )}
+
+        <ModelRetryPanel />
+
+        <section
+          id="git-change-notice-settings"
+          className="overflow-hidden rounded-xl border border-border/70 bg-muted/20"
+        >
           <div className="border-b border-border/60 bg-muted/35 px-5 py-4">
             <h2 className="text-sm font-semibold text-foreground">Git</h2>
           </div>

@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import ts from "typescript"
 import { describe, expect, it, vi } from "vitest"
+import { DEFAULT_FEATURE_IMPL_INDEX } from "../../shared/feature-delivery"
 import { emptyOrgValueClauses, TRACE_BUDGET_PLACEHOLDER } from "./dashboard-org-fields"
 import {
   chunkProjectMetricChatRoots,
@@ -53,6 +54,7 @@ function fixture(
   const dependencies = {
     DASHBOARD_UNCLASSIFIED_ORG: "__unclassified__",
     PROJECT_METRIC_TEAM: "统计团队",
+    DEFAULT_FEATURE_IMPL_INDEX,
     emptyOrgValueClauses,
     projectMetricGroupFilter,
     chunkProjectMetricChatRoots,

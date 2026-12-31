@@ -5,6 +5,7 @@ import {
   sanitizeCoordinatorWorkerStreamDataForRenderer
 } from "../../../main/ipc/stream-data-serialization"
 import { ElectronIPCTransport } from "./electron-transport"
+import { mergeWorkerHistoryWithLiveMessages } from "../components/chat/WorkerStreamPanel"
 import { enrichWorkerProviderIdentities, useAppStore } from "./store"
 import { buildToolResultAssociations, getWorkerToolUiKey } from "./worker-tool-result-key"
 import {
@@ -113,6 +114,102 @@ beforeEach(() => {
 afterEach(() => useAppStore.getState().closeWorkerFocusView())
 
 describe("Team worker authoritative content", () => {
+  it.each([false, true])("keeps completed rows across a worker retry after a revision or handoff (%s)", revision => {
+    const transport = new ElectronIPCTransport()
+    const publish = publishWorkerFrames(transport)
+    const messages = [
+      new HumanMessage({ id: "prompt", content: "Read" }),
+      new AIMessage({ id: "call", content: "", tool_calls: [{ id: "read", name: "read_file", args: {} }] }),
+      new ToolMessage({ id: "receipt", tool_call_id: "read", content: "OK" })
+    ]
+    if (revision) messages.push(new AIMessage({ id: "first", content: "First version" }))
+    for (let i = 1; i <= messages.length; i++) {
+      publish("values", { messages: messages.slice(0, i) }, 2)
+    }
+    const completed = useAppStore.getState().workerFocusMessages.slice()
+    expect(completed.some(row => row.tool_call_id === "read")).toBe(true)
+    const keepThroughId = messages.at(-1)!.id
+    const next = [...messages, new HumanMessage({ id: "continue", content: "Continue" })]
+    publish("values", { messages: next }, 2)
+    chunk(transport, "repeated draft", "delta", 2)
+    const live = useAppStore.getState().workerFocusMessages
+    expect(live).toHaveLength(completed.length + 1)
+    const prefix = (id?: string, workerTurn = 2) => transport.workerPrefixForReset({
+      type: "stream", mode: "values", data: {}, workerTurn,
+      resetWorkerDraft: { workerThreadId: worker, keepThroughId: id, continuationId: "continue" }
+    }, live)
+    const retained = prefix(keepThroughId)
+    expect(retained).toMatchObject(completed)
+    expect(prefix(keepThroughId, 1)).toEqual([])
+    expect(prefix("answer")).toEqual([])
+    expect(prefix("missing")).toEqual([])
+    expect(prefix()).toEqual([])
+    useAppStore.setState({ workerFocusMessages: retained })
+    const retry = new ElectronIPCTransport()
+    chunk(retry, "fresh", "delta", 2)
+    const rows = useAppStore.getState().workerFocusMessages
+    expect(rows.slice(0, -1)).toEqual(retained)
+    expect(rows.at(-1)?.content).toBe("fresh")
+    const history = buildWorkerCheckpointHistory([
+      new HumanMessage("Earlier turn"), ...next
+    ], worker).messages
+    const merged = mergeWorkerHistoryWithLiveMessages(history, rows)
+    expect(merged.filter(row => row.tool_call_id === "read")).toHaveLength(1)
+    if (revision) expect(merged.filter(row => row.content === "First version")).toHaveLength(1)
+
+    // A second retry may reuse the ID of an earlier tool proposal, before the boundary.
+    const collision = new ElectronIPCTransport()
+    const frame = wire("failed retry", "call", "AIMessageChunk")
+    const event = { type: "stream" as const, mode: "messages" as const, data: [frame, {}], workerTurn: 2 }
+    const bad = collision.convertFocusedCoordinatorWorkerIPCEvent(event, parent)
+    useAppStore.getState().appendWorkerFocusMessages(worker, bad)
+    expect(collision.workerPrefixForReset({
+      ...event, mode: "values", data: {}, resetWorkerDraft: { workerThreadId: worker, keepThroughId }
+    }, useAppStore.getState().workerFocusMessages)).toEqual([])
+  })
+
+  it("keeps out-of-order parallel receipts and reconciles a prior revision with bounded history", () => {
+    const transport = new ElectronIPCTransport()
+    const publish = publishWorkerFrames(transport)
+    const a = new ToolMessage({ id: "ra", tool_call_id: "a", content: "A" })
+    const b = new ToolMessage({ id: "rb", tool_call_id: "b", content: "B" })
+    const messages = [
+      new HumanMessage({ id: "q", content: "Read" }),
+      new AIMessage({ id: "first", content: "First" }),
+      new HumanMessage({ id: "revision", content: "Revise" }),
+      new AIMessage({ id: "calls", content: "", tool_calls: [
+        { id: "a", name: "read_file", args: {} }, { id: "b", name: "read_file", args: {} }
+      ] })
+    ]
+    publish("values", { messages: messages.slice(0, 2) })
+    publish("values", { messages })
+    publish("messages", [b, {}])
+    publish("messages", [a, {}])
+    publish("values", { messages: [...messages, a, b] })
+    const next = [...messages, a, b, new HumanMessage({ id: "more", content: "Continue" })]
+    publish("values", { messages: next })
+    chunk(transport, "failed", "delta")
+    const retained = transport.workerPrefixForReset({
+      type: "stream", mode: "values", data: {}, workerTurn: 1,
+      resetWorkerDraft: { workerThreadId: worker, keepThroughId: "rb", continuationId: "more" }
+    }, useAppStore.getState().workerFocusMessages)
+    const receipts = (rows: Message[]) => rows.filter(row => row.role === "tool").map(row => row.tool_call_id)
+    expect(receipts(retained)).toEqual(["b", "a"])
+    expect(retained.some(row => row.content === "failed")).toBe(false)
+    for (let start = 0; start < next.length; start++) {
+      const snapshot = buildWorkerCheckpointHistory(next.slice(start), worker).messages
+      const merged = mergeWorkerHistoryWithLiveMessages(snapshot, retained)
+      expect(receipts(merged).sort()).toEqual(["a", "b"])
+      expect(buildToolResultAssociations(merged).size).toBe(2)
+      expect(merged.at(-1)?.content).toBe("Continue")
+      expect(merged.filter(row => row.content === "First")).toHaveLength(1)
+      if (start <= 2) {
+        expect(merged.findIndex(row => row.content === "First"))
+          .toBeLessThan(merged.findIndex(row => row.content === "Revise"))
+      }
+    }
+  })
+
   it("retains only the cleared alias calls backed by results in live and checkpoint snapshots", () => {
     const publish = publishWorkerFrames()
     const additional_kwargs = providerWire("call-wire", "start").kwargs.additional_kwargs

@@ -1,4 +1,4 @@
-/** Verify native WebContentsView bounds against the real browser confirmation bar and URL dialog. */
+/** Verify native WebContentsView bounds against the real browser confirmation bar and segmented controls. */
 import assert from "node:assert/strict"
 import fs from "node:fs/promises"
 import os from "node:os"
@@ -8,6 +8,15 @@ import { build } from "esbuild"
 import { compile } from "@tailwindcss/node"
 import { Scanner } from "@tailwindcss/oxide"
 import { _electron as electron, type ElectronApplication } from "playwright"
+import type { BrowserWindow, Rectangle } from "electron"
+import type { BrowserService } from "../src/main/browser/core/browser-service"
+import type { BrowserState } from "../src/shared/browser-types"
+
+declare global {
+  var layoutTest: { window: BrowserWindow; service: BrowserService; visibilityHistory: boolean[] }
+}
+
+type NativeState = Pick<BrowserState, "visible" | "url" | "error"> & { bounds: Rectangle }
 
 const root = process.cwd()
 await fs.mkdir(path.join(root, "node_modules/.cache"), { recursive: true })
@@ -42,27 +51,28 @@ try {
         import {BrowserPanel} from './src/renderer/src/components/browser/BrowserPanel';
         import {OverlayDrawer} from './src/renderer/src/components/panels/OverlayDrawer';
         import {useBrowserViewLifecycle} from './src/renderer/src/components/browser/useBrowserViewLifecycle';
-        import {ImportUrlModal} from './src/renderer/src/components/design/DesignModals';
-        import {setBrowserPageConfirmation,clearBrowserPageConfirmation} from './src/renderer/src/lib/browser-page-confirmation';
+        import {setBrowserPageConfirmation,clearBrowserPageConfirmation,updateBrowserPageConfirmation} from './src/renderer/src/lib/browser-page-confirmation';
         function Fixture(){
-          const [modal,setModal]=useState(false);
           const [open,setOpen]=useState(true);
-          const [url,setUrl]=useState('https://example.com/');
           useBrowserViewLifecycle({currentThreadId:null,harnessSessionThreadId:null,mainView:'design',
             rightPanelCollapsed:true,isAgentFocusActive:false,overlayModule:open?'browser':null,onRequestBrowserPanel:()=>{}});
           const close=()=>{clearBrowserPageConfirmation('layout');setOpen(false)};
           const showConfirmation=()=>setBrowserPageConfirmation({id:'layout',phase:'ready',
-            title:'选择当前网页的用途',confirmLabel:'基于此页面编辑',
-            secondaryAction:{label:'添加为页面参考',onConfirm:()=>{}},
-            message:'请完成登录并进入目标页面，再选择编辑或添加参考。',onConfirm:()=>{},onConfirmRestricted:()=>{},
-            onCancel:close,onEditUrl:()=>setModal(true)});
+            title:'选择当前网页的用途',selectedTarget:'edit',
+            targets:[
+              {id:'edit',label:'基于此页编辑',confirmLabel:'确认页面并编辑',busyLabel:'编辑中…',hint:'确认编辑网页'},
+              {id:'reference',label:'添加为页面参考',confirmLabel:'确认并添加参考',busyLabel:'添加中…',
+                hint:'确认后会保留当前已打开页面的快照以及本地资源。'.repeat(8)}
+            ],
+            message:'',onConfirm:()=>{},onCancel:close,
+            onSelectTarget:selectedTarget=>updateBrowserPageConfirmation('layout',{selectedTarget})});
           return <div style={{height:'100vh',position:'relative'}}><div style={{height:48}}>
             <button onClick={showConfirmation}>开始确认</button>
             <button onClick={()=>setOpen(true)}>打开浏览器</button></div>
             <OverlayDrawer open={open} title="内置浏览器" onClose={close}>
               <BrowserPanel workspacePath={${JSON.stringify(directory)}} initialUrl={${JSON.stringify(pathToFileURL(path.join(directory, "page.html")).href)}}/>
             </OverlayDrawer>
-            <ImportUrlModal open={modal} url={url} onUrlChange={setUrl} onConfirm={()=>setModal(false)} onClose={()=>setModal(false)}/></div>;
+            </div>;
         }
         createRoot(document.getElementById('root')).render(<Fixture/>);
       `
@@ -94,41 +104,100 @@ try {
     '<body style="background:#e0f2fe"><h1>原生浏览器页面</h1></body>'
   )
   const preload = path.join(directory, "preload.cjs")
-  await fs.writeFile(
-    preload,
-    `
-    const {contextBridge,ipcRenderer}=require('electron');
-    let recording=false;
-    contextBridge.exposeInMainWorld('electron',{process:{platform:process.platform}});
-    contextBridge.exposeInMainWorld('api',{design:{controlImportInteractions:async action=>({recording:recording=action==='start'||(action==='status'&&recording),count:0})},browser:{
-      attach:options=>ipcRenderer.invoke('fixture:attach',options),
-      navigate:(url,options)=>ipcRenderer.invoke('fixture:navigate',url,options),
-      setBounds:(bounds,visible)=>ipcRenderer.invoke('fixture:bounds',bounds,visible),
-      onState:callback=>{const listener=(_event,state)=>callback(state);ipcRenderer.on('browser:state:app-browser',listener);return()=>ipcRenderer.removeListener('browser:state:app-browser',listener)},
-      onPanelRequest:()=>()=>{},disposeAllForRendererUnload:()=>{},
-      isProfileImportRuntimeEnabled:async()=>false,getCdpConfig:async()=>({enabled:false,profileImportEnabled:false})
-    }});
-  `
-  )
-  const main = path.join(directory, "main.cjs")
   await build({
     stdin: {
       resolveDir: root,
       contents: `
-      import {app,BrowserWindow,ipcMain} from 'electron';
-      import {BrowserService} from './src/main/browser/core/browser-service';
-      app.setPath('userData',process.env.DESIGN_CONFIRMATION_PROFILE);
-      app.whenReady().then(()=>{
-        const window=new BrowserWindow({width:1000,height:800,webPreferences:{preload:${JSON.stringify(preload)}}});
-        const service=new BrowserService(()=>window);
-        globalThis.layoutTest={window,service,visibilityHistory:[]};
-        ipcMain.handle('fixture:attach',(_event,options)=>service.attach(options));
-        ipcMain.handle('fixture:navigate',(_event,url,options)=>service.navigate(url,options));
-        ipcMain.handle('fixture:bounds',(_event,bounds,visible)=>{
-          const state=service.setBounds(bounds,visible);
+        import { contextBridge } from 'electron';
+        import { createBrowserApi } from './src/preload/browser';
+
+        let recording = false;
+        contextBridge.exposeInMainWorld('electron', { process: { platform: process.platform } });
+        contextBridge.exposeInMainWorld('api', {
+          browser: createBrowserApi(),
+          design: {
+            controlImportInteractions: async (action) => {
+              recording = action === 'start' || (action === 'status' && recording);
+              return { recording, count: 0 };
+            }
+          }
+        });
+      `
+    },
+    outfile: preload,
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    external: ["electron"]
+  })
+  const main = path.join(directory, "main.cjs")
+  await build({
+    stdin: {
+      resolveDir: root,
+      loader: "ts",
+      contents: `
+      import { app, BrowserWindow, ipcMain } from 'electron';
+      import { BrowserService } from './src/main/browser/core/browser-service';
+      import type {
+        BrowserAttachOptions,
+        BrowserBounds,
+        BrowserCdpConfig,
+        BrowserDownloadsChangedPayload,
+        BrowserNavigateOptions,
+        BrowserRecordingSession,
+        BrowserScriptExecutionState,
+        BrowserViewportUpdate
+      } from './src/shared/browser-types';
+
+      const profile = process.env.DESIGN_CONFIRMATION_PROFILE!;
+      app.setPath('userData', profile);
+      app.setPath('downloads', profile);
+      app.whenReady().then(() => {
+        const window = new BrowserWindow({
+          width: 1000,
+          height: 800,
+          webPreferences: { preload: ${JSON.stringify(preload)} }
+        });
+        const service = new BrowserService(() => window);
+        globalThis.layoutTest = { window, service, visibilityHistory: [] };
+        ipcMain.handle('browser:attach', (_event, options?: BrowserAttachOptions) => service.attach(options));
+        ipcMain.handle('browser:detach', () => service.detach());
+        ipcMain.handle('browser:navigate', (_event, url: string, options?: BrowserNavigateOptions) =>
+          service.navigate(url, options)
+        );
+        ipcMain.handle('browser:getState', () => service.getState());
+        ipcMain.handle('browser:setZoomFactor', (_event, zoomFactor: number) =>
+          service.setZoomFactor(zoomFactor)
+        );
+        ipcMain.handle('browser:setBounds', (_event, bounds: BrowserBounds, visible?: boolean) => {
+          const state = service.setBounds(bounds, visible);
           globalThis.layoutTest.visibilityHistory.push(state.visible);
           return state;
         });
+        ipcMain.handle('browser:setViewport', async (_event, update: BrowserViewportUpdate) => {
+          const state = await service.setViewport(update);
+          globalThis.layoutTest.visibilityHistory.push(state.visible);
+          return state;
+        });
+        ipcMain.on('browser:disposeAllForRendererUnload', (event) => {
+          if (!window.isDestroyed() && event.sender.id === window.webContents.id) service.disposeAll();
+        });
+        ipcMain.handle('browser:getDownloads', () => service.getDownloads());
+        ipcMain.handle('browser:getDownloadDirectory', () => service.getDownloadDirectory());
+        ipcMain.handle('browser:restoreDownloads', (_event, snapshot: BrowserDownloadsChangedPayload) =>
+          service.restoreDownloads(snapshot)
+        );
+        ipcMain.handle('browser:markDownloadsRead', () => service.markDownloadsRead());
+        ipcMain.handle('browser:getScriptRecording', (): BrowserRecordingSession => ({
+          source: 'script', status: 'idle', actions: [], script: ''
+        }));
+        ipcMain.handle('browser:getScriptExecutionState', (): BrowserScriptExecutionState => ({
+          status: 'idle'
+        }));
+        ipcMain.handle('browser:isProfileImportRuntimeEnabled', () => false);
+        ipcMain.handle('browser:getCdpConfig', (): BrowserCdpConfig => ({
+          enabled: false, profileImportEnabled: false
+        }));
         window.loadFile(${JSON.stringify(path.join(directory, "index.html"))});
       });
     `
@@ -158,15 +227,16 @@ try {
     if (message.type() === "error") console.log("RENDERER", message.text())
   })
   // The native view is a child of the shell's content view, separate from its DOM.
-  const nativeState = () =>
+  const nativeState = (): Promise<NativeState> =>
     application!.evaluate(() => {
-      const { window, service } = (globalThis as any).layoutTest
+      const { window, service } = globalThis.layoutTest
       const view = window.contentView.children[0]
+      const state = service.getState()
       return {
-        visible: service.getState().visible,
+        visible: state.visible,
         bounds: view.getBounds(),
-        url: service.getState().url,
-        error: service.getState().error
+        url: state.url,
+        error: state.error
       }
     })
   await page.waitForFunction(() => document.querySelector("input[placeholder]"))
@@ -182,9 +252,19 @@ try {
     })
   )
   await page.getByRole("button", { name: "开始确认", exact: true }).click()
-  const bar = page.getByRole("region", { name: "基于此页面编辑" })
-  assert.equal(await bar.getByRole("button", { name: "基于此页面编辑", exact: true }).count(), 1)
-  assert.equal(await bar.getByRole("button", { name: "添加为页面参考", exact: true }).count(), 1)
+  const bar = page.getByRole("region", { name: "选择当前网页的用途" })
+  assert.equal(await bar.getByRole("button", { name: "确认页面并编辑", exact: true }).count(), 1)
+  const targets = bar.getByRole("group", { name: "导入目标" })
+  assert.equal(
+    await targets
+      .getByRole("button", { name: "基于此页编辑", exact: true })
+      .getAttribute("aria-pressed"),
+    "true"
+  )
+  assert.equal(
+    await targets.getByRole("button", { name: "添加为页面参考", exact: true }).count(),
+    1
+  )
   const barBounds = (await bar.boundingBox())!
   let native = await nativeState()
   for (
@@ -200,33 +280,29 @@ try {
     "native page starts below the confirmation controls"
   )
   assert.match(
-    await application.evaluate(async () =>
-      (globalThis as any).layoutTest.service
-        .getWebContents()
-        .executeJavaScript("document.body.innerText")
-    ),
+    await application.evaluate(async () => {
+      const contents = globalThis.layoutTest.service.getWebContents()
+      if (!contents) throw new Error("Expected native browser contents")
+      return contents.executeJavaScript("document.body.innerText")
+    }),
     /原生浏览器页面/
   )
-  await page.getByRole("button", { name: "修改链接", exact: true }).click()
-  await page.getByRole("dialog", { name: "通过内置浏览器打开" }).waitFor()
-  for (let attempt = 0; attempt < 100 && (await nativeState()).visible; attempt++)
-    await page.waitForTimeout(50)
-  assert.equal(
-    (await nativeState()).visible,
-    false,
-    "native view hides while the URL modal is open"
+  await bar.getByRole("button", { name: "添加为页面参考", exact: true }).click()
+  await bar.getByRole("button", { name: "确认并添加参考", exact: true }).waitFor()
+  assert.equal(await bar.getByRole("button", { name: "确认页面并编辑", exact: true }).count(), 0)
+  assert.equal(await bar.getByRole("button", { name: "修改链接", exact: true }).count(), 0)
+  const resized = (await bar.boundingBox())!
+  assert.ok(resized.height > barBounds.height, "the selected target changes the native layout")
+  for (
+    let attempt = 0;
+    attempt < 100 && (await nativeState()).bounds.y < resized.y + resized.height - 1;
+    attempt++
   )
-  await page.getByRole("button", { name: "×", exact: true }).click()
-  for (let attempt = 0; attempt < 100 && !(await nativeState()).visible; attempt++)
     await page.waitForTimeout(50)
-  assert.equal(
-    (await nativeState()).visible,
-    true,
-    "closing the modal restores the same browser page"
-  )
+  assert.ok((await nativeState()).bounds.y >= resized.y + resized.height - 1)
   assert.equal((await nativeState()).url, native.url)
   await application.evaluate(() => {
-    ;(globalThis as any).layoutTest.visibilityHistory = []
+    globalThis.layoutTest.visibilityHistory = []
   })
   await page.getByRole("button", { name: "关闭面板", exact: true }).click()
   await page
@@ -246,7 +322,7 @@ try {
     "late bounds updates cannot restore a closed browser"
   )
   const visibilityHistory = await application.evaluate(
-    () => (globalThis as any).layoutTest.visibilityHistory as boolean[]
+    () => globalThis.layoutTest.visibilityHistory
   )
   const hiddenIndex = visibilityHistory.indexOf(false)
   assert.ok(hiddenIndex >= 0, "closing must hide the native view")
@@ -261,7 +337,7 @@ try {
   assert.equal((await nativeState()).url, native.url)
   await page.getByRole("button", { name: "开始确认", exact: true }).click()
   await page
-    .getByRole("region", { name: "基于此页面编辑" })
+    .getByRole("region", { name: "选择当前网页的用途" })
     .getByRole("button", { name: "取消", exact: true })
     .click()
   await page
@@ -274,7 +350,7 @@ try {
   )
   assert.deepEqual(errors, [])
   console.log(
-    "PASS real Electron confirmation layout, modal restoration, drawer close and cancellation without native view resurrection"
+    "PASS real Electron confirmation layout, target switching, drawer close and cancellation without native view resurrection"
   )
 } finally {
   await application?.close()

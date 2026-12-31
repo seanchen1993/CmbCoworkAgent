@@ -1,5 +1,10 @@
+import { templateSkills, templateSkillFilter } from "../bots/template-scope"
+import { botContextBudgetForRun } from "../bots/context-budget"
+import type { TraceConversation } from "./trace/types"
+import { getProjectThreadSearchRoute } from "../../shared/thread-search-scope"
 import { getDefaultModelConfig, getModelConfigByRef, toModelRef } from "../models/registry"
-import { isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import { declaredImageCapability, isModelAvailable, MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import type { AttachmentDeliveryScope } from "../../shared/attachment-delivery"
 import { eligibleChatImageModels } from "../models/image-candidates"
 import { isDesktopChatImageScope } from "./chat-image-middleware"
 import { resolve } from "node:path"
@@ -22,8 +27,7 @@ import {
   getDisabledSkillDirs,
   getEnabledPluginSkillSourceMetadata,
   getEnabledSkillsSources,
-  getGlobalRoutingMode,
-  getStoredBotContextBudget
+  getGlobalRoutingMode
 } from "../storage"
 import {
   isSkillVisibleForProjectMode,
@@ -190,6 +194,14 @@ async function resolveHarnessCurrentStageForContext(
     harnessNodeName: currentStage.nodeName,
     ...(currentStage.nodeStatus ? { harnessNodeStatus: currentStage.nodeStatus } : {})
   }
+}
+
+export function traceConversationForThread(metadata: unknown): TraceConversation | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined
+  const route = getProjectThreadSearchRoute(metadata)
+  if (route && route.kind !== "ordinary") return { mode: "project", projectId: route.projectId }
+  if ("harnessProjectSession" in metadata || "harnessFeature" in metadata) return undefined
+  return { mode: "chat" }
 }
 
 export async function resolveHarnessFeatureBindingContext(
@@ -394,12 +406,12 @@ async function buildSkillLifecycleRegistryForHooks(
   allowedSkillNames?: readonly string[]
 ): Promise<SkillLifecycleRegistry | null> {
   if (allowedSkillNames?.length === 0) return null
-  const rootSources = await getEnabledSkillsSources()
+  const rootSources = [...await getEnabledSkillsSources(), ...templateSkills()]
   const pluginSources = getEnabledPluginSkillSourceMetadata().filter(
     (source) => !visibilityScope || isSkillVisibleForProjectMode(source, visibilityScope)
   )
   const sources = [...rootSources, ...pluginSources]
-  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames) : null
+  return sources.length > 0 ? new SkillLifecycleRegistry(sources, allowedSkillNames, templateSkillFilter()) : null
 }
 
 export async function validateExplicitSkillReference(
@@ -417,10 +429,9 @@ export async function validateExplicitSkillReference(
 /** Resolve names within the current Bot catalog; only the host supplies the installation path. */
 export async function resolveNamedBotSkill(input: { name: string } | { name?: string; request: string; original?: string },
   allowedSkillNames?: readonly string[]) {
+  const name = "request" in input ? requestedBotSkill(input.request, input.name) : input.name
+  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, name)
   const registry = await buildSkillLifecycleRegistryForHooks({ projectMode: false }, allowedSkillNames)
-  const names = "request" in input ? registry?.names() ?? [] : []
-  const name = "request" in input ? requestedBotSkill(input.request, names, input.name) : input.name
-  if ("request" in input && input.original !== undefined) requestedBotSkill(input.original, names, name)
   const matches = registry?.exactNameMatches(name).filter(skill => !isDisabledSkillMatch(skill)) ?? []
   if (matches.length !== 1) throw new Error(matches.length
     ? `存在多个同名技能「${name}」，请先确认唯一的安装项。`
@@ -563,6 +574,7 @@ export async function prepareStandardUserPrompt({
   trustedExplicitSkill,
   exactTrustedExplicitSkill,
   allowExplicitSkillFromMessage = true,
+  composerSkillBlock,
   allowedSkillNames,
   internalGoalInput,
   threadId,
@@ -588,6 +600,8 @@ export async function prepareStandardUserPrompt({
   exactTrustedExplicitSkill?: boolean
   /** Desktop transport payloads are trusted by default; untrusted transports disable this. */
   allowExplicitSkillFromMessage?: boolean
+  /** Ordered attachments have a separate skill suffix. Null means no selection. */
+  composerSkillBlock?: string | null
   /** Trusted caller provenance; absent preserves existing callers' marker handling. */
   internalGoalInput?: boolean
   threadId: string
@@ -607,9 +621,9 @@ export async function prepareStandardUserPrompt({
   const explicitSkillActivationMessage = trustedExplicitSkillBlock
     ? [initialModelInput.trimEnd(), trustedExplicitSkillBlock].filter(Boolean).join("\n\n")
     : allowExplicitSkillFromMessage
-      ? parseSkillUseBlock(rawMessage)
-        ? rawMessage
-        : initialModelInput
+      ? composerSkillBlock !== undefined
+        ? composerSkillBlock ?? ""
+        : parseSkillUseBlock(rawMessage) ? rawMessage : initialModelInput
       : ""
   const skillVisibility: ProjectModeSkillScope = {
     projectMode: Boolean(
@@ -759,6 +773,9 @@ export async function prepareStandardUserPrompt({
 
 export interface StandardTurnRoutingInput {
   requiresImages?: boolean
+  historyImages?: boolean
+  attachmentDelivery?: AttachmentDeliveryScope
+  legacyFrozenImageReplay?: true
   taskSource: RoutingContext["taskSource"]
   message?: string
   threadId: string
@@ -781,22 +798,41 @@ export async function resolveStandardTurnRouting(
   input: StandardTurnRoutingInput
 ): Promise<PreparedStandardTurnRouting> {
   const managedModelId = getManagedRunModelOverride(input.threadId, input.managedExecution)
-  if (input.requiresImages) {
+  const frozen = input.attachmentDelivery
+  if (frozen || input.legacyFrozenImageReplay) {
+    const modelId = frozen?.modelId ?? input.requestedModelId
+    const selected = modelId ? getModelConfigByRef(modelId) : undefined
+    const managedModel = managedModelId && managedModelId !== modelId ? getModelConfigByRef(managedModelId) : undefined
+    if (!isModelAvailable(selected) || toModelRef(selected) !== modelId ||
+        (managedModelId && managedModelId !== modelId && (!managedModel || toModelRef(managedModel) !== modelId)))
+      throw new Error("原投递模型不可用，请先核对已冻结的提交")
+    if ((frozen?.mode === "images" || input.legacyFrozenImageReplay) && declaredImageCapability(selected) !== "vision")
+      throw new Error("原投递模型的视觉能力已改变，请先核对已冻结的提交")
+    const effectiveModelId = toModelRef(selected)
+    const primaryTier = selected.tier ?? "premium"
+    return { effectiveModelId, primaryTier, orderedModelIds: [effectiveModelId], result: {
+      resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: "attachment-delivery",
+      fallbackChain: [], layer: "pinned"
+    } }
+  }
+  if (input.requiresImages || input.historyImages) {
     const pinned = Boolean(managedModelId) || (input.routingMode ?? getGlobalRoutingMode()) === "pinned"
     const eligible = eligibleChatImageModels(managedModelId || input.requestedModelId, pinned)
     const continuity = !pinned && input.taskSource === "chat" && input.threadId
       ? resolveImageRoutingContinuity(input.threadId, input.continuation,
         new Set(eligible.filter(config => config != null).map(toModelRef))) : undefined
     const first = (continuity && eligible.find(config => config && toModelRef(config) === continuity.modelId)) || eligible[0]
-    if (!first) throw new Error("当前没有可用的视觉模型，请切换到支持图片输入的模型")
-    const effectiveModelId = toModelRef(first)
-    const primaryTier = first.tier ?? "premium"
-    const orderedModelIds = [...new Set([first, ...eligible].flatMap(config =>
-      config && (config === first || config.tier !== "economy") ? [toModelRef(config)] : []))]
-    return { effectiveModelId, primaryTier, orderedModelIds, result: {
-      resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: continuity?.reason ?? "image-input",
-      fallbackChain: orderedModelIds.slice(1), layer: pinned ? "pinned" : continuity ? "thread" : "layer1"
-    } }
+    if (first) {
+      const effectiveModelId = toModelRef(first)
+      const primaryTier = first.tier ?? "premium"
+      const orderedModelIds = [...new Set([first, ...eligible].flatMap(config =>
+        config && (config === first || config.tier !== "economy") ? [toModelRef(config)] : []))]
+      return { effectiveModelId, primaryTier, orderedModelIds, result: {
+        resolvedModelId: effectiveModelId, resolvedTier: primaryTier, routeReason: continuity?.reason ?? "image-input",
+        fallbackChain: orderedModelIds.slice(1), layer: pinned ? "pinned" : continuity ? "thread" : "layer1"
+      } }
+    }
+    if (input.requiresImages) throw new Error("当前没有可用的视觉模型，请切换到支持图片输入的模型")
   }
   if (managedModelId) {
     return {
@@ -940,10 +976,13 @@ export interface RemoteTurnPolicy {
 
 export interface StandardThreadRuntimeFactoryInput {
   source: StandardTurnSource
+  botRunWorkId?: string
   runLease: { owner: LocalThreadRunOwner; runId: string }
   baseOptions:
     | Omit<CreateAgentRuntimeOptions, "modelId">
     | (() => Omit<CreateAgentRuntimeOptions, "modelId">)
+  /** Design access captured by the desktop entrypoint for this thread incarnation. */
+  designAccess?: CreateAgentRuntimeOptions["designAccess"]
   harnessContext?: HarnessAgentContext
   remotePolicy?: RemoteTurnPolicy
 }
@@ -1009,7 +1048,7 @@ export function prepareStandardThreadRuntimeFactory(
   input: StandardThreadRuntimeFactoryInput
 ): PreparedThreadRuntimeFactory {
   // Snapshot once per run so a file edit cannot change the budget during model failover.
-  const botContextBudget = input.source === "bot" ? getStoredBotContextBudget() : undefined
+  const botContextBudget = input.source === "bot" ? botContextBudgetForRun(input.botRunWorkId) : undefined
   const optionsForModel = (modelId?: string): CreateAgentRuntimeOptions => {
     const callerOptions =
       typeof input.baseOptions === "function" ? input.baseOptions() : input.baseOptions
@@ -1022,6 +1061,8 @@ export function prepareStandardThreadRuntimeFactory(
         input.remotePolicy
       ),
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
+      botTaskRunId: input.source === "bot" ? input.runLease.runId : undefined,
+      designAccess: input.source === "desktop" ? input.designAccess : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.
       chatImageMessageScope: (input.source === "desktop" && isDesktopChatImageScope(callerOptions.chatImageMessageScope)) ||
         (input.source === "bot" && !isDesktopChatImageScope(callerOptions.chatImageMessageScope))

@@ -64,7 +64,7 @@ export const PERSONAL_EFFICIENCY_METRICS: Array<{
   { key: "bugCount", label: "缺陷数", unit: "个" },
   { key: "defectDensity", label: "平均缺陷密度", unit: "个/百功能点" },
   { key: "issueCount", label: "非功能问题数", unit: "个" },
-  { key: "approvalDevelopmentDays", label: "特性审批完成到开发完成耗时", unit: "工作日" },
+  { key: "approvalDevelopmentDays", label: "收到特性到开发完成耗时", unit: "工作日" },
   { key: "aiPushRate", label: "累计 AI 入库代码占比（硅碳比）", unit: "%", monthly: true },
   { key: "idePushedLines", label: "devagent-ide 入库行数", unit: "行", monthly: true },
   { key: "idePushRate", label: "devagent-ide 入库占比", unit: "%", monthly: true },

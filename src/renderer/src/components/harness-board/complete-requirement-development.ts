@@ -62,7 +62,8 @@ export async function completeRequirementDevelopment(input: {
   if (
     linkedToRequirement &&
     !intent.requirementId.startsWith("space:") &&
-    !intent.requirementId.startsWith("quick-")
+    !intent.requirementId.startsWith("quick-") &&
+    !intent.requirementId.startsWith("remote:")
   ) {
     const attached = await window.api.requirements.attachThread({
       reqId: intent.requirementId,
@@ -87,6 +88,7 @@ export async function completeRequirementDevelopment(input: {
         properties: {
           schemaVersion: 1,
           requirementId: intent.requirementId,
+          requirementName: intent.requirementTitle,
           requirementOrigin: "space",
           entrySurface: "requirement_space",
           developmentThreadId: thread.thread_id

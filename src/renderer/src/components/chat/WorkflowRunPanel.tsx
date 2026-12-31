@@ -28,8 +28,10 @@ import { useThreadStateSelector } from "@/lib/thread-context"
 import {
   COMPACT_ROSTER_THRESHOLD,
   compactWorkflowAgentRoster,
+  compactWorkflowAgentView,
   groupWorkflowAgentsByPhase,
   previewWorkflowPhases,
+  workflowResultIsString,
   workflowRunViewFromPersisted,
   type PersistedWorkflowRunDTO,
   type CompletedWorkflowCard,
@@ -141,6 +143,7 @@ function AgentRow({
       agentIndex: agent.agentIndex,
       label: agent.label,
       status: agent.status,
+      resultIsString: workflowResultIsString(agent),
       durationMs: agent.durationMs,
       error: agent.error
     })
@@ -515,9 +518,7 @@ function projectWorkflowOverview(detail: PersistedWorkflowRunDTO): WorkflowOverv
   })
   return {
     name, status, phases, currentPhase, stats, startedAtMs, error, worktreeCount: worktrees.length,
-    agents: agents.map(({ agentIndex, label, phase, status, outputTokens, durationMs, error }) => ({
-      agentIndex, label, phase, status, outputTokens, durationMs, error
-    }))
+    agents: agents.map(compactWorkflowAgentView)
   }
 }
 
@@ -799,7 +800,8 @@ export function WorkflowPhasePanel({ focus, onReturnToConversation }: {
   }
   const showAgent = (agent: WorkflowAgentView, phaseSelection: string | null): void => {
     const runStartedAtMs = view?.startedAtMs ?? focus.runStartedAtMs
-    openAgent({ threadId, runId, runStartedAtMs, agentIndex: agent.agentIndex, label: agent.label, status: agent.status, durationMs: agent.durationMs, error: agent.error }, {
+    openAgent({ threadId, runId, runStartedAtMs, agentIndex: agent.agentIndex, label: agent.label, status: agent.status,
+      durationMs: agent.durationMs, error: agent.error, resultIsString: workflowResultIsString(agent) }, {
       phase: focus, phaseSelection, runStartedAtMs, scrollTop: hasFullRoster ? rosterScroller.current?.scrollTop : savedScrollTop,
       agentIndex: agent.agentIndex, disclosures
     })
@@ -1095,7 +1097,8 @@ export const WorkflowCompactCard = memo(function WorkflowCompactCard({
   const detailLabel = superseded ? "查看续跑后的实例详情" : "查看实例详情"
   const trackCurrentPhase = stopped || run?.status === "running"
   const openAgentStream = (agent: WorkflowAgentView, trigger: HTMLButtonElement): void => {
-    openAgent({ threadId, runId, runStartedAtMs: run?.startedAtMs, agentIndex: agent.agentIndex, label: agent.label, status: agent.status, durationMs: agent.durationMs, error: agent.error, trigger: new WeakRef(trigger) })
+    openAgent({ threadId, runId, runStartedAtMs: run?.startedAtMs, agentIndex: agent.agentIndex, label: agent.label, status: agent.status,
+      durationMs: agent.durationMs, error: agent.error, resultIsString: workflowResultIsString(agent), trigger: new WeakRef(trigger) })
   }
   const openPhaseRoster = (
     phase: string | null,

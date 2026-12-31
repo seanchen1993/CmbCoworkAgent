@@ -10,15 +10,15 @@ import { formatMarketVersion } from "../../../../../shared/design-market-semver"
 function templateStatusLabel(status: MarketMyUploadsResponse["templates"][number]["effectiveStatus"]) {
   switch (status) {
     case "published":
-      return { text: "已上架", cls: "bg-emerald-500/12 text-emerald-700" }
+      return { text: "已上架", cls: "border border-status-nominal/40 bg-background text-foreground" }
     case "parent_unpublished":
-      return { text: "所属系统已下架", cls: "bg-amber-500/15 text-amber-800" }
+      return { text: "所属系统已下架", cls: "border border-status-warning/40 bg-background text-foreground" }
     case "hidden_by_system_owner":
-      return { text: "已被系统作者隐藏", cls: "bg-amber-500/15 text-amber-800" }
+      return { text: "已被系统作者隐藏", cls: "border border-status-warning/40 bg-background text-foreground" }
     case "admin_removed":
-      return { text: "已被平台下架", cls: "bg-destructive/15 text-destructive" }
+      return { text: "已被平台下架", cls: "border border-status-critical/40 bg-background text-foreground" }
     default:
-      return { text: "未上架", cls: "bg-muted text-muted-foreground" }
+      return { text: "未上架", cls: "border border-border bg-background text-foreground" }
   }
 }
 
@@ -104,7 +104,7 @@ export function DesignMarketMyUploads({
                       {sys.latestVersion ? `线上 ${formatMarketVersion(sys.latestVersion)}` : "尚未发布"}
                     </span>
                     {sys.hasDraft && (
-                      <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                      <span className="rounded border border-status-warning/40 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground">
                         有未发布草稿
                       </span>
                     )}
@@ -183,7 +183,7 @@ export function DesignMarketMyUploads({
                         {tpl.latestVersion ? `线上 ${formatMarketVersion(tpl.latestVersion)}` : "尚未发布"}
                       </span>
                       {tpl.hasDraft && (
-                        <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                        <span className="rounded border border-status-warning/40 bg-background px-2 py-0.5 text-[11px] font-medium text-foreground">
                           有未发布草稿
                         </span>
                       )}
@@ -192,7 +192,7 @@ export function DesignMarketMyUploads({
                       </span>
                     </div>
                     {tpl.visibilityReason && (
-                      <p className="mt-1 text-xs text-amber-700">隐藏原因：{tpl.visibilityReason}</p>
+                      <p className="mt-1 border-s-2 border-status-warning/40 bg-background ps-2 text-xs text-foreground">隐藏原因：{tpl.visibilityReason}</p>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">

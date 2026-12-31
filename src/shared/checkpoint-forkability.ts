@@ -51,6 +51,7 @@ export interface ThreadForkOverrides {
 }
 
 export interface ThreadForkParams {
+  sidebarGuard?: import("./chat-sidebar").SidebarGuard
   sourceThreadId: string
   checkpointId?: string
   messageId?: string
@@ -156,6 +157,32 @@ export function readForkBoundaryMarker(metadata: unknown): ForkBoundaryMarker | 
 
 export function getForkBoundaryMarker(tuple: CheckpointTuple): ForkBoundaryMarker | null {
   return readForkBoundaryMarker(tuple.metadata)
+}
+
+/** Graph work can be scheduled before the first pending write exists. */
+export function checkpointHasPendingGraphWork(
+  checkpoint: CheckpointTuple["checkpoint"],
+  except?: "branch:to:model_request"
+): boolean {
+  const sends = "pending_sends" in checkpoint ? checkpoint.pending_sends : undefined
+  const channels = checkpoint.channel_values
+  const queues = channels.__pregel_tasks
+  return (sends !== undefined && (!Array.isArray(sends) || sends.length > 0)) ||
+    (queues !== undefined && (!Array.isArray(queues) || queues.some(q => !Array.isArray(q) || q.length))) ||
+    Object.keys(channels).some(k => k === "__start__" || k.startsWith("join:") ||
+      (k.startsWith("branch:") && k !== except))
+}
+
+/** Only the failed model node may remain. The caller must also verify the run has settled. */
+export function readSoleModelRequestError(tuple: CheckpointTuple): string | undefined {
+  const { checkpoint, pendingWrites } = tuple
+  if (tuple.metadata?.source !== "loop" || checkpointHasInterrupt(checkpoint) ||
+      pendingWrites?.length !== 1 || pendingWrites[0][1] !== "__error__" ||
+      checkpoint.channel_values["branch:to:model_request"] !== null ||
+      checkpointHasPendingGraphWork(checkpoint, "branch:to:model_request")) return
+  const failure = pendingWrites[0][2]
+  return isRecord(failure) && typeof failure.message === "string" && failure.message
+    ? failure.message : undefined
 }
 
 export function applyForkReplayMessages(

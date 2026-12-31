@@ -1190,6 +1190,35 @@ describe("checkpoint runtime projection worker", () => {
     ])
   })
 
+  it.each([false, true])(
+    "preserves only known execute outcomes in worker history (SQL fallback: %s)",
+    async (oversized) => {
+      const threadId = "worker-command-outcome"
+      const messages = ["failed", "rejected", "other", "failed"].map((outcome, index) => {
+        const fields = {
+          id: "result-" + index,
+          type: "tool",
+          tool_call_id: "call-" + index,
+          name: index === 3 ? "read_file" : "execute",
+          status: "success",
+          content: "result",
+          additional_kwargs: { cmb_command_outcome: outcome, private: "ignored" },
+          ...(oversized && { response_metadata: { ignored: "x".repeat(96 * 1024) } })
+        }
+        return index % 2 ? { id: ["langchain_core", "messages", "ToolMessage"], kwargs: fields } : fields
+      })
+      const { databasePath } = await seedLegacyInlineFixture({ threadId, messages })
+      const tuple = (await createClient().readLatestTuple(databasePath, threadId, "", {
+        messageLimit: 10,
+        messageByteBudget: 1024 * 1024
+      })) as { checkpoint: { channel_values: { messages: unknown[] } } }
+      const rows = tuple.checkpoint.channel_values.messages
+      expect(JSON.stringify(rows)).not.toContain("private")
+      expect(buildWorkerCheckpointHistory(rows, threadId).messages.map(row => row.status))
+        .toEqual(["cmb_command_failed", "cmb_command_rejected", "success", "success"])
+    }
+  )
+
   it("keeps tool identity when an oversized checkpoint message uses SQL fallback", async () => {
     const threadId = "oversized-bounded-tool-message"
     const { databasePath } = await seedLegacyInlineFixture({

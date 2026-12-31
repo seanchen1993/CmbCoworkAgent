@@ -15,10 +15,13 @@ import { readContentFileSync, MARKET_CONTENT_PREFIX } from "../services/market-c
  */
 
 import AdmZip from "adm-zip"
+import { createHash } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "fs"
 import { tmpdir } from "os"
 import { join } from "path"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
+import type { PluginDetail, PluginMetadata } from "../types"
+import { parseSkillFrontmatter } from "../skills/frontmatter"
 
 vi.mock("electron", () => ({
   app: {
@@ -125,6 +128,7 @@ describe("market download → install → detail (e2e)", () => {
       buffer: zipBuffer,
       fileName: `${PLUGIN_NAME}.zip`,
       origin: "market",
+      marketplace: {id:"example-plugin",name:PLUGIN_NAME},
       version: MARKET_VERSION
     })) as { success: boolean; pluginName?: string; error?: string }
     expect(res.success, res.error).toBe(true)
@@ -157,6 +161,20 @@ describe("market download → install → detail (e2e)", () => {
       version?: string
     }
     expect(manifest.version).toBe(NORMALIZED_MARKET_VERSION)
+  })
+
+  it("reuses a matching template dependency without a download and requires consent to enable it", async () => {
+    const dep={id:"example-plugin",name:PLUGIN_NAME,version:NORMALIZED_MARKET_VERSION,sha256:createHash("sha256").update(new Uint8Array(zipBuffer)).digest("hex"),required:true}
+    const consent={install:false,enable:false}
+    await plugins.ensureTemplatePlugin(dep,undefined,()=>{},consent)
+    await expect(plugins.ensureTemplatePlugin({...dep,version:"9.0.0"},undefined,()=>{},consent)).rejects.toThrow("不匹配")
+    const [saved]=(await handlers.get("plugins:list")!(null) as {id:string}[])
+    const {setPluginEnabled,getPlugins}=await import("../storage")
+    setPluginEnabled(saved.id,false)
+    await expect(plugins.ensureTemplatePlugin(dep,undefined,()=>{},consent)).rejects.toThrow("重新确认")
+    expect(getPlugins().find(p=>p.id===saved.id)?.enabled).toBe(false)
+    await plugins.ensureTemplatePlugin(dep,undefined,()=>{},{...consent,enable:true})
+    expect(getPlugins().find(p=>p.id===saved.id)?.enabled).toBe(true)
   })
 
   it("getDetail AFTER install matches the pre-install inspect counts", async () => {
@@ -194,3 +212,88 @@ describe("market download → install → detail (e2e)", () => {
     expect(after.find((p) => p.name === PLUGIN_NAME)).toBeUndefined()
   })
 })
+
+const designDemoArchive = process.env.CMB_DESIGN_DEMO_PLUGIN_ZIP
+
+it.skipIf(!designDemoArchive)(
+  "installs the design demo as an ordinary Skill and upgrades its v1 identity",
+  async () => {
+    const name = "prd-design-to-frontend"
+    const pluginPath = `skills/${name}`
+    const toBytes = (buffer: Buffer): ArrayBuffer => Uint8Array.from(buffer).buffer
+    const legacy = new AdmZip()
+    legacy.addFile(
+      "plugin.json",
+      Buffer.from(
+        JSON.stringify({
+          name,
+          version: "1.0.0",
+          skills: "skills",
+          designCodegen: { apiVersion: 1, config: "design-codegen.json" }
+        })
+      )
+    )
+    legacy.addFile(
+      `${pluginPath}/SKILL.md`,
+      Buffer.from(`---\nname: ${name}\ndescription: v1 fixture\n---\n`)
+    )
+    const install = handlers.get("plugins:install")!
+    const list = async (): Promise<PluginMetadata[]> =>
+      (await handlers.get("plugins:list")!(null)) as PluginMetadata[]
+    expect(
+      await install(null, {
+        buffer: toBytes(legacy.toBuffer()),
+        fileName: `${name}-v1.zip`,
+        origin: "local"
+      })
+    ).toMatchObject({ success: true })
+    const original = (await list()).find((plugin) => plugin.name === name)
+    expect(original?.version).toBe("1.0.0")
+
+    const archive = readFileSync(designDemoArchive!)
+    expect(
+      new AdmZip(archive)
+        .getEntries()
+        .map((entry) => entry.entryName)
+        .sort()
+    ).toEqual([
+      "plugin.json",
+      `${pluginPath}/SKILL.md`,
+      `${pluginPath}/references/design-tools.md`,
+      `${pluginPath}/references/project-prd-yapi.md`,
+      `${pluginPath}/references/verification.md`
+    ])
+    const buffer = toBytes(archive)
+    const inspected = (await handlers.get("plugins:inspectZip")!(null, { buffer })) as PluginDetail
+    expect(inspected.inspectionError).toBeUndefined()
+    expect(inspected.skills).toEqual([name])
+    expect(inspected.manifest).toMatchObject({ name, version: "2.0.0", skills: "skills" })
+    expect(Object.hasOwn(inspected.manifest!, "designCodegen")).toBe(false)
+    expect(inspected.manifest?.author).toBeUndefined()
+
+    expect(
+      await install(null, { buffer, fileName: `${name}-v2.0.0.zip`, origin: "local" })
+    ).toMatchObject({ success: true })
+    const installed = (await list()).filter((plugin) => plugin.name === name)
+    expect(installed).toMatchObject([
+      { id: original?.id, version: "2.0.0", enabled: true, skillCount: 1 }
+    ])
+    const { listPluginSkills } = await import("./skills")
+    expect(
+      (await listPluginSkills()).find((skill) => skill.pluginId === original?.id)
+    ).toMatchObject({
+      name,
+      version: "2.0.0"
+    })
+    const { frontmatter, body } = parseSkillFrontmatter(
+      readFileSync(join(installed[0].path, pluginPath, "SKILL.md"), "utf-8")
+    )
+    expect(frontmatter).toMatchObject({ name, version: "2.0.0" })
+    for (const reference of ["design-tools", "project-prd-yapi", "verification"]) {
+      expect(body).toContain(`references/${reference}.md`)
+    }
+    expect(
+      readFileSync(join(installed[0].path, pluginPath, "references/design-tools.md"), "utf-8")
+    ).toContain("design_pin_snapshot")
+  }
+)

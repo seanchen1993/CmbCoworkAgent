@@ -1,6 +1,8 @@
+import { botWorkReferenceSchema } from "./work-reference"
 import {
   BotError,
   BOT_AVATAR_SHAPES,
+  BOT_CONNECTOR_SELECTION_LIMIT,
   BOT_MEMORY_MODES,
   BOT_REQUEST_RECEIPT_LIMIT,
   type BotRequestCheck,
@@ -19,6 +21,8 @@ import {
 import { isBotThreadMessageId } from "./message-reply"
 import { parseBotMessageMentions } from "./message-mentions"
 import { parseBotInputFileIds } from "./input-files"
+import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../file-attachment"
+import { parseBotExcerpts } from "./attachment-excerpts"
 import { BOT_WORK_MONITOR_MODES, type BotFixedReminderInput, type BotWorkScheduleMonitorInput } from "./schedule-observation"
 
 function record(input: unknown): Record<string, unknown> {
@@ -36,6 +40,83 @@ function identifiers(input: unknown, allowEmpty = false): string[] {
     throw new BotError("INVALID_INPUT", "Bot 成员不能重复")
   return result
 }
+function attachmentUserText(value: unknown): string {
+  if (typeof value !== "string" || value.length > 64000 || value.includes("\0"))
+    throw new BotError("INVALID_INPUT", "附件问题格式无效")
+  return value.trim()
+}
+
+function parseBotAttachmentSubmission(value: unknown): import("./contracts").BotAttachmentSubmission {
+  const input = record(value)
+  if (!Array.isArray(input.recipients) || input.recipients.length < 1 || input.recipients.length > 8 ||
+      (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
+    throw new BotError("INVALID_INPUT", "附件投递范围无效")
+  const recipients = input.recipients.map(value => {
+    const recipient = record(value)
+    const scope = record(recipient.scope)
+    if (scope.version !== 1 || !["images", "text"].includes(String(scope.mode)) ||
+        !["vision", "text", "undeclared", "catalog-unavailable"].includes(String(scope.capability)) ||
+        !Number.isSafeInteger(scope.omittedImages) || Number(scope.omittedImages) < 0 ||
+        typeof scope.modelId !== "string" || scope.modelId.length > 512)
+      throw new BotError("INVALID_INPUT", "附件发送范围无效")
+    let textPlan
+    if (scope.textPlan !== undefined) {
+      const plan = record(scope.textPlan)
+      if (!Array.isArray(input.parts) || !Number.isSafeInteger(plan.chars) || Number(plan.chars) < 0 ||
+          Number(plan.chars) > MAX_ATTACHMENT_TOTAL_CHARS || typeof plan.partial !== "boolean" ||
+          typeof plan.digest !== "string" || !/^[a-f0-9]{64}$/.test(plan.digest))
+        throw new BotError("INVALID_INPUT", "附件正文范围无效")
+      textPlan = { chars: Number(plan.chars), digest: plan.digest, partial: plan.partial }
+    }
+    return { botId: botIdentifier(recipient.botId), scope: { version: 1 as const,
+      ...(textPlan ? { textPlan } : {}),
+      modelId: scope.modelId, mode: scope.mode as "text" | "images",
+      capability: scope.capability as import("../model-catalog").ImageCapability,
+      omittedImages: Number(scope.omittedImages) } }
+  }).sort((a, b) => a.botId.localeCompare(b.botId))
+  identifiers(recipients.map(r => r.botId))
+  const userText = attachmentUserText(input.userText)
+  let parts: import("../attachment-message-v2").AttachmentPartV2[] | undefined
+  if (input.parts !== undefined) {
+    if (!Array.isArray(input.parts) || input.parts.length > 2 * MAX_ATTACHMENT_PICKER_FILES + 1)
+      throw new BotError("INVALID_INPUT", "附件位置无效")
+    parts = input.parts.map(value => {
+      const part = record(value)
+      if (part.type === "text" && typeof part.text === "string" && part.text.length <= 64000)
+        return { type: "text", text: part.text }
+      if (part.type !== "attachment") throw new BotError("INVALID_INPUT", "附件引用无效")
+      if (typeof part.attachmentId === "string" && /^excerpt-[1-9]\d{0,2}$/.test(part.attachmentId))
+        return { type: "attachment", attachmentId: part.attachmentId }
+      const [attachmentId] = parseBotInputFileIds([part.attachmentId])
+      return { type: "attachment", attachmentId }
+    })
+    const ids = parts.flatMap(p => p.type === "attachment" ? [p.attachmentId] : [])
+    if (new Set(ids).size !== ids.length) throw new BotError("INVALID_INPUT", "附件位置重复")
+    parseBotInputFileIds(ids.filter(id => !id.startsWith("excerpt-")))
+    if (parts.map(p => p.type === "text" ? p.text : "").join("").trim() !== userText)
+      throw new BotError("INVALID_INPUT", "附件问题与草稿不一致")
+  }
+  return { userText, ...(parts ? { parts } : {}), ...parseBotExcerpts(input.excerpts),
+    ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
+}
+
+export function parseBotAttachmentPreflight(value: unknown): import("./contracts").BotAttachmentPreflight {
+  const input = record(value)
+  const inputIds = parseBotInputFileIds(input.inputIds)
+  if ((!inputIds.length && !(Array.isArray(input.excerpts) && input.excerpts.length)) || Boolean(input.botId) === Boolean(input.groupId) ||
+      (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
+    throw new BotError("INVALID_INPUT", "附件预检目标无效")
+  const userText = attachmentUserText(input.userText)
+  if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
+  const common = { inputIds, userText, ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
+  if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
+    ...(input.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(input.projectMainThreadId) } : {}),
+    ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }
+  const checked = parseGroupMessage({ groupId: input.groupId, targetBotIds: input.targetBotIds,
+    mentions: input.mentions, requestId: "attachment-preflight", text: userText || "附件" })
+  return { ...common, groupId: checked.groupId, targetBotIds: checked.targetBotIds, mentions: checked.mentions }
+}
+
 export function parseGroup(input: unknown, allowEmptyMembers = false): BotGroupInput {
   const item = record(input)
   return {
@@ -77,8 +158,10 @@ export function parseGroupMessage(input: unknown): SendBotGroupMessageInput {
       throw new BotError("INVALID_INPUT", "收件人与已选择的群提及不一致")
   }
   return {
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(item.inputImageIds !== undefined ? { inputImageIds: parseBotInputFileIds(item.inputImageIds) } : {}),
-    groupId: botIdentifier(item.groupId),
+      ...(item.literalAttachments === true && !item.attachmentSubmission && !(Array.isArray(item.inputImageIds) && item.inputImageIds.length) ? { literalAttachments: true as const } : {}),
+      groupId: botIdentifier(item.groupId),
     requestId: botIdentifier(item.requestId),
     text,
     targetBotIds,
@@ -120,12 +203,12 @@ export function botIdentifier(value: unknown): string {
 export function botBrowserScopeIdentifier(value: unknown): string {
   // IM scope: binding + owner + optional executor + im-peer-{rootTaskId}-{executorId}.
   const id = boundedString(value, "浏览器标识", 3 + 3 * 128 + 6 + 8 + 128 + 1 + 128)
-  const prefix = ["im-", "group-", "work-"].find((item) => id.startsWith(item))
+  const prefix = ["im-", "group-", "work-", "project-"].find((item) => id.startsWith(item))
   if (!prefix) return botIdentifier(id)
   const parts = id.slice(prefix.length).split("--")
   if (
     parts.length < 2 ||
-    parts.length > (prefix === "im-" ? 4 : 2) ||
+    parts.length > (prefix === "im-" ? 4 : prefix === "project-" ? 3 : 2) ||
     parts.some((part) => !part)
   ) throw new BotError("INVALID_INPUT", "浏览器目标格式无效")
   parts.forEach((part, index) => {
@@ -150,6 +233,20 @@ export function parseBotSkillNames(value: unknown): string[] | null {
   return names
 }
 
+export function parseBotConnectorIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > BOT_CONNECTOR_SELECTION_LIMIT)
+    throw new BotError("INVALID_INPUT", `连接器选择格式无效（最多 ${BOT_CONNECTOR_SELECTION_LIMIT} 项）`)
+  // IDs are opaque. Normalizing them could authorize a different connector.
+  const ids = Array.from(value, (id) => {
+    const checked = boundedString(id, "连接器标识", 256)
+    if (checked !== id) throw new BotError("INVALID_INPUT", "连接器标识格式无效")
+    return checked
+  })
+  if (new Set(ids).size !== ids.length)
+    throw new BotError("INVALID_INPUT", "连接器不能重复")
+  return ids
+}
+
 export function parseCreateBot(input: unknown): CreateBotInput {
   const item = record(input)
   const color = boundedString(item.color, "头像颜色", 7)
@@ -167,6 +264,12 @@ export function parseCreateBot(input: unknown): CreateBotInput {
     ...(memoryMode !== undefined ? { memoryMode: memoryMode as BotMemoryMode } : {}),
     ...(item.allowedSkillNames !== undefined
       ? { allowedSkillNames: parseBotSkillNames(item.allowedSkillNames) }
+      : {}),
+    ...(item.allowedConnectorIds !== undefined
+      ? { allowedConnectorIds: item.allowedConnectorIds === null ? null : parseBotConnectorIds(item.allowedConnectorIds) }
+      : {}),
+    ...(item.groupConnectorIds !== undefined
+      ? { groupConnectorIds: parseBotConnectorIds(item.groupConnectorIds) }
       : {}),
     color,
     ...(item.label !== undefined ? { label: boundedString(item.label, "标签", 80, true) } : {}),
@@ -200,6 +303,10 @@ export function parseSendBotMessage(input: unknown): SendBotMessageInput {
   const mentions = parseBotMessageMentions(message, item.mentions, leading)
   const inputFileIds = parseBotInputFileIds(item.inputFileIds)
   const explicitSkill = item.explicitSkill === undefined ? undefined : parseBotSkillSelection(item.explicitSkill)
+  const reference = item.workReference === undefined ? undefined : botWorkReferenceSchema.safeParse(item.workReference)
+  if (reference && (!reference.success || reference.data.botId !== item.botId || reference.data.group ||
+      item.workId != null || item.skillDraftFromMain !== undefined || item.supplementRunId != null))
+    throw new BotError("INVALID_INPUT", "引用的任务无效，请重新选择。")
   if ((item.skillDraftFromMain !== undefined || item.skillDraftSourceThreadId !== undefined) &&
       (item.skillDraftFromMain !== true || !explicitSkill || !item.workId ||
         !isBotThreadMessageId(item.skillDraftSourceThreadId) || item.skillDraftSourceThreadId.length > 256))
@@ -207,6 +314,8 @@ export function parseSendBotMessage(input: unknown): SendBotMessageInput {
   return {
     botId: botIdentifier(item.botId),
     requestId: botIdentifier(item.requestId),
+    ...(reference?.success ? { workReference: reference.data } : {}),
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(item.supplementRunId == null ? {} : { supplementRunId: botIdentifier(item.supplementRunId) }),
     message,
     ...(item.workId == null ? {} : { workId: botIdentifier(item.workId) }),
@@ -265,7 +374,12 @@ export function parseWriteBotMemory(input: unknown): WriteBotMemoryInput {
 export function parseBotMemoryScope(input: unknown): import("./memory-scope").BotMemoryScope {
   const scope = record(input)
   if (scope.kind === "private" || scope.kind === "shared") return { kind: scope.kind }
-  if (scope.kind === "group") return { kind: "group", groupId: botIdentifier(scope.groupId) }
+  if (scope.kind === "group") {
+    const groupId = scope.groupId
+    if (typeof groupId === "string" && groupId.startsWith("space:"))
+      return { kind: "group", groupId: `space:${botIdentifier(groupId.slice("space:".length))}` }
+    return { kind: "group", groupId: botIdentifier(groupId) }
+  }
   throw new BotError("INVALID_INPUT", "记忆范围无效")
 }
 
@@ -274,11 +388,14 @@ export function parseBotDesktopWorkScheduleBinding(
 ): BotDesktopWorkScheduleBinding | undefined {
   if (input === undefined) return undefined
   const item = record(input)
-  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId"].includes(key)))
+  if (Object.keys(item).some((key) => !["workId", "operationId", "imConversationId", "projectMainThreadId"].includes(key)) ||
+      (item.imConversationId !== undefined && item.projectMainThreadId !== undefined))
     throw new BotError("INVALID_INPUT", "工作例行参数无效")
   return { operationId: botIdentifier(item.operationId),
     ...(item.imConversationId !== undefined ? { imConversationId: botIdentifier(item.imConversationId) } : {}),
-    ...(item.workId !== undefined || item.imConversationId === undefined ? { workId: botIdentifier(item.workId) } : {}) }
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
+    ...(item.workId !== undefined || (item.imConversationId === undefined && item.projectMainThreadId === undefined)
+      ? { workId: botIdentifier(item.workId) } : {}) }
 }
 
 export function parseBotWorkScheduleMonitor(input: unknown): BotWorkScheduleMonitorInput {
@@ -310,7 +427,7 @@ export function parseBotFixedReminder(input: unknown): BotFixedReminderInput {
 export function parseSchedule(input: unknown): BotScheduleInput {
   const item = record(input)
   if (
-    !["once", "daily", "weekly", "interval"].includes(String(item.frequency)) ||
+    !["once", "daily", "weekdays", "weekly", "interval"].includes(String(item.frequency)) ||
     typeof item.enabled !== "boolean"
   )
     throw new BotError("INVALID_INPUT", "定时配置无效")
@@ -329,7 +446,10 @@ export function parseSchedule(input: unknown): BotScheduleInput {
       throw new BotError("INVALID_INPUT", "请指定含时区的执行时间")
     result.runAt = new Date(date).toISOString()
   }
-  if (result.frequency === "daily" || result.frequency === "weekly") {
+  if (result.frequency === "weekdays" &&
+      (item.runAt !== undefined || item.weekday !== undefined || item.intervalMinutes !== undefined))
+    throw new BotError("INVALID_INPUT", "工作日计划只能指定执行时刻")
+  if (result.frequency === "daily" || result.frequency === "weekdays" || result.frequency === "weekly") {
     const time = boundedString(item.runAtTime, "执行时刻", 5)
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
       throw new BotError("INVALID_INPUT", "执行时刻无效")
@@ -352,6 +472,29 @@ export function parseSchedule(input: unknown): BotScheduleInput {
   return result
 }
 
+function wakeupVersion(item: Record<string, unknown>) {
+  if (item.expectedVersion === undefined) return {}
+  const existing = parseExistingVersion({ id: item.scheduleId, version: item.expectedVersion })!
+  return { expectedVersion: existing.version }
+}
+
+export function parseBoardWakeupSave(input: unknown): import("./work").SaveBotWorkWakeupInput {
+  const item = record(input)
+  const { mode } = item
+  if (mode !== "remind_only" && mode !== "check_in")
+    throw new BotError("INVALID_INPUT", "唤醒方式无效")
+  const reason = item.reason === undefined ? undefined : boundedString(item.reason, "原因", 500, true)
+  const { name: _name, message: _message, ...timing } = parseSchedule({ ...item, name: "定时计划", message: "定时计划" })
+  return { ...timing, workId: botIdentifier(item.workId), mode, ...wakeupVersion(item),
+    ...(item.scheduleId === undefined ? {} : { scheduleId: botIdentifier(item.scheduleId) }),
+    ...(reason ? { reason } : {}) }
+}
+
+export function parseBoardWakeupDelete(input: unknown): import("./work").DeleteBotWorkWakeupInput {
+  const item = record(input)
+  return { workId: botIdentifier(item.workId), scheduleId: botIdentifier(item.scheduleId), ...wakeupVersion(item) }
+}
+
 export function parseExistingVersion(input: unknown): { id: string; version: number } | undefined {
   if (input == null) return undefined
   const item = record(input)
@@ -371,6 +514,7 @@ export function parseBotScheduleEdit(input: unknown): import("./contracts").BotS
   if (withdrawTaskId && (expiresAt || workMonitor))
     throw new BotError("INVALID_INPUT", "请分别编辑例行和撤回本次执行")
   return { ...existing, ...(expiresAt ? { expiresAt } : {}), ...(workMonitor ? { workMonitor } : {}),
+    ...(item.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(item.projectMainThreadId) } : {}),
     ...(withdrawTaskId ? { withdrawTaskId } : {}) }
 }
 
@@ -379,7 +523,7 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
   if (
     Object.keys(item).some(
       (key) =>
-        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId"].includes(key)
+        !["botId", "operationId", "title", "goal", "contextMessageIds", "workspace", "inputFileIds", "explicitSkill", "mentions", "imConversationId", "featureSlug", "attachmentSubmission", "projectMainThreadId"].includes(key)
     )
   )
     throw new BotError("INVALID_INPUT", "工作参数包含不支持字段")
@@ -400,13 +544,19 @@ export function parseCreateBotWork(input: unknown): import("./work").CreateBotWo
     operationId: botIdentifier(item.operationId),
     title: boundedString(item.title, "工作标题", 160),
     goal,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }),
+    ...(item.featureSlug === undefined ? {} : { featureSlug: boundedString(item.featureSlug, "Feature 标识", 160) }),
     ...(item.imConversationId === undefined ? {} : { imConversationId: botIdentifier(item.imConversationId) }),
     ...(Array.isArray(ids) ? { contextMessageIds: ids.map(botIdentifier) } : {}),
     ...(item.inputFileIds === undefined ? {} : { inputFileIds: parseBotInputFileIds(item.inputFileIds) }),
+    ...(item.attachmentSubmission !== undefined ? { attachmentSubmission: parseBotAttachmentSubmission(item.attachmentSubmission) } : {}),
     ...(explicitSkill ? { explicitSkill } : {}),
     ...(mentions.length ? { mentions } : {}),
     ...(item.workspace === undefined ? {} : { workspace: parseBotWorkWorkspace(item.workspace) })
   }
+}
+export function harnessProjectId(value: unknown): string {
+  return boundedString(value, "项目标识", 512)
 }
 export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkWorkspaceRequest {
   const item = record(input)
@@ -416,16 +566,17 @@ export function parseBotWorkWorkspace(input: unknown): import("./work").BotWorkW
     return { kind: "directory", path }
   }
   if (item.kind === "project" && Object.keys(item).every((k) => ["kind", "projectId"].includes(k)))
-    return { kind: "project", projectId: boundedString(item.projectId, "项目标识", 512) }
+    return { kind: "project", projectId: harnessProjectId(item.projectId) }
   throw new BotError("INVALID_INPUT", "请选择目录或已有项目作为工作区")
 }
 export function parseBotSkillWorkspaceTarget(input: unknown): import("./work").BotSkillWorkspaceTarget {
   const item = record(input)
   if (item.kind !== "work") return parseBotWorkWorkspace(item)
-  if (Object.keys(item).some(key => !["kind", "workId", "threadId"].includes(key)) ||
+  if (Object.keys(item).some(key => !["kind", "workId", "threadId", "projectMainThreadId"].includes(key)) ||
       !isBotThreadMessageId(item.threadId) || item.threadId.length > 256)
     throw new BotError("INVALID_INPUT", "技能任务目标无效")
-  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId }
+  return { kind: "work", workId: botIdentifier(item.workId), threadId: item.threadId,
+    ...(item.projectMainThreadId === undefined ? {} : { projectMainThreadId: botIdentifier(item.projectMainThreadId) }) }
 }
 export function parseBotWorkLifecycle(input: unknown) {
   const item = record(input)

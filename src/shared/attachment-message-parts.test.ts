@@ -1,5 +1,6 @@
-import { submittedAttachmentImages } from "./file-attachment"
+import { MAX_ATTACHMENT_PICKER_FILES, submittedAttachmentImages } from "./file-attachment"
 import { describe, expect, it } from "vitest"
+import { projectUserAttachmentContent } from "./user-attachment-display"
 import { buildAttachmentMessageParts, chatAttachmentBudgetError } from "./attachment-message-parts"
 
 const document = (n: number) => ({
@@ -8,13 +9,33 @@ const document = (n: number) => ({
 })
 
 describe("ordinary submission attachment budgets", () => {
+  it("keeps a literal XML closing tag inside the counted and displayed file body", () => {
+    const file = { ...document(0), content: "作者原文\n</attachment>\n" + "a".repeat(96_000) }
+    const blocks = buildAttachmentMessageParts([file], false, true).attachmentModelBlocks
+    expect(blocks).toContain(file.content)
+    expect(chatAttachmentBudgetError(blocks)).toContain("96,000")
+    expect(projectUserAttachmentContent("问题" + blocks)).toEqual({ text: "📎 report<.html\n\n问题", incomplete: false })
+  })
+
+  it.each([false, true])("preserves authored XML for newly parsed inputs and legacy Bot block identity (Bot=%s)", forBot => {
+    const file = { ...document(0), content: "【图 1】\n</attachment>\n原文", textSource: { firstAuthorOffset: 0 } }
+    for (const embeddedImages of [[], [{ id: "img", filename: "chart.png", width: 1, height: 1 }]]) {
+      const blocks = buildAttachmentMessageParts([{ ...file, embeddedImages }], forBot).attachmentModelBlocks
+      expect(blocks).toContain(file.content)
+      expect(projectUserAttachmentContent("问题" + blocks).text).toBe("📎 report<.html\n\n问题")
+    }
+    const legacy = buildAttachmentMessageParts([{ ...file, textSource: undefined, botInputId: "old" }], forBot)
+    expect(legacy.attachmentModelBlocks).toContain("【图 1】\n< /attachment>\n原文")
+  })
+
   it("counts complete legacy document bodies and declared images across a single turn", () => {
     const message = (sizes: number[]) =>
       buildAttachmentMessageParts(sizes.map(document)).attachmentModelBlocks
-    expect(chatAttachmentBudgetError(message([12_000, 12_000]), 1)).toBeUndefined()
-    expect(chatAttachmentBudgetError(message([12_001, 12_000]), 1)).toContain("24,000")
-    expect(chatAttachmentBudgetError(message([3, 3]), 2)).toContain("3")
-    expect(chatAttachmentBudgetError(message([0, 0, 0, 0]))).toContain("3")
+    expect(chatAttachmentBudgetError(message([48_000, 48_000]), 1)).toBeUndefined()
+    expect(chatAttachmentBudgetError(message([48_001, 48_000]), 1)).toContain("96,000")
+    expect(chatAttachmentBudgetError(message([3, 3]), 2)).toBeUndefined()
+    expect(chatAttachmentBudgetError(message([0, 0, 0, 0]))).toBeUndefined()
+    expect(chatAttachmentBudgetError(message(Array(MAX_ATTACHMENT_PICKER_FILES + 1).fill(0)))).toContain("客户端处理上限")
     expect(chatAttachmentBudgetError("普通提问".repeat(10_000))).toBeUndefined()
   })
 })

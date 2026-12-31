@@ -22,8 +22,8 @@ vi.mock("electron-store", () => ({
   }
 }))
 vi.mock("./im/feature-thread-grant", () => ({ materializeHarnessFeatureThreadGrant: vi.fn() }))
-vi.mock("../db", () => ({ createThread: mocks.createThread }))
-vi.mock("../storage", () => ({ getOpenworkDir: () => "unused" }))
+vi.mock("../db", () => ({ createThread: mocks.createThread, getRendererReadableThreadWorkspacePaths: () => [] }))
+vi.mock("../storage", () => ({ getOpenworkDir: () => "unused", readGlobalWorkspacePathProvenance: () => undefined }))
 vi.mock("../ipc/models", () => ({ getDefaultModel: () => undefined }))
 vi.mock("../agent/coordinator-mode", () => ({ getAgentModeFromMetadata: () => "normal" }))
 vi.mock("../harness-board/service", () => ({

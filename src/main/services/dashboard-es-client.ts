@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "./worker-idle-retirement"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import {
   DASHBOARD_ES_INPUT_BYTE_LIMIT,
@@ -148,6 +149,7 @@ export interface DashboardEsWorkerDiagnostics {
 }
 
 export class DashboardEsWorkerClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -310,13 +312,21 @@ export class DashboardEsWorkerClient {
   private async getWorker(): Promise<Worker> {
     if (this.worker) return this.worker
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
-      .then((worker) => {
+    this.workerPromise = this.idle.open(this.workerFactory)
+      .then(async (worker) => {
         if (this.closing) {
-          void worker.terminate()
+          await worker.terminate()
           throw new DashboardEsWorkerUnavailableError("Dashboard ES client is closing")
         }
         this.worker = worker
+        this.idle.watch(worker, () => {
+          if (this.worker !== worker || this.closing || this.pending.size > 0 || this.activeRequestCount > 0) {
+            return false
+          }
+          this.worker = null
+          this.workerPromise = null
+          return true
+        })
         worker.on("message", this.handleResponse)
         worker.on("error", (error) => this.handleWorkerFailure(worker, error))
         worker.on("exit", (code) => {
@@ -422,6 +432,7 @@ export class DashboardEsWorkerClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const pending of this.pending.values()) {
       Atomics.store(pending.cancellation, 0, 1)
       this.settleCaller(pending, {
@@ -431,10 +442,10 @@ export class DashboardEsWorkerClient {
     this.pending.clear()
     this.dispatchQueue.length = 0
     this.dispatchedRequestCount = 0
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {

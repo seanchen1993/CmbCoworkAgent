@@ -170,6 +170,6 @@ export class StandardTurnStreamConsumer {
           (!Array.isArray(message.tool_calls) || message.tool_calls.length === 0) &&
           message.content.trim().length > 0
       )
-    if (final) this.finalAssistantText = final.content.trim()
+    if (final?.role === "assistant") this.finalAssistantText = final.content.trim()
   }
 }

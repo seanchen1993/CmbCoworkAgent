@@ -2,6 +2,54 @@ import * as path from "path"
 import { realpath } from "fs/promises"
 import { normalizeWorkspacePathKey } from "../../shared/workspace-path"
 
+/** The stored spelling binds this proof to its owner. The real path bounds what it can authorize. */
+export type PathProvenance = { path: string; canonicalPath: string }
+
+export function isAbsoluteProvenancePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 32_768 &&
+    !value.includes("\0") &&
+    path.isAbsolute(value) &&
+    (process.platform !== "win32" ||
+      /^(?:[a-z]:[/\\]|[/\\]{2}(?:[^.?/\\]|\?[/\\](?:UNC[/\\]|[a-z]:[/\\])))/i.test(value))
+  )
+}
+
+export function canonicalPathKey(value: string): string {
+  return process.platform === "win32"
+    ? path.win32
+        .normalize(value)
+        .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+        .replace(/^\\\\\?\\(?=[a-z]:)/i, "")
+        .toLowerCase()
+    : value
+}
+
+export function readPathProvenance(ownerPath: unknown, value: unknown): PathProvenance | undefined {
+  if (!isAbsoluteProvenancePath(ownerPath) || !value || typeof value !== "object") return undefined
+  const record = value as Partial<PathProvenance>
+  if (record.path === ownerPath && isAbsoluteProvenancePath(record.canonicalPath)) {
+    return { path: ownerPath, canonicalPath: record.canonicalPath }
+  }
+  return undefined
+}
+
+export function readThreadWorkspacePathProvenance(
+  metadata: Record<string, unknown>
+): PathProvenance | undefined {
+  return readPathProvenance(metadata.workspacePath, metadata.workspacePathProvenance)
+}
+
+export function setThreadWorkspacePathProvenance(
+  metadata: Record<string, unknown>,
+  provenance: PathProvenance | undefined
+): void {
+  const bound = readPathProvenance(metadata.workspacePath, provenance)
+  if (bound) metadata.workspacePathProvenance = bound
+  else delete metadata.workspacePathProvenance
+}
+
 export interface WorktreeWorkspaceBinding {
   workspacePath: string
   gitRoot: string
@@ -325,6 +373,7 @@ function replaceThreadWorkspaceIdentity(
   workspacePath: string | null
 ): void {
   metadata.workspacePath = workspacePath
+  delete metadata.workspacePathProvenance
   delete metadata.isWorktree
   delete metadata.gitRoot
   delete metadata.worktreeBranch
@@ -343,22 +392,27 @@ function replaceThreadWorkspaceIdentity(
  */
 export function bindThreadWorkspace(
   metadata: Record<string, unknown>,
-  workspacePath: string | null
+  workspacePath: string | null,
+  provenance: PathProvenance | null | undefined = readThreadWorkspacePathProvenance(metadata)
 ): void {
   if (workspaceIdentityEquals(metadata.workspacePath, workspacePath)) {
     metadata.workspacePath = workspacePath
+    setThreadWorkspacePathProvenance(metadata, provenance ?? undefined)
     clearThreadGitContextCache(metadata)
     return
   }
   replaceThreadWorkspaceIdentity(metadata, workspacePath)
+  setThreadWorkspacePathProvenance(metadata, provenance ?? undefined)
 }
 
 /** Publishes path and worktree context in one metadata mutation. */
 export function bindThreadWorktree(
   metadata: Record<string, unknown>,
-  input: WorktreeWorkspaceBinding
+  input: WorktreeWorkspaceBinding,
+  provenance: PathProvenance | null | undefined = readThreadWorkspacePathProvenance(metadata)
 ): void {
   replaceThreadWorkspaceIdentity(metadata, input.workspacePath)
+  setThreadWorkspacePathProvenance(metadata, provenance ?? undefined)
   metadata.gitRoot = input.gitRoot
   metadata.isWorktree = true
   metadata.worktreeBranch = input.branch

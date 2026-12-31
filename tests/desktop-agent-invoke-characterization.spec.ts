@@ -220,8 +220,13 @@ function testRoutingRuntimeCheckpointAndAutoCommit(): void {
   assertSourceOrder(
     invoke,
     [
+      "const requiresImages = Boolean(approvedImages.length || resumingBotImages)",
+      "const imageRouting = frozenAttachment || request.legacyFrozenImageReplay || requiresImages ?",
       "const autoCommit = await beginAutoCommitTracking(threadId, workspacePath)",
       "const preparedRouting = imageRouting ?? await resolveStandardTurnRouting({",
+      "message: routingDecisionMessage || effectiveMessage",
+      "historyImages: hasHistoryImages",
+      'threadMetadata: runExecutionContext.source === "desktop" ? metadata : undefined',
       "const userHumanMessage = isCoordinatorNotificationTurn",
       "configurable: { thread_id: threadId }",
       "const orderedChain = preparedRouting.orderedModelIds",
@@ -437,7 +442,7 @@ function testApprovalAndStructuredInputRemainDesktopManaged(): void {
 
 function testAdvancedDesktopModesStayInsideTheExistingHandler(): void {
   for (const expected of [
-    "parseGoalSlashCommand(message)",
+    "parseGoalSlashCommand(message, controls)",
     "const metadataAgentMode = parsedThreadMetadata.agentMode",
     'effectiveAgentMode === "coordinator"',
     'metadataAgentMode === "workflow"',

@@ -13,8 +13,7 @@ import {
 } from "../storage"
 import { pushAutoCommit } from "./background-git-push"
 import { trackEvent } from "./event-reporter"
-import { captureStagedSnapshotsForCommit, measureForCommit } from "./adoption-tracker"
-import { markInAppCommitProcessed } from "./git-hook-service"
+import { recordInAppCommitForAdoption } from "./git-hook-service"
 import { getTracesDir, parseStoredTraceLine } from "../agent/trace/collector"
 import {
   AUTO_COMMIT_FEATURE_ENABLED,
@@ -901,35 +900,9 @@ async function executeRepositoryAutoCommitPlan(params: {
   try {
     await runGit(repo.repoPath, ["add", "--", ...candidateFiles])
     const adoptionCaptureTimeMs = Date.now()
-    let adoptionSnapshots: Awaited<ReturnType<typeof captureStagedSnapshotsForCommit>> = []
-    try {
-      adoptionSnapshots = await captureStagedSnapshotsForCommit(repo.repoPath)
-    } catch {
-      // best-effort
-    }
     await runGit(repo.repoPath, ["commit", "-m", commitMessage])
     const commitHash = await getHead(repo.repoPath)
-    if (adoptionSnapshots.length > 0) {
-      try {
-        const durable = await measureForCommit(
-          adoptionSnapshots,
-          commitHash ?? undefined,
-          adoptionCaptureTimeMs,
-          repo.repoPath
-        )
-        if (!durable) {
-          console.warn(
-            `[AgentAutoCommit] adoption measurement queued for retry: commitSha=${commitHash ?? "unknown"}`
-          )
-        }
-      } catch {
-        // best-effort
-      }
-    }
-    // trackAutoCommit below is this commit's canonical git.commit.created —
-    // mark the sha processed so the hook/reconcile backstop (which treats the
-    // durable commit job as "still needs its event") does not emit a duplicate.
-    await markInAppCommitProcessed(repo.repoPath, commitHash)
+    await recordInAppCommitForAdoption(repo.gitRoot, commitHash, adoptionCaptureTimeMs)
 
     notifyWorkspaceFilesChanged(threadId, repo.repoPath)
     if (path.resolve(repo.repoPath) !== path.resolve(workspacePath)) {
@@ -1340,43 +1313,10 @@ export async function maybeAutoCommitAfterAgentRun({
     }
     try {
       await runGit(workspacePath, ["add", "--", ...candidateFiles])
-      // Measure adoption in-app (like the manual commit paths) BEFORE the commit
-      // clears the index. Capture time is the upper bound on eligible gens.
-      // Doing it here marks the gens measured; together with
-      // markInAppCommitProcessed below, the hook/reconciler backstop skips this
-      // commit and does NOT emit a second git.commit.created — previously every
-      // auto-commit produced a duplicate commit event (one here, one from the
-      // backstop that measured adoption).
       const adoptionCaptureTimeMs = Date.now()
-      let adoptionSnapshots: Awaited<ReturnType<typeof captureStagedSnapshotsForCommit>> = []
-      try {
-        adoptionSnapshots = await captureStagedSnapshotsForCommit(workspacePath)
-      } catch {
-        // capture is best-effort; never block the auto-commit
-      }
       await runGit(workspacePath, ["commit", "-m", commitMessage])
       const commitHash = await getHead(workspacePath)
-      if (adoptionSnapshots.length > 0) {
-        try {
-          const durable = await measureForCommit(
-            adoptionSnapshots,
-            commitHash ?? undefined,
-            adoptionCaptureTimeMs,
-            workspacePath
-          )
-          if (!durable) {
-            console.warn(
-              `[AgentAutoCommit] adoption measurement queued for retry: commitSha=${commitHash ?? "unknown"}`
-            )
-          }
-        } catch {
-          // adoption measurement must never affect the commit outcome
-        }
-      }
-      // trackAutoCommit below is this commit's canonical git.commit.created —
-      // mark the sha processed so the hook/reconcile backstop (which treats the
-      // durable commit job as "still needs its event") does not emit a duplicate.
-      await markInAppCommitProcessed(workspacePath, commitHash)
+      await recordInAppCommitForAdoption(gitRoot, commitHash, adoptionCaptureTimeMs)
       // Persist the card actually committed with, so the legacy global card
       // migrates to this workspace and the UI/next run reuse it directly.
       if (workspaceCardNumber?.trim()) {

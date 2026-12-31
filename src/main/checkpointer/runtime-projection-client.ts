@@ -1,3 +1,4 @@
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { LegacySearchBootstrapGuard } from "./runtime-projection-protocol"
 import type { Worker } from "node:worker_threads"
 import { existsSync } from "node:fs"
@@ -86,6 +87,7 @@ async function createBundledWorker(name = "checkpoint-runtime-projection"): Prom
 }
 
 export class CheckpointRuntimeProjectionClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -155,14 +157,20 @@ export class CheckpointRuntimeProjectionClient {
     this.foregroundRequests.clear()
   }
 
-  private attachWorker(worker: Worker): Worker {
+  private async attachWorker(worker: Worker): Promise<Worker> {
     if (this.closing) {
-      void worker.terminate()
+      await worker.terminate()
       throw new CheckpointRuntimeProjectionWorkerUnavailableError(
         "Checkpoint runtime projection client is closing"
       )
     }
     this.worker = worker
+    this.idle.watch(worker, () => {
+      if (this.worker !== worker || this.closing || this.pending.size > 0) return false
+      this.worker = null
+      this.workerPromise = null
+      return true
+    })
     worker.on("message", this.handleResponse)
     worker.on("error", (error) => this.handleWorkerFailure(worker, error))
     worker.on("exit", (code) => {
@@ -177,7 +185,7 @@ export class CheckpointRuntimeProjectionClient {
   private getWorker(): Promise<Worker> {
     if (this.worker) return Promise.resolve(this.worker)
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
+    this.workerPromise = this.idle.open(this.workerFactory)
       .then((worker) => this.attachWorker(worker))
       .catch((error) => {
         this.workerPromise = null
@@ -483,6 +491,7 @@ export class CheckpointRuntimeProjectionClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     const unavailable = new CheckpointRuntimeProjectionWorkerUnavailableError(
       "Checkpoint runtime projection worker is shutting down"
     )
@@ -491,10 +500,10 @@ export class CheckpointRuntimeProjectionClient {
     this.projectionRequests.clear()
     this.tupleRequests.clear()
     this.foregroundRequests.clear()
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {

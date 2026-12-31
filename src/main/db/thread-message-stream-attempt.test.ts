@@ -453,6 +453,33 @@ describe("durable stream attempt rollback", () => {
     expect(attempt.rollback().discardedMessageIds).toEqual([])
   })
 
+  it.each([false, true])("restores private user columns after rollback (relocation: %s)", relocated => {
+    const id = "rollback-private-" + relocated
+    db.createThread(id)
+    db.upsertThreadMessages(id, [message("original", "question", { role: "user" })])
+    if (relocated) expect(db.replaceThreadMessageId(id, "original", "canonical", "user")).toBe(true)
+    const key = relocated ? "canonical" : "original"
+    const values = ['{"documents":[]}', '{"private":"input"}', '{"source":"reply"}']
+    db.getDb().run(
+      `UPDATE thread_messages SET desktop_attachment_preview=?, bot_input_projection=?, bot_fork_reply_origin=?
+       WHERE thread_id=? AND message_id=?`, [...values, id, key]
+    )
+    const attempt = new db.ThreadMessageStreamAttempt(id)
+    const staged = {
+      ...message(key, "replacement", { role: relocated ? "assistant" : "user" }),
+      content_mode: "snapshot" as const
+    }
+    db.upsertThreadMessages(id, [staged], { preserveExistingOrder: true, streamAttempt: attempt })
+    if (relocated) expect(db.getThreadMessages(id).some(row => row.id === "original")).toBe(true)
+    const { restoredMessages } = attempt.rollback()
+    expect(restoredMessages).toMatchObject([{ id: key, role: "user", content: "question" }])
+    expect(JSON.stringify(restoredMessages)).not.toContain("desktop_attachment_preview")
+    expect(db.getDb().exec(
+      `SELECT desktop_attachment_preview, bot_input_projection, bot_fork_reply_origin
+       FROM thread_messages WHERE thread_id=? AND message_id=?`, [id, key]
+    )[0]?.values).toEqual([values])
+  })
+
   it("restores exact existing content, reasoning, tools, timestamps and fragmented text", () => {
     const id = "restore"
     db.createThread(id)
@@ -466,6 +493,9 @@ describe("durable stream attempt rollback", () => {
     db.upsertThreadMessages(id, [original])
     expect(db.appendThreadMessageTextDelta(id, { ...original, reasoning: undefined, content: " suffix".repeat(2000) }))
       .toBe(true)
+    // A restored generation must still select the published fragments after rollback.
+    db.getDb().run("UPDATE thread_messages SET fragment_generation='published' WHERE thread_id=?", [id])
+    db.getDb().run("UPDATE thread_message_fragments SET generation='published' WHERE thread_id=?", [id])
     const publishedCuts = () => db.getDb().exec(`SELECT m.content_json, m.fragment_generation, f.content_text
       FROM thread_messages AS m JOIN thread_message_fragments AS f USING (thread_id, message_id)
       WHERE m.thread_id = ? AND f.generation = m.fragment_generation ORDER BY f.fragment_id`, [id])[0]?.values

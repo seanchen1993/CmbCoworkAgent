@@ -11,6 +11,8 @@ import {
   subscribeThemePreference
 } from "./theme-preference"
 import { DEFAULT_THEME_ID, THEME_DEFINITIONS } from "./theme-registry"
+import { createCanvasThemeSnapshot } from "./design-canvas-theme"
+import { canvasThemeProperties } from "../../../shared/design-canvas-theme"
 
 function relativeLuminance(hex: string): number {
   const channels = [1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16) / 255)
@@ -214,7 +216,7 @@ describe("theme preference", () => {
   })
 
   it("follows the system appearance and remembers separate light and dark themes", () => {
-    const { root, setSystemDark } = installFakeWindow()
+    const { root, variables, setSystemDark } = installFakeWindow()
     const listener = vi.fn()
     const unsubscribe = subscribeThemePreference(listener)
 
@@ -227,14 +229,24 @@ describe("theme preference", () => {
     expect(getDarkThemePreference()).toBe("dracula-dark")
     expect(getThemePreference()).toBe("github-light")
     expect(root.dataset.theme).toBe("github-light")
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    const lightToolbar = variables.get("--design-ui-toolbar")
 
     setSystemDark(true)
     expect(getThemePreference()).toBe("dracula-dark")
     expect(root.dataset.theme).toBe("dracula-dark")
+    const definition = THEME_DEFINITIONS.find(({ id }) => id === "dracula-dark")!
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    expect(variables.get("--design-ui-toolbar")).toBe(
+      canvasThemeProperties(createCanvasThemeSnapshot(definition))["--design-ui-toolbar"]
+    )
+    expect(variables.get("--design-ui-toolbar")).not.toBe(lightToolbar)
 
     setSystemDark(false)
     expect(getThemePreference()).toBe("github-light")
     expect(root.dataset.theme).toBe("github-light")
+    expect(variables.get("--design-canvas-surface")).toBe("#f5f5f5")
+    expect(variables.get("--design-ui-toolbar")).toBe(lightToolbar)
     unsubscribe()
   })
 

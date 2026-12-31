@@ -20,6 +20,29 @@ import {
   readStableFileHandleBounded
 } from "./stable-file-handle"
 
+const synthetic = vi.hoisted(() => ({ device: undefined as bigint | undefined }))
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>()
+  function changeDevice<T extends { dev: number | bigint }>(entry: T): T {
+    if (synthetic.device !== undefined && typeof entry.dev === "bigint") {
+      Object.assign(entry, { dev: synthetic.device })
+    }
+    return entry
+  }
+  return {
+    ...fs,
+    lstat: async (...args: Parameters<typeof fs.lstat>) => changeDevice(await fs.lstat(...args)),
+    stat: async (...args: Parameters<typeof fs.stat>) => changeDevice(await fs.stat(...args)),
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const handle = await fs.open(...args)
+      const nativeStat = handle.stat.bind(handle)
+      handle.stat = (async (...args: Parameters<typeof handle.stat>) =>
+        changeDevice(await nativeStat(...args))) as typeof handle.stat
+      return handle
+    }
+  }
+})
+
 const tempDirectories: string[] = []
 
 async function tempDirectory(prefix: string): Promise<string> {
@@ -29,6 +52,7 @@ async function tempDirectory(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  synthetic.device = undefined
   await Promise.all(
     tempDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true })
@@ -180,6 +204,43 @@ describe("stable file handle", () => {
       })
     } finally {
       await opened.handle.close()
+    }
+  })
+
+  it("reads consistently negative device identities and rejects a signed identity mismatch", async () => {
+    const root = await realpath(await tempDirectory("signed-device-"))
+    const file = path.join(root, "notes.md")
+    await writeFile(file, "signed identity")
+    synthetic.device = -923n
+    const entry = await stat(root, { bigint: true })
+    const opened = await openStableFileHandle(root, file, {
+      pinnedDirectory: { path: root, device: entry.dev, inode: entry.ino }
+    })
+    try {
+      expect(opened.rootIdentity.device).toBe(-923n)
+      expect(opened.identity.device).toBe(-923n)
+      await expect(readStableFileHandleBounded(opened, 1024)).resolves.toEqual(Buffer.from("signed identity"))
+
+      const auth = await import("./renderer-file-read-auth")
+      const prepared = await auth.preparePickedFileGrant(file)
+      const { EventEmitter } = await import("node:events")
+      const sender = Object.assign(new EventEmitter(), { id: 319 })
+      auth.commitRendererPickerGrant(sender as unknown as Parameters<typeof auth.commitRendererPickerGrant>[0], prepared)
+      try {
+        await expect(auth.readAuthorizedRendererFile({
+          senderId: sender.id, filePath: file, maxBytes: 1024, authorizedRoots: []
+        })).resolves.toMatchObject({ buffer: Buffer.from("signed identity") })
+
+        synthetic.device = 923n
+        await expect(readStableFileHandleBounded(opened, 1024)).rejects.toMatchObject({ failure: "changed" })
+        await expect(auth.readAuthorizedRendererFile({
+          senderId: sender.id, filePath: file, maxBytes: 1024, authorizedRoots: []
+        })).rejects.toMatchObject({ reason: "access-denied" })
+      } finally {
+        auth.revokeRendererPickerGrants(sender.id)
+      }
+    } finally {
+      await opened.close()
     }
   })
 

@@ -197,10 +197,10 @@ function testThreadRow(): ThreadRow {
   }
 }
 
-function capabilityGuard(context: Context): ImRemoteCapabilityGuard {
+function capabilityGuard(context: Context, getThread = testThreadRow): ImRemoteCapabilityGuard {
   return new ImRemoteCapabilityGuard({
     conversationState: context.conversations,
-    getThread: () => testThreadRow(),
+    getThread,
     getGoal: () => null,
     coordinator: {
       hasRunningWorkersForThread: () => false,
@@ -297,6 +297,39 @@ async function testSuccessfulRunAndDurableOutbox(): Promise<void> {
     assert.equal(gateway.replies[0].message.content, "【默认聊天】\n\n完成回复")
     assert.equal(gateway.acknowledgements.at(-1)?.type, "completed")
     assert.equal(getLocalThreadRunLease(target.threadId), undefined)
+  } finally {
+    context.database.close()
+  }
+}
+
+async function testFailedRunReturnsSafeDetailWithoutEventCode(): Promise<void> {
+  const context = await createContext()
+  const gateway = new TestGateway()
+  const runner = new ImRemoteRunner({
+    gateway,
+    eventStore: context.events,
+    capabilityGuard: capabilityGuard(context),
+    replyClient: new ImReplyClient(gateway, context.events, () => context.clock.now),
+    setThreadLifecycle: async () => undefined,
+    createRunId: () => "run-1",
+    executeTurn: async () => {
+      throw Object.assign(new Error("模型返回 504"), {
+        status: 504,
+        error: { message: '服务响应超时。 {"request":"test-only-payload"}' }
+      })
+    }
+  })
+  try {
+    const queued = await queueEvent(context, 1)
+    assert.equal(await runner.invoke(queued, new AbortController().signal), "failed")
+    const reply = gateway.replies[0]
+    assert.equal(gateway.replies.length, 1)
+    assert.equal(reply.conversationKey, queued.conversationKey)
+    assert.match(reply.message.content, /本轮处理失败（504 访问超时）/u)
+    assert.match(reply.message.content, /错误原因：服务响应超时。/u)
+    assert.match(reply.message.content, /可稍后重新发送消息。$/u)
+    assert.doesNotMatch(reply.message.content, /事件短码|[A-F0-9]{8}|test-only-payload/u)
+    assert.equal(context.events.getEvent(queued.eventId)?.retryable, true)
   } finally {
     context.database.close()
   }
@@ -606,6 +639,134 @@ function testEnteringAWaitArmsNoTimer(): void {
   )
 }
 
+async function testWaitStartsDuringPreviousRenewal(): Promise<void> {
+  for (const revoked of [false, true]) {
+    const context = await createContext()
+    const gateway = new TestGateway()
+    const port: ImGatewayClientPort = gateway
+    const renew = gateway.renewExecutionPermit.bind(gateway)
+    let release!: () => void
+    const pending = new Promise<void>(resolve => { release = resolve })
+    let started = false, recovered = 0
+    port.renewExecutionPermit = async (event, wait) => {
+      if (wait) {
+        recovered++
+        return renew(event)
+      }
+      started = true
+      await pending
+      return { status: "denied", reasonCode: revoked ? "LEASE_REVOKED" : "DESKTOP_OFFLINE" }
+    }
+    const runner = new ImRemoteRunner({
+      gateway, eventStore: context.events, conversationState: context.conversations,
+      capabilityGuard: capabilityGuard(context), permitRenewIntervalMs: 10,
+      replyClient: new ImReplyClient(gateway, context.events, () => context.clock.now),
+      setThreadLifecycle: async () => undefined,
+      executeTurn: async ({ interactionWaitHooks: hooks }) => {
+        assert(hooks)
+        await waitFor(() => started, "initial renewal")
+        const question = { id: "q", kind: "user_input" as const, threadId: target.threadId }
+        hooks.onBotWaitBatch?.(true)
+        await hooks.onWaitStart(question)
+        release()
+        await hooks.onWaitEnd(question)
+        return "已确认"
+      }
+    })
+    try {
+      const queued = await queueEvent(context, 1)
+      assert.equal(await runner.invoke(queued, new AbortController().signal), revoked ? "outcome_unknown" : "completed")
+      assert.equal(recovered, revoked ? 0 : 1)
+    } finally {
+      release()
+      context.database.close()
+    }
+  }
+}
+
+async function testRecoverableWaitSharesRenewalWithAnswer(): Promise<void> {
+  for (const mode of ["thread", "feature", "inbox"] as const) {
+    for (const kind of ["approval", "user_input"] as const) {
+      const context = await createContext()
+      const gateway = new TestGateway()
+      const event = eventFixture(1)
+      let guard = capabilityGuard(context)
+      const queued = await (async () => {
+        if (mode === "feature") {
+          guard = featureCapabilityGuard(context)
+          return queueFeatureEvent(context, 1)
+        }
+        if (mode === "inbox") return queueEvent(context, 1)
+        const route = { principalId: event.principalId, conversationKey: event.conversationKey }
+        const { grantId, grantVersion } = await context.grants.enableThreadGrant({
+          route, threadId: "ordinary", title: "普通会话"
+        })
+        const snapshot = {
+          threadId: "ordinary", kind: "thread" as const, workspacePath: process.cwd(),
+          grantId, grantVersion, title: "普通会话", targetId: "ordinary"
+        }
+        guard = capabilityGuard(context, () => ({
+          ...testThreadRow(), thread_id: snapshot.threadId, metadata: JSON.stringify({ workspacePath: snapshot.workspacePath, agentMode: "normal" })
+        }))
+        await context.conversations.registerTarget(route.conversationKey, snapshot, { activate: true })
+        await context.events.receiveEvent(event, snapshot)
+        return context.events.queueEvent(event.eventId)
+      })()
+      let key: string | undefined
+      let renewals = 0, resumes = 0
+      let restored!: () => void
+      const offline = new Promise<void>(resolve => { restored = resolve })
+      const acquire = gateway.acquireExecutionPermit.bind(gateway)
+      const renew = gateway.renewExecutionPermit.bind(gateway)
+      const port: ImGatewayClientPort = gateway
+      port.acquireExecutionPermit = async (event, proof) => {
+        key = proof
+        return acquire(event)
+      }
+      port.renewExecutionPermit = async (event, wait) => {
+        assert(wait && key && wait.key === key && !wait.signal.aborted)
+        assert.equal(event.state, "waiting_desktop")
+        renewals++
+        await offline
+        return renew(event)
+      }
+      const runner = new ImRemoteRunner({
+        gateway: port, eventStore: context.events, conversationState: context.conversations,
+        capabilityGuard: guard, permitRenewIntervalMs: 10, getThread: testThreadRow,
+        replyClient: new ImReplyClient(gateway, context.events, () => context.clock.now),
+        setThreadLifecycle: async () => undefined,
+        executeTurn: async ({ interactionWaitHooks: hooks, signal }) => {
+          assert(hooks)
+          const interaction = { id: "question-1", kind, threadId: queued.targetSnapshot!.threadId }
+          hooks.onBotWaitBatch?.(true)
+          await hooks.onWaitStart(interaction)
+          await waitFor(() => renewals === 1, "waiting renewal never started")
+          const answer = hooks.onWaitEnd(interaction)
+          await new Promise(resolve => setTimeout(resolve, 30))
+          assert.equal(context.events.getEvent(event.eventId)?.state, "waiting_desktop")
+          assert.equal(renewals, 1)
+          assert(!signal.aborted)
+          restored()
+          await answer
+          assert.equal(context.events.getEvent(event.eventId)?.state, "executing")
+          resumes++
+          return "继续完成"
+        }
+      })
+      try {
+        assert.equal(await runner.invoke(queued, new AbortController().signal), "completed", mode + " " + kind)
+        assert.equal(resumes, 1)
+        assert.equal(gateway.permitAcquisitions, 1)
+        assert.equal(renewals, 1)
+        assert.equal(gateway.acknowledgements.at(-1)?.type, "completed")
+      } finally {
+        restored()
+        context.database.close()
+      }
+    }
+  }
+}
+
 async function testNoDesktopWaitIsCancelledByAClock(): Promise<void> {
   // Neither kind of wait has a deadline, and both are checked here because the
   // two used to differ and the reason they must not is the same.
@@ -727,6 +888,10 @@ function testInboxSchedulerDeliveryContextIsExplicitAndStrict(): void {
 
 const tests: Array<[string, () => void | Promise<void>]> = [
   ["testSuccessfulRunAndDurableOutbox", testSuccessfulRunAndDurableOutbox],
+  [
+    "testFailedRunReturnsSafeDetailWithoutEventCode",
+    testFailedRunReturnsSafeDetailWithoutEventCode
+  ],
   ["testForeignOwnerDefersWithoutRuntime", testForeignOwnerDefersWithoutRuntime],
   [
     "testDesktopAndSchedulerReleaseWakeDeferredEvents",
@@ -743,6 +908,8 @@ const tests: Array<[string, () => void | Promise<void>]> = [
     testTheLastReplyOfADetachedTurnShowsTheWayBack
   ],
   ["testEnteringAWaitArmsNoTimer", testEnteringAWaitArmsNoTimer],
+  ["testWaitStartsDuringPreviousRenewal", testWaitStartsDuringPreviousRenewal],
+  ["testRecoverableWaitSharesRenewalWithAnswer", testRecoverableWaitSharesRenewalWithAnswer],
   ["testNoDesktopWaitIsCancelledByAClock", testNoDesktopWaitIsCancelledByAClock],
   [
     "testInboxPolicyKeepsSchedulerButCutsRemoteRisks",
@@ -754,7 +921,33 @@ const tests: Array<[string, () => void | Promise<void>]> = [
   ]
 ]
 
+async function testDesignTargetUsesItsOwnLane(): Promise<void> {
+  const context = await createContext()
+  try {
+    const workspaceRevision = 2
+    const design = { kind: "thread", subjectKind: "design", threadId: target.threadId,
+      targetId: "design-target", title: "Design", workspaceRevision,
+      grantId: "design-grant", grantVersion: 1, workspacePath: target.workspacePath } as const
+    await context.conversations.registerTarget("conversation-1", design, { activate: true })
+    const incoming = eventFixture(1)
+    await context.events.receiveEvent(incoming, design)
+    const event = await context.events.queueEvent(incoming.eventId)
+    const gateway = new TestGateway()
+    const runner = new ImRemoteRunner({
+      gateway, eventStore: context.events, conversationState: context.conversations,
+      readDesignSession: () => ({ busy: true, workspaceRevision, workspacePath: design.workspacePath,
+        title: design.title, artifactRevision: 0, hasPendingApproval: false })
+    })
+    assert.equal(await runner.invoke(event, new AbortController().signal), "deferred_thread_busy")
+    assert.equal(context.events.getEvent(event.eventId)?.targetSnapshot?.targetId, design.targetId)
+  } finally {
+    context.database.close()
+  }
+}
+
 async function main(): Promise<void> {
+  await testDesignTargetUsesItsOwnLane()
+  console.log("PASS testDesignTargetUsesItsOwnLane")
   for (const [name, test] of tests) {
     await test()
     console.log(`PASS ${name}`)

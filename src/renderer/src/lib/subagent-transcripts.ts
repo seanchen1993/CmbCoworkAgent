@@ -499,6 +499,8 @@ export function reconcileTranscriptToolCallsWithResults(messages: Message[]): Me
 }
 
 export function mergeTranscriptMessage(existing: Message, incoming: Message): Message {
+  if (incoming.repetition_interrupted) return incoming
+  if (existing.repetition_interrupted) return existing
   const existingContentLength = messageContentLength(existing.content)
   const incomingContentLength = messageContentLength(incoming.content)
   const existingContentPriority = existing.content_priority ?? 0
@@ -883,7 +885,7 @@ function stripTranscriptReplacementInstruction(message: Message): Message {
 }
 
 function canReplaceTranscriptAssistant(message: Message): boolean {
-  return message.role === "assistant" && !message.tool_calls?.length
+  return message.role === "assistant" && !message.repetition_interrupted && !message.tool_calls?.length
 }
 
 function replacementContentsAreCompatible(candidate: Message, finalMessage: Message): boolean {
@@ -1690,6 +1692,7 @@ function revivePersistedSubagentMessage(value: unknown): Message | null {
     id,
     role: role as Message["role"],
     content,
+    ...(value.repetition_interrupted === true && { repetition_interrupted: true }),
     ...(providerSourceId && { provider_source_id: providerSourceId }),
     ...(providerOccurrence !== undefined && { provider_occurrence: providerOccurrence }),
     ...(contentPriority !== undefined && { content_priority: contentPriority }),

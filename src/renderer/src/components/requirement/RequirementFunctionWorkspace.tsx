@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import type { RequirementRecord } from "./requirement-data"
+import { isCanvasPrototypeFile } from "./requirement-data"
 import { REQUIREMENT_ACTION_HINTS, RequirementActionButton } from "./RequirementActionButton"
 import { RequirementMarkdownEditorAndPreview } from "./RequirementMarkdownEditorAndPreview"
 
@@ -33,6 +34,11 @@ export function RequirementFunctionWorkspace({
   prototypeSkipped,
   prototypePreview,
   prototypeHtmlFile,
+  prototypeDesignPageKey,
+  prototypeKind,
+  manifestHash,
+  prototypeBinding,
+  onStaleManifest,
   workspacePath,
   reloadToken,
   onBack,
@@ -52,6 +58,11 @@ export function RequirementFunctionWorkspace({
   prototypeSkipped: boolean
   prototypePreview?: ReactNode
   prototypeHtmlFile?: string
+  prototypeDesignPageKey?: string
+  prototypeKind?: "html" | "canvas"
+  manifestHash?: string
+  prototypeBinding?: ReactNode
+  onStaleManifest?: () => void | Promise<unknown>
   workspacePath: string
   reloadToken: number
   onBack: () => void
@@ -66,27 +77,34 @@ export function RequirementFunctionWorkspace({
   const [markdownEditing, setMarkdownEditing] = useState(false)
   const syncInFlightRef = useRef(false)
   const syncScopeRef = useRef("")
-  const syncScope = `${requirement.id}\u0000${filePath}\u0000${prototypeHtmlFile ?? ""}`
+  const isCanvas = prototypeKind === "canvas" || isCanvasPrototypeFile(prototypeHtmlFile)
+  const canSync = !isCanvas && (prototypeDesignPageKey ? Boolean(manifestHash) : Boolean(prototypeHtmlFile))
+  const syncScope = `${requirement.id}\u0000${filePath}\u0000${prototypeHtmlFile ?? ""}\u0000${prototypeDesignPageKey ?? ""}\u0000${manifestHash ?? ""}`
   syncScopeRef.current = syncScope
 
   const syncPrototypeToMarkdown = async (): Promise<void> => {
-    if (!prototypeHtmlFile || markdownEditing || syncInFlightRef.current) return
+    if (!canSync || markdownEditing || syncInFlightRef.current) return
     const requestScope = syncScope
     syncInFlightRef.current = true
     setSyncing(true)
     try {
-      const result = await window.api.requirements.syncPrototypeToPrd({
-        reqId: requirement.id,
-        prdFilePath: filePath,
-        prototypeFilePath: prototypeHtmlFile,
-        workspacePath
-      })
-      if (!result.success) throw new Error(result.error || "同步失败")
+      const target = { reqId: requirement.id, prdFilePath: filePath }
+      const result = await window.api.requirements.syncPrototypeToPrd(prototypeDesignPageKey
+        ? { ...target, designPageKey: prototypeDesignPageKey, expectedManifestHash: manifestHash! }
+        : { ...target, prototypeFilePath: prototypeHtmlFile!, workspacePath })
       if (syncScopeRef.current !== requestScope) return
+      if (result.code === "STALE_MANIFEST") {
+        await onStaleManifest?.()
+        toast.error("需求文档已更新，请确认后重新同步")
+        return
+      }
+      if (!result.success) throw new Error(result.error || "同步失败")
       setSyncRevision((revision) => revision + 1)
-      toast.success("原型 HTML 已同步到 MD 文档")
+      toast.success(result.sourceRevision === "snapshot" ? "原型 HTML 已同步到 MD 文档 · 本次使用已同步快照" : "原型 HTML 已同步到 MD 文档")
     } catch (syncError) {
-      toast.error(syncError instanceof Error ? syncError.message : "同步原型到 MD 失败")
+      if (syncScopeRef.current === requestScope) {
+        toast.error(syncError instanceof Error ? syncError.message : "同步原型到 MD 失败")
+      }
     } finally {
       syncInFlightRef.current = false
       setSyncing(false)
@@ -160,11 +178,11 @@ export function RequirementFunctionWorkspace({
         />
 
         <section className="flex min-h-0 flex-col overflow-hidden rounded-xl border border-border/80 bg-background-elevated transition-colors duration-200 hover:border-primary/70">
-          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-background-interactive px-3.5">
+          <header className="flex h-10 shrink-0 items-center justify-between border-b border-border/80 bg-slate-100/80 px-3.5 dark:bg-background-interactive">
             <span className="text-xs font-semibold text-foreground/75">原型预览</span>
             {prototypeGenerated ? (
               <div className="flex items-center gap-1">
-                {prototypeHtmlFile ? (
+                {canSync ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -181,7 +199,7 @@ export function RequirementFunctionWorkspace({
                     同步到MD文档里
                   </Button>
                 ) : null}
-                <TooltipProvider delayDuration={200}>
+                {onRequestPrototypeDesign && <TooltipProvider delayDuration={200}>
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Button
@@ -199,12 +217,18 @@ export function RequirementFunctionWorkspace({
                       已关联设计会话，点击可跳转并继续完善原型
                     </TooltipContent>
                   </Tooltip>
-                </TooltipProvider>
+                </TooltipProvider>}
               </div>
             ) : null}
           </header>
-          <div className="relative min-h-0 flex-1 bg-background-secondary">
-            {prototypeGenerated && prototypePreview ? (
+          {prototypeBinding}
+          <div className="relative min-h-0 flex-1 bg-slate-50 dark:bg-background-secondary">
+            {prototypeGenerated && isCanvas && !prototypePreview ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+                <p>画布原型请前往设计模式预览</p>
+                {onRequestPrototypeDesign && <Button size="sm" onClick={onRequestPrototypeDesign}>前往设计模式</Button>}
+              </div>
+            ) : prototypeGenerated && prototypePreview ? (
               prototypePreview
             ) : (
               <div className="flex h-full flex-col items-center justify-center px-6 text-center">

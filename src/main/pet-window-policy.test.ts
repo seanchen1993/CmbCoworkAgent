@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import {
   getPetWindowPlatformPolicy,
   getPetWindowRefreshAction,
-  hidePetWindowForSession,
+  destroyPetWindowForSession,
   shouldIgnorePetWindowMouseEvents
 } from "./pet-window-policy"
 
@@ -71,27 +71,27 @@ describe("pet window settings refresh", () => {
 })
 
 describe("pet window dismissal", () => {
-  it("hides a live pet window without invoking its close lifecycle", () => {
-    let hidden = false
-    hidePetWindowForSession({
+  it("destroys a live pet window", () => {
+    let destroyed = false
+    destroyPetWindowForSession({
       isDestroyed: () => false,
-      hide: () => {
-        hidden = true
+      destroy: () => {
+        destroyed = true
       }
     })
-    expect(hidden).toBe(true)
+    expect(destroyed).toBe(true)
   })
 
   it("does nothing when the pet window is absent or already destroyed", () => {
-    let hidden = false
-    hidePetWindowForSession(null)
-    hidePetWindowForSession({
+    let destroyed = false
+    destroyPetWindowForSession(null)
+    destroyPetWindowForSession({
       isDestroyed: () => true,
-      hide: () => {
-        hidden = true
+      destroy: () => {
+        destroyed = true
       }
     })
-    expect(hidden).toBe(false)
+    expect(destroyed).toBe(false)
   })
 })
 

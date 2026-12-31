@@ -1,4 +1,7 @@
 export const THREAD_LIST_PRIORITY_KEYS = [
+  "cmb_thread_incarnation",
+  "productDraftInit",
+  "requirementId",
   // Remote IM session identity: the sidebar and chat banner classify threads by
   // these, so they must lead the priority queue — priority keys consume the
   // per-row char budget in array order, and a large known key later would
@@ -12,6 +15,7 @@ export const THREAD_LIST_PRIORITY_KEYS = [
   "botId",
   "botHostId",
   "botWorkId",
+  "botSpaceId",
   "botAudienceKey",
   "botLocalConversation",
   "botWorkOrigin",

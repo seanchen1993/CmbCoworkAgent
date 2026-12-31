@@ -5,8 +5,10 @@ import { defineConfig } from "electron-vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
+import { generatePlaywrightMcpCatalog } from "./src/main/build/playwright-mcp-catalog"
 import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
+import { createDesignVectorPreviewVitePlugin } from "./scripts/design-vector-preview-runtime-plugin"
 // import {app} from "electron"
 
 const pkg = JSON.parse(readFileSync("./package.json", "utf-8"))
@@ -97,10 +99,16 @@ function optionalMmjModule() {
   }
 }
 
-export default defineConfig({
+// Some page scripts and workers run serialized functions in a second JavaScript realm.
+// Preserve their identifiers and expressions when reducing production bundle size.
+const compactOutput = { minifyWhitespace: true, minifyIdentifiers: false, minifySyntax: false }
+
+export default defineConfig(({ command }) => ({
   main: {
+    esbuild: command === "build" ? compactOutput : undefined,
     // Bundle all dependencies into the main process
     build: {
+      minify: command === "build" ? "esbuild" : false,
       externalizeDeps: {
         exclude: [
           "decode-named-character-reference", "micromark-util-decode-numeric-character-reference",
@@ -110,15 +118,15 @@ export default defineConfig({
       },
       lib: {
         entry: {
-          index: "src/main/bootstrap.ts",
-          application: "src/main/index.ts",
-          "bot-browser-host": "src/main/bots/browser-host-entry.ts",
+          index: "src/main/index.ts",
           "bot-browser-toolbar-preload": "src/main/bots/browser-toolbar-preload.ts",
           "git-push-terminal-preload": "src/main/services/git-push-terminal-preload.ts",
           "git-push-terminal-host": "src/main/services/git-push-terminal-host.ts",
           "browser-native-host": "src/main/browser/chrome/browser-native-host-entry.ts",
           "pty-host": "src/main/pty-host.ts",
           "code-exec-helper": "src/main/code-exec/helper-entry.ts",
+          "design-canvas-plugin-worker": "src/main/services/design/canvas/plugin-worker-entry.ts",
+          "requirement-design-worker": "src/main/services/design/requirement-worker.ts",
           ...(process.env.CMB_BOTS_E2E === "1" ? { "bots-browser-e2e": "tests/support/bots-browser-e2e-entry.ts" } : {}),
           ...(process.env.CMB_BOT_APP_E2E === "1" ? { "bots-app-e2e": "tests/support/bots-app-e2e-entry.ts" } : {})
         },
@@ -126,12 +134,33 @@ export default defineConfig({
       },
       rollupOptions: {
         external: ["electron", "node-pty"],
-        plugins: [copyResources()]
+        plugins: [
+          { name: "bundled-playwright-mcp-catalog", buildStart: generatePlaywrightMcpCatalog },
+          copyResources()
+        ]
       }
     }
   },
-  preload: {},
+  preload: {
+    esbuild: command === "build" ? compactOutput : undefined,
+    build: {
+      minify: command === "build" ? "esbuild" : false,
+      lib: {
+        entry: {
+          index: "src/preload/index.ts",
+          "design-canvas": "src/preload/design-canvas.ts",
+          "design-canvas-import": "src/preload/design-canvas-import.ts",
+          "design-canvas-codegen": "src/preload/design-canvas-codegen.ts",
+          "design-canvas-preview": "src/preload/design-canvas-preview.ts",
+          "design-canvas-plugin-ui": "src/preload/design-canvas-plugin-ui.ts"
+        },
+        formats: ["cjs"]
+      }
+    }
+  },
   renderer: {
+    esbuild: command === "build" ? compactOutput : undefined,
+    build: { minify: command === "build" ? "esbuild" : false },
     cacheDir: resolve("node_modules/.vite/renderer"),
     // Run the same Virtuoso transform in dev instead of pre-bundling past it.
     optimizeDeps: { exclude: ["react-virtuoso"] },
@@ -148,7 +177,13 @@ export default defineConfig({
         "@renderer": resolve("src/renderer/src")
       }
     },
-    plugins: [optionalMmjModule(), virtuosoResizeAnchor(), react(), tailwindcss()],
+    plugins: [
+      { name: "dev-zhaohu", apply: "serve", async configureServer(server) {
+        if (process.env.NODE_ENV_ELECTRON_VITE === "development" && process.env.npm_lifecycle_event !== "dev:real-im" && process.env.CMB_DEV_ZHAOHU !== "real")
+          await (await import("./scripts/dev-zhaohu")).configureDevZhaohu(server)
+      } },
+      optionalMmjModule(), createDesignVectorPreviewVitePlugin(), virtuosoResizeAnchor(), react(), tailwindcss()
+    ],
     server: {
       host: "127.0.0.1",
       fs: {
@@ -170,4 +205,4 @@ export default defineConfig({
       }
     }
   }
-})
+}))

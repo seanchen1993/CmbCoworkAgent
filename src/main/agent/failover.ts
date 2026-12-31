@@ -1,5 +1,7 @@
-import { getModelFetchError } from "../models/model-fetch-error"
+import { getModelFetchError, MODEL_STREAM_IDLE_TIMEOUT } from "../models/model-fetch-error"
+import { readLailasFailure } from "../models/lailas-error"
 import { isModelAvailable } from "../../shared/model-catalog"
+import { MODEL_STREAM_IDLE_TIMEOUT_MS } from "../../shared/model-retry-settings"
 import { getModelConfigByRef, getModelConfigs, toModelRef } from "../models/registry"
 
 // ─── PR-12 / PR-17 — minimal API error classifier ─────────────────────────────
@@ -89,6 +91,7 @@ const NETWORK_CODES = new Set([
 const NETWORK_MESSAGE_TOKENS = ["fetch failed", "socket hang up", "network error", "timeout", "request timed out"]
 
 const STREAM_DISCONNECT_CODES = new Set([
+  MODEL_STREAM_IDLE_TIMEOUT,
   "ECONNRESET",
   "EPIPE",
   "ETIMEDOUT",
@@ -214,6 +217,10 @@ export function isEmptyModelResponseError(error: unknown): boolean {
 }
 
 export const MODEL_FETCH_RETRIES_EXHAUSTED = "MODEL_FETCH_RETRIES_EXHAUSTED"
+
+export function isModelStreamIdleTimeout(error: unknown): boolean {
+  return findErrorWithCode(error, MODEL_STREAM_IDLE_TIMEOUT) !== null
+}
 
 /**
  * Stream failures that can be recovered by re-running the current model from
@@ -429,6 +436,8 @@ export interface ApiErrorDetail {
   rawBody?: string
 }
 
+export type ApiErrorSummary = Pick<ApiErrorDetail, "status" | "statusLabel" | "reason">
+
 const ERROR_DETAIL_MAX_BODY = 800
 /** Body keys commonly used by gateways/relays to carry the human reason. */
 const BODY_REASON_KEYS = [
@@ -605,6 +614,15 @@ export function extractErrorDetail(
       providerMessage: localStorageMessage
     }
   }
+  if (!fetchDetail?.status && isModelStreamIdleTimeout(error) && isResumableStreamFailure(error)) {
+    return {
+      code: "network_error",
+      statusLabel: "模型响应超时",
+      hint: "请稍后重试或更换模型。",
+      reason: `模型连接已建立，但连续 ${MODEL_STREAM_IDLE_TIMEOUT_MS / 1000} 秒没有新输出。`,
+      providerMessage: cleanProviderMessage(error)
+    }
+  }
   if (!fetchDetail?.status && isEmptyModelResponseError(error)) {
     return {
       code: "empty_response",
@@ -624,16 +642,24 @@ export function extractErrorDetail(
   // Prefer the fetch-layer raw body (schema-independent), then the SDK's parsed
   // body, then the provider message, then the dictionary label.
   const bodyReason = extractBodyReason(fetchDetail?.rawBody) ?? reasonFromErrorObject(error)
+  // Unwrap errorMsg before IM removes embedded JSON. Preserve the original HTTP
+  // status and hook classification, and use the rate-limit label only for this gateway code.
+  const gateway = status === 485
+    ? readLailasFailure(fetchDetail?.rawBody ?? bodyReason ?? providerMessage)
+    : undefined
+  const displayInfo = gateway?.rateLimited ? getStatusInfo(429) : info
   const reason =
+    gateway?.errorMsg ||
+    (gateway?.rateLimited && displayInfo?.label) ||
     bodyReason ||
     providerMessage ||
-    info?.label ||
+    displayInfo?.label ||
     (typeof status === "number" ? `状态码 ${status}` : "未知错误")
   return {
     code,
     status: typeof status === "number" ? status : undefined,
-    statusLabel: info?.label,
-    hint: info?.hint,
+    statusLabel: displayInfo?.label,
+    hint: displayInfo?.hint,
     requestId,
     reason,
     providerMessage,

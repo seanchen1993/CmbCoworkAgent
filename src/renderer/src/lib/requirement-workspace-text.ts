@@ -11,7 +11,7 @@ export async function readRequirementWorkspaceTextFile(
     lanePrefix: string
     workspacePathKind?: "absolute" | "relative" | "auto"
   }
-): Promise<{ success: boolean; content?: string; notFound?: boolean; error?: string }> {
+): Promise<{ success: boolean; content?: string; size?: number; truncated?: boolean; notFound?: boolean; error?: string }> {
   const requestToken = globalThis.crypto.randomUUID()
   const lane = `${options.lanePrefix}:${threadId}:${requestToken}`
   const workspacePathKind =
@@ -43,5 +43,5 @@ export async function readRequirementWorkspaceTextFile(
       maxPages: REQUIREMENT_WORKSPACE_PREVIEW_MAX_PAGES
     }
   )
-  return { success: true, content: assembled.content }
+  return { success: true, content: assembled.content, size: assembled.size, truncated: assembled.hasMore }
 }

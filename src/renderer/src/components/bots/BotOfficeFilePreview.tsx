@@ -4,6 +4,9 @@ import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import {
   OFFICE_PREVIEW_MAX_COLUMNS,
+  OFFICE_PREVIEW_MAX_IMAGES,
+  OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES,
+  isOfficePreviewImage,
   OFFICE_PREVIEW_MAX_NODES,
   OFFICE_PREVIEW_MAX_ROWS,
   OFFICE_PREVIEW_MAX_SHEETS,
@@ -34,7 +37,9 @@ const tagClasses: Record<string, string> = {
 }
 
 /** Project inert nodes into React; no source attributes or resource elements are copied. */
-function projectOfficeNodes(nodes: ArrayLike<ChildNode>) {
+function projectOfficeNodes(nodes: ArrayLike<ChildNode>, images: ArrayBuffer[] = []) {
+  const used = new Set<number>()
+  let imageBytes = 0
   let remaining = OFFICE_PREVIEW_MAX_NODES
   let truncated = false
   const visit = (
@@ -58,6 +63,36 @@ function projectOfficeNodes(nodes: ArrayLike<ChildNode>) {
       const tag = element.tagName.toLowerCase()
       if (!documentTags.has(tag) && !transparentTags.has(tag)) continue
       const key = `${path}-${index}`
+      const slot = tag === "span" ? element.getAttribute("data-office-image") : null
+      if (slot !== null && !element.childNodes.length) {
+        const index = /^(?:0|[1-9]\d?)$/.test(slot) ? Number(slot) : -1
+        const image = index >= 0 && index < OFFICE_PREVIEW_MAX_IMAGES ? images[index] : undefined
+        if (
+          !isOfficePreviewImage(image) ||
+          used.has(index) ||
+          imageBytes + image.byteLength > OFFICE_PREVIEW_MAX_TOTAL_IMAGE_BYTES
+        ) {
+          result.push("（图片不可用，请保存原文件查看）")
+          continue
+        }
+        used.add(index)
+        imageBytes += image.byteLength
+        result.push(
+          <img
+            key={key}
+            alt={`图 ${index + 1}`}
+            className="my-3 block h-auto max-w-full rounded-md"
+            loading="lazy"
+            ref={(node) => {
+              if (!node) return
+              const url = URL.createObjectURL(new Blob([image], { type: "image/webp" }))
+              node.src = url
+              return () => URL.revokeObjectURL(url)
+            }}
+          />
+        )
+        continue
+      }
       const content = visit(element.childNodes, depth + 1, key)
       if (transparentTags.has(tag)) {
         result.push(...content)
@@ -81,13 +116,13 @@ function projectOfficeNodes(nodes: ArrayLike<ChildNode>) {
   return { nodes: projected, truncated }
 }
 
-function projectOfficeHtml(html: string) {
+function projectOfficeHtml(html: string, images?: ArrayBuffer[]) {
   // Template descendants stay inert, including images. Prevent input closing our wrapper.
   const document = new DOMParser().parseFromString(
     `<template>${html.replace(/<\/template/gi, "&lt;/template")}</template>`,
     "text/html"
   )
-  return projectOfficeNodes(document.querySelector("template")?.content.childNodes ?? [])
+  return projectOfficeNodes(document.querySelector("template")?.content.childNodes ?? [], images)
 }
 
 type Cell = { row: number; column: number }
@@ -382,7 +417,7 @@ export function BotOfficeFilePreview({
   const selectedSheet = selection.preview === preview ? selection.index : 0
   if (selection.preview !== preview) setSelection({ preview, index: 0 })
   const document = React.useMemo(
-    () => (preview.kind === "docx" ? projectOfficeHtml(preview.html) : null),
+    () => (preview.kind === "docx" ? projectOfficeHtml(preview.html, preview.images) : null),
     [preview]
   )
   const fileName = filePath.split(/[\\/]/).pop() ?? filePath
@@ -390,9 +425,7 @@ export function BotOfficeFilePreview({
     return (
       <div className="min-h-0 flex-1 overflow-auto p-6" role="document" aria-label={fileName}>
         <div className="space-y-4 break-words">{document.nodes}</div>
-        {!document.nodes.length && (
-          <p className="text-muted-foreground">文档没有可预览的文字或表格。</p>
-        )}
+        {!document.nodes.length && <p className="text-muted-foreground">文档没有可预览的内容。</p>}
         {document.truncated && (
           <p role="status" className="mt-4 text-sm text-muted-foreground">
             内容较多，仅展示部分内容。请下载查看完整文档。

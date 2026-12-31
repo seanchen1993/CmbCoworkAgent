@@ -5,7 +5,9 @@
  * `handleCustomEvent` in the renderer already understands, eliminating
  * the need for a second parsing layer on the client.
  */
+import { checkpointDisplayContent } from "../../shared/user-attachment-display"
 import type { Subagent } from "../types"
+import { sameToolBatch, type ToolInvocation } from "../../shared/tool-phase"
 import { extractVisibleReasoning, mergeStreamingReasoning } from "../../shared/model-reasoning"
 import { buildSubagentTaskInvocationIdentity } from "../../shared/subagent-invocation-identity"
 import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
@@ -28,6 +30,17 @@ import { isInternalNotificationMessage } from "../../shared/checkpoint-transcrip
 // ---------------------------------------------------------------------------
 // Standardised event types broadcast from scheduler → renderer
 // ---------------------------------------------------------------------------
+type SnapshotMessage = {
+  id: string
+  reasoning?: string
+  tool_calls?: unknown[]
+  tool_call_id?: string
+  name?: string
+} & (
+  | { role: "user"; content: ReturnType<typeof checkpointDisplayContent> }
+  | { role: "assistant" | "tool" | "system"; content: string }
+)
+
 export type SchedulerEvent =
   | { type: "custom"; data: Record<string, unknown> }
   | {
@@ -60,29 +73,15 @@ export type SchedulerEvent =
     }
   | {
       type: "full-messages"
-      messages: Array<{
-        id: string
-        role: "user" | "assistant" | "tool" | "system"
-        content: string
-        reasoning?: string
-        tool_calls?: unknown[]
-        tool_call_id?: string
-        name?: string
-      }>
+      messages: SnapshotMessage[]
     }
   | {
       type: "turn-messages"
+      /** A local echo may precede a run that never starts. */
+      userPreview?: true
       /** Host result arriving while a different model turn is streaming. */
       independentBotPublication?: true
-      messages: Array<{
-        id: string
-        role: "user" | "assistant" | "tool" | "system"
-        content: string
-        reasoning?: string
-        tool_calls?: unknown[]
-        tool_call_id?: string
-        name?: string
-      }>
+      messages: SnapshotMessage[]
     }
   | { type: "todos"; todos: Array<{ id?: string; content?: string; status?: string }> }
 
@@ -96,7 +95,7 @@ export interface StreamConverterChunkOptions {
 }
 
 export type SchedulerLifecycleEvent =
-  | { type: "started" }
+  | { type: "started"; internalNotificationTurn?: boolean }
   | { type: "done" }
   | { type: "error"; error: string; coordinatorNotificationRunId?: string; errorDetail?: Record<string, unknown> }
 
@@ -267,16 +266,25 @@ function convertValuesMessages(
       else if (className.includes("System")) role = "system"
 
       const reasoning = role === "assistant" ? extractVisibleReasoning(kwargs) : ""
+      const meta = kwargs.additional_kwargs as Record<string, unknown> | undefined
+      // A V2 HumanMessage carries provider input in content, including document
+      // bodies and image slots. Mirror the same projection as durable history.
+      const projected = role === "user" && meta?.cmb_attachment_layout_version === 2
+        ? {
+            role,
+            content: checkpointDisplayContent(
+              typeof meta.cmb_visible_user_message === "string" ? meta.cmb_visible_user_message : "",
+              2, meta.cmb_attachment_label_ranges, meta.cmb_attachment_controls
+            )
+          } as const
+        : { role, content: extractContent(kwargs.content ?? message.content) } as const
       return {
         id:
           typeof kwargs.id === "string" && kwargs.id.trim()
             ? kwargs.id
             : `msg-${messageIndexOffset + index}`,
-        role,
-        ...getMessageProviderTupleFromMetadata(
-          kwargs.additional_kwargs as Record<string, unknown> | undefined
-        ),
-        content: extractContent(kwargs.content ?? message.content),
+        ...projected,
+        ...getMessageProviderTupleFromMetadata(meta),
         ...(reasoning ? { reasoning } : {}),
         tool_calls: kwargs.tool_calls as unknown[] | undefined,
         ...(role === "tool" && kwargs.tool_call_id
@@ -361,6 +369,9 @@ export class StreamConverter {
   private valuesIdlessParentOccurrence = 0
   private subagentSpawnCounter = 0
   private taskUuidToSubagentId = new Map<string, string>()
+  // Only the current main graph batch. A tools: namespace alone cannot
+  // distinguish its live results from an executing child graph.
+  private mainTools?: { batch: ToolInvocation; calls: Map<string, ToolInvocation> }
   // Owning subagent id for the chunk currently being processed (backend-stamped).
   private currentSubagentOwnerHint?: string
   private accumulatedToolCalls = new Map<string, AccumulatedToolCall>()
@@ -376,8 +387,18 @@ export class StreamConverter {
     private readonly valuesTurnUserMessageId?: string
   ) {}
 
+  observeMainTool(call: ToolInvocation): void {
+    if (!sameToolBatch(this.mainTools?.batch, call)) {
+      this.mainTools = { batch: call, calls: new Map() }
+    }
+    if (call.callId && call.checkpointNs && /^tools:[^|:]+$/.test(call.checkpointNs)) {
+      this.mainTools?.calls.set(call.checkpointNs, call)
+    }
+  }
+
   /** Share the values conversion contract without replaying completed tool/subagent effects. */
   resetStreamAttempt(data: Record<string, unknown>): Record<string, unknown> {
+    this.mainTools = undefined
     const discarded = new Set(
       Array.isArray(data.discardedMessageIds)
         ? data.discardedMessageIds.filter((id): id is string => typeof id === "string")
@@ -465,6 +486,18 @@ export class StreamConverter {
       className.includes("Tool") && typeof kwargs.tool_call_id === "string"
         ? kwargs.tool_call_id
         : undefined
+    // An early main-graph result may arrive while a sibling still runs.
+    // Publish only a display hint. The values snapshot owns the actual
+    // response, including Bot product cards and delivery side effects.
+    const invocation = ns && !ownerHint && className === "ToolMessage"
+      ? this.mainTools?.calls.get(ns) : undefined
+    if (ns && invocation && invocation.callId === messageToolCallId &&
+        !this.taskUuidToSubagentId.has(ns.slice("tools:".length))) {
+      this.mainTools?.calls.delete(ns)
+      return [{ type: "custom", data: {
+        type: "tool_phase", invocation, toolPhase: isToolMessageError(kwargs) ? "failed" : "returned"
+      } }]
+    }
     const isKnownParentTaskResult =
       !!messageToolCallId &&
       !ownerHint &&

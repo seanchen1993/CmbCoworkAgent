@@ -8,7 +8,7 @@ import { copyDirRecursive } from "./utils/fs"
 import {
   getPetWindowPlatformPolicy,
   getPetWindowRefreshAction,
-  hidePetWindowForSession,
+  destroyPetWindowForSession,
   shouldIgnorePetWindowMouseEvents
 } from "./pet-window-policy"
 
@@ -95,6 +95,7 @@ const DEFAULT_PET_STATES: Record<PetState, { y: number; frames: number; fps: num
 let petWindow: BrowserWindow | null = null
 let petStartupReady = false
 let petDismissedForSession = false
+let keepAppAliveAfterPetDismissal = false
 let currentPetState: PetState = "idle"
 let petMoveLastX: number | null = null
 let petDragOffset: { x: number; y: number } | null = null
@@ -201,6 +202,7 @@ const DEFAULT_PET_SETTINGS: PetSettings = {
   enabled: false,
   selectedPetKey: null
 }
+const PET_SETTINGS_VERSION = 2
 
 export function configurePetWindow(options: PetWindowOptions): void {
   petWindowOptions = options
@@ -248,13 +250,16 @@ function toggleMainWindowFromPet(): BrowserWindow | null {
 
 function dismissPetForSession(): void {
   petDismissedForSession = true
-  stopPetHoverPolling()
-  hidePetBubble("pet-window-dismiss")
-  // The pet close button means "hide for this session", not "destroy a native window".
-  // On Windows the pet can be the last BrowserWindow; closing it would emit
-  // window-all-closed and make the main process quit.
-  hidePetWindowForSession(petWindow)
-  petWindowOptions?.applyMacDockIcon()
+  // The pet may be the last window on Windows/Linux. Consume the resulting
+  // window-all-closed event without treating a pet dismissal as an app quit.
+  keepAppAliveAfterPetDismissal = BrowserWindow.getAllWindows().length === 1
+  closePetWindow(true)
+}
+
+export function consumePetDismissalWindowAllClosed(): boolean {
+  const keepAlive = keepAppAliveAfterPetDismissal
+  keepAppAliveAfterPetDismissal = false
+  return keepAlive
 }
 
 export function registerPetHandlers(ipcMain: IpcMain): void {
@@ -435,13 +440,28 @@ function readPetSettings(): PetSettings {
       cachedPetSettings = { ...DEFAULT_PET_SETTINGS }
       return { ...cachedPetSettings }
     }
-    const parsed = JSON.parse(readFileSync(PET_SETTINGS_FILE, "utf8")) as Partial<PetSettings>
+    const parsed = JSON.parse(readFileSync(PET_SETTINGS_FILE, "utf8")) as Partial<PetSettings> & {
+      version?: number
+    }
     cachedPetSettings = {
-      enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : DEFAULT_PET_SETTINGS.enabled,
+      // Older installs could keep the transparent window enabled indefinitely.
+      // Require an explicit opt-in after this migration, then remember that choice.
+      enabled: parsed.version === PET_SETTINGS_VERSION && parsed.enabled === true,
       selectedPetKey:
         typeof parsed.selectedPetKey === "string" && parsed.selectedPetKey
           ? parsed.selectedPetKey
           : null
+    }
+    if (parsed.version !== PET_SETTINGS_VERSION) {
+      try {
+        writeFileSync(
+          PET_SETTINGS_FILE,
+          JSON.stringify({ ...cachedPetSettings, version: PET_SETTINGS_VERSION }, null, 2),
+          "utf8"
+        )
+      } catch (error) {
+        console.warn("[Pets] Failed to migrate pet settings:", error)
+      }
     }
     return { ...cachedPetSettings }
   } catch (error) {
@@ -461,7 +481,11 @@ function writePetSettings(settings: Partial<PetSettings>): PetSettings {
         : current.selectedPetKey
   }
   if (arePetSettingsEqual(current, next)) return current
-  writeFileSync(PET_SETTINGS_FILE, JSON.stringify(next, null, 2), "utf8")
+  writeFileSync(
+    PET_SETTINGS_FILE,
+    JSON.stringify({ ...next, version: PET_SETTINGS_VERSION }, null, 2),
+    "utf8"
+  )
   cachedPetSettings = next
   return { ...next }
 }
@@ -566,11 +590,12 @@ function getSelectedPet(): PetListItem | null {
   return selectedPet ?? pets[0] ?? null
 }
 
-function closePetWindow(): void {
+function closePetWindow(destroy = false): void {
   stopPetHoverPolling()
   hidePetBubble("pet-window-close")
   if (petWindow && !petWindow.isDestroyed()) {
-    petWindow.close()
+    if (destroy) destroyPetWindowForSession(petWindow)
+    else petWindow.close()
   }
   petWindowOptions?.applyMacDockIcon()
   petWindow = null
@@ -1526,6 +1551,7 @@ export function createPetWindow(): void {
   })
   startPetHoverPolling()
   currentWindow.on("closed", () => {
+    void rm(htmlPath, { force: true }).catch(() => undefined)
     if (petWindow !== currentWindow) return
     stopPetHoverPolling()
     hidePetBubble("pet-window-closed")
@@ -1538,7 +1564,6 @@ export function createPetWindow(): void {
     petWindowIgnoringMouseEvents = false
     petMouseInputPinnedUntil = 0
     lastPetMoveStateAt = 0
-    void rm(htmlPath, { force: true }).catch(() => undefined)
     petWindowOptions?.applyMacDockIcon()
   })
 }

@@ -3402,7 +3402,15 @@ export async function buildHarnessFeatureDialogTips(
   return result.tips
 }
 
-export async function listHarnessProjects(): Promise<HarnessProjectListItem[]> {
+export async function listHarnessProjects(projectIds?: string[]): Promise<HarnessProjectListItem[]> {
+  if (projectIds?.length === 0) return []
+  if (projectIds && projectIds.length > 64) {
+    const projects: HarnessProjectListItem[] = []
+    const unique = [...new Set(projectIds)]
+    for (let i = 0; i < unique.length; i += 64)
+      projects.push(...await listHarnessProjects(unique.slice(i, i + 64)))
+    return projects
+  }
   const scope = makeHarnessDetailScope("harness-project-list")
   const projects: HarnessProjectListItem[] = []
   let cursor: number | undefined
@@ -3411,6 +3419,7 @@ export async function listHarnessProjects(): Promise<HarnessProjectListItem[]> {
       {
         includeRegistry: false,
         projectLimit: 64,
+        projectIds,
         ...(cursor === undefined ? {} : { projectCursor: cursor })
       },
       scope
@@ -3878,8 +3887,10 @@ export async function deleteHarnessProject(projectId: string): Promise<HarnessPr
 
 /** Recover links left by older versions or offline plugin changes. Only an intact local registry
  * can confirm a missing project; normal UI catalog searches can be filtered or unavailable. */
-export async function refreshFollowedHarnessProjects(projectIds: readonly string[]): Promise<void> {
-  if (!projectIds.length) return
+export async function refreshFollowedHarnessProjects(
+  projectIds: readonly string[], bindingIds: readonly string[] = []
+): Promise<void> {
+  if (!projectIds.length && !bindingIds.length) return
   assertHarnessConfigAvailable()
   const raw = await readHarnessJsonFileBounded(
     HARNESS_BOARD_FILE,
@@ -3897,11 +3908,11 @@ export async function refreshFollowedHarnessProjects(projectIds: readonly string
     if (!isObject(row) || typeof row.projectId !== "string" || !row.projectId.trim()) return
     registered.add(row.projectId)
   }
-  const existing: string[] = []
-  for (const id of projectIds) {
-    if (registered.has(id)) existing.push(id)
-    else harnessProjectDeleted(id)
+  // A Bot binding needs only registry membership. Inspect Features only for followed projects.
+  for (const id of new Set([...projectIds, ...bindingIds])) {
+    if (!registered.has(id)) harnessProjectDeleted(id)
   }
+  const existing = projectIds.filter(id => registered.has(id))
   for (let i = 0; i < existing.length; i += HARNESS_ADAPTER_DETAIL_MAX_PROJECTS_PER_BATCH) {
     try {
       await getHarnessProjectDetails(

@@ -1,6 +1,7 @@
 import {
   decodeMarketContent,
   findProtectedMarketRoot,
+  findProtectedMarketRootAsync,
   prepareMarketCommand,
   resolveMarketRuntimePath,
   MARKET_CONTENT_DENIED
@@ -21,8 +22,10 @@ import { foregroundCommandCall, observedProcessExits } from "./foreground-comman
  */
 
 import { AsyncLocalStorage } from "node:async_hooks"
+import { waitForAbort } from "../utils/wait-for-abort"
+import { runDetachedToolWork } from "./tool-admission"
 import { spawn, execFile, type ChildProcess } from "node:child_process"
-import type { Duplex } from "node:stream"
+import type { Duplex, Readable } from "node:stream"
 import { createHash, randomUUID } from "node:crypto"
 import {
   constants as fsConstants,
@@ -33,6 +36,7 @@ import {
   type ReadStream
 } from "node:fs"
 import fs from "node:fs/promises"
+import { workspaceFile } from "../hooks/changed-files"
 import path from "node:path"
 import { promisify } from "node:util"
 import {
@@ -57,7 +61,13 @@ import {
 } from "./markdown-placeholders"
 import { findBashNullRedirect, mayRedirectToNul, resolveMsysBash } from "./windows-shell-null-redirect"
 import { replace } from "./replace"
-import { withFileOperation, withWorkspaceExecution } from "./file-operation-lock"
+import {
+  getWorkspaceExecutionKey,
+  withFileOperation,
+  withWorkspaceExecution,
+  WorkspaceAdmission,
+  WorkspaceExecutionLockUnavailableError
+} from "./file-operation-lock"
 import { AUTO_COMMIT_FEATURE_ENABLED, registerWorkspaceShell } from "./shell-auto-commit-lock"
 import type { OrchestratedExecuteOptions, ToolOrchestrator } from "./tool-orchestrator"
 import {
@@ -134,8 +144,8 @@ import {
   type TurnFileObserver,
   type TurnFileWrite
 } from "../services/turn-file-schema"
-import { TurnFileVerificationTimeoutError, verifyTurnFileCapture } from "../services/turn-file-store"
-import { isMemoryStoragePath } from "../memory/paths"
+import { TurnFileVerificationTimeoutError, verifyTurnFileCapture, withHistoryDeadline } from "../services/turn-file-store"
+import { includesMemoryStoragePath, isMemoryStoragePath } from "../memory/paths"
 import {
   isCodeFile,
   recordGen as recordAdoptionGen,
@@ -150,7 +160,9 @@ import {
 import { prepareLiteralTaskShellWrite } from "./task-commit-shell-write"
 import { extractShellCommandReadPaths, profileShellCommand } from "./shell-command-profile"
 import {
+  openStableFileHandle,
   openStableWritableFileHandle,
+  readStableFileHandleBounded,
   type StableWritableFileHandle
 } from "../services/stable-file-handle"
 import {
@@ -470,10 +482,12 @@ export interface LocalSandboxOptions {
   internalArtifactRoots?: string[]
   /** Records successful agent-owned file mutations for post-run automation. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  turnChangedFiles?: Set<string>
   turnFileObserver?: TurnFileObserver
   onTaskCommitEdit?: (file: string, before: Buffer | string | null, after: Buffer | string | null) => void
   taskCommitRepositoryPaths?: () => readonly string[] | undefined
   /** Optional domain check on effective file-tool content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Bash First file telemetry only; never changes execution permissions. */
   shellFileTelemetry?: boolean
@@ -524,9 +538,10 @@ interface ExecuteRawOptions {
   cwd?: string
   /** A command started with foreground semantics that may be handed off to its task. */
   handoff?: {
+    /** Fired only after the existing process has a confirmed background owner. */
+    promoted: AbortSignal
     onSpawn: (requestPromotion?: () => void) => (() => void) | undefined
     onPromote: () => void
-    isPromoted: () => boolean
   }
   /** Background teardown waits for residual descendants before releasing ownership. */
   waitForProcessTree?: boolean
@@ -718,11 +733,54 @@ interface WindowsSandboxExecutionPlan {
 
 type ExecutionConcurrencyMode = "shared" | "exclusive"
 
+type EditVersion = StableWritableFileHandle["identity"]
+
+function assertEditVersion(version: EditVersion | undefined, current: BigIntStats): void {
+  if (
+    !version ||
+    !current.isFile() ||
+    current.dev !== version.device ||
+    current.ino !== version.inode ||
+    current.size !== version.size ||
+    current.mtimeNs !== version.modifiedNs ||
+    current.ctimeNs !== version.changedNs
+  ) {
+    throw new Error(
+      "File has been modified externally since last read. Please read the file again before editing."
+    )
+  }
+}
+
+// Only use for pure inspection. Late results cannot publish a write, receipt or read timestamp.
+async function boundedInspection<T>(
+  owner: AbortSignal | undefined,
+  inspect: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  owner?.throwIfAborted()
+  const controller = new AbortController()
+  const signal = owner ? AbortSignal.any([owner, controller.signal]) : controller.signal
+  const timer = setTimeout(() => {
+    controller.abort(new Error("File inspection exceeded two minutes. Narrow the path or range."))
+  }, 120_000)
+  try {
+    return await waitForAbort(inspect(signal), signal)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// DeepAgents falls back to the original tool receipt when eviction returns an error.
+function artifactLockFailure(error: unknown): WriteResult {
+  if (error instanceof WorkspaceExecutionLockUnavailableError) return { error: error.message }
+  throw error
+}
+
 interface ExecutionGate {
   activeShared: number
   exclusiveHeld: boolean
-  sharedQueue: Array<() => void>
-  exclusiveQueue: Array<() => void>
+  promoted: number
+  sharedQueue: Array<(busy?: boolean) => void>
+  exclusiveQueue: Array<(busy?: boolean) => void>
 }
 
 interface WorkspaceSwitchPreparationResult {
@@ -779,15 +837,14 @@ const shellFileCaptureContext = new AsyncLocalStorage<boolean>()
 const foregroundCommandContext = new AsyncLocalStorage<{
   sandbox: LocalSandbox
   signal: AbortSignal
+  promoted: AbortSignal
   onData(text: string): void
   onTermination(termination: Promise<void>): void
-  detached(): boolean
   enter(command: string, cwd: string): () => void
 }>()
 export const executeTraceContext = new AsyncLocalStorage<TraceContext>()
 
-type DeferredWriteEvidence = { digest: string; identity?: [device: string, inode: string] }
-type FileWriteEvidence = { evidence?: Promise<void>; deferredWrite?: DeferredWriteEvidence }
+type FileWriteEvidence = { evidence?: Promise<void> }
 
 export class LocalSandbox
   extends FilesystemBackend
@@ -878,7 +935,9 @@ export class LocalSandbox
   private readonly _cwd: string
   private readonly _maxFileSizeBytes: number
   /** mtime recorded after each successful read/write, for external-modification detection */
-  private readonly _fileReadTimes = new Map<string, { mtimeMs: number; deferredWrite?: DeferredWriteEvidence }>()
+  private readonly _fileReadTimes = new Map<string, { mtimeMs: number }>()
+  private readonly turnChangedFiles?: Set<string>
+  private captureHookFiles = false
   private readonly _onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
   private readonly turnFileObserver?: TurnFileObserver
   private readonly onTaskCommitEdit?: LocalSandboxOptions["onTaskCommitEdit"]
@@ -889,6 +948,7 @@ export class LocalSandbox
   private isTaskCommitPath(file: string): boolean {
     return this.taskCommitRepositoryPaths.some(root => LocalSandbox.isPathInsideDir(file, root))
   }
+  private readonly _validateFileRead?: LocalSandboxOptions["validateFileRead"]
   private readonly _validateFileWrite?: (filePath: string, content: string) => string | undefined
   private readonly _shellFileTelemetry: boolean
   private _skillLifecycleRegistry?: SkillLifecycleRegistry
@@ -1363,6 +1423,7 @@ export class LocalSandbox
       gate = {
         activeShared: 0,
         exclusiveHeld: false,
+        promoted: 0,
         sharedQueue: [],
         exclusiveQueue: []
       }
@@ -1372,6 +1433,14 @@ export class LocalSandbox
   }
 
   private static drainExecutionGate(gate: ExecutionGate, sharedLimit: number): void {
+    // A handed-off process still owns its Windows slot. Reject only requests
+    // that would need it to exit; keep any spare parallel-safe capacity usable.
+    if (gate.promoted > 0) {
+      for (const wait of gate.exclusiveQueue.splice(0)) wait(true)
+      if (gate.exclusiveHeld || gate.promoted >= sharedLimit) {
+        for (const wait of gate.sharedQueue.splice(0)) wait(true)
+      }
+    }
     if (gate.exclusiveHeld) return
 
     if (gate.activeShared === 0 && gate.exclusiveQueue.length > 0) {
@@ -1419,18 +1488,31 @@ export class LocalSandbox
   private static async acquireExecutionGate(
     key: string,
     mode: ExecutionConcurrencyMode,
-    sharedLimit: number
+    sharedLimit: number,
+    signal: AbortSignal
   ): Promise<() => void> {
+    signal.throwIfAborted()
     const gate = LocalSandbox.getExecutionGate(key)
-    return new Promise<() => void>((resolve) => {
-      const grant = () => {
+    const queue = mode === "exclusive" ? gate.exclusiveQueue : gate.sharedQueue
+    return new Promise<() => void>((resolve, reject) => {
+      const cancel = () => {
+        const index = queue.indexOf(grant)
+        if (index < 0) return
+        queue.splice(index, 1)
+        reject(signal.reason)
+        // A cancelled writer may have been the only barrier to parallel reads.
+        LocalSandbox.drainExecutionGate(gate, sharedLimit)
+      }
+      const grant = (busy = false) => {
+        signal.removeEventListener("abort", cancel)
+        if (busy) {
+          reject(new WorkspaceExecutionLockUnavailableError("background"))
+          return
+        }
         resolve(() => LocalSandbox.releaseExecutionGate(key, gate, mode, sharedLimit))
       }
-      if (mode === "exclusive") {
-        gate.exclusiveQueue.push(grant)
-      } else {
-        gate.sharedQueue.push(grant)
-      }
+      queue.push(grant)
+      signal.addEventListener("abort", cancel, { once: true })
       LocalSandbox.drainExecutionGate(gate, sharedLimit)
     })
   }
@@ -1438,34 +1520,54 @@ export class LocalSandbox
   private static async runExecutionWithConcurrency<T>(
     key: string,
     mode: ExecutionConcurrencyMode,
-    task: () => Promise<T>
+    task: (admission: WorkspaceAdmission) => Promise<T>,
+    signal?: AbortSignal,
+    handoff?: AbortSignal
   ): Promise<T> {
-    const waitStart = Date.now()
-    const release = await LocalSandbox.acquireExecutionGate(
-      key,
-      mode,
-      LocalSandbox.PARALLEL_SAFE_EXECUTION_LIMIT
-    )
-    const waited = Date.now() - waitStart
-    if (waited > 50) {
-      console.log(`[LocalSandbox] ${mode} command gate acquired ${key} after ${waited}ms`)
+    const admission = new WorkspaceAdmission(signal)
+    admission.stage = "command"
+    let release: (() => void) | undefined
+    let promotedGate: ExecutionGate | undefined
+    const promote = () => {
+      promotedGate = LocalSandbox.getExecutionGate(key)
+      promotedGate.promoted++
+      LocalSandbox.drainExecutionGate(promotedGate, LocalSandbox.PARALLEL_SAFE_EXECUTION_LIMIT)
     }
     try {
-      return await task()
+      release = await LocalSandbox.acquireExecutionGate(
+        key,
+        mode,
+        LocalSandbox.PARALLEL_SAFE_EXECUTION_LIMIT,
+        admission.signal
+      )
+      admission.check()
+      if (handoff?.aborted) promote()
+      else handoff?.addEventListener("abort", promote, { once: true })
+      return await task(admission)
     } finally {
-      release()
+      handoff?.removeEventListener("abort", promote)
+      if (promotedGate) promotedGate.promoted--
+      admission.dispose()
+      release?.()
     }
   }
 
-  private static async runSerializedExecution<T>(key: string, task: () => Promise<T>): Promise<T> {
-    return LocalSandbox.runExecutionWithConcurrency(key, "exclusive", task)
+  private static async runSerializedExecution<T>(
+    key: string,
+    task: (admission: WorkspaceAdmission) => Promise<T>,
+    signal?: AbortSignal,
+    handoff?: AbortSignal
+  ): Promise<T> {
+    return LocalSandbox.runExecutionWithConcurrency(key, "exclusive", task, signal, handoff)
   }
 
   private static async runParallelSafeExecution<T>(
     key: string,
-    task: () => Promise<T>
+    task: (admission: WorkspaceAdmission) => Promise<T>,
+    signal?: AbortSignal,
+    handoff?: AbortSignal
   ): Promise<T> {
-    return LocalSandbox.runExecutionWithConcurrency(key, "shared", task)
+    return LocalSandbox.runExecutionWithConcurrency(key, "shared", task, signal, handoff)
   }
 
   static prewarmForWorkspace(
@@ -2227,9 +2329,11 @@ export class LocalSandbox
     this._humanGateThreadId = options.humanGateThreadId?.trim() || this.runId
     this._hookTurnId = options.hookTurnId
     this._onFileMutation = options.onFileMutation
+    this.turnChangedFiles = options.turnChangedFiles
     this.turnFileObserver = options.turnFileObserver
     this.onTaskCommitEdit = options.onTaskCommitEdit
     this.readTaskCommitRepositories = options.taskCommitRepositoryPaths
+    this._validateFileRead = options.validateFileRead
     this._validateFileWrite = options.validateFileWrite
     this._shellFileTelemetry = options.shellFileTelemetry === true
     this._skillLifecycleRegistry = options.skillLifecycleRegistry
@@ -2943,6 +3047,10 @@ export class LocalSandbox
     filePath: string,
     realpathCache: Map<string, string | null> = new Map()
   ): boolean {
+    return Array.from(this.memoryWriteCandidates(filePath, realpathCache)).some(isMemoryStoragePath)
+  }
+
+  private memoryWriteCandidates(filePath: string, realpathCache: Map<string, string | null>) {
     const candidates = new Set<string>([filePath])
     try {
       const resolved = this._resolvePath(filePath)
@@ -2955,7 +3063,7 @@ export class LocalSandbox
       const realFallback = this.realpathDeepestExistingCached(fallback, realpathCache)
       if (realFallback) candidates.add(realFallback)
     }
-    return Array.from(candidates).some((candidate) => isMemoryStoragePath(candidate))
+    return candidates
   }
 
   private memoryStorageWriteError(filePath: string, action: string): string {
@@ -3057,6 +3165,7 @@ export class LocalSandbox
     const callerSignal = context.abortSignal
     return {
       ...context,
+      changedFiles: this.turnChangedFiles && [...this.turnChangedFiles],
       abortSignal:
         ownerSignal && callerSignal && ownerSignal !== callerSignal
           ? AbortSignal.any([ownerSignal, callerSignal])
@@ -3128,6 +3237,13 @@ export class LocalSandbox
     const abortSignal = hookContext.stopPendingHooksOnAbort ? hookContext.abortSignal : undefined
     abortSignal?.throwIfAborted()
     const hooks = executePostPolicy?.scopedHooks ?? this.resolveHooks(event, hookContext)
+    // The run-scoped resolver returns all active hooks, including later Stop checks.
+    if (this.turnChangedFiles && event === "PreToolUse" && context.toolName === "execute") {
+      this.captureHookFiles = hooks.some(
+        (hook) =>
+          hook.enabled && ["Stop", "PreToolUse", "PostToolUse", "PostSkillUse"].includes(hook.event)
+      )
+    }
     let result = await runHooksEnriched(
       executePostPolicy?.matchedHooks ?? hooks,
       event,
@@ -3446,8 +3562,8 @@ export class LocalSandbox
 
     const capped = await withWorkspaceExecution<GrepMatch[]>(
       this.workingDir,
-      "read",
-      async () => {
+      "search",
+      () => boundedInspection(this.abortSignal, async (scanSignal) => {
         // Resolve the base path once for reuse
         let baseFull: string
         try {
@@ -3462,6 +3578,7 @@ export class LocalSandbox
         } catch {
           return []
         }
+        scanSignal.throwIfAborted()
         if (baseStat.isSymbolicLink()) return []
         if (this.isHiddenSkillPath(baseFull, realpathCache)) {
           return []
@@ -3488,6 +3605,7 @@ export class LocalSandbox
           }
         }
         const rgMs = Date.now() - t0
+        scanSignal.throwIfAborted()
         // undefined = method missing (upstream API changed), treat same as unavailable
         const rgAvailable = rgResult !== null && rgResult !== undefined
 
@@ -3529,7 +3647,8 @@ export class LocalSandbox
             effectivePattern,
             baseFull,
             effectiveGlob ?? null,
-            realpathCache
+            realpathCache,
+            scanSignal
           )
           fallbackStoppedEarly = fallbackResult.stoppedEarly
           const fallbackMs = Date.now() - t1
@@ -3593,7 +3712,7 @@ export class LocalSandbox
           })
         }
         return capped
-      },
+      }),
       this.abortSignal
     )
 
@@ -3649,7 +3768,7 @@ export class LocalSandbox
     if (this.isBlockedBySandbox(effectivePath, realpathCache)) {
       return []
     }
-    let infos = await super.globInfo(effectivePattern, effectivePath)
+    let infos = await boundedInspection(this.abortSignal, () => super.globInfo(effectivePattern, effectivePath))
     // Hide files that fall inside any disabled skill so the agent cannot list them.
     if (this._hiddenSkillDirKeys.size > 0 || this._allowedSkillNames !== undefined) {
       infos = infos.filter((f) => !this.isHiddenSkillPath(f.path, realpathCache))
@@ -3741,7 +3860,7 @@ export class LocalSandbox
         } as FileInfo
       ]
     }
-    let infos = await super.lsInfo(effectivePath)
+    let infos = await boundedInspection(this.abortSignal, () => super.lsInfo(effectivePath))
     infos = infos.filter((f) => !this.isHiddenSkillPath(f.path, realpathCache))
     // Filter out any results that fall within sensitive directories
     if (this.windowsSandbox === "elevated") {
@@ -3893,7 +4012,11 @@ export class LocalSandbox
     return normalized.startsWith("utf16") || normalized.startsWith("utf32")
   }
 
-  private async readEncodingSample(resolvedPath: string, fileSize: number): Promise<Buffer> {
+  private async readEncodingSample(
+    resolvedPath: string,
+    fileSize: number,
+    signal: AbortSignal
+  ): Promise<Buffer> {
     const sampleSize = Math.min(LocalSandbox.READ_ENCODING_SAMPLE_BYTES, fileSize)
     if (sampleSize <= 0) return Buffer.alloc(0)
 
@@ -3910,10 +4033,12 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     const samples: Buffer[] = []
     try {
       for (const offset of offsets) {
+        signal.throwIfAborted()
         const sampleBuffer = Buffer.alloc(sampleSize)
         const { bytesRead } = await fd.read(sampleBuffer, 0, sampleSize, offset)
         if (bytesRead > 0) samples.push(sampleBuffer.subarray(0, bytesRead))
@@ -3927,7 +4052,8 @@ export class LocalSandbox
   private async readTargetEncodingSample(
     resolvedPath: string,
     offset: number,
-    limit: number
+    limit: number,
+    signal: AbortSignal
   ): Promise<Buffer> {
     const samples: Buffer[] = []
     const endLine = offset + limit
@@ -3948,9 +4074,11 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     try {
-      stream = fd.createReadStream({ start: 0, autoClose: false })
+      signal.throwIfAborted()
+      stream = fd.createReadStream({ start: 0, autoClose: false, signal })
       for await (const chunk of stream as AsyncIterable<Buffer>) {
         let start = 0
         let newline = chunk.indexOf(0x0a, start)
@@ -4149,7 +4277,8 @@ export class LocalSandbox
     encoding: string,
     offset: number,
     limit: number,
-    options: LocalSandboxReadFileOptions
+    options: LocalSandboxReadFileOptions,
+    signal: AbortSignal
   ): Promise<ReadRangeFormatResult> {
     const formatted = this.createFormattedReadLineState()
     const endLine = offset + limit
@@ -4219,11 +4348,13 @@ export class LocalSandbox
     const openFlags = LocalSandbox.SUPPORTS_NOFOLLOW
       ? fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW
       : fsConstants.O_RDONLY
+    signal.throwIfAborted()
     const fd = await fs.open(resolvedPath, openFlags)
     try {
-      const stream = fd.createReadStream({ start: 0, autoClose: false })
-      const decoded = stream.pipe(iconv.decodeStream(encoding)) as unknown as AsyncIterable<string>
-      for await (const chunk of decoded) {
+      signal.throwIfAborted()
+      // Consume the source itself so disk errors reach this promise (pipe does not forward them).
+      const decoder = iconv.getDecoder(encoding)
+      const consume = (chunk: string) => {
         let start = 0
         let newline = chunk.indexOf("\n", start)
         while (newline !== -1) {
@@ -4236,6 +4367,14 @@ export class LocalSandbox
           endedAfterNewline = false
           appendSegment(chunk.slice(start))
         }
+      }
+      const stream = fd.createReadStream({ start: 0, autoClose: false, signal })
+      try {
+        for await (const chunk of stream) consume(decoder.write(chunk as Buffer))
+        const tail = decoder.end()
+        if (tail) consume(tail)
+      } finally {
+        stream.destroy()
       }
       if (!endedAfterNewline || currentChunk.length > 0 || currentChunkIdx > 0) {
         finishLine()
@@ -4260,10 +4399,12 @@ export class LocalSandbox
     filePath: string,
     offset: number,
     limit: number,
-    options: LocalSandboxReadFileOptions
+    options: LocalSandboxReadFileOptions,
+    signal: AbortSignal
   ): Promise<ReadRangeFormatResult> {
     const resolvedPath = this._resolvePath(filePath)
     const stat = await fs.lstat(resolvedPath)
+    signal.throwIfAborted()
     if (stat.isSymbolicLink()) throw new Error(`Symlinks are not allowed: ${filePath}`)
     if (!stat.isFile()) throw new Error(`File '${filePath}' not found`)
 
@@ -4273,32 +4414,35 @@ export class LocalSandbox
     }
 
     const protectedContent = Boolean(findProtectedMarketRoot(resolvedPath))
-    if (protectedContent || stat.size < LocalSandbox.READ_FAST_PATH_MAX_SIZE) {
+    if (this._validateFileRead || protectedContent || stat.size < LocalSandbox.READ_FAST_PATH_MAX_SIZE) {
       const { buffer, resolvedPath: fastPathResolved } = await this.readFileBuffer(
         filePath,
-        protectedContent
+        this._validateFileRead ? this._maxFileSizeBytes : protectedContent
           ? Math.ceil((this._maxFileSizeBytes * 4) / 3) + 64
-          : LocalSandbox.READ_FAST_PATH_MAX_SIZE
+          : LocalSandbox.READ_FAST_PATH_MAX_SIZE,
+        signal
       )
       const encoding = this.detectEncoding(buffer, path.extname(fastPathResolved).toLowerCase())
       const content = iconv.decode(buffer, encoding)
       return this.formatReadRangeFromContent(content, offset, limit, fastPathResolved, options)
     }
 
-    const sample = await this.readEncodingSample(resolvedPath, stat.size)
+    const sample = await this.readEncodingSample(resolvedPath, stat.size, signal)
+    signal.throwIfAborted()
     const encoding = this.detectEncoding(sample, ext)
     const result = await this.formatReadRangeFromStream(
       resolvedPath,
       encoding,
       offset,
       limit,
-      options
+      options,
+      signal
     )
     if (!LocalSandbox.containsReplacementCharacter(result.formattedLines)) {
       return result
     }
 
-    const targetSample = await this.readTargetEncodingSample(resolvedPath, offset, limit)
+    const targetSample = await this.readTargetEncodingSample(resolvedPath, offset, limit, signal)
     if (targetSample.length === 0) return result
 
     const targetEncoding = this.detectEncoding(targetSample, ext)
@@ -4314,7 +4458,8 @@ export class LocalSandbox
       targetEncoding,
       offset,
       limit,
-      options
+      options,
+      signal
     )
   }
 
@@ -4380,6 +4525,16 @@ export class LocalSandbox
     }
     if (this.isBlockedBySandbox(effectiveFilePath)) {
       return `Error: Access denied — '${effectiveFilePath}' is restricted by sandbox policy.`
+    }
+    if (this._validateFileRead) {
+      try {
+        const denial = await boundedInspection(this.abortSignal, () =>
+          this.validateCanonicalFileRead(this._resolvePath(effectiveFilePath))
+        )
+        if (denial) return `Error: Access denied — ${denial}`
+      } catch (error) {
+        return `Error reading file '${effectiveFilePath}': ${error instanceof Error ? error.message : String(error)}`
+      }
     }
     const rangeError = LocalSandbox.validateReadRange(effectiveOffset, effectiveLimit)
     if (rangeError) {
@@ -4461,14 +4616,14 @@ export class LocalSandbox
         this._resolvePath(effectiveFilePath),
         "read",
         async () => {
-          const result = await this.formatReadRange(
-            effectiveFilePath,
-            effectiveOffset,
-            effectiveLimit,
-            options
-          )
-          await this.recordReadTime(result.resolvedPath)
-          return result
+          return boundedInspection(this.abortSignal, async (signal) => {
+            const result = await this.formatReadRange(
+              effectiveFilePath, effectiveOffset, effectiveLimit, options, signal
+            )
+            signal.throwIfAborted()
+            await this.recordReadTime(result.resolvedPath, signal)
+            return result
+          })
         },
         this.abortSignal
       )
@@ -4566,6 +4721,8 @@ export class LocalSandbox
       return finalResult
     } catch (e: unknown) {
       abortSignal?.throwIfAborted()
+      // Do not queue another command hook when file admission itself failed.
+      if (e instanceof WorkspaceExecutionLockUnavailableError) throw e
       if (isHookHaltError(e) || isFailureFuseHaltError(e)) throw e
       const msg = e instanceof Error ? e.message : String(e)
       return await this.applyPostToolUseHookToText(
@@ -4576,24 +4733,47 @@ export class LocalSandbox
     }
   }
 
-  /**
-   * Read a file as a raw Buffer with symlink protection.
-   * Shared helper for read(), edit(), and other encoding-aware operations.
-   */
   private async readFileBuffer(
     filePath: string,
-    maxBytes?: number
+    maxBytes?: number,
+    signal?: AbortSignal
   ): Promise<{ buffer: Buffer; resolvedPath: string }> {
-    const resolvedPath: string = this._resolvePath(filePath)
-    return await this.readResolvedFileBuffer(resolvedPath, filePath, maxBytes)
+    return this.readResolvedFileBuffer(this._resolvePath(filePath), filePath, maxBytes, undefined, signal)
+  }
+
+  private async validateCanonicalFileRead(resolvedPath: string): Promise<string | undefined> {
+    if (!this._validateFileRead) return undefined
+    return this._validateFileRead(await fs.realpath(resolvedPath))
   }
 
   private async readResolvedFileBuffer(
     resolvedPath: string,
     displayPath: string,
     maxBytes?: number,
-    capture = false
-  ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity }> {
+    edit?: { history: boolean },
+    signal?: AbortSignal
+  ): Promise<{ buffer: Buffer; resolvedPath: string; identity?: FileIdentity; version?: EditVersion }> {
+    if (this._validateFileRead) {
+      const canonical = await fs.realpath(resolvedPath)
+      signal?.throwIfAborted()
+      const denial = this._validateFileRead(canonical)
+      if (denial) throw new Error(`Access denied — ${denial}`)
+      const opened = await openStableFileHandle(path.dirname(canonical), canonical, { rejectLeafSymlink: true })
+      try {
+        signal?.throwIfAborted()
+        const openedDenial = this._validateFileRead(opened.filePath)
+        if (openedDenial) throw new Error(`Access denied — ${openedDenial}`)
+        if ((await opened.handle.stat()).nlink !== 1) throw new Error("Access denied — linked file")
+        const buffer = await readStableFileHandleBounded(
+          opened,
+          maxBytes ?? this._maxFileSizeBytes,
+          signal
+        )
+        return { buffer, resolvedPath: opened.filePath, version: opened.identity }
+      } finally {
+        await opened.close()
+      }
+    }
     const assertReadableRegularFile = (stat: { isFile(): boolean; size: number | bigint }): void => {
       if (!stat.isFile()) {
         throw new Error(`File '${displayPath}' not found`)
@@ -4604,6 +4784,7 @@ export class LocalSandbox
     }
 
     const entry = await fs.lstat(resolvedPath)
+    signal?.throwIfAborted()
     if (!LocalSandbox.SUPPORTS_NOFOLLOW && entry.isSymbolicLink()) {
       throw new Error(`Symlinks are not allowed: ${displayPath}`)
     }
@@ -4614,12 +4795,14 @@ export class LocalSandbox
     )
     let closeAfterEvidence = false
     try {
-      const initial = capture ? await fd.stat({ bigint: true }) : undefined
+      signal?.throwIfAborted()
+      const initial = edit ? await fd.stat({ bigint: true }) : undefined
       assertReadableRegularFile(initial ?? await fd.stat())
-      const raw = await LocalSandbox.readFileHandleBuffer(fd, displayPath, maxBytes)
+      signal?.throwIfAborted()
+      const raw = await LocalSandbox.readFileHandleBuffer(fd, displayPath, maxBytes, signal)
       const buffer = decodeMarketContent(raw)
       let identity: FileIdentity | undefined
-      if (initial && buffer === raw && buffer.length <= MAX_IMAGE_BYTES) {
+      if (edit?.history && initial && buffer === raw && buffer.length <= MAX_IMAGE_BYTES) {
         const final = await this.sampleTurnFileHandle(fd, () => { closeAfterEvidence = true })
         const stamp = evidenceIdentity(initial)
         const observed = final && evidenceIdentity(final)
@@ -4628,7 +4811,14 @@ export class LocalSandbox
           identity = stamp
         }
       }
-      return { buffer, resolvedPath, identity }
+      const version = initial && {
+        device: initial.dev,
+        inode: initial.ino,
+        size: initial.size,
+        modifiedNs: initial.mtimeNs,
+        changedNs: initial.ctimeNs
+      }
+      return { buffer, resolvedPath, identity, version }
     } finally {
       await LocalSandbox.closeEvidenceHandle(fd, closeAfterEvidence)
     }
@@ -4636,7 +4826,7 @@ export class LocalSandbox
 
   private async sampleTurnFileHandle(
     fd: Awaited<ReturnType<typeof fs.open>>,
-    deferClose: (pending: Promise<BigIntStats>) => void
+    deferClose: () => void
   ) {
     let pending: Promise<BigIntStats> | undefined
     try {
@@ -4645,7 +4835,7 @@ export class LocalSandbox
         return pending
       }), this.abortSignal)
     } catch (error) {
-      if (pending && error instanceof TurnFileVerificationTimeoutError) deferClose(pending)
+      if (pending && error instanceof TurnFileVerificationTimeoutError) deferClose()
       return undefined
     }
   }
@@ -4661,26 +4851,11 @@ export class LocalSandbox
     else await closing
   }
 
-  private static async deferredWindowsFileIdentity(
-    fd: Awaited<ReturnType<typeof fs.open>>,
-    pending: Promise<BigIntStats>,
-    size: number
-  ): Promise<FileIdentity | undefined> {
-    try {
-      const [stat] = await Promise.all([pending, fd.close()])
-      if (stat.isFile() && stat.nlink === 1n && stat.ino !== 0n && stat.size === BigInt(size)) {
-        return evidenceIdentity(stat)
-      }
-    } catch {
-      // Optional history evidence can fail after the actual file write succeeds.
-    }
-    return undefined
-  }
-
   private static async readFileHandleBuffer(
     fd: Awaited<ReturnType<typeof fs.open>>,
     filePath: string,
-    maxBytes?: number
+    maxBytes?: number,
+    signal?: AbortSignal
   ): Promise<Buffer> {
     if (maxBytes === undefined) {
       return await fd.readFile()
@@ -4688,7 +4863,7 @@ export class LocalSandbox
 
     const chunks: Buffer[] = []
     let total = 0
-    const stream = fd.createReadStream({ start: 0, end: maxBytes, autoClose: false })
+    const stream = fd.createReadStream({ start: 0, end: maxBytes, autoClose: false, signal })
     try {
       for await (const chunk of stream) {
         const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -4731,143 +4906,84 @@ export class LocalSandbox
   }
 
   /** Record the file's mtime after a successful read or write. */
-  private async recordReadTime(resolvedPath: string, deferredWrite?: DeferredWriteEvidence): Promise<void> {
-    const stat = await fs.stat(resolvedPath)
-    this._fileReadTimes.set(await this.existingFileIdentityKey(resolvedPath), {
-      mtimeMs: stat.mtimeMs,
-      deferredWrite
-    })
+  private async recordReadTime(resolvedPath: string, signal?: AbortSignal): Promise<void> {
+    const { mtimeMs } = await fs.stat(resolvedPath)
+    const key = await this.existingFileIdentityKey(resolvedPath)
+    signal?.throwIfAborted()
+    this._fileReadTimes.set(key, { mtimeMs })
   }
 
-  private static deferredWriteEvidence(
-    bytes: Buffer,
-    pending?: Promise<BigIntStats>
-  ): DeferredWriteEvidence | undefined {
-    if (!pending || process.platform !== "win32") return
-    const evidence: DeferredWriteEvidence = { digest: createHash("sha256").update(bytes).digest("hex") }
-    void pending.then(stat => {
-      if (stat.isFile() && stat.ino !== 0n && stat.nlink === 1n) {
-        evidence.identity = [String(stat.dev), String(stat.ino)]
-      }
-    }).catch(() => undefined)
-    return evidence
-  }
-
-  /**
-   * Assert that a file has not been modified externally since the last read.
-   * Compares file mtime against the recorded mtime — same clock source, no drift.
-   */
-  private async assertNotModifiedSinceRead(
-    resolvedPath: string,
-    snapshot: { buffer: Buffer; identity?: FileIdentity }
-  ): Promise<void> {
+  private async assertNotModifiedSinceRead(resolvedPath: string): Promise<void> {
     const recorded = this._fileReadTimes.get(await this.existingFileIdentityKey(resolvedPath))
-    if (!recorded) return // first edit without a prior read() — allow it
-    const { mtimeMs, deferredWrite } = recorded
-    const { identity } = snapshot
-    // 50ms tolerance for filesystem timestamp granularity (NTFS async flush, HFS+ 1s resolution)
-    if (deferredWrite && identity) {
-      const stat = await fs.stat(resolvedPath, { bigint: true })
-      if (Number(stat.mtimeMs) <= mtimeMs + 50) return
-      const written = deferredWrite.identity
-      // Windows may publish our write's mtime after a delayed handle close.
-      // Accept it only for the same file with the exact bytes this tool wrote.
-      if (
-        written && written[0] === identity[0] && written[1] === identity[1] &&
-        evidenceIdentity(stat).every((value, index) => value === identity[index]) &&
-        createHash("sha256").update(snapshot.buffer).digest("hex") === deferredWrite.digest
-      ) {
-        recorded.mtimeMs = Number(stat.mtimeMs)
-        delete recorded.deferredWrite
-        return
-      }
-    } else if ((await fs.stat(resolvedPath)).mtimeMs <= mtimeMs + 50) {
-      return
+    // Allow filesystem timestamp granularity, as for other file reads.
+    if (recorded && (await fs.stat(resolvedPath)).mtimeMs > recorded.mtimeMs + 50) {
+      throw new Error(
+        "File has been modified externally since last read. Please read the file again before editing."
+      )
     }
-    throw new Error(
-      "File has been modified externally since last read. Please read the file again before editing."
-    )
   }
 
   /** Write the already encoded content, preserving the filesystem tool's path checks. */
   private async writeFileEncoded(
     resolvedPath: string,
     encoded: Buffer,
-    capture?: TurnFileWrite,
-    original?: { buffer: Buffer; identity?: FileIdentity; encoding: string }
+    capture: TurnFileWrite | undefined,
+    original: { buffer: Buffer; identity?: FileIdentity; version?: EditVersion; encoding: string }
   ): Promise<FileWriteEvidence> {
-    if (!capture && !LocalSandbox.SUPPORTS_NOFOLLOW) {
-      await fs.writeFile(resolvedPath, encoded)
-      return {}
-    }
     const noFollow = LocalSandbox.SUPPORTS_NOFOLLOW ? fsConstants.O_NOFOLLOW : 0
     let fd: Awaited<ReturnType<typeof fs.open>>
     try {
-      fd = await fs.open(
-        resolvedPath,
-        fsConstants.O_WRONLY | noFollow | (capture ? 0 : fsConstants.O_TRUNC)
-      )
+      fd = await fs.open(resolvedPath, fsConstants.O_WRONLY | noFollow)
     } catch (error) {
       await capture?.cancel()
       throw error
     }
     let mayHaveWritten = false
-    let deferredStat: Promise<BigIntStats> | undefined
-    const deferClose = (pending: Promise<BigIntStats>) => { deferredStat = pending }
+    let closeAfterEvidence = false
     let closed = false
     try {
-      let before: Buffer | undefined
-      if (capture) {
-        if (capture.canSnapshot !== false && original?.identity) {
-          const current = await this.sampleTurnFileHandle(fd, deferClose)
-          if (current) {
-            if (
-              !current.isFile() || current.nlink !== 1n ||
-              evidenceIdentity(current).some((value, index) => value !== original.identity?.[index])
-            ) {
-              throw new Error(
-                "File has been modified externally since last read. Please read the file again before editing."
-              )
-            }
-            before = original.buffer
-          }
-        }
-        if (this.isAborted) throw new Error("文件编辑已取消。")
-        capture.beforeWrite?.()
-        mayHaveWritten = true
-        try {
-          await fd.truncate(0)
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code
-          // A rejected permission check cannot truncate the file. Other I/O
-          // failures can leave the outcome uncertain.
-          if (code === "EACCES" || code === "EPERM" || code === "EROFS") mayHaveWritten = false
-          throw error
-        }
+      // Optional history can degrade. Every edit must still verify its own read version.
+      const sample = capture && capture.canSnapshot !== false && original.identity
+        ? await this.sampleTurnFileHandle(fd, () => { closeAfterEvidence = true })
+        : undefined
+      if (this.isAborted) throw new Error("文件编辑已取消。")
+      const current = sample ?? await withHistoryDeadline(() => fd.stat({ bigint: true }))
+      assertEditVersion(original.version, current)
+      if (sample && sample.nlink !== 1n) throw new Error("File link count changed since last read.")
+      const before = sample ? original.buffer : undefined
+      if (this.isAborted) throw new Error("文件编辑已取消。")
+      mayHaveWritten = true
+      try {
+        await fd.truncate(0)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        // A rejected permission check cannot truncate the file. Other I/O
+        // failures can leave the outcome uncertain.
+        if (code === "EACCES" || code === "EPERM" || code === "EROFS") mayHaveWritten = false
+        throw error
       }
       await fd.writeFile(encoded)
       if (!capture) return {}
-      const after = before ? await this.sampleTurnFileHandle(fd, deferClose) : undefined
-      const identity = after?.size === BigInt(encoded.length) ? evidenceIdentity(after) : undefined
-      let pendingIdentity: Promise<FileIdentity | undefined> | undefined
-      if (process.platform === "win32" && identity) {
-        // Windows can publish the final write timestamp when the handle closes.
-        closed = true
-        await fd.close()
-      } else if (process.platform === "win32" && before && deferredStat) {
-        closed = true
-        pendingIdentity = LocalSandbox.deferredWindowsFileIdentity(fd, deferredStat, encoded.length)
-      }
-      return {
-        evidence: capture.complete(before, encoded, identity ?? pendingIdentity, original?.identity, original?.encoding),
-        deferredWrite: LocalSandbox.deferredWriteEvidence(encoded, deferredStat)
-      }
+      // Windows can publish the final mtime on close. A timed-out fstat can
+      // hold that close open, so bound only this exceptional path.
+      closed = true
+      if (closeAfterEvidence) {
+        await withHistoryDeadline(() => fd.close()).catch(error => {
+          if (!(error instanceof TurnFileVerificationTimeoutError)) throw error
+          throw new Error("关闭文件超时，内容可能已写入，请先重新读取文件再决定是否重试。", { cause: error })
+        })
+      } else await fd.close()
+      return { evidence: capture.complete(before, encoded, original.encoding) }
     } catch (error) {
+      if (error instanceof TurnFileVerificationTimeoutError) closeAfterEvidence = true
       if (mayHaveWritten) await capture?.complete(undefined, undefined)
       else await capture?.cancel()
+      if (!mayHaveWritten && error instanceof TurnFileVerificationTimeoutError) {
+        throw new Error("验证文件状态超时，本次未写入，请重新读取文件后重试。", { cause: error })
+      }
       throw error
     } finally {
-      if (!closed) await LocalSandbox.closeEvidenceHandle(fd, !!deferredStat)
+      if (!closed) await LocalSandbox.closeEvidenceHandle(fd, closeAfterEvidence)
     }
   }
 
@@ -4892,6 +5008,7 @@ export class LocalSandbox
   private async writeNewFileWithEvidence(
     filePath: string,
     resolvedPath: string,
+    physicalPath: string,
     content: string,
     observer: TurnFileObserver
   ): Promise<{ result: WriteResult } & FileWriteEvidence> {
@@ -4907,12 +5024,11 @@ export class LocalSandbox
         error: `Cannot write to ${filePath} because it already exists. Read and then make an edit, or write to a new path.`
       }
       if (exists) return { result: existsResult }
-      const firstCreatedParent = await fs.mkdir(path.dirname(resolvedPath), { recursive: true })
+      await fs.mkdir(path.dirname(resolvedPath), { recursive: true })
       const snapshotAvailable =
         content.length <= MAX_IMAGE_BYTES && Buffer.byteLength(content, "utf8") <= MAX_IMAGE_BYTES
       const capture = await observer.begin(resolvedPath, snapshotAvailable, this.abortSignal, {
         marketChecked: true,
-        firstCreatedParent,
         edit: true
       })
       if (this.isAborted) {
@@ -4922,7 +5038,18 @@ export class LocalSandbox
       const noFollow = LocalSandbox.SUPPORTS_NOFOLLOW ? fsConstants.O_NOFOLLOW : 0
       let fd: Awaited<ReturnType<typeof fs.open>>
       try {
-        capture?.beforeWrite?.()
+        if (process.platform === "win32") {
+          // The lock may have resolved a not-yet-created suffix. A sibling
+          // can create that directory with a different on-disk spelling.
+          const parent = await fs.realpath(path.dirname(resolvedPath))
+          const expected = path.dirname(physicalPath)
+          const sameParent = parent === expected ||
+            (this.fileIdentityKey(parent) === this.fileIdentityKey(expected) && await fs.realpath(expected) === parent)
+          if (!sameParent || await this.isWriteBlocked(filePath)) {
+            throw new Error("文件路径或写入权限已变化。")
+          }
+        }
+        if (this.isAborted) throw new Error("文件写入已取消。")
         fd = await fs.open(
           resolvedPath,
           fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollow,
@@ -4933,37 +5060,20 @@ export class LocalSandbox
         if ((error as NodeJS.ErrnoException).code === "EEXIST") return { result: existsResult }
         throw error
       }
-      let evidence: Promise<void> | undefined
-      let deferredWrite: DeferredWriteEvidence | undefined
-      let deferredStat: Promise<BigIntStats> | undefined
-      let closed = false
+      let buffer: Buffer | undefined
       try {
-        if (capture && snapshotAvailable && capture.canSnapshot !== false) {
-          const buffer = Buffer.from(content, "utf8")
-          await fd.writeFile(buffer)
-          const after = await this.sampleTurnFileHandle(fd, pending => { deferredStat = pending })
-          const identity = after?.size === BigInt(buffer.length) ? evidenceIdentity(after) : undefined
-          let pendingIdentity: Promise<FileIdentity | undefined> | undefined
-          if (process.platform === "win32" && identity) {
-            closed = true
-            await fd.close()
-          } else if (process.platform === "win32" && deferredStat) {
-            closed = true
-            pendingIdentity = LocalSandbox.deferredWindowsFileIdentity(fd, deferredStat, buffer.length)
-          }
-          evidence = capture.complete(null, buffer, identity ?? pendingIdentity, undefined, "utf-8")
-          deferredWrite = LocalSandbox.deferredWriteEvidence(buffer, deferredStat)
-        } else {
-          await fd.writeFile(content, "utf8")
-          evidence = capture?.complete(null, undefined)
+        try {
+          if (capture && snapshotAvailable && capture.canSnapshot !== false) buffer = Buffer.from(content, "utf8")
+          await fd.writeFile(buffer ?? content)
+        } finally {
+          await fd.close()
         }
       } catch (error) {
         await capture?.complete(undefined, undefined)
         throw error
-      } finally {
-        if (!closed) await LocalSandbox.closeEvidenceHandle(fd, !!deferredStat)
       }
-      return { result: { path: filePath, filesUpdate: null }, evidence, deferredWrite }
+      const evidence = capture?.complete(null, buffer, "utf-8")
+      return { result: { path: filePath, filesUpdate: null }, evidence }
     } catch (error) {
       return { result: { error: `Error writing file '${filePath}': ${error instanceof Error ? error.message : String(error)}` } }
     }
@@ -5005,6 +5115,8 @@ export class LocalSandbox
   ): Promise<void> {
     const encoded = iconv.encode(content, encoding)
     await capability.assertPathIdentity()
+    assertEditVersion(capability.identity, await capability.handle.stat({ bigint: true }))
+    if (this.isAborted) throw new Error("文件编辑已取消。")
     await capability.handle.truncate(0)
     let offset = 0
     while (offset < encoded.length) {
@@ -5020,6 +5132,37 @@ export class LocalSandbox
     await capability.assertPathIdentity()
   }
 
+  // Pin the approved destination. An edit still re-reads
+  // the latest contents after acquiring the file lock.
+  private async approvalTarget(filePath: string): Promise<string | undefined> {
+    if (!this.orchestrator) return undefined
+    return boundedInspection(this.abortSignal, () => getWorkspaceExecutionKey(this._resolvePath(filePath)))
+  }
+
+  private async writeTargetBlocked(
+    filePath: string,
+    canonicalPath: string,
+    physicalPath: string,
+    approvedTarget: string | undefined
+  ): Promise<boolean> {
+    if (approvedTarget !== undefined && approvedTarget !== canonicalPath) return true
+    return boundedInspection(this.abortSignal, async (signal) => {
+      const resolved = path.resolve(this._resolvePath(filePath))
+      // Check the locked destination, then re-resolve the caller's path after the async checks.
+      const cache = new Map([[resolved, physicalPath]])
+      if (this.isBlockedBySandbox(filePath, cache)) return true
+      // Only absolute names identify a target here. A raw relative input would probe app cwd.
+      const candidates = new Set([resolved, physicalPath])
+      if (path.isAbsolute(filePath)) candidates.add(filePath)
+      if (await includesMemoryStoragePath(candidates, physicalPath)) return true
+      signal.throwIfAborted()
+      if (await this.isWorktreeFileWriteBlocked(filePath, physicalPath)) return true
+      if (await this.isWriteBlocked(filePath, { physicalPath, signal })) return true
+      signal.throwIfAborted()
+      return (await getWorkspaceExecutionKey(resolved)) !== canonicalPath
+    })
+  }
+
   /**
    * Check if a file write should be blocked by the sandbox.
    * - readonly + non-admin: block all writes
@@ -5029,8 +5172,15 @@ export class LocalSandbox
    * Uses realpath to resolve symlinks and toLowerCase for Windows
    * case-insensitive path comparison.
    */
-  private async isWriteBlocked(filePath: string): Promise<boolean> {
-    if (findProtectedMarketRoot(this._resolvePath(filePath))) return true
+  private async isWriteBlocked(
+    filePath: string,
+    locked?: { physicalPath: string; signal: AbortSignal }
+  ): Promise<boolean> {
+    const resolvedPath = this._resolvePath(filePath)
+    const protectedRoot = locked
+      ? await findProtectedMarketRootAsync(resolvedPath, locked.physicalPath, locked.signal)
+      : findProtectedMarketRoot(resolvedPath)
+    if (protectedRoot) return true
     if (this.windowsSandbox !== "readonly") return false
     if (!(await LocalSandbox.getElevationState())) return true
     if (await this.resolveEditableWorkflowScriptPath(filePath)) return false
@@ -5062,7 +5212,7 @@ export class LocalSandbox
    * sandbox. Resolve the existing target (or its parent for a create) so a
    * symlinked directory cannot turn a workspace-relative write into a write to
    * the source checkout or another worktree. Uncertainty fails closed. */
-  private async isWorktreeFileWriteBlocked(filePath: string): Promise<boolean> {
+  private async isWorktreeFileWriteBlocked(filePath: string, physicalPath?: string): Promise<boolean> {
     if (!this.worktreeIsolation) return false
     if (await this.resolveEditableWorkflowScriptPath(filePath)) return false
     try {
@@ -5077,7 +5227,7 @@ export class LocalSandbox
         realTarget = await fs.realpath(resolved)
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true
-        const deepest = this.realpathDeepestExistingCached(resolved, new Map())
+        const deepest = physicalPath ?? this.realpathDeepestExistingCached(resolved, new Map())
         if (!deepest) return true
         realTarget = deepest
       }
@@ -5218,6 +5368,38 @@ export class LocalSandbox
         }
         return { error: error instanceof Error ? error.message : String(error) }
       }
+    }).catch(artifactLockFailure)
+  }
+
+  /** Exclusively create an archive and return a rollback for just this file. */
+  async stageInternalArtifact(filePath: string, content: string): Promise<() => Promise<void>> {
+    const resolvedPath = await this.validateInternalArtifactPath(filePath)
+    if (!resolvedPath) throw new Error(`Invalid internal artifact path: ${filePath}`)
+    return this.withFileLock(resolvedPath, async () => {
+      this.abortSignal?.throwIfAborted()
+      const file = await fs.open(resolvedPath, "wx", 0o600)
+      let identity: { dev: number; ino: number } | undefined
+      const discard = async () => {
+        if (!identity || (await this.validateInternalArtifactPath(filePath)) !== resolvedPath) return
+        try {
+          const current = await fs.lstat(resolvedPath)
+          if (current.dev === identity.dev && current.ino === identity.ino) {
+            await fs.unlink(resolvedPath)
+          }
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+        }
+      }
+      try {
+        identity = await file.stat()
+        await file.writeFile(content, "utf8")
+        await file.close()
+      } catch (error) {
+        await file.close().catch(() => undefined)
+        await discard()
+        throw error
+      }
+      return () => this.withFileLock(resolvedPath, discard)
     })
   }
 
@@ -5247,7 +5429,7 @@ export class LocalSandbox
       } catch (error) {
         return { error: error instanceof Error ? error.message : String(error) }
       }
-    })
+    }).catch(artifactLockFailure)
   }
 
   /**
@@ -5320,6 +5502,7 @@ export class LocalSandbox
       return { error: await this.readonlyBlockedError(effectiveFilePath, "写入") }
     }
     // Approval gate (skipped when no orchestrator = YOLO mode)
+    const approvedTarget = await this.approvalTarget(effectiveFilePath)
     if (this.orchestrator) {
       const approved = await this.orchestrator.approveFileOp(
         "write_file",
@@ -5341,11 +5524,17 @@ export class LocalSandbox
     // old pre-read entirely (it was wasted I/O on success and would also
     // bypass isCodeFile / size guards on failure).
     let harnessStage: HarnessStageAttribution | undefined
-    const result = await this.withFileLock(resolvedPath, async (canonicalPath) => {
+    const result = await this.withFileLock(resolvedPath, async (canonicalPath, physicalPath) => {
       if (this.isAborted) {
         return { error: "文件写入已取消。" }
       }
-      if (await this.isWorktreeFileWriteBlocked(effectiveFilePath)) {
+      const blocked = await this.writeTargetBlocked(
+        effectiveFilePath,
+        canonicalPath,
+        physicalPath,
+        approvedTarget
+      )
+      if (blocked) {
         return {
           error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
         }
@@ -5355,12 +5544,12 @@ export class LocalSandbox
         return { error: "文件写入已取消。" }
       }
       const observer = this.eligibleTurnFileObserver(effectiveFilePath, resolvedPath, canonicalPath)
-      const { result: r, evidence, deferredWrite } = observer
-        ? await this.writeNewFileWithEvidence(effectiveFilePath, resolvedPath, effectiveContent, observer)
+      const { result: r, evidence } = observer
+        ? await this.writeNewFileWithEvidence(effectiveFilePath, resolvedPath, physicalPath, effectiveContent, observer)
         : { result: await super.write(effectiveFilePath, effectiveContent) }
       try {
         if (!r.error) {
-          await this.recordReadTime(resolvedPath, deferredWrite)
+          await this.recordReadTime(resolvedPath)
           await noteFileToolWrite(resolvedPath, effectiveContent)
           if (this.isTaskCommitPath(resolvedPath)) this.onTaskCommitEdit?.(resolvedPath, null, effectiveContent)
         }
@@ -5554,10 +5743,9 @@ export class LocalSandbox
       { filePath, oldString, newString, replaceAll },
       preResult?.updatedInput
     )
-    const effectiveFilePath =
-      typeof updatedArgs.filePath === "string" && updatedArgs.filePath
-        ? updatedArgs.filePath
-        : filePath
+    const effectiveFilePath = LocalSandbox.readFilePathFromHookArgs(
+      updatedArgs, preResult?.updatedInput, filePath
+    )
     const effectiveOldString =
       typeof updatedArgs.oldString === "string" ? updatedArgs.oldString : oldString
     const effectiveNewString =
@@ -5583,6 +5771,7 @@ export class LocalSandbox
       return { error: await this.readonlyBlockedError(effectiveFilePath, "编辑") }
     }
     // Approval gate (skipped when no orchestrator = YOLO mode)
+    const approvedTarget = await this.approvalTarget(effectiveFilePath)
     if (this.orchestrator) {
       const approved = await this.orchestrator.approveFileOp(
         "edit_file",
@@ -5611,10 +5800,12 @@ export class LocalSandbox
         if (this.isAborted) {
           return { error: "文件编辑已取消。" }
         }
-        if (
-          (await this.isWorktreeFileWriteBlocked(effectiveFilePath)) ||
-          (await this.isWriteBlocked(effectiveFilePath))
-        ) {
+        const observer = managedWorkflowScriptEdit
+          ? undefined
+          : this.eligibleTurnFileObserver(effectiveFilePath, resolvedPath, canonicalPath)
+        const targetBlocked = () =>
+          this.writeTargetBlocked(effectiveFilePath, canonicalPath, physicalPath, approvedTarget)
+        if (await targetBlocked()) {
           return {
             error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
           }
@@ -5643,23 +5834,19 @@ export class LocalSandbox
             }
           }
 
+          const readDenial = await this.validateCanonicalFileRead(resolvedPath)
+          if (readDenial) return { error: `Access denied — ${readDenial}` }
           harnessStage = managedWorkflowScriptEdit
             ? undefined
             : await this.captureHarnessStageForCodeGeneration(effectiveFilePath)
           if (this.isAborted) {
             return { error: "文件编辑已取消。" }
           }
-          const observer = managedWorkflowScriptEdit
-            ? undefined
-            : this.eligibleTurnFileObserver(effectiveFilePath, resolvedPath, canonicalPath)
-          const pendingWrite = observer?.waitForPendingWrite?.(physicalPath, this.abortSignal)
-          if (pendingWrite) {
-            await pendingWrite
-            if (this.isAborted) return { error: "文件编辑已取消。" }
-          }
           const snapshot = managedCapability
             ? { buffer: await LocalSandbox.readFileHandleBuffer(managedCapability.handle, effectiveFilePath) }
-            : await this.readResolvedFileBuffer(resolvedPath, effectiveFilePath, undefined, !!observer)
+            : await this.readResolvedFileBuffer(resolvedPath, effectiveFilePath, undefined, {
+                history: !!observer
+              })
           const { buffer } = snapshot
           const ext = path.extname(managedCapability?.filePath ?? resolvedPath).toLowerCase()
           const encoding = this.detectEncoding(buffer, ext)
@@ -5669,7 +5856,7 @@ export class LocalSandbox
           if (managedCapability) {
             await this.assertNotModifiedSinceStableRead(managedCapability)
           } else {
-            await this.assertNotModifiedSinceRead(resolvedPath, snapshot)
+            await this.assertNotModifiedSinceRead(resolvedPath)
           }
 
           let expectedContent: string
@@ -5690,10 +5877,7 @@ export class LocalSandbox
           if (this.isAborted) {
             return { error: "文件编辑已取消。" }
           }
-          if (
-            (await this.isWorktreeFileWriteBlocked(effectiveFilePath)) ||
-            (await this.isWriteBlocked(effectiveFilePath))
-          ) {
+          if (await targetBlocked()) {
             return {
               error: `Access denied — '${effectiveFilePath}' changed or resolves outside the isolated workspace.`
             }
@@ -5719,15 +5903,20 @@ export class LocalSandbox
                     { marketChecked: true, edit: true }
                   )
                 : undefined
+              if (observer && process.platform === "win32" &&
+                  await fs.realpath(resolvedPath).catch(() => null) !== physicalPath) {
+                await capture?.cancel()
+                return { error: "文件路径已变化。" }
+              }
               if (this.isAborted) {
                 await capture?.cancel()
                 return { error: "文件编辑已取消。" }
               }
               const pending = await this.writeFileEncoded(
-                resolvedPath, encoded, capture, capture ? { ...snapshot, encoding } : undefined
+                resolvedPath, encoded, capture, { ...snapshot, encoding }
               )
               evidence = pending.evidence
-              await this.recordReadTime(resolvedPath, pending.deferredWrite)
+              await this.recordReadTime(resolvedPath)
             }
             await noteFileToolWrite(resolvedPath, () => encoded ?? iconv.encode(expectedContent, encoding))
             if (this.isTaskCommitPath(resolvedPath)) {
@@ -5945,7 +6134,8 @@ export class LocalSandbox
     pattern: string,
     baseFull: string,
     includeGlob: string | null,
-    realpathCache: Map<string, string | null>
+    realpathCache: Map<string, string | null>,
+    scanSignal: AbortSignal
   ): Promise<EncodingAwareLiteralSearchResult> {
     const results: Record<string, Array<[number, string]>> = {}
     let stat: Awaited<ReturnType<typeof fs.stat>>
@@ -5957,16 +6147,16 @@ export class LocalSandbox
     const isFile = stat.isFile()
     const cwd = isFile ? path.dirname(baseFull) : baseFull
     // If baseFull points to a single file, only search that file.
-    const files: AsyncIterable<string | Buffer> | string[] = isFile
-      ? [baseFull]
-      : (fg.stream("**/*", {
+    scanSignal.throwIfAborted()
+    const listing = isFile ? undefined : fg.stream("**/*", {
           cwd,
           absolute: true,
           onlyFiles: true,
           dot: true,
           followSymbolicLinks: false,
           ignore: LocalSandbox.SEARCH_IGNORE
-        }) as AsyncIterable<string | Buffer>)
+        })
+    const files = listing ?? [baseFull]
     const maxBytes = this._maxFileSizeBytes
     const cwdDir = this._virtualMode ? this._cwd : ""
     let matchCount = 0
@@ -5991,73 +6181,90 @@ export class LocalSandbox
       return true
     }
 
-    searchFiles: for await (const fileEntry of files) {
-      const fp = String(fileEntry)
-      try {
-        // matchBase: when glob has no slashes (e.g. "*.ts"), match against
-        // basename only — consistent with our grep glob filtering behavior.
-        const includeGlobUsesPath = includeGlob?.includes("/") || includeGlob?.includes("\\")
-        const globPath = (isFile ? path.relative(this._cwd, fp) : path.relative(cwd, fp))
-          .split(path.sep)
-          .join("/")
-        if (
-          includeGlob &&
-          !micromatch.isMatch(globPath, includeGlob, { matchBase: !includeGlobUsesPath })
-        )
-          continue
-        if (
-          (this._hiddenSkillDirKeys.size > 0 || this._allowedSkillNames !== undefined) &&
-          this.isHiddenSkillPath(fp, realpathCache)
-        ) {
-          continue
-        }
-        if (this.windowsSandbox === "elevated" && this.isSensitiveSandboxPath(fp, realpathCache)) {
-          continue
-        }
-        const fpStat = await fs.lstat(fp)
-        if (fpStat.isSymbolicLink() || !fpStat.isFile() || fpStat.size > maxBytes) continue
-        if (!isFile && scannedFiles >= LocalSandbox.MAX_GREP_FALLBACK_SCANNED_FILES) {
-          stoppedEarly = true
-          break searchFiles
-        }
-        scannedFiles++
-
-        const { buffer: buf } = await this.readResolvedFileBuffer(fp, fp, maxBytes)
-        const ext = path.extname(fp).toLowerCase()
-
-        let encoding: string
+    const stop = () => (listing as Readable | undefined)?.destroy()
+    scanSignal.addEventListener("abort", stop, { once: true })
+    try {
+      searchFiles: for await (const fileEntry of files) {
+        scanSignal.throwIfAborted()
+        const fp = String(fileEntry)
         try {
-          encoding = this.detectEncoding(buf, ext)
-        } catch {
-          continue
-        }
+          // matchBase: when glob has no slashes (e.g. "*.ts"), match against
+          // basename only — consistent with our grep glob filtering behavior.
+          const includeGlobUsesPath = includeGlob?.includes("/") || includeGlob?.includes("\\")
+          const globPath = (isFile ? path.relative(this._cwd, fp) : path.relative(cwd, fp))
+            .split(path.sep)
+            .join("/")
+          if (
+            includeGlob &&
+            !micromatch.isMatch(globPath, includeGlob, { matchBase: !includeGlobUsesPath })
+          )
+            continue
+          if (
+            (this._hiddenSkillDirKeys.size > 0 || this._allowedSkillNames !== undefined) &&
+            this.isHiddenSkillPath(fp, realpathCache)
+          ) {
+            continue
+          }
+          if (this.windowsSandbox === "elevated" && this.isSensitiveSandboxPath(fp, realpathCache)) {
+            continue
+          }
+          const fpStat = await fs.lstat(fp)
+          scanSignal.throwIfAborted()
+          if (fpStat.isSymbolicLink() || !fpStat.isFile() || fpStat.size > maxBytes) continue
+          if (!isFile && scannedFiles >= LocalSandbox.MAX_GREP_FALLBACK_SCANNED_FILES) {
+            stoppedEarly = true
+            break searchFiles
+          }
+          scannedFiles++
 
-        const content = iconv.decode(buf, encoding)
-        const lines = content.split("\n")
+          const { buffer: buf } = await this.readResolvedFileBuffer(
+            fp,
+            fp,
+            maxBytes,
+            undefined,
+            scanSignal
+          )
+          scanSignal.throwIfAborted()
+          const ext = path.extname(fp).toLowerCase()
 
-        let virtPath: string | null = null
-        if (this._virtualMode) {
+          let encoding: string
           try {
-            const relative = path.relative(cwdDir, fp)
-            if (relative.startsWith("..")) continue
-            virtPath = "/" + relative.split(path.sep).join("/")
+            encoding = this.detectEncoding(buf, ext)
           } catch {
             continue
           }
-        } else {
-          virtPath = fp
-        }
 
-        for (let i = 0; i < lines.length; i++) {
-          if (!lines[i].includes(pattern)) continue
-          if (!tryAppendMatch(virtPath!, i + 1, lines[i])) {
-            break searchFiles
+          const content = iconv.decode(buf, encoding)
+          const lines = content.split("\n")
+
+          let virtPath: string | null = null
+          if (this._virtualMode) {
+            try {
+              const relative = path.relative(cwdDir, fp)
+              if (relative.startsWith("..")) continue
+              virtPath = "/" + relative.split(path.sep).join("/")
+            } catch {
+              continue
+            }
+          } else {
+            virtPath = fp
           }
+
+          for (let i = 0; i < lines.length; i++) {
+            if (!lines[i].includes(pattern)) continue
+            if (!tryAppendMatch(virtPath!, i + 1, lines[i])) {
+              break searchFiles
+            }
+          }
+        } catch {
+          scanSignal.throwIfAborted()
+          continue
         }
-      } catch {
-        continue
       }
+    } finally {
+      scanSignal.removeEventListener("abort", stop)
     }
+    scanSignal.throwIfAborted()
     return { results, stoppedEarly }
   }
 
@@ -7483,7 +7690,8 @@ export class LocalSandbox
 
   private static backgroundTaskStartedMessage(id: string): string {
     return (
-      "Background task started (id: " + id + "). Use monitor with this id to wait for its result."
+      "Background task started (id: " + id + "). Use monitor with this id to wait for its result. " +
+      "Files may still be changing. Wait for completion before relying on generated files."
     )
   }
 
@@ -7744,6 +7952,9 @@ export class LocalSandbox
         .finally(async () => {
           await termination?.catch(() => undefined)
         })
+      if (!signal.aborted && result.exitCode === 0) {
+        recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode, shellSyntax)
+      }
       return result.output || (result.exitCode === 0 ? "操作成功" : "操作失败")
     }
 
@@ -7788,7 +7999,7 @@ export class LocalSandbox
     // A fast command must not publish success before a rejecting PostToolUse hook has settled.
     let releaseLaunchReceipt!: () => void
     const launchReceipt = new Promise<void>((resolve) => { releaseLaunchReceipt = resolve })
-    const completion = this.executeRaw(
+    const launch = () => this.executeRaw(
       effectiveCommand,
       undefined,
       LocalSandbox.BACKGROUND_ABSOLUTE_MAX_MS,
@@ -7846,6 +8057,16 @@ export class LocalSandbox
               })
           : rawResult
         if (task.completed) return
+        // Explicit background execution bypasses executeWithHooks. Observe only
+        // the final successful attempt, never the launch receipt or monitor polls.
+        if (!taskAbortController.signal.aborted && result.exitCode === 0) {
+          recordAdoptionShellFileOps(
+            effectiveCommand,
+            effectiveCwd,
+            result.exitCode,
+            result === rawResult ? shellSyntax : outsideShellSyntax
+          )
+        }
         LocalSandbox.publishBackgroundResult(task, result)
         console.log(
           `[LocalSandbox] background task ${taskId} completed: exitCode=${result.exitCode}`
@@ -7876,6 +8097,7 @@ export class LocalSandbox
           console.error("[LocalSandbox] Background result receipt could not be saved", { taskId, error })
         }
       })
+    const completion = runDetachedToolWork(launch)
     transferHumanGateLease(completion)
     // Always retain completion. Ordinary (non-worktree) background commands
     // also need a deletion-safe ownership fence after cancellation.
@@ -8088,8 +8310,8 @@ export class LocalSandbox
       shellParentThreadId: this.shellParentThreadId,
       threadRunOwner: getLocalThreadRunLease(this.runId)?.owner ?? "desktop"
     })
-    let transferred = false,
-      rawActive = false
+    const promotion = new AbortController()
+    let rawActive = false
     let resolveHandoff!: (value: ExecuteResponse) => void
     const handoffResult = new Promise<ExecuteResponse>((resolve) => {
       resolveHandoff = resolve
@@ -8100,7 +8322,7 @@ export class LocalSandbox
     const handoff = (): boolean => {
       if (
         !rawActive ||
-        transferred ||
+        promotion.signal.aborted ||
         task.completed ||
         ownerSignal.aborted ||
         task.abortController.signal.aborted ||
@@ -8123,13 +8345,13 @@ export class LocalSandbox
         )
         return false
       }
-      transferred = true
       LocalSandbox.backgroundTasks.set(task.id, task)
+      promotion.abort()
       LocalSandbox.notifyBackgroundShellChange(task.threadId)
       ownerSignal.removeEventListener("abort", abortWithOwner)
       LocalSandbox.foregroundHandoffs.get(ownerSignal)?.delete(handoff)
       resolveHandoff({
-        output: `The foreground wait has ended. The existing command continues in the background (id: ${task.id}); it was not restarted. Keep the conversation available instead of waiting here. Completion will be delivered automatically; do not poll or repeat the command. This ID is not a process PID.`,
+        output: `The foreground wait has ended. The existing command continues in the background (id: ${task.id}); it was not restarted. Keep the conversation available instead of waiting here. Completion will be delivered automatically; do not poll or repeat the command. This ID is not a process PID. Files may still be changing. Wait for completion before relying on generated files.`,
         exitCode: null,
         truncated: false
       })
@@ -8145,7 +8367,7 @@ export class LocalSandbox
       {
         sandbox: this,
         signal: task.abortController.signal,
-        detached: () => transferred,
+        promoted: promotion.signal,
         onData: (text) => {
           task.lastOutputAt = Date.now()
           const remaining = Math.max(0, this.maxOutputBytes - task.partialOutput.length)
@@ -8160,7 +8382,7 @@ export class LocalSandbox
           task.command = command
           task.cwd = cwd
           rawActive = true
-          if (!transferred) {
+          if (!promotion.signal.aborted) {
             const handoffs = LocalSandbox.foregroundHandoffs.get(ownerSignal) ?? new Set()
             handoffs.add(handoff)
             LocalSandbox.foregroundHandoffs.set(ownerSignal, handoffs)
@@ -8204,7 +8426,7 @@ export class LocalSandbox
         unregister()
         await task.termination?.catch(() => undefined)
         task.settled = true
-        if (transferred) {
+        if (promotion.signal.aborted) {
           task.monitor.publish()
           LocalSandbox.notifyBackgroundShellChange(task.threadId)
         }
@@ -8217,7 +8439,7 @@ export class LocalSandbox
             error
           })
         }
-        if (!transferred) return
+        if (!promotion.signal.aborted) return
         try {
           lifecycle.settled({
             id: task.id,
@@ -8351,7 +8573,7 @@ export class LocalSandbox
     abortController.signal.addEventListener("abort", abortProcess, { once: true })
     if (abortController.signal.aborted) abortProcess()
 
-    let promoted = false
+    const promotion = new AbortController()
     let foregroundBudgetMs = backgroundAfterMs ?? 0
     let foregroundTimer: ReturnType<typeof setTimeout> | undefined
     let capTimer: ReturnType<typeof setTimeout> | undefined
@@ -8373,8 +8595,8 @@ export class LocalSandbox
           })
     const promote = (): void => {
       if (abortController.signal.aborted || LocalSandbox.applicationShutdownStarted) return
-      promoted = true
       LocalSandbox.backgroundTasks.set(task.id, task)
+      promotion.abort()
       finish()
       LocalSandbox.notifyBackgroundShellChange(task.threadId)
       returnHandoff({
@@ -8392,7 +8614,7 @@ export class LocalSandbox
           LocalSandbox.BACKGROUND_ABSOLUTE_MAX_MS
         )
       }
-      if (promoted) return
+      if (promotion.signal.aborted) return
       const startedAt = performance.now()
       foregroundTimer = setTimeout(requestPromotion, Math.max(0, foregroundBudgetMs))
       return () => {
@@ -8405,7 +8627,7 @@ export class LocalSandbox
       this.executeWithHooks(command, cwd, {
         task,
         handoff: handedOff
-          ? { onSpawn, onPromote: promote, isPromoted: () => promoted }
+          ? { promoted: promotion.signal, onSpawn, onPromote: promote }
           : undefined,
         processSignal: processController.signal,
         onCommandResult
@@ -8420,7 +8642,7 @@ export class LocalSandbox
         (result) => LocalSandbox.publishBackgroundResult(task, result),
         (error: unknown) => {
           if (
-            promoted &&
+            promotion.signal.aborted &&
             !task.completed &&
             (isHookHaltError(error) || isFailureFuseHaltError(error))
           ) {
@@ -8436,7 +8658,7 @@ export class LocalSandbox
       .finally(async () => {
         onCommandResult()
         abortController.signal.removeEventListener("abort", abortProcess)
-        if (promoted) await LocalSandbox.settleBackgroundTask(task)
+        if (promotion.signal.aborted) await LocalSandbox.settleBackgroundTask(task)
         else if (task.termination) await task.termination.catch(() => undefined)
         releaseWorkspace?.()
         finish()
@@ -8660,7 +8882,7 @@ export class LocalSandbox
               shellSyntax,
               outsideShellSyntax,
               execution,
-              () => !foregroundCommandContext.getStore()?.detached()
+              () => !foregroundCommandContext.getStore()?.promoted.aborted
             )
           : execution
             ? execution.rawExecute(effectiveCommand, undefined, effectiveCwd)
@@ -8681,7 +8903,7 @@ export class LocalSandbox
       result = LocalSandbox.createBackgroundCapResult(task)
     }
     this.observeForegroundCommand(result, effectiveCommand, effectiveCwd, effectiveCwd === requestedCwd && effectiveCommand === command)
-    recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode)
+    recordAdoptionShellFileOps(effectiveCommand, effectiveCwd, result.exitCode, shellSyntax)
     this.recordShellReadTelemetry(effectiveCommand, effectiveCwd, result, shellSyntax)
     const postResult = await this.runHooks(
       "PostToolUse",
@@ -8765,7 +8987,7 @@ export class LocalSandbox
   ): ChildProcess {
     const { pipeInput, allowForegroundBreakaway, ...spawnOptions } = options
     const args = [executable, options.windowsHide ? "handoff-hidden" : "handoff-visible"]
-    if (handoff.isPromoted()) args.push("already-promoted")
+    if (handoff.promoted.aborted) args.push("already-promoted")
     else if (allowForegroundBreakaway) args.push("foreground-breakaway")
     const proc = spawn(resolveWindowsBackgroundJobControllerPath(), args, {
       ...spawnOptions,
@@ -8784,7 +9006,7 @@ export class LocalSandbox
     let finishControl!: () => void
     const readyToCollect = new Promise<void>((resolve) => {
       finishControl = () => {
-        finishStartup()
+        // Losing the status pipe before S must not disable the launch deadline.
         stopTiming?.()
         stopTiming = undefined
         resolve()
@@ -9139,10 +9361,11 @@ export class LocalSandbox
     // window itself starts after any Windows sandbox queue wait, right before
     // the process starts.
     const foregroundAgentShell = !backgroundExecution && shellFileCaptureContext.getStore() === true
-    const captureFileEffects = this._shellFileTelemetry && foregroundAgentShell
+    const captureFileEffects =
+      (this._shellFileTelemetry || this.captureHookFiles) && foregroundAgentShell
+    const foreground = foregroundCommandContext.getStore()
+    const adoptable = foreground?.sandbox === this && !backgroundExecution ? foreground : undefined
     const executeAttempt = (attemptOptions?: ExecuteRawOptions): Promise<LocalExecuteResponse> => {
-      const foreground = foregroundCommandContext.getStore()
-      const adoptable = foreground?.sandbox === this && !backgroundExecution ? foreground : undefined
       const leave = adoptable?.enter(command, effectiveCwd)
       return this.executeRawUnserialized(
           command,
@@ -9168,13 +9391,14 @@ export class LocalSandbox
               : LocalSandbox.resolveShell())
         : null
       const result = await this.runWithShellFileCapture(command, effectiveCwd, captureFileEffects, shellSyntax, () => {
-        if (!options?.handoff) return executeAttempt(options)
+        // Both automatic and Bot handoffs can return before a killed process tree drains.
+        if (!options?.handoff && !adoptable) return executeAttempt(options)
         let termination: Promise<void> | undefined
         return executeAttempt({
           ...options,
           onTermination: (pending) => {
             termination = pending
-            options.onTermination?.(pending)
+            options?.onTermination?.(pending)
           }
         }).finally(async () => {
           await termination?.catch(() => undefined)
@@ -9187,18 +9411,25 @@ export class LocalSandbox
     }
     const commandConcurrency = classifyCommandConcurrency(command)
     const signal = overrideAbortSignal ?? this.abortSignal
+    const handoff = options?.handoff?.promoted ?? adoptable?.promoted
     // Classify the effective post-hook command here, including unsandboxed
     // execution. Runtime classification alone cannot protect against hook rewrites
     // or another workflow agent using its own LocalSandbox instance.
-    const runUnserialized = (): Promise<LocalExecuteResponse> =>
-      backgroundExecution
-        ? runCommand()
-        : withWorkspaceExecution(
-            this.workingDir,
-            commandConcurrency === "parallel_safe" ? "read" : "write",
-            runCommand,
-            signal
-          )
+    const runUnserialized = (admission?: WorkspaceAdmission): Promise<LocalExecuteResponse> => {
+      if (backgroundExecution) {
+        admission?.dispose()
+        return runCommand()
+      }
+      return withWorkspaceExecution(
+        this.workingDir,
+        commandConcurrency === "parallel_safe" ? "read" : "write",
+        runCommand,
+        signal,
+        admission,
+        undefined,
+        handoff
+      )
+    }
     if (
       process.platform !== "win32" ||
       effectiveSandboxMode === "none" ||
@@ -9214,10 +9445,10 @@ export class LocalSandbox
       effectiveSandboxMode
     )
     if (commandConcurrency === "parallel_safe") {
-      return LocalSandbox.runParallelSafeExecution(queueKey, runUnserialized)
+      return LocalSandbox.runParallelSafeExecution(queueKey, runUnserialized, signal, handoff)
     }
 
-    return LocalSandbox.runSerializedExecution(queueKey, runUnserialized)
+    return LocalSandbox.runSerializedExecution(queueKey, runUnserialized, signal, handoff)
   }
 
   /**
@@ -9248,7 +9479,9 @@ export class LocalSandbox
     }
     if (!capture) return run()
     // Stage at command start, like write/edit capture it right before mutating.
-    const harnessStage = this.captureHarnessStageForShellEdit()
+    const harnessStage = this._shellFileTelemetry
+      ? this.captureHarnessStageForShellEdit()
+      : Promise.resolve(undefined)
     let result: LocalExecuteResponse | undefined
     try {
       result = await run()
@@ -9272,9 +9505,17 @@ export class LocalSandbox
   ): Promise<void> {
     try {
       const { changes } = await capture.finish()
+      const root =
+        this.turnChangedFiles && changes.length
+          ? await fs.realpath(this.workingDir).catch(() => this.workingDir)
+          : undefined
       for (const change of changes) {
-        if (change.decision !== "unattributed") this._onFileMutation?.(change.absPath, "shell")
+        if (change.decision === "unattributed") continue
+        const path = root && workspaceFile(root, change.absPath)
+        if (path) this.turnChangedFiles?.add(path)
+        if (this._shellFileTelemetry) this._onFileMutation?.(change.absPath, "shell")
       }
+      if (!this._shellFileTelemetry) return
       const counted = changes.filter((change) => change.decision === "counted")
       if (changes.length) {
         console.info("[LocalSandbox] Shell file capture completed", {
@@ -10342,7 +10583,7 @@ export class LocalSandbox
           !isWindows &&
           !aborted &&
           !timedOut &&
-          (options?.handoff?.isPromoted() ||
+          (options?.handoff?.promoted.aborted ||
             (options?.background === true && this.worktreeIsolation))
         ) {
           killProc()

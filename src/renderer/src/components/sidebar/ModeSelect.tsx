@@ -1,24 +1,24 @@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ChevronDown } from "lucide-react"
 import { memo } from "react"
+import { guardDesignNavigation } from "@/components/design/use-design-workspace-controller"
+import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
 import { openConversationMode } from "@/lib/conversation-mode-navigation"
 import { useAppStore } from "@/lib/store"
 
-type Mode = "thread" | "harness" | "design"
+type Mode = "thread" | "harness" | "product" | "design"
 
-export const ModeSelect = memo(function ModeSelect({
-  mainView,
-  onSelectProductMode
-}: {
-  mainView: ReturnType<typeof useAppStore.getState>["mainView"]
-  onSelectProductMode: () => void
-}): React.JSX.Element {
-  const selectedMode: Mode = mainView === "harness" ? "harness" : mainView === "design" ? "design" : "thread"
-
+export const ModeSelect = memo(function ModeSelect(): React.JSX.Element {
+  const mainView = useAppStore(state => state.mainView)
+  const selectedMode: Mode = mainView === "harness" || mainView === "product" || mainView === "design" ? mainView : "thread"
   const selectMode = (mode: Mode): void => {
-    if (mode === "harness") useAppStore.getState().setMainView("harness")
-    else if (mode === "design") onSelectProductMode()
-    else openConversationMode()
+    if (mode === "product") { void openProductRequirementHistory(); return }
+    const action = (): void => {
+      if (mode === "thread") openConversationMode()
+      else useAppStore.getState().setMainView(mode)
+    }
+    if (mainView === "design") void guardDesignNavigation(action)
+    else action()
   }
 
   return (
@@ -39,8 +39,11 @@ export const ModeSelect = memo(function ModeSelect({
         <SelectItem value="harness" itemText="项目模式" className="group block rounded-xl py-2.5 pl-3 pr-9 font-medium">
           <span className="mt-0.5 block text-xs font-normal text-muted-foreground group-data-[highlighted]:text-accent-foreground/80">构建、调试和发布</span>
         </SelectItem>
-        <SelectItem value="design" itemText="产品模式" className="group block rounded-xl py-2.5 pl-3 pr-9 font-medium">
+        <SelectItem value="product" itemText="产品模式" className="group block rounded-xl py-2.5 pl-3 pr-9 font-medium">
           <span className="mt-0.5 block text-xs font-normal text-muted-foreground group-data-[highlighted]:text-accent-foreground/80">整理需求与设计</span>
+        </SelectItem>
+        <SelectItem value="design" itemText="设计模式" className="group block rounded-xl py-2.5 pl-3 pr-9 font-medium">
+          <span className="mt-0.5 block text-xs font-normal text-muted-foreground">可视化设计与原型迭代</span>
         </SelectItem>
       </SelectContent>
     </Select>

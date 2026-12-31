@@ -1,7 +1,8 @@
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { RightPanel } from "@/components/panels/RightPanel"
 import { OverlayDrawer } from "@/components/panels/OverlayDrawer"
-import { BROWSER_PANEL_RESTORE_WIDTH_EVENT } from "@/components/panels/useRightPanelLayout"
+import { BROWSER_DEFAULT_WIDTH_PERCENT, BROWSER_PANEL_RESTORE_WIDTH_EVENT } from "@/components/panels/useRightPanelLayout"
 import { useBrowserViewLifecycle } from "@/components/browser/useBrowserViewLifecycle"
 import { useBtwChat } from "@/lib/btw-chat"
 import { useAppStore } from "@/lib/store"
@@ -12,6 +13,9 @@ import {
   onOpenResourcePanelOverlay,
   onCloseResourcePanelOverlay,
   onDestroyOpenBrowserResourcePanel,
+  requestStandardBrowserNavigation,
+  consumeStandardBrowserNavigation,
+  useStandardBrowserNavigation,
   type ResourcePanelInlinePreview,
   type ResourcePanelOverlayMode
 } from "@/lib/resource-panel-overlay-events"
@@ -19,6 +23,7 @@ import { useResourcePreviewRequest } from "@/lib/use-resource-preview-request"
 import { getThreadPreview, hasRememberedThreadFile, updateThreadPreview } from "./thread-preview-memory"
 import {
   createOpenResourcePreviewDetail,
+  invalidateOpenResourcePreviewIntent,
   emitOpenResourcePreview,
   type OpenResourcePreviewDetail,
   type OpenResourcePreviewRequest
@@ -32,6 +37,7 @@ interface ResourcePanelOverlayProps {
   restoreThreadPreview?: boolean
   renderedMainView: string
   renderedPanelThreadId: string | null
+  draftPanelThreadId?: string | null
   btwPaneVisible?: boolean
   btwTabsVisible?: boolean
   sideChatSplit?: boolean
@@ -46,12 +52,14 @@ export function ResourcePanelOverlay({
   restoreThreadPreview = false,
   renderedMainView,
   renderedPanelThreadId,
+  draftPanelThreadId,
   btwPaneVisible = false,
   btwTabsVisible = btwPaneVisible,
   sideChatSplit = false,
   onStandardBrowserCloseRequest
 }: ResourcePanelOverlayProps): React.JSX.Element | null {
   const rightPanelCollapsed = useAppStore((state) => state.rightPanelCollapsed)
+  const rightModule = useAppStore((state) => state.rightModule)
   const setRightModule = useAppStore((state) => state.setRightModule)
   const activeThreadId = renderedPanelThreadId
   const compact = useCompactToolDisplay()
@@ -66,11 +74,10 @@ export function ResourcePanelOverlay({
     const selected = state.selected[activeThreadId]
     return state.tabs.find(tab => tab.id === selected && tab.parentId === activeThreadId && !tab.closeState)?.id ?? null
   })
-  const standardRightPanelMounted =
-    !isAgentFocusActive &&
-    !rightPanelCollapsed &&
-    (renderedMainView === "thread" || renderedMainView === "harness") &&
-    Boolean(renderedPanelThreadId)
+  const standardDraftPanelMounted = renderedMainView === "product" && Boolean(draftPanelThreadId && draftPanelThreadId === activeThreadId)
+  const standardRightPanelMounted = standardDraftPanelMounted ||
+    (!isAgentFocusActive && !rightPanelCollapsed &&
+      (renderedMainView === "thread" || renderedMainView === "harness") && Boolean(renderedPanelThreadId))
   const usePreviewDrawer = !standardRightPanelMounted || btwTabsVisible
   const mainPreviewThreadId = renderedMainView === "thread" ? activeThreadId : null
   const lastMainPreviewThread = useRef<string | null>(null)
@@ -86,6 +93,7 @@ export function ResourcePanelOverlay({
   const detachBrowser = useCallback(() => {
     if (!ownsBrowserRef.current) return
     ownsBrowserRef.current = false
+    getBrowserPageConfirmation()?.onCancel({ closeDrawer: false })
     const detach = window.api?.browser?.detach
     if (typeof detach !== "function") return
     void detach().catch((error) => {
@@ -136,6 +144,7 @@ export function ResourcePanelOverlay({
   const canDockPreview = restoreThreadPreview && renderedMainView === "thread" && Boolean(activeThreadId) &&
     !isAgentFocusActive && !btwTabsVisible
   const dockFilePreview = canDockPreview && previewsMainFile
+  useDesignCanvasOcclusion(drawerVisible)
   const overlayThreadId = drawerFromSide ? btwThreadId : (filePreviewThreadId ?? activeThreadId)
   const previewRequest = drawerFromSide ? sidePreviewRequest : parentPreviewRequest
   const clearPreviewRequest = drawerFromSide ? clearSidePreview : clearParentPreview
@@ -153,11 +162,12 @@ export function ResourcePanelOverlay({
     detachBrowser()
   }, [clearParentPreview, clearSidePreview, detachBrowser])
   const closeFromUser = useCallback(() => {
-    if (mode === "browser") getBrowserPageConfirmation()?.onCancel()
+    if (overlayThreadId) invalidateOpenResourcePreviewIntent(overlayThreadId)
+    if (mode === "browser") getBrowserPageConfirmation()?.onCancel({ closeDrawer: false })
     if (mode === "preview" && drawerOwner) updateThreadPreview(drawerOwner, { drawerOpen: false })
     if (dockFilePreview && previewFullscreen) onPreviewFullscreenChange?.(false)
     close()
-  }, [close, dockFilePreview, drawerOwner, mode, onPreviewFullscreenChange, previewFullscreen])
+  }, [close, dockFilePreview, drawerOwner, mode, overlayThreadId, onPreviewFullscreenChange, previewFullscreen])
 
   const closeWorkflowBrowser = useCallback((requestedThreadId?: string) => {
     const state = useAppStore.getState()
@@ -190,11 +200,11 @@ export function ResourcePanelOverlay({
     () =>
       onCloseResourcePanelOverlay((requestedMode) => {
         if (requestedMode === "browser" && closeWorkflowBrowser()) return
-        if (requestedMode && requestedMode !== mode) return
-        if (mode === "preview") closeFromUser()
-        else close()
+        if (requestedMode && requestedMode !== mode &&
+            !(requestedMode === "browser" && ownsBrowserRef.current)) return
+        closeFromUser()
       }),
-    [close, closeFromUser, closeWorkflowBrowser, mode]
+    [closeFromUser, closeWorkflowBrowser, mode]
   )
 
   useEffect(() => {
@@ -211,9 +221,9 @@ export function ResourcePanelOverlay({
     () =>
       onDestroyOpenBrowserResourcePanel(() => {
         if (!open || mode !== "browser") return
-        closeFromUser()
+        close()
       }),
-    [closeFromUser, mode, open]
+    [close, mode, open]
   )
 
   useLayoutEffect(() => {
@@ -273,6 +283,8 @@ export function ResourcePanelOverlay({
       }
       if (standardRightPanelMounted && !(btwTabsVisible && nextMode === "preview")) {
         close()
+        if (nextMode === "browser" && activeThreadId && options?.browserUrl)
+          requestStandardBrowserNavigation(activeThreadId, options.browserUrl)
         setRightModule(nextMode)
         if (options?.filePreview) emitOpenResourcePreview(options.filePreview)
         return false
@@ -298,16 +310,22 @@ export function ResourcePanelOverlay({
     [activeThreadId, btwTabsVisible, close, closeFromUser, detachBrowser, drawerOwner, mainPreviewThreadId, mode, open, restoreThreadPreview, setRightModule, standardRightPanelMounted, workflowInspectorThreadId]
   )
 
+  useLayoutEffect(() => {
+    const pending = useStandardBrowserNavigation.getState().pending
+    if (pending && (!standardRightPanelMounted || rightModule !== "browser" || pending.threadId !== activeThreadId))
+      consumeStandardBrowserNavigation(pending.id)
+  }, [activeThreadId, rightModule, standardRightPanelMounted])
+
   useEffect(() => {
-    return onOpenResourcePanelOverlay((detail) =>
-      selectMode(detail.mode, {
-        ownerThreadId: detail.ownerThreadId,
-        browserUrl: detail.browserUrl,
-        inlinePreview: detail.inlinePreview,
-        filePreview: detail.filePreview
-      })
-    )
-  }, [selectMode])
+    return onOpenResourcePanelOverlay(detail => {
+      const route = useAppStore.getState()
+      if (detail.ownerThreadId && (detail.ownerThreadId !== activeThreadId || route.mainView !== renderedMainView)) return false
+      if (detail.mode === "browser" && detail.ownerThreadId && detail.browserUrl &&
+          (isAgentFocusActive || btwTabsVisible || route.showCustomizeView || getBrowserPageConfirmation() || route.currentThreadId !== detail.ownerThreadId)) return false
+      selectMode(detail.mode, detail)
+      return true
+    })
+  }, [activeThreadId, btwTabsVisible, isAgentFocusActive, renderedMainView, selectMode])
 
   const handleBrowserPanelRequest = useCallback((threadId: string | null, panelWidth?: number | "default") => {
     if (!btwTabsVisible) {
@@ -361,7 +379,7 @@ export function ResourcePanelOverlay({
     mainView: renderedMainView,
     rightPanelCollapsed,
     isAgentFocusActive,
-    overlayModule: drawerVisible ? mode : null,
+    overlayModule: drawerVisible ? mode : standardDraftPanelMounted && rightModule === "browser" ? "browser" : null,
     overlayThreadId,
     workflowBrowserVisible: workflowBrowser,
     onRequestBrowserPanel: handleBrowserPanelRequest
@@ -381,7 +399,7 @@ export function ResourcePanelOverlay({
       matchSideChatWidth={restoreThreadPreview && sideChatSplit && previewsMainFile}
       dockedSidebarWidth={dockFilePreview ? sidebarWidth : undefined}
       maximized={dockFilePreview && previewFullscreen}
-      defaultWidth={mode === "browser" ? "55%" : 720}
+      defaultWidth={mode === "browser" ? `${BROWSER_DEFAULT_WIDTH_PERCENT}%` : 720}
       widthRestoreEvent={mode === "browser" ? BROWSER_PANEL_RESTORE_WIDTH_EVENT : undefined}
     >
       {(mode === "git" || drawerVisible || (mode === "preview" && !restoreThreadPreview)) && (

@@ -88,6 +88,9 @@ async function main(): Promise<void> {
   let routesReconciledBeforeOnline = false
   let confirmedProactiveRoute: string | null = null
   let mismatchNextPermit = false
+  let waitSession = 0
+  let offerWaitRecovery = false
+  const permitFrames: Envelope[] = []
   let missingRobotHelloCount = 0
   const cardFrames: string[] = []
   const receiptAcks: string[] = []
@@ -140,8 +143,10 @@ async function main(): Promise<void> {
             commandId: envelope.commandId,
             sentAt: new Date().toISOString(),
             payload: {
-              sessionId: "session-1",
+              sessionId: offerWaitRecovery ? "wait-" + (++waitSession) : "session-1",
               principalId: "opaque-principal",
+              ...(offerWaitRecovery && protocolExtensions.includes("desktop-wait-v1")
+                ? { protocolExtensions: ["desktop-wait-v1"] } : {}),
               serverTime: new Date().toISOString(),
               heartbeatIntervalSeconds: 60,
               // Only a gateway with markdown answers the extension; every other
@@ -182,7 +187,8 @@ async function main(): Promise<void> {
             }
           })
         )
-      } else if (envelope.type === "EXECUTION_PERMIT_ACQUIRE") {
+      } else if (envelope.type === "EXECUTION_PERMIT_ACQUIRE" || envelope.type === "EXECUTION_PERMIT_RENEW") {
+        permitFrames.push(envelope)
         connected.send(
           JSON.stringify({
             schemaVersion: 1,
@@ -384,7 +390,8 @@ async function main(): Promise<void> {
     executionStartedAt: null,
     finishedAt: null
   }
-  const permit = await client.acquireExecutionPermit(persistedEvent)
+  const permit = await client.acquireExecutionPermit(persistedEvent, "legacy-must-not-receive-this")
+  assert(!("waitKey" in permitFrames.at(-1)!.payload))
   assert.equal(permit.status, "granted")
   assert.equal(permit.leaseId, "renewed-lease")
 
@@ -478,6 +485,92 @@ async function main(): Promise<void> {
     /同步会话路由/
   )
   legacyAmbiguousClient.stop()
+
+  // Real loopback sockets. Hold the token refresh open and answer during each outage.
+  mismatchNextPermit = false
+  offerWaitRecovery = true
+  const expires = Math.floor(Date.now() / 1000) * 1000 + 60_000
+  let waitToken = unsignedJwt(expires)
+  let releaseRefresh!: () => void
+  const refreshGate = new Promise<void>(resolve => { releaseRefresh = resolve })
+  let refreshing = false
+  const earlyReceipts: string[] = []
+  const epoch = Date.now()
+  const recovering = new ImGatewayWsClient({
+    url: () => `ws://127.0.0.1:${address.port}/ws`,
+    token: () => waitToken,
+    appVersion: "test",
+    now: () => expires - 700 + Date.now() - epoch,
+    onRoutesSynchronized: async () => {
+      if (waitSession !== 2) return
+      socket!.send(JSON.stringify({
+        schemaVersion: 1, type: "CARD_RECEIPT", messageId: "early", sentAt: new Date().toISOString(),
+        payload: { receipt: {
+          schemaVersion: 1, receiptId: "early", interactionId: "question", tag: "choice", kind: "user_input",
+          principalId: persistedEvent.principalId, conversationKey: persistedEvent.conversationKey,
+          feedback: [], occurredAt: new Date().toISOString()
+        } }
+      }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+    },
+    onCardReceipt: receipt => {
+      earlyReceipts.push(recovering.isAuthenticated() ? receipt.receiptId : "before-sync")
+    },
+    onAuthenticationRequired: async () => {
+      refreshing = true
+      await refreshGate
+      waitToken = "refreshed-wait"
+      return true
+    },
+    onRemoteEvent: () => undefined
+  })
+  const key = "00000000-0000-4000-8000-000000000001"
+  const waiting = { ...persistedEvent, state: "waiting_desktop" as const, leaseId: "renewed-lease" }
+  try {
+    recovering.start()
+    await waitFor(() => recovering.isAuthenticated(), "first desktop session")
+    assert.equal((await recovering.acquireExecutionPermit(persistedEvent, key)).status, "granted")
+    assert.equal(permitFrames.at(-1)?.payload.waitKey, key)
+    await waitFor(() => refreshing, "proactive token refresh")
+    for (const cause of ["refresh", "drop"]) {
+      if (cause === "drop") {
+        socket!.terminate()
+        await waitFor(() => !recovering.isAuthenticated(), "disconnected")
+      }
+      const before = permitFrames.length
+      const renew = recovering.renewExecutionPermit(waiting, { key, signal: new AbortController().signal })
+      await new Promise(resolve => setTimeout(resolve, 60))
+      assert.equal(permitFrames.length, before)
+      if (cause === "refresh") releaseRefresh()
+      const permit = await renew
+      assert.equal(permit.status, "granted")
+      assert.equal(permit.sessionId, cause === "refresh" ? "wait-2" : "wait-3")
+      assert.equal(permitFrames.length, before + 1)
+      assert.equal(permitFrames.at(-1)?.payload.waitKey, key)
+      assert.equal(permitFrames.at(-1)?.payload.lastLeaseId, waiting.leaseId)
+      assert(!recovering.confirmDesktopResume(waiting, "wait-1"))
+      assert(recovering.confirmDesktopResume(waiting, permit.sessionId))
+    }
+    assert.deepEqual(earlyReceipts, ["early"])
+    const guarded = { key, signal: new AbortController().signal }
+    const before = permitFrames.length
+    assert.equal((await recovering.renewExecutionPermit({ ...waiting, principalId: "other" }, guarded)).reasonCode,
+      "PRINCIPAL_MISMATCH")
+    assert.equal((await recovering.renewExecutionPermit({ ...waiting, conversationKey: "other" }, guarded)).reasonCode,
+      "BINDING_REVOKED")
+    assert.equal(permitFrames.length, before)
+    socket!.terminate()
+    await waitFor(() => !recovering.isAuthenticated(), "lost connection before explicit stop")
+    const stop = new AbortController()
+    const cancelled = recovering.renewExecutionPermit(waiting, { key, signal: stop.signal })
+    stop.abort(new Error("user stopped"))
+    await assert.rejects(cancelled, /user stopped/)
+    console.log("PASS desktop wait recovery across proactive refresh and transport loss")
+  } finally {
+    releaseRefresh()
+    recovering.stop()
+    offerWaitRecovery = false
+  }
 
   const nearExpiryToken = unsignedJwt(Date.now() + 90_000)
   let nearExpiryRefreshCount = 0

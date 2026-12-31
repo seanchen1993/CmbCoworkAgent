@@ -182,10 +182,38 @@ export async function resolveProjectIdAsync(gitRoot: string): Promise<string> {
 
 export function isMemoryStoragePath(filePath?: string | null): boolean {
   if (!filePath) return false
-  const target = normalizeIdentityPath(filePath)
-  const root = normalizeIdentityPath(MEMORY_ROOT_DIR).replace(/[\\/]+$/, "")
+  return underMemoryRoot(normalizeIdentityPath(filePath), normalizeIdentityPath(MEMORY_ROOT_DIR))
+}
+
+function underMemoryRoot(target: string, normalizedRoot: string): boolean {
+  const root = normalizedRoot.replace(/[\\/]+$/, "")
   const separator = process.platform === "win32" ? "\\" : sep
   return target === root || target.startsWith(`${root}${separator}`)
+}
+
+/** Resolve the root once per write check. A missing destination still needs a lexical check. */
+export async function includesMemoryStoragePath(
+  paths: Iterable<string>,
+  lockedPhysicalPath?: string
+): Promise<boolean> {
+  async function identity(value: string): Promise<string> {
+    const absolute = resolve(value)
+    const real = await realpathAsync(absolute).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return absolute
+      throw error
+    })
+    return process.platform === "win32" ? real.toLowerCase() : real
+  }
+  const root = await identity(MEMORY_ROOT_DIR)
+  for (const candidate of paths) {
+    // Only the exact path supplied by the file lock is already resolved. Aliases
+    // and the memory root must be resolved afresh, even on a second edit check.
+    const target = candidate === lockedPhysicalPath
+      ? process.platform === "win32" ? candidate.toLowerCase() : candidate
+      : await identity(candidate)
+    if (underMemoryRoot(target, root)) return true
+  }
+  return false
 }
 
 function isValidProjectId(projectId: string): boolean {

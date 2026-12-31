@@ -408,6 +408,74 @@ describe("public group turn admission", () => {
     expect(notification.message).toContain("ACTUAL_RESULT")
   })
 
+  it.each(["finish", "stop", "remove"] as const)(
+    "keeps detached commands with their independent room executor on %s", async action => {
+      const { store, members: [member, other], group } = fixture()
+      const sibling = store.saveGroup({ name: "Other room", memberIds: [member.id] })
+      const cancelled = vi.fn()
+      const dismissQuestion = vi.fn()
+      const launched = new Map<string, BotTask>()
+      const callbacks: BotTask[] = []
+      const host: LocalBotHost = new LocalBotHost(store, {
+        onAvailable: () => () => {},
+        cancelBackground: cancelled,
+        acquire: (_, task) => ({
+          release: vi.fn(),
+          dismissQuestion,
+          execute: async (signal, waiting) => {
+            if (task.origin.kind === "group" && task.botId === member.id) {
+              if (!task.origin.collaborationExecution)
+                return { state: "completed", collaborationExecution: {
+                  title: "Build", goal: "Verify artifacts", parentThreadId: task.threadId
+                } }
+              const id = task.origin.messageId
+              host.commandLifecycle(task.id).accepted({
+                id, threadId: task.threadId, command: "build", cwd: "/group", startedAt: 1000
+              })
+              launched.set(id, task)
+              host.publishGroupMessage(task.id, "progress", "Started")
+            } else if (task.origin.kind === "notification") {
+              callbacks.push(task)
+              if (task.origin.groupId === group.id) {
+                waiting(true)
+                await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))
+              }
+            }
+            return { state: "completed", result: BOT_GROUP_PASS, explicitGroupMessages: true }
+          }
+        })
+      }, Number.POSITIVE_INFINITY)
+      hosts.push(host)
+      for (const room of [group, sibling]) {
+        host.sendGroup({ groupId: room.id, requestId: room.id, text: "Build", targetBotIds: [member.id] })
+        await vi.waitFor(() => expect(launched.has(room.id) && store.getTask(launched.get(room.id)!.id).state).toBe("completed"))
+      }
+      const thread = launched.get(group.id)!.threadId
+      expect(thread).toContain("-work-")
+      expect(host.snapshot().backgroundThreads).toContain(thread)
+      if (action === "stop") host.stopGroup(group.id)
+      if (action === "remove")
+        host.saveGroup({ name: group.name, memberIds: [other.id] }, { id: group.id, version: group.version })
+      if (action !== "finish") expect(cancelled).toHaveBeenCalledWith(thread)
+      expect(cancelled).not.toHaveBeenCalledWith(launched.get(sibling.id)!.threadId)
+      expect(cancelled).not.toHaveBeenCalledWith(member.threadId)
+      for (const [id, task] of launched) {
+        host.commandLifecycle(task.id).settled({
+          id, threadId: task.threadId, output: "done", exitCode: 0, truncated: false, cancelled: false
+        })
+      }
+      const expected = action === "finish" ? [thread, launched.get(sibling.id)!.threadId] : [launched.get(sibling.id)!.threadId]
+      await vi.waitFor(() => expect(callbacks.map(task => task.threadId).sort()).toEqual(expected.sort()))
+      expect(store.recentTasks().filter(task => task.origin.kind === "notification")).toHaveLength(expected.length)
+      if (action === "finish") {
+        host.sendGroup({ groupId: group.id, requestId: "another", text: "New post", targetBotIds: [other.id] })
+        expect(dismissQuestion).not.toHaveBeenCalled()
+        expect(store.pendingTasksForThread(thread).map(task => task.state)).toEqual(["waiting_user"])
+        host.stopGroup(group.id)
+      }
+    }
+  )
+
   it("delivers an explicit peer handoff while the sender's background command is running", () => {
     const f = fixture()
     f.send("background-handoff", f.members.map((bot) => bot.id))

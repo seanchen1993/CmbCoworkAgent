@@ -41,6 +41,7 @@ it.each([false, true])("resumes an owned workflow handoff on partial results wit
   const { db, store, host, a, b, root, peer, run } = fixture()
   store.settle(root.id, "completed", null, "Delegated")
   store.settle(peer.id, "completed", null, "Workflow started")
+  expect(store.hasPendingPeerDelivery(root)).toBe(true)
   let notice = host.enqueueNotification(b.id, peer.threadId, "workflow", run.runId, "Verify results", undefined, run.startedAt)!
   store.transition(notice.id, "running")
   if (nested) {
@@ -81,6 +82,7 @@ it("does not retain a non-collaboration workflow notification as a peer continua
   const run = { threadId: task.threadId, workspacePath: "/synthetic", runId: "own", startedAt: "2026-10-31T00:01:00.000Z" }
   store.acceptWorkflow(task.id, run)
   store.settle(task.id, "completed", null, "Started")
+  expect(store.hasPendingPeerDelivery(task)).toBe(false)
   const notice = host.enqueueNotification(c.id, task.threadId, "workflow", run.runId, "Result", undefined, run.startedAt)!
   store.transition(notice.id, "running")
   const command = { id: "ordinary", threadId: notice.threadId, command: "check", cwd: "/synthetic", startedAt: 1 }
@@ -369,6 +371,7 @@ it("preserves workflow ownership and the stop fence across Store reconstruction"
   store.settle(root.id, "completed", null, "waiting")
   const recovered = new BotStore(db)
   expect(recovered.stoppableCollaborationThreads()).toContain(a.threadId)
+  expect(recovered.workflowThreadIds()).toEqual([run.threadId])
   expect(recovered.workflowReferences()).toEqual([
     expect.objectContaining({ ...run, sourceTaskId: peer.id, suppressed: false })
   ])
@@ -377,7 +380,9 @@ it("preserves workflow ownership and the stop fence across Store reconstruction"
   expect(again.workflowReference(b.threadId, run.runId, run.startedAt)?.suppressed).toBe(true)
   expect(again.getTask(root.id).state).toBe("cancelled")
   expect(() => again.beginDeletion(b.id, b.version)).toThrow("后台任务")
+  expect(again.workflowThreadIds()).toEqual([run.threadId])
   again.retireWorkflow(run)
+  expect(again.workflowThreadIds()).toEqual([])
   expect(again.workflowReferences()).toEqual([])
 })
 

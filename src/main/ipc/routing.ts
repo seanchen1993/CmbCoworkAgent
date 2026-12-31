@@ -1,3 +1,4 @@
+import { notifyModelChanges } from "../models/registry"
 import { IpcMain } from "electron"
 import { getGlobalRoutingMode, setGlobalRoutingMode } from "../storage"
 
@@ -11,5 +12,6 @@ export function registerRoutingHandlers(ipcMain: IpcMain): void {
       throw new Error(`Invalid routing mode: ${String(mode)}`)
     }
     setGlobalRoutingMode(mode)
+    notifyModelChanges()
   })
 }

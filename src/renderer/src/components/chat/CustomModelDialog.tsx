@@ -1,3 +1,12 @@
+import type { ImageInputLimits } from "../../../../shared/chat-image-budget"
+import {
+  IMAGE_INPUT_LIMIT_FIELDS,
+  imageInputLimitsToForm,
+  parseImageInputLimitsForm,
+  type ImageInputLimitsForm
+} from "@/lib/image-input-limits-form"
+import { useDesignCanvasOcclusion } from "@/lib/design-canvas-visibility"
+import { DecisionModelForm } from "./DecisionModelForm"
 import { useState, useEffect } from "react"
 import { Eye, EyeOff, Info, Loader2, Lock, Plus, RotateCcw, Trash2, Zap } from "lucide-react"
 import {
@@ -9,6 +18,7 @@ import {
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { ToggleThumb } from "@/components/ui/toggle-thumb"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
@@ -21,6 +31,7 @@ import {
 
 interface CustomModelDialogProps {
   open: boolean
+  initialDecisionTab?: boolean
   selectedModelId?: string
   onModelSaved?: (modelId: string) => void
   onOpenChange: (open: boolean) => void
@@ -45,7 +56,9 @@ interface CustomConfig {
   temperatureInput: string
   topPInput: string
   topKInput: string
+  imageInputLimitsForm: ImageInputLimitsForm
   imageInput: boolean
+  inputDeclared: boolean
   interleavedThinking: boolean
   enableThinking: boolean
   enableThinkingEffort: boolean
@@ -85,7 +98,9 @@ interface CustomModelItem {
   temperature?: number
   topP?: number
   topK?: number
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   interleavedThinking?: boolean
   enableThinking?: boolean
   enableThinkingEffort?: boolean
@@ -163,6 +178,8 @@ function emptyConfig(limits: TokenLimits): CustomConfig {
     topPInput: "",
     topKInput: "",
     imageInput: false,
+    inputDeclared: false,
+    imageInputLimitsForm: imageInputLimitsToForm(),
     interleavedThinking: false,
     enableThinking: false,
     enableThinkingEffort: false,
@@ -189,6 +206,8 @@ function configFromItem(item: CustomModelItem, limits: TokenLimits): CustomConfi
     topPInput: String(item.topP ?? ""),
     topKInput: String(item.topK ?? ""),
     imageInput: item.inputModalities?.includes("image") === true,
+    inputDeclared: item.inputModalitiesDeclared ?? Boolean(item.inputModalities?.includes("image")),
+    imageInputLimitsForm: imageInputLimitsToForm(item.imageInputLimits),
     interleavedThinking:
       defaultInterleavedThinkingForModel(item.model) && (item.interleavedThinking ?? true),
     enableThinking: item.enableThinking === true,
@@ -305,13 +324,60 @@ function getTopKError(value: string, limits: TokenLimits): string | null {
   return null
 }
 
+function ModelTabs({
+  initialDecisionTab,
+  title,
+  description,
+  busy,
+  close,
+  children
+}: {
+  initialDecisionTab: boolean
+  title: string
+  description: string
+  busy: boolean
+  close: () => void
+  children: React.ReactNode
+}): React.JSX.Element {
+  const [tab, setTab] = useState(initialDecisionTab ? "decision" : "chat")
+  return (
+    <DialogContent className="sm:max-w-[760px] max-h-[85vh] flex flex-col gap-3 p-4">
+      <DialogHeader className="space-y-1">
+        <DialogTitle>{tab === "decision" ? "编辑决策模型" : title}</DialogTitle>
+        <DialogDescription>
+          {tab === "decision" ? "最多启用一个决策模型，设置从下一轮任务生效。" : description}
+        </DialogDescription>
+      </DialogHeader>
+      <Tabs className="contents" value={tab} onValueChange={setTab}>
+        <TabsList className="w-fit" aria-label="模型类型">
+          <TabsTrigger value="chat">对话模型</TabsTrigger>
+          <TabsTrigger value="decision" disabled={busy}>
+            决策模型
+          </TabsTrigger>
+        </TabsList>
+        <TabsContent
+          value="decision"
+          className="mt-0 flex min-h-0 flex-1 data-[state=inactive]:hidden"
+        >
+          <DecisionModelForm close={close} />
+        </TabsContent>
+        <TabsContent value="chat" className="mt-0 flex min-h-0 flex-1 data-[state=inactive]:hidden">
+          {children}
+        </TabsContent>
+      </Tabs>
+    </DialogContent>
+  )
+}
+
 export function CustomModelDialog({
   open,
+  initialDecisionTab = false,
   selectedModelId,
   onModelSaved,
   onOpenChange,
   showRoutingTier = true
 }: CustomModelDialogProps): React.JSX.Element {
+  useDesignCanvasOcclusion(open)
   const [config, setConfig] = useState<CustomConfig>(() => emptyConfig(FALLBACK_LIMITS))
   const [showKey, setShowKey] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -460,6 +526,11 @@ export function CustomModelDialog({
       ? "显示名称不能重复，请使用不同的显示名称"
       : null
 
+  const parsedImageLimits =
+    config.source === "custom" && config.imageInput
+      ? parseImageInputLimitsForm(config.imageInputLimitsForm)
+      : {}
+
   const canSave =
     config.name.trim() &&
     config.baseUrl.trim() &&
@@ -471,7 +542,8 @@ export function CustomModelDialog({
     !temperatureError &&
     !topPError &&
     !topKError &&
-    !duplicateNameError
+    !duplicateNameError &&
+    !parsedImageLimits.error
 
   const canTest =
     !config.unavailableReason &&
@@ -534,6 +606,7 @@ export function CustomModelDialog({
       else if (topPError) setFormError(topPError)
       else if (topKError) setFormError(topKError)
       else if (duplicateNameError) setFormError(duplicateNameError)
+      else if (parsedImageLimits.error) setFormError(parsedImageLimits.error)
       return
     }
     setSaving(true)
@@ -573,7 +646,8 @@ export function CustomModelDialog({
       } else {
         const result = await window.api.models.upsertCustomConfig({
           id: config.id,
-          inputModalities: config.imageInput ? ["text", "image"] : ["text"],
+          inputModalities: config.imageInput ? ["text", "image"] : config.inputDeclared ? ["text"] : undefined,
+          imageInputLimits: parsedImageLimits.limits,
           name: config.name.trim(),
           baseUrl: config.baseUrl.trim(),
           model: config.model.trim(),
@@ -690,20 +764,20 @@ export function CustomModelDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[760px] max-h-[85vh] flex flex-col gap-3 p-4">
-        <DialogHeader className="space-y-1">
-          <DialogTitle>
-            {config.source === "builtin" ? "编辑内置模型参数" : "编辑模型配置"}
-          </DialogTitle>
-          <DialogDescription>
-            {config.source === "builtin"
-              ? config.lockedFields?.includes("maxTokens")
-                ? `${managedFields}和 ${Number(config.maxTokensInput) / 1_000}k 上下文窗口由系统管理。`
-                : `${managedFields}由系统管理。可调整上下文、采样、思考和路由参数。`
-              : "配置兼容 OpenAI 接口格式的模型服务。"}
-          </DialogDescription>
-        </DialogHeader>
-
+      <ModelTabs
+        key={String(open)}
+        initialDecisionTab={initialDecisionTab}
+        busy={saving || deleting || testing}
+        close={() => onOpenChange(false)}
+        title={config.source === "builtin" ? "编辑内置模型参数" : "编辑模型配置"}
+        description={
+          config.source === "builtin"
+            ? config.lockedFields?.includes("maxTokens")
+              ? `${managedFields}和 ${Number(config.maxTokensInput) / 1_000}k 上下文窗口由系统管理。`
+              : `${managedFields}由系统管理。可调整上下文、采样、思考和路由参数。`
+            : "配置兼容 OpenAI 接口格式的模型服务。"
+        }
+      >
         <div className="min-h-0 flex-1 grid grid-cols-[220px_1fr] gap-4">
           <div className="rounded-md border border-border p-2">
             <div className="mb-1.5 flex items-center justify-between">
@@ -903,10 +977,56 @@ export function CustomModelDialog({
 
               {config.source === "custom" && (
                 <label className="flex items-center gap-2 text-sm">
-                  <input type="checkbox" checked={config.imageInput}
-                    onChange={event => setConfig({ ...config, imageInput: event.target.checked })} />
-                  此端点支持图片输入
+                  端点输入能力
+                  <select value={config.imageInput ? "vision" : config.inputDeclared ? "text" : "undeclared"}
+                    className="rounded border bg-background px-2 py-1"
+                    onChange={event => setConfig({ ...config, imageInput: event.target.value === "vision",
+                      inputDeclared: event.target.value !== "undeclared" })}>
+                    <option value="undeclared">未声明</option>
+                    <option value="text">仅文字</option>
+                    <option value="vision">文字和图片</option>
+                  </select>
                 </label>
+              )}
+
+              {config.source === "custom" && config.imageInput && (
+                <details className="space-y-2 text-sm">
+                  <summary className="cursor-pointer">图片输入高级限制（可选）</summary>
+                  <p className="text-xs text-muted-foreground">
+                    留空表示未声明模型限制，应用保护仍有效。数量最多 256 张，每张最多 2 MiB，
+                    图片合计最多 24 MiB，完整请求最多 32 MiB；声明更小限制时以更小值为准。
+                    每张图片估算 Tokens 用于本地上下文预算，不是服务端实际计费值。
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    {IMAGE_INPUT_LIMIT_FIELDS.map(({ key, label, placeholder }) => (
+                      <label key={key} className="space-y-1 text-xs text-muted-foreground">
+                        <span>{label}</span>
+                        <Input
+                          aria-label={label}
+                          type="text"
+                          inputMode="numeric"
+                          className="h-8"
+                          value={config.imageInputLimitsForm[key]}
+                          placeholder={placeholder}
+                          onChange={(event) =>
+                            setConfig({
+                              ...config,
+                              imageInputLimitsForm: {
+                                ...config.imageInputLimitsForm,
+                                [key]: event.target.value
+                              }
+                            })
+                          }
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  {parsedImageLimits.error && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {parsedImageLimits.error}
+                    </p>
+                  )}
+                </details>
               )}
 
               <details className="space-y-2" key={config.id ?? "new-model"}>
@@ -1158,7 +1278,7 @@ export function CustomModelDialog({
                       {isDefaultModel ? "已设为默认" : "未设为默认"}
                     </div>
                     <p className="text-xs leading-tight text-muted-foreground">
-                      新开的会话会优先选择这个模型
+                      新会话的模型优先级可在「通用 → 聊天」中设置
                     </p>
                   </div>
                   <button
@@ -1315,7 +1435,7 @@ export function CustomModelDialog({
             </div>
           </div>
         </div>
-      </DialogContent>
+      </ModelTabs>
     </Dialog>
   )
 }

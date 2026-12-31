@@ -8,12 +8,13 @@ import { captureThreadIncarnation } from "../services/thread-incarnation"
 import { BotStore } from "./store"
 import { LocalBotHost } from "./host"
 import { BOT_FORK_DELIVERY_BOUNDARY, botHistoryHidesTitle, botHistoryInputProjection, botHistoricalMessageReader,
-  botLegacyHistoryRequests, historicalMessageImageInputs, decorateBotHistoryPage, deleteBotThreadHistory, protectedBotHistoryTitle,
+  botLegacyHistoryRequests, historicalMessageDocumentInputs, historicalMessageImageInputs, decorateBotHistoryPage, deleteBotThreadHistory, protectedBotHistoryTitle,
   setBotHistoryInputSource } from "./history-input-projection"
-import { formatBotMessageReply } from "../../shared/bots/message-reply"
+import { botAttachmentReceiptStatus, formatBotMessageReply } from "../../shared/bots/message-reply"
 import type { BotMessageReply } from "../../shared/bots/contracts"
 import { parseBotHistoryFileDelivery } from "../../shared/bots/file-delivery"
 import { canonicalBotMessageInput } from "../../shared/bots/message-mentions"
+import { projectTextBotAttachments } from "./attachment-delivery"
 
 afterEach(() => setBotHistoryInputSource(undefined))
 
@@ -132,36 +133,111 @@ it("keeps exact sent image inputs in native history across detachment without fo
     const work = store.conversations.prepare({ botId: bot.id, operationId: "image-link", conversation: ref,
       title: "Native images", goal: "Continue" })
     store.conversations.bound(bot.id, work.id, ref)
-    const file = store.retainInputFile(bot.id, { filename: "chart.png", filePath: "", content: "",
-      size: 3, mimeType: "image/png", truncated: false }, "/retained/chart.png", work.id)
-    const { attachmentModelBlocks } = buildAttachmentMessageParts([file], true)
+    const files = Array.from({ length: 256 }, (_, index) => store.retainInputFile(bot.id, {
+      filename: "chart-" + index + ".png", filePath: "", content: "",
+      size: 3, mimeType: "image/png", truncated: false
+    }, "/retained/chart-" + index + ".png", work.id)).reverse()
+    const ids = files.map(file => file.botInputId!)
+    const { attachmentModelBlocks } = buildAttachmentMessageParts(files, true)
     const task = store.enqueue({ botId: bot.id, workId: work.id, requestId: "sent", message: attachmentModelBlocks,
-      inputFileIds: [file.botInputId!] })
+      inputFileIds: ids })
     store.transition(task.id, "running")
     store.acceptDesktopImageInput(task.id)
     store.settle(task.id, "completed", null)
+    const note = store.retainInputFile(bot.id, { filename: "readme.txt", filePath: "", content: "note",
+      size: 4, mimeType: "text/plain", truncated: false }, "/retained/readme.txt", work.id)
+    const text = store.enqueue({ botId: bot.id, workId: work.id, requestId: "text",
+      message: buildAttachmentMessageParts([note]).attachmentModelBlocks.trim(), inputFileIds: [note.botInputId!] })
+    store.transition(text.id, "running")
+    store.settle(text.id, "completed", null)
     setBotHistoryInputSource({ works: id => store.desktopDeliveryWorks(id), inputs: () => new Map(),
-      origins: (id, incarnation, ids, nativeRow) => store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow),
-      imageInput: (botId, workId, message, input) => store.desktopMessageImageInput(botId, input, message, workId) })
+      origins: (id, incarnation, ids, nativeRow, purpose) =>
+        store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow, purpose),
+      imageInputs: (botId, workId, message, purpose) => store.desktopMessageImageInputs(botId, message, workId, purpose) })
+    const queries = vi.spyOn(db, "prepare")
     const page = { messages: [{ id: "sent", role: "user", content: "Read", created_at: new Date() }] } as
       { messages: import("../types").Message[] }
     const check = async () => {
       const decorated = await decorateBotHistoryPage(ref.threadId, page, () => row)
       expect(decorated.messages[0].botHistoryInputOrigin).toEqual({ hasInputImages: true })
-      expect(historicalMessageImageInputs(ref.threadId, row, "sent").map(input => input.id)).toEqual([file.botInputId])
+      queries.mockClear()
+      expect(historicalMessageImageInputs(ref.threadId, row, "sent").map(input => input.id)).toEqual(ids)
+      expect(queries.mock.calls.length).toBeLessThan(20)
       expect(historicalMessageImageInputs(ref.threadId, row, "copied-text")).toEqual([])
+      expect(historicalMessageImageInputs(ref.threadId, row, "text")).toEqual([])
+      expect(historicalMessageDocumentInputs(ref.threadId, row, "text").map(f => f.id)).toEqual([note.botInputId])
+      expect(historicalMessageDocumentInputs(ref.threadId, { ...row, metadata: "{}" }, "text")).toEqual([])
+      expect(historicalMessageDocumentInputs(ref.threadId, row, "copied-text")).toEqual([])
       expect(historicalMessageImageInputs("other-thread", row, "sent")).toEqual([])
       expect(historicalMessageImageInputs(ref.threadId, { ...row, metadata: "{}" }, "sent")).toEqual([])
     }
     await check()
     store.conversations.beginDetach(bot.id, work.id, store.getWork(bot.id, work.id).version)
     expect(historicalMessageImageInputs(ref.threadId, row, "sent")).toEqual([])
+    expect(historicalMessageDocumentInputs(ref.threadId, row, "text")).toEqual([])
     store.conversations.detached(bot.id, work.id)
     await check()
     const next = store.conversations.prepare({ botId: bot.id, operationId: "image-relink", conversation: ref,
       title: "Second work", goal: "Continue" })
     store.conversations.bound(bot.id, next.id, ref)
-    expect(() => store.desktopMessageImageInput(bot.id, file.botInputId!, "sent", next.id)).toThrow()
+    expect(() => store.desktopMessageImageInput(bot.id, ids[0], "sent", next.id)).toThrow()
+    await check()
+  } finally { db.close() }
+})
+
+it("keeps attachment transport outcomes after unlink and after archiving the live tasks", async () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  let now = 1000
+  const store = new BotStore(db, () => ++now)
+  try {
+    const bot = store.create({ name: "Reader", instructions: "", color: "#123456", modelRef: null })
+    const row = { created_at: 1, metadata: '{"cmb_thread_incarnation":"original"}' }
+    const ref = { kind: "local_thread" as const, threadId: "receipt-history", incarnation: captureThreadIncarnation(row) }
+    const work = store.conversations.prepare({ botId: bot.id, operationId: "link", conversation: ref,
+      title: "Read report", goal: "Review the figures" })
+    store.conversations.bound(bot.id, work.id, ref)
+    store.attachmentEndpoint = () => ({ modelId: "custom:text", capability: "text" })
+    const expected = ["rejected", "unknown", "not-attempted", "confirmed", "stopped-unconfirmed", "stopped-unsent"] as const
+    for (const outcome of expected) {
+      const file = store.retainInputFile(bot.id, { filename: "report.docx", filePath: "", content: "42",
+        size: 16, mimeType: "application/docx", truncated: false, embeddedImageCount: 1,
+        textSource: { firstAuthorOffset: 0 } }, "/retained/report", work.id)
+      const ids = [file.botInputId!]
+      const recipients = store.preflightAttachments({ botId: bot.id, workId: work.id, inputIds: ids, userText: "" })
+      const task = store.enqueue({ botId: bot.id, workId: work.id, requestId: outcome, inputFileIds: ids,
+        message: buildAttachmentMessageParts([file]).attachmentModelBlocks.trim(), attachmentSubmission: { userText: "", recipients } })
+      store.transition(task.id, "running")
+      if (outcome !== "not-attempted" && outcome !== "stopped-unsent") store.attachmentTransportEvent(task.id, "attempt")
+      if (outcome === "rejected") store.attachmentTransportEvent(task.id, "rejected", 400)
+      if (outcome === "confirmed") store.attachmentTransportEvent(task.id, "confirmed")
+      store.transition(task.id, outcome.startsWith("stopped-") ? "cancelled" : outcome === "confirmed" ? "completed" : "failed")
+      const live = store.getTask(task.id)
+      assert.ok(live.origin.kind === "user")
+      expect(botAttachmentReceiptStatus(live.origin, live.state)).toBe(outcome)
+    }
+    setBotHistoryInputSource({ works: id => store.desktopDeliveryWorks(id), inputs: () => new Map(),
+      origins: (id, incarnation, ids, nativeRow) => store.historicalMessageOrigins(id, incarnation, ids, true, nativeRow) })
+    const check = async () => {
+      const page: { messages: import("../types").Message[] } = {
+        messages: expected.map(id => ({ id, role: "user", content: "report", created_at: new Date(1) }))
+      }
+      const decorated = await decorateBotHistoryPage(ref.threadId, page, () => row)
+      expect(decorated.messages.map(m => m.botHistoryInputOrigin?.attachmentDeliveryStatus)).toEqual(expected)
+      expect(decorated.messages.every(m => m.botHistoryInputOrigin?.hasInputImages)).toBe(true)
+      expect(decorated.messages.every(m => m.botHistoryInputOrigin?.attachmentDelivery?.omittedImages === 1)).toBe(true)
+    }
+    await check()
+    store.conversations.beginDetach(bot.id, work.id, store.getWork(bot.id, work.id).version)
+    store.conversations.detached(bot.id, work.id)
+    await check()
+    now += 32 * 86400000
+    for (let i = 0; i < 101; i++) {
+      const later = store.enqueue({ botId: bot.id, requestId: `later-${i}`, message: "Later" })
+      store.transition(later.id, "running")
+      store.transition(later.id, "completed")
+    }
+    expect(store.pruneTaskHistory()).toBeGreaterThanOrEqual(expected.length)
+    expect(db.exec("SELECT count(*) FROM bot_exchange_archive WHERE work_id=?", [work.id])[0].values[0][0]).toBe(expected.length)
     await check()
   } finally { db.close() }
 })
@@ -666,6 +742,84 @@ try {
   db.close()
 }
 
+})
+
+it("erases frozen attachment submissions and scopes from archived create and live send receipts without changing retry identities", () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  let now = 10_000
+  try {
+    const store = new BotStore(db, () => ++now)
+    const bot = store.create({ name: "Owner", instructions: "", color: "#123456", modelRef: null })
+    store.attachmentEndpoint = () => ({ modelId: "fixture-text", capability: "text" })
+    const file = store.retainInputFile(bot.id, { filename: "private.png", mimeType: "image/png",
+      filePath: "", size: 5, content: "", truncated: false }, "/owned/private.png")
+    const ids = [file.botInputId!], skill = { name: "Review", path: "/skills/review/SKILL.md" }
+    const freeze = (userText: string) => ({ userText, allowTextOnly: true,
+      recipients: store.preflightAttachments({ botId: bot.id, userText, inputIds: ids, allowTextOnly: true }) })
+    const submission = freeze("Private original work goal")
+    const input = { botId: bot.id, operationId: "frozen-create", title: "Review", goal: submission.userText,
+      explicitSkill: skill, inputFileIds: ids, attachmentSubmission: submission }
+    const { task: cold, work } = store.createWork(input)
+    store.transition(cold.id, "running")
+    store.beginInputPreparation(cold.id)
+    store.recordPreparedInput(cold.id, projectTextBotAttachments(cold, store.inputFiles(bot.id, ids)))
+    store.attachmentTransportEvent(cold.id, "attempt")
+    store.attachmentTransportEvent(cold.id, "confirmed")
+    store.transition(cold.id, "cancelled")
+    now += 32 * 86_400_000
+    for (let i = 0; i < 101; i++) {
+      const tail = store.enqueue({ botId: bot.id, requestId: "tail-" + i, message: "Keep main history" })
+      store.transition(tail.id, "cancelled")
+    }
+    store.pruneTaskHistory()
+    expect(db.exec("SELECT id FROM bot_exchange_archive WHERE id=?", [cold.id])[0].values).toEqual([[cold.id]])
+
+    const followUp = freeze("Inspect the follow-up in the existing work")
+    const source = store.enqueue({ botId: bot.id, requestId: "route-follow-up", explicitSkill: skill, inputFileIds: ids,
+      message: followUp.userText + buildAttachmentMessageParts([file]).attachmentModelBlocks, attachmentSubmission: followUp })
+    store.transition(source.id, "running")
+    store.recordPreparedInput(source.id, projectTextBotAttachments(source, store.inputFiles(bot.id, ids), true))
+    const command = { taskId: source.id, callId: "send", key: "send" }
+    const warm = store.sendWork(command, work.id, "Continue the review")
+    store.transition(warm.id, "cancelled")
+    const receipt = (id: string) => {
+      const [fingerprint, raw] = db.exec("SELECT fingerprint,receipt FROM bot_work_commands WHERE command_id=?", [id])[0].values[0]
+      return { fingerprint, stored: JSON.parse(String(raw)) }
+    }
+    const createId = "create:" + input.operationId, sendId = "tool:" + source.id + ":send"
+    // V2 routes may inline an unavailable original's excerpt in the worker parts.
+    // Exercise both persisted receipt shapes, including rows written by older builds.
+    const parts = JSON.stringify([{ type: "text", text: "SECRET_DOC_EXCERPT" }])
+    db.run("UPDATE bot_tasks SET origin_json=json_set(origin_json,'$.attachmentParts',json(?)) WHERE id=?", [parts, warm.id])
+    db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.task.origin.attachmentParts',json(?)) WHERE command_id=?", [parts, createId])
+    db.run("UPDATE bot_work_commands SET receipt=json_set(receipt,'$.origin.attachmentParts',json(?)) WHERE command_id=?", [parts, sendId])
+    const createBefore = receipt(createId), sendBefore = receipt(sendId)
+    for (const task of [createBefore.stored.task, sendBefore.stored, store.getTask(warm.id)])
+      expect(task.origin.attachmentParts).toEqual(JSON.parse(parts))
+    expect(createBefore.stored.task.origin).toMatchObject({ attachmentSubmission: { userText: submission.userText },
+      attachmentDelivery: submission.recipients[0].scope })
+    expect(sendBefore.stored.origin).toMatchObject({ kind: "work", attachmentDelivery: followUp.recipients[0].scope })
+    const stopping = store.beginWorkDeletion({ botId: bot.id, workId: work.id, threadId: work.threadId,
+      version: store.getWork(bot.id, work.id).version, incarnation: null })
+    const ready = store.advanceWorkDeletion(stopping, "ready")
+    const reopened = new BotStore(db, () => ++now)
+    reopened.advanceWorkDeletion(ready, "deleted")
+
+    const createAfter = receipt(createId), sendAfter = receipt(sendId)
+    expect([createAfter.fingerprint, sendAfter.fingerprint]).toEqual([createBefore.fingerprint, sendBefore.fingerprint])
+    for (const task of [createAfter.stored.task, sendAfter.stored, reopened.getTask(warm.id)]) {
+      expect(task.message).toBe("")
+      expect(task.origin).not.toHaveProperty("attachmentSubmission")
+      expect(task.origin).not.toHaveProperty("attachmentDelivery")
+      expect(task.origin).not.toHaveProperty("attachmentParts")
+    }
+    expect(db.exec("SELECT id FROM bot_exchange_archive WHERE id=?", [cold.id])[0]?.values ?? []).toEqual([])
+    expect(reopened.createWork(input).task).toEqual(createAfter.stored.task)
+    expect(reopened.workSendReceipt(command, work.id, "Continue the review")).toEqual(sendAfter.stored)
+    expect(reopened.sendWork(command, work.id, "Continue the review")).toEqual(sendAfter.stored)
+    expect(reopened.getTask(source.id).origin).toMatchObject({ attachmentSubmission: followUp })
+    expect(JSON.stringify(createAfter.stored)).not.toContain(submission.userText)
+  } finally { db.close() }
 })
 
 it("clears deleted queued work previews and both receipt shapes without erasing newer work or activity clocks", async () => {

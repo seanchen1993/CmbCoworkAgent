@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Clock } from "lucide-react"
 import { MODEL_RETRY_UNLIMITED, type ModelRetryInfo } from "../../../../shared/model-retry-settings"
 
 function formatRemaining(ms: number): string {
@@ -11,7 +12,7 @@ function formatRemaining(ms: number): string {
 
 export function ModelRetryProgress({ retry, surface = "chat" }: {
   retry: ModelRetryInfo
-  surface?: "chat" | "design"
+  surface?: "chat" | "bot" | "design"
 }): React.JSX.Element {
   const { attempt, maxRetries, reason, delayMs, phase, retryAt, deadlineAt } = retry
   const [clock, setClock] = useState(Date.now)
@@ -37,7 +38,9 @@ export function ModelRetryProgress({ retry, surface = "chat" }: {
     <div className={`flex items-start gap-2 border text-xs ${surface === "design"
       ? "mb-2 rounded-[9px] border-status-warning bg-[color-mix(in_srgb,var(--status-warning)_10%,var(--background-elevated))] px-[9px] py-[7px] leading-[1.45] text-status-warning"
       : "rounded-md border-status-warning/30 bg-status-warning/10 px-3 py-2 text-status-warning-foreground"}`}>
-      <span aria-hidden="true" className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent motion-reduce:animate-none" />
+      {surface === "bot"
+        ? <Clock aria-hidden="true" className="mt-0.5 size-3 shrink-0 text-status-warning" />
+        : <span aria-hidden="true" className="mt-0.5 inline-block size-3 shrink-0 animate-spin rounded-full border-2 border-status-warning border-t-transparent motion-reduce:animate-none" />}
       <span role="status" aria-atomic="true" className="sr-only">
         {reason}，{announcement}{endTime && `，重试截至 ${endTime}`}。
       </span>

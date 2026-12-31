@@ -3,7 +3,8 @@
  * 同时收口这类文件专用的去重、扩展名过滤、数量/字符上限控制和路径转换。
  */
 import type { FileAttachment, FileInfo } from "@/types"
-import { attachmentImages, isChatImagePath, isVisualDocumentPath } from "../../../../shared/file-attachment"
+import { attachmentFileLimitError, attachmentImages, isChatImagePath, isVisualDocumentPath, MAX_ATTACHMENT_PICKER_FILES,
+  MAX_ATTACHMENT_TOTAL_CHARS, attachmentSourceBudgetError, type WorkspaceMentionInspection } from "../../../../shared/file-attachment"
 import type { WorkspaceFilePreviewReadResult } from "../../../../shared/workspace-file-preview"
 import { normalizeGitWorkspacePathKey, normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
 import {
@@ -68,9 +69,18 @@ interface ResolveAtFileAttachmentsParams {
   cancelWorkspaceFileReads?: () => void
 }
 
+export interface AtFileEdit {
+  start: number
+  tokenStart: number
+  end: number
+  text: string
+  /** Index in the resolved list, before draft IDs become host receipt IDs. */
+  attachmentIndex: number
+}
+
 interface ResolveAtFileAttachmentsResult {
   cleanedMessage: string
-  textEdits: { start: number; end: number; text: string }[]
+  textEdits: AtFileEdit[]
   attachments: FileAttachment[]
   mentionCountLimitHit: boolean
   mentionAttachmentLimitHit: boolean
@@ -222,6 +232,7 @@ export async function readBoundedWorkspaceMentionFile(params: {
     const result = await params.readPage(offset)
     if (!result.success) return { success: false }
     size = result.size
+    if (attachmentFileLimitError("", size)) return { success: false, size }
     const remaining = maxChars - content.length
     content += result.content.slice(0, remaining)
     if (result.content.length > remaining || content.length >= maxChars) {
@@ -244,22 +255,120 @@ export async function readBoundedWorkspaceMentionFile(params: {
 // 1. 只有真正被转换成附件（或已由现有附件覆盖）的 mention 才会被消费；
 // 2. 失败/不支持/未命中的 @文本 会保留原样，避免功能异常时悄悄吞掉用户输入。
 function stripHandledAtFileMentions(
-  rawMessage: string, handledMentionPaths: ReadonlySet<string>,
+  rawMessage: string, handledMentionPaths: ReadonlyMap<string, number>,
   protectedRanges: readonly { start: number; end: number }[]
 ) {
-  const textEdits: { start: number; end: number; text: string }[] = []
+  const textEdits: AtFileEdit[] = []
   for (const match of rawMessage.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s"]+))/gu)) {
     const start = match.index!, end = start + match[0].length
     const tokenStart = start + (/^\s/u.test(match[0]) ? 1 : 0)
     if (protectedRanges.some((range) => range.start < end && range.end > tokenStart)) continue
     const normalized = normalizeAtFileMentionPath(match[1] ?? match[2])
-    if (!normalized || !handledMentionPaths.has(normalized)) continue
-    textEdits.push({ start, end, text: `${tokenStart > start ? " " : ""}${normalized}` })
+    const attachmentIndex = handledMentionPaths.get(normalized)
+    if (!normalized || attachmentIndex === undefined) continue
+    textEdits.push({ start, tokenStart, end, text: `${tokenStart > start ? " " : ""}${normalized}`, attachmentIndex })
   }
   let cleanedMessage = rawMessage
   for (const edit of [...textEdits].reverse())
     cleanedMessage = cleanedMessage.slice(0, edit.start) + edit.text + cleanedMessage.slice(edit.end)
   return { cleanedMessage, textEdits }
+}
+
+/** Photos need no excerpt. Reserve space for text files before sharing the rest with documents. */
+export function botMentionTextBudgets(paths: readonly string[], initialRemaining: number) {
+  const withText = paths.filter(path => !isChatImagePath(path))
+  let pending = withText.length
+  let required = withText.filter(path => !isVisualDocumentPath(path)).length
+  if (required > initialRemaining) throw new Error("附件内容已达上限，请调整附件后重试。")
+  return (path: string, remaining: number) => {
+    if (isChatImagePath(path)) return 0
+    const visualDocument = isVisualDocumentPath(path)
+    if (!visualDocument) required--
+    const fairShare = Math.floor(remaining / pending)
+    pending--
+    return Math.min(remaining - required, Math.max(visualDocument ? 0 : 1, fairShare))
+  }
+}
+
+/** Only facts enter the draft notice. Submission rereads every original under its own current grant. */
+export async function inspectDraftWorkspaceMentions(files: readonly FileAttachment[], paths: readonly string[], bot: boolean,
+  inspect: (path: string, maxChars: number, existingBytes: number) => Promise<WorkspaceMentionInspection>,
+  fairText = false) {
+  if (paths.length + files.length > MAX_ATTACHMENT_PICKER_FILES) throw new Error("附件超过客户端处理上限")
+  const inspections: WorkspaceMentionInspection[] = []
+  let existingBytes = files.reduce((sum, file) => sum + file.size, 0)
+  let remaining = MAX_ATTACHMENT_TOTAL_CHARS - files.reduce((sum, file) => sum + file.content.length, 0)
+  const budgetFor = bot && !fairText ? botMentionTextBudgets(paths, remaining) : undefined
+  for (const path of paths) {
+    const visual = isChatImagePath(path) || isVisualDocumentPath(path)
+    if (!fairText && !bot && remaining <= 0 && !visual) continue
+    const budget = fairText ? MAX_ATTACHMENT_TOTAL_CHARS : budgetFor?.(path, remaining) ?? Math.max(0, remaining)
+    const result = await inspect(path, budget, existingBytes)
+    const error = attachmentSourceBudgetError([result], existingBytes)
+    if (error) throw new Error(error)
+    existingBytes += result.size
+    if (!bot && !visual && result.firstAuthorOffset === null) continue
+    if (visual && budget === 0 && !result.imageCount) throw new Error("附件内容已达上限，请调整附件后重试。")
+    inspections.push(result)
+    remaining -= result.chars
+  }
+  return inspections
+}
+
+/** Picked Bot originals and desktop images may use an opaque or empty filePath. */
+function selectedWorkspacePaths(files: readonly FileAttachment[]) {
+  const paths = new Map<string, number>()
+  files.forEach((file, index) => {
+    const source = (file as FileAttachment & { draftWorkspaceJob?: string }).draftWorkspaceJob
+    const path = normalizeGitWorkspacePathKey(source || file.filePath)
+    if (path && !paths.has(path)) paths.set(path, index)
+  })
+  return paths
+}
+
+/** Removing display atoms must never manufacture a path from separate text runs. */
+export function splitWorkspaceTokens(text: string, boundaries: readonly number[]) {
+  const ranges: { start: number; end: number }[] = []
+  if (!boundaries.length) return ranges
+  for (const match of text.matchAll(/(?:^|\s)@(?:"([^"]+)"|([^\s"]+))/gu)) {
+    const start = match.index! + (/^\s/u.test(match[0]) ? 1 : 0)
+    const end = match.index! + match[0].length
+    if (boundaries.some(offset => offset > start && offset < end)) ranges.push({ start, end })
+  }
+  return ranges
+}
+
+/** Use the same selected chips, exact typed paths and non-file mention ranges as submission. */
+export function workspaceMentionDraftView(
+  input: string, protectedRanges: readonly { start: number; end: number }[],
+  selected: readonly MentionedWorkspaceFile[], workspace: string,
+  files: readonly FileInfo[], attachments: readonly FileAttachment[], allowImages = true
+) {
+  let fileText = input
+  for (const range of [...protectedRanges].sort((a, b) => b.start - a.start))
+    fileText = fileText.slice(0, range.start) + " ".repeat(range.end - range.start) + fileText.slice(range.end)
+  // A text-only workspace mention must not acquire pixels during job admission.
+  // Leave HTML to the plain source reader when visual documents are disabled.
+  const eligible = (path: string) => allowImages || (!isChatImagePath(path) && !isVisualDocumentPath(path))
+  const matches = matchedWorkspaceMentions(fileText, files, allowImages).filter(file => eligible(file.path))
+  const paths = new Map<string, string>()
+  const existing = selectedWorkspacePaths(attachments)
+  const add = (path: string) => {
+    const key = normalizeGitWorkspacePathKey(resolveWorkspaceMentionAbsolutePath(workspace, path))
+    if (!existing.has(key)) {
+      existing.set(key, attachments.length + paths.size)
+      paths.set(key, path)
+    }
+    return existing.get(key)!
+  }
+  for (const chip of selected)
+    if (eligible(chip.workspaceFilePath) && isMentionedWorkspaceFileForWorkspace(chip, workspace))
+      add(chip.workspaceFilePath)
+  const { textEdits } = stripHandledAtFileMentions(input,
+    new Map(matches.map(file => [normalizeAtFileMentionPath(file.path), add(file.path)])), protectedRanges)
+  const replacing = selected.filter(file => isMentionedWorkspaceFileForWorkspace(file, workspace) &&
+    paths.has(normalizeGitWorkspacePathKey(file.absolutePath)))
+  return { paths: [...paths.values()], textEdits, replacing }
 }
 
 // 这里把“用户输入的 @文件”统一折算成最终附件列表：
@@ -292,9 +401,9 @@ export async function resolveAtFileAttachments(
     let fileText = rawMessage
     for (const range of [...protectedRanges].sort((a, b) => b.start - a.start))
       fileText = fileText.slice(0, range.start) + " ".repeat(range.end - range.start) + fileText.slice(range.end)
-    const matchedMentions = workspacePath ? matchedWorkspaceMentions(fileText, workspaceFiles, allowImages) : []
+    const matchedMentions = workspacePath ? matchedWorkspaceMentions(fileText, workspaceFiles, allowImages || Boolean(readWorkspaceAttachment)) : []
     const currentAttachments = attachments.length > 0 ? [...attachments] : []
-    const existingAttachmentPaths = new Set(currentAttachments.map((item) => normalizeGitWorkspacePathKey(item.filePath)))
+    const existingAttachmentPaths = selectedWorkspacePaths(currentAttachments)
     let currentAttachmentChars = currentAttachments.reduce(
       (sum, item) => sum + item.content.length,
       0
@@ -303,7 +412,7 @@ export async function resolveAtFileAttachments(
     let mentionAttachmentLimitHit = false
     // warningMessage 只做“非致命提醒”，不影响最终发送。
     let warningMessage: string | undefined
-    const handledMentionPaths = new Set<string>()
+    const handledMentionPaths = new Map<string, number>()
     // 用绝对路径做 key，可以把“手选的 mention”和“手打的 @path”合并成一份最终附件。
     const mentionCandidates = new Map<
       string,
@@ -333,7 +442,7 @@ export async function resolveAtFileAttachments(
     // 先纳入输入框里已经通过 popover 选中过的 @文件，保证它们优先参与去重和带入。
     for (const mentionFile of mentionedFiles) {
       if (isChatImagePath(mentionFile.workspaceFilePath) || (allowImages && isVisualDocumentPath(mentionFile.workspaceFilePath))) {
-        if (!allowImages) throw new Error("@图片不适用于当前会话，请重新选择附件。")
+        if (!allowImages && !readWorkspaceAttachment) throw new Error("@图片不适用于当前会话，请重新选择附件。")
         hasImageMention = true
       }
       if (!isMentionedWorkspaceFileForWorkspace(mentionFile, workspacePath)) {
@@ -368,18 +477,18 @@ export async function resolveAtFileAttachments(
     }
 
     if (mentionCandidates.size > 0) {
-      let pendingRetained = readWorkspaceAttachment
-        ? [...mentionCandidates.keys()].filter(path => !existingAttachmentPaths.has(path)).length
-        : 0
-      if (readWorkspaceAttachment && pendingRetained > maxAttachments - currentAttachments.length)
+      const retainedPaths = readWorkspaceAttachment ? [...mentionCandidates.entries()]
+        .filter(([key]) => !existingAttachmentPaths.has(key))
+        .map(([, candidate]) => candidate.mentionFile.workspaceFilePath) : []
+      if (retainedPaths.length > maxAttachments - currentAttachments.length)
         throw new Error(`最多只能发送 ${maxAttachments} 个附件，请调整附件后重试。`)
-      if (pendingRetained > 0 && pendingRetained > maxTotalChars - currentAttachmentChars)
-        throw new Error("附件内容已达上限，请调整附件后重试。")
+      const budgetFor = readWorkspaceAttachment ? botMentionTextBudgets(retainedPaths, maxTotalChars - currentAttachmentChars) : undefined
       for (const [pathKey, { mentionFile, sourcePaths }] of mentionCandidates) {
         // 已经作为显式附件或前序 mention 带入的文件不再重复追加。
-        if (existingAttachmentPaths.has(pathKey)) {
+        const existingIndex = existingAttachmentPaths.get(pathKey)
+        if (existingIndex !== undefined) {
           // 这个路径已经在附件列表里了，说明对应的 mention 文本可以安全消费掉。
-          sourcePaths.forEach((path) => handledMentionPaths.add(path))
+          sourcePaths.forEach(path => handledMentionPaths.set(path, existingIndex))
           continue
         }
 
@@ -393,41 +502,33 @@ export async function resolveAtFileAttachments(
         const visualDocument = isVisualDocumentPath(mentionFile.workspaceFilePath)
         if (allowImages && readWorkspaceImage && (isChatImagePath(mentionFile.workspaceFilePath) || visualDocument)) {
           const remaining = maxTotalChars - currentAttachmentChars
-          const parsed = await readWorkspaceImage(mentionFile.workspaceFilePath, Math.max(1, remaining))
+          const parsed = await readWorkspaceImage(mentionFile.workspaceFilePath, Math.max(0, remaining))
           if (remaining <= 0 && visualDocument && !attachmentImages(parsed).length)
             throw new Error("附件内容已达上限，请调整附件后重试。")
-          const attachment = remaining <= 0 && parsed.content.length
-            ? { ...parsed, content: "", truncated: true }
-            : parsed
+          const attachment = parsed
           if (!visualDocument && !attachment.image) throw new Error("@图片读取失败，请重新选择。")
           currentAttachmentChars += attachment.content.length
           if (attachment.visualNotice) warningMessage = attachment.visualNotice
           currentAttachments.push(attachment)
-          sourcePaths.forEach(path => handledMentionPaths.add(path))
-          existingAttachmentPaths.add(pathKey)
+          sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
           continue
         }
 
         const remaining = maxTotalChars - currentAttachmentChars
+        if (readWorkspaceAttachment && budgetFor) {
+          const budget = budgetFor(mentionFile.workspaceFilePath, remaining)
+          const attachment = await readWorkspaceAttachment(mentionFile.workspaceFilePath, budget)
+          if (!attachment.botInputId || attachment.content.length > budget)
+            throw new Error("@文件未能保存为 Bot 输入附件，请重新选择。")
+          currentAttachments.push(attachment)
+          sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
+          currentAttachmentChars += attachment.content.length
+          continue
+        }
         if (remaining <= 0) {
           mentionAttachmentLimitHit = true
           if (hasImageMention) continue
           break
-        }
-
-        if (readWorkspaceAttachment) {
-          // Share the remaining text budget so every selected file gets an
-          // immutable receipt, even when an earlier file fills its excerpt.
-          const budget = Math.floor(remaining / pendingRetained)
-          const attachment = await readWorkspaceAttachment(mentionFile.workspaceFilePath, budget)
-          if (!attachment.botInputId || attachment.content.length > budget)
-            throw new Error("@文件未能保存为 Bot 输入附件，请重新选择。")
-          pendingRetained -= 1
-          currentAttachments.push(attachment)
-          sourcePaths.forEach(path => handledMentionPaths.add(path))
-          existingAttachmentPaths.add(pathKey)
-          currentAttachmentChars += attachment.content.length
-          continue
         }
 
         // 真正读取文件内容时才触发异步 IO，前面先把过滤/去重做完，尽量减少无效读取。
@@ -444,6 +545,10 @@ export async function resolveAtFileAttachments(
           warningMessage = "@文件部分处理失败，已按普通消息继续发送。"
           continue
         }
+        if (readResult.size !== undefined) {
+          const limit = attachmentFileLimitError(mentionFile.filename, readResult.size)
+          if (limit) throw new RangeError(`@文件“${mentionFile.filename}”${limit}`)
+        }
         if (!readResult.success || typeof readResult.content !== "string") {
           // 失败文件不带入附件，但也不影响其它消息/附件继续发送。
           warningMessage = "@文件部分处理失败，已按普通消息继续发送。"
@@ -459,12 +564,12 @@ export async function resolveAtFileAttachments(
           filename: mentionFile.filename,
           filePath: mentionFile.absolutePath,
           content,
+          textSource: { firstAuthorOffset: /\S/.exec(content)?.index ?? null },
           mimeType: "text/plain",
           size: readResult.size ?? content.length,
           truncated
         })
-        sourcePaths.forEach((path) => handledMentionPaths.add(path))
-        existingAttachmentPaths.add(pathKey)
+        sourcePaths.forEach(path => handledMentionPaths.set(path, currentAttachments.length - 1))
         currentAttachmentChars += content.length
       }
     }
@@ -478,7 +583,7 @@ export async function resolveAtFileAttachments(
       warningMessage
     }
   } catch (error) {
-    if (readWorkspaceAttachment || hasImageMention) throw error
+    if (error instanceof RangeError || readWorkspaceAttachment || hasImageMention) throw error
     return {
       cleanedMessage: rawMessage,
       textEdits: [],

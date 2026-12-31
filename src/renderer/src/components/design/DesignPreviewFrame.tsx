@@ -14,12 +14,13 @@ import {
 } from "@/lib/design-progressive-preview"
 import { effectiveTweaks, type DesignTweaksState } from "../../../../shared/design-tweaks"
 import type { DesignDraftPreview } from "../../../../shared/design-progressive"
-import { buildDesignHtmlPreviewDocument } from "@/lib/design-html-srcdoc"
+import { buildDesignHtmlPreviewDocument, readDesignPreviewText } from "@/lib/design-html-srcdoc"
 import { createDesignLiveDelta } from "@/lib/design-live-patch"
 import type { DesignAppliedPatch } from "../../../../shared/design-patch"
 import { decorateDesignNodes } from "../../../../shared/design-node-ids"
 import { splitFrameNodeId } from "../../../../shared/design-captured-frame"
 import type { DesignAssetPreviewTicket } from "../../../../shared/design-package"
+import type { DesignTransientNavigation } from "./use-design-workspace-controller"
 
 interface Props {
   appliedPatch?: DesignAppliedPatch | null
@@ -37,6 +38,7 @@ interface Props {
   onAssetResync?: () => void
   reauthNonce?: number
   onAccessDenied?: (deniedPath: string) => void
+  transientNavigation?: DesignTransientNavigation
 }
 
 function createFrameLoad(html: string, draft?: DesignDraftPreview | null, artifactRevision = 0) {
@@ -49,13 +51,30 @@ function createFrameLoad(html: string, draft?: DesignDraftPreview | null, artifa
   }
 }
 
+function previewUrlWithTransientNavigation(
+  url: string,
+  navigation?: DesignTransientNavigation
+): string {
+  if (!navigation || (!navigation.search && !navigation.hash)) return url
+  try {
+    const parsed = new URL(url)
+    if (navigation.search) parsed.search = navigation.search.slice(1)
+    if (navigation.hash) parsed.hash = navigation.hash.slice(1)
+    return parsed.toString()
+  } catch {
+    return url
+  }
+}
+
 /** Drafts and local edits retain their browsing context; structural revisions reload explicitly. */
 export function DesignPreviewFrame(props: Props) {
   const assetPreview = props.assetPreview ?? null
   const draftPath = assetPreview ? undefined : props.draft?.draftPath
   const sourceHtml = props.html
   const onAccessDeniedRef = useRef(props.onAccessDenied)
-  onAccessDeniedRef.current = props.onAccessDenied
+  useLayoutEffect(() => {
+    onAccessDeniedRef.current = props.onAccessDenied
+  }, [props.onAccessDenied])
   const owners = useRef(new Map<string, DesignPreviewResources>())
   useEffect(() => () => { for (const resource of owners.current.values()) resource.dispose(); owners.current.clear() }, [])
   const [prepared, setPrepared] = useState<{ source: string; path: string; html: string } | null>(
@@ -69,13 +88,9 @@ export function DesignPreviewFrame(props: Props) {
       resources,
       html: sourceHtml,
       htmlPath: draftPath,
-      readTextFile: async (path) => {
-        const result = await window.api.file.readText(path)
-        if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {
-          onAccessDeniedRef.current?.(path)
-        }
-        return result.success ? (result.content ?? null) : null
-      },
+      readTextFile: (path) => readDesignPreviewText(path, (denied) => {
+        if (!cancelled) onAccessDeniedRef.current?.(denied)
+      }),
       readDataUrlFile: async (path) => {
         const result = await window.api.file.readDataUrl(path)
         if (!cancelled && !result.success && result.errorCode === "ACCESS_DENIED") {
@@ -95,7 +110,7 @@ export function DesignPreviewFrame(props: Props) {
   }, [sourceHtml, draftPath, assetPreview, props.reauthNonce, props.scopeId])
 
   if (assetPreview) {
-    const assetKey = `${props.scopeId}:asset:${assetPreview.token}:${props.draft ? `draft:${props.draft.runId}` : "final"}`
+    const assetKey = `${props.scopeId}:asset:${assetPreview.token}:${props.draft ? `draft:${props.draft.runId}` : "final"}:${props.transientNavigation?.search ?? ""}:${props.transientNavigation?.hash ?? ""}`
     return <AssetDesignPreviewContext key={assetKey} {...props} assetPreview={assetPreview} />
   }
 
@@ -129,7 +144,8 @@ function AssetDesignPreviewContext({
   onAssetResync,
   initialScroll,
   appliedPatch,
-  artifactRevision = 0
+  artifactRevision = 0,
+  transientNavigation
 }: Props & { assetPreview: DesignAssetPreviewTicket }) {
   const [tick, setTick] = useState(0)
   const [liveTick, setLiveTick] = useState(0)
@@ -147,6 +163,7 @@ function AssetDesignPreviewContext({
   const appliedHtml = useRef(html)
   const inFlight = useRef<{ revision: number; html: string; timer: ReturnType<typeof setTimeout> } | null>(null)
   const resync = useRef(false)
+  const previewUrl = previewUrlWithTransientNavigation(assetPreview.url, transientNavigation)
 
   const postToCanvas = (payload: Record<string, unknown>) => {
     frameRef.current?.contentWindow?.postMessage(
@@ -252,7 +269,11 @@ function AssetDesignPreviewContext({
     const frameTarget = splitFrameNodeId(appliedPatch?.targetIds[0])
     const delta =
       appliedPatch?.mode === "live" && artifactRevision === live.current.revision + 1
-        ? createDesignLiveDelta(decorateDesignNodes(live.current.html), decorateDesignNodes(html), frameTarget ?? undefined)
+        ? createDesignLiveDelta(
+            decorateDesignNodes(live.current.html, { preview: true }),
+            decorateDesignNodes(html, { preview: true }),
+            frameTarget ?? undefined
+          )
         : null
     if (!delta) {
       const frame = requestAnimationFrame(() => latest.current.onAssetResync?.())
@@ -333,7 +354,7 @@ function AssetDesignPreviewContext({
       <iframe
         ref={frameRef}
         key={assetPreview.token}
-        src={assetPreview.url}
+        src={previewUrl}
         style={style}
         sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
         title="Design Preview"
@@ -346,13 +367,25 @@ function AssetDesignPreviewContext({
             left: 16,
             bottom: 16,
             padding: 12,
-            background: "white",
-            border: "1px solid var(--border)",
+            background: "var(--background-elevated)",
+            color: "var(--foreground)",
+            border: "1px solid var(--status-critical)",
             borderRadius: 8
           }}
         >
           预览更新失败{" "}
           <button
+            type="button"
+            style={{
+              marginLeft: 8,
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid var(--border-emphasis)",
+              background: "var(--background-secondary)",
+              color: "var(--foreground)",
+              cursor: "pointer",
+              fontFamily: "inherit"
+            }}
             onClick={() => {
               recoveries.current = 0
               setFailed(false)
@@ -630,13 +663,25 @@ function DesignPreviewContext({
             left: 16,
             bottom: 16,
             padding: 12,
-            background: "white",
-            border: "1px solid var(--border)",
+            background: "var(--background-elevated)",
+            color: "var(--foreground)",
+            border: "1px solid var(--status-critical)",
             borderRadius: 8
           }}
         >
           预览更新失败{" "}
           <button
+            type="button"
+            style={{
+              marginLeft: 8,
+              padding: "4px 10px",
+              borderRadius: 6,
+              border: "1px solid var(--border-emphasis)",
+              background: "var(--background-secondary)",
+              color: "var(--foreground)",
+              cursor: "pointer",
+              fontFamily: "inherit"
+            }}
             onClick={() => {
               recoveries.current = 0
               setFailed(false)

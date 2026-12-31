@@ -20,7 +20,10 @@ export class CanvasEditorFlush {
   }
 
   async flush(send: (requestId: string) => boolean): Promise<void> {
-    if (!this.ready) return
+    if (!this.ready) {
+      await this.saving
+      return
+    }
     await new Promise<void>((resolve, reject) => {
       const id = crypto.randomUUID()
       const timer = setTimeout(() => this.reply(id, "画布未确认保存，请重试"), 16000)
@@ -39,6 +42,7 @@ export class CanvasEditorFlush {
     this.waiters.delete(id)
     clearTimeout(waiter.timer)
     if (error) waiter.reject(new Error(error))
+    else if (waiter.save) void waiter.save.then(waiter.resolve, waiter.reject)
     else waiter.resolve()
   }
 

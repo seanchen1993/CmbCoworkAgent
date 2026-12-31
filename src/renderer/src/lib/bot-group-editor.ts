@@ -1,15 +1,16 @@
-import { Extension, Node, type JSONContent } from "@tiptap/core"
+import { Extension, Node } from "@tiptap/core"
 import Document from "@tiptap/extension-document"
 import Paragraph from "@tiptap/extension-paragraph"
 import Text from "@tiptap/extension-text"
 import HardBreak from "@tiptap/extension-hard-break"
 import { Placeholder, UndoRedo } from "@tiptap/extensions"
-import { Plugin, TextSelection } from "@tiptap/pm/state"
+import { Plugin, TextSelection, type EditorState } from "@tiptap/pm/state"
+import { isHistoryTransaction } from "@tiptap/pm/history"
 import type { EditorView } from "@tiptap/pm/view"
 import { Slice, type Node as EditorNode } from "@tiptap/pm/model"
-import type { BotMessageMention } from "../../../shared/bots/contracts"
-import { parseBotMessageMentions } from "../../../shared/bots/message-mentions"
-import { validGroupMentions, type BotGroupMention } from "./bot-group-mentions"
+import { groupEditorContent, mentionEditorDraft } from "./bot-editor-document"
+import { pasteCharacterCount } from "./inline-composer"
+export { botEditorParts, groupEditorContent, privateEditorContent, privateEditorDraft, groupEditorDraft } from "./bot-editor-document"
 
 /** Insert the text part through the editor's normal parser; consume a file gesture only once. */
 export function pasteBotEditorFiles(view: Pick<EditorView, "pasteText">, event: ClipboardEvent,
@@ -23,79 +24,10 @@ export function pasteBotEditorFiles(view: Pick<EditorView, "pasteText">, event: 
   return true
 }
 
-// Adapted from Grok's rich-text-editor.tsx: a plain prompt with inline mention atoms,
-// native history and paragraph serialization. Durable state remains the existing draft.
-export function groupEditorContent(
-  text: string,
-  mentions: readonly BotGroupMention[]
-): JSONContent {
-  return mentionEditorContent(text, validGroupMentions(text, mentions))
-}
-
-function mentionEditorContent(text: string, mentions: readonly (BotGroupMention | BotMessageMention)[]): JSONContent {
-  const content: JSONContent[] = [{ type: "paragraph", content: [] }]
-  const append = (value: string) => {
-    value.split("\n").forEach((line, index) => {
-      if (index) content.push({ type: "paragraph", content: [] })
-      if (line) content.at(-1)!.content!.push({ type: "text", text: line })
-    })
-  }
-  let offset = 0
-  for (const mention of mentions) {
-    append(text.slice(offset, mention.start))
-    content.at(-1)!.content!.push({
-      type: "groupMention",
-      attrs: "kind" in mention && mention.kind === "group"
-        ? { kind: "group", groupId: mention.groupId, groupSource: mention.groupSource ?? null, label: mention.label }
-        : { botId: mention.botId, label: mention.label }
-    })
-    offset = mention.end
-  }
-  append(text.slice(offset))
-  return { type: "doc", content }
-}
-
-/** Private chat shares the atom/clipboard model; selected IDs remain the existing message contract. */
-export function privateEditorContent(text: string, mentions: readonly BotMessageMention[]): JSONContent {
-  return mentionEditorContent(text, parseBotMessageMentions(text, mentions))
-}
-
-export function privateEditorDraft(doc: JSONContent): { text: string; mentions: BotMessageMention[] } {
-  const draft = mentionEditorDraft(doc)
-  return { text: draft.text, mentions: parseBotMessageMentions(draft.text, draft.mentions) }
-}
-
-export function groupEditorDraft(doc: JSONContent): { text: string; mentions: BotGroupMention[] } {
-  const draft = mentionEditorDraft(doc)
-  return { text: draft.text, mentions: draft.mentions.filter((item): item is BotGroupMention => !("kind" in item)) }
-}
-
-function mentionEditorDraft(doc: JSONContent): { text: string; mentions: (BotGroupMention | BotMessageMention)[] } {
-  let text = ""
-  const mentions: (BotGroupMention | BotMessageMention)[] = []
-  const visit = (node: JSONContent) => {
-    if (node.type === "text") text += node.text ?? ""
-    else if (node.type === "hardBreak") text += "\n"
-    else if (node.type === "groupMention" && typeof node.attrs?.label === "string") {
-      const { label, botId } = node.attrs
-      const start = text.length
-      text += `@${label}`
-      if (node.attrs.kind === "group" && typeof node.attrs.groupId === "string")
-        mentions.push({ start, end: text.length, kind: "group", groupId: node.attrs.groupId, ...(node.attrs.groupSource ? { groupSource: node.attrs.groupSource } : {}), label })
-      else if (botId === null || typeof botId === "string")
-        mentions.push({ start, end: text.length, botId, label })
-    } else node.content?.forEach(visit)
-  }
-  doc.content?.forEach((node, index) => {
-    if (index) text += "\n"
-    visit(node)
-  })
-  return { text, mentions }
-}
-
 export function groupEditorOffset(doc: EditorNode, position: number): number {
   return doc.textBetween(0, position, "\n", (node) =>
-    node.type.name === "groupMention" ? `@${node.attrs.label}` : "\n"
+    node.type.name === "groupMention" ? `@${node.attrs.label}` : node.type.name === "botAttachment" ? "" :
+      node.type.name === "pastedText" ? String(node.attrs.text) : "\n"
   ).length
 }
 
@@ -113,7 +45,8 @@ export function groupEditorPosition(doc: EditorNode, offset: number): number {
     }
     if (!node.isInline) return true
     const length = node.isText ? node.text!.length
-      : node.type.name === "groupMention" ? `@${node.attrs.label}`.length : 1
+      : node.type.name === "groupMention" ? `@${node.attrs.label}`.length
+        : node.type.name === "pastedText" ? String(node.attrs.text).length : node.type.name === "botAttachment" ? 0 : 1
     end = pos + node.nodeSize
     if (target <= plain + length)
       result = node.isText ? pos + Math.max(0, target - plain) : target <= plain ? pos : end
@@ -139,6 +72,8 @@ export function groupEditorDeleteMention(
   return true
 }
 
+export const BOT_EDITOR_TEXT_LIMIT = 30_000
+
 export const GroupMentionNode = Node.create({
   name: "groupMention",
   group: "inline",
@@ -162,7 +97,7 @@ export const GroupMentionNode = Node.create({
         filterTransaction: (transaction) => {
           if (!transaction.docChanged) return true
           const draft = mentionEditorDraft(transaction.doc.toJSON())
-          return draft.text.length <= 30_000 && draft.mentions.length <= 128
+          return draft.text.length <= BOT_EDITOR_TEXT_LIMIT && draft.mentions.length <= 128
         }
       })
     ]
@@ -246,12 +181,149 @@ const GroupEditorMotion = Extension.create({
   addProseMirrorPlugins: () => [groupEditorMotionPlugin()]
 })
 
+function skipAttachments(doc: EditorNode, position: number, direction: number) {
+  for (;;) {
+    const point = doc.resolve(position)
+    const next = direction < 0 ? point.nodeBefore : point.nodeAfter
+    if (next?.type.name !== "botAttachment") return position
+    position += direction * next.nodeSize
+  }
+}
+
+/** Keep a mixed paste adjacent in ProseMirror history even when the cursor
+ * skipped existing invisible cards after replacing the selected text. */
+export function appendAtBotCards(state: EditorState, ids: readonly string[]) {
+  const { doc, selection } = state
+  if (!selection.empty) return
+  const from = skipAttachments(doc, selection.head, -1)
+  if (from === selection.head) return
+  const cards = doc.slice(from, selection.head).content
+  const added = ids.map(attachmentId => state.schema.node("botAttachment", { attachmentId }))
+  return state.tr.replaceWith(from, selection.head, [...cards.content, ...added]).scrollIntoView()
+}
+
+/** Let the normal keymaps and browser handle the next visible character, including IME and emoji. */
+export function skipBotAttachmentKey(view: EditorView, event: KeyboardEvent) {
+  const { selection, doc } = view.state
+  const arrow = event.key === "ArrowLeft" || event.key === "ArrowRight"
+  if (!arrow && event.key !== "Backspace" && event.key !== "Delete") return false
+  if (!selection.empty && !(arrow && event.shiftKey)) return false
+  const direction = event.key === "ArrowLeft" || event.key === "Backspace" ? -1 : 1
+  const head = skipAttachments(doc, selection.head, direction)
+  if (head === selection.head) return false
+  if (head === 1 || head === doc.content.size - 1) return true
+  const anchor = selection.empty ? head : selection.anchor
+  view.dispatch(view.state.tr.setSelection(TextSelection.create(doc, anchor, head))
+    .setMeta("skipBotAttachment", true))
+  return false
+}
+
+export function botAttachmentPlugin() {
+  return new Plugin({
+    appendTransaction(transactions, previous, state) {
+      const { selection, doc } = state
+      if (!transactions.some(tr => tr.docChanged)) {
+        // Select only visible endpoints, even for Ctrl+A. A cut moves files
+        // strictly inside the selected text, never those touching its edges.
+        if (transactions.some(tr => tr.getMeta("skipBotAttachment"))) return null
+        // Home, mouse clicks and arrow keys may land on either side of invisible
+        // atoms. Use the same right affinity as the textarea at a shared offset.
+        if (selection.empty) {
+          if (!transactions.some(tr => tr.selectionSet)) return null
+          const at = skipAttachments(doc, selection.head, 1)
+          return at === selection.head ? null : state.tr.setSelection(TextSelection.create(doc, at))
+        }
+        const left = Math.max(1, selection.from)
+        const right = Math.min(doc.content.size - 1, selection.to)
+        const from = skipAttachments(doc, left, 1)
+        const to = skipAttachments(doc, right, -1)
+        if (from === left && to === right) return null
+        return state.tr.setSelection(selection.anchor <= selection.head
+          ? TextSelection.create(doc, from, Math.max(from, to))
+          : TextSelection.create(doc, Math.max(from, to), from))
+      }
+      // Typing over a selection, pasting or joining lines can remove invisible
+      // anchors. Reinsert them in the same history event as the text edit.
+      if (transactions.some(tr => isHistoryTransaction(tr) || tr.getMeta("removeBotAttachments")))
+        return null
+      // Chrome can commit the first keystroke on the left of a zero-width card
+      // before selectionchange. Keep the same right affinity as a pointer click.
+      const prior = previous.doc.firstChild
+      const paragraph = doc.firstChild
+      if (previous.doc.childCount === 1 && doc.childCount === 1 && prior?.childCount &&
+          paragraph?.childCount === prior.childCount + 1 && selection.empty &&
+          prior.content.content.every(node => node.type.name === "botAttachment")) {
+        const inserted = paragraph.content.content.findIndex(node => node.isText)
+        if (inserted >= 0 && inserted < prior.childCount) {
+          const text = paragraph.child(inserted)
+          const from = 1 + inserted
+          const moved = state.tr.delete(from, from + text.nodeSize)
+          if (moved.doc.eq(previous.doc)) {
+            moved.insert(1 + prior.childCount, text)
+            return moved.setSelection(TextSelection.atEnd(moved.doc))
+          }
+        }
+      }
+      const live = new Set<string>()
+      state.doc.descendants(node => {
+        if (node.type.name === "botAttachment") live.add(node.attrs.attachmentId)
+      })
+      const update = state.tr
+      previous.doc.descendants((node, position) => {
+        if (node.type.name !== "botAttachment" || live.has(node.attrs.attachmentId)) return
+        const at = transactions.reduce((pos, tr) => tr.mapping.map(pos, -1), position)
+        // AllSelection may map the entire document to its outer boundary.
+        const inside = TextSelection.near(doc.resolve(at)).from
+        update.insert(update.mapping.map(inside), node)
+      })
+      // Backspace temporarily steps over an atom to delete the preceding
+      // character. Once that edit lands, type or insert after the card again.
+      if (update.selection.empty) {
+        const head = update.selection.head
+        const at = skipAttachments(update.doc, head, 1)
+        if (at !== head) update.setSelection(TextSelection.create(update.doc, at))
+      }
+      return update.docChanged || update.selectionSet ? update : null
+    }
+  })
+}
+
+const BotAttachmentNode = Node.create({
+  name: "botAttachment", group: "inline", inline: true, atom: true, selectable: false,
+  addAttributes: () => ({ attachmentId: { default: "" }, label: { default: "附件" } }),
+  parseHTML: () => [],
+  renderText: () => "",
+  // Chromium collapses display:none into the preceding text node while typing.
+  // Keep distinct DOM positions on both sides without painting any content.
+  renderHTML: () => ["span", {
+    "data-bot-attachment": "", "aria-hidden": "true", contenteditable: "false",
+    style: "display:inline-block;width:0;height:0;overflow:hidden"
+  }],
+  addProseMirrorPlugins: () => [botAttachmentPlugin()]
+})
+
+const PastedTextNode = Node.create({
+  name: "pastedText", group: "inline", inline: true, atom: true,
+  addAttributes: () => ({ text: { default: "" } }),
+  parseHTML: () => [],
+  renderText: ({ node }) => String(node.attrs.text),
+  renderHTML: ({ node }) => ["details", { class: "bot-pasted-text", contenteditable: "false" },
+    ["summary", {}, `粘贴的文本（${pasteCharacterCount(String(node.attrs.text))} 字符）`], ["pre", {}, String(node.attrs.text)]]
+})
+
 export function groupEditorClipboardPlugin() {
   return new Plugin({
     props: {
       clipboardTextParser(text, context) {
         // PM's default parser collapses consecutive newlines. Keep the prompt's
         // exact paragraphs, then use native paste selection/history semantics.
+        const normalized = text.replace(/\r\n?/g, "\n")
+        if (pasteCharacterCount(normalized) > 1000 && context.doc.type.schema.nodes.pastedText) {
+          const atom = context.doc.type.schema.nodeFromJSON({ type: "doc", content: [
+            { type: "paragraph", content: [{ type: "pastedText", attrs: { text: normalized } }] }
+          ] })
+          return Slice.maxOpen(atom.content)
+        }
         const doc = context.doc.type.schema.nodeFromJSON(
           groupEditorContent(text.replace(/\r\n?/g, "\n"), [])
         )
@@ -273,6 +345,8 @@ export function groupEditorExtensions(mention = GroupMentionNode) {
     Paragraph,
     Text,
     HardBreak,
+    BotAttachmentNode,
+    PastedTextNode,
     UndoRedo.configure({ newGroupDelay: 100 }),
     GroupEditorMotion,
     GroupEditorClipboard,

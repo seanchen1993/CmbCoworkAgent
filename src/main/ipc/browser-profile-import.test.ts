@@ -94,15 +94,26 @@ describe("shared Bot/workbench Chrome import", () => {
     expect((await invoke(99)).error).toContain("未知窗口")
   })
 
-  it("keeps a failed automatic import retryable through the existing manual entry", async () => {
+  it("does not replay a failed startup import after the extension connects", async () => {
     const { module, service, invoke } = await setup()
     f.exportCookies.mockRejectedValueOnce(
       Object.assign(new Error("extension unavailable"), { code: "extension_not_connected" })
     )
     await module.ensureBrowserProfileAutoImport(service)
-    expect((await invoke()).errorCode).toBe("extension_not_connected")
-    expect(f.exportCookies).toHaveBeenCalledTimes(1)
+    expect((await invoke()).success).toBe(true)
+    expect(f.exportCookies).toHaveBeenCalledTimes(2)
     expect((await invoke(7, false)).success).toBe(true)
+    expect(f.exportCookies).toHaveBeenCalledTimes(3)
+  })
+
+  it("reuses a successful manual retry for later Bot startup", async () => {
+    const { module, service, invoke } = await setup()
+    f.exportCookies.mockRejectedValueOnce(
+      Object.assign(new Error("extension unavailable"), { code: "extension_not_connected" })
+    )
+    await module.ensureBrowserProfileAutoImport(service)
+    expect((await invoke(7, false)).success).toBe(true)
+    await module.ensureBrowserProfileAutoImport(service)
     expect(f.exportCookies).toHaveBeenCalledTimes(2)
   })
 })

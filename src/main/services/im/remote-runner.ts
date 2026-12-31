@@ -1,3 +1,5 @@
+import { imRemoteGrantStore } from "./remote-grant-store"
+import { executeRemoteDesignTurn, readDesignConversation } from "../design/conversation-execution"
 import { clearTurnCompletionGateState } from "../../agent/turn-completion-integrity"
 import {
   COORDINATOR_NOTIFICATION_RECEIPTS_KEY,
@@ -22,6 +24,7 @@ import {
   prepareStandardThreadRuntimeFactory,
   prepareStandardUserPrompt,
   resolveHarnessFeatureBindingContext,
+  traceConversationForThread,
   resolveStandardTurnRouting,
   type HarnessAgentContext,
   type RemoteTurnPolicy
@@ -47,7 +50,7 @@ import {
   mirrorStandardTurnStreamToRenderer,
   notifyRemoteThreadChanged
 } from "../../agent/renderer-stream-mirror"
-import { isRetryableApiError } from "../../agent/failover"
+import { extractErrorDetail, isRetryableApiError } from "../../agent/failover"
 import { runCompletionHooksWithRevision } from "../../agent/skill-lifecycle/completion-hooks"
 import { createSkillUseTracker } from "../../agent/skill-lifecycle/tracker"
 import { TurnAttributionRecorder } from "../../agent/turn-attribution"
@@ -73,6 +76,7 @@ import {
 } from "./capability-guard"
 import { imConversationStateStore, type ImConversationStateStore } from "./conversation-state"
 import { imEventStore, type ImEventRecord, type ImEventStore } from "./event-store"
+import { formatImExecutionFailure } from "./execution-failure-reply"
 import {
   unavailableImGatewayClient,
   type ImExecutionPermitResult,
@@ -207,6 +211,7 @@ export interface ImRemoteRunnerDependencies {
   capabilityGuard: ImRemoteCapabilityGuard
   replyClient: ImReplyClient
   executeTurn: (input: ImRemoteTurnExecutionInput) => Promise<string>
+  readDesignSession: typeof readDesignConversation
   getThread: typeof getThread
   getThreadMessages: typeof getThreadMessages
   updateThread: typeof updateThread
@@ -250,33 +255,28 @@ function abortLike(error: unknown, signal: AbortSignal): boolean {
   )
 }
 
-function failureReply(
-  reasonCode: string,
-  retryable: boolean,
-  eventId: string,
-  detail?: string
-): string {
-  const code = eventShortCode(eventId)
+// /重试 only accepts outcome_unknown events. A failed turn needs a fresh message.
+function failureReply(reasonCode: string, retryable: boolean, error: unknown): string {
   if (reasonCode === "REMOTE_PROMPT_BLOCKED") return "这条消息被本机 Hook 策略拦截，未执行。"
   if (reasonCode === "REMOTE_COMPLETION_HOOK_BLOCKED") {
-    return `本机 Hook 未允许本轮结果完成。事件短码：${code}。请在桌面查看详情。`
+    return "本机 Hook 未允许本轮结果完成。请在桌面查看详情。"
   }
-  // An incomplete turn that wrote nothing gets the reason itself: it is the
-  // only thing the user has to go on, it is already written for them
-  // (describeTurnCompletionFailure), and a bare short code would hide that the
-  // model never produced a valid answer.
+  // The completion gate has already prepared a user-facing explanation.
   if (reasonCode === "REMOTE_TURN_INCOMPLETE") {
-    return `${detail ?? "本轮未完成。"}\n事件短码：${code}。请在桌面查看详情。`
+    const detail = error instanceof ImTurnIncompleteError ? error.message : undefined
+    return `${detail ?? "本轮未完成。"}\n请在桌面查看详情。`
   }
-  return retryable
-    ? `处理失败，可稍后重试。事件短码：${code}。`
-    : `处理失败。事件短码：${code}，请在桌面查看详情。`
+  return formatImExecutionFailure(
+    extractErrorDetail(error),
+    retryable ? "可稍后重新发送消息。" : undefined
+  )
 }
 
 export async function setRemoteThreadLifecycle(
   event: ImEventRecord,
   state: ImRemoteThreadLifecycleState
 ): Promise<void> {
+  if (event.targetSnapshot?.kind === "thread" && event.targetSnapshot.subjectKind === "design") return
   const threadId = event.targetSnapshot?.threadId
   if (!threadId) return
   const thread = getThread(threadId)
@@ -373,6 +373,7 @@ export async function executePreparedRemoteStandardTurn(
   const coordinatorNotificationWrites = createCoordinatorNotificationWriteTracker()
   const agentMode = requestedAgentMode ?? getAgentModeFromMetadata(metadata)
   const channel = `scheduler:stream:${threadId}`
+  const turnChangedFiles = new Set<string>()
   const hookScope = createPersistentThreadHookScope(threadId)
   const skillUseTracker = createSkillUseTracker()
   const skillHookKeys = new Set<string>()
@@ -388,6 +389,7 @@ export async function executePreparedRemoteStandardTurn(
     rawMessage,
     requestedModelId: typeof metadata.model === "string" ? metadata.model : undefined,
     options: {
+      conversation: traceConversationForThread(metadata),
       triggerSource: routingTaskSource,
       includeSkillEval: true,
       ...(harnessFeature ? { harnessFeature } : {})
@@ -455,7 +457,7 @@ export async function executePreparedRemoteStandardTurn(
   let terminalError: unknown = null
   updateThread(threadId, { status: "busy" })
   notifyRemoteThreadChanged()
-  mirrorStandardTurnStreamToRenderer(threadId, { type: "started" })
+  mirrorStandardTurnStreamToRenderer(threadId, { type: "started", internalNotificationTurn })
   if (coordinatorNotificationMessages) {
     mirrorStandardTurnStreamToRenderer(threadId, {
       type: "custom",
@@ -516,6 +518,7 @@ export async function executePreparedRemoteStandardTurn(
           metadata
         }),
         extraSystemPrompt: IM_UNTRUSTED_INPUT_CONTEXT,
+        turnChangedFiles,
         onFileMutation: (filePath) => recordAgentTouchedFile(threadId, workspacePath, filePath),
         onCoordinatorWorkerEvent: (event) => {
           if (event.stream) return
@@ -610,6 +613,7 @@ export async function executePreparedRemoteStandardTurn(
             userMessage: rawMessage,
             assistantResponse: streamConsumer.getFinalAssistantText(),
             toolCalls: streamConsumer.getToolNames(),
+            ...(turnChangedFiles.size > 0 ? { changedFiles: [...turnChangedFiles] } : {}),
             usedSkills: skillUseTracker.getUsedSkillNames()
           }),
           hookScope,
@@ -707,6 +711,20 @@ async function executePreparedImStandardTurn(
   const { event, capability, runId, signal, interactionWaitHooks, onDetachedResultAvailable } =
     input
   const { target, metadata, workspacePath } = capability
+  if (target.kind === "thread" && target.subjectKind === "design") {
+    return executeRemoteDesignTurn({
+      id: target.threadId, requestId: `im:${event.eventId}`, message: event.messageText,
+      workspaceRevision: target.workspaceRevision ?? -1, signal,
+      assertAuthorized: () => {
+        const grant = imRemoteGrantStore.assertActiveThreadGrant({
+          grantId: target.grantId, grantVersion: target.grantVersion,
+          route: { principalId: event.principalId, conversationKey: event.conversationKey },
+          threadId: target.threadId, subjectKind: "design"
+        })
+        if (grant.workspaceRevision !== target.workspaceRevision) throw new Error("设计会话授权已失效")
+      }
+    })
+  }
   const escapedSlashCommand = event.messageText.trimStart().startsWith("//")
   const directGoalCommand =
     !escapedSlashCommand && parseGoalSlashCommand(event.messageText).type !== "none"
@@ -813,6 +831,7 @@ export class ImRemoteRunner {
       conversationState: dependencies.conversationState ?? imConversationStateStore,
       capabilityGuard: dependencies.capabilityGuard ?? imRemoteCapabilityGuard,
       replyClient: dependencies.replyClient ?? new ImReplyClient(gateway, eventStore),
+      readDesignSession: dependencies.readDesignSession ?? readDesignConversation,
       executeTurn:
         dependencies.executeTurn ?? ((input) => executePreparedImStandardTurn(input, goalRuns)),
       getThread: dependencies.getThread ?? getThread,
@@ -857,11 +876,14 @@ export class ImRemoteRunner {
     // (a desktop turn in progress) from spending a permit it cannot use. A
     // Thread that goes busy inside the window between the two behaves exactly
     // as it did before.
-    if (getLocalThreadRunLease(target.threadId)) {
+    const isDesign = target.kind === "thread" && target.subjectKind === "design"
+    if (isDesign ? this.dependencies.readDesignSession(target.threadId)?.busy : getLocalThreadRunLease(target.threadId)) {
       return this.defer(event, "deferred_thread_busy", "Thread is busy before permit acquisition")
     }
 
-    const permit = await this.dependencies.gateway.acquireExecutionPermit(event)
+    // Per-run proof. Never serialize it into an event, a checkpoint or telemetry.
+    const waitKey = randomUUID()
+    const permit = await this.dependencies.gateway.acquireExecutionPermit(event, waitKey)
     if (permit.status !== "granted" || !permit.leaseId || !permit.expiresAt) {
       return this.defer(
         event,
@@ -871,11 +893,11 @@ export class ImRemoteRunner {
     }
     await this.recordPermit(event, permit)
 
-    const claim = claimLocalThreadRunLease({ threadId: target.threadId, owner: "im", runId })
-    if (!claim.acquired) {
+    const claim = isDesign ? null : claimLocalThreadRunLease({ threadId: target.threadId, owner: "im", runId })
+    if (claim && !claim.acquired) {
       return this.defer(event, "deferred_thread_busy", "Thread went busy after permit acquisition")
     }
-    const unregisterInteractionRoute = this.dependencies.interactionRoutes.register({
+    const unregisterInteractionRoute = isDesign ? () => {} : this.dependencies.interactionRoutes.register({
       eventId: event.eventId,
       principalId: event.principalId,
       conversationKey: event.conversationKey,
@@ -908,12 +930,52 @@ export class ImRemoteRunner {
       abortExecution(new Error("IM execution permit was revoked"))
     }
     this.activePermitRevocations.set(event.eventId, revokeActivePermit)
+    let singleTool = false
+    let recoverableWait = false
+    let renewal: Promise<{ event: ImEventRecord; sessionId?: string }> | undefined
+    const renew = (latest: ImEventRecord): NonNullable<typeof renewal> => {
+      // Timer and answer may coincide. A second permit RPC for one event would be denied.
+      if (renewal) return renewal
+      const signal = executionAbort.signal
+      renewal = (async () => {
+        const wait = recoverableWait && latest.state === "waiting_desktop"
+          ? { key: waitKey, signal } : undefined
+        let result = await this.dependencies.gateway.renewExecutionPermit(latest, wait).catch(error => {
+          if (error?.reasonCode !== "DESKTOP_OFFLINE" && error?.reasonCode !== "AUTH_REQUIRED") throw error
+          return { status: "denied", reasonCode: error.reasonCode } as ImExecutionPermitResult
+        })
+        signal.throwIfAborted()
+        // A renewal sent while executing may lose its reply just as the wait ACK goes out.
+        // Only a confirmed local wait may retry, and the gateway must still verify its own state.
+        if (!wait && recoverableWait && result.status === "denied" &&
+            (result.reasonCode === "DESKTOP_OFFLINE" || result.reasonCode === "AUTH_REQUIRED")) {
+          const waiting = this.dependencies.eventStore.getEvent(event.eventId)
+          if (waiting?.state === "waiting_desktop") {
+            result = await this.dependencies.gateway.renewExecutionPermit(waiting, { key: waitKey, signal })
+            signal.throwIfAborted()
+          }
+        }
+        if (result.status !== "granted" || !result.leaseId || !result.expiresAt) {
+          revokeActivePermit(result.reasonCode ?? "LEASE_REVOKED")
+          throw new Error("IM execution permit was revoked")
+        }
+        const updated = await this.dependencies.eventStore.renewExecutionPermit({
+          eventId: latest.eventId,
+          leaseId: result.leaseId,
+          expiresAt: result.expiresAt
+        })
+        return { event: updated, sessionId: result.sessionId }
+      })().finally(() => { renewal = undefined })
+      return renewal
+    }
     const interactionWaitHooks: RuntimeInteractionWaitHooks = {
+      onBotWaitBatch: (single) => { singleTool = single },
       onWaitStart: async (interaction) => {
         await serializeInteractionMutation(async () => {
           const key = `${interaction.kind}:${interaction.id}`
           if (activeInteractions.has(key)) return
           activeInteractions.add(key)
+          recoverableWait = singleTool && activeInteractions.size === 1 && interaction.threadId === target.threadId
           if (activeInteractions.size > 1) return
           try {
             const latest = this.dependencies.eventStore.getEvent(event.eventId)
@@ -994,11 +1056,8 @@ export class ImRemoteRunner {
             // they cannot meet does the most damage — the run is cancelled and
             // the short code they were sent dies with it.
             //
-            // The wait ends on the things that make it pointless rather than
-            // on elapsed time: permit revocation or the desktop going offline
-            // (both abort from the renewal loop), a queue abort, or the user
-            // stopping the run. Until one of those, the thread stays busy and
-            // further IM messages on it defer as THREAD_BUSY.
+            // A lone interaction can wait for a new connection. Stopping the run,
+            // losing the account or a real revocation still cancels it.
           } catch (error) {
             interactionFailure.current = {
               reasonCode: "REMOTE_WAIT_STATE_FAILED",
@@ -1021,29 +1080,32 @@ export class ImRemoteRunner {
             if (!latest || latest.state !== "waiting_desktop") {
               throw new Error("IM event is no longer waiting for desktop interaction")
             }
-            const localLease = getLocalThreadRunLease(target.threadId)
-            if (localLease?.owner !== "im" || localLease.runId !== runId) {
-              throw new Error("Local IM run lease was lost while waiting for desktop")
-            }
-            const renewed = await this.dependencies.gateway.renewExecutionPermit(latest)
-            if (renewed.status !== "granted" || !renewed.leaseId || !renewed.expiresAt) {
-              permitRevokedReason = renewed.reasonCode ?? "LEASE_REVOKED"
-              throw new Error("IM execution permit was revoked while waiting for desktop")
-            }
-            const permitted = await this.dependencies.eventStore.renewExecutionPermit({
-              eventId: latest.eventId,
-              leaseId: renewed.leaseId,
-              expiresAt: renewed.expiresAt
-            })
-            const capability = await this.dependencies.capabilityGuard.evaluate(permitted)
-            if (!capability.allowed) {
-              interactionFailure.current = {
-                reasonCode: capability.reasonCode,
-                message: capability.message
+            const checkLocalLease = (): void => {
+              executionAbort.signal.throwIfAborted()
+              const localLease = getLocalThreadRunLease(target.threadId)
+              if (localLease?.owner !== "im" || localLease.runId !== runId) {
+                throw new Error("Local IM run lease was lost while waiting for desktop")
               }
-              throw new Error(`IM capability changed while waiting: ${capability.reasonCode}`)
             }
-            const resumed = await this.dependencies.eventStore.resumeFromDesktop(permitted.eventId)
+            checkLocalLease()
+            for (;;) {
+              const { event: permitted, sessionId } = await renew(latest)
+              checkLocalLease()
+              const capability = await this.dependencies.capabilityGuard.evaluate(permitted)
+              if (!capability.allowed) {
+                interactionFailure.current = {
+                  reasonCode: capability.reasonCode,
+                  message: capability.message
+                }
+                throw new Error(`IM capability changed while waiting: ${capability.reasonCode}`)
+              }
+              checkLocalLease()
+              if (!recoverableWait ||
+                  this.dependencies.gateway.confirmDesktopResume?.(permitted, sessionId) !== false) break
+              // The connection changed during policy validation. Never release the tool on a stale grant.
+            }
+            recoverableWait = false
+            const resumed = await this.dependencies.eventStore.resumeFromDesktop(latest.eventId)
             await this.dependencies.setThreadLifecycle(resumed, "active").catch((error) => {
               console.warn("[IM] Remote resume lifecycle update failed; execution remains active", {
                 eventId: resumed.eventId,
@@ -1067,42 +1129,14 @@ export class ImRemoteRunner {
         })
       }
     }
-    let renewalInFlight = false
     const renewTimer = setInterval(() => {
-      if (renewalInFlight || executionAbort.signal.aborted) return
-      renewalInFlight = true
+      if (renewal || executionAbort.signal.aborted) return
       const latest = this.dependencies.eventStore.getEvent(event.eventId)
-      if (!latest) {
-        permitRevokedReason = "EVENT_NOT_FOUND"
-        executionAbort.abort(new Error("IM event disappeared"))
-        renewalInFlight = false
-        return
-      }
-      if (latest.state !== "executing" && latest.state !== "waiting_desktop") {
-        renewalInFlight = false
-        return
-      }
-      void this.dependencies.gateway
-        .renewExecutionPermit(latest)
-        .then(async (renewed) => {
-          if (renewed.status !== "granted" || !renewed.leaseId || !renewed.expiresAt) {
-            permitRevokedReason = renewed.reasonCode ?? "LEASE_REVOKED"
-            executionAbort.abort(new Error("IM execution permit was revoked"))
-            return
-          }
-          await this.dependencies.eventStore.renewExecutionPermit({
-            eventId: latest.eventId,
-            leaseId: renewed.leaseId,
-            expiresAt: renewed.expiresAt
-          })
-        })
-        .catch(() => {
-          permitRevokedReason = "DESKTOP_OFFLINE"
-          executionAbort.abort(new Error("IM execution permit renewal failed"))
-        })
-        .finally(() => {
-          renewalInFlight = false
-        })
+      if (!latest) return revokeActivePermit("EVENT_NOT_FOUND")
+      if (latest.state !== "executing" && latest.state !== "waiting_desktop") return
+      void renew(latest).catch(() => {
+        if (!executionAbort.signal.aborted) revokeActivePermit("DESKTOP_OFFLINE")
+      })
     }, this.dependencies.permitRenewIntervalMs)
 
     try {
@@ -1116,7 +1150,7 @@ export class ImRemoteRunner {
       }
       await this.generateFirstMessageTitle(latest, decision)
       const begun = await this.dependencies.eventStore.beginExecution(latest.eventId, runId)
-      await this.dependencies.setThreadLifecycle(begun, "active")
+      if (!isDesign) await this.dependencies.setThreadLifecycle(begun, "active")
       const projectReplyContext = await resolveImProjectModeReplyContext({
         metadata: decision.metadata,
         target
@@ -1227,12 +1261,7 @@ export class ImRemoteRunner {
       const reply =
         error instanceof ImSkillCommandError
           ? error.publicReply
-          : failureReply(
-              reasonCode,
-              retryable,
-              event.eventId,
-              error instanceof ImTurnIncompleteError ? error.message : undefined
-            )
+          : failureReply(reasonCode, retryable, error)
       const terminal = await this.dependencies.eventStore.finalizeEventWithReplies({
         eventId: event.eventId,
         state: "failed",
@@ -1252,9 +1281,10 @@ export class ImRemoteRunner {
         this.activePermitRevocations.delete(event.eventId)
       }
       clearInterval(renewTimer)
+      if (renewal && !executionAbort.signal.aborted) executionAbort.abort()
       queueSignal.removeEventListener("abort", abortFromQueue)
       unregisterInteractionRoute()
-      releaseLocalThreadRunLease(target.threadId, "im", runId)
+      if (!isDesign) releaseLocalThreadRunLease(target.threadId, "im", runId)
     }
   }
 
@@ -1350,7 +1380,7 @@ export class ImRemoteRunner {
       decision.target.kind !== "thread" ||
       decision.metadata.remoteThread !== true ||
       decision.metadata.targetKind !== "feature" ||
-      !this.isGeneratedRemoteThreadTitle(decision.thread.title)
+      !decision.thread || !this.isGeneratedRemoteThreadTitle(decision.thread.title)
     ) {
       return
     }
@@ -1405,7 +1435,7 @@ export class ImRemoteRunner {
     const snapshot = event.targetSnapshot
     if (!snapshot) return undefined
     const thread =
-      snapshot.kind === "thread" ? this.dependencies.getThread(snapshot.threadId) : null
+      snapshot.kind === "thread" && !snapshot.subjectKind ? this.dependencies.getThread(snapshot.threadId) : null
     const threadTitle =
       snapshot.kind === "thread" ? thread?.title?.trim() || snapshot.title : undefined
     try {
@@ -1413,14 +1443,19 @@ export class ImRemoteRunner {
       // catch 会把整个 switched 判断丢掉，于是绑定的授权一失效就不再标注——最该标注的
       // 时候反而没有。绑定关系和它可不可用是两件事，这里要判的是身份。
       const bound = this.dependencies.conversationState.getSelectedTarget(event.conversationKey)
-      const switched = Boolean(bound && bound.snapshot.threadId !== snapshot.threadId)
+      const subjectKind = (item: typeof snapshot) => item.kind === "thread" ? item.subjectKind ?? "thread" : "thread"
+      const switched = Boolean(bound && (bound.snapshot.threadId !== snapshot.threadId ||
+        subjectKind(bound.snapshot) !== subjectKind(snapshot)))
+      const isDesign = snapshot.kind === "thread" && snapshot.subjectKind === "design"
       const sessionCode =
-        includeContinuationHint && switched && (snapshot.kind !== "thread" || thread)
+        includeContinuationHint && switched && (snapshot.kind !== "thread" || thread || isDesign)
           ? prepareImSessionLink(this.dependencies.eventStore.sessionLinks, {
               principalId: event.principalId,
               conversationKey: event.conversationKey,
               threadId: snapshot.threadId,
               kind: snapshot.kind,
+              subjectKind: isDesign ? "design" : undefined,
+              grantVersion: isDesign ? snapshot.grantVersion : undefined,
               label:
                 threadTitle ||
                 (snapshot.kind === "inbox"
@@ -1430,7 +1465,7 @@ export class ImRemoteRunner {
             })
           : undefined
       const continuationHint =
-        includeContinuationHint && (snapshot.kind !== "thread" || thread)
+        includeContinuationHint && (snapshot.kind !== "thread" || thread || isDesign)
           ? buildImReplyContinuationHint({
               switched,
               kind: snapshot.kind,

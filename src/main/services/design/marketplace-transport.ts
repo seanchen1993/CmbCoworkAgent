@@ -20,7 +20,7 @@ import {
 } from "../../../shared/design-market"
 import { normalizeSemVer, parseSemVer } from "../../../shared/design-market-semver"
 import { marketplaceApiUrl, marketplaceEndpoints } from "../../../shared/marketplace-api"
-import { redactAndTruncateSensitiveText } from "../../log-redaction"
+import { readMarketplaceFailure } from "../marketplace-error"
 import { LocalDesignMarketTransport } from "./market-http"
 import {
   DesignMarketService,
@@ -51,34 +51,6 @@ interface MarketplaceItem {
 }
 
 type MarketplaceCatalog = Record<Kind, MarketplaceItem[]>
-
-async function readMarketplaceFailure(response: Response, credential: string): Promise<string> {
-  const reader = response.body?.getReader()
-  if (!reader) return ""
-  const chunks: Uint8Array[] = []
-  let bytes = 0
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      bytes += value.byteLength
-      if (bytes > 4096) return ""
-      chunks.push(value)
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"))
-    const detail = [body?.detail, body?.message, body?.error].find(
-      (value): value is string => typeof value === "string" && Boolean(value.trim())
-    )
-    return detail
-      ? redactAndTruncateSensitiveText(detail.replaceAll(credential, "[REDACTED]").trim(), 240)
-      : ""
-  } catch {
-    return ""
-  } finally {
-    await reader.cancel().catch(() => undefined)
-    reader.releaseLock()
-  }
-}
 
 function checkMetadata(item: MarketplaceItem, maxBytes: number) {
   const version = parseSemVer(item.version)
@@ -203,7 +175,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
   private async request(route: string, actor: Actor, options: RequestInit = {}): Promise<Response> {
     if (!this.baseUrl) throw new MarketServiceError(503, "OFFLINE", "插件市场服务地址未配置")
     const token = actor && this.credential(actor)
-    if (!token) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+    if (!token) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计资源")
     const url = new URL(this.baseUrl + route)
     if (url.protocol !== "https:" && !(url.protocol === "http:" && url.hostname === "127.0.0.1")) {
       throw new MarketServiceError(503, "OFFLINE", "插件市场服务必须使用 HTTPS")
@@ -507,7 +479,7 @@ export class DesignMarketplaceTransport extends LocalDesignMarketTransport {
 
   private async deleteAsset(kind: Kind, id: string, actor: Actor): Promise<void> {
     return this.mutate(id, async () => {
-      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计资源")
       const [systemRows, templateRows] = await Promise.all([
         this.list("system", actor),
         this.list("template", actor)

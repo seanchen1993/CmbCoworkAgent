@@ -81,6 +81,7 @@ interface CodexFamilySeed {
  * derivation below.
  */
 interface CodexChromeOverride {
+  foreground?: string
   button?: string
   buttonForeground?: string
   sidebarHover?: string
@@ -179,8 +180,9 @@ const CODEX_CHROME_OVERRIDES: Readonly<Record<string, CodexChromeOverride>> = {
     buttonForeground: "#232136",
     sidebarHover: "#817c9c14"
   },
-  "solarized-light": { button: "#AC9D57", sidebarHover: "#DFCA8844" },
-  "solarized-dark": { button: "#2AA19899", sidebarHover: "#004454AA" },
+  // Use the neighboring Solarized ink shades for contrast on neutral controls.
+  "solarized-light": { foreground: "#586e75", button: "#AC9D57", sidebarHover: "#DFCA8844" },
+  "solarized-dark": { foreground: "#93a1a1", button: "#2AA19899", sidebarHover: "#004454AA" },
   "tokyo-night-dark": {
     button: "#3d59a1dd",
     buttonForeground: "#ffffff",
@@ -843,7 +845,7 @@ function defineCodexTheme(
       backgroundSecondary: sidebar,
       backgroundElevated,
       backgroundInteractive,
-      foreground: seed.ink,
+      foreground: chrome?.foreground ?? seed.ink,
       border,
       borderEmphasis,
       input: borderEmphasis,

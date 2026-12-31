@@ -1,4 +1,6 @@
+import { readConversationRounds } from "../../shared/dashboard-conversation-rounds"
 import { parseToolUsageAggs } from "../../shared/dashboard-tool-usage"
+import { STREAM_HEALTH_COUNT_KEYS } from "../../shared/stream-health-metrics"
 import {
   makeDashboardCodeStats,
   normalizeCodeStatsFromAggs,
@@ -241,6 +243,7 @@ function projectOverviewTrace(
     checkCancelled
   )
   return {
+    conversationRounds: readConversationRounds(aggs.conversation_rounds),
     totalCalls: aggValue(aggs.total_calls),
     activeUsers: aggValue(aggs.active_users),
     avgDurationMs: aggValue(aggs.avg_duration),
@@ -514,7 +517,11 @@ function projectAdvancedEvent(raw: unknown): Record<string, unknown> {
   const im = asRecord(aggs.im)
   const imOut = asRecord(aggs.im_out)
   const hooks = asRecord(aggs.hooks)
+  const streamHealth = asRecord(aggs.stream_health)
   return {
+    streamHealth: Object.fromEntries(
+      STREAM_HEALTH_COUNT_KEYS.map((key) => [key, asNumber(asRecord(streamHealth[key]).value)])
+    ),
     hbActionable: countByKey(heartbeat.by_outcome, "actionable"),
     hbSilent: countByKey(heartbeat.by_outcome, "silent"),
     hbError: countByKey(heartbeat.by_outcome, "error"),

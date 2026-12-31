@@ -11,6 +11,7 @@ export function canReuseThreadSummary(previous: Thread, next: Thread): boolean {
   // metadata object again in the renderer after each focus refresh.
   return (
     previous.thread_id === next.thread_id &&
+    previous.metadata?.cmb_thread_incarnation === next.metadata?.cmb_thread_incarnation &&
     timestamp(previous.created_at) === timestamp(next.created_at) &&
     timestamp(previous.updated_at) === timestamp(next.updated_at) &&
     previous.status === next.status &&

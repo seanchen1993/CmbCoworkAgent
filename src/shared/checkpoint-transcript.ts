@@ -1,4 +1,5 @@
 import { NOTIFICATION_TRANSCRIPT_BOUNDARY_METADATA_KEY } from "./graph-transcript-boundary"
+import { checkpointDisplayContent } from "./user-attachment-display"
 import {
   buildMessageRoleCollisionId,
   buildMessageSameRoleDuplicateId,
@@ -10,8 +11,8 @@ import {
   normalizeMessageRoleCollisionIds,
   orderMessagesByIncomingAnchors,
   orderMessagesByProviderOccurrence
-} from "./message-role-collision"
-import type { RoleCollisionMessage } from "./message-role-collision"
+} from "./message-role-identity"
+import type { RoleCollisionMessage } from "./message-role-identity"
 import { buildSubagentTaskInvocationIdentity } from "./subagent-invocation-identity"
 import { resolveToolResultOwnership, type ToolOwnershipMessage } from "./tool-result-ownership"
 import { extractVisibleReasoning } from "./model-reasoning"
@@ -100,6 +101,8 @@ export interface CompletedToolReplayObservation {
 export interface CheckpointAuthorityTranscriptMessage {
   id: string
   hasChatImages?: true
+  attachmentDelivery?: import("./attachment-delivery").AttachmentDeliveryScope
+  attachmentDeliveryStatus?: import("./attachment-delivery").AttachmentReceiptStatus
   historical_tool_replay_id?: string
   legacy_checkpoint_replay_of?: string
   provider_source_id?: string
@@ -263,6 +266,8 @@ export function mergeCheckpointAuthorityTranscriptMessage<
     ...base,
     ...(base.role === "user" && incoming.role === "user" && base.id === incoming.id &&
       incoming.hasChatImages ? { hasChatImages: true } : {}),
+    ...(base.role === "user" && incoming.role === "user" && base.id === incoming.id && incoming.attachmentDelivery
+      ? { attachmentDelivery: incoming.attachmentDelivery, attachmentDeliveryStatus: incoming.attachmentDeliveryStatus } : {}),
     ...(reasoning ? { reasoning } : {}),
     content: checkpointClearsToolCallContent
       ? base.content
@@ -700,7 +705,10 @@ export function readCheckpointToolReplayMessages(checkpoint: unknown): Checkpoin
       ...((role === "assistant" || role === "tool") && getMessageProviderTupleFromMetadata(metadata)),
       role,
       content: role === "user"
-        ? readString(metadata?.cmb_visible_user_message) || getMessageContent(message)
+        ? metadata?.cmb_visible_user_message && typeof metadata.cmb_visible_user_message === "string"
+          ? checkpointDisplayContent(metadata.cmb_visible_user_message, metadata.cmb_attachment_layout_version,
+              metadata.cmb_attachment_label_ranges, metadata.cmb_attachment_controls)
+          : getMessageContent(message)
         : getMessageContent(message),
       reasoning: role === "assistant" ? extractVisibleReasoning(message) || undefined : undefined,
       tool_calls: role === "assistant" ? getMessageToolCalls(message) : undefined,
@@ -805,6 +813,13 @@ export function getCheckpointUserMessageIndex(checkpoint: unknown, messageId: st
       getMessageRole(message) === "user" &&
       getMessageId(message, index) === messageId
   )
+}
+
+export function getCheckpointTailUserId(checkpoint: unknown): string | undefined {
+  const tail = getCheckpointMessages(checkpoint).at(-1)
+  if (!isRecord(tail) || getMessageRole(tail) !== "user") return undefined
+  const fields = isRecord(tail.kwargs) ? tail.kwargs : tail
+  return readString(fields.id)
 }
 
 export function getCheckpointGraphInputUserId(checkpoint: unknown): string | undefined {
@@ -972,7 +987,8 @@ export function deriveCheckpointTranscriptIndex(checkpoint: unknown): Checkpoint
     const visibleUserMessage = additionalKwargs?.cmb_visible_user_message
     const effectiveContent =
       role === "user" && typeof visibleUserMessage === "string" && visibleUserMessage.length > 0
-        ? visibleUserMessage
+        ? checkpointDisplayContent(visibleUserMessage, additionalKwargs?.cmb_attachment_layout_version,
+            additionalKwargs?.cmb_attachment_label_ranges, additionalKwargs?.cmb_attachment_controls)
         : checkpointContent
 
     if (isVisibleTranscriptMessage(role, effectiveContent)) {

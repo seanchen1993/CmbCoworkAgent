@@ -1002,7 +1002,7 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
     sliceBetween(
       agentIpc,
       "const initialInvokeCoordinatorRequest = resolveCoordinatorModeRequest(",
-      "const initialInvokeWorkspacePath ="
+      "let rootUserPrompt ="
     ),
     /allowForcedRequests:\s*messageControlsEnabled\s*&&\s*allowsForcedCoordinatorRequests\(initialInvokeMetadata\)/,
     "initial invoke also enforces the trusted message-controls policy"
@@ -1095,8 +1095,13 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
   assertOccurrenceCount(
     agentIpc,
     "neutralizeCoordinatorInternalUserText(",
-    1,
-    "final model-input handling uses the shared marker neutralizer"
+    2,
+    "both the model body and attachment presentation use the shared marker neutralizer"
+  )
+  assertIncludes(
+    agentIpc,
+    "neutralizeCoordinatorInternalUserText(attachmentPresentation)",
+    "an ordered attachment cannot inject a notification marker into the visible transcript"
   )
   assertIncludes(
     prefixCommitHelper,
@@ -1401,7 +1406,7 @@ async function testMainResolvesAndPersistsMode(): Promise<void> {
   )
   assertMatches(
     agentIpc,
-    /const parsedCoordinatorSelectedSkill =\s+extractCoordinatorSelectedSkill\(effectiveMessage\) \?\? undefined/,
+    /const composerSkillBlock = orderedInput \? controls\?\.skillBlock \?\? null : undefined\s+const parsedCoordinatorSelectedSkill =\s+extractCoordinatorSelectedSkill\(effectiveMessage, composerSkillBlock\) \?\? undefined\s+effectiveMessage = adaptCoordinatorSkillUseForWorkerDelegation\(effectiveMessage, composerSkillBlock\)/,
     "agent invoke extracts structured selected skill metadata before prompt adaptation"
   )
   assertMatches(
@@ -2796,10 +2801,11 @@ async function testRuntimeKeepsNormalAndCoordinatorSeparate(): Promise<void> {
     "observeWorkerSkillUsage(mode, data, workerSkillUsageDetector, valuesContext)",
     "runtime reuses the shared values context for worker skill usage tracking"
   )
-  assertIncludes(
+  assertSourceOrder(
     runtime,
-    "extractWorkerUsage(mode, data, effectiveWorkerPrompt, valuesContext)",
-    "runtime reuses the shared values context for async worker token usage"
+    "tokenUsage = mergeWorkerUsage(tokenUsage, event.usage)",
+    "addWorkerUsage(event.usage, discardedUsage)",
+    "worker usage uses the progress snapshot before adding discarded tokens for display"
   )
   assertIncludes(
     runtime,
@@ -2808,8 +2814,8 @@ async function testRuntimeKeepsNormalAndCoordinatorSeparate(): Promise<void> {
   )
   assertNotIncludes(
     runtime,
-    "extractWorkerUsage(mode, data, effectiveWorkerPrompt)",
-    "runtime should not re-run values-mode usage extraction without the shared stream context"
+    "extractWorkerUsage(",
+    "runtime should not extract worker usage a second time after observing progress"
   )
   assertIncludes(
     runtime,
@@ -3544,8 +3550,8 @@ async function testHookAgentIdentityPlumbing(): Promise<void> {
   )
   assertMatches(
     agentIpc,
-    /const switchToNextFailoverCandidate = async[\s\S]{0,180}?if \(isHookHaltError\(error\) \|\| error instanceof StreamTranscriptRollbackError\) throw error/,
-    "goal-continuation failover never reclassifies a Hook halt as a model failure"
+    /const switchToNextFailoverCandidate = async[\s\S]{0,180}?if \(isHookHaltError\(error\) \|\| error instanceof StreamTranscriptRollbackError \|\| repetitionFailure\(error\)\) throw error/,
+    "goal-continuation failover never reclassifies hook halts, transcript rollback errors or repetition failures as model failures"
   )
   assertMatches(
     agentIpc,

@@ -1,3 +1,12 @@
+import { registerRequirementDesignReviewHandlers } from "./requirement-design-review"
+import { readCapturePreviewFile, type CapturePreviewPath } from "../services/design/capture-preview"
+import { getYoloMode } from "../storage"
+import { readDesignConversation, withDesignSessionMutationLock, getDesignApprovalOwner,
+  recordDesignPushResult } from "../services/design/conversation-execution"
+import { designReviewIncludes, requireDesignCommitReview, readDesignCommitReviewReceipt,
+  recordDesignCommitReviewReceipt } from "../services/design/commit-review"
+import { registerFileJobs } from "../file-jobs"
+import { invalidateSidebarSession } from "../services/sidebar-session"
 import {
   IpcMain,
   dialog,
@@ -19,13 +28,14 @@ import {
 import { isValidTaskCommitCard } from "../../shared/task-commit-binding"
 import { isBtwThreadId } from "../../shared/btw-chat"
 import { randomUUID } from "crypto"
-import { getDb, getPersistedThreadWorkspaceBindings, getThreadCore as getThreadCoreSync } from "../db"
+import { getDb, getPersistedThreadWorkspaceBindings, getRendererReadableThreadWorkspacePaths, getThreadCore as getThreadCoreSync } from "../db"
 import * as fs from "fs/promises"
 import * as path from "path"
 import { execFile, spawn } from "child_process"
 import { promisify } from "util"
-import { getWindowsSandboxMode } from "../storage"
+import { getWindowsSandboxMode, readGlobalWorkspacePathProvenance, writeGlobalWorkspaceBinding } from "../storage"
 import { workflowRunManager } from "../agent/workflow/run-manager"
+import { approvalDecisionBroker } from "../agent/approval-decision-broker"
 import type { ModelConfig, Provider, WorkspaceSetParams, WorkspaceLoadParams } from "../types"
 import { isModelAvailable, isModelSelectable } from "../../shared/model-catalog"
 import { getModelConnection } from "../models/connection"
@@ -37,9 +47,8 @@ import {
   stopWatching
 } from "../services/workspace-watcher"
 import { trackEvent } from "../services/event-reporter"
-import { measureForCommit } from "../services/adoption-tracker"
 import { scheduleMarkCodeAdoptionCommitsPushed } from "../services/code-adoption-push-updater"
-import { CMBDEVCLAW_INTERNAL_GIT_ENV, markInAppCommitProcessed } from "../services/git-hook-service"
+import { CMBDEVCLAW_INTERNAL_GIT_ENV, recordInAppCommitForAdoption } from "../services/git-hook-service"
 import { getTracesDir, parseStoredTraceLine } from "../agent/trace/collector"
 import {
   coordinatorWorkerManager,
@@ -76,6 +85,7 @@ import {
   readWorkspaceFileScanPage
 } from "../workspace-file-scan/manager"
 import { currentGitReadSignal, throwIfGitReadCancelled } from "../services/git-read-context"
+import { gitParentHwnd as gitPushParentHwnd } from "./git-parent-window"
 import { redactPossiblyTruncatedSensitiveText } from "../log-redaction"
 import {
   type PreparedGitPublication,
@@ -89,13 +99,22 @@ import { withoutGitRepositoryOverrides } from "../services/git-environment"
 import { prepareGitPanelWrite, type GitPanelWritePreparation } from "../services/git-worktree-write-gate"
 import { gitReadRequestCoordinator, type GitReadFamily } from "./git-read-request-coordinator"
 import {
+  attachmentExtensions,
+  attachmentFormatLabel,
   chatImageExtensions,
+  type SelectedDocumentGrantParseRequest,
   chatUploadExtensions,
   chatUploadLabel,
-  MAX_ATTACHMENT_FILE_BYTES,
+  attachmentFileByteLimit,
+  attachmentFileLimitError,
+  MAX_DESIGN_ATTACHMENT_CHARS,
+  MAX_DESIGN_FILE_BYTES,
+  MAX_DESIGN_PICKER_FILES,
+  MAX_ATTACHMENT_TOTAL_CHARS,
   isVisualDocumentPath,
   MAX_ATTACHMENT_FILE_NAME_LENGTH,
   MAX_ATTACHMENT_PICKER_FILES,
+  attachmentSourceBudgetError,
   type AttachmentBytesParseRequest,
   type AttachmentFileSelectionResult,
   type AttachmentGrantParseRequest,
@@ -104,7 +123,10 @@ import {
 } from "../../shared/file-attachment"
 import type { ParsedAttachment } from "../file-parser"
 import { getFileAttachmentParserClient } from "../file-attachment-parser/client"
-import { assertChatAttachmentWindow } from "./chat-attachment-window"
+import { validateWorkspaceDirectory } from "../services/workspace-validation"
+import { assertChatAttachmentWindow, chatWindowForSender } from "./chat-attachment-window"
+import { canonicalDesignWorkspace } from "../services/design/capabilities/grant-store"
+import type { DesignWorkspaceTransition } from "../services/design/capabilities/service"
 import {
   issueExternalFileReadGrant,
   resolveExternalFileReadGrant,
@@ -118,6 +140,7 @@ import {
 } from "../services/task-bound-git-commit"
 import { forgetTaskCommitIndex, recoverPendingTaskIndex, rememberTaskCommitIndex } from "../services/task-commit-recovery"
 import type { GitPanelOperationOptions, GitPanelPushOptions, GitPanelRepository, GitPanelSnapshot } from "../../shared/git-panel-repository"
+import { botWorkGitRoots, setBotWorkGitListener, verifyBotWorkGitRead } from "../services/bot-work-git-repositories"
 import { readCurrentTaskCommitBinding, readTaskCommitBinding } from "../services/task-commit-binding"
 import { resolveTaskCommitTarget } from "../services/task-commit-target"
 import {
@@ -126,16 +149,15 @@ import {
   StableBoundedReadError
 } from "../services/stable-file-handle"
 import {
-  authorizeRendererPickedFile,
+  commitRendererPickerGrant,
   doesPickedPathCoverTarget,
-  getDurableRendererFileGrants,
+  preparePickedDirectoryGrant,
+  preparePickedFileGrant,
   readAuthorizedRendererFile,
-  recordDurableRendererApprovedDirectory,
-  recordDurableRendererApprovedFile,
   RendererFileAccessDeniedError,
-  type DurableDirectoryGrant,
-  type DurableFileGrant
+  type ConfiguredRendererRoot
 } from "../services/renderer-file-read-auth"
+import { findPersistedWorkspacePathProvenance } from "../services/workspace-path-provenance"
 import { mutateLatestThreadMetadata, parseThreadMetadata } from "../services/thread-metadata"
 import { withThreadRunMutationLock } from "./thread-run-mutation-lock"
 import { LatestRequestGate } from "../services/latest-request-gate"
@@ -144,7 +166,9 @@ import { mergeRecordedLlmFileMetadata } from "../services/llm-file-metadata-merg
 import {
   bindThreadWorkspace,
   bindThreadWorktree,
+  canonicalPathKey,
   clearThreadWorktreeBinding,
+  readThreadWorkspacePathProvenance,
   findCanonicalPersistedWorkspaceBindingConflict,
   matchesExpectedWorktreeIdentity,
   persistedWorkspaceBindingSnapshotEquals,
@@ -227,6 +251,7 @@ let recentWorkspaceSelectionEpoch = 0
 
 interface ManualWorktreeCreateResult {
   success: boolean
+  canceled?: true
   path?: string
   branch?: string
   baseBranch?: string
@@ -1937,11 +1962,11 @@ async function stageFilesForCommit(
  * successful commit's index is installed. A rejected native commit leaves the
  * actual index byte-for-byte unchanged, including partially staged files.
  */
-async function commitAuthorizedPanelSelection(
+async function commitPanelSelectionWithIndexLock(
   worktreePath: string,
   files: string[],
   message: string,
-  assertCurrent: () => Promise<void>,
+  assertCurrent: (() => Promise<void>) | undefined,
   manualSelection = false
 ): Promise<{ sha: string; warning?: string }> {
   const gitIndex = (await runGit(worktreePath, ["rev-parse", "--git-path", "index"], { silent: true }))
@@ -1976,27 +2001,34 @@ async function commitAuthorizedPanelSelection(
     let commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--", ...files]
     let executable: string | undefined
     let commitEnv: NodeJS.ProcessEnv = env
-    if (manualSelection) {
-      const root = await getGitRootForPath(worktreePath)
-      if (!root) throw new Error("目标仓库已不可用")
+    const usePathspecFile = exceedsGitPathspecBudget(files)
+    if (manualSelection || usePathspecFile) {
       temporary = await createTemporaryDirectory(path.dirname(index), "manual-commit-")
-      const hooks = path.resolve(root, (await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })).trimEnd())
-      const config = await prepareManualCommitHooks(hooks, temporary)
-      commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
-      if (exceedsGitPathspecBudget(files)) {
-        const pathspecGit = await gitForCommitPathspecFile(root)
+      if (usePathspecFile) {
+        const pathspecGit = await gitForCommitPathspecFile(worktreePath)
         if (pathspecGit) {
           executable = pathspecGit
           const input = path.join(temporary, "selection")
           await fs.writeFile(input, files.join("\0") + "\0", { flag: "wx" })
-          commitArgs = ["--literal-pathspecs", "commit", "-m", message, "--pathspec-from-file=" + input, "--pathspec-file-nul"]
+          commitArgs = [
+            "--literal-pathspecs", "commit", "-m", message,
+            "--pathspec-from-file=" + input, "--pathspec-file-nul"
+          ]
         } else {
           legacyPathspecArgv = true
         }
       }
-      commitArgs = [...config, ...commitArgs]
+      if (manualSelection) {
+        const root = await getGitRootForPath(worktreePath)
+        if (!root) throw new Error("目标仓库已不可用")
+        const hookPath = await runGit(root, ["rev-parse", "--git-path", "hooks"], { silent: true })
+        const hooks = path.resolve(root, hookPath.trimEnd())
+        const config = await prepareManualCommitHooks(hooks, temporary)
+        commitEnv = { ...env, CMB_MANUAL_COMMIT_TMP: temporary, CMB_MANUAL_COMMIT_HOOKS: hooks }
+        commitArgs = [...config, ...commitArgs]
+      }
     }
-    await assertCurrent()
+    await assertCurrent?.()
     if (!(await ownsLock())) throw new Error("暂存区锁已更换，请刷新后重试")
     await runGit(worktreePath, commitArgs, { env: commitEnv, executable })
     committed = true
@@ -2369,16 +2401,6 @@ function isGitPushRequest(value: unknown): value is GitPushRequest {
   ) && (mode === undefined || mode === "system" || mode === "terminal" || mode === "terminal-basic")
 }
 
-function gitPushParentHwnd(event: IpcMainInvokeEvent): string | undefined {
-  if (process.platform !== "win32") return undefined
-  const parent = BrowserWindow.fromWebContents(event.sender)
-  if (!parent || parent.isDestroyed()) return undefined
-  const handle = parent.getNativeWindowHandle()
-  if (handle.length === 8) return handle.readBigUInt64LE().toString()
-  if (handle.length === 4) return handle.readUInt32LE().toString()
-  return undefined
-}
-
 function isGitRebaseConflictError(error: unknown): boolean {
   const text = getExecErrorText(error).toLowerCase()
   return (
@@ -2475,6 +2497,15 @@ async function resolveThreadWorkspaceContext(
     worktreeBranch,
     repositories
   }
+}
+
+async function resolveDesignWorkspaceContext(id: string): ReturnType<typeof resolveThreadWorkspaceContext> {
+  const session = readDesignConversation(id)
+  if (!session) throw new Error("设计会话工作区不可用")
+  const workspacePath = session.workspacePath
+  const repositories = await discoverWorkspaceGitRepositories(workspacePath)
+  return { metadata: {}, workspacePath, repositories, isGitRepo: Boolean(repositories.length || await getGitRoot(workspacePath)),
+    isWorktree: await detectIsWorktreePath(workspacePath), worktreeBaseCommit: null, worktreeBranch: null }
 }
 
 async function resolveKnowledgeGitContext(
@@ -2584,16 +2615,20 @@ async function getGitPanelRepositories(
   context: GitPanelContext
 ): Promise<GitPanelRepository[]> {
   if (!context.workspacePath) return []
-  const [workspaceRepos, binding] = await Promise.all([
+  // Bot work is ineligible for manual task bindings. The worker projects only
+  // the routing hint here. The recorder still checks the host and thread owner.
+  const isBotWork = typeof context.metadata.botWorkId === "string"
+  const [workspaceRepos, binding, observed] = await Promise.all([
     context.isGitRepo ? getContextGitRepositories(context) : [],
-    readTaskCommitBinding(threadId)
+    isBotWork ? null : readTaskCommitBinding(threadId),
+    isBotWork ? botWorkGitRoots(threadId, context.workspacePath) : []
   ])
   const repositories = workspaceRepos.map(({ repoPath }): GitPanelRepository => ({
     path: repoPath,
     branch: null,
     source: "workspace"
   }))
-  if (binding && !path.relative(binding.workspacePath, context.workspacePath)) {
+  if (observed.length || (binding && !path.relative(binding.workspacePath, context.workspacePath))) {
     // Binding paths are canonical. Keep the workspace spelling and its read scope
     // when the same checkout was also selected through a directory alias.
     const registered = new Set(
@@ -2603,16 +2638,18 @@ async function getGitPanelRepositories(
         )
       )
     )
-    for (const scope of binding.repositoryPaths) {
+    for (const scope of binding?.repositoryPaths ?? observed) {
       const key = getCacheKeyForPath(scope)
       if (!registered.has(key)) {
-        repositories.push({ path: scope, source: "authorized", branch: null })
+        repositories.push({ path: scope, source: binding ? "authorized" : "bot-work", branch: null })
         registered.add(key)
       }
     }
   }
   await runWithConcurrency(repositories, GIT_PANEL_MULTI_REPO_SCAN_CONCURRENCY, async (repo) => {
     try {
+      // Probe the selected preview lazily. A multi-repo edit should not fan out Git commands.
+      if (repo.source === "bot-work") return
       repo.branch = (await readCurrentBranch(repo.path, true)) ?? "HEAD（分离）"
     } catch {
       // A checkout can disappear mid-scan. Keep its path and the other branches usable.
@@ -2658,6 +2695,26 @@ export async function withAuthorizedGitPanelRead<T>(
   const { context, worktreePath, binding } = await resolveAuthorizedGitPanelScope(threadId, requestedPath)
   const result = await read(context, worktreePath, binding.version, binding.cardNumber)
   assertPanelBinding(threadId, binding.version)
+  return result
+}
+
+// External Bot checkouts are discoverable only by a trusted desktop panel. Never
+// feed the observed roots to commit, history, reveal, pull, push or reject handlers.
+async function withGitPanelPreview<T>(
+  threadId: string,
+  options: GitPanelOperationOptions,
+  read: (scope: GitPanelContext, repository: string, version?: string, card?: string) => Promise<T>
+): Promise<T> {
+  const root = options.worktreePath
+  if (!options.botWorkRepository) return withAuthorizedGitPanelRead(threadId, root, read)
+  if (!root || !path.isAbsolute(root)) throw new Error("请选择任务修改的仓库")
+  const identity = verifyBotWorkGitRead(threadId, root)
+  const context: GitPanelContext = {
+    workspacePath: root, metadata: {}, repositories: [], isGitRepo: true,
+    isWorktree: await detectIsWorktreePath(root), worktreeBaseCommit: null, worktreeBranch: null
+  }
+  const result = await read(context, root)
+  if (verifyBotWorkGitRead(threadId, root) !== identity) throw new Error("任务仓库已变化，请刷新后查看")
   return result
 }
 
@@ -2714,7 +2771,7 @@ export async function resolveAuthorizedGitPanelWrite(
   options: GitPanelOperationOptions,
   trusted: boolean
 ) {
-  if (!trusted || options.panelRepository !== true) {
+  if (!trusted || options.botWorkRepository || options.panelRepository !== true) {
     throw new Error("请在桌面任务窗口操作授权仓库")
   }
   const { context, worktreePath, binding } = await resolveAuthorizedGitPanelScope(threadId, options.worktreePath)
@@ -3290,7 +3347,10 @@ export async function buildGitPanelState(
       maxBufferBytes: statusMaxBufferBytes,
       excludeDirs: excludeUntrackedDirs
     }),
-    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent })
+    collectSkippedUntrackedGitPanelDirs(worktreePath, excludeUntrackedDirs ?? [], { silent }).catch((error) => {
+      if (!silent) console.warn("[GitPanel] skipped directory scan failed:", error)
+      return []
+    })
   ])
   const changedFileEntries = await collectChangedFileEntriesFromStatus(
     worktreePath,
@@ -3549,9 +3609,7 @@ async function getHeadTrackedPaths(
   if (candidates.length === 0) return new Set()
   const tracked = new Set<string>()
   const pathContext = await createGitStatusPathContext(worktreePath)
-  const batchSize = 32
-  for (let index = 0; index < candidates.length; index += batchSize) {
-    const batch = candidates.slice(index, index + batchSize)
+  for (const batch of chunkGitPathspecs(candidates)) {
     let output: string
     try {
       output = await runGitWithLiteralPathspecs(
@@ -3740,6 +3798,7 @@ function describeCommitPreviewBranch(revision: string): string {
 
 interface TaskCommitPreview {
   threadId: string
+  designReviewId?: string
   version: string
   scope: string
   revision: string
@@ -3755,12 +3814,14 @@ function getTaskCommitPreview(
   token: string | undefined,
   threadId: string,
   version: string,
-  scope: string
+  scope: string,
+  designReviewId?: string
 ) {
   const preview = token ? reviewedTaskCommits.get(token) : undefined
   if (
     !preview ||
     preview.threadId !== threadId ||
+    preview.designReviewId !== designReviewId ||
     preview.version !== version ||
     path.relative(scope, preview.scope) !== ""
   )
@@ -3801,6 +3862,7 @@ async function getCommitStats(
 }
 
 interface PublishedTaskCommit {
+  gitRoot: string
   threadId: string
   workspacePath: string
   worktreePath: string
@@ -3828,6 +3890,7 @@ export async function recordPublishedTaskCommit(
   if (relative) notifyWorkspaceFilesChanged(threadId, workspacePath, "meta")
   const insideWorkspace =
     relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+  await recordInAppCommitForAdoption(publication.gitRoot, commitSha, commitTimeMs)
   if (origin !== "agent-dialog" || !insideWorkspace) {
     await recordGitCommitHistoryAsync({
       workspacePath: origin === "panel" && insideWorkspace ? workspacePath : worktreePath,
@@ -3836,10 +3899,6 @@ export async function recordPublishedTaskCommit(
       fullMessage: message
     })
   }
-  // Empty snapshots tell the adoption tracker to read the actual committed blobs
-  // from this SHA. The current index can contain unrelated work or a later commit.
-  await measureForCommit([], commitSha, commitTimeMs, worktreePath)
-  await markInAppCommitProcessed(worktreePath, commitSha)
   const stats = await getCommitStats(worktreePath, commitSha, { silent: true })
   trackGitEventWithSkills("git.commit.created", threadId, {
     repoPath: worktreePath,
@@ -4275,6 +4334,7 @@ export async function buildGitPanelDiffState(
     worktreePath?: string
     commitBindingVersion?: string
     includeCommitTarget?: boolean
+    designReview?: ReturnType<typeof requireDesignCommitReview>
     panelRepository?: boolean
   }
 ): Promise<GitPanelDiffStatePayload> {
@@ -4296,7 +4356,7 @@ export async function buildGitPanelDiffState(
   }
 
   const target = await resolveTaskCommitTarget(
-    threadId,
+    options?.designReview ? { kind: "design", id: threadId } : threadId,
     context.workspacePath,
     options?.worktreePath,
     options?.commitBindingVersion
@@ -4337,6 +4397,11 @@ export async function buildGitPanelDiffState(
   let unavailableFileCount = 0
   let previewToken: string | undefined
   if (revision && options?.commitBindingVersion) {
+    if (options.designReview) {
+      const review = options.designReview
+      files = files.filter((file) => getGitPanelFileOperationPaths(file)
+        .every((filePath) => designReviewIncludes(review, target.worktreePath, filePath)))
+    }
     const visiblePaths = getChangedFilesFromEntries(files)
     const [, branch, parent] = JSON.parse(revision) as [string, string, string]
     const snapshot = await captureEligibleTaskCommitPreview(target.worktreePath, visiblePaths, parent)
@@ -4347,7 +4412,7 @@ export async function buildGitPanelDiffState(
     if (changedFiles.length) {
       previewToken = randomUUID()
       reviewedTaskCommits.set(previewToken, {
-        threadId, version: options.commitBindingVersion, scope: target.worktreePath, revision,
+        threadId, designReviewId: options.designReview?.reviewId, version: options.commitBindingVersion, scope: target.worktreePath, revision,
         parent, branch, tree: snapshot.tree, files: new Set(changedFiles)
       })
       if (reviewedTaskCommits.size > 64) reviewedTaskCommits.delete(reviewedTaskCommits.keys().next().value!)
@@ -4358,7 +4423,7 @@ export async function buildGitPanelDiffState(
   }
   if (options?.commitBindingVersion) {
     const current = await resolveTaskCommitTarget(
-      threadId,
+      options.designReview ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -4441,7 +4506,7 @@ export async function buildGitPanelFileDiffState(
   threadId: string,
   context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>>,
   filePath: string,
-  options?: { worktreePath?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
+  options?: { designReviewId?: string; worktreePath?: string; commitBindingVersion?: string; commitPreviewRevision?: string }
 ): Promise<GitPanelFileDiffPayload> {
   if (!context.workspacePath) {
     return createEmptyGitPanelFileDiffState(threadId, { error: "未配置工作区" })
@@ -4481,7 +4546,7 @@ export async function buildGitPanelFileDiffState(
     }
   } else {
     const target = await resolveTaskCommitTarget(
-      threadId,
+      options?.designReviewId ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -4514,7 +4579,8 @@ export async function buildGitPanelFileDiffState(
           options.commitPreviewRevision,
           threadId,
           options.commitBindingVersion,
-          targetWorktreePath
+          targetWorktreePath,
+          options.designReviewId
         )
       : undefined
   if (options?.commitBindingVersion && !preview?.files.has(requestedPath)) {
@@ -4532,7 +4598,7 @@ export async function buildGitPanelFileDiffState(
     : await buildGitPanelFileDiff(targetWorktreePath, requestedPath, { silent: true })
   if (options?.commitBindingVersion) {
     const current = await resolveTaskCommitTarget(
-      threadId,
+      options?.designReviewId ? { kind: "design", id: threadId } : threadId,
       context.workspacePath,
       options.worktreePath,
       options.commitBindingVersion
@@ -4681,6 +4747,10 @@ import {
   getGoalSettings,
   setCustomModelConfig,
   setGoalSettings,
+  getDecisionCatalog,
+  resolveDecisionConnection,
+  saveDecisionModel,
+  removeDecisionModel,
   upsertCustomModelConfig,
   deleteCustomModelConfig,
   upsertUserInfoConfig,
@@ -4705,6 +4775,8 @@ import {
   refreshKnowledgeBasesInBackground,
   resolveKnowledgeGitWorkspace
 } from "../services/knowledge-base-manager"
+import type { DecisionModelDraft } from "../../shared/decision-model"
+import { requestDecision, resetReviewCooldown } from "../decision/client"
 import type { BuiltinModelOverride, CustomModelConfig, ThinkingEffort } from "../storage"
 import {
   getBuiltinModelPublicConfigs,
@@ -4712,6 +4784,7 @@ import {
   getModelConfigByRef,
   getModelConfigs,
   normalizeModelRef,
+  notifyModelChanges,
   resetBuiltinModelOverride,
   setDefaultModelRef,
   toModelRef,
@@ -4752,11 +4825,14 @@ function toRendererModelConfig(config: ReturnType<typeof getModelConfigs>[number
     model: config.model,
     description: config.baseUrl,
     inputModalities: config.inputModalities ?? ["text"],
+    inputModalitiesDeclared: config.inputModalitiesDeclared ?? Boolean(config.inputModalities),
+    imageInputLimits: config.imageInputLimits,
     available: isModelAvailable(config),
     selectable: isModelSelectable(config),
     notice: config.notice,
     unavailableReason: config.unavailableReason,
     maxTokens: config.maxTokens,
+    maxOutputTokens: config.maxOutputTokens,
     ...(config.origin !== undefined && { origin: config.origin }),
     ...(config.tier !== undefined && { tier: config.tier })
   }
@@ -4774,9 +4850,102 @@ function modelProvidersFromConfigs(configs: ReturnType<typeof getModelConfigs>):
 export function registerModelHandlers(
   ipcMain: IpcMain,
   getMainWindow: () => BrowserWindow | null = () => null,
-  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false
+  trustedTaskRenderer: (event: IpcMainInvokeEvent) => boolean = () => false,
+  designCapabilities?: () => Pick<import("../services/design/capabilities/service").DesignCapabilityService,
+    "workspaceTransition" | "commitWorkspaceTransition"> | undefined,
+  capturePreviewPath?: CapturePreviewPath
 ): void {
+  registerRequirementDesignReviewHandlers(ipcMain, getMainWindow)
+  registerFileJobs(ipcMain, getMainWindow)
+  setBotWorkGitListener((threadId, changed) => {
+    const window = getMainWindow()
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed())
+      window.webContents.send("workspace:bot-work-git-changed", threadId, changed)
+  })
   const workspaceScanCleanupOwners = new Set<number>()
+  type DesignWorkspaceDecision =
+    | { canceled: true }
+    | { canceled: false; plan?: DesignWorkspaceTransition; preserve: boolean; prompted?: boolean }
+
+  async function canonicalWorktreeDestination(destination: string): Promise<string | null> {
+    const existing = await canonicalDesignWorkspace(destination)
+    if (existing) return existing
+    const parent = await canonicalDesignWorkspace(path.dirname(destination))
+    return parent ? normalizeGitWorkspacePathKey(path.join(parent, path.basename(destination))) : null
+  }
+
+  async function askAboutDesignWorkspace(
+    event: IpcMainInvokeEvent,
+    threadId: string,
+    incarnation: ThreadIncarnation,
+    previous: unknown,
+    destination: string | null,
+    options: { plannedWorktree?: boolean; revokeOnly?: boolean; isCurrent?: () => boolean } = {}
+  ): Promise<DesignWorkspaceDecision> {
+    const service = designCapabilities?.()
+    if (!service) return { canceled: false, preserve: false }
+    const from = await canonicalDesignWorkspace(previous)
+    const to = destination && options.plannedWorktree
+      ? await canonicalWorktreeDestination(destination)
+      : await canonicalDesignWorkspace(destination)
+    if (options.isCurrent && !options.isCurrent()) return { canceled: true }
+    const plan = service.workspaceTransition({ threadId, incarnation }, from, to)
+    if (!plan.grants.length || options.revokeOnly) return { canceled: false, plan, preserve: false }
+    const window = chatWindowForSender(event, getMainWindow)
+    if (!window || typeof dialog.showMessageBox !== "function") return { canceled: true }
+    const canPreserve = !!to && plan.grants.some(grant => grant.mode === "push")
+    const buttons = canPreserve ? ["保留设计快照", "撤销设计快照", "取消"] : ["撤销设计快照", "取消"]
+    const cancelId = buttons.length - 1
+    const { response } = await dialog.showMessageBox(window, {
+      type: "question", title: "切换工作区", message: "此会话有设计快照",
+      detail: canPreserve
+        ? `${destination}
+可将从画布附加的快照保留到新工作区。会话从工作区发现的快照会被撤销。`
+        : "切换工作区会撤销现有设计快照。",
+      buttons, defaultId: cancelId, cancelId, noLink: true
+    })
+    if (!chatWindowForSender(event, getMainWindow) || response < 0 || response >= cancelId) {
+      return { canceled: true }
+    }
+    return { canceled: false, plan, preserve: canPreserve && response === 0, prompted: true }
+  }
+
+  async function prepareDesignWorkspaceCommit(
+    event: IpcMainInvokeEvent,
+    decision: Extract<DesignWorkspaceDecision, { canceled: false }>,
+    previous: unknown,
+    destination: string | null
+  ): Promise<(commit: () => void) => void> {
+    const { plan } = decision
+    const service = designCapabilities?.()
+    if (!plan || !service) return commit => commit()
+    if (decision.prompted) assertChatAttachmentWindow(event, getMainWindow)
+    const [from, to] = await Promise.all([
+      canonicalDesignWorkspace(previous), canonicalDesignWorkspace(destination)
+    ])
+    if (!plan.grants.length) {
+      return commit => {
+        // An attachment can arrive after preflight. A real workspace change then needs a new decision.
+        if (service.workspaceTransition(plan, from, to).grants.length) {
+          throw new Error("设计附件已变更，请重新选择工作区")
+        }
+        commit()
+      }
+    }
+    if (from !== plan.from || (decision.preserve && to !== plan.to)) {
+      throw new Error("工作区已变更，请重新选择")
+    }
+    return commit => {
+      if (decision.prompted) assertChatAttachmentWindow(event, getMainWindow)
+      const latest = getThreadCoreSync(plan.threadId)
+      assertThreadIncarnationCurrent(latest, plan.incarnation)
+      if (parseThreadMetadata(latest?.metadata).workspacePath !== previous) {
+        throw new Error("工作区已变更，请重新选择")
+      }
+      service.commitWorkspaceTransition({ ...plan, to }, decision.preserve, commit)
+    }
+  }
+
   // A panel enumerates its task's repositories once, then reads each checkout in
   // parallel. Keep that membership per renderer and task; revalidate the live
   // workspace, real checkout and branch on every manual write.
@@ -4792,6 +4961,7 @@ export function registerModelHandlers(
     }
     return manualWorkspaceTarget(workspacePath, requested)
   }
+
   // List all effective models.
   ipcMain.handle("models:list", () => {
     return getModelConfigs().map(toRendererModelConfig)
@@ -4820,6 +4990,37 @@ export function registerModelHandlers(
     return all[0] || null
   })
 
+  function assertDecisionEditor(event: IpcMainInvokeEvent): void {
+    if (!trustedTaskRenderer(event)) throw new Error("仅支持在桌面主窗口管理决策模型")
+  }
+
+  ipcMain.handle("models:decision:list", (event) => {
+    assertDecisionEditor(event)
+    return getDecisionCatalog()
+  })
+  ipcMain.handle("models:decision:save", (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    return saveDecisionModel(draft)
+  })
+  ipcMain.handle("models:decision:remove", (event, id: string) => {
+    assertDecisionEditor(event)
+    return removeDecisionModel(id)
+  })
+  ipcMain.handle("models:decision:test", async (event, draft: DecisionModelDraft) => {
+    assertDecisionEditor(event)
+    const connection = resolveDecisionConnection(draft)
+    const result = await requestDecision(connection, "今天是星期一。", [
+      { name: "test", type: "predicate", instructions: "输入是否提到了星期一？" }
+    ])
+    const success = result.ok && result.answers[0].type === "predicate"
+    if (success) resetReviewCooldown(connection)
+    return {
+      success,
+      error: result.ok ? undefined : result.reason,
+      latencyMs: result.latencyMs
+    }
+  })
+
   ipcMain.handle("models:getBuiltinConfigs", () => {
     return getBuiltinModelPublicConfigs()
   })
@@ -4837,12 +5038,14 @@ export function registerModelHandlers(
 
   ipcMain.handle("models:setCustomConfig", async (_event, config: CustomModelConfig) => {
     setCustomModelConfig(config)
+    notifyModelChanges()
   })
 
   ipcMain.handle(
     "models:upsertCustomConfig",
     async (_event, config: Omit<CustomModelConfig, "id"> & { id?: string }) => {
       const id = upsertCustomModelConfig(config)
+    notifyModelChanges()
       return { id }
     }
   )
@@ -4858,6 +5061,7 @@ export function registerModelHandlers(
       }
       const id = upsertUserInfoConfig(config)
       if (previousIdentity !== userIdentityKey(config)) {
+        invalidateSidebarSession()
         for (const win of BrowserWindow.getAllWindows()) {
           if (!win.isDestroyed()) {
             win.webContents.send("models:userInfoChanged")
@@ -4879,6 +5083,7 @@ export function registerModelHandlers(
   ipcMain.handle("models:deleteCustomConfig", async (_event, id: string) => {
     if (!id) throw new Error("Model id is required for deletion")
     deleteCustomModelConfig(id)
+    notifyModelChanges()
   })
 
   // Get default model
@@ -5095,7 +5300,7 @@ export function registerModelHandlers(
   // Set workspace path for a thread (stores in thread metadata)
   ipcMain.handle(
     "workspace:set",
-    async (event, { threadId, path: newPath }: WorkspaceSetParams) => {
+    async (event, { threadId, path: newPath, designAttachmentPolicy }: WorkspaceSetParams) => {
       const mutationKey = threadId ?? GLOBAL_WORKSPACE_MUTATION_KEY
       const mutationGeneration = workspaceMutationGate.begin(mutationKey)
       let expectedThreadIncarnation: ThreadIncarnation | null = null
@@ -5109,13 +5314,19 @@ export function registerModelHandlers(
           if (newPath) {
             const ready = await prepareWorkspaceSelectionSandbox(newPath, parentWindow)
             if (!ready) return null
+            const canonical = await validateWorkspaceDirectory(newPath).catch(() => undefined)
             if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
               return store.get("workspacePath", null) as string | null
             }
-            store.set("workspacePath", newPath)
+            const existing = readGlobalWorkspacePathProvenance(store)
+            const provenance = existing?.path === newPath &&
+              (!canonical || canonicalPathKey(existing.canonicalPath) === canonicalPathKey(canonical))
+              ? existing
+              : findPersistedWorkspacePathProvenance(newPath, canonical, store)
+            writeGlobalWorkspaceBinding(newPath, provenance, store)
             recentWorkspaceSelectionEpoch++
           } else {
-            store.delete("workspacePath")
+            writeGlobalWorkspaceBinding(null, undefined, store)
             recentWorkspaceSelectionEpoch++
           }
           return newPath
@@ -5141,7 +5352,14 @@ export function registerModelHandlers(
         if (newPath) {
           const ready = await prepareWorkspaceSelectionSandbox(newPath, parentWindow)
           if (!ready) return null
+          const canonical = await validateWorkspaceDirectory(newPath).catch(() => undefined)
           if (!isCurrentMutation()) return readCurrentPath()
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSetIncarnation, metadata.workspacePath, newPath,
+            { revokeOnly: designAttachmentPolicy === "revoke", isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
           let watcherStart: Promise<"existing" | "started" | "failed" | "superseded"> | undefined
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
@@ -5163,9 +5381,16 @@ export function registerModelHandlers(
               }
               await assertWorkspaceSwitchAllowed(threadId, latestMetadata.workspacePath, newPath)
               if (!isCurrentMutation()) return
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, newPath)
-              })
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, newPath)
+              if (!isCurrentMutation()) return
+              commit(() => mutateLatestThreadMetadata(threadId, current => {
+                const existing = readThreadWorkspacePathProvenance(current)
+                const provenance = existing?.path === newPath &&
+                  (!canonical || canonicalPathKey(existing.canonicalPath) === canonicalPathKey(canonical))
+                  ? existing
+                  : findPersistedWorkspacePathProvenance(newPath, canonical, store)
+                bindThreadWorkspace(current, newPath, provenance ?? null)
+              }))
               recentEpoch = ++recentWorkspaceSelectionEpoch
               // Calling startWatching here advances its generation before releasing the lease. The
               // potentially slow worker startup is awaited outside so workspace B can supersede A.
@@ -5187,9 +5412,15 @@ export function registerModelHandlers(
           if (!publication.committed) return publication.currentWorkspacePath
           // Only the still-current selection may become the default for a newly created thread.
           if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
-            store.set("workspacePath", newPath)
+            writeGlobalWorkspaceBinding(publication.currentWorkspacePath, readThreadWorkspacePathProvenance(currentMetadata), store)
           }
         } else {
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSetIncarnation, metadata.workspacePath, newPath,
+            { revokeOnly: designAttachmentPolicy === "revoke", isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
           let committed = false
           await workflowRunManager.withThreadTransitionLease(threadId, () =>
             withThreadRunMutationLock(threadId, async () => {
@@ -5210,9 +5441,9 @@ export function registerModelHandlers(
               }
               await assertWorkspaceSwitchAllowed(threadId, latestMetadata.workspacePath, newPath)
               if (!isCurrentMutation()) return
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, newPath)
-              })
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, newPath)
+              if (!isCurrentMutation()) return
+              commit(() => mutateLatestThreadMetadata(threadId, current => bindThreadWorkspace(current, newPath)))
               stopWatching(threadId)
               committed = true
             })
@@ -5320,20 +5551,14 @@ export function registerModelHandlers(
           assertChatAttachmentWindow(event, getMainWindow)
           if (!isCurrentMutation()) return readCurrentPath()
 
-          let grantSuperseded = false
-          const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
-            assertBeforeCommit: () => {
-              assertChatAttachmentWindow(event, getMainWindow)
-              if (!isCurrentMutation()) {
-                grantSuperseded = true
-                throw new Error("工作区选择已被新操作替代")
-              }
-            }
-          })
-          if (!grantResult.ok) {
-            if (grantSuperseded) return readCurrentPath()
-            throw new Error(grantResult.error)
-          }
+          const designDecision = await askAboutDesignWorkspace(
+            event, threadId, workspaceSelectIncarnation, metadata.workspacePath, selectedPath,
+            { isCurrent: isCurrentMutation }
+          )
+          if (!isCurrentMutation()) return readCurrentPath()
+          if (designDecision.canceled) return null
+          const pickerGrant = await preparePickedDirectoryGrant(selectedPath)
+          const provenance = { path: selectedPath, canonicalPath: pickerGrant.directory.path }
           assertChatAttachmentWindow(event, getMainWindow)
           if (!isCurrentMutation()) return readCurrentPath()
 
@@ -5362,10 +5587,10 @@ export function registerModelHandlers(
                 selectedPath
               )
               if (!isCurrentMutation()) return
+              const commit = await prepareDesignWorkspaceCommit(event, designDecision, latestMetadata.workspacePath, selectedPath)
+              if (!isCurrentMutation()) return
               assertChatAttachmentWindow(event, getMainWindow)
-              mutateLatestThreadMetadata(threadId, (current) => {
-                bindThreadWorkspace(current, selectedPath)
-              })
+              commit(() => mutateLatestThreadMetadata(threadId, current => bindThreadWorkspace(current, selectedPath, provenance)))
               recentEpoch = ++recentWorkspaceSelectionEpoch
               watcherStart = startWatching(threadId, selectedPath)
               committed = true
@@ -5385,8 +5610,9 @@ export function registerModelHandlers(
           )
           if (!publication.committed) return publication.currentWorkspacePath
           if (recentEpoch > 0 && recentWorkspaceSelectionEpoch === recentEpoch) {
-            store.set("workspacePath", selectedPath)
+            writeGlobalWorkspaceBinding(selectedPath, provenance, store)
           }
+          commitRendererPickerGrant(event.sender, pickerGrant)
           return selectedPath
         }
       } else {
@@ -5396,28 +5622,16 @@ export function registerModelHandlers(
         if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
           return store.get("workspacePath", null) as string | null
         }
-        let grantSuperseded = false
-        const grantResult = await recordDurableRendererApprovedDirectory(selectedPath, {
-          assertBeforeCommit: () => {
-            assertChatAttachmentWindow(event, getMainWindow)
-            if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
-              grantSuperseded = true
-              throw new Error("工作区选择已被新操作替代")
-            }
-          }
-        })
-        if (!grantResult.ok) {
-          if (grantSuperseded) {
-            return store.get("workspacePath", null) as string | null
-          }
-          throw new Error(grantResult.error)
-        }
+        const pickerGrant = await preparePickedDirectoryGrant(selectedPath)
         assertChatAttachmentWindow(event, getMainWindow)
         if (!workspaceMutationGate.isCurrent(mutationKey, mutationGeneration)) {
           return store.get("workspacePath", null) as string | null
         }
-        store.set("workspacePath", selectedPath)
+        writeGlobalWorkspaceBinding(selectedPath, {
+          path: selectedPath, canonicalPath: pickerGrant.directory.path
+        }, store)
         recentWorkspaceSelectionEpoch++
+        commitRendererPickerGrant(event.sender, pickerGrant)
       }
 
       return selectedPath
@@ -5852,6 +6066,7 @@ export function registerModelHandlers(
                 : null
             if (!initialWorkspacePath) return { success: false, error: "当前线程尚未绑定工作区" }
 
+            const initialCanonical = await validateWorkspaceDirectory(initialWorkspacePath).catch(() => undefined)
             const actualGitRoot = await getGitRoot(initialWorkspacePath)
             if (!actualGitRoot || !workspaceIdentityEquals(actualGitRoot, gitRoot)) {
               return { success: false, error: "请求的 Git 仓库与当前线程工作区不匹配" }
@@ -5903,6 +6118,12 @@ export function registerModelHandlers(
               return { success: false, error: "工作区请求已被更新的操作取代" }
             }
 
+            const designDecision = await askAboutDesignWorkspace(
+              event, threadId, expectedThreadIncarnation, initialWorkspacePath, worktreePath,
+              { plannedWorktree: true, isCurrent: isCurrentMutation }
+            )
+            if (!isCurrentMutation()) return { success: false, error: "工作区请求已被更新的操作取代" }
+            if (designDecision.canceled) return { success: false, canceled: true }
             await withGitWorktreeRepositoryLock(gitRoot, async () => {
               if (!isCurrentMutation()) throw new Error("工作区请求已被更新的操作取代")
 
@@ -5933,6 +6154,11 @@ export function registerModelHandlers(
                 }
               }
 
+              if (designDecision.plan?.grants.length && designDecision.preserve &&
+                await canonicalWorktreeDestination(worktreePath) !== designDecision.plan.to) {
+                throw new Error("工作区已变更，请重新选择")
+              }
+
               // Reuse workflow provisioning's double snapshot while holding the
               // shared repository lock, then pass that exact commit to Git. This
               // keeps the persisted base aligned with the checkout even if HEAD is
@@ -5951,6 +6177,9 @@ export function registerModelHandlers(
             })
             const sandboxReady = await prepareWorkspaceSelectionSandbox(worktreePath, parentWindow)
             if (!sandboxReady) throw new Error("Worktree 已创建，但沙箱准备失败")
+
+            const sourceCanonical = await validateWorkspaceDirectory(initialWorkspacePath).catch(() => undefined)
+            const checkout = await preparePickedDirectoryGrant(worktreePath).catch(() => undefined)
 
             await workflowRunManager.withThreadTransitionLease(threadId, () =>
               withThreadRunMutationLock(threadId, async () => {
@@ -5977,15 +6206,25 @@ export function registerModelHandlers(
                   worktreePath
                 )
                 if (!isCurrentMutation()) return
-                mutateLatestThreadMetadata(threadId, (metadata) => {
+                const commit = await prepareDesignWorkspaceCommit(
+                  event, designDecision, latestMetadata.workspacePath, worktreePath
+                )
+                if (!isCurrentMutation()) return
+                commit(() => mutateLatestThreadMetadata(threadId, metadata => {
+                  const approvedSource = metadata.workspacePath === initialWorkspacePath
+                    && initialCanonical && sourceCanonical
+                    && canonicalPathKey(initialCanonical) === canonicalPathKey(sourceCanonical)
+                    && findPersistedWorkspacePathProvenance(initialWorkspacePath, sourceCanonical, store)
                   bindThreadWorktree(metadata, {
                     workspacePath: worktreePath,
                     gitRoot,
                     branch: safeBranch,
                     baseBranch,
                     baseCommit
-                  })
-                })
+                  }, approvedSource && checkout
+                    ? { path: worktreePath, canonicalPath: checkout.directory.path }
+                    : null)
+                }))
                 watcherStart = startWatching(threadId, worktreePath)
                 bound = true
               })
@@ -6013,7 +6252,7 @@ export function registerModelHandlers(
               bound = false
               throw new Error("工作区请求已被更新的操作取代")
             }
-            store.set("workspacePath", publication.path)
+            writeGlobalWorkspaceBinding(publication.path, readThreadWorkspacePathProvenance(currentMetadata), store)
             return {
               success: true,
               path: publication.path,
@@ -6071,8 +6310,12 @@ export function registerModelHandlers(
             throw new Error("工作区已变化，忽略过期的 Worktree context")
           }
           mutateLatestThreadMetadata(threadId, (current) => {
+            if (typeof current.workspacePath !== "string" ||
+              !workspaceIdentityEquals(current.workspacePath, expectedWorkspacePath)) {
+              throw new Error("工作区已变化，忽略过期的 Worktree context")
+            }
             bindThreadWorktree(current, {
-              workspacePath: expectedWorkspacePath,
+              workspacePath: current.workspacePath,
               gitRoot,
               branch,
               baseBranch,
@@ -6251,8 +6494,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version, card) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version, card) =>
                 readPanelSnapshot(repository, version, options, async () => ({
                   ...await buildGitPanelMetaState(threadId, scope, {
                     ...options, worktreePath: repository, refreshHead: true
@@ -6306,6 +6549,15 @@ export function registerModelHandlers(
       return gitReadRequestCoordinator.run(event.sender, family, "diffs", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (options?.designReviewId) {
+            if (!trustedTaskRenderer(event)) throw new Error("请在桌面设计会话查看提交预览")
+            const designReview = requireDesignCommitReview(options.designReviewId, threadId, event.sender.id)
+            context = await resolveDesignWorkspaceContext(threadId)
+            return await buildGitPanelDiffState(threadId, context, {
+              ...options, worktreePath: designReview.worktreePath,
+              commitBindingVersion: designReview.bindingVersion, designReview
+            })
+          }
           if (knowledgeBaseId !== undefined) {
             context = await resolveKnowledgeGitContext(knowledgeBaseId)
             return await buildGitPanelDiffState(threadId, context, {
@@ -6317,8 +6569,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version) =>
                 readPanelSnapshot(repository, version, options, () => buildGitPanelDiffState(threadId, scope, {
                   ...options,
                   worktreePath: repository,
@@ -6370,6 +6622,14 @@ export function registerModelHandlers(
       return gitReadRequestCoordinator.run(event.sender, family, "file-diff", knowledgeBaseId ?? threadId, async () => {
         let context: Awaited<ReturnType<typeof resolveThreadWorkspaceContext>> | null = null
         try {
+          if (options?.designReviewId) {
+            if (!trustedTaskRenderer(event)) throw new Error("请在桌面设计会话查看提交预览")
+            const review = requireDesignCommitReview(options.designReviewId, threadId, event.sender.id)
+            context = await resolveDesignWorkspaceContext(threadId)
+            return await buildGitPanelFileDiffState(threadId, context, filePath, {
+              ...options, worktreePath: review.worktreePath, commitBindingVersion: review.bindingVersion
+            })
+          }
           if (knowledgeBaseId !== undefined) {
             context = await resolveKnowledgeGitContext(knowledgeBaseId)
             return await buildGitPanelFileDiffState(threadId, context, filePath, {
@@ -6378,8 +6638,8 @@ export function registerModelHandlers(
           }
           if (options?.panelRepository) {
             if (!trustedTaskRenderer(event)) throw new Error("请在桌面任务窗口查看授权仓库")
-            return await withAuthorizedGitPanelRead(
-              threadId, options.worktreePath, (scope, repository, version) =>
+            return await withGitPanelPreview(
+              threadId, options, (scope, repository, version) =>
                 readPanelSnapshot(repository, version, options,
                   () => readScopedGitPanelFileDiff(threadId, scope.isWorktree, repository, filePath))
             )
@@ -6618,22 +6878,46 @@ export function registerModelHandlers(
       }
     ) => {
       if (options?.knowledgeBaseId !== undefined) {
+        if (options.agentInitiated || options.approvalRequestId !== undefined || options.designReviewId !== undefined ||
+            options.commitBindingVersion || options.commitPreviewRevision) {
+          return { success: false, error: "请通过对应任务的提交预览确认操作" }
+        }
         return commitKnowledgeGitFiles(options.knowledgeBaseId, message, filePaths)
       }
-      const manualSelection = options?.manualCommitSelection === true
+      if (options?.designReviewId && options.approvalRequestId !== undefined)
+        return { success: false, error: "请通过对应的提交预览确认操作" }
+      const commit = async () => {
+      const designReview = options?.designReviewId && trustedTaskRenderer(event)
+        ? requireDesignCommitReview(options.designReviewId, threadId, event.sender.id) : null
+      if (options?.designReviewId && !designReview) return { success: false, error: "设计提交预览无效" }
+      if (designReview) {
+        const existing = readDesignCommitReviewReceipt(threadId, designReview.reviewId)
+        if (existing) return { success: true, commitSha: existing.commitSha, warning: existing.warning }
+        if (designReview.requestId && !approvalDecisionBroker.get(designReview.requestId))
+          return { success: false, error: "设计提交审批已过期" }
+        if (!filePaths?.length || !filePaths.every((file) => designReviewIncludes(designReview, designReview.worktreePath, file)))
+          return { success: false, error: "只能提交设计预览选中的文件" }
+      }
+      // Design reviews have a separate, sender-bound approval and receipt.
+      const requiresClaim = options?.agentInitiated && !designReview
+      const claim = requiresClaim
+        ? approvalDecisionBroker.claimGitCommit(threadId, options.approvalRequestId ?? "")
+        : null
+      if (requiresClaim && !claim) return { success: false, error: "这次提交请求已关闭或正在处理。" }
+      const manualSelection = !designReview && options?.manualCommitSelection === true
       const preparation = prepareGitPanelWrite(options?.panelRepository || manualSelection ? "exclusive-panel" : "panel")
       let releaseWrite: (() => void) | undefined
       try {
         logGitStep(threadId, "commit", "开始提交")
-        const commitEntryThread = getThreadCoreSync(threadId)
-        if (!commitEntryThread) {
+        const commitEntryThread = designReview ? null : getThreadCoreSync(threadId)
+        if (!commitEntryThread && !designReview) {
           return { success: false, error: "当前任务不存在" }
         }
-        const commitThreadIncarnation = captureThreadIncarnation(commitEntryThread)
-        const context = manualSelection
+        const commitThreadIncarnation = commitEntryThread && captureThreadIncarnation(commitEntryThread)
+        const context = designReview ? await resolveDesignWorkspaceContext(threadId) : manualSelection
           ? await readThreadWorkspaceLocation(threadId)
           : await resolveThreadWorkspaceContext(threadId)
-        if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation)) {
+        if (commitThreadIncarnation && !matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation)) {
           return { success: false, error: THREAD_INCARNATION_CHANGED_ERROR }
         }
         if (!context.workspacePath) return { success: false, error: "当前任务未配置工作区" }
@@ -6653,10 +6937,10 @@ export function registerModelHandlers(
         }
         const resolveTarget = () =>
           resolveTaskCommitTarget(
-            threadId,
+            designReview ? { kind: "design", id: threadId } : threadId,
             workspacePath,
-            options?.worktreePath,
-            options?.commitBindingVersion
+            designReview?.worktreePath ?? options?.worktreePath,
+            designReview?.bindingVersion ?? options?.commitBindingVersion
           )
         const target = authorized ? { ...authorized, external: true }
           : manualSelection ? { ...await assertManualCatalog(event, threadId, workspacePath, options?.worktreePath), external: false }
@@ -6666,7 +6950,7 @@ export function registerModelHandlers(
         if (manualSelection) assertExactPanelFiles(worktreePath, filePaths)
         const assertManualCurrent = async (): Promise<void> => {
           const live = await readThreadWorkspaceLocation(threadId)
-          if (!matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation) ||
+          if (!commitThreadIncarnation || !matchesThreadIncarnation(getThreadCoreSync(threadId), commitThreadIncarnation) ||
               !live.workspacePath || path.relative(live.workspacePath, workspacePath)) {
             throw new Error("任务工作区已变更，请刷新仓库列表")
           }
@@ -6680,9 +6964,9 @@ export function registerModelHandlers(
             }
           }
         }
-        const version = options?.commitBindingVersion
+        const version = designReview?.bindingVersion ?? options?.commitBindingVersion
         const preview = version
-          ? getTaskCommitPreview(options?.commitPreviewRevision, threadId, version, worktreePath)
+          ? getTaskCommitPreview(options?.commitPreviewRevision, threadId, version, worktreePath, designReview?.reviewId)
           : undefined
         if (preview) {
           const approved =
@@ -6702,6 +6986,11 @@ export function registerModelHandlers(
         }
         const checkReviewedCommit = async (): Promise<void> => {
           if (!preview) return
+          if (designReview) {
+            requireDesignCommitReview(designReview.reviewId, threadId, event.sender.id)
+            if (designReview.requestId && !approvalDecisionBroker.get(designReview.requestId))
+              throw new Error("设计提交审批已过期")
+          }
           const current = await resolveTarget()
           if ("error" in current) throw new Error(current.error)
           if (
@@ -6756,6 +7045,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "已选文件的提交范围已变化，请刷新后重新选择" }
         }
+        if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
         const adoptionCaptureTimeMs = Date.now()
         let branch: string | null
         let commitSha: string
@@ -6772,7 +7062,8 @@ export function registerModelHandlers(
                 () => true,
                 () => false
               ),
-            canPublish: () => readCurrentTaskCommitBinding(threadId)?.version === version,
+            canPublish: () => (!claim || claim.isCurrent()) &&
+              readCurrentTaskCommitBinding(designReview ? { kind: "design", id: threadId } : threadId)?.version === version,
             onPrepared: async (candidate) => {
               if (candidate.parent !== preview.parent || candidate.branch !== preview.branch) {
                 throw new Error("预览的提交分支已变化，请刷新后重试")
@@ -6841,8 +7132,8 @@ export function registerModelHandlers(
             const db = getDb()
             for (const file of result.files) {
               const fullPath = path.resolve(target.gitRoot, file)
-              db.run("DELETE FROM task_commit_edits WHERE thread_id=? AND version=? AND path=?", [
-                threadId,
+              db.run("DELETE FROM task_commit_edits WHERE subject_kind=? AND thread_id=? AND version=? AND path=?", [
+                designReview ? "design" : "thread", threadId,
                 version,
                 process.platform === "win32" ? fullPath.toLowerCase() : fullPath
               ])
@@ -6850,17 +7141,21 @@ export function registerModelHandlers(
           } catch (error) {
             console.warn("[GitPanel] failed to clear published file evidence", commitSha, error)
           }
-        } else if (manualSelection || authorized) {
+        } else if (
+          manualSelection || authorized ||
+          (explicitFilePaths && exceedsGitPathspecBudget(filesToCommit))
+        ) {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
-          const result = await commitAuthorizedPanelSelection(
+          const result = await commitPanelSelectionWithIndexLock(
             worktreePath, filesToCommit, message,
-            manualSelection ? assertManualCurrent : authorized!.assertCurrent,
+            manualSelection ? assertManualCurrent : authorized?.assertCurrent,
             manualSelection
           )
           commitSha = result.sha
           warning = result.warning
         } else {
           branch = await readCurrentBranch(worktreePath, true).catch(() => null)
+          if (claim && !claim.isCurrent()) return { success: false, error: "这次提交请求已关闭。" }
           await stageFilesForCommit(worktreePath, filesToCommit)
           if (Array.isArray(filePaths) && filePaths.length > 0) {
             await runGitWithLiteralPathspecs(worktreePath, ["commit", "-m", message], filesToCommit)
@@ -6871,10 +7166,16 @@ export function registerModelHandlers(
             await runGit(worktreePath, ["rev-parse", "HEAD"], { silent: true }).catch(() => "")
           ).trim()
         }
+        claim?.complete(message)
+        if (designReview && commitSha) {
+          recordDesignCommitReviewReceipt(designReview, { commitSha, commitMessage: message, warning })
+          return { success: true, commitSha, warning }
+        }
         // The commit has already succeeded. Failures below must not invite a second commit.
         try {
           await recordPublishedTaskCommit(
             {
+              gitRoot: target.gitRoot,
               threadId,
               workspacePath,
               worktreePath,
@@ -6889,7 +7190,7 @@ export function registerModelHandlers(
             const changedFiles = await getPostCommitChangedFilesForMetadata(worktreePath, tracked)
             const thread = getThreadCoreSync(threadId)
             if (
-              thread &&
+              thread && commitThreadIncarnation &&
               matchesThreadIncarnation(thread, commitThreadIncarnation) &&
               parseThreadMetadata(thread.metadata).workspacePath === workspacePath
             ) {
@@ -6915,9 +7216,12 @@ export function registerModelHandlers(
         )
         return { success: false, error: e instanceof Error ? e.message : "提交失败" }
       } finally {
+        claim?.release()
         releaseWrite?.()
         preparation.dispose()
       }
+      }
+      return options?.designReviewId ? withDesignSessionMutationLock(threadId, commit) : commit()
     }
   )
 
@@ -6934,6 +7238,7 @@ export function registerModelHandlers(
       event,
       { threadId, options }: { threadId: string; options?: GitPanelPushOptions }
     ) => {
+      const push = async () => {
       logGitStep(threadId, "push", "开始推送流程")
       const knowledgeBaseId = options?.knowledgeBaseId
       const request = options?.pushRequest
@@ -6945,6 +7250,16 @@ export function registerModelHandlers(
           !trustedTaskRenderer(event) || !request || options?.panelRepository || knowledgeBaseId !== undefined)) {
         return { success: false, kind: "stale", error: "当前推送审批无效" }
       }
+      const approval = approvalId ? approvalDecisionBroker.get(approvalId) : null
+      const designOwner = approval && getDesignApprovalOwner(approval.runtimeThreadId)
+      const design = options?.designPush === true
+      if ((designOwner && !design) || (design && (!approvalId || designOwner?.id !== threadId))) {
+        return { success: false, kind: "stale", error: "设计推送审批已失效" }
+      }
+      if (design && options?.designAutoApproved && !getYoloMode()) {
+        return { success: false, kind: "stale", error: "YOLO 已关闭，请手动确认推送" }
+      }
+      const designWorkspaceRevision = design ? readDesignConversation(threadId)?.workspaceRevision : undefined
       const sender = event.sender
       const owner = JSON.stringify([
         sender.id,
@@ -6986,7 +7301,7 @@ export function registerModelHandlers(
           ? await resolveAuthorizedGitPanelWrite(threadId, options, trustedTaskRenderer(event))
           : undefined
         const context = knowledgeBaseId === undefined
-          ? authorized?.context ?? await resolveThreadWorkspaceContext(threadId)
+          ? authorized?.context ?? (design ? await resolveDesignWorkspaceContext(threadId) : await resolveThreadWorkspaceContext(threadId))
           : await resolveKnowledgeGitContext(knowledgeBaseId)
         if (!context.workspacePath || !context.isGitRepo) {
           logGitStep(threadId, "push", "失败：当前任务不在 Git 仓库中")
@@ -7007,7 +7322,14 @@ export function registerModelHandlers(
         if (knowledgeBaseId !== undefined) {
           await resolveKnowledgeGitWorkspace(knowledgeBaseId, true)
         }
-        const currentBranch = await readCurrentBranch(worktreePath, true)
+        let currentBranch: string | null
+        try {
+          currentBranch = await readCurrentBranch(worktreePath, true)
+        } catch {
+          const detail = "无法确定当前 Git 分支"
+          steps.push({ step: "final", status: "failed", detail })
+          return { success: false, kind: "failed", error: detail, steps }
+        }
         if (knowledgeBaseId !== undefined && !currentBranch) {
           return { success: false, error: "沉淀工作区未检出分支，无法推送", steps }
         }
@@ -7052,7 +7374,7 @@ export function registerModelHandlers(
           const { pendingApprovals } = await import("../agent/runtime")
           const pending = pendingApprovals.get(approvalId)
           const original = pending?.request
-          if (retryId || !pending || pending.threadId !== threadId ||
+          if (retryId || !pending || (design ? getDesignApprovalOwner(pending.runtimeThreadId)?.id !== threadId : pending.threadId !== threadId) ||
               !pending.targetWebContentsIds.includes(sender.id) ||
               original?.operation !== "git_push" || !original.gitPushArgs ||
               !original.suggestedGitWorktreePath ||
@@ -7091,7 +7413,11 @@ export function registerModelHandlers(
             }
           } else if (authorized) await authorized.assertCurrent()
           else if (approvalId || retryId || request?.mode || phase === "verify") {
-            const current = await resolveThreadWorkspaceContext(threadId)
+            if (design && (getDesignApprovalOwner(approval!.runtimeThreadId)?.id !== threadId ||
+              readDesignConversation(threadId)?.workspaceRevision !== designWorkspaceRevision)) {
+              throw new Error("设计工作区或推送审批已变化")
+            }
+            const current = design ? await resolveDesignWorkspaceContext(threadId) : await resolveThreadWorkspaceContext(threadId)
             const checked = await resolveGitOperationTarget(current, worktreePath)
             if ("error" in checked || path.relative(target.gitRoot, checked.gitRoot)) {
               throw new Error("工作区或仓库已变化，请刷新后重新审核推送")
@@ -7121,6 +7447,7 @@ export function registerModelHandlers(
           },
           lfsCompat: true
         })
+        if (design && approvalId) recordDesignPushResult(approvalId, outcome)
         if (!outcome.success) {
           const detail = outcome.error || "推送失败"
           steps.push({ step: "push", status: "failed", detail })
@@ -7205,9 +7532,13 @@ export function registerModelHandlers(
           "push",
           `异常：${detail || (e instanceof Error ? e.message : "推送失败")}`
         )
+        if (design && approvalId && approvalDecisionBroker.get(approvalId)) {
+          recordDesignPushResult(approvalId, { success: false, error: detail || "流程异常中断" })
+        }
         steps.push({ step: "final", status: "failed", detail: detail || "流程异常中断" })
         return {
           success: false,
+          kind: "failed",
           error: detail || (e instanceof Error ? e.message : "推送失败"),
           steps
         }
@@ -7220,6 +7551,8 @@ export function registerModelHandlers(
         releaseWrite?.()
         preparation.dispose()
       }
+      }
+      return options?.designPush ? withDesignSessionMutationLock(threadId, push) : push()
     }
   )
 
@@ -7243,7 +7576,8 @@ export function registerModelHandlers(
 
         const pullOne = async (
           worktreePath: string,
-          label: string
+          label: string,
+          exposeBranchReadError = false
         ): Promise<{ success: boolean; detail: string }> => {
           let releaseWrite: () => void
           try {
@@ -7252,7 +7586,15 @@ export function registerModelHandlers(
             return { success: false, detail: `${label}: ${getExecErrorText(error) || "无法读取 Git 工作树"}` }
           }
           try {
-            const currentBranch = await readCurrentBranch(worktreePath, true)
+            let currentBranch: string | null
+            try {
+              currentBranch = await readCurrentBranch(worktreePath, true)
+            } catch (error) {
+              const detail = exposeBranchReadError
+                ? getExecErrorText(error) || "无法确定当前 Git 分支"
+                : "无法确定当前 Git 分支"
+              return { success: false, detail: `${label}: ${detail}` }
+            }
             if (authorized && (!currentBranch || authorized.branchRef !== `refs/heads/${currentBranch}`)) {
               throw new Error("请选择本地分支后再拉取")
             }
@@ -7297,7 +7639,7 @@ export function registerModelHandlers(
           if (repos.length > 1) {
             const results: Array<{ success: boolean; detail: string }> = []
             for (const repo of repos) {
-              results.push(await pullOne(repo.repoPath, repo.displayPath))
+              results.push(await pullOne(repo.repoPath, repo.displayPath, true))
             }
             // One pull action may touch many nested repositories. Publish one
             // conservative workspace rescan after the whole batch, not one per
@@ -7323,7 +7665,7 @@ export function registerModelHandlers(
           return { success: false, error: target.error }
         }
         const result = await pullOne(target.worktreePath, path.basename(target.worktreePath))
-        if (!result.success) return { success: false, error: result.detail }
+        if (!result.success) return { success: false, kind: "failed", error: result.detail }
         notifyWorkspaceFilesChanged(threadId, target.worktreePath, authorized ? "meta" : "file")
         if (
           context.workspacePath &&
@@ -7364,8 +7706,8 @@ export function registerModelHandlers(
   const validAttachmentMaxLength = (maxLength: unknown): maxLength is number | undefined =>
     maxLength === undefined ||
     (Number.isSafeInteger(maxLength) &&
-      (maxLength as number) > 0 &&
-      (maxLength as number) <= 24_000)
+      (maxLength as number) >= 0 &&
+      (maxLength as number) <= MAX_ATTACHMENT_TOTAL_CHARS)
 
   // Parse only a file capability returned by the main-process native picker.
   ipcMain.handle(
@@ -7391,7 +7733,7 @@ export function registerModelHandlers(
         ) {
           return { success: false, error: "无效的附件解析请求" }
         }
-        const visualExtension = isVisualDocumentPath(request.filePath)
+        const visualExtension = isVisualDocumentPath(request.filePath) || /\.xls$/i.test(request.filePath)
         const imageScope = (request.threadId && visualExtension) ||
           chatImageExtensions.includes(path.extname(request.filePath).toLowerCase())
           ? (await import("../workspace-chat-image")).captureOrdinaryImageDraft(request.threadId ?? "", request.workspacePath, assertSender)
@@ -7407,15 +7749,10 @@ export function registerModelHandlers(
         }
         const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
         try {
-          if (opened.size > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const buffer = Buffer.allocUnsafe(MAX_ATTACHMENT_FILE_BYTES + 1)
-          const { bytesRead } = await opened.handle.read(buffer, 0, buffer.byteLength, 0)
-          if (bytesRead > MAX_ATTACHMENT_FILE_BYTES) {
-            return { success: false, error: "文件过大，单文件不超过 5MB" }
-          }
-          const payload = Uint8Array.from(buffer.subarray(0, bytesRead)).buffer
+          const error = attachmentFileLimitError(opened.filePath, opened.size)
+          if (error) return { success: false, error }
+          const buffer = await readStableFileHandleBounded(opened, attachmentFileByteLimit(opened.filePath))
+          const payload = Uint8Array.from(buffer).buffer
           attachAttachmentParserCleanup(event)
           if (chatImageExtensions.includes(path.extname(opened.filePath).toLowerCase())) {
             if (!imageScope) throw new Error("所选图片已变更，请重新选择。")
@@ -7433,13 +7770,13 @@ export function registerModelHandlers(
               fileName: path.basename(opened.filePath),
               bytes: payload
             },
-            request.maxLength,
+            request.maxLength === 0 ? 1 : request.maxLength,
             attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
           )
           attachment.filePath = opened.filePath
           assertSender()
           const { stageOrdinaryDocument } = await import("../workspace-chat-image")
-          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+          return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7451,6 +7788,51 @@ export function registerModelHandlers(
       }
     }
   )
+
+  ipcMain.handle("file:parseSelectedDocument", async (
+    event, request: SelectedDocumentGrantParseRequest
+  ): Promise<{ success: boolean; attachment?: ParsedAttachment; error?: string }> => {
+    try {
+      assertChatAttachmentWindow(event, getMainWindow)
+      if (!request || typeof request.grant !== "string" || !request.grant ||
+        request.grant.length > 256 || typeof request.filePath !== "string" ||
+        !request.filePath || request.filePath.length > 32_768 ||
+        !validAttachmentMaxLength(request.maxLength)) {
+        return { success: false, error: "无效的文档解析请求" }
+      }
+      const documentError = (filePath: string): string | undefined => {
+        const extension = path.extname(filePath).toLowerCase()
+        if (chatImageExtensions.includes(extension)) return "请选择文档。上传图片请使用参考截图入口。"
+        if (!attachmentExtensions.includes(extension)) return "不支持的文件类型，仅支持 " + attachmentFormatLabel
+        return undefined
+      }
+      const resolved = await resolveExternalFileReadGrant(
+        request.grant, event.sender.id, request.filePath, { requiredScopePrefix: "attachment-picker:" }
+      )
+      if ("error" in resolved) return { success: false, error: resolved.error }
+      const resolvedError = documentError(resolved.filePath)
+      if (resolvedError) return { success: false, error: resolvedError }
+      const opened = await openStableFileHandle(resolved.rootPath, resolved.filePath)
+      try {
+        const openedError = documentError(opened.filePath)
+        if (openedError) return { success: false, error: openedError }
+        const bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
+        assertChatAttachmentWindow(event, getMainWindow)
+        attachAttachmentParserCleanup(event)
+        const parsed = await getFileAttachmentParserClient().parse({
+          kind: "bytes", fileName: path.basename(opened.filePath), bytes: Uint8Array.from(bytes).buffer
+        }, Math.min(request.maxLength ?? MAX_DESIGN_ATTACHMENT_CHARS, MAX_DESIGN_ATTACHMENT_CHARS),
+        attachmentParseLatestKey(event.sender.id), false)
+        assertChatAttachmentWindow(event, getMainWindow)
+        delete parsed.documentImages
+        return { success: true, attachment: { ...parsed, filePath: opened.filePath } }
+      } finally {
+        await opened.handle.close().catch(() => undefined)
+      }
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : "文档解析失败" }
+    }
+  })
 
   // Decode and normalize a picker-selected image for non-chat flows (e.g. Design mode)
   // without requiring an ordinary SQLite chat threadId.
@@ -7496,7 +7878,7 @@ export function registerModelHandlers(
             return { success: false, error: "不支持的图片类型，仅支持 png、jpg、jpeg、webp" }
           }
           openedFilePath = opened.filePath
-          bytes = await readStableFileHandleBounded(opened, MAX_ATTACHMENT_FILE_BYTES)
+          bytes = await readStableFileHandleBounded(opened, MAX_DESIGN_FILE_BYTES)
         } finally {
           await opened.handle.close().catch(() => undefined)
         }
@@ -7525,7 +7907,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件过大，单文件不超过 5MB" }
+          return { success: false, error: "文件过大，单张图片不能超过 20 MiB" }
         }
         return {
           success: false,
@@ -7552,7 +7934,7 @@ export function registerModelHandlers(
           request.fileName.length > MAX_ATTACHMENT_FILE_NAME_LENGTH ||
           request.fileName.includes("\0") ||
           !(request.bytes instanceof ArrayBuffer) ||
-          request.bytes.byteLength > MAX_ATTACHMENT_FILE_BYTES ||
+          request.bytes.byteLength > attachmentFileByteLimit(request.fileName) ||
           !supportedAttachmentExtension(request.fileName) ||
           !validAttachmentMaxLength(request.maxLength)
         ) {
@@ -7568,17 +7950,17 @@ export function registerModelHandlers(
           return { success: true, attachment }
         }
         const { captureOrdinaryImageDraft, stageOrdinaryDocument } = await import("../workspace-chat-image")
-        const imageScope = request.threadId && isVisualDocumentPath(request.fileName)
+        const imageScope = request.threadId && (isVisualDocumentPath(request.fileName) || /\.xls$/i.test(request.fileName))
           ? captureOrdinaryImageDraft(request.threadId, request.workspacePath, assertSender)
           : undefined
         attachAttachmentParserCleanup(event)
         const attachment = await getFileAttachmentParserClient().parse(
           { kind: "bytes", fileName: path.basename(request.fileName), bytes: request.bytes },
-          request.maxLength,
+          request.maxLength === 0 ? 1 : request.maxLength,
           attachmentParseLatestKey(event.sender.id), Boolean(imageScope)
         )
         assertSender()
-        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope) }
+        return { success: true, attachment: await stageOrdinaryDocument(request.threadId ?? "", attachment, imageScope, request.maxLength) }
       } catch (e) {
         return {
           success: false,
@@ -7589,17 +7971,41 @@ export function registerModelHandlers(
   )
 
   // Open native file picker for chat attachments
-  ipcMain.handle("file:select", async (event): Promise<AttachmentFileSelectionResult> => {
+  ipcMain.handle("file:select", async (event, kind: unknown = "all"): Promise<AttachmentFileSelectionResult> => {
     const win = assertChatAttachmentWindow(event, getMainWindow)
+    if (kind !== "all" && kind !== "document" && kind !== "image") {
+      return { canceled: false, files: [], error: "无效的附件筛选类型" }
+    }
+    const extensions = { all: chatUploadExtensions, document: attachmentExtensions, image: chatImageExtensions }[kind]
     const result = await dialog.showOpenDialog(win, {
       properties: ["openFile", "multiSelections"],
       title: "选择附件",
-      filters: [{ name: "支持的文件", extensions: chatUploadExtensions.map(ext => ext.slice(1)) }]
+      filters: [{ name: "支持的文件", extensions: extensions.map(ext => ext.slice(1)) }]
     })
     assertChatAttachmentWindow(event, getMainWindow)
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, files: [] }
     }
+    if (kind !== "all" && result.filePaths.length > MAX_DESIGN_PICKER_FILES)
+      return { canceled: false, files: [], error: `单次最多选择 ${MAX_DESIGN_PICKER_FILES} 个附件` }
+    if (result.filePaths.length > MAX_ATTACHMENT_PICKER_FILES)
+      return { canceled: false, files: [], error: "所选附件超过客户端工作量上限" }
+    let selectedBytes = 0
+    for (const filePath of result.filePaths) {
+      try {
+        const info = await fs.stat(filePath)
+        if (kind !== "all" && info.size > MAX_DESIGN_FILE_BYTES)
+          return { canceled: false, files: [], error: "单个设计附件不能超过 5 MiB" }
+        const error = attachmentFileLimitError(filePath, info.size) ??
+          attachmentSourceBudgetError([{ size: info.size }], selectedBytes)
+        if (!info.isFile() || error)
+          return { canceled: false, files: [], error: error ?? "请选择普通文件" }
+        selectedBytes += info.size
+      } catch {
+        return { canceled: false, files: [], error: "附件无法读取，请重新选择" }
+      }
+    }
+    assertChatAttachmentWindow(event, getMainWindow)
     attachAttachmentParserCleanup(event)
     const files: AttachmentFileSelectionResult["files"] = []
     for (const filePath of result.filePaths.slice(0, MAX_ATTACHMENT_PICKER_FILES)) {
@@ -7621,6 +8027,24 @@ export function registerModelHandlers(
     }
   })
 
+  ipcMain.handle("file:selectDirectory", async (event, options?: { title?: string }) => {
+    const win = assertChatAttachmentWindow(event, getMainWindow)
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options) ||
+      Object.keys(options).some(key => key !== "title") ||
+      (options.title !== undefined && (typeof options.title !== "string" || options.title.length > 160)))) {
+      throw new Error("无效的目录选择请求")
+    }
+    const picked = await dialog.showOpenDialog(win, {
+      properties: ["openDirectory"],
+      title: options?.title || "选择目录"
+    })
+    assertChatAttachmentWindow(event, getMainWindow)
+    if (picked.canceled || !picked.filePaths[0]) return { canceled: true, filePaths: [] }
+    const directory = await validateWorkspaceDirectory(picked.filePaths[0])
+    assertChatAttachmentWindow(event, getMainWindow)
+    return { canceled: false, filePaths: [directory] }
+  })
+
   // Open native file picker for code files (关联代码 modal)
   ipcMain.handle("file:select-code", async (event) => {
     const win = assertChatAttachmentWindow(event, getMainWindow)
@@ -7636,30 +8060,18 @@ export function registerModelHandlers(
     if (result.canceled || result.filePaths.length === 0) {
       return { canceled: true, filePaths: [] }
     }
-    const approvedPaths = result.filePaths.filter((filePath) =>
-      authorizeRendererPickedFile(event.sender, filePath)
-    )
+    const prepared: Array<{ filePath: string; grant: Awaited<ReturnType<typeof preparePickedFileGrant>> }> = []
+    for (const filePath of result.filePaths) {
+      const grant = await preparePickedFileGrant(filePath).catch(() => undefined)
+      if (grant) prepared.push({ filePath, grant })
+    }
+    assertChatAttachmentWindow(event, getMainWindow)
+    for (const { grant } of prepared) commitRendererPickerGrant(event.sender, grant)
+    const approvedPaths = prepared.map(({ filePath }) => filePath)
     if (approvedPaths.length === 0) {
       return { canceled: true, filePaths: [] }
     }
     return { canceled: false, filePaths: approvedPaths }
-  })
-
-  ipcMain.handle("file:select-prototype-zip", async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender)
-    if (!win) return { canceled: true, filePaths: [] }
-    const result = await dialog.showOpenDialog(win, {
-      properties: ["openFile"],
-      title: "选择 Pixso 原型图压缩包",
-      filters: [
-        { name: "ZIP 压缩包", extensions: ["zip"] },
-        { name: "所有文件", extensions: ["*"] },
-      ]
-    })
-    if (result.canceled || result.filePaths.length === 0) {
-      return { canceled: true, filePaths: [] }
-    }
-    return { canceled: false, filePaths: result.filePaths }
   })
 
   ipcMain.handle(
@@ -7712,7 +8124,10 @@ export function registerModelHandlers(
           return { success: true, canceled: true }
         }
         const pickedPath = result.filePaths[0]
-        if (!(await doesPickedPathCoverTarget(pickedPath, targetPath, payload.kind))) {
+        const grant = payload.kind === "file"
+          ? await preparePickedFileGrant(pickedPath)
+          : await preparePickedDirectoryGrant(pickedPath)
+        if (!(await doesPickedPathCoverTarget(grant, targetPath))) {
           return {
             success: false,
             error:
@@ -7721,23 +8136,9 @@ export function registerModelHandlers(
                 : "所选文件夹未包含目标文件，请重新选择对应工作区文件夹"
           }
         }
-        const grantResult =
-          payload.kind === "file"
-            ? await recordDurableRendererApprovedFile(pickedPath, {
-                assertBeforeCommit: () => {
-                  assertChatAttachmentWindow(event, getMainWindow)
-                }
-              })
-            : await recordDurableRendererApprovedDirectory(pickedPath, {
-                assertBeforeCommit: () => {
-                  assertChatAttachmentWindow(event, getMainWindow)
-                }
-              })
-        if (!grantResult.ok) {
-          return { success: false, error: grantResult.error }
-        }
         assertChatAttachmentWindow(event, getMainWindow)
-        return { success: true, grantedPath: grantResult.path }
+        commitRendererPickerGrant(event.sender, grant)
+        return { success: true, grantedPath: grant.path }
       } catch (e) {
         return { success: false, error: e instanceof Error ? e.message : "重新授权失败" }
       }
@@ -7746,8 +8147,7 @@ export function registerModelHandlers(
 
   async function collectAuthorizedRendererFileScopes(): Promise<{
     fixedRoots: string[]
-    durableDirectories: DurableDirectoryGrant[]
-    durableFiles: DurableFileGrant[]
+    configuredRoots: ConfiguredRendererRoot[]
   }> {
     const openworkDir = getOpenworkDir()
     const fixedRoots = [
@@ -7758,16 +8158,39 @@ export function registerModelHandlers(
       path.join(openworkDir, "requirements"),
       path.join(openworkDir, "designworkbench", "requirements")
     ]
-    let durableDirectories: DurableDirectoryGrant[] = []
-    let durableFiles: DurableFileGrant[] = []
+    const configuredRoots: ConfiguredRendererRoot[] = []
     try {
-      const durableGrants = await getDurableRendererFileGrants()
-      durableDirectories = durableGrants.directories
-      durableFiles = durableGrants.files
+      const globalWorkspace = readGlobalWorkspacePathProvenance(store)
+      if (globalWorkspace) configuredRoots.push(globalWorkspace)
     } catch {
-      // Keep fixed app-managed roots when durable picker grants cannot be read.
+      // Settings may be unavailable while other configured scopes are usable.
     }
-    return { fixedRoots, durableDirectories, durableFiles }
+    try {
+      for (const root of getRendererReadableThreadWorkspacePaths()) configuredRoots.push(root)
+    } catch {
+      // The database can be unavailable during startup.
+    }
+    try {
+      const { readRequirementRendererScopes } = await import("./requirements")
+      for (const root of await readRequirementRendererScopes()) configuredRoots.push(root)
+    } catch {
+      // A requirement index failure does not affect workspace or picker access.
+    }
+    return { fixedRoots, configuredRoots }
+  }
+
+  async function readRendererFile(senderId: number, filePath: string, kind: "text" | "data") {
+    if (capturePreviewPath) {
+      const preview = await readCapturePreviewFile(senderId, filePath, kind, capturePreviewPath)
+      if (preview) return preview
+    }
+    const scopes = await collectAuthorizedRendererFileScopes()
+    return readAuthorizedRendererFile({
+      senderId, filePath,
+      maxBytes: kind === "text" ? 5 * 1024 * 1024 : MAX_INLINE_DATA_URL_FILE_SIZE,
+      authorizedRoots: scopes.fixedRoots,
+      configuredRoots: scopes.configuredRoots
+    })
   }
 
   // Read any file as plain UTF-8 text (for code context)
@@ -7781,19 +8204,11 @@ export function registerModelHandlers(
       filename?: string
       content?: string
       error?: string
-      errorCode?: "ACCESS_DENIED" | "PROTECTED"
+      errorCode?: "ACCESS_DENIED" | "PROTECTED" | "TOO_LARGE"
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: 5 * 1024 * 1024,
-          authorizedRoots: scopes.fixedRoots,
-          durableDirectoryGrants: scopes.durableDirectories,
-          durableFileGrants: scopes.durableFiles
-        })
+        const { filePath: resolvedPath, buffer } = await readRendererFile(event.sender.id, filePath, "text")
         assertChatAttachmentWindow(event, getMainWindow)
         return {
           success: true,
@@ -7812,7 +8227,7 @@ export function registerModelHandlers(
           e instanceof StableBoundedReadError &&
           (e.failure === "initial-too-large" || e.failure === "grew-too-large")
         ) {
-          return { success: false, error: "文件超过 5 MB 限制" }
+          return { success: false, error: "文件超过读取大小限制", errorCode: "TOO_LARGE" }
         }
         return { success: false, error: e instanceof Error ? e.message : "读取文件失败" }
       }
@@ -7834,15 +8249,7 @@ export function registerModelHandlers(
     }> => {
       try {
         assertChatAttachmentWindow(event, getMainWindow)
-        const scopes = await collectAuthorizedRendererFileScopes()
-        const { filePath: resolvedPath, buffer, size } = await readAuthorizedRendererFile({
-          senderId: event.sender.id,
-          filePath,
-          maxBytes: MAX_INLINE_DATA_URL_FILE_SIZE,
-          authorizedRoots: scopes.fixedRoots,
-          durableDirectoryGrants: scopes.durableDirectories,
-          durableFileGrants: scopes.durableFiles
-        })
+        const { filePath: resolvedPath, buffer, size } = await readRendererFile(event.sender.id, filePath, "data")
         assertChatAttachmentWindow(event, getMainWindow)
         const mimeType = getDataUrlMimeType(resolvedPath)
         return {

@@ -1,3 +1,5 @@
+import { conversationSubjectKey, type ConversationSubject } from "../../../shared/conversation-subject"
+import { onDesignSessionIdle } from "../design/conversation-execution"
 import {
   imEventStore,
   isTerminalImEventState,
@@ -20,6 +22,7 @@ export class ImConversationTurnQueue {
   private readonly pendingNotifications = new Set<string>()
   private readonly currentRuns = new Map<string, ImCurrentThreadRun>()
   private readonly unregisterLeaseReleaseListener: () => void
+  private readonly unregisterDesignIdle: () => void
   private stopped = false
 
   constructor(
@@ -27,44 +30,49 @@ export class ImConversationTurnQueue {
     private readonly eventStore: ImEventStore = imEventStore
   ) {
     this.unregisterLeaseReleaseListener = onLocalThreadRunLeaseReleased((lease) => {
-      void this.notifyQueuedForThread(lease.threadId).catch((error) => {
+      void this.notifyQueuedForThread({ kind: "thread", id: lease.threadId }).catch((error) => {
         console.error("[IM] Failed to wake queue after Thread lease release:", error)
+      })
+    })
+    this.unregisterDesignIdle = onDesignSessionIdle((id) => {
+      void this.notifyQueuedForThread({ kind: "design", id }).catch((error) => {
+        console.error("[IM] Failed to wake design queue:", error)
       })
     })
   }
 
   notify(conversationKey: string): Promise<void> {
     if (this.stopped) return Promise.resolve()
-    const threadIds = new Set(
-      this.eventStore
-        .listQueuedEvents(conversationKey)
-        .map((event) => event.targetSnapshot?.threadId)
-        .filter((threadId): threadId is string => Boolean(threadId))
-    )
-    return Promise.all([...threadIds].map((threadId) => this.notifyThread(threadId))).then(
-      () => undefined
-    )
+    const subjects = new Map<string, ConversationSubject>()
+    for (const event of this.eventStore.listQueuedEvents(conversationKey)) {
+      const target = event.targetSnapshot
+      if (!target?.threadId) continue
+      const subject: ConversationSubject = {
+        id: target.threadId, kind: target.kind === "thread" ? target.subjectKind ?? "thread" : "thread"
+      }
+      subjects.set(conversationSubjectKey(subject), subject)
+    }
+    return Promise.all([...subjects.values()].map((subject) => this.notifyThread(subject))).then(() => undefined)
   }
 
-  private notifyThread(threadId: string): Promise<void> {
+  private notifyThread(subject: ConversationSubject): Promise<void> {
     if (this.stopped) return Promise.resolve()
-    const existing = this.pumps.get(threadId)
+    const key = conversationSubjectKey(subject)
+    const existing = this.pumps.get(key)
     if (existing) {
-      // A lease may become idle while the current pump is still unwinding its
-      // deferred result. Remember the wake-up so finally starts a fresh pump.
-      this.pendingNotifications.add(threadId)
+      this.pendingNotifications.add(key)
       return existing
     }
-    const pump = this.pumpThread(threadId).finally(() => {
-      if (this.pumps.get(threadId) !== pump) return
-      this.pumps.delete(threadId)
-      if (this.pendingNotifications.delete(threadId) && !this.stopped) {
-        void this.notifyThread(threadId).catch((error) => {
+    const pump = this.pumpThread(subject).finally(() => {
+      if (this.pumps.get(key) !== pump) return
+      this.pumps.delete(key)
+      if (this.pendingNotifications.delete(key) && !this.stopped) {
+        void this.notifyThread(subject).catch((error) => {
           console.error("[IM] Thread queue re-pump failed:", error)
         })
       }
     })
-    this.pumps.set(threadId, pump)
+    this.pumps.set(key, pump)
     return pump
   }
 
@@ -75,14 +83,14 @@ export class ImConversationTurnQueue {
     return recovered
   }
 
-  abortCurrentImEvent(conversationKey: string, eventId?: string, threadId?: string): boolean {
+  abortCurrentImEvent(conversationKey: string, eventId?: string, threadId?: string, subjectKind: ConversationSubject["kind"] = "thread"): boolean {
     const current = eventId
       ? [...this.currentRuns.values()].find(
           (candidate) =>
             candidate.conversationKey === conversationKey && candidate.eventId === eventId
         )
       : threadId
-        ? this.currentRuns.get(threadId)
+        ? this.currentRuns.get(conversationSubjectKey({ kind: subjectKind, id: threadId }))
         : [...this.currentRuns.values()].find(
             (candidate) => candidate.conversationKey === conversationKey
           )
@@ -91,9 +99,9 @@ export class ImConversationTurnQueue {
     return true
   }
 
-  getCurrentEventId(conversationKey: string, threadId?: string): string | null {
+  getCurrentEventId(conversationKey: string, threadId?: string, subjectKind: ConversationSubject["kind"] = "thread"): string | null {
     if (threadId) {
-      const current = this.currentRuns.get(threadId)
+      const current = this.currentRuns.get(conversationSubjectKey({ kind: subjectKind, id: threadId }))
       return current?.conversationKey === conversationKey ? current.eventId : null
     }
     return (
@@ -104,7 +112,7 @@ export class ImConversationTurnQueue {
   }
 
   abortThreadFromDesktop(threadId: string): boolean {
-    const current = this.currentRuns.get(threadId)
+    const current = this.currentRuns.get(conversationSubjectKey({ kind: "thread", id: threadId }))
     if (!current) return false
     return this.abortCurrentImEvent(current.conversationKey, current.eventId, threadId)
   }
@@ -137,33 +145,35 @@ export class ImConversationTurnQueue {
   async stop(): Promise<void> {
     this.stopped = true
     this.unregisterLeaseReleaseListener()
+    this.unregisterDesignIdle()
     this.pendingNotifications.clear()
     for (const current of this.currentRuns.values()) current.abortController.abort()
     await Promise.allSettled(this.pumps.values())
   }
 
-  private async notifyQueuedForThread(threadId: string): Promise<void> {
+  private async notifyQueuedForThread(subject: ConversationSubject): Promise<void> {
     if (this.stopped) return
-    if (!this.eventStore.getNextQueuedEventForThread(threadId)) return
-    await this.notifyThread(threadId)
+    if (!this.eventStore.getNextQueuedEventForThread(subject.id, subject.kind)) return
+    await this.notifyThread(subject)
   }
 
-  private async pumpThread(threadId: string): Promise<void> {
+  private async pumpThread(subject: ConversationSubject): Promise<void> {
+    const key = conversationSubjectKey(subject)
     while (!this.stopped) {
-      const event = this.eventStore.getNextQueuedEventForThread(threadId)
+      const event = this.eventStore.getNextQueuedEventForThread(subject.id, subject.kind)
       if (!event) return
       const abortController = new AbortController()
-      this.currentRuns.set(threadId, {
+      this.currentRuns.set(key, {
         eventId: event.eventId,
         conversationKey: event.conversationKey,
-        threadId,
+        threadId: subject.id,
         abortController
       })
       try {
         await this.handler(event, abortController.signal)
       } finally {
-        const current = this.currentRuns.get(threadId)
-        if (current?.eventId === event.eventId) this.currentRuns.delete(threadId)
+        const current = this.currentRuns.get(key)
+        if (current?.eventId === event.eventId) this.currentRuns.delete(key)
       }
 
       const updated = this.eventStore.getEvent(event.eventId)

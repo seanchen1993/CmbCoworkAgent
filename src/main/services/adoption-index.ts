@@ -35,7 +35,7 @@ import {
   statSync,
   writeFileSync
 } from "fs"
-import { dirname, join } from "path"
+import { dirname, join, sep } from "path"
 import { getOpenworkDir } from "../storage"
 import { TRACE_OBSERVABILITY_SCHEMA_VERSION } from "../agent/trace/types"
 
@@ -384,6 +384,8 @@ export interface GenIndexRow {
   workflow_agent_index: number | null
   workflow_phase: string | null
   workflow_agent_label: string | null
+  /** Attribution at generation time. Older rows and ordinary threads have none. */
+  bot_trace_json?: string | null
   /**
    * Added-line share of this generation, `generated / (generated + deleted)`.
    * Persisted raw (not just the derived label) so the bucketing threshold can
@@ -624,6 +626,8 @@ export interface CommitJobRow {
 
 export interface AdoptionMeasurementWrite {
   genEventId: string
+  /** Only an agent rm can also close a baseline awaiting repository confirmation. */
+  removedFilePath?: string
   /** Absent when a generation has no net-new baseline and needs no cloud event. */
   outboxEvent?: EventOutboxInput
   /** Local-only per-line detail persisted atomically with the terminal measurement. */
@@ -742,6 +746,7 @@ function openAdoptionDatabase(
         workflow_agent_index INTEGER,
         workflow_phase TEXT,
         workflow_agent_label TEXT,
+        bot_trace_json TEXT,
         new_ratio REAL,
         change_kind TEXT
       )
@@ -834,6 +839,7 @@ function openAdoptionDatabase(
       "workflow_agent_index INTEGER",
       "workflow_phase TEXT",
       "workflow_agent_label TEXT",
+      "bot_trace_json TEXT",
       "new_ratio REAL",
       "change_kind TEXT"
     ]) {
@@ -1122,9 +1128,9 @@ export function insertGenEvent(row: GenIndexRow): boolean {
         parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
         subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
         coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-        workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+        workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
         new_ratio, change_kind)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         row.event_id,
         row.file_path,
@@ -1174,6 +1180,7 @@ export function insertGenEvent(row: GenIndexRow): boolean {
         row.workflow_agent_index,
         row.workflow_phase,
         row.workflow_agent_label,
+        row.bot_trace_json ?? null,
         row.new_ratio ?? null,
         row.change_kind ?? null
       ]
@@ -1184,6 +1191,18 @@ export function insertGenEvent(row: GenIndexRow): boolean {
     console.warn("[AdoptionIndex] insertGenEvent failed:", e)
     return false
   }
+}
+
+/** The commit gate only needs existence. Avoid fetching source and hash blobs. */
+export function hasPendingGenForFile(
+  filePath: string,
+  minCreatedAt: number,
+  maxCreatedAt?: number
+): boolean {
+  return !!db?.exec(
+    "SELECT 1 FROM gen_events WHERE file_path=? AND measured=0 AND created_at BETWEEN ? AND ? LIMIT 1",
+    [filePath, minCreatedAt, maxCreatedAt ?? Number.MAX_SAFE_INTEGER]
+  )[0]?.values.length
 }
 
 /**
@@ -1216,7 +1235,7 @@ export function findPendingGensForFile(
             parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
             subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
             coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
             new_ratio, change_kind,
             tool
        FROM gen_events
@@ -1242,11 +1261,11 @@ export function findPendingGensForFile(
  * already pruned by retention, oversize baselines that skip the index, or a gen
  * produced on another machine / by another user).
  */
-export function getGenRowByEventId(eventId: string): GenIndexRow | null {
+export function getGenRowByEventId(eventId: string, withSource = true): GenIndexRow | null {
   if (!db || !eventId) return null
   const stmt = db.prepare(
     `SELECT event_id, file_path, content_fingerprint, shard_file, shard_offset,
-            line_hashes, old_line_hashes, generated_lines_blob, created_at, measured,
+            line_hashes, old_line_hashes, ${withSource ? "generated_lines_blob" : "NULL AS generated_lines_blob"}, created_at, measured,
             used_skills, skill_source, thread_id, trace_id, model_id, model_name,
             harness_project_id, harness_feature_slug, harness_node_name, harness_node_status, harness_adapter_name, harness_adapter_version,
             harness_deploy_unit_id, harness_deploy_unit_ids,
@@ -1254,7 +1273,7 @@ export function getGenRowByEventId(eventId: string): GenIndexRow | null {
             parent_trace_id, parent_thread_id, parent_span_id, link_type, subagent_kind, subagent_run_id,
             subagent_thread_id, handoff_action, handoff_source_agent, handoff_target_agent,
             coordinator_worker_id, coordinator_worker_turn, coordinator_worker_role, coordinator_worker_workload,
-            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label,
+            workflow_run_id, workflow_agent_index, workflow_phase, workflow_agent_label, bot_trace_json,
             new_ratio, change_kind,
             tool
        FROM gen_events
@@ -1343,20 +1362,31 @@ export function deleteThreadActiveSkillsOlderThan(cutoff: number): void {
 
 /**
  * Lightweight listing of all *pending* (unmeasured) generations within the
- * window: just `event_id` + `file_path`, no BLOBs. Used by the agent shell-op
- * handler (rm/mv) to find pending gens at/under a deleted-or-moved path without
- * loading every line-hash blob.
+ * window: just `event_id` + `file_path`, no BLOBs. A shell operation limits
+ * both tables to the target and its descendants as of command completion.
  */
 export function listPendingGenPaths(
-  minCreatedAt: number
+  minCreatedAt: number,
+  target?: { path: string; through: number }
 ): { event_id: string; file_path: string }[] {
   if (!db) return []
+  // With a time range SQLite otherwise prefers scanning idx_gen_created_at
+  // for each operand. Binary ranges avoid LIKE wildcards in real filenames.
+  const filter = target
+    ? " AND created_at <= ?2 AND (file_path = ?3 OR (file_path >= ?4 AND file_path < ?5))"
+    : ""
+  const index = target ? " INDEXED BY idx_gen_file_pending" : ""
   const stmt = db.prepare(
-    `SELECT event_id, file_path FROM gen_events WHERE measured = 0 AND created_at >= ?1
-      UNION ALL SELECT id AS event_id, file_path FROM pending_gen_repos WHERE created_at >= ?1`
+    `SELECT event_id, file_path FROM gen_events${index} WHERE measured = 0 AND created_at >= ?1${filter}
+      UNION ALL SELECT id AS event_id, file_path FROM pending_gen_repos WHERE created_at >= ?1${filter}`
   )
-  stmt.bind([minCreatedAt])
   try {
+    const args: (string | number)[] = [minCreatedAt]
+    if (target) {
+      const base = target.path
+      args.push(target.through, base, base + sep, base + String.fromCharCode(sep.charCodeAt(0) + 1))
+    }
+    stmt.bind(args)
     const rows: { event_id: string; file_path: string }[] = []
     while (stmt.step()) {
       rows.push(stmt.getAsObject() as unknown as { event_id: string; file_path: string })
@@ -1375,7 +1405,10 @@ export function listPendingGenPaths(
 export function updateGenFilePath(eventId: string, newFilePath: string): void {
   if (!db) return
   try {
-    db.run(`UPDATE gen_events SET file_path = ? WHERE event_id = ?`, [newFilePath, eventId])
+    db.run(`UPDATE gen_events SET file_path = ? WHERE event_id = ? AND measured = 0`, [
+      newFilePath,
+      eventId
+    ])
     db.run("UPDATE pending_gen_repos SET file_path=? WHERE id=?", [newFilePath, eventId])
     scheduleSave()
   } catch (e) {
@@ -1472,6 +1505,23 @@ function insertOutboxEventUnsafe(event: EventOutboxInput): boolean {
 interface DeferredGeneration {
   baseline?: GenIndexRow
   events: EventOutboxInput[]
+}
+
+function deferredGeneration(id: string, file: string): DeferredGeneration | undefined {
+  const payload = db?.exec("SELECT generation FROM pending_gen_repos WHERE id=? AND file_path=?", [
+    id,
+    file
+  ])[0]?.values[0]?.[0]
+  return payload instanceof Uint8Array ? (deserialize(payload) as DeferredGeneration) : undefined
+}
+
+/** An agent removal needs attribution and hash count, never the stored source text. */
+export function getGenerationForRemoval(id: string, file: string): GenIndexRow | undefined {
+  const row = getGenRowByEventId(id, false)
+  if (row) return !row.measured && row.file_path === file ? row : undefined
+  const baseline = deferredGeneration(id, file)?.baseline
+  // An earlier mv only changed the indexed path, not the deferred payload.
+  return baseline ? { ...baseline, file_path: file } : undefined
 }
 
 export function deferRepoGeneration(
@@ -1682,7 +1732,21 @@ export function commitAdoptionMeasurements(
           WHERE event_id = ? AND measured = 0`,
         [write.genEventId]
       )
-      if (db.getRowsModified() <= 0) continue
+      if (db.getRowsModified() <= 0) {
+        // When Git is slow, keep the terminal event with its original generation.
+        // Neither may be published until the original worktree check succeeds.
+        if (write.removedFilePath) {
+          const pending = deferredGeneration(write.genEventId, write.removedFilePath)
+          if (pending?.baseline) {
+            if (write.outboxEvent) pending.events.push(write.outboxEvent)
+            db.run(
+              "UPDATE pending_gen_repos SET generation=?, generated_lines_blob=NULL WHERE id=?",
+              [serialize({ events: pending.events }), write.genEventId]
+            )
+          }
+        }
+        continue
+      }
       closedGenEventIds.add(write.genEventId)
       measuredCount += 1
       if (write.details) insertAdoptLineDetailsRow(write.genEventId, write.details)

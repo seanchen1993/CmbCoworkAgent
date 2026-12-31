@@ -1,0 +1,619 @@
+{
+  "startedAt": "2026-12-10T03:14:59.340Z",
+  "mode": "sync_conversation",
+  "model": "deepseek-v4-flash",
+  "build": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "commit": "7eb39df092ab8b2f9b724a4be13526e57dd99cf4",
+  "mainSha256": "eb885d085129afaafdbb5ba260864ba0a5464e9c7c3117faaab273b7bc8d8896",
+  "runnerSha256": "c5e5e32902173ce1b360485360a2b0105ddbee54dc860dda4f73582cb111baf8",
+  "scenario": "composer",
+  "status": "passed",
+  "error": "",
+  "steps": [
+    {
+      "name": "ui-1",
+      "input": "核对第1批草稿：20件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:06.705Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第1批草稿还剩12件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第1批草稿：20件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第1批草稿还剩12件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第1批草稿：20件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第1批草稿还剩12件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 7516
+    },
+    {
+      "name": "ui-2",
+      "input": "核对第2批草稿：21件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:14.229Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第2批草稿还剩13件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第2批草稿：21件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第2批草稿还剩13件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第2批草稿：21件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第2批草稿还剩13件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4362
+    },
+    {
+      "name": "ui-3",
+      "input": "核对第3批草稿：22件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:18.601Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第3批草稿还剩14件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第3批草稿：22件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第3批草稿还剩14件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第3批草稿：22件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第3批草稿还剩14件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5404
+    },
+    {
+      "name": "ui-4",
+      "input": "核对第4批草稿：23件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:24.009Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第4批草稿还剩15件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第4批草稿：23件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第4批草稿还剩15件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第4批草稿：23件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第4批草稿还剩15件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5775
+    },
+    {
+      "name": "ui-5",
+      "input": "核对第5批草稿：24件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:29.788Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第5批草稿还剩16件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第5批草稿：24件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第5批草稿还剩16件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第5批草稿：24件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第5批草稿还剩16件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4705
+    },
+    {
+      "name": "ui-6",
+      "input": "核对第6批草稿：25件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:34.502Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第6批草稿还剩17件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第6批草稿：25件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第6批草稿还剩17件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第6批草稿：25件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第6批草稿还剩17件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 4734
+    },
+    {
+      "name": "ui-7",
+      "input": "核对第7批草稿：26件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:39.242Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第7批草稿还剩18件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第7批草稿：26件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第7批草稿还剩18件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第7批草稿：26件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第7批草稿还剩18件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5081
+    },
+    {
+      "name": "ui-8",
+      "input": "核对第8批草稿：27件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:44.330Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第8批草稿还剩19件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第8批草稿：27件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第8批草稿还剩19件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第8批草稿：27件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第8批草稿还剩19件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5450
+    },
+    {
+      "name": "ui-9",
+      "input": "核对第9批草稿：28件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:49.786Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第9批草稿还剩20件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第9批草稿：28件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第9批草稿还剩20件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第9批草稿：28件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第9批草稿还剩20件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5058
+    },
+    {
+      "name": "ui-10",
+      "input": "核对第10批草稿：29件里已完成8件，只回复剩余件数，不用开任务。",
+      "startedAt": "2026-12-10T03:15:54.852Z",
+      "composerLabel": "发到「支付协作群 · 模拟」",
+      "settled": true,
+      "appReplies": [
+        "第10批草稿还剩21件未完成。"
+      ],
+      "groupMessages": [
+        {
+          "sender": "Bot",
+          "text": "来自 App 的消息\n---\n核对第10批草稿：29件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "sender": "Bot",
+          "text": "第10批草稿还剩21件未完成。"
+        }
+      ],
+      "outbox": [
+        {
+          "kind": "app_sync",
+          "state": "accepted",
+          "text": "来自 App 的消息\n---\n核对第10批草稿：29件里已完成8件，只回复剩余件数，不用开任务。"
+        },
+        {
+          "kind": "final",
+          "state": "accepted",
+          "text": "第10批草稿还剩21件未完成。"
+        }
+      ],
+      "tasks": [
+        {
+          "state": "completed",
+          "kind": "user",
+          "independent": false,
+          "error": null
+        }
+      ],
+      "elapsedMs": 5472
+    }
+  ],
+  "requests": [
+    {
+      "phase": "setup",
+      "start": 1796872506590,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-1",
+      "start": 1796872509701,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-2",
+      "start": 1796872514410,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-3",
+      "start": 1796872518743,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-4",
+      "start": 1796872524173,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-5",
+      "start": 1796872529958,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-6",
+      "start": 1796872534680,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-7",
+      "start": 1796872539426,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-8",
+      "start": 1796872544517,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-9",
+      "start": 1796872549971,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    },
+    {
+      "phase": "ui-10",
+      "start": 1796872555061,
+      "http": 200,
+      "offeredOutcome": false,
+      "offeredDeliveryChange": false,
+      "ownerReview": false,
+      "previousOutcomes": []
+    }
+  ],
+  "otherGroupMessages": [],
+  "allGroupMessages": [
+    {
+      "sender": "招乎",
+      "text": "已接入「演练助手」。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第1批草稿：20件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第1批草稿还剩12件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第2批草稿：21件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第2批草稿还剩13件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第3批草稿：22件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第3批草稿还剩14件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第4批草稿：23件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第4批草稿还剩15件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第5批草稿：24件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第5批草稿还剩16件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第6批草稿：25件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第6批草稿还剩17件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第7批草稿：26件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第7批草稿还剩18件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第8批草稿：27件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第8批草稿还剩19件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第9批草稿：28件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第9批草稿还剩20件未完成。"
+    },
+    {
+      "sender": "Bot",
+      "text": "来自 App 的消息\n---\n核对第10批草稿：29件里已完成8件，只回复剩余件数，不用开任务。"
+    },
+    {
+      "sender": "Bot",
+      "text": "第10批草稿还剩21件未完成。"
+    }
+  ],
+  "checks": {
+    "originalRoomOnly": true,
+    "observedAllSteps": true,
+    "realProviderSucceeded": true,
+    "tenRounds": true,
+    "noProgressReview": true
+  }
+}

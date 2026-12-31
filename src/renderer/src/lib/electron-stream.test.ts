@@ -16,6 +16,7 @@ import {
 } from "./live-stream-messages"
 
 type Event = { event: string; data: unknown }
+type StreamMessage = Message & Pick<LiveStreamMessage, "reasoning">
 const ai = (id: string, content: string): Extract<Message, { type: "ai" }> => ({
   id,
   type: "ai",
@@ -27,8 +28,8 @@ const tool = (id: string): Message => ({
   content: id,
   tool_call_id: `call-${id}`
 })
-const chunk = (message: Message): Event => ({ event: "messages", data: [message, {}] })
-const values = (messages: Message[]): Event => ({ event: "values", data: { messages } })
+const chunk = (message: StreamMessage): Event => ({ event: "messages", data: [message, {}] })
+const values = (messages: StreamMessage[]): Event => ({ event: "values", data: { messages } })
 
 async function run(events: Event[]) {
   const frames: Message[][] = []
@@ -58,6 +59,118 @@ async function run(events: Event[]) {
 }
 
 describe("Electron stream snapshot regression", () => {
+  it("resets the last error before a new submission, including an immediate failure", async () => {
+    const events: string[] = []
+    let fail = true
+    const stream = createElectronStream({
+      threadId: "test",
+      onTurnStart: () => events.push("start"),
+      onCustomEvent: data => events.push((data as { type: string }).type),
+      onError: () => events.push("error"),
+      transport: {
+        async stream() {
+          return (async function* () {
+            if (fail) {
+              yield { event: "custom", data: { type: "error_detail", detail: { status: 485 } } }
+              yield { event: "error", data: { error: "485" } }
+            } else {
+              yield chunk(ai("reply", "正常回复"))
+            }
+          })()
+        }
+      }
+    })
+    await stream.submit(null)
+    expect(events).toEqual(["start", "error_detail", "error"])
+    fail = false
+    await stream.submit({ messages: [{ type: "human", content: "继续" }] })
+    expect(events).toEqual(["start", "error_detail", "error", "start"])
+  })
+
+  it.each([
+    { protectedDraft: true, discard: true },
+    { protectedDraft: true, discard: false },
+    { protectedDraft: false, discard: false }
+  ])(
+    "stops before the next submit (protected=$protectedDraft, discard=$discard)",
+    async ({ protectedDraft, discard }) => {
+      const transport = new ElectronIPCTransport()
+      const onError = vi.fn()
+      let deliver!: (event: unknown) => void
+      const cleanup = vi.fn()
+      const agent = {
+        streamAgent: vi.fn((_id, _message, _cmd, callback) => {
+          deliver = callback
+          return cleanup
+        })
+      }
+      vi.stubGlobal("window", { api: { agent } })
+      try {
+        const stream = createElectronStream({ transport, threadId: "test", onError })
+        let firstFinal: Message[] = []
+        const submit = (id: string) =>
+          stream.submit(
+            { messages: [{ id, type: "human", content: id }] },
+            {
+              config: { configurable: { hook_turn_id: id } },
+              onCompactWorkFinished: () => {
+                if (id === "first") firstFinal = [...stream.messages]
+              }
+            }
+          )
+        const first = submit("first")
+        await vi.waitFor(() => expect(agent.streamAgent).toHaveBeenCalledOnce())
+        const serialize = createStreamDataSerializer({ projectMessageChunks: true })
+        const prompt = {
+          id: ["langchain_core", "messages", "HumanMessage"],
+          kwargs: { id: "first", content: "first" }
+        }
+        const draft = {
+          id: ["langchain_core", "messages", "AIMessageChunk"],
+          kwargs: { id: "draft", content: "partial" }
+        }
+        deliver({
+          type: "stream",
+          mode: "values",
+          ...serialize("values", { messages: [prompt] }),
+          protectDraft: protectedDraft
+        })
+        deliver({
+          type: "stream",
+          mode: "messages",
+          ...serialize("messages", [draft, { langgraph_node: "agent" }])
+        })
+        await vi.waitFor(() => expect(stream.messages.at(-1)?.content).toBe("partial"))
+        const acknowledgement = Promise.withResolvers<void>()
+        const cancel = vi.fn(() => acknowledgement.promise)
+        const stop = stream.stopWithOutcome(undefined, cancel)
+        expect(cancel).toHaveBeenCalledTimes(protectedDraft ? 1 : 0)
+        const second = submit("second")
+        if (protectedDraft) expect(cleanup).not.toHaveBeenCalled()
+        if (discard)
+          deliver({
+            type: "custom",
+            data: {
+              type: "stream_retry_reset",
+              messages: [prompt],
+              discardedMessageIds: ["draft"]
+            }
+          })
+        acknowledgement.resolve()
+        await Promise.all([stop, first])
+        expect(firstFinal.some((m) => m.content === "partial")).toBe(!discard)
+        await vi.waitFor(() => expect(agent.streamAgent).toHaveBeenCalledTimes(2))
+        expect(stream.messages.some((m) => m.content === "partial")).toBe(false)
+        deliver({ type: "done" })
+        await second
+        expect(onError).not.toHaveBeenCalled()
+        expect(cleanup).toHaveBeenCalledTimes(2)
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    }
+  )
+
   it.each([false, true])("only acknowledges admitted user prompts (accepted=%s)", async accepted => {
     const receipt = vi.fn()
     const stream = createElectronStream({
@@ -176,7 +289,72 @@ describe("Electron stream snapshot regression", () => {
     }
   )
 
-  it.each(["interrupted", "failed"] as const)("scopes a %s desktop run to its last committed steer", async (outcome) => {
+  it.each([
+    { initial: "prompt", guide: false },
+    { initial: "prompt", guide: true },
+    { initial: "resume", guide: false },
+    { initial: "resume", guide: true },
+    { initial: undefined, guide: false },
+    { initial: undefined, guide: true }
+  ])(
+    "keeps reset ownership across consecutive retries (initial=$initial, guide=$guide)",
+    async ({ initial, guide }) => {
+      const ipc = new ElectronIPCTransport() as unknown as {
+        convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+      }
+      const send = (data: unknown) => ipc.convertToSDKEvents({ type: "custom", data }, "test", "normal")
+      const onCustomEvent = vi.fn()
+      async function* events() {
+        if (guide) {
+          yield chunk(ai("earlier", "previous work"))
+          yield* send({ type: "current_run_user_injected", messages: [{ id: "guide", content: "edit" }] })
+        }
+        yield* send({ type: "stream_retry_reset", discardedMessageIds: ["first-draft"] })
+        yield* send({ type: "stream_retry_reset", discardedMessageIds: ["draft"] })
+        yield chunk(ai("draft", "new answer"))
+      }
+      const stream = createElectronStream({
+        threadId: "test", onCustomEvent, transport: { stream: async () => events() }
+      })
+      await stream.submit(
+        null,
+        initial === "prompt"
+          ? { config: { configurable: { hook_turn_id: initial } } }
+          : { command: { resume: { approved: true } }, visibleUserMessageId: initial }
+      )
+      const resets = onCustomEvent.mock.calls
+        .map(([data]) => data)
+        .filter((data) => data.type === "stream_retry_reset")
+      const owner = guide ? "guide" : initial
+      expect(resets.map((data) => data.workUserMessageId)).toEqual([owner, owner])
+      expect(resets.map((data) => data.discardedMessageIds)).toEqual([["first-draft"], ["draft"]])
+      expect(stream.messages.map(message => message.content)).toEqual(["new answer"])
+    }
+  )
+
+  it("keeps a discarded repetition failure on the latest guide after earlier work finished", async () => {
+    const ipc = new ElectronIPCTransport() as unknown as {
+      convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
+    }
+    const send = (data: unknown) => ipc.convertToSDKEvents({ type: "custom", data }, "test", "normal")
+    const onCustomEvent = vi.fn()
+    async function* events() {
+      yield* send({ type: "current_run_user_injected", messages: [{ id: "first", content: "read" }] })
+      yield chunk(ai("answer", "finished"))
+      yield* send({ type: "current_run_user_injected", messages: [{ id: "second", content: "write" }] })
+      yield chunk(ai("draft", "repeated"))
+      yield* send({ type: "stream_retry_reset", discardedMessageIds: ["draft"] })
+      yield* send({ type: "repetition_failed", userMessageId: "prompt", reason: "repeated" })
+    }
+    const stream = createElectronStream({
+      threadId: "test", onCustomEvent, transport: { stream: async () => events() }
+    })
+    await stream.submit(null, { config: { configurable: { hook_turn_id: "prompt" } } })
+    const failure = onCustomEvent.mock.calls.find(([event]) => event.type === "repetition_failed")?.[0]
+    expect(failure).toMatchObject({ userMessageId: "prompt", workUserMessageId: "second" })
+  })
+
+  it.each(["interrupted", "failed", "repetition"] as const)("scopes a %s desktop run to its last committed steer", async (outcome) => {
     const transport = new ElectronIPCTransport() as unknown as {
       convertToSDKEvents(event: unknown, threadId: string, agentMode: string): Event[]
     }
@@ -188,9 +366,11 @@ describe("Electron stream snapshot regression", () => {
     let failRun!: () => void
     const waitForFailure = new Promise<void>(resolve => { failRun = resolve })
     const onError = vi.fn()
+    const onCustomEvent = vi.fn()
     const stream = createElectronStream({
       threadId: "test",
       onError,
+      onCustomEvent,
       transport: {
         async stream({ config, signal }) {
           expect(config?.configurable?.hook_turn_id).toBe("prompt")
@@ -205,7 +385,10 @@ describe("Electron stream snapshot regression", () => {
               { id: "invalid-tail" }
             ])
             yield chunk(ai("after", "after steer"))
-            if (outcome === "failed") {
+            if (outcome === "repetition") {
+              await waitForFailure
+              yield { event: "custom", data: { type: "repetition_failed", userMessageId: "prompt", reason: "repeated" } }
+            } else if (outcome === "failed") {
               await waitForFailure
               yield { event: "error", data: { error: "connection closed" } }
             } else if (!signal?.aborted) {
@@ -247,8 +430,12 @@ describe("Electron stream snapshot regression", () => {
     const answer = (id: string): ChatMessage => ({ id, role: "assistant", content: id, created_at: new Date(0) })
     const messages = [user("prompt"), work("work-before"), answer("before"), user("guide-one"),
       user("guide-two"), work("work-after"), answer("after")]
-    const terminalId = outcome === "failed" ? onError.mock.calls[0][1] : stoppedId
-    const turnOutcomes = new Map<string, CompactTurnOutcome>([[terminalId, outcome]])
+    const failure = onCustomEvent.mock.calls.find(([event]) => event.type === "repetition_failed")?.[0]
+    if (outcome === "repetition") {
+      expect(failure).toMatchObject({ userMessageId: "prompt", workUserMessageId: "guide-two" })
+    }
+    const terminalId = outcome === "failed" ? onError.mock.calls[0][1] : failure?.workUserMessageId ?? stoppedId
+    const turnOutcomes = new Map<string, CompactTurnOutcome>([[terminalId, outcome === "repetition" ? "failed" : outcome]])
     const projection = createCompactToolProjector()({
       enabled: true, threadId: "test", messages, visibleMessageIndexes: messages.map((_, index) => index),
       changedMessages: [], structureVersion: 1, isLoading: false, turnOutcomes
@@ -657,7 +844,7 @@ describe("Electron stream snapshot regression", () => {
     }
   )
 
-  it.each(["reasoning", "reasoning snapshot", "tool", "tool chunk"] as const)("clears the completion notice on new %s before any answer text", async kind => {
+  it.each(["reasoning", "reasoning snapshot", "tool", "tool chunk", "repetition"] as const)("clears the completion notice on new %s before any answer text", async kind => {
     const previous = { ...ai("draft", ""), reasoning: "Thinking", tool_calls: [{ id: "old", name: "read", args: {} }] }
     const recovered = kind === "reasoning"
       ? { ...previous, reasoning: "Thinking again" }
@@ -670,7 +857,7 @@ describe("Electron stream snapshot regression", () => {
       transport: { async stream() {
         return (async function* () {
           yield values([previous])
-          yield { event: "custom", data: { type: "model_retry", retryKind: "completion_gate", attempt: 1, maxRetries: 2 } }
+          yield { event: "custom", data: { type: "model_retry", retryKind: kind === "repetition" ? "repetition" : "completion_gate", attempt: 1, maxRetries: 2 } }
           const partial = { ...previous, reasoning: "Think" }
           yield values([partial])
           yield values([previous])
@@ -782,6 +969,19 @@ describe("Electron stream snapshot regression", () => {
           provider_source_id: "provider", provider_occurrence: 2
         } })
       ]
+      expect(events.slice(0, 5)).toMatchObject([
+        { event: "custom", data: { type: "message_id_alias", toId: "stable-first" } },
+        {
+          event: "custom",
+          data: { type: "coordinator_ai_snapshot_message", assistantMessage: { id: "stable-first" } }
+        },
+        {
+          event: "custom",
+          data: { type: "current_run_user_injected", messages: [{ id: "u1" }, { id: "u2" }] }
+        },
+        { event: "messages", data: [{ type: "human", id: "u1" }, {}] },
+        { event: "messages", data: [{ type: "human", id: "u2" }, {}] }
+      ])
       const { stream, frames } = await run(events)
       expect(stream.messages.map(message => message.content)).toEqual([
         "before", "first correction", "second correction", "after"
@@ -1080,6 +1280,114 @@ describe("Electron stream snapshot regression", () => {
     expect(stream.messages[0]).toMatchObject({
       tool_calls: [{ id: "call", name: "echo", args: { value: "haha" } }]
     })
+  })
+
+  it("applies a reasoning-only snapshot while preserving the existing body", async () => {
+    const { stream } = await run([
+      chunk({ ...ai("a", "独立正文旧草稿"), reasoning: "独立思考旧草稿" } as Message),
+      {
+        event: "custom",
+        data: {
+          type: "coordinator_ai_snapshot_message",
+          assistantMessage: { id: "a", type: "ai", reasoning: "独立思考更正" }
+        }
+      }
+    ])
+
+    expect(stream.messages).toHaveLength(1)
+    expect(stream.messages[0]).toMatchObject({
+      content: "独立正文旧草稿",
+      reasoning: "独立思考更正"
+    })
+    expect((stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考旧草稿"
+    )
+  })
+
+  it("preserves body and reasoning through serialized independent message snapshots", async () => {
+    const serializer = createStreamDataSerializer()
+    const transport = new ElectronIPCTransport()
+    const serialized = (kind: string, kwargs: Record<string, unknown>) => ({
+      lc: 1,
+      type: "constructor",
+      id: ["langchain_core", "messages", kind],
+      kwargs
+    })
+    const events: Event[] = []
+    const convertToSDKEvents = (
+      kind: string,
+      fields: Record<string, unknown>
+    ): void => {
+      const frame = serializer("messages", [
+        serialized(kind, { id: "independent-fields", ...fields }),
+        { langgraph_node: "agent" }
+      ])
+      events.push(
+        ...(transport as unknown as {
+          convertToSDKEvents: (event: unknown, threadId: string, mode: string) => Event[]
+        }).convertToSDKEvents(
+          { type: "stream", mode: "messages", ...frame },
+          "test",
+          "normal"
+        )
+      )
+    }
+
+    convertToSDKEvents("AIMessageChunk", {
+      content: "独立正文旧草稿",
+      additional_kwargs: { reasoning_content: "独立思考旧草稿" }
+    })
+    convertToSDKEvents("AIMessage", {
+      additional_kwargs: { reasoning_content: "独立思考更正" }
+    })
+    const afterReasoning = await run([...events])
+    expect(afterReasoning.stream.messages[0]).toMatchObject({
+      content: "独立正文旧草稿",
+      reasoning: "独立思考更正"
+    })
+    expect((afterReasoning.stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考旧草稿"
+    )
+
+    convertToSDKEvents("AIMessage", { content: "" })
+    const afterEmptyBody = await run([...events])
+    expect(afterEmptyBody.stream.messages[0]).toMatchObject({
+      content: "",
+      reasoning: "独立思考更正"
+    })
+
+    convertToSDKEvents("AIMessage", {
+      content: "独立正文恢复",
+      additional_kwargs: { reasoning_content: "" }
+    })
+    const afterRestore = await run([...events])
+    expect(afterRestore.stream.messages[0]).toMatchObject({
+      content: "独立正文恢复",
+      reasoning: ""
+    })
+    expect((afterRestore.stream.messages[0] as Message & { reasoning?: string }).reasoning).not.toContain(
+      "独立思考更正"
+    )
+  })
+
+  it("replaces a degenerate stream with a clean reply even when the provider reuses the id", async () => {
+    const stable = ai("previous", "已完成")
+    const draft = {
+      ...ai("a", "坏草稿"),
+      tool_call_chunks: [
+        { id: "call", name: "write", index: 0, args: "{", type: "tool_call_chunk" }
+      ]
+    }
+    const { stream } = await run([
+      values([stable]),
+      chunk(draft),
+      { event: "custom", data: { type: "model_retry", attempt: 1, maxRetries: 1 } },
+      values([stable]),
+      { event: "custom", data: { type: "stream_retry_reset", discardedMessageIds: ["a"] } },
+      chunk(ai("a", "干净结果"))
+    ])
+    expect(stream.messages.map((message) => message.content)).toEqual(["已完成", "干净结果"])
+    expect(JSON.stringify(stream.messages)).not.toContain("write")
   })
 
   it("can seed a missing snapshot and resets its authority before a retry with the same ID", async () => {

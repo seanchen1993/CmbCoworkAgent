@@ -1,3 +1,4 @@
+import { compareThreadIdsDesc } from "../../../shared/chat-sidebar"
 import type { Thread } from "@/types"
 import { canReuseThreadSummary } from "./thread-list-reconciliation"
 
@@ -20,7 +21,7 @@ function updatedAt(thread: Thread): number {
 }
 
 function compareNewestFirst(left: Thread, right: Thread): number {
-  return updatedAt(right) - updatedAt(left) || left.thread_id.localeCompare(right.thread_id)
+  return updatedAt(right) - updatedAt(left) || compareThreadIdsDesc(left.thread_id, right.thread_id)
 }
 
 function createIndexById(threads: readonly Thread[]): Map<string, number> {

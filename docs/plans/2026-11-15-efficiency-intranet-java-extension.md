@@ -12,7 +12,7 @@
 
 **使用方式：** 本文可以作为邮件附件单独交给内网 AI Agent。开发所需的业务边界、字段来源、mapping 增量、同步规则、接口契约和验收标准均在本文中，不依赖 Git 变更历史、外部聊天记录或其他文档。实施前先定位内网工程中的对应代码，不按本文虚构包名、文件路径或构建命令。
 
-**开发状态：** 内网已建立特性索引，本次保留既有索引和同步成果，不要求回退。研发效能本期的两项耗时按项目统计，使用项目关联特性中最早的审批日期，不读取特性索引；智能化和常规项目分别计算。PM 指标本期不做，已有 PM 字段和数据保留。指标定义见第 9 节，Java 仍只保存事实数据，不预计算耗时。
+**数据交付：** 内网 Java 保存事实数据，耗时由 APP 计算。项目耗时读取 `devclaw_project_info.receiveFeatureTime`，特性跟踪读取 `devclaw_feature_impl_info.receiveFeatureTime`。两处保留现有 `approvedDate` 的写入规则。逐实施记录的字段和同步范围见[特性交付看板内网 Java 同步实施说明](特性交付看板-内网Java同步实施说明.md)。
 
 ## 1. 本次交付范围
 
@@ -59,7 +59,7 @@
 | --- | --- |
 | 标识、名称及状态 | `prjCode`、`prjName`、`status`、`phaseStatus`、`type` |
 | 组织 | `teamName`、`roomName`、`groupName`、`prjDeptCode` |
-| 里程碑 | `createDate`、`firstStStartDate`、`firstStEndDate`、`firstUatStartDate`、`firstUatEndDate`、`firstOnlineDate`、`endDate`、`approvedDate` |
+| 里程碑 | `createDate`、`firstStStartDate`、`firstStEndDate`、`firstUatStartDate`、`firstUatEndDate`、`firstOnlineDate`、`endDate`、`approvedDate`、`receiveFeatureTime` |
 | 项目度量 | `bugNum`、`notAdjustFuns`、`kenanIssueCount`、`kenanIssueCategoryCount` |
 | 同步信息 | `syncBatchNo`、`syncedAt` |
 
@@ -78,6 +78,7 @@
 | `pm` | `PUBLIC_PROJECT.pm` | keyword；保存原始“姓名/员工号”形式，去掉首尾空白 |
 | `featureCodes` | 关系接口中本项目的 `featureCode` | keyword 数组；trim、去重、稳定排序；无关联时为 `[]` |
 | `approvedDate` | 本项目关联特性的 `approvedDate` | 取非空有效日期的最小值；全部为空时写 null |
+| `receiveFeatureTime` | 本项目所有关联实施记录的 `receiveFeatureTime` | `date`，独立取最早有效接收时间，全部为空时写 null |
 | 项目日期、组织等 | `PUBLIC_PROJECT` 对应字段 | 沿用现有映射；包括已有的 `firstUatEndDate` |
 | `notAdjustFuns` | 原有功能点同步结果 | 保持现有规则，不改用 `PUBLIC_PROJECT.evaluateFp` |
 | 非功能问题字段 | 原有同步结果 | 保持现有规则，不清空或丢失 |
@@ -105,11 +106,7 @@ PM 和项目组织以 `PUBLIC_PROJECT` 为准，不由关系接口的 `pm`、`fe
 
 项目—特性关系只保存一份：项目文档的 `featureCodes`。特性索引不增加 `prjCodes`、`projectCodes` 等反向项目数组，也不复制项目日期、报工、PM、组织或智能化标记。下游可以批量按项目索引的 keyword 字段 `featureCodes` 反查关联项目，不需要逐特性请求或扫描全部项目。
 
-两个索引中的 `approvedDate` 含义不同，均保留；本期 APP 只使用项目字段：
-
-- 特性字段是该特性自己的审批事实，保留已有同步，不因本期 APP 不读取而删除。
-- 项目字段是关联特性最早审批日期的汇总值，供本期两项项目耗时、现有项目级上线耗时及排序使用。
-- 两者由同一轮关系数据生成，满足 `项目 approvedDate = min(该项目关联特性的有效 approvedDate)`。不改变项目字段含义，不因新增特性索引删除它。
+特性级 `approvedDate` 保留该特性自身的审批时间。项目级 `approvedDate` 保留关联特性最早的有效审批时间。项目级 `receiveFeatureTime` 从同一项目的全部有效实施关系独立聚合，供组织效能和个人效能计算项目耗时。实施组级的接收时间写入 `devclaw_feature_impl_info`。
 
 ### 3.3 日期解析和业务范围
 
@@ -126,7 +123,7 @@ PM 和项目组织以 `PUBLIC_PROJECT` 为准，不由关系接口的 `pm`、`fe
 
 先只读核对实际 mapping。项目索引使用增量 mapping，不删除、重建或改变 `dynamic:false`。未明确声明的字段即使出现在 `_source` 中，也不能作为已建立可查询字段处理。
 
-### 4.1 项目索引仅新增三个字段
+### 4.1 项目索引增量 mapping
 
 ```http
 PUT devclaw_project_info/_mapping
@@ -137,7 +134,11 @@ PUT devclaw_project_info/_mapping
   "properties": {
     "devWorkHours": { "type": "double" },
     "pm": { "type": "keyword" },
-    "featureCodes": { "type": "keyword" }
+    "featureCodes": { "type": "keyword" },
+    "receiveFeatureTime": {
+      "type": "date",
+      "format": "yyyy-MM-dd HH:mm:ss||epoch_millis"
+    }
   }
 }
 ```
@@ -179,9 +180,9 @@ PUT devclaw_feature_info
 
 1. 沿用现有定时入口和避免任务重叠的运行方式，生成本轮 `syncBatchNo`、`syncedAt`。不引入新锁、队列或并行调度。
 2. 按现有请求和分页方式完整读取 `PUBLIC_PROJECT`，先完成分页完整性检查。按创建时间筛选保留项目，构建 `Map<prjCode, ProjectFactBuilder>`。
-3. 在已有项目字段构造上增加 `devWorkHours`、`pm`，初始化每个项目的 `featureCodes` 集合和项目级 `approvedDate` 最小值。
+3. 在项目字段构造中初始化 `featureCodes` 集合，并分别维护 `approvedDate`、`receiveFeatureTime` 两个最小值。
 4. 按现有请求和分页方式完整读取 `PUBLIC_FEATURE_PROJECT_RELATION`。只对主项目 Map 中存在的项目应用关系。不要额外增加会截断关系的新日期条件。
-5. 对每条有效关系：项目的特性集合加入 `featureCode`；项目级 `approvedDate` 更新为最早有效审批时间；按 `featureCode` 构建特性 Map。
+5. 对每条有效关系，将 `featureCode` 加入项目的特性集合，分别更新项目最早有效审批时间和最早有效接收时间，再按 `featureCode` 构建特性 Map。项目的接收时间汇总覆盖全部关联关系。
 6. 保留原有功能点、柯南问题数及类别补充逻辑。
 7. 所有来源读取完整，日期、编号、数值和关系校验成功后，构造最终文档。
 8. 项目文档以 `_id=prjCode`，特性文档以 `_id=featureCode`，使用现有 Bulk 完整覆盖写入方式，分批写入两个索引。复用现有批量大小和失败项重试逻辑。
@@ -194,6 +195,7 @@ PUT devclaw_feature_info
 ```text
 projectMap[prjCode].featureCodes.add(featureCode)
 projectMap[prjCode].approvedDate = min(该项目全部非空特性审批日期)
+projectMap[prjCode].receiveFeatureTime = min(该项目全部关联实施记录的有效接收时间)
 featureMap[featureCode] = 特性编号、名称、特性审批日期、同步信息
 ```
 
@@ -223,6 +225,7 @@ featureMap[featureCode] = 特性编号、名称、特性审批日期、同步信
   "devWorkHours": 17.0,
   "featureCodes": ["BU-DEMO-F01", "BU-DEMO-F02"],
   "approvedDate": "2026-06-10 08:00:00",
+  "receiveFeatureTime": "2026-06-10 14:00:00",
   "firstStStartDate": "2026-06-23 11:27:31",
   "firstStEndDate": "2026-06-23 14:06:12",
   "firstUatStartDate": "2026-06-24 11:44:57",
@@ -374,15 +377,16 @@ PUT devclaw_org_code_monthly
 | --- | --- |
 | 智能化特性占比 | 先按所选组织、项目日期口径及周期筛选项目，只把这些项目关联的特性纳入候选集合，再按 `featureCode` 去重；分母为候选特性总数。候选特性只要有一个已保存关联项目智能化，就属于智能化特性，否则属于非智能化特性。候选集合受周期限制，分类仍查看该特性全部已保存关联项目，不限当前室或周期 |
 | DevClaw AI 编码占比 | 仅在看板选择自然月时展示。分子直接复用运营面板“入库采纳率”的已 Push 采纳行数 `pushedAdoptedLines`；分母为同一组织、月份的 `totalPushedLines`，不手填 DevClaw 分子 |
-| 智能化／常规项目审批完成到开发完成平均时长 | 按 `prjCode` 去重，智能化和常规项目分别统计。每个项目使用自身 `approvedDate`，即其全部关联特性中最早的有效审批日期；完成时间取该项目 `firstStStartDate`，缺失才取 `firstUatStartDate`。完成时间减项目 `approvedDate`，逐项目计算工作日耗时后求有效项目平均值 |
-| 智能化／常规项目等待时长 | 按 `prjCode` 去重，智能化和常规项目分别统计。每个项目用 `createDate` 减自身 `approvedDate`，逐项目计算工作日耗时后求有效项目平均值，不按特性编号去重或跨项目取最早日期 |
+| 收到特性到开发完成耗时 | 从项目 `receiveFeatureTime` 算到 `firstStStartDate`，缺失时取 `firstUatStartDate`。组织效能按项目组别汇总，个人效能按个人负责的项目汇总 |
+| 收到特性到立项完成耗时 | 从项目 `receiveFeatureTime` 算到 `createDate` |
+| 收到特性到首次上线的平均耗时 | 从项目 `receiveFeatureTime` 算到 `firstOnlineDate`，对有效项目求平均 |
 | AI 代码入库率 | 直接复用运营面板“入库采纳率” `pushedAdoptionRate`，即 `pushedAdoptedLines / pushedEffectiveGeneratedLines`，限定 `projectFromLean=true` 且排除两个测试标记对应的 Harness 项目。复用公式和统计逻辑不代表沿用未经范围过滤的页面结果；不另设分母，不使用组织月度总行数，也不替换成“总量入库采纳率” `inclusivePushedAdoptionRate` |
 
 两个 DevClaw 代码指标复用同一组织、周期及精益非测试范围内的现有统计。时间过滤也复用现有采纳统计路径，当前代码按 `properties.generatedAt` 选取采纳事件，再要求 `pushed=true`，不另建按 `pushedAt` 过滤的分子。Java 无需读取或改造这些事件。
 
-两项耗时每个项目只产生一个结果。一个特性关联多个项目时，各项目分别计算；一个项目关联多个特性时，使用最早审批日期，只计一次项目。缺少有效起止日期或日期顺序异常时不能填 0 参与平均。无需读取 `devclaw_feature_info`。
+这些耗时各按 `prjCode` 计算一次。一个特性关联多个项目时，各项目分别计算。接收时间缺失、无效或与终点跨日倒置时，排除该耗时样本。同日倒置沿用原有规则按 0 计入。
 
-筛选项的展示名称为“开发完成”，默认时间条件仍为 ST 结束日期，缺失才取 UAT 结束日期；耗时终点沿用首次 ST 发起、缺失取首次 UAT 发起。这是两个不同用途的日期规则，不能因名称一致而在 Java 合并或替换原始字段。
+APP 选择「开发完成」日期时，以首次 ST 发起筛选，缺失时取首次 UAT 发起。选择「立项」时，以 `createDate` 筛选。Java 分别保留已有日期字段。
 
 PM 交付特性数不在本期 APP 范围内，不增加对应查询、页面或导出列；保留内网已有 PM 数据。
 
@@ -391,8 +395,8 @@ PM 交付特性数不在本期 APP 范围内，不增加对应查询、页面或
 - 智能化分类由 APP 使用精益、非测试 Harness 快照计算，统一排除 `isTestProject=true` 或 `manuallyMarkedTestProject=true`。内网不写分类字段。
 - 特性占比和项目特性吞吐率需要原始 `featureCodes`；不能提前按室或智能化类型汇总，或将关系展开后重复累加项目报工。
 - 项目是否已上线由有效 `firstOnlineDate` 判断。报工保留小时原值；1 人月为 152.25 小时，由 APP 换算，不在 Java 分摊工时。
-- 周期筛选由 APP 执行：支持“立项时间”和“开发完成”；默认“开发完成”使用 ST 结束时间，只有 ST 结束为空才用 UAT 结束。Java 不能因此只保存已上线或结束测试的项目。
-- 项目的 ST、UAT 开始和结束日期分别保存，不能合并成一个字段。项目 `approvedDate` 保持最早关联特性审批日期的规则；特性索引保留自己的审批事实，但本期 APP 不读取。
+- 周期筛选由 APP 执行，Java 同步保留立项及各阶段项目日期。
+- 项目的 ST、UAT 开始和结束日期分别保存。项目 `approvedDate` 和 `receiveFeatureTime` 分别保留审批时间和接收时间的最早有效值。
 - 其他耗时、项目上线耗时和日期排序均由 APP 处理。Java 不新增特性级最早/最晚立项、测试、上线日期或耗时字段，不删除已有原始字段。关系接口的 `firstInPrjDate`、`lastOnlineTime`、特性 `onlineDate`、`featureStatus` 不替代项目日期。
 - APP 使用内置 2026、2027 年国家工作日历计算所有耗时，扣除非工作日覆盖时间、按 24 小时折算并保留小数；7 小时只参与报工的人月换算。
 
@@ -408,7 +412,7 @@ PM 交付特性数不在本期 APP 范围内，不增加对应查询、页面或
 
 ### 任务 3：扩展关系聚合和特性写入
 
-一轮完整关系拉取同时完成项目特性集合、项目最早审批时间和特性 Map。新增特性 Builder/文档，不复制项目事实。两个事实索引使用相同批次，完整输入校验后分批写入，全部成功后清理。复用项目既有写入、重试和清理方法，避免复制一套不同的同步框架。
+一轮完整关系拉取同时完成项目特性集合、项目最早审批时间、项目最早接收时间和特性 Map。新增特性 Builder/文档，不复制项目事实。两个事实索引使用相同批次，完整输入校验后分批写入，全部成功后清理。复用项目既有写入、重试和清理方法，避免复制一套不同的同步框架。
 
 ### 任务 4：实现月度填报
 
@@ -428,6 +432,8 @@ PM 交付特性数不在本期 APP 范围内，不增加对应查询、页面或
 | 项目 PM 与关系 PM 不同 | 使用 `PUBLIC_PROJECT.pm` |
 | 一个项目只关联一个特性 | 特性数组一个编号，项目与特性审批日期一致 |
 | 一个项目关联两个不同审批日期的特性 | 两个特性各保存自己的日期；项目保存最早日期 |
+| 同一项目跨特性或跨实施组的接收时间不同 | 项目保存最早有效接收时间，项目审批时间继续按原口径计算 |
+| 项目的所有关联实施记录都缺少接收时间 | 项目事实继续写入，接收时间为 null |
 | 一个特性关联两个不同室的项目 | 一个特性文档，两个项目均保留关系；特性无反向项目数组或唯一责任室 |
 | 项目 ST/UAT 发起和结束日期均不同 | 原值分别保留，不取最早/最晚后覆盖，也不预计算开发完成时间 |
 | 同一个特性审批日期冲突 | 本轮读取校验失败，两个事实索引均不开始本轮写入 |

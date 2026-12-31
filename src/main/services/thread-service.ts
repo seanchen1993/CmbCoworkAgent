@@ -1,6 +1,7 @@
 import Store from "electron-store"
 import type { ChatProject } from "../../shared/chat-project"
 import { MAODOU_PRO_MODEL_REF } from "../../shared/model-catalog"
+import type { NewThreadModelPriority } from "../../shared/new-thread-model-priority"
 import { v4 as uuid } from "uuid"
 import { createThread as dbCreateThread } from "../db"
 import { getAgentModeFromMetadata } from "../agent/coordinator-mode"
@@ -10,12 +11,14 @@ import {
   resolveHarnessFeatureCurrentStage,
   DEFAULT_HARNESS_REQUEST_USER_INPUT_CONFIG
 } from "../harness-board/service"
-import { getOpenworkDir } from "../storage"
+import { getOpenworkDir, getStoredDefaultModelId, readGlobalWorkspacePathProvenance } from "../storage"
 import type { Thread } from "../types"
 import { getDefaultModel } from "../ipc/models"
 import { getSelectableModelConfigOrDefault } from "../models/registry"
 import { resolveRecentWorkspacePath } from "../ipc/recent-workspace"
 import { validateWorkspaceDirectory } from "./workspace-validation"
+import { canonicalPathKey, setThreadWorkspacePathProvenance } from "./workspace-metadata"
+import { findPersistedWorkspacePathProvenance } from "./workspace-path-provenance"
 
 const settingsStore = new Store({
   name: "settings",
@@ -24,10 +27,16 @@ const settingsStore = new Store({
 
 export async function createThreadService(
   metadata?: Record<string, unknown>,
-  options: { managedWorkspace?: boolean; newWorkspaceProject?: ChatProject; preferMaodou?: boolean } = {}
+  options: {
+    managedWorkspace?: boolean
+    newWorkspaceProject?: ChatProject
+    modelPriority?: NewThreadModelPriority
+    beforeCreate?: () => void
+  } = {}
 ): Promise<Thread> {
   const threadId = uuid()
   const nextMetadata: Record<string, unknown> = { ...(metadata ?? {}) }
+  delete nextMetadata.workspacePathProvenance
   delete nextMetadata.preferMaodou
   const harnessFeatureMetadata =
     nextMetadata.harnessFeature &&
@@ -71,9 +80,9 @@ export async function createThreadService(
 
   // An explicit path must not bypass validation or be persisted as a broken session.
   // null/undefined retain the existing workspace-less thread creation behavior.
-  if (nextMetadata.workspacePath !== null && nextMetadata.workspacePath !== undefined) {
-    await validateWorkspaceDirectory(nextMetadata.workspacePath)
-  }
+  const canonicalWorkspace = nextMetadata.workspacePath == null
+    ? undefined
+    : await validateWorkspaceDirectory(nextMetadata.workspacePath)
 
   let harnessContext: Awaited<ReturnType<typeof buildHarnessFeatureAgentContext>> = null
   try {
@@ -119,19 +128,37 @@ export async function createThreadService(
 
   const hasModel = Object.prototype.hasOwnProperty.call(nextMetadata, "model")
   if (!hasModel) {
-    const initialModel = options.preferMaodou
-      ? getSelectableModelConfigOrDefault(MAODOU_PRO_MODEL_REF)
+    // Only desktop creation opts in. A saved default may itself be PRO without
+    // opting the conversation into the special quota fallback route.
+    const preferMaodou = options.modelPriority === "maodou"
+    const initialModel = options.modelPriority
+      ? getSelectableModelConfigOrDefault(preferMaodou ? MAODOU_PRO_MODEL_REF : getStoredDefaultModelId())
       : null
     const defaultModelId = initialModel?.ref ?? getDefaultModel()
     if (defaultModelId) {
       nextMetadata.model = defaultModelId
     }
-    if (initialModel?.ref === MAODOU_PRO_MODEL_REF) nextMetadata.preferMaodou = true
+    if (preferMaodou && initialModel?.ref === MAODOU_PRO_MODEL_REF) nextMetadata.preferMaodou = true
   }
 
   const title = (nextMetadata.title as string) || `Thread ${new Date().toLocaleDateString()}`
   nextMetadata.title = title
 
+  if (typeof nextMetadata.workspacePath === "string" && canonicalWorkspace) {
+    const workspacePath = nextMetadata.workspacePath
+    if (hasWorkspacePath) {
+      setThreadWorkspacePathProvenance(nextMetadata, findPersistedWorkspacePathProvenance(
+        workspacePath, canonicalWorkspace, settingsStore
+      ))
+    } else {
+      const approved = readGlobalWorkspacePathProvenance(settingsStore)
+      if (approved?.path === workspacePath &&
+        canonicalPathKey(approved.canonicalPath) === canonicalPathKey(canonicalWorkspace)) {
+        setThreadWorkspacePathProvenance(nextMetadata, approved)
+      }
+    }
+  }
+  options.beforeCreate?.()
   const thread = dbCreateThread(threadId, nextMetadata, {
     newDurableTranscript: true,
     inheritWorkspaceProject: true,

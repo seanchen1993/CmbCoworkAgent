@@ -87,6 +87,8 @@ const AUTO_COOKIE_IMPORT_RETRYABLE_ERROR_CODES = new Set([
   "import_timeout",
   "import_in_progress"
 ])
+// BrowserPanel can remount whenever its tab is reopened; the automatic import is per session.
+let automaticCookieImportTriggered = false
 function BrowserGuideLink(): React.JSX.Element | null {
   if (!BROWSER_GUIDE_URL) return null
   return (
@@ -155,6 +157,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
   return (
     a.sessionId === b.sessionId &&
     a.url === b.url &&
+    a.documentGeneration === b.documentGeneration &&
     a.title === b.title &&
     a.isLoading === b.isLoading &&
     a.canGoBack === b.canGoBack &&
@@ -165,6 +168,7 @@ function browserStatesEqual(a: BrowserState, b: BrowserState): boolean {
     a.pendingDeviceViewport?.width === b.pendingDeviceViewport?.width &&
     a.pendingDeviceViewport?.height === b.pendingDeviceViewport?.height &&
     (a.error ?? "") === (b.error ?? "") &&
+    a.consoleEpoch === b.consoleEpoch && a.consoleCount === b.consoleCount &&
     a.consoleEntries.length === b.consoleEntries.length &&
     getLastConsoleEntryId(a.consoleEntries) === getLastConsoleEntryId(b.consoleEntries)
   )
@@ -322,7 +326,6 @@ export function BrowserPanel({
   const fullscreenControlled = fullscreen !== undefined
   const [isHiddenByModalDialog, setIsHiddenByModalDialog] = useState(false)
   const importFeedbackTimerRef = useRef<number | null>(null)
-  const autoImportTriggeredRef = useRef(false)
   const showBrowserWelcome = isInitialBrowserPage(state.url)
   const attachmentUrl = onInitialUrlHandled ? undefined : initialUrl
 
@@ -445,18 +448,18 @@ export function BrowserPanel({
     setPanelError(null)
   }, [])
 
-  const runAutomaticCookieImport = useCallback(async (): Promise<void> => {
+  const runAutomaticCookieImport = useCallback(async (): Promise<boolean> => {
     for (let attempt = 0; attempt <= AUTO_COOKIE_IMPORT_RETRY_DELAYS_MS.length; attempt += 1) {
       const result = await window.api.browser.importProfileData({
         autoImport: attempt === 0,
         importCookies: true,
         sourceBrowser: "chrome"
       })
-      if (result.errorCode === "import_in_progress") return
+      if (result.errorCode === "import_in_progress") return false
       if (result.success) {
         clearPanelError()
         markBrowserProfileImportFeedback(true)
-        return
+        return true
       }
 
       const message =
@@ -476,7 +479,7 @@ export function BrowserPanel({
             : `未能自动导入 Cookie：${message}。请点击钥匙按钮手动重试。`
         )
         markBrowserProfileImportFeedback(false)
-        return
+        return false
       }
       reportBrowserNotice(
         result.errorCode === "extension_not_connected"
@@ -485,6 +488,7 @@ export function BrowserPanel({
       )
       await new Promise((resolve) => window.setTimeout(resolve, retryDelay))
     }
+    return false
   }, [clearPanelError, markBrowserProfileImportFeedback, reportBrowserError, reportBrowserNotice])
 
   useEffect(() => {
@@ -508,6 +512,31 @@ export function BrowserPanel({
       cancelled = true
     }
   }, [reportBrowserError])
+
+  useEffect(() => {
+    return window.api.browser.onConsoleBatch?.((batch) => {
+      setState(current => {
+        if (current.consoleEpoch !== batch.epoch) return current
+        const entries = batch.expanded
+          ? [...new Map([...current.consoleEntries, ...batch.entries].map(entry => [entry.id, entry])).values()].slice(-batch.count)
+          : batch.entries
+        return { ...current, consoleEntries: entries, consoleCount: batch.count }
+      })
+    })
+  }, [])
+
+  useEffect(() => {
+    if (!state.created || !window.api.browser.setConsoleExpanded) return
+    let cancelled = false
+    void window.api.browser.setConsoleExpanded(viewportIdRef.current, consoleOpen).then(next => {
+      if (!cancelled) setState(current =>
+        current.consoleEpoch === next.consoleEpoch
+          ? { ...current, consoleEntries: next.consoleEntries, consoleCount: next.consoleCount }
+          : current
+      )
+    }).catch(error => console.warn("无法同步浏览器控制台", error))
+    return () => { cancelled = true }
+  }, [consoleOpen, state.created])
 
   useEffect(() => {
     const unsubscribe = window.api.browser.onState((nextState) => {
@@ -599,6 +628,7 @@ export function BrowserPanel({
 
   useEffect(() => {
     let cancelled = false
+    let startedAutomaticImport = false
     let frame: number | null = null
     const timers: number[] = []
 
@@ -618,7 +648,7 @@ export function BrowserPanel({
     }
 
     window.api.browser
-      .attach({ workspacePath, visible: false, viewportId: viewportIdRef.current })
+      .attach({ workspacePath, visible: false, deferBlank: true, viewportId: viewportIdRef.current })
       .then((nextState) => {
         if (cancelled) return
         applyBrowserState(nextState)
@@ -628,11 +658,15 @@ export function BrowserPanel({
         void window.api.browser
           .isProfileImportRuntimeEnabled()
           .then((enabled) => {
-            if (cancelled || !enabled || autoImportTriggeredRef.current) return null
-            autoImportTriggeredRef.current = true
-            return runAutomaticCookieImport()
+            if (cancelled || !enabled || automaticCookieImportTriggered) return null
+            automaticCookieImportTriggered = true
+            startedAutomaticImport = true
+            return runAutomaticCookieImport().then((success) => {
+              if (!success) automaticCookieImportTriggered = false
+            })
           })
           .catch((error) => {
+            if (startedAutomaticImport) automaticCookieImportTriggered = false
             if (cancelled) return
             const message = formatError(error) || "自动导入 Cookie 失败"
             console.warn(`${BROWSER_PANEL_LOG_PREFIX} Automatic Cookie import failed: ${message}`)
@@ -818,6 +852,7 @@ export function BrowserPanel({
       const nextState = await window.api.browser.attach({
         workspacePath,
         visible: false,
+        deferBlank: true,
         viewportId: viewportIdRef.current
       })
       applyBrowserState(nextState)
@@ -841,19 +876,16 @@ export function BrowserPanel({
     workspacePath
   ])
 
-  const captureScreenshot = useCallback(async () => {
+  const captureScreenshot = useCallback(async (fullPage = false) => {
     setIsCapturing(true)
     try {
-      const result = await window.api.browser.captureScreenshot()
-      if (!result.success || !result.dataUrl) {
+      const result = await window.api.browser.captureScreenshot({ fullPage })
+      if (!result.success) {
         reportBrowserError(result.error || "截图失败")
         return
       }
-      const link = document.createElement("a")
-      link.href = result.dataUrl
-      link.download = `cmbdevclaw-browser-${Date.now()}.png`
-      link.click()
-      toast.success("截图已生成")
+      if (result.copied) toast.success("截图已保存到下载目录，并已复制到剪贴板")
+      else toast.warning("截图已保存到下载目录，但复制到剪贴板失败")
     } catch (error) {
       console.error(`${BROWSER_PANEL_LOG_PREFIX} Screenshot failed: ${formatError(error)}`)
       reportBrowserError(formatError(error) || "截图失败")
@@ -927,6 +959,7 @@ export function BrowserPanel({
 
       applyBrowserState(await window.api.browser.getState())
       clearPanelError()
+      automaticCookieImportTriggered = true
       markBrowserProfileImportFeedback(true)
     } catch (error) {
       const message = formatError(error) || "浏览器数据导入失败"
@@ -979,8 +1012,8 @@ export function BrowserPanel({
     [applyBrowserState, reportBrowserError, state.created]
   )
 
-  const consoleCount = state.consoleEntries.length
-  const latestConsoleEntry = consoleCount > 0 ? state.consoleEntries[consoleCount - 1] : null
+  const consoleCount = state.consoleCount ?? state.consoleEntries.length
+  const latestConsoleEntry = state.consoleEntries.at(-1)
   const visibleError = panelError || state.error
   const consoleToggleTitle = latestConsoleEntry ? `控制台 (${consoleCount})` : "控制台"
   const browserProfileImportDisabled =
@@ -1011,6 +1044,8 @@ export function BrowserPanel({
               browserCreated={state.created}
               compact={compact}
               zoomFactor={state.zoomFactor}
+              isCapturing={isCapturing}
+              onCaptureFullPage={() => void captureScreenshot(true)}
               onZoomChange={(zoomFactor) => void updateBrowserZoom(zoomFactor)}
             />
             {deviceToolbarToggle}
@@ -1135,7 +1170,7 @@ export function BrowserPanel({
         )}
       </BrowserDeviceToolbar>
 
-      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} />
+      <BrowserPageConfirmationBar loading={state.isLoading} url={state.url} documentGeneration={state.documentGeneration} />
 
       {visibleError && (
         <div className="flex shrink-0 items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -1152,7 +1187,7 @@ export function BrowserPanel({
       )}
 
       <div
-        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-white" : "bg-background"}`}
+        className={`relative min-h-0 flex-1 ${deviceSettings.open ? "bg-background-elevated" : "bg-background"}`}
       >
         {/* Keep the welcome panel mounted so any dialogs launched from it are not
             immediately unmounted by the BrowserView modal-hide guard. */}
@@ -1252,8 +1287,8 @@ export function BrowserPanel({
             }
             popoverContent="截图"
             aria-label="截图"
-            disabled={isCapturing || !state.created}
-            onClick={captureScreenshot}
+            disabled={isCapturing || !state.created || showBrowserWelcome}
+            onClick={() => void captureScreenshot()}
           />
           <IconPopoverButton
             className={BROWSER_TOOLBAR_ICON_BUTTON_CLASSNAME}

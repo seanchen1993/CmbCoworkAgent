@@ -115,11 +115,12 @@ export class ImSessionSwitchCards {
         const conversation = link && conversations.getConversation(link.conversation_key)
         const selected = link && conversations.getSelectedTarget(link.conversation_key)
         if (
-          !link ||
+          !link || link.invalidated_at != null ||
           !conversation ||
           conversation.state !== "active" ||
           conversation.principalId !== link.principal_id ||
-          selected?.snapshot.threadId === link.thread_id
+          (selected?.snapshot.threadId === link.thread_id &&
+            (selected.snapshot.kind === "thread" ? selected.snapshot.subjectKind ?? "thread" : "thread") === (link.subject_kind ?? "thread"))
         ) {
           card.state = "skipped"
           await links.saveCard(card)

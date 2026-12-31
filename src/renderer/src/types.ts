@@ -1,3 +1,4 @@
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 // Re-export types from electron for use in renderer
 
 import type {
@@ -53,7 +54,9 @@ export interface Provider {
 }
 
 export interface ModelConfig {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ("text" | "image")[]
+  inputModalitiesDeclared?: boolean
   id: string
   name: string
   provider: ProviderId
@@ -67,6 +70,7 @@ export interface ModelConfig {
   notice?: string
   unavailableReason?: string
   maxTokens?: number
+  maxOutputTokens?: number
   /** Routing tier — absent means premium */
   tier?: "premium" | "economy"
 }
@@ -80,7 +84,7 @@ import type {
   McpImportConfigRequest,
   McpImportConflictStrategy,
   McpImportPreviewResult,
-  Subagent,
+  Subagent as MainSubagent,
   ScheduledTask,
   ScheduledTaskUpsert,
   ScheduledTaskFrequency,
@@ -171,6 +175,9 @@ import type {
   HarnessWorkflow
 } from "../../shared/harness-board-types"
 
+/** Live presentation only. The batch receipt still owns the terminal status. */
+export type Subagent = MainSubagent & { taskReturned?: boolean }
+
 export type {
   McpConnectorAdvanced,
   McpConnectorConfig,
@@ -180,7 +187,6 @@ export type {
   McpImportConfigRequest,
   McpImportConflictStrategy,
   McpImportPreviewResult,
-  Subagent,
   ScheduledTask,
   ScheduledTaskUpsert,
   ScheduledTaskFrequency,
@@ -282,6 +288,8 @@ export type StreamEvent =
 export interface Message {
   id: string
   hasChatImages?: true
+  attachmentDeliveryStatus?: import("../../shared/attachment-delivery").AttachmentReceiptStatus
+  attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
   /** Verified display/edit metadata from native history, not execution authority. */
   botHistoryInputOrigin?: import("../../shared/bots/message-reply").BotHistoryInputOrigin
   botHistoryDeliveryScope?: import("../../shared/bots/file-delivery").BotHistoryDeliveryScope
@@ -302,6 +310,8 @@ export interface Message {
   worker_tool_calls_source?: "snapshot"
   /** This worker identity has appeared in a complete ordered values frame. */
   worker_snapshot_identity?: boolean
+  /** Live rows kept on retry until history includes this internal worker prompt. */
+  worker_before_continuation?: string
   /** Absolute position in the producer's complete values frame. */
   worker_snapshot_index?: number
   /** The worker identity supplied by the producer, before occurrence inference. */
@@ -312,6 +322,7 @@ export interface Message {
   content: string | ContentBlock[]
   content_preview_notice?: string
   content_priority?: number
+  repetition_interrupted?: boolean
   // A bounded in-flight projection keeps the stream responsive while retaining
   // enough identity to reconcile it with a later lossless snapshot.
   content_is_projection?: boolean
@@ -389,20 +400,28 @@ export interface QueuedMessage {
     incarnation: string
     source: string
     immediate?: true
-    frozen?: { message: string; mode: "normal" | "coordinator" | "workflow"; modelId: string }
+    frozen?: { message: string; mode: "normal" | "coordinator" | "workflow"; modelId: string;
+      attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope }
   }
   chatImages?: import("../../shared/file-attachment").SubmittedChatImage[]
   id: string
   text: string
   contextLabel?: "requirement-workbench"
   /** Bot-only durable reference; ordinary thread composition does not use it. */
+  botWorkReference?: import("../../shared/bots/work-reference").BotWorkReference
   botReplyTo?: import("../../shared/bots/contracts").BotMessageReply
   /** Legacy queued Bot request identity; new composer drafts do not create this field. */
   botMentions?: import("../../shared/bots/contracts").BotMessageMention[]
   attachmentModelBlocks?: string
   /** Main-issued Bot attachment receipts; kept separately from user-editable text. */
   botInputFileIds?: string[]
+  botAttachmentLabels?: Record<string, string>
+  attachmentConsent?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  attachmentInputs?: import("../../shared/ordinary-attachment-delivery").OrdinaryAttachmentInputs
+  botAttachmentSubmission?: import("../../shared/bots/contracts").SendBotMessageInput["attachmentSubmission"]
   attachmentDisplayPrefix?: string
+  /** Side-conversation references surround the compiled body and do not count as authored input. */
+  attachmentSideReferences?: { text: string }[]
   skillBlock?: string
   skillName?: string
   skillDescription?: string
@@ -482,6 +501,7 @@ export interface ToolCall {
 }
 
 export type ToolCallStatus =
+  | "returned" // Display only while a Multi task awaits its batch receipt.
   | "result_unloaded" // Renderer-only when the result may fall inside a released history page.
   | "queued"
   | "awaiting_approval"
@@ -492,7 +512,11 @@ export type ToolCallStatus =
   | "rejected"
 
 export interface ToolCallState {
+  /** Renderer-only live phase, never stored on the raw-ID state. */
+  phase?: import("../../shared/tool-phase").ToolPhase
   id: string
+  taskParentId?: string
+  taskReturned?: boolean
   status: ToolCallStatus
   name?: string
   args?: Record<string, unknown>

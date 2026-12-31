@@ -11,6 +11,8 @@ export interface TelemetryShellToken {
 }
 export interface TelemetryShellSegment {
   tokens: TelemetryShellToken[]
+  /** Operator following this segment, empty for the last command. */
+  separator: string
   pipeline: boolean
   piped: boolean
   background: boolean
@@ -20,7 +22,8 @@ export interface TelemetryShellSegment {
 
 export function telemetryShellSegments(
   command: string,
-  syntax: CommandShellSyntax
+  syntax: CommandShellSyntax,
+  options?: { rejectMalformed?: boolean }
 ): TelemetryShellSegment[] {
   const tokens: TelemetryShellToken[] = []
   const pending: { op: TelemetryShellToken; delimiter: string; tabs: boolean }[] = []
@@ -162,6 +165,7 @@ export function telemetryShellSegments(
       word += c
     }
   }
+  if (options?.rejectMalformed && (quote || command.endsWith("\\"))) return []
   flush()
   const segments: TelemetryShellSegment[] = []
   let words: TelemetryShellToken[] = []
@@ -171,6 +175,7 @@ export function telemetryShellSegments(
     if (words.length)
       segments.push({
         tokens: words,
+        separator,
         pipeline,
         piped: ["|", "|&"].includes(separator),
         background: syntax === "posix" && separator === "&",

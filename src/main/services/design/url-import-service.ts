@@ -1,3 +1,5 @@
+import type { DesignImportBaselineRef } from "../../../shared/requirement-design-source"
+import { captureHtmlRequirementBaseline, listDesignSnapshotFiles } from "./requirement-baseline"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -5,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { BrowserWindow } from "electron"
 import { getBuiltinBrowserSession } from "../../browser/core/browser-profile-session"
 import { captureDesignPage, abortableCapture, type DesignCapturedPage } from "./page-capture"
-import { localizeCaptureAssets, capturePublicUrl } from "./capture-assets"
+import { localizeCaptureAssets, capturePublicUrl, type CaptureAssetOptions } from "./capture-assets"
 import { installSnapshotRuntime } from "./page-snapshot"
 import type {
   DesignImportProgress,
@@ -18,6 +20,9 @@ interface ImportJob {
   owner: number
   controller: AbortController
 }
+
+const fetchCaptureAsset: CaptureAssetOptions["fetch"] = (url, init) =>
+  getBuiltinBrowserSession().fetch(url, init)
 
 async function renameCaptureDirectory(
   source: string,
@@ -43,10 +48,58 @@ function removeCaptureDirectory(directory: string): Promise<void> {
   return fs.rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }
 
+type PreviewIssue = { kind: "content" | "image" | "frame"; frameId?: string; imageIndex?: number }
+
+/** Runs in the preview window. Keep this probe self-contained. */
+function inspectCapturedPreview(): PreviewIssue | null {
+  const rendered = (element: Element, view: Window) => {
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0 || !element.getClientRects().length) return false
+    const visibility = view.getComputedStyle(element).visibility
+    if (visibility === "hidden" || visibility === "collapse") return false
+    for (let ancestor: Element | null = element; ancestor; ancestor = ancestor.parentElement)
+      if (view.getComputedStyle(ancestor).opacity === "0") return false
+    return true
+  }
+  const validate = (doc: Document | null, depth = 0, frameId?: string): PreviewIssue | null => {
+    if (!doc?.defaultView || depth > 4) return { kind: "frame", frameId }
+    const view = doc.defaultView
+    const body = doc.body
+    if (!body) return { kind: "content", frameId }
+    const imageIndex = [...doc.images].findIndex(
+      (image) => image.getAttribute("src") && (!image.complete || image.naturalWidth <= 0)
+    )
+    if (imageIndex >= 0) return { kind: "image", frameId, imageIndex: imageIndex + 1 }
+    const frames = [
+      ...doc.querySelectorAll<HTMLIFrameElement>("iframe[data-design-capture-frame]")
+    ].filter((frame) => frame.clientWidth > 0 && frame.clientHeight > 0 && rendered(frame, view))
+    for (const frame of frames) {
+      const issue = validate(frame.contentDocument, depth + 1, frame.dataset.designCaptureFrame)
+      if (issue) return issue
+    }
+    const meaningful =
+      !!body.innerText.trim() || !!body.querySelector("img,svg,canvas,video") || frames.length > 0
+    if (!meaningful) return { kind: "content", frameId }
+    if (body.getBoundingClientRect().height <= 0 && !frames.length) {
+      const hasRenderedContent = [...body.querySelectorAll<HTMLElement>("*")].some(
+        (node) =>
+          (node.matches("img[src],svg,canvas,video") || node.innerText?.trim()) &&
+          rendered(node, view)
+      )
+      if (!hasRenderedContent) return { kind: "content", frameId }
+    }
+    return null
+  }
+  return validate(document)
+}
+
 export async function validateCapturedArtifact(
   filePath: string,
   signal: AbortSignal
 ): Promise<void> {
+  signal.throwIfAborted()
+  const invalid = (cause: string) =>
+    new Error(`快照预览验证失败，正文、图片或资源不完整（${cause}）`)
   const window = new BrowserWindow({
     show: false,
     width: 1440,
@@ -59,12 +112,12 @@ export async function validateCapturedArtifact(
       backgroundThrottling: false
     }
   })
-  const missing: string[] = []
+  const failure: { remote?: string; load?: boolean } = {}
   const session = window.webContents.session
   session.webRequest.onBeforeRequest((details, callback) => {
     // Validation has no source-site credentials and must never fetch missing remote assets.
     if (/^https?:/i.test(details.url)) {
-      missing.push("远程资源")
+      failure.remote ??= `远程资源 ${details.resourceType} ${capturePublicUrl(details.url).slice(0, 240)}`
       callback({ cancel: true })
     } else callback({})
   })
@@ -75,41 +128,60 @@ export async function validateCapturedArtifact(
     _url: string,
     main: boolean
   ) => {
-    if (main) missing.push("页面加载失败")
+    if (main) failure.load = true
   }
   window.webContents.on("did-fail-load", onError)
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(8000)])
+  const timeout = AbortSignal.timeout(15_000)
+  const deadline = AbortSignal.any([signal, timeout])
   const abort = () => {
     if (!window.isDestroyed()) window.destroy()
   }
   deadline.addEventListener("abort", abort, { once: true })
   try {
-    await abortableCapture(window.loadURL(pathToFileURL(filePath).href), deadline)
-    const valid = await abortableCapture(
-      window.webContents.executeJavaScript(`(() => {
-      const validate = (doc, depth = 0) => {
-        if (depth > 4) return false;
-        const body = doc.body;
-        if (!body || body.getBoundingClientRect().height <= 0) return false;
-        if (![...doc.images].every(image => !image.getAttribute('src') || (image.complete && image.naturalWidth > 0))) return false;
-        const frames = [...doc.querySelectorAll('iframe[data-design-capture-frame]')].filter(frame => {
-          // Hidden helper frames (e.g. Cloudflare) can have layout boxes but no content.
-          const visibility = doc.defaultView.getComputedStyle(frame).visibility;
-          return frame.getClientRects().length > 0 && visibility !== 'hidden' && visibility !== 'collapse';
-        });
-        if (!frames.every(frame => frame.contentDocument && validate(frame.contentDocument, depth + 1))) return false;
-        return !!body.innerText.trim() || !!body.querySelector('img,svg,canvas,video') || frames.length > 0;
-      };
-      return validate(document);
-    })()`),
-      deadline
-    )
-    if (!valid || missing.length) throw new Error("快照预览验证失败，正文、图片或资源不完整")
+    let issue: PreviewIssue | null
+    try {
+      await abortableCapture(window.loadURL(pathToFileURL(filePath).href), deadline)
+      deadline.throwIfAborted()
+      issue = await abortableCapture<PreviewIssue | null>(
+        window.webContents.executeJavaScript(`(${inspectCapturedPreview.toString()})()`),
+        deadline
+      )
+      deadline.throwIfAborted()
+    } catch {
+      signal.throwIfAborted()
+      if (timeout.aborted) throw invalid("本地预览验证超时（15 秒）")
+      throw invalid(failure.remote ?? "页面加载或检查失败")
+    }
+    if (failure.remote) throw invalid(failure.remote)
+    if (failure.load) throw invalid("页面加载失败")
+    if (issue) {
+      const frame =
+        issue.frameId && /^f_\d{1,2}$/.test(issue.frameId) ? `嵌入页面 ${issue.frameId}` : "页面"
+      if (issue.kind === "image") throw invalid(`${frame}第 ${issue.imageIndex} 张图片未能解码`)
+      if (issue.kind === "frame") throw invalid(`${frame}的嵌入内容不可读取`)
+      throw invalid(`${frame}缺少可见内容`)
+    }
   } finally {
     deadline.removeEventListener("abort", abort)
     session.webRequest.onBeforeRequest(null)
     if (!window.isDestroyed()) window.destroy()
   }
+}
+
+export async function writeLocalizedCapture(
+  directory: string,
+  assets: Pick<Awaited<ReturnType<typeof localizeCaptureAssets>>, "html" | "frames">,
+  signal: AbortSignal,
+  transform: (html: string) => string = html => html
+) {
+  const html = transform(assets.html)
+  for (const frame of assets.frames ?? []) {
+    if (!/^f_\d+$/.test(frame.id)) throw new Error("嵌入页面标识无效")
+    await fs.mkdir(path.join(directory, "frames"), { recursive: true })
+    await fs.writeFile(path.join(directory, "frames", `${frame.id}.html`), transform(frame.html), { signal })
+  }
+  await fs.writeFile(path.join(directory, "index.html"), html, { signal })
+  return html
 }
 
 export class DesignUrlImportService {
@@ -122,6 +194,7 @@ export class DesignUrlImportService {
       timer: ReturnType<typeof setTimeout>
       preparing?: boolean
       editingDirectory?: string
+      baseline?: DesignImportBaselineRef
     }
   >()
   constructor(
@@ -129,7 +202,7 @@ export class DesignUrlImportService {
       capture: captureDesignPage,
       localize: localizeCaptureAssets,
       validate: validateCapturedArtifact,
-      fetch: (url: string, init: RequestInit) => getBuiltinBrowserSession().fetch(url, init)
+      fetch: fetchCaptureAsset
     }
   ) {}
 
@@ -151,6 +224,16 @@ export class DesignUrlImportService {
       if (result.owner === owner) void this.finish(owner, requestId, false).catch(() => {})
   }
 
+  /** The first preview is built before the editing copy becomes a session. */
+  preparedPreviewPath(owner: number, id: string): string | undefined {
+    for (const pending of this.pending.values()) {
+      const directory = pending.editingDirectory
+      if (pending.owner === owner && !pending.preparing && directory &&
+          path.basename(directory) === `${id}_design-main`) return path.join(directory, "index.html")
+    }
+    return undefined
+  }
+
   async finish(owner: number, requestId: string, keep: boolean): Promise<boolean> {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner) return false
@@ -162,12 +245,31 @@ export class DesignUrlImportService {
     return true
   }
 
+  adopt<T>(owner: number, requestId: string,
+    commit: (paths: { artifactPath: string; editingPath?: string; baseline?: DesignImportBaselineRef }) => T
+  ): T {
+    const pending = this.pending.get(requestId)
+    if (!pending || pending.owner !== owner || pending.preparing)
+      throw new Error("页面还原任务已过期，请重新抓取")
+    const result = commit({
+      artifactPath: path.join(pending.directory, "index.html"),
+      editingPath: pending.editingDirectory ? path.join(pending.editingDirectory, "index.html") : undefined,
+      baseline: pending.baseline
+    })
+    clearTimeout(pending.timer)
+    this.pending.delete(requestId)
+    if (pending.editingDirectory) void removeCaptureDirectory(pending.directory).catch((error) => {
+      console.warn("[DesignUrlImport] Failed to clean adopted capture:", error)
+    })
+    return result
+  }
+
   /** Copy the complete capture into a new session's canonical artifact directory. */
   async prepareForEditing(owner: number, requestId: string, sessionId: string) {
     const pending = this.pending.get(requestId)
     if (!pending || pending.owner !== owner)
       return { success: false, error: "页面抓取任务已过期，请重新抓取" }
-    if (typeof sessionId !== "string" || !/^ds_[a-f0-9]{8}$/.test(sessionId))
+    if (typeof sessionId !== "string" || !/^ds_(?:[a-f0-9]{8}|[a-f0-9]{32})$/.test(sessionId))
       return { success: false, error: "设计会话标识无效" }
     if (pending.preparing || pending.editingDirectory)
       return { success: false, error: "页面已在准备编辑，请勿重复操作" }
@@ -185,11 +287,17 @@ export class DesignUrlImportService {
           force: false,
           errorOnExist: true
         })
+      const baseline = await captureHtmlRequirementBaseline({
+        artifactDirectory: directory, root: directory, entryPath: "index.html",
+        files: await listDesignSnapshotFiles(directory)
+      })
       if (this.pending.get(requestId) !== pending) throw new Error("页面抓取已取消，请重新抓取")
+      pending.baseline = baseline.ref
       return { success: true, artifactPath: path.join(directory, "index.html") }
     } catch (error) {
       if (created) await removeCaptureDirectory(directory)
       pending.editingDirectory = undefined
+      pending.baseline = undefined
       return { success: false, error: error instanceof Error ? error.message : "准备网页编辑失败" }
     } finally {
       pending.preparing = false
@@ -220,20 +328,66 @@ export class DesignUrlImportService {
       [...this.jobs.values()].some((job) => job.owner === owner)
     )
       return result("failed", { error: "已有页面还原任务正在运行" })
+    const startedAt = Date.now()
     const controller = new AbortController()
+    const stageLabels: Partial<Record<DesignImportProgress["stage"], string>> = {
+      loading: "加载页面",
+      waiting_render: "等待渲染",
+      extracting: "提取页面",
+      saving_assets: "保存资源",
+      validating: "验证快照"
+    }
+    let activeStage: DesignImportProgress["stage"] = "loading"
     const deadline = setTimeout(
-      () => controller.abort(new Error("页面还原超过 60 秒，请重试或抓取浏览器当前页")),
+      () =>
+        controller.abort(
+          new Error(
+            `页面还原超过 60 秒（${stageLabels[activeStage] ?? activeStage}），请重试或抓取浏览器当前页`
+          )
+        ),
       60_000
     )
     this.jobs.set(request.requestId, { owner, controller })
     const { signal } = controller
     const progress = (stage: DesignImportProgress["stage"], message: string) => {
+      activeStage = stage
       try {
         send({ requestId: request.requestId, stage, message })
       } catch {
         controller.abort(new Error("导入窗口已关闭"))
       }
     }
+    type AssetCounts = Parameters<NonNullable<CaptureAssetOptions["onProgress"]>>[0]
+    let assetProgressTimer: ReturnType<typeof setTimeout> | undefined
+    let latestAssetCounts: AssetCounts | undefined
+    let lastAssetMessage: string | undefined
+    let lastAssetProgressAt = -Infinity
+    let savingAssets = false
+    const publishAssetProgress = () => {
+      clearTimeout(assetProgressTimer)
+      assetProgressTimer = undefined
+      if (!savingAssets || signal.aborted || !latestAssetCounts) return
+      const { completed, total } = latestAssetCounts
+      const message = `正在保存页面资源（${completed}/${total}）`
+      if (message === lastAssetMessage) return
+      lastAssetMessage = message
+      lastAssetProgressAt = Date.now()
+      progress("saving_assets", message)
+    }
+    const onAssetProgress = (counts: AssetCounts) => {
+      if (!savingAssets || signal.aborted) return
+      latestAssetCounts = counts
+      if (assetProgressTimer !== undefined) return
+      const remaining = 250 - (Date.now() - lastAssetProgressAt)
+      if (remaining <= 0) publishAssetProgress()
+      else assetProgressTimer = setTimeout(publishAssetProgress, remaining)
+    }
+    const stopAssetProgress = () => {
+      savingAssets = false
+      clearTimeout(assetProgressTimer)
+      assetProgressTimer = undefined
+    }
+    signal.addEventListener("abort", stopAssetProgress, { once: true })
     let page: DesignCapturedPage | undefined
     let staging: string | undefined
     let installed: string | undefined
@@ -274,24 +428,30 @@ export class DesignUrlImportService {
         throw new Error("设计产物目录不能是符号链接")
       staging = await fs.mkdtemp(path.join(root, ".capture-"))
       progress("saving_assets", "保存样式、图片和字体资源")
-      const assets = await this.dependencies.localize({
-        html: page.snapshot.html,
-        pageUrl: page.snapshot.baseUrl ?? page.snapshot.url,
-        frames: page.snapshot.frames,
-        directory: staging,
-        signal,
-        fetch: this.dependencies.fetch,
-        readBlob: page.readBlob
-      })
+      signal.throwIfAborted()
+      savingAssets = true
+      const assets = await this.dependencies
+        .localize({
+          html: page.snapshot.html,
+          pageUrl: page.snapshot.baseUrl ?? page.snapshot.url,
+          frames: page.snapshot.frames,
+          directory: staging,
+          signal,
+          fetch: this.dependencies.fetch,
+          readBlob: page.readBlob,
+          preferSessionCache: this.dependencies.fetch === fetchCaptureAsset,
+          optionalBudgetMs: Math.max(0, 40_000 - (Date.now() - startedAt)),
+          onProgress: onAssetProgress
+        })
+        .then((assets) => {
+          publishAssetProgress()
+          return assets
+        })
+        .finally(stopAssetProgress)
+      signal.throwIfAborted()
       page.assertCurrent()
       const warnings = [...page.snapshot.warnings, ...page.warnings, ...assets.warnings]
-      const html = installSnapshotRuntime(assets.html)
-      for (const frame of assets.frames ?? []) {
-        await fs.mkdir(path.join(staging, "frames"), { recursive: true })
-        await fs.writeFile(path.join(staging, "frames", `${frame.id}.html`), installSnapshotRuntime(frame.html), { signal })
-      }
-      const filePath = path.join(staging, "index.html")
-      await fs.writeFile(filePath, html, { signal })
+      const html = await writeLocalizedCapture(staging, assets, signal, installSnapshotRuntime)
       await fs.writeFile(path.join(staging, "source-preview.png"), page.screenshot, { signal })
       await fs.writeFile(
         path.join(staging, "capture-manifest.json"),
@@ -355,6 +515,8 @@ export class DesignUrlImportService {
       return result(cancelled ? "cancelled" : "failed", { error: message })
     } finally {
       clearTimeout(deadline)
+      stopAssetProgress()
+      signal.removeEventListener("abort", stopAssetProgress)
       page?.dispose()
       if (staging) await removeCaptureDirectory(staging).catch(() => {})
       this.jobs.delete(request.requestId)

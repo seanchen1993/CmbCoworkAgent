@@ -25,6 +25,7 @@ const state = vi.hoisted(() => ({
   activeRunId: null as string | null,
   activeRunStartedAt: "",
   flushFailedRun: undefined as PersistedWorkflowRun | undefined,
+  interest: vi.fn(),
   retryWriteback: vi.fn<() => Promise<boolean>>(),
   launchEvidence: vi.fn<(threadId: string, callOrdinal: number, receiptOrdinal: number) => WorkflowLaunchEvidence>()
 }))
@@ -37,6 +38,7 @@ vi.mock("../agent/pending-notification-scheduler", () => ({ pendingNotificationS
 vi.mock("../harness-board/auto-mode-controller", () => ({ handleAutoModeAgentCancelled: vi.fn() }))
 vi.mock("../services/git-worktree", () => ({ identifyRepository: async () => null }))
 vi.mock("../agent/workflow/run-manager", () => ({
+  setWorkflowAgentStreamInterest: state.interest,
   workflowRunManager: {
     activeRunId: () => state.activeRunId,
     activeRunReference: () => state.activeRunId && ({ runId: state.activeRunId, startedAt: state.activeRunStartedAt }),
@@ -86,6 +88,19 @@ describe.each([undefined, "desktop", "managed"] as const)(
       if (previousHome === undefined) delete process.env.CMB_COWORK_AGENT_HOME
       else process.env.CMB_COWORK_AGENT_HOME = previousHome
       rmSync(root, { recursive: true, force: true })
+    })
+
+    it("requires thread access before subscribing to live agent snapshots and phases", async () => {
+      const channel = "workflow:set-agent-stream-interest"
+      const request = { agentIndex: 0, interested: true }
+      state.interest.mockClear()
+      expect(await invoke(channel, { ...request, threadId: "unowned" })).toBe(false)
+      expect(handlers.get(channel)!({} as IpcMainInvokeEvent, { ...request, threadId, runId })).toBe(false)
+      expect(state.interest).not.toHaveBeenCalled()
+      expect(await invoke(channel, request)).toBe(true)
+      expect(state.interest).toHaveBeenCalledWith(threadId, runId, 0, true, historyOwner.sender)
+      expect(await invoke(channel, { ...request, interested: false })).toBe(true)
+      expect(state.interest).toHaveBeenLastCalledWith(threadId, runId, 0, false, historyOwner.sender)
     })
 
     async function persistRun(scriptKiB: number): Promise<void> {
@@ -220,6 +235,12 @@ describe.each([undefined, "desktop", "managed"] as const)(
       await expect(read({ [runId]: resumeAttempt })).resolves.toEqual([])
       expect(state.launchEvidence).not.toHaveBeenCalled()
       const run = JSON.parse(before)
+      run.agents[0].resultPreview = JSON.stringify("验收通过")
+      run.agents[1].resultPreview = JSON.stringify({ value: "验收通过" })
+      writeFileSync(path, JSON.stringify(run))
+      const [card] = await read() as ArchivedWorkflowCard[]
+      expect(card.agents.map(agent => agent.resultIsString)).toEqual([true, false])
+      for (const agent of card.agents) expect(agent).not.toHaveProperty("resultPreview")
       for (const override of [{ status: "running" }, { agents: [{ ...run.agents[0], endedAt: { toString: 0 } }] }]) {
         writeFileSync(path, JSON.stringify({ ...run, ...override }))
         await expect(read()).resolves.toEqual([])

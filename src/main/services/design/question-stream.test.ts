@@ -1,8 +1,23 @@
 import { describe, expect, it } from "vitest"
-import { DesignQuestionStream, readCompleteDesignQuestions } from "./question-stream"
+import {
+  DesignQuestionStream,
+  parseDesignQuestionnaire,
+  readCompleteDesignQuestions
+} from "./question-stream"
 import { normalizeQuestionDef } from "../../../shared/managed-design-session"
 
 describe("incremental design questions", () => {
+  it("only treats a complete empty questionnaire object as an automatic continuation", () => {
+    expect(
+      parseDesignQuestionnaire('<question-form id="discovery">{"questions":[]}</question-form>')
+    ).toEqual({ questions: [], validEmpty: true })
+    expect(parseDesignQuestionnaire("[]")).toEqual({ questions: [], validEmpty: false })
+    expect(() =>
+      parseDesignQuestionnaire('<question-form id="discovery">{"questions":[]}')
+    ).toThrow("重试")
+    expect(() => parseDesignQuestionnaire('{"questions":[null]}')).toThrow("格式无效")
+    expect(() => parseDesignQuestionnaire('{"questions":[}')).toThrow("重试")
+  })
   it("publishes closed questions across arbitrary chunks without waiting for the form to close", () => {
     const first = {
       id: "scope",

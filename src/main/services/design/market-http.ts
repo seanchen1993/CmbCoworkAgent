@@ -94,7 +94,7 @@ export function createDesignMarketHttpServer(
       const method = (request.method || "GET").toUpperCase()
       const credential = request.headers.authorization?.trim()
       const actor = credential ? await verifyCredential(credential) : null
-      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请先登录后再访问设计市场")
+      if (!actor) throw new MarketServiceError(401, "UNAUTHORIZED", "请先登录后再访问设计资源")
 
       if (method === "GET" && pathname === "/catalog") {
         const query: MarketCatalogQuery = {
@@ -499,7 +499,7 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
 
   private headers(actor: DesignMarketActor | null, extra: Record<string, string> = {}): Record<string, string> {
     const credential = actor ? this.readCredential(actor)?.trim() : null
-    if (!credential) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计市场")
+    if (!credential) throw new MarketServiceError(401, "UNAUTHORIZED", "请登录后访问设计资源")
     return { ...extra, Authorization: credential }
   }
 
@@ -525,7 +525,7 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
     try {
       parsed = text.trim() ? JSON.parse(text) : {}
     } catch {
-      throw new MarketServiceError(response.status, "OFFLINE", "插件市场未返回可用的设计市场响应")
+      throw new MarketServiceError(response.status, "OFFLINE", "插件市场未返回可用的设计资源响应")
     }
     if (!response.ok) {
       throw new MarketServiceError(
@@ -548,7 +548,7 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
       items?: MarketCatalogResponse["systems"]
     }>("GET", `${marketplaceEndpoints.list(SYSTEM_TYPE)}${qs ? `?${qs}` : ""}`, actor)
     if (!Array.isArray(items) || typeof catalog.online !== "boolean") {
-      throw new MarketServiceError(503, "OFFLINE", "插件市场服务尚未启用设计市场")
+      throw new MarketServiceError(503, "OFFLINE", "插件市场服务尚未启用设计资源")
     }
     return { ...catalog, systems: items }
   }
@@ -743,7 +743,7 @@ export class DesignMarketHttpClient implements DesignMarketBackendTransport {
         }
       )
       req.on("error", reject)
-      req.setTimeout(30_000, () => req.destroy(new Error("设计市场下载超时")))
+      req.setTimeout(30_000, () => req.destroy(new Error("设计资源下载超时")))
       req.end()
     })
   }

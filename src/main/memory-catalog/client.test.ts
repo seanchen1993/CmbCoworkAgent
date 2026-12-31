@@ -166,10 +166,10 @@ describe("MemoryCatalogClient", () => {
       "close-during-start"
     )
 
-    await client.close()
+    const rejected = expect(read).rejects.toBeInstanceOf(MemoryCatalogWorkerUnavailableError)
+    const closing = client.close()
     finishStart?.(worker as unknown as WorkerType)
-
-    await expect(read).rejects.toBeInstanceOf(MemoryCatalogWorkerUnavailableError)
+    await Promise.all([closing, rejected])
     expect(worker.requests).toHaveLength(0)
   })
 

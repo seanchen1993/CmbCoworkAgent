@@ -3,9 +3,11 @@ import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { readBtwReferences } from "../../../../shared/btw-references"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
+import { botReplyDisplayText, formatTransferredBotReplyEdit, parseBotMessageReply, verifiedBotMessageReply } from "../../../../shared/bots/message-reply"
 import { parseBotHistoryFileDelivery } from "../../../../shared/bots/file-delivery"
-import { cleanUserAttachmentContentForDisplay } from "../../../../shared/user-attachment-display"
+import { PlainAttachmentCards } from "./AttachmentFigureList"
+import { splitAttachmentCards } from "@/lib/attachment-cards"
+import { attachmentDisplayBlock, attachmentDisplayText, attachmentEditText, displayControls } from "../../../../shared/user-attachment-display"
 import {
   ContextMenu,
   ContextMenuTrigger,
@@ -25,6 +27,7 @@ import { openToolFilePreview } from "@/lib/resource-preview-events"
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react"
 import {
   ChatReplyActionsContext,
+  ChatShareBotReplyContext,
   ChatPresentationContext,
   ChatDesktopWorkIdContext,
   ChatActivityPresentationContext,
@@ -41,9 +44,11 @@ import { BotMessageActions } from "@/components/bots/BotMessageActions"
 import { BotDeliveredFiles } from "@/components/bots/BotDeliveredFile"
 import { splitBotInlineReasoning } from "@/lib/bot-inline-reasoning"
 import { botExecutionIssueLabel, botToolResultStatus } from "@/lib/bot-tool-result-status"
-import { isBotExecutionTool, visibleBotDelivery } from "@/lib/bot-execution-visibility"
+import { visibleBotDelivery } from "@/lib/bot-execution-visibility"
 import {
+  CornerDownRight,
   Reply,
+  Share2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -74,6 +79,7 @@ import {
   parseUserVisibleBuiltinBrowserContent,
   stripBuiltinBrowserPrompt
 } from "@/features/builtin-browser/chat-integration"
+import { toolPhaseLabel } from "@/lib/live-tool-phases"
 import { getWorkerToolUiKey } from "@/lib/worker-tool-result-key"
 import { DurationShow } from "./DurationShow"
 import { formatMessageTimeLabel, getAssistantStartTime } from "@/lib/message-bubble-timing"
@@ -220,6 +226,7 @@ function getToolPreviewPath(toolCall: {
 }
 
 const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
+  returned: "已返回，等待汇总",
   result_unloaded: "结果未载入",
   queued: "等待执行",
   awaiting_approval: "等待确认",
@@ -232,6 +239,8 @@ const BOT_TOOL_STATUS_LABELS: Record<ToolCallStatus, string> = {
 
 function getToolStatusMeta(status: ToolCallStatus): { label: string; className: string } {
   switch (status) {
+    case "returned":
+      return { label: BOT_TOOL_STATUS_LABELS.returned, className: "text-muted-foreground" }
     case "result_unloaded":
       return { label: "结果未载入", className: "text-muted-foreground" }
     case "completed":
@@ -340,6 +349,7 @@ const CompactWorkflowToolRow = React.lazy(() =>
 
 export interface CompactBubblePresentation {
   renderWorkflowContext?: (callKey: string) => React.ReactNode
+  submissionText?: string
   finalBody?: true
   beforeContent?: React.ReactNode
   hideReasoning?: boolean
@@ -412,9 +422,12 @@ function MessageBubbleImpl({
   const replyActions = useContext(ChatReplyActionsContext)
   const presentation = useContext(ChatPresentationContext)
   const desktopWorkId = useContext(ChatDesktopWorkIdContext)
-  const historicalReply = useMemo(() => message.role === "user" && typeof message.content === "string"
-    ? verifiedBotMessageReply(message.content, message.botHistoryInputOrigin?.replyTo)?.reply : undefined,
-    [message])
+  const controls = displayControls(message.content)
+  const attachmentText = attachmentDisplayText(message.content)
+  const quoteContent = attachmentText ?? message.content
+  const historicalReply = useMemo(() => message.role === "user" && typeof quoteContent === "string"
+    ? verifiedBotMessageReply(quoteContent, message.botHistoryInputOrigin?.replyTo)?.reply : undefined,
+    [message, quoteContent])
   const activeReply = useMemo(() => replyActions?.quoteFor(message), [replyActions, message])
   const staticReply = activeReply ? undefined : historicalReply
   const quotedReply = activeReply ?? staticReply
@@ -424,6 +437,7 @@ function MessageBubbleImpl({
   const foldedToolCalls = useContext(ChatFoldedToolCallsContext)
   const presentTool = useContext(ChatToolPresentationContext)
   const presentMessage = useContext(ChatMessagePresentationContext)
+  const shareBotReply = useContext(ChatShareBotReplyContext)
   const presentUserImages = useContext(ChatUserImagePresentationContext)
   const presentUserText = useContext(ChatUserTextPresentationContext)
   const [collapsedTools, setCollapsedTools] = useState<Set<string>>(new Set())
@@ -462,12 +476,13 @@ function MessageBubbleImpl({
     [isUser, message.reasoning, message.content, presentation, sideInlineReasoning]
   )
   const displayMessageContent = useMemo<Message["content"]>(() => {
-    if (isUser && quotedReply && typeof message.content === "string") {
-      const parsed = parseBotMessageReply(message.content)
+    if (isUser && quotedReply && typeof quoteContent === "string") {
+      const parsed = parseBotMessageReply(quoteContent)
       if (parsed?.reply.id === quotedReply.id) return parsed.message
     }
     if (sideInlineReasoning && sideInlineReasoning.body !== message.content) return sideInlineReasoning.body
-    if (isUser || !reasoningText) return message.content
+    if (isUser) return quoteContent
+    if (!reasoningText) return message.content
     if (typeof message.content === "string") {
       return stripThinkBlocksForDisplay(message.content)
     }
@@ -481,29 +496,40 @@ function MessageBubbleImpl({
       return { ...block, text }
     })
     return changed ? projected : message.content
-  }, [isUser, message.content, reasoningText, quotedReply, sideInlineReasoning])
+  }, [isUser, message.content, reasoningText, quotedReply, quoteContent, sideInlineReasoning])
   const userText = useMemo(() => {
     if (!isUser || typeof displayMessageContent !== "string") return null
-    const skill = parseUserVisibleSkillContent(displayMessageContent)
-    const { browserSelected, visibleText } = parseUserVisibleBuiltinBrowserContent(skill.visibleText)
+    const skill = controls?.skill === false ? { visibleText: displayMessageContent, skillName: null }
+      : parseUserVisibleSkillContent(displayMessageContent)
+    const { browserSelected, visibleText } = controls?.browser === false
+      ? { browserSelected: false, visibleText: skill.visibleText }
+      : parseUserVisibleBuiltinBrowserContent(skill.visibleText)
     const { body, quotes } = isBtwThreadId(threadId)
-      ? readBtwReferences(visibleText)
+      ? readBtwReferences(visibleText, { legacyAttachments: attachmentText === undefined })
       : { body: visibleText, quotes: [] }
+    const cards = splitAttachmentCards(message.content, body)
     return {
-      body,
+      body: cards?.body ?? body,
+      names: cards?.names,
       quotes,
       browserSelected,
       skillName: skill.skillName,
       copyText: quotes.length ? formatBtwMessageForCopy(body, quotes) : null
     }
-  }, [displayMessageContent, isUser, threadId])
+  }, [displayMessageContent, isUser, threadId, attachmentText, controls?.skill, controls?.browser, message.content])
   const editUserMessage = () => {
     if (!onEditUserMessage || replyActions?.editReady === false) return
     const transferredQuote = staticReply ?? (activeReply?.sourceThreadId ? activeReply : undefined)
     // An imported reference has no jump/reply identity in this task. Preserve
     // its context as ordinary quoted text when editing, never as a foreign ID.
     replyActions?.setDraftReply(transferredQuote ? null : quotedReply ?? null)
-    onEditUserMessage(replyActions || staticReply ? {
+    const authored = attachmentEditText(message.content)
+    if (authored !== undefined) {
+      const parsed = quotedReply && parseBotMessageReply(authored)
+      const body = parsed && parsed.reply.id === quotedReply?.id ? parsed.message : authored
+      const edit = transferredQuote ? formatTransferredBotReplyEdit(body, transferredQuote) : body
+      onEditUserMessage({ ...message, content: [attachmentDisplayBlock(edit, undefined, controls)] })
+    } else onEditUserMessage(replyActions || staticReply ? {
       ...message,
       content: transferredQuote && typeof displayMessageContent === "string"
         ? formatTransferredBotReplyEdit(displayMessageContent, transferredQuote)
@@ -660,8 +686,8 @@ function MessageBubbleImpl({
   // Only strip the skill-use tail from OUR user messages; assistant text that
   // happens to quote the tag (e.g. while discussing the protocol) copies verbatim.
   const plainTextForCopy = userText?.copyText ?? extractMessagePlainText(displayMessageContent, {
-    stripSkillUse: isUser,
-    stripBuiltinBrowser: isUser
+    stripSkillUse: isUser && controls?.skill !== false,
+    stripBuiltinBrowser: isUser && controls?.browser !== false
   })
   const canShowGoal = isUser && !isBtwThreadId(threadId)
   const goalUserSetMessage = canShowGoal ? parseGoalUserSetMessage(plainTextForCopy) : null
@@ -716,6 +742,7 @@ function MessageBubbleImpl({
   )
 
   const expansionMessageId = rememberMarkdownExpansion && presentation === "default" ? message.id : undefined
+  const contextualSkillName = message.contextLabel === "requirement-workbench" ? "requirement-workbench" : null
   const renderContent = (): React.ReactNode => {
     if (goalUserSetMessage) {
       return renderGoalUserSetContent(goalUserSetMessage)
@@ -726,8 +753,6 @@ function MessageBubbleImpl({
 
     if (typeof displayMessageContent === "string") {
       const displayContent = displayMessageContent
-      const contextualSkillName =
-        message.contextLabel === "requirement-workbench" ? "requirement-workbench" : null
       // Empty content (after potentially stripping the trailing skill-use block below)
       if (!displayContent.trim() && !historicalSkillName && !contextualSkillName) {
         return null
@@ -769,7 +794,7 @@ function MessageBubbleImpl({
               data-chat-search-source-start={0}
               data-chat-search-source-end={displayContent.length}
             >
-              {presentUserText?.(message, body) ?? body}
+              {presentUserText?.(message, body, Boolean(userText.names)) ?? body}
             </span>
           </div>
         )
@@ -847,6 +872,9 @@ function MessageBubbleImpl({
   const content = previewNotice ? <>{messageContent}{previewNotice}</> : messageContent
   const shouldShowAssistantActions =
     showAssistantMeta && !isLoading && Boolean(content || hasToolCalls)
+  // Message copy needs visible body text even when the submission card has a result.
+  const hideSubmissionCopy = compact && message.tool_calls?.at(-1)?.name === "structured_output" &&
+    (compact.hideBody || !plainTextForCopy.trim())
   const canSetGoalFromMessage =
     isUser && Boolean(onSetGoalFromMessage) && !plainTextForCopy.trim().startsWith("/goal")
 
@@ -977,23 +1005,37 @@ function MessageBubbleImpl({
     )
 
   if (isUser) {
+    const topic = replyActions?.workTopicFor?.(message.id)
+    const names = userText?.names
+    const presentationMedia = presentUserImages?.(message, names, controls?.fileInfoPositions)
+    const media = presentationMedia?.gallery ?? (names && <PlainAttachmentCards names={names} infoPositions={controls?.fileInfoPositions} />)
+    const cardsOnly = names && !userText.body.trim() && !userText.browserSelected && !userText.skillName &&
+      !historicalSkillName && !contextualSkillName && !userText.quotes.length && !quotedReply
     return withReplyMenu(
       <div data-message-bubble="user" className="group flex justify-end overflow-hidden py-4">
         <div className="flex min-w-0 max-w-[80%] flex-col items-end gap-1">
-          <div
+          {topic && (
+            <button type="button" className="bot-message-work-topic"
+              title={topic.reference.title} aria-label={`预览引用任务：${topic.reference.title}`}
+              onClick={event => topic.open(event.currentTarget)}>
+              <CornerDownRight size={14} aria-hidden="true" />
+              <span>{topic.reference.title}</span>
+            </button>
+          )}
+          {media && <div data-message-attachments className="flex max-w-full flex-col items-end gap-2">{media}</div>}
+          {!cardsOnly && <div
             data-message-body
             className={cn(
               "min-w-0 max-w-full overflow-hidden rounded-lg p-3",
               goalUserSetMessage || goalUserControlMessage
                 ? "border border-border bg-background-elevated/90 shadow-[0_14px_42px_rgba(0,0,0,0.16)] dark:shadow-[0_14px_42px_rgba(0,0,0,0.30)]"
-                : "bg-primary/10"
+                : media ? "mt-1 rounded-3xl bg-muted px-4 py-2" : "bg-primary/10"
             )}
           >
-            {presentUserImages?.(message)}
             {staticReply && (
               <div className="bot-group-reply-preview" aria-label="原消息引用">
                 <Reply size={14} />
-                <span>“{cleanUserAttachmentContentForDisplay(staticReply.preview ?? staticReply.text)}”</span>
+                <span>“{botReplyDisplayText(staticReply)}”</span>
               </div>
             )}
             {activeReply && replyActions && (
@@ -1005,7 +1047,7 @@ function MessageBubbleImpl({
                 onClick={() => replyActions.jump(activeReply)}
               >
                 <Reply size={14} />
-                <span>“{cleanUserAttachmentContentForDisplay(activeReply.preview ?? activeReply.text)}”</span>
+                <span>“{botReplyDisplayText(activeReply)}”</span>
               </button>
             )}
             <div
@@ -1046,11 +1088,12 @@ function MessageBubbleImpl({
                 )}
               </button>
             )}
-          </div>
+          </div>}
           <div
             data-message-actions
             className="flex max-w-full flex-wrap items-center justify-end gap-1"
           >
+            {presentationMedia?.receipt}
             {userSendTimeLabel && (
               <time
                 dateTime={userSendTimeLabel}
@@ -1184,6 +1227,11 @@ function MessageBubbleImpl({
             >
               {copySuccess ? <Check className="size-3" /> : <Copy className="size-3" />}
             </button>
+            {shareBotReply && content && plainTextForCopy.trim() && !message.subagent_tool_call_id && !message.is_error &&
+              (!isStreaming || message.ordinal !== undefined) && (
+              <button type="button" aria-label="发到群" title="发到群" className="rounded p-1 hover:bg-accent"
+                onClick={() => shareBotReply(message.id)}><Share2 className="size-3" /></button>
+            )}
             {canForkFromMessage && (
               <button
                 type="button"
@@ -1215,7 +1263,11 @@ function MessageBubbleImpl({
   }
 
   return withReplyMenu(
-    <div data-message-bubble="assistant" className="group overflow-hidden space-y-1.5">
+    <div
+      data-message-bubble="assistant"
+      data-file-only={hasDeliveredFiles && !content && message.tool_calls?.every(call => call.name === "bot_deliver_files") || undefined}
+      className="group overflow-hidden space-y-1.5"
+    >
       {shouldShowMessageHead && !compact?.hideAssistantHead && (
         <div data-message-meta className="flex flex-wrap items-center gap-x-2 gap-y-1 mb-4">
           <CmbDevClawLogo className="size-5 shrink-0 object-contain" />
@@ -1368,6 +1420,7 @@ function MessageBubbleImpl({
                 )
               }
 
+              if (showExecutionDetails && foldedToolCalls.has(toolId)) return null
               const presented =
                 presentation === "bot" &&
                 !showExecutionDetails &&
@@ -1396,15 +1449,12 @@ function MessageBubbleImpl({
                   </React.Fragment>
                 )
 
-              if (presentation === "bot" && !showExecutionDetails && foldedToolCalls.has(toolId)) return null
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                (isBotExecutionTool(resolvedToolCall, result) ||
-                  resolvedToolCall.name === "bot_deliver_files") &&
-                (inferredStatus === "failed" || inferredStatus === "interrupted")
-              )
+              // Compact Bot chat shows product cards above and only unresolved
+              // user-facing actions below. Never fall back to a raw tool error.
+              if (presentation === "bot" && !showExecutionDetails) {
+                if (foldedToolCalls.has(toolId) || (inferredStatus !== "failed" && inferredStatus !== "interrupted")) return null
+                const label = botExecutionIssueLabel(resolvedToolCall)
+                if (!label) return null
                 return (
                   <div key={toolId} className="bot-execution-issue">
                     <button
@@ -1414,7 +1464,7 @@ function MessageBubbleImpl({
                       onClick={() => toggleToolExpansion(toolId, isHtmlTool)}
                     >
                       <Info size={14} aria-hidden="true" />
-                      <span>{botExecutionIssueLabel(resolvedToolCall, inferredStatus === "interrupted")}</span>
+                      <span>{label}</span>
                       {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                       <span className="sr-only">查看执行详情</span>
                     </button>
@@ -1430,23 +1480,7 @@ function MessageBubbleImpl({
                     )}
                   </div>
                 )
-
-              if (
-                presentation === "bot" &&
-                !showExecutionDetails &&
-                isBotExecutionTool(resolvedToolCall, result) &&
-                  (inferredStatus === "running" ||
-                    inferredStatus === "completed" ||
-                    inferredStatus === "queued" ||
-                    inferredStatus === "awaiting_approval")
-              )
-                return null
-
-              // Bot chat has explicit product cards above; unknown tool families
-              // must never fall back to the developer transcript UI. Full details
-              // remain available through the existing execution-process toggle.
-              if (presentation === "bot" && !showExecutionDetails)
-                return null
+              }
 
               if (compact && (resolvedToolCall.name === "workflow" || resolvedToolCall.name === "structured_output")) {
                 const displayStatus = (result && getCompactToolResultStatus(resolvedToolCall, result, inferredStatus)) ?? inferredStatus
@@ -1458,6 +1492,7 @@ function MessageBubbleImpl({
                       {linkedRun ?? (
                         <React.Suspense fallback={null}>
                           <CompactWorkflowToolRow call={resolvedToolCall} result={result} status={displayStatus}
+                            submissionText={compact.submissionText}
                             draftContext={resolvedToolCall.name === "workflow" && workflowDraftDiagnostic(result?.content)
                               ? compact.renderWorkflowContext?.(toolId) : undefined}
                             expanded={isExpanded} onToggle={() => toggleToolExpansion(toolId, false)} />
@@ -1532,7 +1567,7 @@ function MessageBubbleImpl({
                       {/* 状态指示器 */}
                       {compactFallback ? (
                         fallbackStatus !== "completed" && <span className={fallbackStatus === "failed" ? "compact-issue" : "text-muted-foreground"}>
-                          {BOT_TOOL_STATUS_LABELS[fallbackStatus]}
+                          {toolPhaseLabel(toolState) ?? BOT_TOOL_STATUS_LABELS[fallbackStatus]}
                         </span>
                       ) : <div
                         className={`shrink-0 px-2 py-0.5 text-[10px] font-medium rounded ${
@@ -1541,9 +1576,8 @@ function MessageBubbleImpl({
                             : statusMeta.className
                         }`}
                       >
-                        {presentation === "bot"
-                          ? BOT_TOOL_STATUS_LABELS[inferredStatus]
-                          : statusMeta.label}
+                        {toolPhaseLabel(toolState) ??
+                          (presentation === "bot" ? BOT_TOOL_STATUS_LABELS[inferredStatus] : statusMeta.label)}
                       </div>}
                     </div>
                   </div>
@@ -1614,19 +1648,17 @@ function MessageBubbleImpl({
             className="flex items-center gap-1 px-3 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100"
           >
             {replyButton}
-            <button
-              type="button"
-              onClick={handleCopyMessage}
-              className="inline-flex items-center justify-center rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background-interactive transition-colors"
-              title="复制消息"
-              aria-label="复制消息"
-            >
-              {copySuccess ? (
-                <Check className="size-3 text-status-nominal" />
-              ) : (
-                <Copy className="size-3" />
-              )}
-            </button>
+            {!hideSubmissionCopy && (
+              <button
+                type="button"
+                onClick={handleCopyMessage}
+                className="inline-flex items-center justify-center rounded p-1 text-muted-foreground hover:text-foreground hover:bg-background-interactive transition-colors"
+                title="复制消息"
+                aria-label="复制消息"
+              >
+                {copySuccess ? <Check className="size-3 text-status-nominal" /> : <Copy className="size-3" />}
+              </button>
+            )}
             {canForkFromMessage ? (
               <button
                 type="button"

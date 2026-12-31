@@ -1,6 +1,7 @@
 import type { TabState } from "./managed-design-session"
 
 export const DESIGN_LIGHT_UI_FIELDS = [
+  "canvasViewport",
   "inputValue",
   "zoom",
   "tweaksOn",
@@ -22,6 +23,12 @@ export function isDesignUiPatch(value: unknown): value is DesignUiPatch {
     entries.length > 0 &&
     entries.every(([key, item]) => {
       if (!(DESIGN_LIGHT_UI_FIELDS as readonly string[]).includes(key)) return false
+      if (key === "canvasViewport") {
+        if (!item || typeof item !== "object") return false
+        const { x, y, zoom } = item as import("./design-canvas").CanvasViewportState
+        return [x, y, zoom].every(Number.isFinite) && Math.abs(x) <= 1e7 &&
+          Math.abs(y) <= 1e7 && zoom >= 0.01 && zoom <= 256
+      }
       if (key === "inputValue") return typeof item === "string" && item.length <= 1_000_000
       if (key === "selectedModelId")
         return item === null || (typeof item === "string" && item.length <= 256)

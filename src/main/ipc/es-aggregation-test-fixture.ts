@@ -118,7 +118,11 @@ export function aggregate(docs: Doc[], definitions: Doc): Doc {
           name,
           { value: new Set(docs.flatMap((d) => list(field(d, agg.cardinality.field)))).size }
         ]
-      const operation = ["stats", "sum", "min", "max", "value_count"].find((k) => agg[k])
+      if (agg.value_count) {
+        const values = docs.flatMap((doc) => list(field(doc, agg.value_count.field)))
+        return [name, { value: values.filter((v) => v != null).length }]
+      }
+      const operation = ["stats", "sum", "min", "max"].find((k) => agg[k])
       if (operation) {
         const key = agg[operation].field
         const values = docs
@@ -135,13 +139,11 @@ export function aggregate(docs: Doc[], definitions: Doc): Doc {
         const result =
           operation === "sum"
             ? sum
-            : operation === "value_count"
-              ? values.length
-              : !values.length
-                ? null
-                : operation === "min"
-                  ? Math.min(...values)
-                  : Math.max(...values)
+            : !values.length
+              ? null
+              : operation === "min"
+                ? Math.min(...values)
+                : Math.max(...values)
         return [name, { value: result }]
       }
       throw new Error(`Unsupported aggregation: ${JSON.stringify(agg)}`)

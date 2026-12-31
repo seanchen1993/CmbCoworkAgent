@@ -66,6 +66,49 @@ describe("Design recent public output", () => {
     tracker.phase("tool", "read_file")
     expect(tracker.snapshot().phase).toBe("tool")
   })
+  it("tracks interleaved canvas argument counts by ID and index and resets them by scope", () => {
+    let now = 1
+    const tracker = new DesignLiveOutputTracker(() => now, true)
+    tracker.activity({ scope: "one", canvasToolCallChunks: [
+      { id: "edit", name: "canvas_batch_edit", argumentChars: 512_000 },
+      { index: 1, id: "plan", name: "canvas_plan_sections", argumentChars: 12 }
+    ] })
+    expect(tracker.snapshot()).toMatchObject({
+      phase: "tool", toolName: "canvas_plan_sections", text: "", chars: 0,
+      canvasToolProgress: { stage: "generating", argumentChars: 12 }
+    })
+    now = 10
+    tracker.activity({ scope: "one", canvasToolCallChunks: [{ index: 0, argumentChars: 3 }] })
+    tracker.activity({ scope: "one", canvasToolCallChunks: [{ id: "edit", argumentChars: 5 }] })
+    expect(tracker.snapshot()).toMatchObject({
+      toolName: "canvas_batch_edit", outputAt: 10, updatedAt: 10,
+      canvasToolProgress: { argumentChars: 512_008 }
+    })
+    tracker.activity({ scope: "one", canvasToolCallChunks: [{ index: 1, argumentChars: 18, argumentMode: "snapshot" }] })
+    expect(tracker.snapshot()).toMatchObject({ toolName: "canvas_plan_sections", canvasToolProgress: { argumentChars: 18 } })
+    tracker.activity({ scope: "two", canvasToolCallChunks: [
+      { index: 0, name: "canvas_apply_variables", argumentChars: 9 }
+    ] })
+    expect(tracker.snapshot()).toMatchObject({ toolName: "canvas_apply_variables", canvasToolProgress: { argumentChars: 9 } })
+    tracker.text("继续更新".repeat(500))
+    expect(tracker.snapshot().text).toHaveLength(DESIGN_LIVE_OUTPUT_LIMIT)
+    tracker.activity({ scope: "two", canvasToolCallChunks: Array.from({ length: 32 }, (_, index) => ({
+      index: index + 1, name: "canvas_get_state", argumentChars: index
+    })) })
+    expect(tracker.snapshot().canvasToolProgress).toMatchObject({ argumentChars: 30 })
+  })
+  it("filters split canvas tool markup and inline reasoning from public output", () => {
+    const source = "开始<｜DSML｜tool_calls><｜DSML｜invoke name=\"canvas_batch_edit\">私有参数</｜DSML｜invoke></｜DSML｜tool_calls><think>检查布局</think>继续"
+    const tracker = new DesignLiveOutputTracker(Date.now, true)
+    tracker.activity({ scope: "canvas" })
+    for (const char of source) tracker.text(char)
+    expect(tracker.snapshot().text).toBe("开始继续")
+    expect(tracker.reasoning).toBe("检查布局")
+    tracker.text("<|DSML|tool_calls>未结束的工具调用")
+    tracker.activity({ scope: "next" })
+    tracker.text("完成")
+    expect(tracker.snapshot().text).toBe("开始继续完成")
+  })
   it("reads chat-compatible provider fields and typed reasoning blocks without treating answer text as reasoning", () => {
     const chunk = new AIMessageChunk({ content: "", additional_kwargs: { reasoning_content: "先规划页面" } })
     expect(createDesignModelActivity(chunk, "ai")).toMatchObject({ scope: "ai", reasoning: "先规划页面", reasoningMode: "delta" })
@@ -128,5 +171,12 @@ describe("Design recent public output", () => {
     tracker.activity({ scope: "other", reasoning: "later" })
     expect(tracker.reasoning.length).toBeLessThanOrEqual(TRANSCRIPT_REASONING_MAX_CHARS + 30)
     expect(tracker.snapshot()).toMatchObject({ phase: "thinking", reasoning: "later", reasoningChars: 5 })
+  })
+  it("keeps answer phase labels in the live snapshot", () => {
+    const tracker = new DesignLiveOutputTracker()
+    tracker.activity({ scope: "answer", label: "整理页面证据" })
+    expect(tracker.snapshot().activityLabel).toBe("整理页面证据")
+    tracker.activity({ scope: "answer:analysis", label: "分析问题" })
+    expect(tracker.snapshot().activityLabel).toBe("分析问题")
   })
 })

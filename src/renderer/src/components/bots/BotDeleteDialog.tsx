@@ -55,6 +55,7 @@ export function BotDeleteDialog({
       }}
     >
       <DialogContent
+        data-bot-settings
         className="sm:max-w-[420px]"
         onCloseAutoFocus={(event) => {
           if (!(trigger.current instanceof HTMLElement) || !trigger.current.isConnected) return

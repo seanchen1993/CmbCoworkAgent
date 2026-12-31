@@ -1,3 +1,5 @@
+import { normalizeConversationSubject, type ConversationSubject } from "../../shared/conversation-subject"
+import { withDesignSessionMutationLock } from "../services/design/conversation-execution"
 import { randomUUID } from "node:crypto"
 import { BrowserWindow, dialog, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import type { TaskCommitBindingEditor } from "../../shared/task-commit-binding"
@@ -30,6 +32,13 @@ interface Editor {
   mapped: Map<string, { id: string; sourcePath: string }>
 }
 
+let editor: Editor | null = null
+
+export function invalidateTaskCommitEditor(subject: ConversationSubject): void {
+  if (editor?.state.identity.threadId === subject.id &&
+    (editor.state.identity.subjectKind ?? "thread") === subject.kind) editor = null
+}
+
 /** A hosted desktop document may use fragment-based routes. Its HTTPS origin,
  * path and query must match the build's configured renderer entry. */
 export function isTaskCommitRendererUrl(
@@ -57,7 +66,7 @@ export function registerTaskCommitBindingHandlers(
   trusted: (event: IpcMainInvokeEvent) => boolean,
   notifyChanged: (threadId: string) => void
 ): void {
-  let editor: Editor | null = null
+  editor = null
   onHarnessProjectInactive((projectId) => {
     if (editor?.state.identity.projectId === projectId) editor = null
     for (const id of invalidateTaskCommitProject(projectId)) notifyChanged(id)
@@ -88,9 +97,9 @@ export function registerTaskCommitBindingHandlers(
     return editor
   }
 
-  ipc.handle("taskCommitBinding:read", async (event, threadId: string) => {
+  ipc.handle("taskCommitBinding:read", async (event, target: string | ConversationSubject) => {
     assertOwner(event)
-    const binding = await readTaskCommitBinding(threadId)
+    const binding = await readTaskCommitBinding(target)
     if (!binding) return null
     const { cardNumber, repositoryPaths, version, workspacePath } = binding
     return { cardNumber, repositoryPaths, version, workspacePath }
@@ -98,10 +107,13 @@ export function registerTaskCommitBindingHandlers(
 
   ipc.handle(
     "taskCommitBinding:open",
-    async (event, threadId: string): Promise<TaskCommitBindingEditor> => {
+    async (event, target: string | ConversationSubject): Promise<TaskCommitBindingEditor> => {
       assertOwner(event)
-      await readTaskCommitBinding(threadId)
-      const state = await beginTaskCommitBindingEdit(threadId)
+      const subject = normalizeConversationSubject(target)
+      await readTaskCommitBinding(subject)
+      const state = await (subject.kind === "design"
+        ? withDesignSessionMutationLock(subject.id, () => beginTaskCommitBindingEdit(subject))
+        : beginTaskCommitBindingEdit(subject))
       const { workspacePath } = state.identity
       const token = randomUUID()
       const session: Editor = {
@@ -198,7 +210,7 @@ export function registerTaskCommitBindingHandlers(
         state.feature && Object.keys(pathsByMappingId).length
           ? { ...state.feature, pathsByMappingId }
           : undefined
-      const result = await authorizeTaskCommitBinding(
+      const save = () => authorizeTaskCommitBinding(
         state.identity,
         card,
         [...new Set(roots)],
@@ -211,16 +223,28 @@ export function registerTaskCommitBindingHandlers(
           }
         }
       )
+      const result = await (state.identity.subjectKind === "design"
+        ? withDesignSessionMutationLock(state.identity.threadId, save) : save())
       if (editor?.token === token) editor = null
-      notifyChanged(state.identity.threadId)
+      if (state.identity.subjectKind !== "design") notifyChanged(state.identity.threadId)
       return result
     }
   )
 
-  ipc.handle("taskCommitBinding:revoke", (event, token: string) => {
+  ipc.handle("taskCommitBinding:close", (event, token: string) => {
+    assertOwner(event)
+    if (editor?.owner === event.sender.id && editor.token === token) editor = null
+  })
+
+  ipc.handle("taskCommitBinding:revoke", async (event, token: string) => {
     const { state } = current(event, token)
-    revokeTaskCommitBinding(state.identity)
-    notifyChanged(state.identity.threadId)
-    editor = null
+    const revoke = async () => {
+      current(event, token)
+      revokeTaskCommitBinding(state.identity)
+      if (state.identity.subjectKind !== "design") notifyChanged(state.identity.threadId)
+      editor = null
+    }
+    if (state.identity.subjectKind === "design") await withDesignSessionMutationLock(state.identity.threadId, revoke)
+    else await revoke()
   })
 }

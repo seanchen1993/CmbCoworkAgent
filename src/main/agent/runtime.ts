@@ -1,14 +1,38 @@
+import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
+import { getMcpConnectors } from "../storage"
+import { isBotSkill } from "../../shared/bots/skill-selection"
+import { isBotRuntime, templateSkills, templateAssetGuide, templateSkillFilter } from "../bots/template-scope"
+import type { ConversationSubject } from "../../shared/conversation-subject"
+import {
+  attachmentArchiveHistory,
+  createChatImageMiddleware,
+  estimateChatImageTokens,
+  textOnlyHistory,
+  providerAttachmentHistory,
+  isDesktopChatImageScope,
+  type ChatImageMessageScope,
+  type ChatImageBudgetOptions,
+  type ChatImageRequestContext
+} from "./chat-image-middleware"
+import { attachmentRequestImageMode } from "./chat-image-plan"
+import type { ImageInputLimits } from "../../shared/chat-image-budget"
 import { recordModelFetchError, type FetchErrorInfo } from "../models/model-fetch-error"
+import {
+  LAILAS_INPUT_ERROR_RETURN_CODE,
+  parseLailasErrorDetail,
+  readLailasFailure
+} from "../models/lailas-error"
 import { BASH_NULL_GUIDANCE } from "./windows-shell-null-redirect"
-import { createChatImageMiddleware, isDesktopChatImageScope, type ChatImageMessageScope } from "./chat-image-middleware"
 import { captureDesktopImageAccess } from "../chat-images"
 import { inspectImageRequest, MODEL_IMAGE_REQUEST_FAILED_CODE } from "../models/image-request"
+import type { DesignHttpObservation } from "../services/design/context-meter"
+import { projectCanvasHistory } from "../services/design/canvas/history-projection"
 import { createBotSkillDispatchMiddleware } from "./bot-skill-dispatch"
-import { createBotDispatchFeedbackMiddleware } from "./bot-dispatch-feedback"
-import type { BotDispatchFeedback } from "../../shared/bots/turn-feedback"
+import { createBotDispatchFeedbackMiddleware, type BotDispatchFeedbackHandler } from "./bot-dispatch-feedback"
+import { splitBotInlineReasoning } from "../../shared/bots/inline-reasoning"
 import { getSideThreadContext, getSideThreadLifetimeSignal } from "../ipc/btw-chat"
 import { createSideConversationMiddleware } from "./side-conversation-context"
-import { BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
+import { BOT_COLLABORATION_PROMPT, BOT_COMMUNICATION_PROMPT } from "./bot-communication-prompt"
 import { createForegroundWorkBudgetMiddleware, type ForegroundWorkBudget } from "./foreground-work-budget"
 import {
   withCoordinatorNotificationDelivery,
@@ -30,8 +54,20 @@ import { randomUUID } from "crypto"
 import { AsyncLocalStorage } from "node:async_hooks"
 import { TurnTraceRecorder } from "./trace/turn-trace-recorder"
 import { AsyncRWLock, AsyncSemaphore } from "./async-lock"
+import { botToolPolicy, botToolSequence } from "./bot-tool-admission"
+import {
+  createScopedToolGate,
+  getRegisteredToolConcurrency,
+  runAdmittedTool,
+  runDetachedToolWork,
+  waitForToolApproval,
+  ToolQueueBusy,
+  userInputTools,
+  retainToolPermitForHumanGate
+} from "./tool-admission"
 import { validateWorkspaceDirectory } from "../services/workspace-validation"
 import { filterTaskSubagentTools } from "./runtime-tool-catalog"
+import { compatibilityToolMiddleware } from "./compatibility-tools"
 /* eslint-disable @typescript-eslint/no-unused-vars */
 // Runtime: agent lifecycle and middleware orchestration
 import {
@@ -45,6 +81,7 @@ import {
 import { withModelResponseDiagnostics } from "./model-response-diagnostics"
 import { contextWindowFromError } from "./context-compaction-recovery"
 import { withModelStreamCancellation } from "./model-stream-cancellation"
+import { createRepetitionMiddleware, repetitionFailure, RepetitionRun, RepetitionTurn } from "./repetition-recovery"
 import { buildPersonalIdentityPrompt, isPersonalMemoryEnabled } from "./personal-context"
 import {
   getDbPath,
@@ -85,7 +122,10 @@ import {
 } from "./context-summarization-middleware"
 import {
   createTurnCompletionGateMiddleware,
+  extractVisibleText,
+  readFinishSignal,
   openNestedCompletionRun,
+  nestedRepetitionRun,
   NESTED_COMPLETION_RUN,
   type TurnFinalDeliveryCheck,
   type TurnCompletionRecoveryCallback
@@ -104,7 +144,8 @@ import { withRawApiCallCapture } from "../services/llm-api-request-capture"
 import { createCompactionDiagnosticSink } from "../services/context-compaction-diagnostics"
 import { runWithTrustedToolFilePreviewContext } from "../services/trusted-tool-file-preview"
 
-import { ChatOpenAI, ChatOpenAICompletions } from "@langchain/openai"
+import { ChatOpenAI } from "@langchain/openai"
+import { TrackedChatCompletions, TrackedChatResponses } from "./model-stream-activity"
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import {
   DynamicStructuredTool,
@@ -122,6 +163,8 @@ import {
   readOnlyShellExecutionContext,
   type SkillHookContextProvider
 } from "./local-sandbox"
+import { ensureBundledMacRipgrepOnPath } from "./ripgrep"
+import { formatExecuteResponse } from "./command-receipt"
 import { foregroundCommandCall, foregroundCommandEvidence } from "./foreground-command-evidence"
 import { taskCommitCall, withTaskCommitCall } from "./task-commit-call"
 import { createFileObserver } from "../services/turn-file-client"
@@ -190,12 +233,13 @@ import {
   ReactAgent,
   SystemMessage,
   ToolInvocationError,
+  type WrapToolCallHook,
   todoListMiddleware,
   anthropicPromptCachingMiddleware,
   humanInTheLoopMiddleware,
   tool as lcTool
 } from "langchain"
-import { HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
+import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages"
 import {
   patchConfig,
   raceWithSignal,
@@ -203,7 +247,10 @@ import {
   type RunnableConfig
 } from "@langchain/core/runnables"
 import { createBotResultReportMiddleware } from "./bot-turn-context"
-import { Command, isGraphBubbleUp } from "@langchain/langgraph"
+import type { createWorkerToolViews } from "./agent-tool-phases"
+import type { ObserveChildTool, ObserveTool, ToolPhase } from "../../shared/tool-phase"
+import { getMessageProviderTupleFromMetadata } from "../../shared/message-role-collision"
+import { Command, getCurrentTaskInput, getWriter, isGraphBubbleUp } from "@langchain/langgraph"
 import { z } from "zod"
 
 import type * as _lcTypes from "langchain"
@@ -229,12 +276,15 @@ import {
 import { getMemoryStore, closeMemoryStore } from "../memory/store"
 import { createMemorySearchTool, createMemoryGetTool } from "../memory/tools"
 import { resolveWorkspaceMemoryDirs } from "../memory/paths"
+import { workspaceFile } from "../hooks/changed-files"
+import { getDecisionTurn } from "../decision/config"
+import { createDecisionCheckTool } from "./tools/decision-check-tool"
 import { createSchedulerTool } from "./tools/scheduler-tool"
 import { createSkillEvolutionTool } from "./tools/skill-evolution-tool"
 import {
   flushStrict,
   getLegacyImportedToolOccurrenceSources,
-  getThreadCore,
+  getThreadMetadataRow,
   getThreadMessageIdentityContext,
   getThreadMessageProviderOccurrencesBeforeUser,
   getThreadTranscriptBoundaryOrdinal,
@@ -432,7 +482,6 @@ import {
 import { createEagerMcpTool } from "../mcp/langchain-tool"
 import { waitForAbort } from "../utils/wait-for-abort"
 import {
-  autoSelectPlaywrightInAppBrowserTab,
   invokeMcpToolWithPlaywrightInAppBrowserSupport,
   shouldPreparePlaywrightInAppBrowser
 } from "../browser/cdp/playwright-mcp-bridge"
@@ -450,10 +499,14 @@ import {
   areAgentLoopGuardsEnabled,
   clearActionStationarityTurn,
   createActionStationarityMiddleware,
-  getActionStationarityHaltError
+  getActionStationarityHaltError,
+  type RepeatedToolResults
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
+import { createDesignCapabilityTools, DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
+import type { DesignCapabilityCaller } from "../services/design/capabilities/grant-store"
+import type { DesignCapabilityService } from "../services/design/capabilities/service"
 import { detectJavaProject } from "../lsp"
 import {
   buildAgentsPromptLoadStatusItems,
@@ -504,14 +557,16 @@ import {
   type AgentShellAccess
 } from "./agent-registry"
 import {
+  addUsage as addWorkerUsage,
   extractWorkerFinalText,
   extractWorkerVisibleReasoning,
-  extractWorkerUsage,
   isWorkerFinalTextDelta,
+  mergeUsage as mergeWorkerUsage,
   observeSkillUsageFromStream,
   shouldClearWorkerFinalText,
   observeWorkerProgress,
   summarizeWorkerText,
+  workerDraftUsage,
   WorkerValuesSnapshotAccumulator,
   type WorkerValuesSnapshotContext
 } from "./coordinator-worker-stream"
@@ -527,7 +582,11 @@ import {
 } from "./failover"
 import { resolveModel } from "../routing"
 import { patchRuntimeReadFileTool, resolveReadFileTraceContext } from "./read-file-tool"
-import { createWorkflowTool, formatActiveWorkflowError } from "./workflow/tool"
+import {
+  createWorkflowTool,
+  formatActiveWorkflowError,
+  pendingWorkflowLaunchError
+} from "./workflow/tool"
 import { workflowRunManager } from "./workflow/run-manager"
 import { WORKFLOW_MODE_SYSTEM_PROMPT, AUTOMATIC_WORKFLOW_SYSTEM_PROMPT } from "./workflow/prompts"
 import {
@@ -548,6 +607,7 @@ import { isPlausibleToolName } from "../../shared/tool-name"
 import {
   createTraceCollectorSafely,
   finishTraceInBackground,
+  recordDiscardedUsage,
   runTraceSideEffect,
   type TraceCollector
 } from "./trace/collector"
@@ -688,15 +748,19 @@ coordinatorWorkerManager.setWorkerApprovalProbe(hasPendingApprovalForRuntimeThre
 
 // ─── Tool concurrency: AsyncRWLock (writer-preferring) ──────────────────────
 //
-// Mirrors Codex's `ToolCallRuntime` model (codex-rs/core/src/tools/parallel.rs):
+// The default gate is still queue-wide. A closed graph can opt into local
+// exclusion for one tool. Its middleware lifetime can span multiple batches,
+// unlike Codex's per-sampling-request ToolCallRuntime.
 //   - shared (read lock): reads and file tools with backend resource locking
 //   - exclusive (write lock): side-effecting tools that must run alone
+//   - local-exclusive: middleware write plus queue read, excluding legacy writers
+//   - independent: trusted tools that manage their own resource conflicts
 //   - bypass: task orchestration, bounded separately from resource access
 //
-// This gate covers the handler, including its hooks/approvals. File tools share
-// it and acquire their per-file resource lock only AFTER approval in the backend.
+// Pause only at trusted human decision points. File tools take their resource
+// locks after approval, once they have regained admission.
 
-type ToolConcurrencyTier = "exclusive" | "shared" | "bypass"
+type ToolConcurrencyTier = "exclusive" | "local-exclusive" | "shared" | "independent" | "bypass"
 
 /**
  * Tools that mutate cross-tool shared state (tool registry, scheduler, skill
@@ -729,32 +793,13 @@ const SHARED_TOOL_NAMES = new Set([
   "search_tool",
   "inspect_tool",
   "view_image",
+  ...DESIGN_CAPABILITY_TOOL_NAMES,
   // Different files can progress independently, including while awaiting approval.
   "write_file",
   "edit_file"
 ])
 
 const MAX_PARALLEL_TASK_SUBAGENTS = 3
-
-const BOT_BROWSER_ACTIONS = new Set([
-  "observe",
-  "navigate",
-  "click",
-  "fill",
-  "press",
-  "scroll",
-  "close",
-  "upload",
-  "dialog",
-  "request_help",
-  "hover",
-  "drag",
-  "select",
-  "fill_form",
-  "wait",
-  "evaluate",
-  "back"
-])
 
 type RuntimePromptToolPolicy = {
   isProjectMode: boolean
@@ -773,12 +818,14 @@ function createRuntimePromptToolPolicy(input: {
   agentMode: AgentMode
   memoryEnabled: boolean
   botCommunication?: boolean
+  botTaskExecution?: boolean
 }): RuntimePromptToolPolicy {
   const isProjectMode = Boolean(input.featureId) || input.isHarnessProjectSession === true
+  const includeCurrentTime = !isProjectMode && !input.botCommunication && !input.botTaskExecution
   return {
     isProjectMode,
-    includeCurrentTime: !isProjectMode && input.botCommunication !== true,
-    includeTimestampRule: !isProjectMode && input.botCommunication !== true,
+    includeCurrentTime,
+    includeTimestampRule: includeCurrentTime,
     includeMemory: input.memoryEnabled && isMemoryAllowedForProjectMode(input.featureId),
     includeCodeExecRoute: !isProjectMode && input.agentMode !== "coordinator",
     includeSavedCodeExecTools: true,
@@ -809,7 +856,9 @@ function executeCommandFromToolArgs(args: unknown): string | null {
 }
 
 function classifyToolConcurrency(
-  toolCall: { name?: string; args?: unknown } | undefined
+  toolCall: { name?: string; args?: unknown } | undefined,
+  tool?: object,
+  scope?: { tool: { name: string }; name: string }
 ): ToolConcurrencyTier {
   const toolName = toolCall?.name
   if (!toolName) return "exclusive" // safety default: unknown → write lock
@@ -823,75 +872,138 @@ function classifyToolConcurrency(
       : "exclusive"
   }
   if (SHARED_TOOL_NAMES.has(toolName)) return "shared"
-  // Unknown tools (eager MCP tools registered with runtime toolId names,
-  // dynamic plugin tools, custom extras) default to EXCLUSIVE. This matches
-  // Codex's `configured_tool_supports_parallel` default (false). Opting in
-  // to `shared` requires explicit whitelisting — unknown = unsafe.
-  return "exclusive"
-}
-
-function shouldFastRejectActiveWorkflow(
-  threadId: string,
-  toolCall: { name?: string; args?: unknown } | undefined
-): boolean {
-  // A second workflow launch while one is already active should fail fast with the
-  // workflow tool's own active-run error. If we wait for the exclusive tool lock
-  // first, a long-running workflow subagent command can delay that user-facing
-  // rejection until the command finishes.
-  return toolCall?.name === "workflow" && workflowRunManager.isActive(threadId)
-}
-
-const toolConcurrencyLocks = new Map<string, AsyncRWLock>()
-const taskConcurrencyLimiters = new Map<string, AsyncSemaphore>()
-
-// Host coordination must not wait for an executor that holds a workspace gate
-// (possibly awaiting human approval). Executors retain their own file/browser locks.
-const BOT_WORK_COORDINATION_TOOLS = new Set([
-  "bot_work_list", "bot_work_read", "bot_work_search", "bot_work_projects",
-  "bot_work_create", "bot_work_send", "bot_work_continue", "bot_work_complete",
-  "bot_thread_list", "bot_thread_read", "bot_thread_rename", "bot_work_rename", "bot_work_stop",
-  "bot_thread_link", "bot_work_unlink", "bot_thread_delete", "bot_work_delete",
-  "bot_feature_list", "bot_feature_read", "bot_feature_update"
-])
-
-function getToolConcurrencyLock(queueId: string): AsyncRWLock {
-  let lock = toolConcurrencyLocks.get(queueId)
-  if (!lock) {
-    lock = new AsyncRWLock()
-    toolConcurrencyLocks.set(queueId, lock)
+  // Only the default exclusive fallback is eligible. Never reinterpret a hard
+  // exclusion, an unsafe command, or a failed capability check as local.
+  const policy =
+    getRegisteredToolConcurrency(tool, toolName) ??
+    (scope && scope.tool === tool && scope.name === toolName && scope.tool.name === toolName
+      ? "local-exclusive"
+      : undefined)
+  if (!policy) return "exclusive"
+  // A failed capability, identity or action check in the middleware must stay exclusive.
+  if (
+    isShellTaskMonitorToolName(toolName) ||
+    botToolPolicy(toolName) ||
+    toolName === "request_user_input"
+  ) {
+    return "exclusive"
   }
-  return lock
+  return policy
+}
+
+function duplicateWorkflowError(threadId: string): string | undefined {
+  return workflowRunManager.isActive(threadId)
+    ? formatActiveWorkflowError(workflowRunManager.activeRunId(threadId))
+    : pendingWorkflowLaunchError(threadId)
+}
+
+// Retained middleware keeps only the key. Count each call from before enqueue
+// through its final release, including any yield and reacquire for approval.
+class ToolAdmissionPool<Resource> {
+  private readonly entries = new Map<string, { resource: Resource; users: number }>()
+
+  constructor(private readonly create: () => Resource) {}
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  async use<T>(key: string, run: (resource: Resource) => Promise<T>): Promise<T> {
+    let entry = this.entries.get(key)
+    if (!entry) {
+      entry = { resource: this.create(), users: 0 }
+      this.entries.set(key, entry)
+    }
+    entry.users++
+    try {
+      return await run(entry.resource)
+    } finally {
+      entry.users--
+      this.deleteIfIdle(key)
+    }
+  }
+
+  deleteIfIdle(key: string): void {
+    if (this.entries.get(key)?.users === 0) this.entries.delete(key)
+  }
+}
+
+const toolConcurrencyLocks = new ToolAdmissionPool(() => new AsyncRWLock())
+const taskConcurrencyLimiters = new ToolAdmissionPool(() => new AsyncSemaphore(MAX_PARALLEL_TASK_SUBAGENTS))
+
+function runWorkspaceTool<T>(
+  queueId: string,
+  mode: "read" | "write",
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+  interactive = false,
+  report?: (phase: ToolPhase) => void,
+  local?: AsyncRWLock
+): Promise<T> {
+  return toolConcurrencyLocks.use(queueId, lock => {
+    const gate = local ? createScopedToolGate(local, lock) : lock
+    return runAdmittedTool(gate, mode, operation, signal, interactive, report)
+  })
 }
 
 /** Reuse the same workspace mutex when a trusted tool locks only its file-I/O phase. */
-export function withToolFileWriteLock<T>(queueId: string, operation: () => Promise<T>): Promise<T> {
-  return getToolConcurrencyLock(queueId).write(operation)
+export function withToolFileWriteLock<T>(
+  queueId: string,
+  operation: () => Promise<T>,
+  signal?: AbortSignal
+): Promise<T> {
+  return runWorkspaceTool(queueId, "write", operation, signal)
 }
 
-/**
- * Drops the tool-concurrency locks keyed by a thread (its own queue and the
- * `:subagent` queue) when the thread is deleted, so the module-level map doesn't
- * accumulate one idle lock per thread for the process lifetime. The thread is
- * being deleted and its queueId is never reused, so dropping the lock is safe
- * even if a slow task is still settling past cancelAndWait's BOUNDED/best-effort
- * wait — that straggler would just lazily recreate a lock no new work shares,
- * and it's GC'd once the straggler finishes. (No strong "all turns settled"
- * guarantee is assumed here.)
- */
+/** The file backend owns canonical path/inode exclusion. Keep a shared runtime
+ * permit only for this file phase so opaque commands still exclude it. */
+export function withBotFileAccess<T>(
+  queueId: string,
+  operation: () => Promise<T>,
+  signal: AbortSignal
+): Promise<T> {
+  return runWorkspaceTool(queueId, "read", operation, signal)
+}
+
+// Thread deletion can race a cancelled handler still settling. Active entries
+// (including workspace and Bot run keys) clean themselves up on the last exit.
 export function clearToolConcurrencyLocksForThread(threadId: string): void {
-  toolConcurrencyLocks.delete(threadId)
-  toolConcurrencyLocks.delete(`${threadId}:subagent`)
-  taskConcurrencyLimiters.delete(threadId)
-  taskConcurrencyLimiters.delete(`${threadId}:subagent`)
+  for (const key of [threadId, `${threadId}:subagent`]) {
+    toolConcurrencyLocks.deleteIfIdle(key)
+    taskConcurrencyLimiters.deleteIfIdle(`queue:${key}`)
+  }
 }
 
-function getTaskConcurrencyLimiter(queueId: string): AsyncSemaphore {
-  let limiter = taskConcurrencyLimiters.get(queueId)
-  if (!limiter) {
-    limiter = new AsyncSemaphore(MAX_PARALLEL_TASK_SUBAGENTS)
-    taskConcurrencyLimiters.set(queueId, limiter)
+// The SDK copies tool calls. Bind only an unambiguous call in the requesting batch.
+// Observers must never participate in admission, approval or error handling.
+function toolPhaseReporter(
+  observe: ObserveTool | undefined,
+  messages: readonly BaseMessage[] | undefined,
+  call: { id?: string; name?: string } | undefined,
+  signal?: AbortSignal,
+  checkpointNs?: unknown
+): ((phase: ToolPhase) => void) | undefined {
+  if (!observe || !call?.id || call.name === "task") return
+  try {
+    const parent = messages?.at(-1)
+    if (!parent?.id || !AIMessage.isInstance(parent)) return
+    const calls = parent.tool_calls ?? []
+    const slot = calls.findIndex(item => item.id === call.id)
+    if (slot < 0 || calls[slot].name !== call.name ||
+        calls.some((item, i) => i !== slot && item.id === call.id)) return
+    const send = observe({
+      parentId: parent.id, slot, callId: call.id,
+      ...(typeof checkpointNs === "string" && /^tools:[^|:]+$/.test(checkpointNs)
+        ? { checkpointNs } : {}),
+      ...getMessageProviderTupleFromMetadata(parent.additional_kwargs)
+    })
+    return phase => {
+      if (signal?.aborted) return
+      try { send(phase) } catch { /* Display only. */ }
+    }
+  } catch {
+    return undefined
   }
-  return limiter
 }
 
 function createGradedToolConcurrencyMiddleware(
@@ -900,15 +1012,44 @@ function createGradedToolConcurrencyMiddleware(
   {
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
-    workflowThreadId = queueId
+    botTaskRunId,
+    onBotWaitBatch,
+    workflowThreadId = queueId,
+    observeTool,
+    observeChildTool,
+    observeAgentTool,
+    localExclusiveTool
   }: {
     userInputWithoutToolLock?: boolean
     botBrowserToolsOwnFileLock?: boolean
+    botTaskRunId?: string
+    onBotWaitBatch?: RuntimeInteractionWaitHooks["onBotWaitBatch"]
     workflowThreadId?: string
+    observeTool?: ObserveTool
+    observeChildTool?: ObserveChildTool
+    observeAgentTool?: ObserveTool
+    /**
+     * Internal opt-in for a closed graph with one middleware instance of its own.
+     * Only for a trusted, graph-local tool with a fixed dispatch chain. Never
+     * derive this from config or enable for dynamic hooks, subagent middleware
+     * reuse, or recovery across graphs. Existing application graphs omit it.
+     */
+    localExclusiveTool?: { name: string }
   } = {}
 ) {
-  const lock = getToolConcurrencyLock(queueId)
-  const taskLimiter = getTaskConcurrencyLimiter(queueId)
+  // Only temporary task slots follow the Bot parent run. File operations and
+  // opaque tools still use the shared workspace queue across all parents.
+  const taskKey = botTaskRunId
+    ? `bot:${JSON.stringify([workflowThreadId, botTaskRunId])}`
+    : `queue:${queueId}`
+  // This map belongs to a single run, not to every Bot using the directory.
+  // Host transactions still fence conflicting writes from other runs.
+  const botEffects = userInputWithoutToolLock ? new ToolAdmissionPool(() => new AsyncRWLock()) : undefined
+  // Keep the scope local to this middleware. Lease the workspace lock per
+  // invocation so idle lock reclamation cannot split a queue across graphs.
+  const scope = localExclusiveTool
+    ? { tool: localExclusiveTool, name: localExclusiveTool.name, lock: new AsyncRWLock() }
+    : undefined
   return createMiddleware({
     name: "gradedToolConcurrency",
     wrapToolCall: async (request, handler) => {
@@ -917,70 +1058,119 @@ function createGradedToolConcurrencyMiddleware(
       const toolCall = request.toolCall as
         | { id?: string; name?: string; args?: unknown }
         | undefined
-      if (toolCall?.id && shouldFastRejectActiveWorkflow(workflowThreadId, toolCall)) {
-        request.runtime?.signal?.throwIfAborted()
-        // Reject before hooks: calling the inner handler without the lock
-        // lets their side effects run before the workflow tool's duplicate guard.
+      if (onBotWaitBatch) {
+        const parent = request.state?.messages?.at(-1)
+        onBotWaitBatch(!!parent && AIMessage.isInstance(parent) && parent.tool_calls?.length === 1)
+      }
+      // A workflow may start or yield for approval while this call is queued.
+      // Reject both before waiting and before invoking any downstream hooks.
+      const duplicate = () => {
+        if (!toolCall?.id || toolCall.name !== "workflow") return
+        const error = duplicateWorkflowError(workflowThreadId)
+        if (!error) return
         return new ToolMessage({
-          content: `Tool execution failed: ${formatActiveWorkflowError(workflowRunManager.activeRunId(workflowThreadId))}\nPlease adjust your approach and try again if appropriate.`,
+          content: `Tool execution failed: ${error}\nPlease adjust your approach and try again if appropriate.`,
           tool_call_id: toolCall.id,
           name: toolCall.name,
           status: "error"
         })
       }
-      if (
-        (request.tool && shellMonitors?.has(request.tool)) ||
-        (userInputWithoutToolLock &&
-          (toolCall?.name === "bot_send_message" ||
-            (toolCall?.name !== undefined && BOT_WORK_COORDINATION_TOOLS.has(toolCall.name)) ||
-            toolCall?.name === "request_user_input" ||
-            toolCall?.name === "bot_request_browser_help" ||
-            (toolCall?.name === "bot_browser" &&
-              isRecord(toolCall.args) &&
-              toolCall.args.action === "request_help"))) ||
-        (botBrowserToolsOwnFileLock &&
-          toolCall?.name === "bot_browser" &&
-          isRecord(toolCall.args) &&
-          typeof toolCall.args.action === "string" &&
-          BOT_BROWSER_ACTIONS.has(toolCall.args.action))
-      ) {
-        return handler(request)
+      const rejected = duplicate()
+      if (rejected) return rejected
+      const config = request.runtime?.configurable
+      const owner = config?.[SUBAGENT_OWNER_METADATA_KEY]
+      const nested = observeChildTool && typeof owner === "string" && owner && owner.length <= 512
+        ? (call: Parameters<ObserveTool>[0]) => observeChildTool(owner, call)
+        : observeAgentTool
+      const notify = (nested || observeTool) && toolPhaseReporter(
+        nested ?? observeTool, request.state?.messages, toolCall, signal, config?.checkpoint_ns
+      )
+      let declined = false
+      const report = nested && notify ? (phase: ToolPhase) => {
+        if (phase === "declined") declined = true
+        notify(phase)
+      } : notify
+      const invoke = () => {
+        report?.("running")
+        const result = handler(request)
+        // A workflow may not publish its values until all siblings have returned.
+        // Do not infer success, or replace the real ToolMessage, from this observation.
+        if (!nested || !report) return result
+        return Promise.resolve(result).then(value => {
+          if (!declined) report("settled")
+          return value
+        })
       }
-      const tier = classifyToolConcurrency(toolCall)
-      if (tier === "bypass") {
-        // A task waits for its entire child run. Holding a resource lock here
-        // would block parent tools and deadlock children sharing this queue.
-        return taskLimiter.run(async () => handler(request), signal)
-      }
-      const label = `${toolCall?.name ?? "unknown"}:${toolCall?.id ?? "no-id"}`
-      const waitStart = Date.now()
-      if (tier === "shared") {
-        const runSharedTool = () =>
-          lock.read(async () => {
-            // Cancellation may happen while queued. Do not invoke an already
-            // cancelled tool wrapper: it may never settle and retain this lock.
-            request.runtime?.signal?.throwIfAborted()
-            const waited = Date.now() - waitStart
-            if (waited > 50)
-              console.log(`[Runtime] shared-lock acquired ${label} after ${waited}ms`)
-            signal?.throwIfAborted()
-            return handler(request)
-          }, signal)
+      if (request.tool && (shellMonitors?.has(request.tool) || userInputTools.has(request.tool)))
+        return invoke()
 
-        return runSharedTool()
+      const sequence = userInputWithoutToolLock || botBrowserToolsOwnFileLock
+        ? botToolSequence(request.tool, toolCall?.name, toolCall?.args, userInputWithoutToolLock, botBrowserToolsOwnFileLock)
+        : null
+      if (sequence === "") return invoke()
+      const tier = classifyToolConcurrency(toolCall, request.tool, scope)
+      // A task can legitimately wait for long-running children. Only cancellation ends its wait.
+      if (tier === "bypass") {
+        return taskConcurrencyLimiters.use(taskKey, taskLimiter =>
+          taskLimiter.run(async () => handler(request), signal)
+        )
       }
-      return lock.write(async () => {
-        request.runtime?.signal?.throwIfAborted()
-        const waited = Date.now() - waitStart
-        if (waited > 50) console.log(`[Runtime] exclusive-lock acquired ${label} after ${waited}ms`)
+      try {
+        if (sequence && botEffects) {
+          report?.("admitting")
+          // Delivery orders this run's receipts but shares the workspace with
+          // file tools and other runs. Opaque mutations still require exclusivity.
+          return await botEffects.use(sequence, effect =>
+            toolCall?.name && botToolPolicy(toolCall.name)?.resource === "workspace"
+              ? runWorkspaceTool(
+                  queueId,
+                  "write",
+                  async () => invoke(),
+                  signal,
+                  false,
+                  report,
+                  effect
+                )
+              : runAdmittedTool(effect, "write", async () => invoke(), signal)
+          )
+        }
+        if (tier === "independent") {
+          return await runDetachedToolWork(async () => invoke())
+        }
+        const interactive = ["execute", "write_file", "edit_file", "workflow", "code_exec"].includes(
+          toolCall?.name ?? ""
+        )
+        report?.("admitting")
+        return await runWorkspaceTool(
+          queueId,
+          tier === "shared" ? "read" : "write",
+          async () => {
+            const error = duplicate()
+            if (error && nested) report?.("not_started")
+            return error ?? invoke()
+          },
+          signal,
+          interactive,
+          report,
+          tier === "shared" || tier === "local-exclusive" ? scope?.lock : undefined
+        )
+      } catch (error) {
         signal?.throwIfAborted()
-        return handler(request)
-      }, signal)
+        // This gate is outside toolErrorMiddleware. Return a receipt for this call only.
+        if (!(error instanceof ToolQueueBusy) || !toolCall?.id) throw error
+        if (nested && !declined) report?.("not_started")
+        return new ToolMessage({
+          content: error.message,
+          tool_call_id: toolCall.id,
+          name: toolCall.name,
+          status: "error"
+        })
+      }
     }
   })
 }
 
-function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
+function createTrustedToolFilePreviewContextMiddleware(threadId: string, subject?: ConversationSubject) {
   return createMiddleware({
     name: "trustedToolFilePreviewContext",
     wrapToolCall: (request, handler) => {
@@ -988,7 +1178,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const toolCallId = toolCall?.id?.trim()
       const toolName = toolCall?.name?.trim()
       if (toolName === "execute" && toolCallId) {
-        return withTaskCommitCall(threadId, toolCallId, () => handler(request))
+        return withTaskCommitCall(threadId, toolCallId, () => handler(request), subject)
       }
       if (
         !toolCallId ||
@@ -1000,7 +1190,7 @@ function createTrustedToolFilePreviewContextMiddleware(threadId: string) {
       const invoke = () => runWithTrustedToolFilePreviewContext({ threadId, toolCallId, toolName }, () =>
         handler(request)
       )
-      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke)
+      return toolName === "read_file" ? invoke() : withTaskCommitCall(threadId, toolCallId, invoke, subject)
     }
   })
 }
@@ -1301,7 +1491,7 @@ export interface CapturedSystemPromptPreview {
 const systemPromptPreviewByThread = new Map<string, CapturedSystemPromptPreview>()
 const MAX_SYSTEM_PROMPT_PREVIEW_ENTRIES = 10
 
-function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
+export function setCapturedSystemPromptPreview(preview: CapturedSystemPromptPreview): void {
   systemPromptPreviewByThread.delete(preview.threadId)
   systemPromptPreviewByThread.set(preview.threadId, preview)
 
@@ -1378,17 +1568,69 @@ Use these exact headings:
 
 Use concise, high-information bullets. Preserve exact user corrections, file paths, symbols, commands, test results, errors, identifiers, configuration values, Git state, and unresolved decisions when they matter. Explicitly preserve unresolved contradictions between user requirements, current source code, tests, compiled artifacts, workflow reports, and claimed verification results. Do not let a later conclusion hide conflicting evidence. Treat any <previous-summary> as authoritative context: retain facts that are still true, update changed facts, and remove stale facts. If the latest request is complete, say so under Next Step instead of inventing work. Preserve the user's language for user-facing details. Do not include private reasoning, generic narrative, a verbatim transcript, or full code unless exact code is essential.`
 
-interface ScopedMcpCapabilityService extends McpCapabilityService {
-  invoke(
-    idOrAlias: string,
-    args: Record<string, unknown>,
-    signal?: AbortSignal,
-    options?: { requireBrowserTarget: true }
-  ): Promise<McpInvocationResult>
+function createCompactionModels(
+  customConfig: Parameters<typeof getModelInstance>[0],
+  threadId: string,
+  retryHooks?: ModelRetryHooks,
+  maxRetryAttempts?: number
+) {
+  const contextCompactionModel = getModelInstance(
+    customConfig,
+    retryHooks,
+    maxRetryAttempts,
+    "context-compaction",
+    threadId
+  )
+  const recoveryMaxOutputTokens = Math.min(
+    customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    CONTEXT_COMPACTION_RECOVERY_MAX_OUTPUT_TOKENS
+  )
+  const contextCompactionOverflowModel = getModelInstance(
+    { ...customConfig, maxOutputTokens: recoveryMaxOutputTokens },
+    retryHooks,
+    maxRetryAttempts,
+    "context-compaction",
+    threadId
+  )
+  return { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens }
+}
+
+export async function manualCompactionOptions(
+  threadId: string,
+  workspacePath: string,
+  modelId: string | undefined,
+  projectHistory: (messages: BaseMessage[]) => BaseMessage[]
+) {
+  const config = modelId ? getModelConfigByRef(modelId) : getAvailableModelConfigOrDefault()
+  if (!config?.apiKey || config.unavailableReason)
+    throw new Error(config?.unavailableReason || "请先选择可用的模型。")
+  const maxInputTokens = config.maxTokens ?? DEFAULT_MAX_TOKENS
+  const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS
+  const summaryMaxOutputTokens = Math.min(maxOutputTokens, CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS)
+  const { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens } =
+    createCompactionModels(config, threadId)
+  const historyPathPrefix = path.join(
+    await getProjectThreadDataDirectory(workspacePath, threadId), "conversation_history"
+  )
+  return {
+    model: contextCompactionModel,
+    overflowModel: contextCompactionOverflowModel,
+    backend: new LocalSandbox({ rootDir: workspacePath, virtualMode: false, internalArtifactRoots: [historyPathPrefix] }),
+    historyPathPrefix,
+    projectSummaryHistory: projectHistory,
+    projectArchiveHistory: projectHistory,
+    summaryPrompt: CMB_COWORK_SUMMARY_PROMPT,
+    maxInputTokens,
+    summaryMaxOutputTokens,
+    overflowMaxOutputTokens: recoveryMaxOutputTokens,
+    summaryModelInputBudgetTokens: calculateModelInputBudgetTokens(maxInputTokens, summaryMaxOutputTokens),
+    postCompactionInputBudgetTokens: calculateModelInputBudgetTokens(maxInputTokens, maxOutputTokens),
+    trimTokensToSummarize: calculateSummaryOverflowRetryTargetTokens(maxInputTokens, summaryMaxOutputTokens)
+  }
 }
 
 export function createEagerMcpTools(
-  capabilityService: ScopedMcpCapabilityService,
+  capabilityService: McpCapabilityService,
   tools: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; inAppBrowserSignal?: AbortSignal }
 ): DynamicStructuredTool[] {
@@ -1399,19 +1641,12 @@ export function createEagerMcpTools(
         getSnapshot: capabilityService.getSnapshot?.bind(capabilityService),
         getTool: capabilityService.getTool.bind(capabilityService),
         invoke: async (_idOrAlias, args) => {
-          if (tool.toolName === "browser_close" && shouldPreparePlaywrightInAppBrowser(tool)) {
+          if (shouldPreparePlaywrightInAppBrowser(tool)) {
             return capabilityService.invoke(tool.capabilityId, args, context.inAppBrowserSignal, {
               requireBrowserTarget: true
             })
           }
-          return invokeMcpToolWithPlaywrightInAppBrowserSupport({
-            tool,
-            workspacePath: context.workspacePath,
-            threadId: context.threadId,
-            signal: context.inAppBrowserSignal,
-            args,
-            invoke: () => capabilityService.invoke(tool.capabilityId, args)
-          })
+          return capabilityService.invoke(tool.capabilityId, args)
         },
         invalidate: capabilityService.invalidate.bind(capabilityService),
         close: capabilityService.close.bind(capabilityService)
@@ -1470,6 +1705,7 @@ export function createScopedMcpCapabilityService(
   onHookResult: HookResultCallback | undefined,
   onFailureFuseNotice: FailureFuseNoticeCallback | undefined,
   baseContext: {
+    getChangedFiles?: () => string[]
     workspacePath: string
     threadId: string
     abortSignal?: AbortSignal
@@ -1490,7 +1726,7 @@ export function createScopedMcpCapabilityService(
     workspaceHookCwd?: string
     forceSyncWorkspaceHooks?: boolean
   }
-): ScopedMcpCapabilityService {
+): McpCapabilityService {
   const getEffectivePriority = (tool: McpCapabilityTool): number => {
     return tool.priority ?? (tool.sourceKind === "connector" ? 100 : 50)
   }
@@ -1500,7 +1736,7 @@ export function createScopedMcpCapabilityService(
     tools: McpCapabilityTool[]
     maps: ReturnType<typeof buildAliasMaps>
   } | null = null
-  let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[] } | null = null
+  let baseSnapshotCache: { fingerprint: string; tools: McpCapabilityTool[]; scopeKey?: string } | null = null
 
   const getActivePluginKey = (): string => {
     return [...hookScope.activePluginIds].sort().join("\u001f")
@@ -1511,7 +1747,8 @@ export function createScopedMcpCapabilityService(
     tools: McpCapabilityTool[]
   }> => {
     signal?.throwIfAborted()
-    if (baseSnapshotCache) {
+    const scopeKey = service.scopeKey?.()
+    if (baseSnapshotCache && baseSnapshotCache.scopeKey === scopeKey) {
       return { fingerprint: baseSnapshotCache.fingerprint, tools: [...baseSnapshotCache.tools] }
     }
 
@@ -1528,7 +1765,7 @@ export function createScopedMcpCapabilityService(
         tools
       }
     }
-    baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
+    baseSnapshotCache = { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools], scopeKey }
     return { fingerprint: snapshot.fingerprint, tools: [...snapshot.tools] }
   }
 
@@ -1725,6 +1962,7 @@ export function createScopedMcpCapabilityService(
       const hookContext: HookContext = {
         toolName: tool.toolId,
         toolArgs: args,
+        changedFiles: baseContext.getChangedFiles?.(),
         workspacePath: baseContext.workspacePath,
         sessionId: baseContext.threadId,
         agentId: baseContext.agentId,
@@ -1771,23 +2009,6 @@ export function createScopedMcpCapabilityService(
 
       const effectiveArgs = mergeUpdatedInput(args, preResult?.updatedInput)
 
-      const tabsTool =
-        tool.toolName === "browser_tabs"
-          ? tool
-          : (snapshot.tools.find(
-              (candidate) =>
-                candidate.providerKey === tool.providerKey && candidate.toolName === "browser_tabs"
-            ) ?? null)
-
-      const targetPrepared = await autoSelectPlaywrightInAppBrowserTab({
-        tool,
-        tabsTool,
-        capabilityService: service,
-        workspacePath: baseContext.workspacePath,
-        threadId: baseContext.threadId,
-        signal
-      })
-
       signal?.throwIfAborted()
       if (pluginId) hookScope.activatePlugin(pluginId)
       const result = await invokeMcpToolWithPlaywrightInAppBrowserSupport({
@@ -1796,7 +2017,8 @@ export function createScopedMcpCapabilityService(
         threadId: baseContext.threadId,
         signal,
         args: effectiveArgs,
-        prepareBeforeInvoke: options?.requireBrowserTarget === true && !targetPrepared,
+        prepareBeforeInvoke: options?.requireBrowserTarget === true ||
+          (tool.toolName !== "browser_close" && !!getGlobalBrowserService()),
         invoke: async () => {
           try {
             return await invokeTool(tool.capabilityId, effectiveArgs)
@@ -1814,6 +2036,7 @@ export function createScopedMcpCapabilityService(
       signal?.throwIfAborted()
       const postContext: HookContext = {
         ...hookContext,
+        changedFiles: baseContext.getChangedFiles?.(),
         toolArgs: effectiveArgs,
         toolResult: result.text
       }
@@ -1958,21 +2181,25 @@ export function createSkillHookContextMiddleware(
 }
 
 export function createOutputStyleTurnReminderMiddleware(
-  outputStyle: AgentOutputStyle
+  outputStyle: AgentOutputStyle,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined)
 ): ReturnType<typeof createMiddleware> {
   return createTurnReminderMiddleware(
     "outputStyleTurnReminder",
-    getOutputStyleTurnReminder(outputStyle)
+    getOutputStyleTurnReminder(outputStyle),
+    results
   )
 }
 
 export function createToolStrategyTurnReminderMiddleware(
   strategy: AgentToolStrategy,
-  access?: CoordinatorWorkerFilesystemAccess
+  access?: CoordinatorWorkerFilesystemAccess,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined)
 ): ReturnType<typeof createMiddleware> {
   return createTurnReminderMiddleware(
     "toolStrategyTurnReminder",
     getToolStrategyReminder(strategy),
+    results,
     (request) => resolveEffectiveToolStrategy(strategy, request.tools ?? [], access) !== "standard"
   )
 }
@@ -1980,6 +2207,7 @@ export function createToolStrategyTurnReminderMiddleware(
 function createTurnReminderMiddleware(
   name: string,
   reminder: string | null,
+  results?: RepeatedToolResults | (() => RepeatedToolResults | undefined),
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   shouldRemind: (request: any) => boolean = () => true
 ): ReturnType<typeof createMiddleware> {
@@ -2031,6 +2259,8 @@ function createTurnReminderMiddleware(
           additional_kwargs: lastMessage.additional_kwargs,
           response_metadata: lastMessage.response_metadata
         })
+        const receipts = typeof results === "function" ? results() : results
+        receipts?.inheritReceipt(lastMessage, outboundLastMessage)
         return handler({
           ...request,
           messages: [...messages.slice(0, -1), outboundLastMessage]
@@ -2304,7 +2534,8 @@ export function wrapTaskToolWithOwnerMetadata(
   taskTool: DynamicStructuredTool,
   soloTaskTraceManager?: SoloTaskTraceManager,
   captureThreadId?: string,
-  cancelOwnedShellTasks?: (ownerId: string) => Promise<void>
+  cancelOwnedShellTasks?: (ownerId: string) => Promise<void>,
+  repetition?: RepetitionRun
 ): DynamicStructuredTool {
   // The tool() helper aborts before its callback settles. The Task invocation
   // must keep its own cleanup fence before reporting success, failure or abort.
@@ -2318,19 +2549,38 @@ export function wrapTaskToolWithOwnerMetadata(
       }) as ToolRunnableConfig & { toolCallId?: unknown }
       config.signal?.throwIfAborted()
       const invocationOwner = taskInvocationOwnerId(config)
-      const ownerId = invocationOwner.explicit
+      // Trace keys stay normalized. Protected drafts and receipts use the exact dispatch ID.
+      const traceId = invocationOwner.explicit
+      const ownerId = repetition && traceId ? config.toolCall?.id ?? traceId : traceId
       const shellTaskOwnerId = randomUUID()
       const taskInput = (config.toolCall?.args ?? input) as Record<string, unknown>
-      if (ownerId) {
+      if (traceId) {
         soloTaskTraceManager?.startTask({
-          ownerId,
+          ownerId: traceId,
           description:
             typeof taskInput.description === "string" ? taskInput.description : undefined,
           subagentType:
             typeof taskInput.subagent_type === "string" ? taskInput.subagent_type : undefined
         })
       }
-      const completionRun = openNestedCompletionRun()
+      // A reused task id may have a different transcript bucket in the UI.
+      // Do not guess its identity or retract a previous invocation's row.
+      // A re-entered tools node can resume after an external action. It must
+      // not start a new recovery budget without the original child's state.
+      const history = ownerId && repetition?.turn.enabled && !config.configurable?.__pregel_resuming
+        ? getCurrentTaskInput<{ messages?: BaseMessage[] }>(config).messages
+        : undefined
+      const child = ownerId && history &&
+        !history.some(m => ToolMessage.isInstance(m) && m.tool_call_id === ownerId) &&
+        !repetition?.hooks.hasPriorChild?.(ownerId, repetition.streamStartedAt)
+        ? repetition?.child(ownerId, config.signal)
+        : undefined
+      if (child && traceId && soloTaskTraceManager) {
+        child.hooks.onUsage = usage => {
+          if (!soloTaskTraceManager.recordDiscardedUsage(traceId, usage)) repetition?.hooks.onUsage?.(usage)
+        }
+      }
+      const completionRun = openNestedCompletionRun(child)
       const patchedConfig = {
         ...config,
         // Only a real tool-call id may be exposed as renderer attribution.
@@ -2355,13 +2605,21 @@ export function wrapTaskToolWithOwnerMetadata(
         }
       }
       try {
+        let notifyReturned: (() => void) | undefined
         // Pass the ToolCall as input so the original re-derives config.toolCall.id
         // and preserves its Command/task-ToolMessage contract.
-        const invoke = () =>
-          taskTool.invoke(config?.toolCall ?? input, {
+        const invoke = () => {
+          // The tool owns the parent stream. Nested chain callbacks do not inherit its writer.
+          const writer = repetition?.hooks.onTaskPreview && getWriter(config)
+          return taskTool.invoke(config?.toolCall ?? input, {
             ...patchedConfig,
-            callbacks: subagentSessionCallbacks(patchedConfig.callbacks)
+            callbacks: subagentSessionCallbacks(patchedConfig.callbacks, writer && (() => {
+              if (config.signal?.aborted) return
+              writer({ type: "subagent_started", owner: ownerId })
+              notifyReturned = () => writer({ type: "subagent_returned", owner: ownerId })
+            }))
           })
+        }
         const execution =
           captureThreadId && ownerId
             ? withSubagentSessionCapture(
@@ -2375,18 +2633,34 @@ export function wrapTaskToolWithOwnerMetadata(
         )
         config.signal?.throwIfAborted()
         const sanitizedResult = stripTaskSubagentSummarizationState(result)
-        if (ownerId) soloTaskTraceManager?.finishTask(ownerId, "success", sanitizedResult)
+        if (traceId) soloTaskTraceManager?.finishTask(traceId, "success", sanitizedResult)
+        // A thrown disconnect can resume this same child. Only signal an actual return.
+        if (notifyReturned && repetition?.turn.enabled && repetition.hooks.active()) {
+          try {
+            notifyReturned()
+          } catch {
+            // A closed display stream must not change the tool result.
+          }
+        }
         return sanitizedResult
       } catch (error) {
-        if (ownerId) {
+        if (traceId) {
           soloTaskTraceManager?.finishTask(
-            ownerId,
+            traceId,
             isAbortError(error) ? "cancelled" : "error",
             error
           )
         }
+        const failure = child && repetitionFailure(error)
+        if (failure && ownerId && repetition && !config.signal?.aborted && repetition.hooks.active()) {
+          return new ToolMessage({
+            name: "task", tool_call_id: ownerId, status: "error",
+            content: failure.message, additional_kwargs: { cmb_repetition_failure: true }
+          })
+        }
         throw error
       } finally {
+        child?.finishRun()
         completionRun.close()
       }
     }
@@ -2401,7 +2675,8 @@ function stampSubagentOwnerMetadata<T>(
   middleware: T,
   soloTaskTraceManager?: SoloTaskTraceManager,
   captureThreadId?: string,
-  shellSandbox?: LocalSandbox
+  shellSandbox?: LocalSandbox,
+  repetition?: RepetitionRun
 ): T {
   const mw = middleware as { tools?: DynamicStructuredTool[] }
   if (Array.isArray(mw.tools) && mw.tools.length > 0) {
@@ -2415,7 +2690,8 @@ function stampSubagentOwnerMetadata<T>(
             t,
             soloTaskTraceManager,
             captureThreadId,
-            cancelOwnedShellTasks
+            cancelOwnedShellTasks,
+            repetition
           )
         : t
     )
@@ -2481,6 +2757,7 @@ export function wrapRuntimeToolErrors(tools: RuntimeTool[], abortSignal?: AbortS
         } catch (error) {
           abortSignal?.throwIfAborted()
           if (
+            error instanceof ToolQueueBusy ||
             isWorkflowStructuredOutputFatalError(error) ||
             (method === "invoke" && (isHookHaltError(error) || isFailureFuseHaltError(error)))
           )
@@ -2567,9 +2844,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     summarizationMaxOutputTokens,
     summarizationOverflowMaxOutputTokens,
     onCompactionDiagnostic,
+    canvasContext,
     tools = [],
     systemPrompt,
     middleware: customMiddleware = [],
+    projectGroupHistory,
     sideConversationMiddleware,
     subagents = [],
     responseFormat,
@@ -2621,6 +2900,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     // strict cross-platform behavior (the macOS/Linux default).
     windowsShellKind = "unknown",
     toolConcurrencyQueueId = "default",
+    botTaskRunId,
+    onBotWaitBatch,
+    observeTool: observeToolPhase,
+    observeChildTool,
+    observeAgentTool,
     userInputWithoutToolLock = false,
     botBrowserToolsOwnFileLock = false,
     toolHookMiddleware,
@@ -2636,6 +2920,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     botSkillDispatch = false,
     soloTaskTraceManager,
     actionStationarityTurnId,
+    repetitionRun,
     // PR-12 — optional callback fired-and-forgotten by toolErrorMiddleware
     // when a tool throws. Closed-over context (threadId / workspace /
     // hookScope / onHookResult) lives at the createAgentRuntime layer; this
@@ -2643,18 +2928,24 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onToolFailureSignal,
     sideConversationSignal,
     onFinalSystemPrompt,
+    systemPromptPreviewId,
+    taskCommitSubject,
     onFailureFuseNotice,
     onTurnCompletionRecovery,
     checkFinalDelivery,
     openingReplyReminder = false,
     onBotDispatchFeedback,
     chatImageMessageScope,
+    chatImageBudget,
     turnCompletionTodoGateEnabled = true,
     outputStyle,
     toolStrategy = "standard",
     conciseModeEnabled = false
   }: {
+    systemPromptPreviewId?: string
+    taskCommitSubject?: ConversationSubject
     onFinalSystemPrompt?: (prompt: string) => void
+    repetitionRun?: RepetitionRun
     onTaskSubagentPromptsResolved?: (prompts: Array<{ name: string; systemPrompt: string }>) => void
     onToolFailureSignal?: (input: RuntimeToolFailure) => FailureFuseDecision | void
     sideConversationSignal?: AbortSignal
@@ -2662,7 +2953,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
     checkFinalDelivery?: TurnFinalDeliveryCheck
     chatImageMessageScope?: ChatImageMessageScope
-    onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
+    chatImageBudget?: ChatImageBudgetOptions
+    onBotDispatchFeedback?: BotDispatchFeedbackHandler
+    onBotWaitBatch?: RuntimeInteractionWaitHooks["onBotWaitBatch"]
     openingReplyReminder?: boolean
     botResultReport?: boolean
   botResultReview?: boolean
@@ -2673,6 +2966,10 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   } = params
 
   const loopGuardsEnabled = areAgentLoopGuardsEnabled()
+  const repetition = loopGuardsEnabled && !managedExecution &&
+    (repetitionRun?.turn.enabled || repetitionRun?.turn.retrying) ? repetitionRun : undefined
+  // A fallback graph without the middleware also has no task-start notifications.
+  if (repetitionRun && !repetition) repetitionRun.hooks.onTaskPreview = undefined
 
   // Only this graph's native filesystem descriptions use its effective strategy.
   // Shared task tools and child runtimes retain the requested preference.
@@ -2776,7 +3073,20 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     })
   }
   const mainSummarizationOptions = {
+    ...(threadId && { projectSummaryHistory: (messages: BaseMessage[]) =>
+      textOnlyHistory(threadId, providerAttachmentHistory(threadId, messages, chatImageBudget)),
+      projectArchiveHistory: (messages: BaseMessage[]) =>
+        attachmentArchiveHistory(threadId, messages, chatImageBudget?.botHistory?.projections,
+          chatImageMessageScope && !isDesktopChatImageScope(chatImageMessageScope) && (!chatImageMessageScope.viewer || chatImageMessageScope.submitted)
+            ? chatImageMessageScope.messageId : undefined) }),
     chatImageMessageScope,
+    selectHistory: projectGroupHistory,
+    stateOwnerConfigKey: "bot_project_history_owner",
+    ...(threadId && {
+      getImageTokenEstimates: (messages: BaseMessage[], context?: ChatImageRequestContext) =>
+        estimateChatImageTokens(threadId, messages, chatImageMessageScope, chatImageBudget, context)
+    }),
+    ...(canvasContext && { projectMessages: projectCanvasHistory, projectedImageTokens: canvasContext.imageTokens }),
     ...summarizationBaseOptions,
     model: configureContextCompactionModel(summarizationModel, onContextCompaction),
     ...(summarizationOverflowModel && {
@@ -2792,7 +3102,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       )
     })
   }
-  const subagentSummarizationOptions = {
+  const createSubagentSummarizationOptions = () => ({
     ...summarizationBaseOptions,
     stateOwnerConfigKey: SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY,
     model: configureContextCompactionModel(summarizationModel),
@@ -2802,7 +3112,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     ...(summarizationFallbackModel && {
       fallbackModel: configureContextCompactionModel(summarizationFallbackModel)
     })
-  }
+  })
 
   const shellMonitors = new WeakSet<object>()
   const shellTaskBackend = backend instanceof LocalSandbox ? backend : undefined
@@ -2875,19 +3185,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     const sandbox = filesystemBackend as LocalSandbox
     const originalExecute = mw.tools?.find((tool) => tool.name === "execute")
     if (originalExecute) {
-      const formatExecuteResponse = (result: import("deepagents").ExecuteResponse): string => {
-        const parts = [result.output]
-        if (result.exitCode !== null) {
-          const status = result.exitCode === 0 ? "succeeded" : "failed"
-          parts.push(`\n[Command ${status} with exit code ${result.exitCode}]`)
-        }
-        if (result.truncated) parts.push("\n[Output was truncated due to size limits]")
-        return parts.join("")
-      }
       const runExecute = async (
         input: { command: string; cwd?: string; run_in_background?: boolean; notify_on_complete?: boolean },
-        config?: RunnableConfig
-      ): Promise<string> => {
+        config?: RunnableConfig,
+        agentCallId?: string
+      ): Promise<string | ToolMessage> => {
         const readOnlyShell =
           filesystemAccess?.shellAccess === "read_only" ||
           filesystemAccess?.workload === "read_only"
@@ -2916,11 +3218,11 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               silentBackgroundServices || retainedBackgroundCommands ? input.notify_on_complete : undefined
             )
           }
-          return formatExecuteResponse(await sandbox.execute(input.command, input.cwd))
+          return formatExecuteResponse(await sandbox.execute(input.command, input.cwd), agentCallId)
         }
         if (!shellTaskBackend) {
           if (input.cwd?.trim() && typeof sandbox.execute === "function") {
-            return formatExecuteResponse(await sandbox.execute(input.command, input.cwd))
+            return formatExecuteResponse(await sandbox.execute(input.command, input.cwd), agentCallId)
           }
           const result: unknown = await originalExecute.invoke({ command: input.command })
           return typeof result === "string" ? result : (JSON.stringify(result) ?? String(result))
@@ -2946,7 +3248,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         })
         return execution.status === "background"
           ? execution.output
-          : formatExecuteResponse(execution.result)
+          : formatExecuteResponse(execution.result, agentCallId)
       }
       const customExecute = lcTool(
         async (
@@ -2957,18 +3259,19 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             notify_on_complete?: boolean
           },
           config?: RunnableConfig
-        ): Promise<string> => {
+        ): Promise<string | ToolMessage> => {
           const traceContext = soloTaskTraceManager
             ? resolveReadFileTraceContext(config, (agentId) =>
                 soloTaskTraceManager.getTraceContextForOwner(agentId)
               )
             : undefined
-          const invoke = () => traceContext
-            ? executeTraceContext.run(traceContext, () => runExecute(input, config))
-            : runExecute(input, config)
-          const owner = foregroundCommandEvidence.getStore()
           const source = config as { toolCall?: { id?: string }; configurable?: Record<string, unknown> } | undefined
           const callId = source?.toolCall?.id
+          const nested = observeAgentTool ||
+            (observeChildTool && source?.configurable?.[SUBAGENT_OWNER_METADATA_KEY])
+          const run = () => runExecute(input, config, nested && !botCommunication ? callId : undefined)
+          const invoke = () => traceContext ? executeTraceContext.run(traceContext, run) : run()
+          const owner = foregroundCommandEvidence.getStore()
           if (!owner || owner.threadId !== threadId || !callId || input.run_in_background ||
               source?.configurable?.[SUBAGENT_SUMMARIZATION_OWNER_CONFIG_KEY]) return invoke()
           const record = owner.begin(callId)
@@ -3092,11 +3395,13 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
     return { kind: "runtime", message: describeToolError(error) }
   }
 
-  const toolErrorMiddleware = createMiddleware({
+  const toolErrorMiddleware = (observe?: WrapToolCallHook) => createMiddleware({
     name: "toolErrorCatch",
     wrapToolCall: async (request, handler) => {
       try {
-        return await handler(request)
+        // A separate LangChain wrapper would turn schema and programming
+        // errors into MiddlewareError before this catch could classify them.
+        return await (observe ? observe(request, handler) : handler(request))
       } catch (error) {
         sideConversationSignal?.throwIfAborted()
         // Protection halts are control flow, not tool failures. Propagate
@@ -3158,7 +3463,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           `[Runtime] Recoverable ${recovered.kind} error from tool "${toolName}" handed back to model:`,
           recovered.message
         )
-        return new ToolMessage({
+        const receipt = new ToolMessage({
           content:
             (recovered.kind === "schema"
               ? `Invalid tool arguments: ${recovered.message}\nPlease fix the arguments and try again.`
@@ -3170,6 +3475,12 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           name: toolName,
           status: "error"
         })
+        const owner = observe && (observe === observeChild ? nestedRepetitionRun() : repetition)
+        if (owner?.turn.loopEnabled && !owner.hooks.signal.aborted && owner.hooks.active()) {
+          const rejected = recovered.kind === "schema" || error instanceof ToolInputParsingException
+          owner.results?.record(request.tool && !rejected ? receipt : undefined)
+        }
+        return receipt
       }
     }
   })
@@ -3179,14 +3490,29 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
   const gradedToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
     toolConcurrencyQueueId,
     shellMonitors,
-    { userInputWithoutToolLock, botBrowserToolsOwnFileLock, workflowThreadId: threadId }
+    {
+      userInputWithoutToolLock, botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId,
+      onBotWaitBatch,
+      observeTool: observeToolPhase, observeAgentTool
+    }
   )
   const subagentToolConcurrencyMiddleware = createGradedToolConcurrencyMiddleware(
-    toolConcurrencyQueueId, shellMonitors, { workflowThreadId: threadId }
+    toolConcurrencyQueueId,
+    shellMonitors,
+    { botBrowserToolsOwnFileLock, botTaskRunId, workflowThreadId: threadId, observeChildTool }
   )
 
+  const childTodos = todoListMiddleware()
+  const childFiles = createFsMiddleware()
+  const multi =
+    mainSubagentsEnabled && repetition?.hooks.onChildDiscard && repetition.channels.has("multi")
+      ? repetition
+      : undefined
+  const { wrapToolCall: observeChild, ...childModel } = multi
+    ? createRepetitionMiddleware(nestedRepetitionRun, childTodos.tools?.[0], childFiles.tools)
+    : {}
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const subagentMiddleware: any[] = [
+  const createSubagentMiddleware = (): any[] => [
     ...(soloTaskTraceManager ? [soloTaskTraceManager.middleware] : []),
     // FIRST for the same reason as the main agent: reject recovered-malformed
     // calls before any tool lifecycle (hooks/fuse/task-mmd) can observe them.
@@ -3200,16 +3526,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           })
         ]
       : []),
-    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
-    todoListMiddleware(),
-    createFsMiddleware(),
+    ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId, taskCommitSubject)] : []),
+    childTodos,
+    childFiles,
     ...(threadId ? [createTaskMmdMiddleware({ threadId, scope: "subagent" })] : []),
     createSkillHookContextMiddleware(filesystemBackend),
     createTurnCompletionGateMiddleware({ todoGateEnabled: false }),
     subagentToolConcurrencyMiddleware,
     ...(toolHookMiddleware ? [toolHookMiddleware] : []),
-    toolErrorMiddleware,
-    createCmbSummarizationMiddleware(subagentSummarizationOptions),
+    toolErrorMiddleware(observeChild),
+    createCmbSummarizationMiddleware(createSubagentSummarizationOptions()),
     anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
     // Same malformed tool-call recovery as the main agent — task subagents call
     // the same OpenAI-compatible endpoint and can be handed truncated JSON too.
@@ -3330,18 +3656,20 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ? { tools: filterTaskSubagentTools(subagent.tools) }
         : {}),
       systemPrompt: appendTaskCompletionAndRepetitionPrompt(subagent.systemPrompt),
-      ...(toolStrategy !== "standard" && !("runnable" in subagent)
+      ...((toolStrategy !== "standard" || multi) && !("runnable" in subagent)
         ? {
             middleware: [
               ...(subagent.middleware ?? []),
               // Per-role tail: the shared filesystem tools are never mutated,
               // and the guard has already removed unavailable tools by this point.
-              createToolStrategyTurnReminderMiddleware(
+              ...(toolStrategy !== "standard" ? [createToolStrategyTurnReminderMiddleware(
                 toolStrategy,
                 readOnlySubagentNames.has(subagent.name)
                   ? { ...filesystemAccess, shellAccess: "read_only" }
-                  : filesystemAccess
-              )
+                  : filesystemAccess,
+                multi ? () => nestedRepetitionRun()?.results : undefined
+              )] : []),
+              ...(multi ? [childModel] : [])
             ]
           }
         : {})
@@ -3404,7 +3732,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             wrapModelCall: (request: any, handler: any) => {
               setCapturedSystemPromptPreview({
-                threadId,
+                threadId: systemPromptPreviewId ?? threadId,
                 prompt: stringifySystemPromptForPreview(request.systemMessage),
                 updatedAt: Date.now()
               })
@@ -3414,9 +3742,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
         ]
       : []
   const outputStyleTurnReminderMiddleware = outputStylePrompt
-    ? [createOutputStyleTurnReminderMiddleware(effectiveOutputStyle)]
+    ? [createOutputStyleTurnReminderMiddleware(effectiveOutputStyle, repetition?.results)]
     : []
 
+  const mainTodos = mainTodosEnabled ? todoListMiddleware() : undefined
+  const mainFiles = mainFilesystemEnabled
+    ? createFsMiddleware("\n", mainToolStrategy, mainFilesystemToolDescriptions)
+    : undefined
+  const { wrapToolCall: observeTool, ...modelRepetition } = repetition
+    ? createRepetitionMiddleware(repetition, mainTodos?.tools?.[0], mainFiles?.tools)
+    : {}
   return createAgent({
     model,
     systemPrompt: finalSystemPrompt,
@@ -3428,6 +3763,7 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // task-mmd must not observe a tool that never runs. Mirrors Claude Code's
       // validate-before-permissions order.
       createMalformedToolCallGuardMiddleware(),
+      ...compatibilityToolMiddleware(tools),
       ...(botResultReport || botResultReview ? [createBotResultReportMiddleware(botResultReview)] : []),
       ...(botSkillDispatch ? [createBotSkillDispatchMiddleware()] : []),
       ...(loopGuardsEnabled
@@ -3443,10 +3779,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
           ]
         : []),
       ...(threadId ? [createTrustedToolFilePreviewContextMiddleware(threadId)] : []),
-      ...(mainTodosEnabled ? [todoListMiddleware()] : []),
-      ...(mainFilesystemEnabled
-        ? [createFsMiddleware("\n", mainToolStrategy, mainFilesystemToolDescriptions)]
-        : []),
+      ...(mainTodos ? [mainTodos] : []),
+      ...(mainFiles ? [mainFiles] : []),
       ...postFsToolDocStripMiddleware,
       // The filesystem middleware appends execute documentation dynamically;
       // run the transport denylist after it so the docs and tool disappear
@@ -3460,14 +3794,14 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // after task results are checkpointed. Never share this queue with children.
       ...(subagentLifecycleMiddleware ? [subagentLifecycleMiddleware] : []),
       ...(toolHookMiddleware ? [toolHookMiddleware] : []),
-      toolErrorMiddleware,
+      toolErrorMiddleware(observeTool),
       ...(mainSubagentsEnabled
         ? [
             stampSubagentOwnerMetadata(
               createSubAgentMiddleware({
                 defaultModel: model,
                 defaultTools: taskDefaultTools,
-                defaultMiddleware: subagentMiddleware,
+                defaultMiddleware: createSubagentMiddleware(),
                 defaultInterruptOn: null,
                 subagents: availableSubagents,
                 generalPurposeAgent: false,
@@ -3475,7 +3809,8 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
               } as Parameters<typeof createSubAgentMiddleware>[0]),
               soloTaskTraceManager,
               threadId,
-              shellTaskBackend
+              shellTaskBackend,
+              multi
             )
           ]
         : []),
@@ -3488,6 +3823,9 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       // prompt this gate would add. See turn-completion-integrity.ts.
       createTurnCompletionGateMiddleware({
         ownerRunToken: currentRunMessageQueueOwnerToken,
+        get streamFinishReasons() {
+          return repetition?.turn.loopEnabled ? repetition.streamFinishReasons : undefined
+        },
         todoGateEnabled: mainTodosEnabled && turnCompletionTodoGateEnabled,
         onRecovery: onTurnCompletionRecovery,
         checkFinalDelivery,
@@ -3514,11 +3852,23 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
             ? undefined
             : previous.find((entry) => entry.role === "assistant")?.provider_occurrence ?? 0
         },
-        prepareLegacyScopedProviderHistory
+        prepareLegacyScopedProviderHistory,
+        repetition
+          ? (reply) => {
+              repetition.results?.clearHistory()
+              // A guide after a completed answer starts a new step in the same turn.
+              if (!repetition.turn.enabled || !reply || !repetition.turn.step) return
+              const finish = readFinishSignal(reply) ?? repetition.streamFinishReasons.get(reply)
+              if (finish !== "stop") return
+              if (splitBotInlineReasoning(extractVisibleText(reply.content)).body.trim()) {
+                repetition.turn.resetStep("user_input")
+              }
+            }
+          : undefined
       ),
       ...(onBotDispatchFeedback ? [createBotDispatchFeedbackMiddleware(onBotDispatchFeedback)] : []),
       createCmbSummarizationMiddleware(mainSummarizationOptions),
-      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope)] : []),
+      ...(threadId ? [createChatImageMiddleware(threadId, chatImageMessageScope, chatImageBudget)] : []),
       anthropicPromptCachingMiddleware({ unsupportedModelBehavior: "ignore" }),
       // Recover from malformed/truncated tool-call JSON (deepseek et al.): promote
       // invalid_tool_calls into normalized tool_calls (the guard middleware above
@@ -3535,13 +3885,16 @@ export function createDeepAgent(params: Record<string, any> = {}): ReactAgent<an
       ...(openingReplyReminder ? [createOpeningReplyReminderMiddleware(foregroundWorkBudget?.checkFinal)] : []),
       ...outputStyleTurnReminderMiddleware,
       ...(toolStrategy !== "standard"
-        ? [createToolStrategyTurnReminderMiddleware(toolStrategy, filesystemAccess)]
+        ? [createToolStrategyTurnReminderMiddleware(toolStrategy, filesystemAccess, repetition?.results)]
         : []),
       ...systemPromptPreviewCaptureMiddleware,
       ...(mainAllowedToolNames !== undefined
         ? [createRuntimeToolAllowlistMiddleware(mainAllowedToolNames)]
         : []),
-      ...(sideConversationMiddleware ? [sideConversationMiddleware] : [])
+      ...(sideConversationMiddleware ? [sideConversationMiddleware] : []),
+      // Last model wrapper: resends never re-enter the graph, preparation,
+      // compaction, approval, or user-input middleware.
+      ...(repetition ? [modelRepetition] : [])
     ],
     ...(responseFormat != null && { responseFormat }),
     contextSchema,
@@ -3690,6 +4043,8 @@ export function getSystemPrompt(
   windowsSandbox?: "none" | "unelevated" | "readonly" | "elevated",
   options: {
     botCommunication?: boolean
+    botCollaboration?: boolean
+    botTaskExecution?: boolean
     includeBackgroundExec?: boolean
     managedForegroundExec?: boolean
     notifiedBackgroundCommands?: boolean
@@ -3805,7 +4160,8 @@ ${options.silentBackgroundServices ? "For a server/daemon needed during this tas
   if (options.botCommunication) {
     // The parent can review a held result on its worker thread. Paths and the
     // current clock belong to the turn, not the shared model/tool prefix.
-    return [BOT_COMMUNICATION_PROMPT, `Host environment: ${platform} (${process.arch}), shell ${shell}.`,
+    return [options.botCollaboration ? BOT_COLLABORATION_PROMPT : BOT_COMMUNICATION_PROMPT,
+      `Host environment: ${platform} (${process.arch}), shell ${shell}.`,
       sandboxSection, memorySection].filter(Boolean).join("\n\n")
   }
   return (
@@ -3814,6 +4170,8 @@ ${options.silentBackgroundServices ? "For a server/daemon needed during this tas
     sandboxSection +
     renderBaseSystemPrompt({
       includeSubagents: options.includeSubagents,
+      // Bot groups and routines also run under the Bot scope without a task event.
+      includeWorkbenchBrowserPriority: !options.botTaskExecution && !isBotRuntime(),
       toolStrategy: effectiveToolStrategy
     }) +
     memorySection
@@ -4067,7 +4425,8 @@ export function consumeSkillNudge(threadId: string): boolean {
 
 async function getCheckpointerInternal(
   threadId: string,
-  waitForPendingClose: boolean
+  waitForPendingClose: boolean,
+  mutationOwner?: AbortSignal
 ): Promise<SqlJsSaver> {
   // Tombstone gate: never create (or hand out) a checkpointer for a deleted
   // thread — SqlJsSaver.setup() persists an empty snapshot, so a late caller
@@ -4093,7 +4452,7 @@ async function getCheckpointerInternal(
   const bornRetireEpoch = retireEpochOf(threadId)
   const releaseCheckpointOpen = pinForegroundCheckpointOpen(threadId)
   try {
-    await preemptBackgroundThreadMutation(threadId)
+    await preemptBackgroundThreadMutation(threadId, mutationOwner)
     if (isRetiredThreadId(threadId) || retireEpochOf(threadId) !== bornRetireEpoch) {
       throw new Error(`[Runtime] Thread was deleted while waiting to open its checkpoint: ${threadId}`)
     }
@@ -4163,7 +4522,8 @@ export async function getCheckpointer(threadId: string): Promise<SqlJsSaver> {
 
 export async function withCheckpointer<T>(
   threadId: string,
-  operation: (checkpointer: SqlJsSaver) => Promise<T>
+  operation: (checkpointer: SqlJsSaver) => Promise<T>,
+  mutationOwner?: AbortSignal
 ): Promise<T> {
   await waitForCheckpointerClose(threadId)
 
@@ -4171,7 +4531,7 @@ export async function withCheckpointer<T>(
   // either precedes us (and was awaited) or observes this pin and waits for it.
   const release = pinCheckpointer(threadId)
   try {
-    const checkpointer = await getCheckpointerInternal(threadId, false)
+    const checkpointer = await getCheckpointerInternal(threadId, false, mutationOwner)
     return await operation(checkpointer)
   } finally {
     release()
@@ -4391,6 +4751,9 @@ export interface ModelRetryHooks {
   /** A managed turn can outlive the run when the user stops automatic progression. */
   isManagedSession?: () => boolean
   onRetry?: (info: ModelRetryInfo) => void
+  onHttpAttempt?: (observation: DesignHttpObservation) => void
+  /** Called when a retry attempt succeeds (fetch returns a non-retryable response).
+   *  The UI should clear the retry indicator immediately on this callback. */
   /** Called just before the retry request is sent. */
   onRetryStart?: (info: ModelRetryInfo) => void
   /** Called when the retry sequence ends. */
@@ -4408,37 +4771,6 @@ const visibleModelRetries = new WeakMap<ModelRetryHooks, Set<ModelRetryInfo>>()
 function publishModelRetry(hooks: ModelRetryHooks, info: ModelRetryInfo): void {
   if (info.phase === "requesting") hooks.onRetryStart?.(info)
   else hooks.onRetry?.(info)
-}
-
-const LAILAS_INPUT_ERROR_RETURN_CODE = "LAILAS1485"
-const LAILGW_RATE_LIMIT_RETURN_CODE = "LAILGW0429"
-
-/** LAILAS embeds the provider error as JSON text after a human-readable prefix. */
-function parseLailasErrorDetail(message: string): {
-  returnCode?: unknown
-  error?: { code?: unknown; param?: unknown; message?: unknown }
-} | undefined {
-  const start = message.indexOf("{")
-  return start >= 0 ? JSON.parse(message.slice(start)) : undefined
-}
-
-function isLailasRateLimitError(rawBody: string | undefined): boolean {
-  if (!rawBody) return false
-  try {
-    const body = rawBody.trimStart()
-    if (body.startsWith("输入参数异常.")) {
-      return parseLailasErrorDetail(body)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    }
-    const envelope = JSON.parse(body)
-    if (envelope?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE) return true
-    return (
-      envelope?.returnCode === LAILAS_INPUT_ERROR_RETURN_CODE &&
-      typeof envelope.errorMsg === "string" &&
-      parseLailasErrorDetail(envelope.errorMsg)?.returnCode === LAILGW_RATE_LIMIT_RETURN_CODE
-    )
-  } catch {
-    return false
-  }
 }
 
 function normalizeLailasInputOverflow(response: Response, rawBody: string): Response {
@@ -4498,16 +4830,38 @@ async function readModelErrorBody(response: Response): Promise<string | undefine
  * does not poison the next one (avoids the "stuck signal" pitfall that
  * happens when SDK-level timeout aborts the shared signal).
  */
+interface FrozenDeliveryObserver {
+  previouslyConfirmed?: boolean
+  mode?: ReturnType<typeof attachmentRequestImageMode>
+  attempt?: () => void
+  confirmed?: () => void
+  rejected?: (status: number) => void
+}
+
 export function createRetryingFetch(
   hooks?: ModelRetryHooks,
   maxAttempts: number = DEFAULT_RETRY_MAX_ATTEMPTS,
-  capture?: { threadId?: string; allowImages?: boolean; validateImageAccess?: () => void },
+  capture?: { threadId?: string; allowImages?: boolean; imageInputLimits?: ImageInputLimits
+    validateImageAccess?: () => void; purpose?: string; delivery?: FrozenDeliveryObserver },
   beforeAttempt?: () => Response | undefined
 ): typeof fetch {
+  let deliveryConfirmed = capture?.delivery?.previouslyConfirmed === true
+  let deliveryInFlight = false
   return async (input, init) => {
-    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true)
-    if (imageRequest?.rejection) return imageRequest.rejection
-    const validateAccess = imageRequest ? capture?.validateImageAccess : undefined
+    const delivery = deliveryConfirmed ? undefined : capture?.delivery
+    if (delivery && deliveryInFlight)
+      throw new Error("先前的附件投递结果待核对，请检查原提交")
+    const body = typeof init?.body === "string" ? init.body : undefined
+    const observe = (observation: Omit<DesignHttpObservation, "body" | "purpose">) => {
+      try { hooks?.onHttpAttempt?.({ body, purpose: capture?.purpose, ...observation }) }
+      catch { /* Diagnostic hooks must never interfere with the request. */ }
+    }
+    const imageRequest = inspectImageRequest(init?.body, capture?.allowImages === true, capture?.imageInputLimits)
+    if (imageRequest?.rejection) {
+      observe({ attempt: 0, status: 400, elapsedMs: 0, code: "image_request" })
+      return imageRequest.rejection
+    }
+    const validateAccess = imageRequest || capture?.delivery ? capture?.validateImageAccess : undefined
     const parentSignal = init?.signal === undefined && input instanceof Request
       ? input.signal
       : init?.signal ?? undefined
@@ -4516,6 +4870,9 @@ export function createRetryingFetch(
       count === MODEL_RETRY_UNLIMITED && settings.unlimitedTimeoutMinutes === null ? undefined : count ?? undefined
     const defaultMaxRetries = retryCount(settings.maxRetries) ?? Math.max(0, maxAttempts - 1)
     const retryPolicy = (status?: number) => {
+      // A frozen attachment has its own receipt and retry identity. Never send
+      // it twice while the first delivery is unresolved, even in managed mode.
+      if (delivery) return { managed: false, maxRetries: 0, timeoutMinutes: null, override: false }
       if (hooks?.isManagedSession?.()) {
         return {
           managed: true,
@@ -4726,10 +5083,11 @@ export function createRetryingFetch(
         parentSignal?.removeEventListener("abort", onParentAbort)
       }
 
+      const attemptStartedAt = Date.now()
+      let observed = false
       try {
         const requestedStream =
           typeof init?.body === "string" && init.body.includes('"stream":true')
-        const attemptStartedAt = Date.now()
         // Observe only attempts submitted to fetch, after cancellation checks.
         const sendFetch = capture ? withRawApiCallCapture(fetch, capture.threadId) : fetch
         if (pendingRetry) {
@@ -4737,10 +5095,29 @@ export function createRetryingFetch(
         }
         parentSignal?.throwIfAborted()
         if (retryTimeExpired()) return retryTimeoutResponse()
+        if (delivery) {
+          delivery.attempt?.()
+          deliveryInFlight = true
+        }
         const res = await sendFetch(input, { ...init, signal: attemptCtrl.signal })
+        observed = true
+        observe({ attempt, status: res.status, elapsedMs: Date.now() - attemptStartedAt })
+
+        // Keep the timer active while a buffered success body is consumed.
+        // The SDK owns streaming successes after headers; a 485 remains
+        // abortable while its gateway error body is inspected.
+        const bufferedSuccess = deadlineAt !== undefined && res.status < 400 && Boolean(res.body) &&
+          !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")
+        if (res.status !== 485 && !bufferedSuccess) cleanup()
         if (retryTimeExpired()) {
           void res.body?.cancel().catch(() => {})
           return retryTimeoutResponse()
+        }
+        if (delivery && res.ok) {
+          delivery.confirmed?.()
+          deliveryConfirmed = true
+        } else if (delivery && res.status >= 400 && res.status < 500 && res.status !== 408) {
+          delivery.rejected?.(res.status)
         }
 
         // Ground truth for the streaming path: an SSE response announces itself as
@@ -4758,8 +5135,7 @@ export function createRetryingFetch(
           let response = res
           // Streaming successes go straight to the SDK. A buffered completion
           // only succeeds once all its bytes arrive within the retry budget.
-          if (deadlineAt !== undefined && res.body &&
-              !/^text\/event-stream\b/i.test(res.headers.get("content-type") ?? "")) {
+          if (bufferedSuccess && res.body) {
             const body = res.body.pipeThrough(new TransformStream(), { signal: attemptCtrl.signal })
             const bytes = await new Response(body).arrayBuffer()
             if (retryTimeExpired()) return retryTimeoutResponse()
@@ -4780,7 +5156,7 @@ export function createRetryingFetch(
           capturedBody = readModelErrorBody(res)
           const rawBody = await capturedBody
           const failure = { status: res.status, responseBody: rawBody }
-          retryable = (res.status !== 485 || isLailasRateLimitError(rawBody)) &&
+          retryable = (res.status !== 485 || readLailasFailure(rawBody)?.rateLimited === true) &&
             !isCmbContextOverflow(failure) &&
             !getMaodouQuotaStatus(failure, { status: res.status, rawBody })
         }
@@ -4808,7 +5184,7 @@ export function createRetryingFetch(
 
         const retry = await waitBeforeRetry(attempt, policy, `HTTP ${res.status}`, {
           status: res.status,
-          requestId: res.headers.get("x-request-id") ?? undefined
+          requestId: imageRequest ? undefined : res.headers.get("x-request-id") ?? undefined
         })
         if (!retry) {
           clearRetry()
@@ -4817,6 +5193,8 @@ export function createRetryingFetch(
         if (policy.managed) void res.body?.cancel().catch(() => {})
       } catch (err) {
         cleanup()
+        if (!observed) observe({ attempt, elapsedMs: Date.now() - attemptStartedAt,
+          code: err instanceof Error && err.name === "TimeoutError" ? "model_timeout" : undefined })
 
         // Parent signal aborted (user cancel) — propagate immediately, no retry.
         if (parentSignal?.aborted) {
@@ -4958,6 +5336,7 @@ async function runWorkerStopHooksWithRevision({
   workspacePath: string
   abortSignal: AbortSignal
   getStopContext: () => {
+    changedFiles?: string[]
     userMessage?: string
     assistantResponse?: string
     toolCalls?: string[]
@@ -4971,6 +5350,7 @@ async function runWorkerStopHooksWithRevision({
 }): Promise<boolean> {
   let revisionCount = 0
   while (!abortSignal.aborted) {
+    const stopContext = getStopContext()
     const stopResult = await runHooksEnriched(
       getEnabledHooks(workspacePath),
       "Stop",
@@ -4978,7 +5358,8 @@ async function runWorkerStopHooksWithRevision({
         workspacePath,
         sessionId,
         agentId,
-        stopContext: getStopContext(),
+        stopContext,
+        abortSignal,
         ...isolatedHookContext
       },
       onHookResult
@@ -5043,6 +5424,7 @@ function configureLocalCompactionTokenEstimation(model: ChatOpenAI): ChatOpenAI 
 export function getModelInstance(
   customConfig: {
     inputModalities?: ("text" | "image")[]
+    imageInputLimits?: ImageInputLimits
     id: string
     model: string
     baseUrl: string
@@ -5062,7 +5444,8 @@ export function getModelInstance(
   maxRetryAttempts?: number,
   purpose: ModelInstancePurpose = "agent",
   captureThreadId?: string,
-  validateImageAccess?: () => void
+  validateImageAccess?: () => void,
+  delivery?: FrozenDeliveryObserver
 ): ChatOpenAI {
   const apiKey = customConfig.apiKey
   if (!apiKey) {
@@ -5090,7 +5473,8 @@ export function getModelInstance(
   const modelFetch = createRetryingFetch(
     retryHooks,
     maxRetryAttempts,
-    { threadId: captureThreadId, validateImageAccess, allowImages: purpose === "agent" &&
+    { threadId: captureThreadId, validateImageAccess, purpose, delivery, imageInputLimits: customConfig.imageInputLimits,
+      allowImages: delivery?.mode !== "text" && purpose === "agent" &&
       customConfig.inputModalities?.includes("image") === true },
     customConfig.transport === "idle-gateway"
       ? () => getIdleModelServiceHoursRejection(customConfig)
@@ -5135,38 +5519,25 @@ export function getModelInstance(
     })
   }
 
-  let model: ChatOpenAI
+  // ChatOpenAI can choose either wire protocol per request and withConfig()
+  // rebuilds it from these same fields. Keep both streaming clients explicit.
+  let completions: TrackedChatCompletions
   if (enableThinking && isDeepSeek) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new DeepSeekChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new DeepSeekChatOpenAICompletions(baseFields)
   } else if (enableThinking && /minimax/i.test(resolvedModel) && customConfig.interleavedThinking) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new InterleavedThinkingChatOpenAICompletions(baseFields, {
-        exposeReasoning: enableThinking
-      })
-    } as never)
+    completions = new InterleavedThinkingChatOpenAICompletions(baseFields, { exposeReasoning: enableThinking })
   } else if (enableThinking) {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ReasoningDisplayChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new ReasoningDisplayChatOpenAICompletions(baseFields)
   } else if (purpose === "context-compaction") {
-    // ChatOpenAI.withConfig() rebuilds the wrapper from its original fields.
-    // Keep the compaction completions explicit so the local token counter below
-    // survives the tags/callback binding applied by configureContextCompactionModel().
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new TrackedChatCompletions(baseFields)
   } else {
-    model = new ChatOpenAI({
-      ...baseFields,
-      completions: new ToolCallAwareChatOpenAICompletions(baseFields)
-    } as never)
+    completions = new ToolCallAwareChatOpenAICompletions(baseFields)
   }
+  const model = new ChatOpenAI({
+    ...baseFields,
+    completions,
+    responses: new TrackedChatResponses(baseFields)
+  } as never)
 
   return purpose === "context-compaction" ? configureLocalCompactionTokenEstimation(model) : model
 }
@@ -5202,7 +5573,9 @@ function applyDeployUnitMappingsToAgentmdLoadStatus(
 }
 
 export interface CreateAgentRuntimeOptions {
+  repetitionRun?: RepetitionRun
   validateChatDocument?: () => void
+  canvasContext?: { imageTokens?: (messages: BaseMessage[]) => number }
   /** Optional working-context budget; does not change the provider output limit. */
   contextBudgetTokens?: number
   /** Internal inheritance override; absent on top-level runs to capture the global setting. */
@@ -5219,14 +5592,22 @@ export interface CreateAgentRuntimeOptions {
    * Doubles as the turn-completion gate's run key (same physical run). */
   currentRunMessageQueueOwnerToken?: string
   /** Foreground model call only; not inherited by compaction, workers or subagents. */
-  onPrimaryModelRequestState?: (active: boolean) => void
+  onPrimaryModelRequestState?: (active: boolean, checkpointId?: string) => void
   /** Notice sink for turn-completion-gate recoveries (empty reply retried, …). */
   onTurnCompletionRecovery?: TurnCompletionRecoveryCallback
   /** Trusted main-turn delivery only; not forwarded to leaf agents. */
   checkFinalDelivery?: TurnFinalDeliveryCheck
   /** Host opt-in for a user-facing main turn; never inherited by workers or subagents. */
   chatImageMessageScope?: ChatImageMessageScope
-  onBotDispatchFeedback?: (feedback: BotDispatchFeedback | undefined) => void
+  projectGroupHistory?: (messages: BaseMessage[]) => BaseMessage[]
+  attachmentDelivery?: import("../../shared/attachment-delivery").AttachmentDeliveryScope
+  onAttachmentDeliveryAttempt?: () => void
+  onAttachmentDeliveryConfirmed?: () => void
+  botHistory?: ChatImageBudgetOptions["botHistory"]
+  desktopHistory?: ChatImageBudgetOptions["desktopHistory"]
+  attachmentDeliveryPreviouslyConfirmed?: boolean
+  onAttachmentDeliveryRejected?: (status: number) => void
+  onBotDispatchFeedback?: BotDispatchFeedbackHandler
   openingReplyReminder?: boolean
   /** Ordinary-path todo completion gate. Defaults to enabled. */
   turnCompletionTodoGateEnabled?: boolean
@@ -5259,9 +5640,14 @@ export interface CreateAgentRuntimeOptions {
   /** Domain-specific guidance for main-agent file tools; never inherited by Task subagents. */
   mainFilesystemToolDescriptions?: Record<string, string>
   /** Domain-specific middleware for the main agent only. */
+  systemPromptPreviewId?: string
+  taskCommitSubject?: ConversationSubject
   mainMiddleware?: Array<ReturnType<typeof createMiddleware>>
   /** Trusted host main-Bot role; never inherited by independent/project executors. */
   botCommunication?: boolean
+  botCollaboration?: boolean
+  /** The independent task receives its clock with the current input. Keep its normal execution tools. */
+  botTaskExecution?: boolean
   /** Host-only result event gate; preserves the main Bot's model-visible tool definitions. */
   botResultReport?: boolean
   botResultReview?: boolean
@@ -5304,11 +5690,17 @@ export interface CreateAgentRuntimeOptions {
   imDeliveryContext?: ScheduledTaskImDeliveryContext
   /** Skip the manage_skill tool (disable skill evolution for scheduled/heartbeat agents) */
   noSkillEvolutionTool?: boolean
+  /** Keep the built-in design capability tools out of isolated design runtimes. */
+  noDesignCapabilityTools?: boolean
+  /** Host-owned design access for the persisted conversation, including its leaf agents. */
+  designAccess?: { service: DesignCapabilityService; caller: DesignCapabilityCaller }
   /** Enable the interactive user-input tool. Only foreground, user-invoked runs should set this. */
   enableRequestUserInput?: boolean
   /** Trusted Bot presentation only; ordinary callers retain the original question schema. */
   enableBotQuestionOptions?: boolean
-  /** Keep request_user_input pending when a renderer is temporarily absent. */
+  /** Bound only for capability-enabled Design runs. */
+  designUserInputBinding?: { sessionId: string; runId: string; windowId: number }
+  /** Keep questions and approvals pending for transports supporting deferred rendering. */
   allowDeferredUserInputRenderer?: boolean
   /**
    * Transport-owned barrier around approvals and structured input. Desktop
@@ -5431,7 +5823,9 @@ export interface CreateAgentRuntimeOptions {
   skillUseTracker?: SkillUseTracker
   /** Callback invoked after successful write/edit/upload filesystem operations. */
   onFileMutation?: (filePath: string, kind: AgentFileMutationKind) => void
+  turnChangedFiles?: Set<string>
   /** Optional domain check on effective write_file/edit_file content before any write. */
+  validateFileRead?: (canonicalFilePath: string) => string | undefined
   validateFileWrite?: (filePath: string, content: string) => string | undefined
   /** Extra tools appended to the runtime tool list (e.g. a workflow subagent's structured_output). */
   additionalTools?: DynamicStructuredTool[]
@@ -5447,6 +5841,13 @@ export interface CreateAgentRuntimeOptions {
    * own root. Defaults to the runtime's own thread id.
    */
   toolConcurrencyQueueId?: string
+  /** Host-issued parent run for temporary Bot task slots, shared across model failover. */
+  botTaskRunId?: string
+  observeTool?: ObserveTool
+  observeChildTool?: ObserveChildTool
+  observeAgentTool?: ObserveTool
+  desktopAgentPhases?: boolean
+  openWorkerPhases?: ReturnType<typeof createWorkerToolViews>["open"]
   /** Trusted shared-workspace hosts may wait for native choices/handoffs without the file tool lock. */
   userInputWithoutToolLock?: boolean
   /** Trusted Bot tools acquire this same file lock for uploads, after any human-control wait. */
@@ -5469,6 +5870,14 @@ export interface RuntimeInteractionWaitEvent {
 }
 
 export interface RuntimeInteractionWaitHooks {
+  /** Only a lone root tool can safely stay suspended through an IM connection loss. */
+  onBotWaitBatch?(single: boolean): void
+  /** A Bot question can be addressed independently of its thread's ordinary replies. */
+  addressGroupQuestion?(threadId: string, requestId: string, memberRefs: string[]): () => void
+  /** Only original group work may offer its owner a verified deadline before it waits. */
+  beforeGroupQuestion?(threadId: string, changedDeadline: string | null): Promise<void>
+  /** The request is registered and visible to the UI. */
+  onApprovalPending?(request: ApprovalRequest): void
   onWaitStart(event: RuntimeInteractionWaitEvent): void | Promise<void>
   onWaitEnd(event: RuntimeInteractionWaitEvent): void | Promise<void>
 }
@@ -5545,7 +5954,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     hookScope: providedHookScope,
     skillHookKeys,
     skillUseTracker,
-    onFileMutation
+    turnChangedFiles = new Set<string>()
   } = options
   const sideConversationLifetime = getSideThreadLifetimeSignal(threadId)
   const sideConversationSignal = sideConversationLifetime && options.abortSignal
@@ -5582,13 +5991,20 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // Host-side derivations (hooks, thread data, memory, registry, adoption) keep
   // using workspacePath; the validated isolation boundary owns the file root.
   const fileRoot = options.worktreeIsolation?.workspaceRoot ?? workspacePath
+  const realFileRoot = await fs.realpath(fileRoot).catch(() => fileRoot)
+  const getChangedFiles = () => [...turnChangedFiles]
+  const onFileMutation = (filePath: string, kind: AgentFileMutationKind) => {
+    const relativePath = workspaceFile(fileRoot, filePath) ?? workspaceFile(realFileRoot, filePath)
+    if (relativePath) turnChangedFiles.add(relativePath)
+    options.onFileMutation?.(filePath, kind)
+  }
   if (options.worktreeIsolation) {
     console.log("[Runtime] Isolated file root:", fileRoot, "(host workspace:", workspacePath + ")")
   }
 
   const runtimeThreadMetadata: Record<string, unknown> = (() => {
     try {
-      const threadRow = getThreadCore(threadId)
+      const threadRow = getThreadMetadataRow(threadId)
       return threadRow?.metadata ? (JSON.parse(threadRow.metadata) as Record<string, unknown>) : {}
     } catch {
       console.warn("[Runtime] Failed to parse thread metadata for memory settings")
@@ -5606,7 +6022,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     isHarnessProjectSession,
     agentMode,
     memoryEnabled: memoryEnabledForThread,
-    botCommunication: options.botCommunication
+    botCommunication: options.botCommunication,
+    botTaskExecution: options.botTaskExecution
   })
   const skillVisibility: ProjectModeSkillScope = {
     projectMode: runtimePolicy.isProjectMode,
@@ -5666,7 +6083,12 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // DeepSeek thinking mode rejects named tool_choice; workers keep their configured thinking.
   const modelPurpose = options.botCommunication && options.botSkillDispatch && !options.botResultReport
     ? "bot-skill-dispatch" : "agent"
+  if (options.attachmentDelivery && customConfig.ref !== options.attachmentDelivery.modelId)
+    throw new Error("冻结的投递模型已改变，请核对原提交")
+  if (options.attachmentDelivery?.mode === "images" && !customConfig.inputModalities?.includes("image"))
+    throw new Error("冻结投递需要原视觉模型，请核对原提交")
   const activeImageScope = options.chatImageMessageScope
+  const requestImageMode = attachmentRequestImageMode(activeImageScope, options.attachmentDelivery)
   const desktopImageScope = isDesktopChatImageScope(activeImageScope)
   const validateMediaScope = desktopImageScope
     ? threadId ? captureDesktopImageAccess(threadId) : undefined
@@ -5675,25 +6097,16 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   const validateImageAccess = desktopImageScope && validateDocument
     ? () => { validateDocument(); validateMediaScope?.() }
     : validateMediaScope
-  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId, validateImageAccess)
-  const contextCompactionModel = getModelInstance(
-    customConfig,
-    retryHooks,
-    maxRetryAttempts,
-    "context-compaction",
-    threadId
-  )
-  const recoveryMaxOutputTokens = Math.min(
-    customConfig.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
-    CONTEXT_COMPACTION_RECOVERY_MAX_OUTPUT_TOKENS
-  )
-  const contextCompactionOverflowModel = getModelInstance(
-    { ...customConfig, maxOutputTokens: recoveryMaxOutputTokens },
-    retryHooks,
-    maxRetryAttempts,
-    "context-compaction",
-    threadId
-  )
+  const model = getModelInstance(customConfig, retryHooks, maxRetryAttempts, modelPurpose, threadId,
+    validateImageAccess, options.attachmentDelivery ? {
+      mode: requestImageMode,
+      previouslyConfirmed: options.attachmentDeliveryPreviouslyConfirmed,
+      attempt: options.onAttachmentDeliveryAttempt,
+      confirmed: options.onAttachmentDeliveryConfirmed,
+      rejected: options.onAttachmentDeliveryRejected
+    } : undefined)
+  const { contextCompactionModel, contextCompactionOverflowModel, recoveryMaxOutputTokens } =
+    createCompactionModels(customConfig, threadId, retryHooks, maxRetryAttempts)
   const projectThreadDataDirectory = await getProjectThreadDataDirectory(workspacePath, threadId)
   const conversationHistoryPathPrefix = path.join(
     projectThreadDataDirectory,
@@ -5787,14 +6200,17 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   }
   const rgDir = join(resourceBase, "bin", process.platform)
   const rgBin = join(rgDir, process.platform === "win32" ? "rg.exe" : "rg")
-  const rgExists = await pathExists(rgBin)
-  // Mutate process.env.PATH so deepagents' internal ripgrepSearch
-  // (spawns "rg" without custom env, inherits process.env) can find it.
-  const paths = (process.env.PATH ?? "").split(delimiter)
-  if (rgExists && !paths.includes(rgDir)) {
-    process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
+  // deepagents spawns "rg" with the inherited PATH. On macOS an executable
+  // may exist but fail to load on this OS or without its native libraries.
+  const rgAvailable =
+    process.platform === "darwin"
+      ? await ensureBundledMacRipgrepOnPath(rgBin)
+      : await pathExists(rgBin)
+  if (process.platform !== "darwin" && rgAvailable) {
+    const paths = (process.env.PATH ?? "").split(delimiter)
+    if (!paths.includes(rgDir)) process.env.PATH = `${rgDir}${delimiter}${process.env.PATH ?? ""}`
   }
-  console.log(`[Runtime] ripgrep bin: ${rgBin}, exists: ${rgExists}, platform: ${process.platform}`)
+  console.log(`[Runtime] ripgrep bin: ${rgBin}, available: ${rgAvailable}, platform: ${process.platform}`)
 
   // Codex Windows sandbox (unelevated): reuse rgDir which already points to resources/bin/win32
   const codexExePath = join(rgDir, "codex.exe")
@@ -5834,7 +6250,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       : undefined,
     onTaskCommitEdit: (file, before, after) => {
       const version = callBinding()?.version
-      if (version) recordTaskCommitEdit(threadId, version, file, before, after)
+      if (version) recordTaskCommitEdit(options.taskCommitSubject ?? threadId, version, file, before, after)
     },
     worktreeIsolation: options.worktreeIsolation,
     virtualMode: false,
@@ -5853,7 +6269,10 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     hookScope,
     onHookResult,
     onFailureFuseNotice,
-    requestHumanGate,
+    requestHumanGate: (input) => {
+      retainToolPermitForHumanGate()
+      return requestHumanGate(input)
+    },
     humanGateThreadId: approvalThreadId,
     hookTurnId,
     pluginOutputDir,
@@ -5874,6 +6293,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     projectCode,
     projectDir,
     onFileMutation,
+    turnChangedFiles,
+    validateFileRead: options.validateFileRead,
     validateFileWrite: options.validateFileWrite,
     // Shell file telemetry follows Bash First exactly where the prompts apply
     // it (same snapshot, readonly-sandbox downgrade and role limits); standard
@@ -5938,6 +6359,13 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     req: ApprovalRequest,
     signal = options.abortSignal
   ): Promise<ApprovalDecision> => {
+    return waitForToolApproval(req, () => awaitApproval(req, signal))
+  }
+
+  const awaitApproval = async (
+    req: ApprovalRequest,
+    signal?: AbortSignal
+  ): Promise<ApprovalDecision> => {
     // IPC fires immediately; the renderer owns the queue (pendingApprovals[]).
     // Multiple concurrent tool calls each register their own resolver here —
     // the renderer shows them one at a time, but the events are not serialized
@@ -5948,6 +6376,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
       threadId: approvalThreadId
     }
     await options.interactionWaitHooks?.onWaitStart(waitEvent)
+    let deliveryFailed = false
     const decision = await new Promise<ApprovalDecision>((resolve) => {
       let settled = false
       const settlement = createApprovalSettlement(req.operation)
@@ -6010,6 +6439,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         timeoutId = setTimeout(() => rejectPending("timeout"), APPROVAL_TIMEOUT_MS)
       }
 
+      const targetWebContentsIds: number[] = []
       pendingApprovals.set(req.id, {
         resolve: (decision: ApprovalDecision) => {
           resolveOnce(decision)
@@ -6021,14 +6451,34 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         // The runtime's own thread (subagent `__wf_…` for a workflow leaf), so
         // hasPendingWorkflowApproval can tell which workflow run is blocked.
         runtimeThreadId: threadId,
-        targetWebContentsIds: BrowserWindow.getAllWindows().map((w) => w.webContents.id)
+        targetWebContentsIds
       })
+      let remoteDelivery: Promise<boolean> | undefined
       approvalDecisionBroker.register({
         request: req,
         threadId: approvalThreadId,
         runtimeThreadId: threadId,
-        resolve: (decision) => pendingApprovals.get(req.id)?.resolve(decision)
+        trackRemoteDelivery: (delivery) => { remoteDelivery = delivery },
+        resolve: (decision) => {
+          const pending = pendingApprovals.get(req.id)
+          if (!pending) return
+          pending.resolve(decision)
+          // The board and chat share a broker. Retire only this request in all windows.
+          const approved = decision.type === "approve" || decision.type === "approve_session" ||
+            decision.type === "approve_permanent"
+          for (const win of BrowserWindow.getAllWindows()) {
+            try {
+              if (win.isDestroyed() || win.webContents.isDestroyed()) continue
+              win.webContents.send(`approval:resolved:${approvalThreadId}`, {
+                requestId: req.id, decision: approved ? "approve" : "reject"
+              })
+            } catch (error) {
+              console.warn("[Orchestrator] Could not notify window of approval resolution", error)
+            }
+          }
+        }
       })
+      if (settled) return
       signal?.addEventListener("abort", onAbort, { once: true })
       if (signal?.aborted) {
         onAbort()
@@ -6079,13 +6529,34 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
         notificationContext,
         onHookResult
       ).catch((e) => console.warn("[Hooks] Notification hook error:", e))
-      for (const win of BrowserWindow.getAllWindows()) {
-        win.webContents.send(`approval:request:${approvalThreadId}`, req)
+      try {
+        const contents = approvalDecisionBroker.getDesktopRecipient()
+        if (contents) {
+          const id = contents.id
+          contents.send(`approval:request:${approvalThreadId}`, req)
+          targetWebContentsIds.push(id)
+        }
+      } catch {
+        console.warn("[Orchestrator] Approval renderer unavailable")
       }
+      if (!settled && !targetWebContentsIds.length && !options.allowDeferredUserInputRenderer) {
+        const failDelivery = () => {
+          // A trusted reloaded document can fetch the request during publication.
+          if (settled || targetWebContentsIds.length) return
+          deliveryFailed = true
+          rejectPending("abort")
+        }
+        // A desktop-origin thread can also have an active IM approval route.
+        // Do not await publication inside the abort or decision paths.
+        if (remoteDelivery) void remoteDelivery.then(ok => { if (!ok) failDelivery() }, failDelivery)
+        else failDelivery()
+      }
+      options.interactionWaitHooks?.onApprovalPending?.(req)
     })
     if (!options.abortSignal?.aborted) {
       await options.interactionWaitHooks?.onWaitEnd(waitEvent)
     }
+    if (deliveryFailed) throw new Error("审批请求未送达，请重新打开会话后重试。")
     return decision
   }
 
@@ -6110,6 +6581,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
     threadId === approvalThreadId && !options.worktreeIsolation
       ? {
           threadId,
+          subject: options.taskCommitSubject,
           canReview: () => !options.botCommunication && !managedExecution && canDisplayTaskCommitReview() &&
             BrowserWindow.getAllWindows().some(win => !win.isDestroyed())
         }
@@ -6134,6 +6606,8 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   // worktree (the sandbox would refuse, so it would just fail confusingly).
   let systemPrompt = options.baseSystemPrompt ?? getSystemPrompt(fileRoot, windowsSandbox, {
     botCommunication: options.botCommunication,
+    botCollaboration: options.botCollaboration,
+    botTaskExecution: options.botTaskExecution,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     filesystemAccess: options.filesystemAccess,
     blockedToolNames: runtimeBlockedToolNames,
@@ -6272,10 +6746,11 @@ ${subagentShellGuidance}
 - edit_file: edit a file in the filesystem
 - glob: find files matching a pattern (e.g., "**/*.py")
 - grep: search for literal text within files (NOT regex). Do NOT use "|", ".*" or other regex syntax — call grep once per term instead.
-The workspace root is: ${fileRoot}`
+The workspace root is: ${fileRoot}${templateAssetGuide(getMcpConnectors)}`
 
-  const skillLifecycleRootSources = await getEnabledSkillsSources()
-  const skillsSources = await getEnabledSkillMiddlewareSources()
+  const bundledRoots = templateSkills()
+  const skillLifecycleRootSources = [...await getEnabledSkillsSources(), ...bundledRoots]
+  const skillsSources = [...await getEnabledSkillMiddlewareSources(), ...bundledRoots]
   console.log(
     "[Runtime] Raw skills sources from getEnabledSkillsSources():",
     skillLifecycleRootSources
@@ -6299,16 +6774,24 @@ The workspace root is: ${fileRoot}`
 
   const allSkillsSources = combineSkillMiddlewareSources(skillsSources, pluginSkillsSources)
   const sessionAllowedSkillNames = allowedSkillNames
+  const includeTemplateSkill = templateSkillFilter()
   const allowedSkillRootDirs =
-    sessionAllowedSkillNames === undefined
+    sessionAllowedSkillNames === undefined && (!includeTemplateSkill || includeTemplateSkill === isBotSkill)
       ? undefined
-      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames)
+      : await resolveAllowedSkillRootDirs(allSkillsSources, sessionAllowedSkillNames, includeTemplateSkill)
   const skillLifecycleSources = [...skillLifecycleRootSources, ...pluginSkillSourceMetadata]
-  backend.setHiddenSkillDirs(getDisabledSkillDirs())
-  backend.setAllowedSkillNames(sessionAllowedSkillNames)
+  const hiddenSkillDirs = [...getDisabledSkillDirs()]
+  // Reuse the lifecycle inventory so an unrestricted Bot never needs a second disk scan.
+  const visibleSkill = includeTemplateSkill && ((skill: { name: string; rootDir: string }) => {
+    if (includeTemplateSkill(skill)) return true
+    hiddenSkillDirs.push(skill.rootDir)
+    return false
+  })
   backend.setSkillLifecycleRegistry(
-    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources) : undefined
+    skillLifecycleSources.length > 0 ? new SkillLifecycleRegistry(skillLifecycleSources, undefined, visibleSkill) : undefined
   )
+  backend.setHiddenSkillDirs(hiddenSkillDirs)
+  backend.setAllowedSkillNames(sessionAllowedSkillNames)
   console.log("[Runtime] All skills sources combined:", allSkillsSources)
   console.log("[Runtime] All skills sources count:", allSkillsSources.length)
   console.log("[Runtime] Skills sources:", skillsSources, "Plugin skills:", pluginSkillsSources)
@@ -6355,6 +6838,7 @@ The workspace root is: ${fileRoot}`
     onHookResult,
     onFailureFuseNotice,
     {
+      getChangedFiles,
       workspacePath,
       threadId,
       abortSignal: sideConversationSignal,
@@ -6461,6 +6945,12 @@ The workspace root is: ${fileRoot}`
   }
 
   const extraTools: RuntimeTool[] = []
+  if (activeImageScope && !desktopImageScope && activeImageScope.viewer && activeImageScope.messageId &&
+      modelPurpose === "agent" && requestImageMode !== "text" && customConfig.inputModalities?.includes("image")) {
+    extraTools.push(activeImageScope.viewer.createTool(customConfig.imageInputLimits))
+  }
+  if (!isWorkflowMode && getDecisionTurn(threadId)?.features.tool)
+    extraTools.push(createDecisionCheckTool())
   if (options.enableRequestUserInput) {
     extraTools.push(
       createRequestUserInputTool({
@@ -6469,7 +6959,8 @@ The workspace root is: ${fileRoot}`
         allowDeferredRenderer: options.allowDeferredUserInputRenderer,
         enableBotQuestionOptions: options.enableBotQuestionOptions,
         interactionWaitHooks: options.interactionWaitHooks,
-        requestUserInputConfig: options.requestUserInputConfig
+        requestUserInputConfig: options.requestUserInputConfig,
+        designBinding: options.designUserInputBinding
       })
     )
   }
@@ -6499,7 +6990,7 @@ The workspace root is: ${fileRoot}`
     console.warn("[Runtime] Failed to check LSP config:", e)
   }
 
-  if (!disableMcpTools && !isConstrainedCoordinatorWorker) {
+  if (!disableMcpTools && !isConstrainedCoordinatorWorker && !isBotRuntime() && !options.botCommunication) {
     extraTools.push(
       ...(await createInAppBrowserAgentTools(allMcpTools, {
         workspacePath,
@@ -6509,8 +7000,28 @@ The workspace root is: ${fileRoot}`
     )
   }
 
+  if (!options.noDesignCapabilityTools && options.designAccess) {
+    extraTools.push(...createDesignCapabilityTools({
+      ...options.designAccess,
+      abortSignal: sideConversationSignal ?? options.abortSignal
+    }))
+  }
+
   if (options.additionalTools?.length) {
     extraTools.push(...(options.additionalTools as unknown as RuntimeTool[]))
+  }
+
+  // Detached leaves have their own tool policy and abort signal. Their design
+  // access retains the persisted caller and the parent runtime's design-tool ceiling.
+  const filesystemToolDenials = options.filesystemAccess &&
+    blockedToolNamesForAccess(options.filesystemAccess)
+  const inheritedDesignOptions = options.designAccess && {
+    designAccess: options.designAccess,
+    noDesignCapabilityTools: options.noDesignCapabilityTools,
+    blockedToolNames: DESIGN_CAPABILITY_TOOL_NAMES.filter((name) =>
+      runtimeBlockedToolNames.has(name) || filesystemToolDenials?.has(name) ||
+      (options.allowedToolNames !== undefined && !options.allowedToolNames.includes(name))
+    )
   }
 
   if (hasWorkflowTool) {
@@ -6539,10 +7050,14 @@ The workspace root is: ${fileRoot}`
         // Share admission with file tools; the engine and backend acquire the
         // same per-file lock. Unknown tools/shell still exclude both paths.
         runExclusiveFileWrite: <T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> =>
-          getToolConcurrencyLock(options.toolConcurrencyQueueId ?? threadId).read(fn, signal),
+          runWorkspaceTool(options.toolConcurrencyQueueId ?? threadId, "read", fn, signal),
         agentProfiles: workflowAgentProfiles,
         subagentDeps: {
+          desktopAgentPhases: options.desktopAgentPhases,
           traceContext,
+          streamChecks: options.repetitionRun?.turn.checks,
+          repetitionChannels: options.repetitionRun && (() =>
+            options.repetitionRun?.turn.enabled ? options.repetitionRun.channels : undefined),
           createRuntime: async (subagentOptions): Promise<WorkflowSubagentRuntime> => {
             // read_only AND none are both restricted roles → skip AGENTS.md +
             // MEMORY.md (CC omitClaudeMd parity). Only full (write/verify) keeps
@@ -6559,14 +7074,17 @@ The workspace root is: ${fileRoot}`
             const worktreeIsolation = subagentOptions.worktreeIsolation
             const subagentFileRoot = worktreeIsolation?.workspaceRoot ?? workspacePath
             const subagentRuntime = await createAgentRuntime({
+              observeAgentTool: subagentOptions.observeAgentTool,
               allowedSkillNames: sessionAllowedSkillNames,
               // Snapshot at leaf creation: approved file edits should not be steered
               // into separately gated shell writes. YOLO leaves keep the preference.
               toolStrategy: resolveWorkflowToolStrategy(toolStrategy, getYoloMode()),
               threadId: subagentOptions.threadId,
+              repetitionRun: subagentOptions.repetitionRun,
               agentId: subagentOptions.agentId,
               actionStationarityTurnId: subagentOptions.threadId,
               approvalThreadId: threadId,
+              allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
               shellParentThreadId: threadId,
               workspacePath,
               ...(worktreeIsolation ? { worktreeIsolation } : {}),
@@ -6587,6 +7105,7 @@ The workspace root is: ${fileRoot}`
               memoryEnabled: memoryEnabledForThread,
               sharedTaskContext,
               capabilityService: options.capabilityService,
+              ...inheritedDesignOptions,
               agentMode: "normal",
               traceContext: subagentOptions.traceContext,
               disableSubagents: true,
@@ -6715,6 +7234,7 @@ The workspace root is: ${fileRoot}`
     ...eagerMcpMetadata.map((tool) => tool.toolId)
   ])
   const toolHookMiddleware = createToolHookMiddleware({
+    getChangedFiles,
     workspacePath,
     threadId: options.threadId,
     abortSignal: sideConversationSignal,
@@ -6817,27 +7337,6 @@ The workspace root is: ${fileRoot}`
       stream: event.stream,
       suppressNotificationAutoRun: event.suppressNotificationAutoRun
     })
-  }
-
-  const mergeCoordinatorWorkerUsage = (
-    previous: CoordinatorWorkerTokenUsage | undefined,
-    next: CoordinatorWorkerTokenUsage | undefined
-  ): CoordinatorWorkerTokenUsage | undefined => {
-    if (!next) return previous
-    const merged: CoordinatorWorkerTokenUsage = { ...(previous ?? {}) }
-    for (const key of [
-      "input_tokens",
-      "output_tokens",
-      "total_tokens",
-      "cache_read_tokens",
-      "cache_creation_tokens"
-    ] as const) {
-      const value = next[key]
-      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-        merged[key] = Math.max(merged[key] ?? 0, value)
-      }
-    }
-    return Object.keys(merged).length > 0 ? merged : undefined
   }
 
   const coordinatorWorkerRunner: CoordinatorWorkerRunner = async (workerInput) => {
@@ -6973,7 +7472,9 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
     // worker hooks AND execute child-process env match the main session (both
     // derive from these LocalSandbox/runtime options). SESSION_ID intentionally
     // stays the worker thread id and is not part of this bundle.
+    const workerChangedFiles = new Set<string>()
     const workerHarnessContext = {
+      turnChangedFiles: workerChangedFiles,
       agentId: workerInput.workerId,
       onFileMutation,
       systemId,
@@ -6994,7 +7495,31 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
       hookTurnId
     }
 
-    const completionRun = openNestedCompletionRun()
+    const workerChannels = options.repetitionRun?.turn.enabled ? options.repetitionRun.channels : undefined
+    let discardedUsage: CoordinatorWorkerTokenUsage | undefined
+    let reportedUsage: CoordinatorWorkerTokenUsage | undefined
+    const workerRepetition = workerChannels?.has("team")
+      ? new RepetitionRun(new RepetitionTurn(workerChannels, options.repetitionRun?.turn.checks), {
+          signal: workerInput.abortSignal,
+          active: () => !workerInput.abortSignal.aborted,
+          pendingInput: () => false,
+          onUsage: usage => {
+            recordDiscardedUsage(workerTracer, usage)
+            discardedUsage = addWorkerUsage(discardedUsage, {
+              input_tokens: usage.prompt_tokens, output_tokens: usage.completion_tokens,
+              total_tokens: usage.total_tokens, cache_read_tokens: usage.prompt_tokens_details?.cached_tokens
+            })
+            workerInput.onProgress({ type: "usage", usage: addWorkerUsage(tokenUsage, discardedUsage) })
+          }
+        })
+      : undefined
+    const completionRun = openNestedCompletionRun(workerRepetition)
+    const workerPhases = options.openWorkerPhases?.({
+      parentThreadId: workerInput.parentThreadId,
+      workerThreadId: workerInput.workerThreadId,
+      workerTurn: workerInput.workerTurn,
+      abortSignal: workerInput.abortSignal
+    })
     try {
       if (workerInput.abortSignal.aborted) {
         throw new DOMException("Coordinator worker aborted before runtime creation", "AbortError")
@@ -7052,6 +7577,9 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             coordinatorWorkerRole: workerInput.role,
             coordinatorWorkerWorkload: workerInput.workload,
             harnessFeature: traceContext.harnessFeature,
+            conversation: traceContext.conversation,
+            botTrace: traceContext.botTrace,
+            triggerSource: traceContext.triggerSource,
             includeSkillEval: false
           },
           "CoordinatorWorker"
@@ -7079,49 +7607,76 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         streamMode: ["messages", "values"] as ("messages" | "values")[],
         recursionLimit: getAgentGraphRecursionLimit()
       }
-      const consumeWorkerStream = async (stream: AsyncIterable<unknown>): Promise<void> => {
+      const consumeWorkerStream = async (
+        stream: AsyncIterable<unknown>,
+        segment: "turn" | "continuation" = "turn"
+      ): Promise<void> => {
+        let committed: unknown
+        let committedReasoning = workerReasoning
+        workerRepetition?.beginStream(() => {
+          workerPhases?.reset()
+          finalText = messageModeAssistantText = messageModeFinalText = ""
+          messageModeAssistantTextTruncated = false
+          workerReasoning = committedReasoning
+          workerInput.onProgress({ type: "stream", stream: { mode: "values", data: committed, resetDraft: segment } })
+        })
         for await (const chunk of stream) {
           if (workerInput.abortSignal.aborted) break
           const [mode, data] = chunk as unknown as [string, unknown]
+          if (workerRepetition?.skipFrame(mode, data)) continue
           if (mode === "messages" || mode === "values") {
             workerInput.onProgress({
               type: "stream",
               stream: { mode: mode as "messages" | "values", data }
             })
           }
-          if (mode === "values") workerTraceRecorder?.onRawValues(data)
+          if (mode === "values") {
+            workerTraceRecorder?.onRawValues(data)
+            workerRepetition?.commitValues(data)
+            if (workerRepetition) committed = data
+          }
           const valuesContext = workerValuesSnapshotAccumulator?.createContext(mode, data)
-          runTraceSideEffect("CoordinatorWorker Skill observer", () => {
-            if (observeWorkerSkillUsage(mode, data, workerSkillUsageDetector, valuesContext)) {
-              syncWorkerSkillAttribution()
+          // Draft usage is progress only. Settle it on commit or discard.
+          const provisional = mode === "messages" && Array.isArray(data) && workerRepetition?.chunks.has(data[0])
+          if (provisional) {
+            const usage = workerDraftUsage(data[0], discardedUsage, tokenUsage)
+            if (usage) {
+              reportedUsage = mergeWorkerUsage(reportedUsage, usage)
+              workerInput.onProgress({ type: "usage", usage })
             }
-          })
-          observeWorkerProgress(
-            mode,
-            data,
-            seenWorkerToolCallKeys,
-            (event) => {
-              if (event.type === "tool_call") {
-                workerToolCallCount += 1
-                // The call still counts; only the name is refused. A name that
-                // could not be a tool name is a tool call the model malformed,
-                // and recording it put model text into the usage ranking as if
-                // it were a tool. See isPlausibleToolName.
-                if (isPlausibleToolName(event.toolName)) {
-                  workerToolNames.add(event.toolName)
-                } else if (event.toolName) {
-                  workerMalformedToolCalls += 1
-                }
+          } else {
+            runTraceSideEffect("CoordinatorWorker Skill observer", () => {
+              if (observeWorkerSkillUsage(mode, data, workerSkillUsageDetector, valuesContext)) {
+                syncWorkerSkillAttribution()
               }
-              workerInput.onProgress(event)
-            },
-            effectiveWorkerPrompt,
-            valuesContext
-          )
-          tokenUsage = mergeCoordinatorWorkerUsage(
-            tokenUsage,
-            extractWorkerUsage(mode, data, effectiveWorkerPrompt, valuesContext)
-          )
+            })
+            observeWorkerProgress(
+              mode,
+              data,
+              seenWorkerToolCallKeys,
+              (event) => {
+                if (event.type === "tool_call") {
+                  workerToolCallCount += 1
+                  // The call still counts; only the name is refused. A name that
+                  // could not be a tool name is a tool call the model malformed,
+                  // and recording it put model text into the usage ranking as if
+                  // it were a tool. See isPlausibleToolName.
+                  if (isPlausibleToolName(event.toolName)) {
+                    workerToolNames.add(event.toolName)
+                  } else if (event.toolName) {
+                    workerMalformedToolCalls += 1
+                  }
+                }
+                if (event.type === "usage") {
+                  tokenUsage = mergeWorkerUsage(tokenUsage, event.usage)
+                  if (discardedUsage) event = { ...event, usage: addWorkerUsage(event.usage, discardedUsage) }
+                }
+                workerInput.onProgress(event)
+              },
+              effectiveWorkerPrompt,
+              valuesContext
+            )
+          }
           if (workerTracer) {
             runTraceSideEffect("CoordinatorWorker reasoning observer", () => {
               const reasoning = extractWorkerVisibleReasoning(
@@ -7140,6 +7695,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
               }
             })
           }
+          if (mode === "values") committedReasoning = workerReasoning
           const extracted = extractWorkerFinalText(mode, data, effectiveWorkerPrompt, valuesContext)
           if (shouldClearWorkerFinalText(mode, data, effectiveWorkerPrompt, valuesContext)) {
             messageModeAssistantText = ""
@@ -7188,11 +7744,14 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
         if (workerInput.abortSignal.aborted) break
         try {
           workerAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,
@@ -7218,6 +7777,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7228,7 +7788,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           runTraceSideEffect("CoordinatorWorker", () => workerTracer?.setModelId(candidateId))
           break
         } catch (error) {
-          if (!isRetryableApiError(error)) throw error
+          if (repetitionFailure(error) || !isRetryableApiError(error)) throw error
           console.warn(`[CoordinatorWorker][Failover] ${candidateId} failed:`, error)
           if (!workerInput.abortSignal.aborted) {
             await new Promise((resolve) => setTimeout(resolve, 500))
@@ -7254,7 +7814,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
           await consumeWorkerStream(activeWorkerStream)
           break
         } catch (error) {
-          if (!isRetryableApiError(error) || remainingWorkerCandidates.length === 0) {
+          if (repetitionFailure(error) || !isRetryableApiError(error) || remainingWorkerCandidates.length === 0) {
             throw error
           }
           if (workerInput.abortSignal.aborted) throw error
@@ -7265,13 +7825,17 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             await new Promise((resolve) => setTimeout(resolve, 500))
           }
 
+          workerPhases?.reset()
           const nextCandidate = remainingWorkerCandidates.shift()!
           workerAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             threadId: workerInput.workerThreadId,
             toolStrategy,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,
@@ -7297,6 +7861,7 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
             toolConcurrencyQueueId: options.toolConcurrencyQueueId,
             traceContext: workerRuntimeTraceContext,
             ...workerHarnessContext,
+            ...inheritedDesignOptions,
             sharedTaskContext,
             onHookResult: workerOnHookResult,
             onFailureFuseNotice
@@ -7329,12 +7894,16 @@ Use the same worker thread context for follow-up instructions. ${scratchpadGuida
 - scratchpad_dir: ${scratchpadDir}
 
 Access limits: read-only handoff continuation. Do not modify files, run commands, or call tools. Return only the concise final handoff covering files changed or inspected, commands run and results, remaining risks, and any verification still needed.`
+          workerPhases?.reset()
           const handoffAgent = await createAgentRuntime({
+            repetitionRun: workerRepetition,
+            observeAgentTool: workerPhases?.observe,
             allowedSkillNames: sessionAllowedSkillNames,
             toolStrategy,
             threadId: workerInput.workerThreadId,
             actionStationarityTurnId: workerActionStationarityTurnId,
             approvalThreadId: workerInput.parentThreadId,
+            allowDeferredUserInputRenderer: options.allowDeferredUserInputRenderer,
             shellParentThreadId: workerInput.parentThreadId,
             workspacePath,
             managedExecution,
@@ -7374,9 +7943,9 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
             },
             streamConfig
           )
-          await consumeWorkerStream(handoffStream)
+          await consumeWorkerStream(handoffStream, "continuation")
         } catch (error) {
-          if (workerInput.abortSignal.aborted || isAbortError(error)) throw error
+          if (workerInput.abortSignal.aborted || isAbortError(error) || repetitionFailure(error)) throw error
           const message = describeToolError(error)
           console.warn("[CoordinatorWorker] Missing final handoff request failed:", error)
           finalText = truncateWorkerRawText(
@@ -7392,6 +7961,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         workspacePath,
         abortSignal: workerInput.abortSignal,
         getStopContext: () => ({
+          changedFiles: [...workerChangedFiles],
           userMessage: effectiveWorkerPrompt,
           assistantResponse: finalText.trim(),
           toolCalls: Array.from(workerToolNames),
@@ -7401,11 +7971,12 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
           if (!workerAgent) {
             throw new Error("Worker runtime is unavailable for Stop hook revision.")
           }
+          workerPhases?.reset()
           const revisionStream = await workerAgent.stream(
             { messages: [new HumanMessage(revisionPrompt)] },
             streamConfig
           )
-          await consumeWorkerStream(revisionStream)
+          await consumeWorkerStream(revisionStream, "continuation")
         },
         sendNotice: (message) => {
           console.log("[CoordinatorWorker][StopHook]", message)
@@ -7421,6 +7992,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
         throw new Error(workerStopHookFailure ?? "Stop hook blocked worker completion.")
       }
 
+      tokenUsage = mergeWorkerUsage(addWorkerUsage(tokenUsage, discardedUsage), reportedUsage)
       const summary = summarizeWorkerText(finalText)
       runTraceSideEffect("CoordinatorWorker", () => {
         if (!workerTracer) return
@@ -7450,7 +8022,9 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       workerTraceError = describeToolError(error)
       throw error
     } finally {
+      workerPhases?.close()
       completionRun.close()
+      workerRepetition?.finishRun()
       workerValuesSnapshotAccumulator?.reset()
       clearActionStationarityTurn(workerInput.workerThreadId, workerActionStationarityTurnId)
       if (workerTracer) {
@@ -7461,7 +8035,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
               type: workerTraceOutcome === "cancelled" ? "cancel" : "error",
               output: workerTraceError,
               metadata: {
-                tokenUsage,
+                tokenUsage: mergeWorkerUsage(addWorkerUsage(tokenUsage, discardedUsage), reportedUsage),
                 toolNames: Array.from(workerToolNames),
                 toolCallCount: workerToolCallCount,
                 ...(workerMalformedToolCalls > 0
@@ -7665,7 +8239,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     triggerTokens,
     keepTokens,
     inputBudgetTokens: mainModelInputBudget
-  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens, options.contextBudgetTokens)
+  } = calculateContextCompactionBudget(maxTokens, configuredMaxOutputTokens,
+    options.contextBudgetTokens ?? (options.canvasContext ? 48_000 : undefined))
   const summaryMaxOutputTokens = Math.min(
     configuredMaxOutputTokens,
     CONTEXT_COMPACTION_MAX_OUTPUT_TOKENS
@@ -7702,11 +8277,16 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
   )
 
   backend.setGitWorkflowCommitOnly(false)
-  const mainTools = isCoordinatorMode ? coordinatorWorkerToolsForMain : finalTools
-  // Task-tool subagents must not orchestrate workflows of their own.
-  const workerTools = finalTools.filter(
-    (runtimeTool) => (runtimeTool as { name?: string }).name !== "workflow"
-  )
+  const mainTools = isCoordinatorMode
+    ? [
+        ...coordinatorWorkerToolsForMain,
+        ...finalTools.filter((t) => (t as { name?: string }).name === "decision_check")
+      ]
+    : finalTools
+  const workerTools = finalTools.filter((runtimeTool) => {
+    const name = (runtimeTool as { name?: string }).name
+    return name !== "workflow" && name !== "decision_check"
+  })
   const coordinatorSubagents: ReturnType<typeof buildCoordinatorWorkerSubagents> = []
 
   console.log(
@@ -7753,6 +8333,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       ...(traceContext?.harnessFeature ? [createStageUsageMiddleware(traceContext)] : []),
       ...(options.mainMiddleware ?? [])
     ],
+    projectGroupHistory: options.projectGroupHistory,
     sideConversationMiddleware: inherited?.length
       ? createSideConversationMiddleware(inherited, mainModelInputBudget)
       : undefined,
@@ -7769,6 +8350,7 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
       modelId: customConfig.id,
       model: customConfig.model
     }),
+    canvasContext: options.canvasContext,
     tools: mainTools,
     subagentDefaultTools: workerTools,
     subagents: coordinatorSubagents,
@@ -7780,6 +8362,8 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     outputStyle,
     toolStrategy: windowsSandbox === "readonly" ? "standard" : toolStrategy,
     onFinalSystemPrompt,
+    systemPromptPreviewId: options.systemPromptPreviewId,
+    taskCommitSubject: options.taskCommitSubject,
     filesystemSystemPrompt,
     mainFilesystemToolDescriptions: options.mainFilesystemToolDescriptions,
     subagentExtraSystemPrompt: taskSubagentExtraSystemPrompt,
@@ -7862,10 +8446,22 @@ Access limits: read-only handoff continuation. Do not modify files, run commands
     openingReplyReminder: options.openingReplyReminder,
     onBotDispatchFeedback: options.onBotDispatchFeedback,
     chatImageMessageScope: options.chatImageMessageScope,
+    chatImageBudget: { inputBudgetTokens: mainModelInputBudget, limits: customConfig.imageInputLimits,
+      botHistory: options.botHistory,
+      desktopHistory: options.desktopHistory,
+      historyOnly: requestImageMode === "history",
+      textOnly: modelPurpose === "bot-skill-dispatch" || requestImageMode === "text" ||
+        !customConfig.inputModalities?.includes("image") },
     turnCompletionTodoGateEnabled: options.turnCompletionTodoGateEnabled,
+    repetitionRun: options.repetitionRun,
     soloTaskTraceManager,
     actionStationarityTurnId,
     toolConcurrencyQueueId: options.toolConcurrencyQueueId ?? options.threadId ?? workspacePath,
+    botTaskRunId: options.botTaskRunId,
+    onBotWaitBatch: options.interactionWaitHooks?.onBotWaitBatch,
+    observeTool: options.observeTool,
+    observeChildTool: options.observeChildTool,
+    observeAgentTool: options.observeAgentTool,
     userInputWithoutToolLock: options.userInputWithoutToolLock,
     botBrowserToolsOwnFileLock: options.botBrowserToolsOwnFileLock,
     toolHookMiddleware,

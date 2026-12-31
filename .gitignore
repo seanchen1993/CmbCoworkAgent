@@ -8,6 +8,7 @@ out
 *.log*
 *.tsbuildinfo
 package-lock.json
+!/apps/design-canvas/package-lock.json
 release
 resources/bin/win32/codex.exe
 .idea/
@@ -46,6 +47,11 @@ AGENTS.md
 claude-code-source-code-main/
 EnsoAI-main/
 .github/
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/dashboard-es.yml
 output/
 .playwright-cli/
 .playwright-mcp/

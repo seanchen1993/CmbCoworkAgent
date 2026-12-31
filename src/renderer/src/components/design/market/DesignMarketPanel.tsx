@@ -61,7 +61,7 @@ export function DesignMarketPanel({
   onAssetsChanged,
   onOpenNewDesign
 }: {
-  mode: "standalone" | "overlay"
+  mode: "standalone" | "overlay" | "embedded"
   initialSystemId?: string | null
   selectedLocalSystemId?: string | null
   onClose?: () => void
@@ -122,7 +122,7 @@ export function DesignMarketPanel({
       setCatalog({
         actor: null,
         online: false,
-        offlineReason: "设计市场接口未就绪",
+        offlineReason: "设计资源接口未就绪",
         categories: DESIGN_MARKET_CATEGORIES,
         scenarios: DESIGN_MARKET_SCENARIOS,
         categoryCounts: { 全部: 0 },
@@ -417,7 +417,7 @@ export function DesignMarketPanel({
         setBanner({
           message: target.draftOnly
             ? `已删除设计系统草稿「${target.name}」`
-            : `已从设计市场删除「${target.name}」`
+            : `已从设计资源删除「${target.name}」`
         })
         await Promise.all([loadMyUploads(), loadCatalog(query, category)])
         return
@@ -435,7 +435,7 @@ export function DesignMarketPanel({
       setBanner({
         message: target.draftOnly
           ? `已删除模板草稿「${target.name}」`
-          : `已从设计市场删除模板「${target.name}」`
+          : `已从设计资源删除模板「${target.name}」`
       })
       if (route.view === "template_detail") {
         const sysRes = await api.getSystemDetail(target.systemId)
@@ -468,8 +468,8 @@ export function DesignMarketPanel({
       <header className="shrink-0 border-b border-border bg-background-elevated px-6 py-4 lg:px-8">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-6">
-            <h1 className="text-xl font-semibold text-foreground">设计市场</h1>
-            <nav className="flex items-center gap-5 text-xs font-medium" aria-label="设计市场导航">
+            <h1 className="text-xl font-semibold text-foreground">设计资源</h1>
+            <nav className="flex items-center gap-5 text-xs font-medium" aria-label="设计资源导航">
               <button
                 type="button"
                 onClick={() => {
@@ -480,7 +480,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "home"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -496,7 +496,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "my_uploads"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -512,7 +512,7 @@ export function DesignMarketPanel({
                 className={cn(
                   "border-b-2 pb-1 transition-colors",
                   topTab === "downloaded"
-                    ? "border-primary font-semibold text-primary"
+                    ? "border-primary font-semibold text-foreground"
                     : "border-transparent text-muted-foreground hover:text-foreground"
                 )}
               >
@@ -547,9 +547,9 @@ export function DesignMarketPanel({
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 lg:px-8">
         <div className="mx-auto w-full max-w-[1280px] space-y-4">
           {catalog && !catalog.online && route.view !== "downloaded" && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-warning/40 bg-background px-4 py-2.5 text-xs text-foreground">
               <div className="flex items-center gap-2">
-                <WifiOff className="size-4 shrink-0" />
+                <WifiOff aria-hidden="true" className="size-4 shrink-0 text-status-warning" />
                 <span>{catalog.offlineReason || "当前处于离线或未登录状态，仅可使用「已下载」本地资产。"}</span>
               </div>
               <Button
@@ -621,14 +621,14 @@ export function DesignMarketPanel({
           {banner && (
             <div
               role="status"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-900"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-status-nominal/35 bg-background px-4 py-2.5 text-xs text-foreground"
             >
               <span className="flex items-center gap-2 font-medium">
-                <CheckCircle2 className="size-4 text-emerald-600" />
+                <CheckCircle2 aria-hidden="true" className="size-4 text-status-nominal" />
                 {banner.message}
               </span>
               <div className="flex items-center gap-2">
-                {mode === "overlay" && onClose ? (
+                {mode === "overlay" && onClose && !onOpenNewDesign ? (
                   <Button type="button" size="sm" onClick={onClose}>
                     返回新建设计
                   </Button>
@@ -638,7 +638,7 @@ export function DesignMarketPanel({
                     size="sm"
                     onClick={() => onOpenNewDesign(banner.downloadedSystemLocalId)}
                   >
-                    新建设计
+                    {banner.downloadedSystemLocalId ? "用此系统新建设计" : "新建设计"}
                   </Button>
                 ) : null}
                 <Button type="button" size="sm" variant="ghost" onClick={() => setBanner(null)}>
@@ -743,6 +743,7 @@ export function DesignMarketPanel({
 
           {route.view === "downloaded" && (
             <DesignMarketDownloaded
+              onOpenNewDesign={onOpenNewDesign}
               downloaded={downloaded}
               downloadingKey={downloadingKey}
               onUpdateSystem={(systemId) => void executeDownloadSystem(systemId)}
@@ -982,7 +983,7 @@ export function DesignMarketPanel({
                 onChange={(event) =>
                   void openLocalPreview(localPreview.localTemplateId, event.target.value)
                 }
-                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs"
+                className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground"
               >
                 {localPreview.pages.map((page) => (
                   <option key={page} value={page}>
@@ -992,7 +993,7 @@ export function DesignMarketPanel({
               </select>
             )}
           </DialogHeader>
-          <div className="min-h-0 flex-1 bg-white">
+          <div className="min-h-0 flex-1 bg-background-secondary">
             {localPreview?.previewUrl && (
               <iframe
                 title="本地模板沙箱预览"
@@ -1000,7 +1001,7 @@ export function DesignMarketPanel({
                 src={localPreview.previewUrl}
                 sandbox="allow-scripts allow-forms allow-modals"
                 referrerPolicy="no-referrer"
-                className="h-full w-full border-0 bg-white"
+                className="h-full w-full border-0 html-preview-light-canvas"
               />
             )}
           </div>
@@ -1032,16 +1033,16 @@ export function DesignMarketPanel({
                 </DialogTitle>
                 <DialogDescription>
                   {pendingConfirm.kind === "uninstall_system"
-                    ? `卸载后将移除「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从「新建设计」的设计系统选择器中移除。你在设计市场中的上传与历史发布记录不受影响，如需使用可随时重新下载。`
+                    ? `卸载后将移除「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从「新建设计」的设计系统选择器中移除。你在设计资源中的上传与历史发布记录不受影响，如需使用可随时重新下载。`
                     : pendingConfirm.kind === "uninstall_template"
                       ? `卸载后将移除模板「${pendingConfirm.name}」${formatMarketVersion(pendingConfirm.version)} 的本地安装文件，并从本地模板选择器中移除。已另存为本地自定义模板的副本及市场历史记录不受影响，如需使用可随时重新下载。`
                       : pendingConfirm.kind === "delete_system"
                         ? pendingConfirm.draftOnly
                           ? `删除后将永久移除尚未发布的设计系统草稿「${pendingConfirm.name}」，此操作不可恢复。`
-                          : `删除后将从设计市场永久删除「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该设计系统（已下载到本地的副本不受影响）。此操作不可恢复。`
+                          : `删除后将从设计资源永久删除「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该设计系统（已下载到本地的副本不受影响）。此操作不可恢复。`
                         : pendingConfirm.draftOnly
                           ? `删除后将永久移除尚未发布的模板草稿「${pendingConfirm.name}」，此操作不可恢复。`
-                          : `删除后将从设计市场永久删除模板「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该模板（已下载到本地的模板副本不受影响）。此操作不可恢复。`}
+                          : `删除后将从设计资源永久删除模板「${pendingConfirm.name}」，市场目录与我的上传历史将不再展示该模板（已下载到本地的模板副本不受影响）。此操作不可恢复。`}
                 </DialogDescription>
               </DialogHeader>
               <DialogFooter className="mt-4 gap-2">

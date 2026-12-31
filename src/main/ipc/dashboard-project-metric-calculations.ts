@@ -1,6 +1,8 @@
 import {
   PROJECT_HOURS_PER_PERSON_MONTH,
   PROJECT_METRIC_PERCENTILES,
+  type ProjectMetricComparisonData,
+  type ProjectMetricComparisonMode,
   type ProjectMetricDistribution,
   type ProjectMetricProjectItem,
   type ProjectMetricSummaryGroup,
@@ -48,17 +50,22 @@ function projectMetricDistributions(
   return distributions
 }
 
-export function projectMetricGroups(
+const DEVELOPMENT_MODES = ["devclaw", "non_devclaw"] as const
+
+function projectMetricSummarizer(
   items: ProjectMetricProjectItem[],
   filters: ProjectMetricFilters,
-  includePercentiles = true
-): ProjectMetricSummaryGroup[] {
+  includePercentiles: boolean
+) {
   const evaluated = items.map((item) => ({
     item,
     reasons: projectMetricSampleReasons(item, filters)
   }))
-  return (["devclaw", "non_devclaw"] as const).map((mode) => {
-    const grouped = evaluated.filter(({ item }) => item.developmentMode === mode)
+  return <Mode extends ProjectMetricComparisonMode>(
+    mode: Mode
+  ): ProjectMetricSummaryGroup<Mode> => {
+    const grouped =
+      mode === "all" ? evaluated : evaluated.filter(({ item }) => item.developmentMode === mode)
     const projects = grouped
       .map(({ item }) => item)
       .filter(
@@ -160,5 +167,21 @@ export function projectMetricGroups(
         tokensPerLine: samples.tokensPerLine.length
       }
     }
-  })
+  }
+}
+
+export function projectMetricGroups(
+  items: ProjectMetricProjectItem[],
+  filters: ProjectMetricFilters,
+  includePercentiles = true
+): ProjectMetricSummaryGroup[] {
+  return DEVELOPMENT_MODES.map(projectMetricSummarizer(items, filters, includePercentiles))
+}
+
+export function projectMetricComparison(
+  items: ProjectMetricProjectItem[],
+  filters: ProjectMetricFilters
+): Pick<ProjectMetricComparisonData, "groups" | "allProjects"> {
+  const summarize = projectMetricSummarizer(items, filters, true)
+  return { groups: DEVELOPMENT_MODES.map(summarize), allProjects: summarize("all") }
 }

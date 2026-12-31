@@ -1,3 +1,4 @@
+import type { AgentToolBatch } from "../../../../shared/tool-phase"
 import { SubagentSessionExportButton } from "./SubagentSessionExportButton"
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react"
 import { ArrowLeft, Sparkles } from "lucide-react"
@@ -22,6 +23,7 @@ import {
   shiftStreamPanelMessageWindowEnd
 } from "@/lib/stream-panel-message-window"
 import { createWorkflowAgentMessageProjector } from "@/lib/workflow-agent-message-projection"
+import { workflowResultIsString } from "@/lib/workflow-run-view"
 import { useAgentStreamPresentation } from "./useAgentStreamPresentation"
 import { isCompactToolDisplayEnabled, useCompactToolDisplay } from "@/lib/compact-tool-preference"
 import { openBtw, useBtwChat, useDesktopBtwViewport } from "@/lib/btw-chat"
@@ -502,10 +504,11 @@ function WorkflowAgentToolStreamPanel({
     liveRun.runId === workflowAgentFocusView?.runId && liveRun.startedAtMs !== expectedStart
   const isFocusedRunLive =
     !!liveRun && !!workflowAgentFocusView && liveRun.runId === workflowAgentFocusView.runId && !differentAttempt
-  const agentView = useMemo(() => {
+  const liveAgent = useMemo(() => {
     if (!isFocusedRunLive || !liveRun || !workflowAgentFocusView) return undefined
     return liveRun.agents.find((agent) => agent.agentIndex === workflowAgentFocusView.agentIndex)
   }, [isFocusedRunLive, liveRun, workflowAgentFocusView])
+  const agentView = liveAgent ?? (compact && !differentAttempt ? workflowAgentFocusView?.finished?.current : undefined)
   const visibleStatus = agentView?.status ?? workflowAgentFocusView?.status
   // The running UI (waiting note + rainbow-spinner) is gated on the focused run being
   // the current, still-running run — never on the frozen click-time status alone, so a
@@ -598,11 +601,18 @@ function WorkflowAgentToolStreamPanel({
       useAppStore.getState().openWorkflowInspectorFile(workflowAgentFocusView, workspacePath, path)
     }
   }, [workflowAgentFocusView, workspacePath])
+  const currentStart = isFocusedRunLive ? liveRun?.startedAtMs : focusRunStartedAtMs
+  // A→B→A, resume and suspension must not resurrect an earlier subscription.
+  const phaseScope = useMemo(() => ({
+    key: messageWindowFocusKey, startedAt: currentStart, active: isRunning && !suspended
+  }), [messageWindowFocusKey, currentStart, isRunning, suspended])
+  const [livePhases, setLivePhases] = useState<{ scope: typeof phaseScope; batch: AgentToolBatch }>()
+  const liveBatch = livePhases?.scope === phaseScope ? livePhases.batch : undefined
   const messageWindowEnd =
     messageWindowSelection.focusKey === messageWindowFocusKey ? messageWindowSelection.end : null
   useEffect(() => {
     if (focusThreadId == null || focusRunId == null || focusAgentIndex == null) return
-    if (suspended || !isRunning) return
+    if (!phaseScope.active) return
     void window.api.workflows.setAgentStreamInterest(
       focusThreadId,
       focusRunId,
@@ -610,7 +620,10 @@ function WorkflowAgentToolStreamPanel({
       true
     )
     const unsubscribe = window.api.workflows.onWorkflowAgentStream(focusThreadId, (payload) => {
-      const data = payload as { runId?: string; agentIndex?: number; startedAt?: string; snapshotMessages?: unknown }
+      const data = payload as {
+        runId?: string; agentIndex?: number; startedAt?: string
+        snapshotMessages?: unknown; phases?: AgentToolBatch | null
+      }
       if (data.runId !== focusRunId || data.agentIndex !== focusAgentIndex) return
       if (expectedStart !== undefined && (!data.startedAt || Date.parse(data.startedAt) !== expectedStart)) return
       // A live frame can land AFTER a focus switch but BEFORE this listener unsubscribes; the
@@ -618,6 +631,11 @@ function WorkflowAgentToolStreamPanel({
       // stale frame from the previous agent overwrites the new panel. (Effect 2 only fills an
       // `undefined` snapshot, so a finished / no-sidecar agent would then keep showing the wrong flow.)
       if (!isStillFocused()) return
+      if ("phases" in data) {
+        if (!data.startedAt || Date.parse(data.startedAt) !== phaseScope.startedAt) return
+        setLivePhases(data.phases ? { scope: phaseScope, batch: data.phases } : undefined)
+        return
+      }
       useAppStore.getState().setWorkflowAgentFocusSnapshot(data.snapshotMessages)
     })
     return () => {
@@ -630,7 +648,7 @@ function WorkflowAgentToolStreamPanel({
       unsubscribe()
       // Keep the last live frame; effect (2) decides whether a sidecar reload is needed.
     }
-  }, [focusThreadId, focusRunId, focusAgentIndex, expectedStart, isRunning, isStillFocused, suspended])
+  }, [focusThreadId, focusRunId, focusAgentIndex, expectedStart, phaseScope, isStillFocused])
 
   useEffect(() => {
     if (focusThreadId == null || focusRunId == null || focusAgentIndex == null) return
@@ -770,8 +788,10 @@ function WorkflowAgentToolStreamPanel({
         !isTailWindow || fullMessages.filter(message => message.role === "user").length !== 1) return undefined
     return agentDurationMs
   }, [compact, status, agentDurationMs, messageWindow.start, isTailWindow, fullMessages])
-  const { compactBubbles, compactProjection, visibleIndexes, visibleMessageLayout, toolResults } = useAgentStreamPresentation({
-    compact, messages, scope: messageWindowFocusKey, threadId: focusThreadId ?? "", workspacePath,
+  const { compactBubbles, compactProjection, visibleIndexes, visibleMessageLayout, toolCallStates, toolResults } = useAgentStreamPresentation({
+    liveBatch, compact, messages, scope: messageWindowFocusKey, threadId: focusThreadId ?? "", workspacePath,
+    resultIsString: compact && (agentView ? workflowResultIsString(agentView) : workflowAgentFocusView?.resultIsString),
+    isCompleted: status === "completed" || isCached, nextMessageRole: fullMessages[messageWindow.end]?.role,
     isRunning, isTailWindow, durationMs: compactDurationMs, openAgentFile, toolResultMessages
   })
 
@@ -1060,6 +1080,7 @@ function WorkflowAgentToolStreamPanel({
                       isRunning && messageWindow.end >= fullMessages.length && isLastMessage
                     }
                     showAssistantMeta={showAssistantMetaByIndex[index] ?? true}
+                    toolCallStates={toolCallStates}
                     toolResults={toolResults}
                     threadId={workflowAgentFocusView.threadId}
                     isLoading={isRunning}

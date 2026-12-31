@@ -1,3 +1,4 @@
+import type { ConversationSubject } from "./conversation-subject"
 import { isBtwThreadId } from "./btw-chat"
 import { hasOrdinaryLocalConversationShape } from "./thread-search-scope"
 
@@ -42,8 +43,9 @@ export interface TaskCommitBindingEditor {
 
 export interface TaskCommitBindingApi {
   onChanged(callback: (threadId: string) => void): () => void
-  read(threadId: string): Promise<TaskCommitBinding | null>
-  open(threadId: string): Promise<TaskCommitBindingEditor>
+  read(target: string | ConversationSubject): Promise<TaskCommitBinding | null>
+  open(target: string | ConversationSubject): Promise<TaskCommitBindingEditor>
+  close(token: string): Promise<void>
   choose(token: string): Promise<string[]>
   save(token: string, cardNumber: string, repositories: string[]): Promise<TaskCommitBinding>
   revoke(token: string): Promise<void>

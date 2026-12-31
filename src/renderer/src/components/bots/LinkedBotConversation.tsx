@@ -52,7 +52,7 @@ export function LinkedBotConversation({ link }: { link: BotWorkConversationResol
             threadSummaries[link.work.threadId]?.hasRunningCoordinatorWorker
           )}
           client={target}
-          linkControlOwner
+          inChatMode
           onOpenBot={returnToBotMain}
           onOpenWork={(workId) => {
             void client

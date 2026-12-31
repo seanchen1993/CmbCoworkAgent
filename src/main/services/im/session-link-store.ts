@@ -13,6 +13,9 @@ export interface ImSessionLink {
   thread_id: string
   target_kind: ImTargetSnapshot["kind"]
   target_label: string
+  subject_kind?: "thread" | "design"
+  link_generation?: number
+  invalidated_at?: number | null
 }
 
 export interface ImSessionSwitchCard {
@@ -35,6 +38,8 @@ export interface PrepareImSessionLink {
   kind: ImTargetSnapshot["kind"]
   label: string
   deliveryId: string
+  subjectKind?: "design"
+  grantVersion?: number
 }
 
 /** Local locators, not grants. Codes are never recycled and every switch rechecks access. */
@@ -47,11 +52,18 @@ export class ImSessionLinkStore {
 
   prepare(input: PrepareImSessionLink): string {
     const db = this.persistence.getDatabase()
+    if (input.subjectKind === "design" && !readOne(db, `SELECT 1 FROM im_thread_grants
+      WHERE subject_kind = 'design' AND thread_id = ? AND principal_id = ? AND conversation_key = ?
+        AND grant_version = ? AND state = 'active'`,
+      [input.threadId, input.principalId, input.conversationKey, input.grantVersion ?? -1])) {
+      throw new Error("Design session grant was invalidated")
+    }
     let link = readOne<ImSessionLink>(
       db,
-      "SELECT * FROM im_session_links WHERE principal_id = ? AND conversation_key = ? AND thread_id = ?",
-      [input.principalId, input.conversationKey, input.threadId]
+      "SELECT * FROM im_session_links WHERE principal_id = ? AND conversation_key = ? AND thread_id = ? AND subject_kind = ? AND link_generation = ?",
+      [input.principalId, input.conversationKey, input.threadId, input.subjectKind ?? "thread", input.grantVersion ?? 0]
     )
+    if (link?.invalidated_at != null) throw new Error("Session shortcut was invalidated")
     if (!link) {
       let code: string | undefined
       for (let attempt = 0; attempt < 32; attempt++) {
@@ -64,14 +76,17 @@ export class ImSessionLinkStore {
         }
       }
       if (!code) throw new Error("Could not allocate a unique session code")
-      db.run("INSERT INTO im_session_links VALUES (?, ?, ?, ?, ?, ?, ?)", [
+      db.run(`INSERT INTO im_session_links (
+        code, principal_id, conversation_key, thread_id, target_kind, target_label, created_at, subject_kind, link_generation
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
         code,
         input.principalId,
         input.conversationKey,
         input.threadId,
         input.kind,
         input.label,
-        this.persistence.now()
+        this.persistence.now(),
+        input.subjectKind ?? "thread", input.grantVersion ?? 0
       ])
       link = this.get(code)!
     } else if (link.target_label !== input.label) {

@@ -43,7 +43,7 @@ const compiled = transpileModule(
 const analysisChannels = [
   "projectModeRunAnalysis",
   "projectModeRunAnalysisStages",
-  "projectModeRunAnalysisExportStages",
+  "projectModeRunAnalysisExport",
   "projectModeRunAnalysisSessions",
   "projectModeRunAnalysisThread",
   "projectModePeriodMetrics"
@@ -180,10 +180,7 @@ describe("project analysis uses project-mode access and the independent Agent re
   })
   it("intersects requested rooms with existing access for detail and export", async () => {
     const h = fixture()
-    for (const channel of [
-      "projectModeRunAnalysisSessions",
-      "projectModeRunAnalysisExportStages"
-    ]) {
+    for (const channel of ["projectModeRunAnalysisSessions", "projectModeRunAnalysisExport"]) {
       expect(await h.run(channel, [{ upperOrgLv1: ["其他室"] }])).toEqual({ success: true })
       expect(h.scope.mock.calls.at(-1)?.[0]).toMatchObject({
         accessFilters: [

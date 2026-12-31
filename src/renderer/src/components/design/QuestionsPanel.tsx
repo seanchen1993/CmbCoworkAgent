@@ -1,21 +1,34 @@
 import { PulsingDot } from "./common"
 import { S } from "./styles"
 import type { AnswerValue, QuestionDef } from "./types"
+import type { DesignGateStage } from "../../../../shared/design-gates"
 
 export function QuestionsPanel({
   questions,
   answers,
   isLoading,
+  submitting,
   onAnswer,
   onContinue,
   onSkip,
+  gateStage,
+  gateQuestions,
+  gateAnswers,
+  onGateAnswer,
+  onGateSubmit,
 }: {
   questions: QuestionDef[]
   answers: Record<string, AnswerValue>
   isLoading: boolean
+  submitting?: boolean
   onAnswer: (id: string, value: AnswerValue) => void
   onContinue: () => void
   onSkip: () => void
+  gateStage?: DesignGateStage
+  gateQuestions?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; value?: string; description: string }>; allowMultiple?: boolean }>
+  gateAnswers?: Record<string, string | string[]>
+  onGateAnswer?: (id: string, value: string | string[]) => void
+  onGateSubmit?: () => void
 }) {
   function isAnswered(q: QuestionDef): boolean {
     const v = answers[q.id]
@@ -26,9 +39,13 @@ export function QuestionsPanel({
 
   const answeredCount = questions.filter(isAnswered).length
   const requiredQuestions = questions.filter((q) => q.required)
-  const allAnswered = requiredQuestions.length > 0
-    ? requiredQuestions.every(isAnswered)
-    : questions.length > 0
+  const allAnswered = requiredQuestions.length > 0 ? requiredQuestions.every(isAnswered) : true
+  const canContinue = !submitting && !isLoading && allAnswered
+  const visibleGateQuestions = gateQuestions ?? []
+  const gateReady = visibleGateQuestions.length > 0 && visibleGateQuestions.every((q) => {
+    const value = gateAnswers?.[q.id]
+    return Array.isArray(value) ? value.length > 0 : Boolean(value)
+  })
 
   function toggleChip(qId: string, opt: string, multi: boolean) {
     if (!multi) {
@@ -49,33 +66,46 @@ export function QuestionsPanel({
     return v === opt
   }
 
-  if (isLoading && questions.length === 0) {
-    return (
-      <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
-        <PulsingDot />
-        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>正在生成问题...</span>
-      </div>
-    )
-  }
-
-  if (questions.length === 0) {
-    return (
-      <div style={{ ...S.canvasEmpty, flexDirection: "column", gap: 12 }}>
-        <span style={{ fontSize: 14, color: "var(--muted-foreground)" }}>没有生成可用的问题，可以跳过并直接生成。</span>
-        <button
-          onClick={onSkip}
-          style={{ ...S.continueBtn, background: "var(--foreground)", color: "var(--background)" }}
-        >
-          跳过并生成
-        </button>
-      </div>
-    )
-  }
-
   return (
     <div style={S.questionsContainer}>
-      <div style={S.questionsInner}>
-        <h2 style={S.questionsTitle}>告诉我更多关于这个设计</h2>
+      <fieldset disabled={submitting} style={{ ...S.questionsInner, border: 0, minWidth: 0 }}>
+        <h2 style={S.questionsTitle}>
+          {!isLoading && questions.length === 0 ? "确认设计需求" : "告诉我更多关于这个设计"}
+        </h2>
+
+        {visibleGateQuestions.map((gate) => {
+          const value = gateAnswers?.[gate.id]
+          const selected = (option: string) => Array.isArray(value) ? value.includes(option) : value === option
+          return (
+            <div key={`gate-${gate.id}`} style={{ ...S.questionBlock, border: "1px solid var(--border)", padding: 12 }}>
+              <div style={{ fontWeight: 700, marginBottom: 6 }}>{gateStage === "stage-minus-one" ? "Stage -1 · 输出模式" : "Stage 2 · 页面选择"}</div>
+              <div style={{ color: "var(--muted-foreground)", marginBottom: 8 }}>{gate.question}</div>
+              <div style={S.chipsRow}>
+                {gate.options.map((option) => {
+                  const optionValue = option.value ?? option.label
+                  return (
+                  <button key={option.label} type="button" onClick={() => {
+                    if (!onGateAnswer) return
+                    if (optionValue === "__keep_all_pages__") {
+                      onGateAnswer(gate.id, optionValue)
+                      return
+                    }
+                    const next = gate.allowMultiple
+                      ? (Array.isArray(value) ? value : value ? [value] : []).includes(optionValue)
+                        ? (Array.isArray(value) ? value : [value]).filter((item) => item !== optionValue)
+                        : [...(Array.isArray(value) ? value : value ? [value] : []), optionValue]
+                      : optionValue
+                    onGateAnswer(gate.id, Array.isArray(next) ? next.filter((item): item is string => typeof item === "string") : next)
+                  }} style={{ ...S.chip, background: selected(optionValue) ? "var(--foreground)" : "var(--background-elevated)", color: selected(optionValue) ? "var(--background)" : "var(--foreground)" }}>
+                    {option.label}
+                  </button>
+                  )
+                })}
+              </div>
+              <button type="button" disabled={!gateReady || submitting} onClick={onGateSubmit} style={{ ...S.continueBtn, marginTop: 10, opacity: gateReady ? 1 : 0.5 }}>确认门控</button>
+            </div>
+          )
+        })}
 
         {questions.map((q) => {
           const answered = isAnswered(q)
@@ -109,6 +139,7 @@ export function QuestionsPanel({
                     return (
                       <button
                         key={opt}
+                        type="button"
                         onClick={() => toggleChip(q.id, opt, false)}
                         style={{
                           textAlign: "left",
@@ -128,7 +159,7 @@ export function QuestionsPanel({
                               height: 16,
                               borderRadius: 4,
                               background: color,
-                              border: "1px solid rgba(0,0,0,0.12)",
+                              border: "1px solid var(--border)",
                             }} />
                           ))}
                         </div>
@@ -152,17 +183,17 @@ export function QuestionsPanel({
                     return (
                       <button
                         key={opt}
+                        type="button"
                         onClick={() => toggleChip(q.id, opt, q.multi ?? false)}
                         style={{
                           ...S.chip,
                           background: selected ? "var(--foreground)" : "var(--background-elevated)",
                           color: selected ? "var(--background)" : "var(--foreground)",
                           border: selected ? "1px solid var(--foreground)" : "1px solid var(--border)",
-                          paddingLeft: q.multi && selected ? 10 : undefined,
                         }}
                       >
-                        {q.multi && selected && <span style={{ marginRight: 5, fontSize: 11 }}>✓</span>}
-                        {q.optionLabels?.[opt] ?? opt}
+                        {q.multi && selected && <span aria-hidden="true" style={{ fontSize: 11, lineHeight: 1 }}>✓</span>}
+                        <span>{q.optionLabels?.[opt] ?? opt}</span>
                       </button>
                     )
                   })}
@@ -174,6 +205,7 @@ export function QuestionsPanel({
                   onChange={(e) => onAnswer(q.id, e.target.value)}
                   placeholder="输入你的回答..."
                   rows={3}
+                  className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                   style={S.questionTextarea}
                 />
               ) : (
@@ -183,6 +215,7 @@ export function QuestionsPanel({
                   value={textAnswer}
                   onChange={(e) => onAnswer(q.id, e.target.value)}
                   placeholder="输入你的回答..."
+                  className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
                   style={S.questionInput}
                 />
               )}
@@ -194,25 +227,41 @@ export function QuestionsPanel({
             <PulsingDot /> 正在补充问题，可以先填写已显示的问题
           </div>
         )}
-      </div>
+      </fieldset>
 
-      <div style={S.questionsFooter}>
+      <div style={{ ...S.questionsFooter, flexWrap: "wrap", gap: 12 }}>
         <span style={{ fontSize: 13, color: "var(--muted-foreground)" }}>
           {isLoading ? `已回答 ${answeredCount} 题，正在补充问题` : allAnswered
             ? "可以生成"
             : `已回答 ${answeredCount} / ${questions.length}`}
         </span>
-        <button
-          onClick={onContinue}
-          disabled={isLoading || !allAnswered}
-          style={{
-            ...S.continueBtn,
-            background: !isLoading && allAnswered ? "var(--foreground)" : "var(--border)",
-            cursor: !isLoading && allAnswered ? "pointer" : "default",
-          }}
-        >
-          继续 →
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, marginInlineStart: "auto" }}>
+          <button
+            type="button"
+            onClick={onSkip}
+            disabled={submitting || visibleGateQuestions.length > 0}
+            style={{
+              ...S.cancelBtn,
+              color: submitting ? "var(--muted-foreground)" : "var(--foreground)",
+              cursor: submitting ? "default" : "pointer"
+            }}
+          >
+            跳过并生成
+          </button>
+          <button
+            type="button"
+            onClick={onContinue}
+            disabled={!canContinue || visibleGateQuestions.length > 0}
+            style={{
+              ...S.continueBtn,
+              background: canContinue ? "var(--foreground)" : "var(--border)",
+              color: canContinue ? "var(--background)" : "var(--muted-foreground)",
+              cursor: canContinue ? "pointer" : "default"
+            }}
+          >
+            确认并生成
+          </button>
+        </div>
       </div>
     </div>
   )

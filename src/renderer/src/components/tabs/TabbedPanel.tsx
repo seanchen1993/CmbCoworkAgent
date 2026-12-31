@@ -3,11 +3,10 @@ import { useShallow } from "zustand/react/shallow"
 import { isBtwThreadId } from "../../../../shared/btw-chat"
 import { selectThreadSummary, useAppStore } from "@/lib/store"
 import { useBotConversationLink } from "@/components/bots/use-bot-conversation-link"
-import { LinkedBotConversation } from "@/components/bots/LinkedBotConversation"
 import { ConversationTaskControls } from "@/components/bots/ConversationTaskControls"
 import { isRegularChatThread, isManagedLocalWorkConversation } from "@/lib/thread-classification"
 import { isRemoteInboxThread } from "@/lib/remote-thread-display"
-import { memo, Suspense, useEffect, useRef, useState } from "react"
+import { lazy, memo, Suspense, useEffect, useRef, useState } from "react"
 import { useThreadActions, useThreadContext, useThreadStateSelector } from "@/lib/thread-context"
 import { TabBar } from "./TabBar"
 import { LazyFileViewer as FileViewer } from "./lazy-file-viewer"
@@ -16,6 +15,10 @@ import { ArrowLeft, Loader2 } from "lucide-react"
 import { workspaceFilePreviewModeForPath } from "@/lib/file-preview-mode"
 import { resolveAgentModeFromMetadata } from "../../../../shared/agent-mode-metadata"
 import { bindDetachedBotThreadDraft, hasBotThreadDraft } from "@/lib/bot-conversation-draft"
+
+const LinkedBotConversation = lazy(() =>
+  import("@/components/bots/LinkedBotConversation").then((module) => ({ default: module.LinkedBotConversation }))
+)
 
 interface TabbedPanelProps {
   threadId: string
@@ -42,6 +45,7 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
   const [loading, setLoading] = useState(true)
   const [activeDraft, setActiveDraft] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const saveError = useRef<string | null>(null)
   const [attempt, retry] = useState(0)
   useEffect(() => {
     if (props.historyOnly) return undefined
@@ -49,7 +53,11 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
     let unbind: (() => void) | undefined
     void window.api.threads.get(threadId).then(row => {
       if (disposed || !row) return
-      unbind = bindDetachedBotThreadDraft(context, threadId, row, setError, () => setActiveDraft(false))
+      unbind = bindDetachedBotThreadDraft(context, threadId, row, cause => {
+        // The upload must see a failed storage write before returning the host's receipt.
+        saveError.current = cause
+        setError(cause)
+      }, () => setActiveDraft(false))
       setActiveDraft(Boolean(unbind))
     }).catch(() => {
       if (!disposed) setError("暂时无法恢复原任务的草稿，请重试。")
@@ -70,8 +78,17 @@ function OrdinaryChatWithDraft({ threadId, ...props }: ChatProps) {
       <button type="button" onClick={() => { setLoading(true); setError(null); retry(value => value + 1) }} className="ml-2 underline">重试</button>
     </div>}
     <ChatContainer {...props} threadId={threadId} restoredBotDraft={activeDraft} restoredBotDraftError={recoveryError}
+      restoredBotDraftSaveError={saveError}
       readOnlyReason={props.readOnlyReason ?? (hasResidentDraft ? null : recoveryError)} />
   </>
+}
+
+function LoadingTaskConversation() {
+  return (
+    <div role="status" aria-label="正在加载任务对话" className="flex flex-1 items-center justify-center">
+      <Loader2 aria-hidden="true" className="animate-spin size-5" />
+    </div>
+  )
 }
 
 export const TabbedPanel = memo(function TabbedPanel({
@@ -145,7 +162,8 @@ export const TabbedPanel = memo(function TabbedPanel({
   return (
     <div className="relative flex flex-1 flex-col min-w-0 min-h-0 overflow-hidden"
       data-thread-floating-chat={floatingChat && isAgentTab || undefined}>
-      <div data-thread-floating-header>
+      {/* The linked task's breadcrumb owns a row above the scrolling transcript. */}
+      <div className="shrink-0" data-thread-floating-header={linked.value ? undefined : ""}>
       {(linked.value || mayAssociate) && !linked.loading && !linked.error && (
         <ConversationTaskControls
           threadId={threadId}
@@ -161,9 +179,7 @@ export const TabbedPanel = memo(function TabbedPanel({
       {/* Content Area */}
       <div data-thread-chat-content className="flex flex-1 flex-col min-h-0 overflow-hidden">
         {linked.loading ? (
-          <div className="flex flex-1 items-center justify-center">
-            <Loader2 className="animate-spin size-5" />
-          </div>
+          <LoadingTaskConversation />
         ) : linked.error ? (
           <div role="alert" className="p-4">
             {linked.error}
@@ -182,7 +198,9 @@ export const TabbedPanel = memo(function TabbedPanel({
               historyOnly
             />
           ) : linked.value ? (
-            <LinkedBotConversation key={threadId} link={linked.value} />
+            <Suspense fallback={<LoadingTaskConversation />}>
+              <LinkedBotConversation key={threadId} link={linked.value} />
+            </Suspense>
           ) : (
             <OrdinaryChat
               key={threadId}

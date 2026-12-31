@@ -8,6 +8,7 @@ export interface ImRemoteApprovalAuditRecord {
   requestId: string
   toolCallId: string
   threadId: string
+  subjectKind?: "design"
   principalId: string
   conversationKey: string
   operation: string
@@ -21,6 +22,7 @@ interface AuditRow {
   request_id: string
   tool_call_id: string
   thread_id: string
+  subject_kind?: "thread" | "design"
   principal_id: string
   conversation_key: string
   operation: string
@@ -41,6 +43,7 @@ function hydrate(row: AuditRow): ImRemoteApprovalAuditRecord {
     requestId: row.request_id,
     toolCallId: row.tool_call_id,
     threadId: row.thread_id,
+    ...(row.subject_kind === "design" ? { subjectKind: "design" } : {}),
     principalId: row.principal_id,
     conversationKey: row.conversation_key,
     operation: row.operation,
@@ -72,7 +75,7 @@ export class ImRemoteApprovalAuditStore {
     return readAll<AuditRow>(
       this.dependencies.getDatabase(),
       `SELECT * FROM im_remote_approval_audit
-       WHERE thread_id = ? ORDER BY created_at DESC, audit_id DESC LIMIT ?`,
+       WHERE subject_kind = 'thread' AND thread_id = ? ORDER BY created_at DESC, audit_id DESC LIMIT ?`,
       [required(threadId, "threadId"), limit]
     ).map(hydrate)
   }
@@ -97,7 +100,7 @@ export class ImRemoteApprovalAuditStore {
       if (
         existing.decision !== input.decision ||
         existing.toolCallId !== input.toolCallId ||
-        existing.threadId !== input.threadId ||
+        existing.threadId !== input.threadId || existing.subjectKind !== input.subjectKind ||
         existing.principalId !== input.principalId ||
         existing.conversationKey !== input.conversationKey ||
         existing.operation !== input.operation ||
@@ -113,8 +116,8 @@ export class ImRemoteApprovalAuditStore {
     this.dependencies.getDatabase().run(
       `INSERT INTO im_remote_approval_audit (
          audit_id, request_id, tool_call_id, thread_id, principal_id, conversation_key,
-         operation, decision, summary, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         operation, decision, summary, created_at, subject_kind
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         auditId,
         required(input.requestId, "requestId"),
@@ -125,7 +128,8 @@ export class ImRemoteApprovalAuditStore {
         required(input.operation, "operation"),
         input.decision,
         required(input.summary, "summary"),
-        createdAt
+        createdAt,
+        input.subjectKind ?? "thread"
       ]
     )
     this.dependencies.markDirty()

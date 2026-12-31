@@ -1,9 +1,21 @@
+import type { ImageInputLimits } from "./chat-image-budget"
 import { IDLE_MODEL_OUTSIDE_HOURS_MESSAGE, IDLE_MODEL_SERVICE_HOURS } from "./idle-model-service-window"
 
 export type ModelInputModality = "text" | "image"
 
 export function modelInputModalities(value: unknown): ModelInputModality[] {
   return Array.isArray(value) && value.includes("image") ? ["text", "image"] : ["text"]
+}
+
+export type ImageCapability = "vision" | "text" | "undeclared" | "catalog-unavailable"
+
+export function declaredImageCapability(config?: {
+  inputModalities?: readonly string[]
+  inputModalitiesDeclared?: boolean
+} | null): ImageCapability {
+  if (config?.inputModalities?.includes("image")) return "vision"
+  if (config?.inputModalitiesDeclared !== false && config?.inputModalities?.includes("text")) return "text"
+  return "undeclared"
 }
 
 export type ModelTier = "premium" | "economy"
@@ -52,6 +64,7 @@ export function isModelSelectable(
  * client-side preset for that model.
  */
 export interface RemoteModelCatalogItem {
+  imageInputLimits?: ImageInputLimits
   inputModalities?: ModelInputModality[]
   id?: string
   enabled?: boolean

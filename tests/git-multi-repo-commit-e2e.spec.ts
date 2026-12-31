@@ -266,7 +266,8 @@ async function runGitPanelCommit(page: Page): Promise<void> {
 }
 
 async function openProjectSession(page: Page): Promise<void> {
-  await page.getByRole("tab", { name: "项目模式", exact: true }).click()
+  await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+  await page.getByRole("option", { name: "项目模式", exact: true }).click()
   const guide = page.getByRole("dialog", { name: "项目模式使用引导" })
   await guide.getByRole("button", { name: "知道了，不再提示" }).click()
   await guide.waitFor({ state: "hidden" })
@@ -1014,7 +1015,8 @@ async function main(): Promise<void> {
       "授权仓库操作保留会话内主仓库和独立工作树的 HEAD 与待提交文件")
     await page.keyboard.press("Escape")
     await verifyBatchManualCommit(page, mainRepository, external, linkedWorktree)
-    await page.getByRole("tab", { name: "对话模式", exact: true }).click()
+    await page.getByRole("combobox", { name: "工作模式", exact: true }).click()
+    await page.getByRole("option", { name: "对话模式", exact: true }).click()
     await openChatSettings(page)
     const chatSettings = page.getByRole("dialog", { name: "本任务的 Git 提交" })
     await chatSettings.getByRole("button", { name: "QA-CHAT", exact: true }).waitFor()

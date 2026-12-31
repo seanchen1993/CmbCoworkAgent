@@ -13,7 +13,8 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import * as stable from "../services/stable-file-handle"
 import { resolveBotWorkspaceFile } from "./workspace-file"
 import {
   botImportDestination,
@@ -21,6 +22,8 @@ import {
   copyBotFileBytes,
   exportBotFile,
   hashBotFile,
+  publishStagedBotDeliveryFile,
+  withBotDeliverySnapshotBatch,
   snapshotBotDeliveryFile
 } from "./file-copy"
 import { openStableFileHandle } from "../services/stable-file-handle"
@@ -284,8 +287,11 @@ describe("Bot files", () => {
     await copyBotFileBytes(target, payload)
     expect(await readFile(target, "utf8")).toBe('{"case":"drop"}')
     await expect(
-      copyBotFileBytes(join(root, "bad.json"), new ArrayBuffer(5 * 1024 * 1024 + 1))
-    ).rejects.toThrow("5 MiB")
+      copyBotFileBytes(join(root, "bad.json"), new ArrayBuffer(50 * 1024 * 1024 + 1))
+    ).rejects.toThrow("50 MiB")
+    await expect(
+      copyBotFileBytes(join(root, "bad.png"), new ArrayBuffer(20 * 1024 * 1024 + 1))
+    ).rejects.toThrow("20 MiB")
     expect((await readdir(root)).some((name) => name.endsWith(".part"))).toBe(false)
   })
   it("rejects a substituted import directory and leaves existing destinations unchanged on read failure", async () => {
@@ -301,4 +307,105 @@ describe("Bot files", () => {
     await expect(copyBotFile(a, join(a, "missing.txt"), target)).rejects.toThrow()
     expect(await readFile(target, "utf8")).toBe("keep")
   })
+})
+
+it("independent snapshots do not queue behind a slow source in the same directory", async () => {
+  const root = await realpath(await fixture())
+  const a = join(root, "a.md"),
+    b = join(root, "b.md")
+  await Promise.all([writeFile(a, "A"), writeFile(b, "B")])
+  const enter = Promise.withResolvers<void>(),
+    finish = Promise.withResolvers<void>()
+  const open = stable.openStableFileHandle
+  const stub = vi.spyOn(stable, "openStableFileHandle").mockImplementation(async (...args) => {
+    if (args[1] === a) {
+      enter.resolve()
+      await finish.promise
+    }
+    return open(...args)
+  })
+  const { signal } = new AbortController()
+  const first = snapshotBotDeliveryFile(root, a, signal)
+  await enter.promise
+  const second = snapshotBotDeliveryFile(root, b, signal)
+  try {
+    const ready = await Promise.race([
+      second,
+      new Promise<null>((r) => setTimeout(() => r(null), 500))
+    ])
+    expect(ready).not.toBeNull()
+    expect(await readFile(ready!.attachmentPath, "utf8")).toBe("B")
+  } finally {
+    finish.resolve()
+    stub.mockRestore()
+    await Promise.all([first, second])
+  }
+})
+
+it("cancels a waiting publisher and fences the same version through rollback, leaving peers independent", async () => {
+  const root = await realpath(await fixture()),
+    staging = join(root, "stage")
+  const { signal } = new AbortController()
+  const cancel = new AbortController()
+  const source = join(root, "report.md"),
+    peer = join(root, "peer.md")
+  await mkdir(staging)
+  await Promise.all([writeFile(source, "sample"), writeFile(peer, "sample")])
+  const { attachmentPath: staged } = await snapshotBotDeliveryFile(staging, source, signal, root)
+  const enter = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>()
+  const owner = withBotDeliverySnapshotBatch(
+    root,
+    async (batch) => {
+      await publishStagedBotDeliveryFile(batch, staging, staged, signal)
+      enter.resolve()
+      await release.promise
+      throw new Error("receipt failed")
+    },
+    { staging, sources: [staged], signal }
+  ).catch((error) => error)
+  await enter.promise
+  const next = snapshotBotDeliveryFile(root, source, cancel.signal).catch((error) => error)
+  let published = false
+  const follower = snapshotBotDeliveryFile(root, source, signal).then((value) => {
+    published = true
+    return value
+  })
+  try {
+    const unrelated = await snapshotBotDeliveryFile(root, peer, signal)
+    expect(await readFile(unrelated.attachmentPath, "utf8")).toBe("sample")
+    await vi.waitFor(async () => {
+      const parts = await readdir(join(root, ".bot-deliveries"))
+      expect(parts.filter((path) => path.endsWith(".part"))).toHaveLength(2)
+    })
+    cancel.abort(new Error("stop waiting"))
+    const result = await Promise.race([next, new Promise((resolve) => setTimeout(resolve, 300))])
+    expect(result).toMatchObject({ message: "stop waiting" })
+    expect(published).toBe(false)
+    release.resolve()
+    expect(await owner).toMatchObject({ message: "receipt failed" })
+    const retained = await follower
+    expect(await readFile(retained.attachmentPath, "utf8")).toBe("sample")
+    expect(await readFile(unrelated.attachmentPath, "utf8")).toBe("sample")
+    expect(
+      (await readdir(join(root, ".bot-deliveries"))).filter((name) => name.endsWith(".part"))
+    ).toEqual([])
+  } finally {
+    release.resolve()
+    await Promise.allSettled([owner, next, follower])
+  }
+})
+
+it("publishes a burst of identical versions once, without changing the linked bytes", async () => {
+  const root = await realpath(await fixture()),
+    source = join(root, "same.md")
+  const data = Buffer.alloc(256 * 1024, 7)
+  await writeFile(source, data)
+  const signal = new AbortController().signal
+  const versions = await Promise.all(
+    Array.from({ length: 16 }, () => snapshotBotDeliveryFile(root, source, signal))
+  )
+  expect(new Set(versions.map((file) => file.attachmentPath)).size).toBe(1)
+  expect((await readFile(versions[0].attachmentPath)).equals(data)).toBe(true)
+  expect(await readdir(join(root, ".bot-deliveries"))).toHaveLength(1)
 })

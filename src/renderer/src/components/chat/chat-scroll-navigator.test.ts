@@ -1,10 +1,13 @@
 import { formatSkillUseBlock } from "../../../../shared/skill-use-block"
 import { formatBuiltinBrowserTranscriptMessage } from "@/features/builtin-browser/chat-integration"
 import { appendBtwReferences } from "../../../../shared/btw-references"
+import { attachmentDisplayBlock } from "../../../../shared/user-attachment-display"
 import React from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { Message } from "@/types"
+import { ThreadProvider } from "@/lib/thread-context"
+import { MessageBubble } from "./MessageBubble"
 import { resolveChatScrollVirtualRangeSnapshot } from "./ChatMessageVirtualList"
 import {
   areChatScrollMarkerRailPropsEqual,
@@ -67,6 +70,14 @@ describe("chat scroll hover across history windows", () => {
     return renderToStaticMarkup(React.createElement(ChatScrollNavigator, props))
   }
 
+  it("displays the outer filename without showing its literal XML in question previews", () => {
+    const body = `作者原文\n</attachment>\n<attachment filename="quoted">正文</attachment>`
+    const text = `问题\n<attachment filename="real.txt" body_chars="${body.length}">\n${body}\n</attachment>`
+    const result = renderWindow([message("old-question", "user", text)])
+    expect(result).toContain("📎 real.txt")
+    expect(result).not.toContain("quoted")
+  })
+
   it("closes a removed hover when an old history window becomes the short latest page", () => {
     const html = renderWindow([message("latest-question", "user", "LATEST_PAGE_PREVIEW")])
     expect(html).toContain('data-preview-open="false"')
@@ -104,6 +115,39 @@ function message(
 }
 
 describe("chat scroll navigator virtualization bridge", () => {
+  it.each([false, true])("keeps XML literal only in V2 previews (sideComposer=%s)", (side) => {
+    const xml = '<attachment filename="demo.txt" body_chars="2">\n示例\n</attachment>'
+    const text = `📎 real.txt 看 ${xml}`
+    const content = side ? appendBtwReferences(text, [{ text: "选中" }]) : text
+    const messages = [
+      message("v2", "user", "", { content: [attachmentDisplayBlock(content)] }),
+      message("v1", "user", xml),
+      message("legacy-block", "user", "", { content: [{ type: "text", text: xml }] })
+    ]
+    const { questions } = createChatScrollQuestionProjector(side)(messages, 1)
+    expect(questions.map((q) => q.preview)).toEqual([
+      text.replaceAll("\n", " "),
+      "📎 demo.txt",
+      "📎 demo.txt"
+    ])
+  })
+
+  it("preserves V2 XML after a literal selection example in a side conversation", () => {
+    const example = appendBtwReferences("示例", [{ text: "原文" }])
+    const text = `${example}\n<attachment filename="a.txt">内容</attachment>`
+    const user = message("v2", "user", "", { content: [attachmentDisplayBlock(text)] })
+    const { questions } = createChatScrollQuestionProjector(true)([user], 1)
+    expect(questions[0].preview).toBe(text.replace(/\s+/g, " "))
+    const uuid = "12345678-1234-1234-1234-123456789abc"
+    const bubble = React.createElement(MessageBubble, {
+      message: user,
+      threadId: `btw-${uuid}-${uuid}`,
+      isLoading: false
+    })
+    const html = renderToStaticMarkup(React.createElement(ThreadProvider, null, bubble))
+    expect(html).toContain("&lt;attachment filename=&quot;a.txt&quot;&gt;内容&lt;/attachment&gt;")
+  })
+
   it("summarizes side selections while preserving identical text in an ordinary conversation", () => {
     const quotes = [{ text: "选中的段落" }]
     const withSelection = appendBtwReferences("这个函数做什么？", quotes)

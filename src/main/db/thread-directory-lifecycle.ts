@@ -15,3 +15,20 @@ export function publishThreadDirectoryIdentityChanged(threadId: string): void {
     }
   }
 }
+
+const deletedListeners = new Set<() => void>()
+
+export function onCommittedSidebarDeletion(listener: () => void) {
+  deletedListeners.add(listener)
+  return () => { deletedListeners.delete(listener) }
+}
+
+export function notifySidebarDeletion() {
+  for (const listener of deletedListeners) {
+    try {
+      listener()
+    } catch (error) {
+      console.error("[ThreadDirectory] deletion observer failed", error)
+    }
+  }
+}

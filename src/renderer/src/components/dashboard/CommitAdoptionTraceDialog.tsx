@@ -17,6 +17,7 @@ import type {
   DashboardLocalGeneratedLineStatus
 } from "./use-dashboard"
 import { shouldShowSupersededFallback } from "./commit-adoption-trace-logic"
+import { CommitShaButton } from "./CopyIdButton"
 import { DrilldownArrow } from "./DrilldownArrow"
 
 const TRACE_COLSPAN = 7
@@ -586,9 +587,11 @@ export function CommitAdoptionTraceDialog({
             <GitCommit className="size-4 text-muted-foreground" />
             采纳溯源
           </DialogTitle>
-          <DialogDescription className="truncate font-mono">
-            {commit?.repositoryName ? `${commit.repositoryName} · ` : ""}
-            {commitSha ? commitSha.slice(0, 12) : "—"}
+          <DialogDescription className="flex min-w-0 items-center gap-1 font-mono">
+            {commit?.repositoryName ? (
+              <span className="truncate">{commit.repositoryName}</span>
+            ) : null}
+            {commitSha ? <CommitShaButton sha={commitSha} /> : "—"}
           </DialogDescription>
         </DialogHeader>
 

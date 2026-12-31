@@ -1,4 +1,5 @@
 import { UserGenerationDistribution } from "./UserGenerationDistribution"
+import type { DashboardThreadTraceScope } from "../../../../shared/dashboard-thread-trace-scope"
 import type { ProjectMetricFilters, ProjectMetricGroup } from "../../../../shared/project-metrics"
 import type { FeatureDeliveryOrgOptions } from "../../../../shared/feature-delivery"
 import { EfficiencyGroupFilter } from "./EfficiencyGroupFilter"
@@ -22,9 +23,12 @@ import {
 import { KnowledgeOverviewPanel } from "./panels/KnowledgeOverviewPanel"
 import { ProductModeOperationsPanel } from "./panels/ProductModeOperationsPanel"
 import type { ProductOperationsData } from "../../../../shared/product-mode-operations"
+import type { DesignOperationsData } from "../../../../shared/design-mode-operations"
 import { useKnowledgeOverview } from "./use-knowledge-overview"
 import { DashboardOrgScope } from "./DashboardOrgScope"
-import { memo, useState, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
+import { lazy, Suspense, memo, useState, useCallback, useEffect, useMemo, useRef, type ReactNode } from "react"
+
+const DesignModeOperationsPanel = lazy(() => import("./panels/DesignModeOperationsPanel").then((module) => ({ default: module.DesignModeOperationsPanel })))
 import {
   RefreshCw,
   Loader2,
@@ -72,9 +76,6 @@ import {
   type DashboardProjectModeStageAnalysis,
   type DashboardPluginAggregate,
   type DashboardProjectModeData,
-  type DashboardAwardSkillContribution,
-  type DashboardAwardUserApplication,
-  type DashboardAwardTeamBenchmarkRow,
   type DashboardProjectModeProject,
   type DashboardProjectModeProjectPageData,
   type DashboardProjectModeProjectPageOptions,
@@ -87,24 +88,22 @@ import { BotOverviewPanel } from "./panels/BotOverviewPanel"
 import { ProjectModePanel } from "./panels/ProjectModePanel"
 import { DrilldownArrow } from "./DrilldownArrow"
 import { EfficiencyPanel, type EfficiencyView } from "./panels/EfficiencyPanel"
-import { AwardsPanel, type AwardSkillRow, type TeamBenchmarkRow } from "./panels/AwardsPanel"
-import { formatAwardAdoptionExportValues } from "@/lib/award-code-adoption"
+import { AwardsPanel } from "./panels/AwardsPanel"
 import { STAGE_BUCKET_LABELS, type StageBucket } from "../../../../shared/harness-stage-bucket"
 import { toolRankingCountLabel } from "../../../../shared/dashboard-tool-usage"
 import { ModelPanel } from "./panels/ModelPanel"
 import { UserPanel } from "./panels/UserPanel"
 import { ProductivityPanel } from "./panels/ProductivityPanel"
 import { AdvancedFeaturesPanel } from "./panels/AdvancedFeaturesPanel"
+import { threadCategoryLabels } from "../../../../shared/dashboard-thread-trace-scope"
 import { TraceExplorer, TraceHistoryDialog, TraceTriggerScopeToggle } from "./TraceHistoryDialog"
-import { unwrapThreadTracesResponse } from "./thread-traces-response"
 import { CommitDetailsDialog } from "./CommitDetailsDialog"
 import { UncommittedCodeDialog } from "./UncommittedCodeDialog"
 import { marketApi, type MarketItem } from "../../api/market"
 import {
   buildMarketSkillKeySet,
   buildMarketSkillMap,
-  getMarketSkillItem,
-  normalizeMarketSkillKey
+  getMarketSkillItem
 } from "./skill-market"
 import {
   buildUploaderIdCandidates,
@@ -181,158 +180,6 @@ function isUploadedByCurrentUser(item: MarketItem, currentUserCandidates: Set<st
 
 function getMarketSkillQueryNames(item: MarketItem): string[] {
   return [item.name, item.filename].map((value) => value?.trim() || "").filter(Boolean)
-}
-
-function isMarketSkillUploadedInRange(item: MarketItem, range: TimeRange): boolean {
-  const uploadedAt = Date.parse(item.created_at)
-  const from = Date.parse(range.from)
-  const to = Date.parse(range.to)
-  if (!Number.isFinite(uploadedAt) || !Number.isFinite(from) || !Number.isFinite(to)) {
-    return false
-  }
-  return uploadedAt >= from && uploadedAt <= to
-}
-
-function normalizeTeamOrgText(value?: string): string {
-  return String(value || "")
-    .replace(/／/g, "/")
-    .replace(/\s+/g, "")
-    .trim()
-}
-
-function findTeamShiInText(value: string | undefined, knownShiList: string[]): string | null {
-  const text = normalizeTeamOrgText(value)
-  if (!text) return null
-  const exact = knownShiList.find((shi) => normalizeTeamOrgText(shi) === text)
-  if (exact) return exact
-  const sortedKnownShiList = [...knownShiList].sort(
-    (a, b) => normalizeTeamOrgText(b).length - normalizeTeamOrgText(a).length
-  )
-  return (
-    sortedKnownShiList.find((shi) => {
-      const normalizedShi = normalizeTeamOrgText(shi)
-      return Boolean(normalizedShi && text.includes(normalizedShi))
-    }) ?? null
-  )
-}
-
-function findTeamGroupInText(value: string | undefined, knownGroupList: string[]): string | null {
-  const text = normalizeTeamOrgText(value)
-  if (!text) return null
-  const exact = knownGroupList.find((group) => normalizeTeamOrgText(group) === text)
-  if (exact) return exact
-  const sortedKnownGroupList = [...knownGroupList].sort(
-    (a, b) => normalizeTeamOrgText(b).length - normalizeTeamOrgText(a).length
-  )
-  return (
-    sortedKnownGroupList.find((group) => {
-      const normalizedGroup = normalizeTeamOrgText(group)
-      return Boolean(normalizedGroup && text.includes(normalizedGroup))
-    }) ?? null
-  )
-}
-
-function teamOrgContributionKey(shi: string, group?: string): string {
-  return group ? `${shi}/${group}` : shi
-}
-
-function buildKnownTeamGroupsByShi(
-  rows: DashboardAwardTeamBenchmarkRow[]
-): Map<string, string[]> {
-  const byShi = new Map<string, string[]>()
-  for (const row of rows) {
-    const groups = (row.children ?? [])
-      .map((child) => child.group?.trim() ?? "")
-      .filter(Boolean)
-    byShi.set(row.shi, groups)
-  }
-  return byShi
-}
-
-function resolveTeamSkillOwnerOrg(
-  item: MarketItem,
-  uploaderProfiles: Record<string, SkillUploaderProfile>,
-  knownShiList: string[],
-  knownGroupsByShi: Map<string, string[]>
-): { shi: string; group?: string } | null {
-  const parsed = parseUploaderIdentity(item.user_id)
-  const profile = getUploaderIdCandidates(item.user_id)
-    .map((candidate) => uploaderProfiles[candidate])
-    .find(Boolean)
-
-  const candidates = [
-    profile?.upperOrgLv1,
-    profile?.orgName,
-    parsed?.orgName,
-    item.managerDepartment,
-    item.user_id
-  ]
-  let shi: string | null = null
-  for (const candidate of candidates) {
-    shi = findTeamShiInText(candidate, knownShiList)
-    if (shi) break
-  }
-  if (!shi) return null
-
-  const knownGroupList = knownGroupsByShi.get(shi) ?? []
-  let group: string | null = null
-  for (const candidate of candidates) {
-    group = findTeamGroupInText(candidate, knownGroupList)
-    if (group) break
-  }
-  return group ? { shi, group } : { shi }
-}
-
-type TeamSkillContributionBucket = {
-  contributedSkillKeys: Set<string>
-  coverageSkillNames: Set<string>
-}
-
-function addTeamSkillContribution(
-  map: Map<string, TeamSkillContributionBucket>,
-  key: string,
-  contributionKey: string,
-  item: MarketItem
-): void {
-  const entry = map.get(key) ?? {
-    contributedSkillKeys: new Set<string>(),
-    coverageSkillNames: new Set<string>()
-  }
-  entry.contributedSkillKeys.add(contributionKey)
-  for (const name of getMarketSkillQueryNames(item)) entry.coverageSkillNames.add(name)
-  map.set(key, entry)
-}
-
-function buildTeamSkillContributions(
-  items: Iterable<MarketItem>,
-  uploaderProfiles: Record<string, SkillUploaderProfile>,
-  knownShiList: string[],
-  knownGroupsByShi: Map<string, string[]>
-): {
-  byShi: Map<string, TeamSkillContributionBucket>
-  byOrg: Map<string, TeamSkillContributionBucket>
-} {
-  const byShi = new Map<string, TeamSkillContributionBucket>()
-  const byOrg = new Map<string, TeamSkillContributionBucket>()
-  for (const item of items) {
-    const owner = resolveTeamSkillOwnerOrg(item, uploaderProfiles, knownShiList, knownGroupsByShi)
-    if (!owner) continue
-    const contributionKey =
-      normalizeMarketSkillKey(item.name) ||
-      normalizeMarketSkillKey(item.filename) ||
-      item.name?.trim()
-    if (!contributionKey) continue
-    addTeamSkillContribution(byShi, owner.shi, contributionKey, item)
-    if (owner.group) {
-      addTeamSkillContribution(
-        byOrg,
-        teamOrgContributionKey(owner.shi, owner.group),
-        contributionKey,
-        item
-      )
-    }
-  }
-  return { byShi, byOrg }
 }
 
 // 「未归类」哨兵，需与后端 DASHBOARD_UNCLASSIFIED_ORG 保持一致。
@@ -516,7 +363,6 @@ const USER_LIST_EXPORT_MAX_PAGES = 100
 const USER_TRACE_PAGE_SIZE = 10
 const SKILL_TRACE_PAGE_SIZE = 10
 const PROJECT_TRACE_PAGE_SIZE = 10
-const PROJECT_TRACE_TRIGGER_SCOPE: DashboardTraceTriggerScope = "all"
 
 type DashboardSubPage =
   | { kind: "main" }
@@ -535,6 +381,7 @@ type DashboardMainTab =
   | "project-mode"
   | "knowledge"
   | "product-mode"
+  | "design-mode"
   | "efficiency"
   | "awards"
 
@@ -1117,13 +964,14 @@ function UserDetailPage({
   traceTriggerScope,
   projectMode = false,
   onBack,
+  onRetry,
   onTracePrevious,
   onTraceNext,
   onTraceViewModeChange,
   onTraceTriggerScopeChange,
   onExportPage,
   exporting,
-  loadThreadTraces
+  queryScope
 }: {
   range: TimeRange
   data: DashboardUserDetail | null
@@ -1134,13 +982,14 @@ function UserDetailPage({
   traceTriggerScope: DashboardTraceTriggerScope
   projectMode?: boolean
   onBack: () => void
+  onRetry: () => void
   onTracePrevious: () => void
   onTraceNext: () => void
   onTraceViewModeChange: (mode: DashboardTraceViewMode) => void
   onTraceTriggerScopeChange: (scope: DashboardTraceTriggerScope) => void
   onExportPage: () => void
   exporting: boolean
-  loadThreadTraces?: (threadId: string) => Promise<DashboardTraceDetail[]>
+  queryScope?: DashboardThreadTraceScope
 }): React.JSX.Element {
   const tracePageSize = data?.tracePageSize ?? USER_TRACE_PAGE_SIZE
   // 列表翻页总数按当前视图模式：thread → 会话数；trace → trace 总数。
@@ -1153,7 +1002,13 @@ function UserDetailPage({
       : `Trace 记录（第 ${tracePage} 页）`
   const traceSubtitle =
     traceViewMode === "thread"
-      ? `共 ${formatNumber(total)} 个会话，选择记录定位到对话`
+      ? [
+          `共 ${formatNumber(total)} 个会话`,
+          ...Object.entries(threadCategoryLabels).map(([key, label]) => {
+            const count = data?.threadCategories?.counts[key as keyof typeof threadCategoryLabels]
+            return count === undefined ? "" : `${label} ${formatNumber(count)}`
+          }).filter(Boolean)
+        ].join(" · ")
       : `共 ${formatNumber(total)} 条，选择记录定位到对话`
 
   return (
@@ -1173,20 +1028,12 @@ function UserDetailPage({
             ) : null}
           </h2>
           <p className="text-xs text-muted-foreground">
-            {data ? `${data.userName || data.sapId} · ${data.sapId}` : "加载用户信息中"}
+            {data ? `${data.userName || data.sapId} · ${data.sapId}` : queryScope?.sapId || "加载用户信息中"}
           </p>
         </div>
       </div>
 
-      {loading && !data ? (
-        <div className="flex h-64 items-center justify-center">
-          <Loader2 className="size-6 animate-spin text-muted-foreground" />
-        </div>
-      ) : error ? (
-        <div className="rounded-xl border border-destructive/50 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-          {error}
-        </div>
-      ) : data ? (
+      {data && !error && (
         <div className="space-y-4">
           <div className="rounded-xl border border-border bg-card p-4">
             <div className="flex items-start gap-3">
@@ -1345,66 +1192,68 @@ function UserDetailPage({
               </div>
             </div>
           </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-card">
-            <TraceExplorer
-              traces={data.traces}
-              loading={loading}
-              title={traceTitle}
-              subtitle={traceSubtitle}
-              viewMode={traceViewMode}
-              onViewModeChange={onTraceViewModeChange}
-              loadThreadTraces={loadThreadTraces}
-              headerRight={
-                <div className="flex items-center gap-2">
-                  <TraceTriggerScopeToggle
-                    value={traceTriggerScope}
-                    onChange={onTraceTriggerScopeChange}
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="gap-1"
-                    onClick={onExportPage}
-                    disabled={exporting || loading || data.traces.length === 0}
-                  >
-                    {exporting ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Download className="size-3.5" />
-                    )}
-                    导出本页
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={onTracePrevious}
-                    disabled={!canTracePrevious}
-                  >
-                    上一页
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="gap-1"
-                    onClick={onTraceNext}
-                    disabled={!canTraceNext}
-                  >
-                    下一页
-                    <ChevronRight className="size-3.5" />
-                  </Button>
-                </div>
-              }
-              emptyText="当前时间范围内没有该用户的 trace"
-              showCodeStats={false}
-              className="h-[560px]"
-            />
-          </div>
         </div>
-      ) : null}
+      )}
+      <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
+        <TraceExplorer
+          traces={data?.traces ?? []}
+          threadCategories={data?.threadCategories?.byThread}
+          loading={loading}
+          error={error}
+          onRetry={onRetry}
+          title={traceTitle}
+          subtitle={traceSubtitle}
+          viewMode={traceViewMode}
+          onViewModeChange={onTraceViewModeChange}
+          queryScope={queryScope}
+          headerRight={
+            <div className="flex flex-wrap items-center gap-2">
+              <TraceTriggerScopeToggle
+                value={traceTriggerScope}
+                onChange={onTraceTriggerScopeChange}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1"
+                onClick={onExportPage}
+                disabled={exporting || loading || Boolean(error) || !data?.traces.length}
+              >
+                {exporting ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Download className="size-3.5" />
+                )}
+                导出本页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onTracePrevious}
+                disabled={!canTracePrevious}
+              >
+                上一页
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1"
+                onClick={onTraceNext}
+                disabled={!canTraceNext}
+              >
+                下一页
+                <ChevronRight className="size-3.5" />
+              </Button>
+            </div>
+          }
+          emptyText="当前时间范围内没有该用户的 trace"
+          showCodeStats={false}
+          className="h-[560px]"
+        />
+      </div>
     </div>
   )
 }
@@ -1429,6 +1278,7 @@ function DashboardTabBar({
     ...(projectModeAllowed ? ([{ id: "project-mode", label: "项目运营概览" }] as const) : []),
     ...(projectModeAllowed ? ([{ id: "knowledge", label: "知识沉淀运营概览" }] as const) : []),
     ...(projectModeAllowed ? ([{ id: "product-mode", label: "产品模式运营概览" }] as const) : []),
+    ...(projectModeAllowed ? ([{ id: "design-mode", label: "设计模式运营概览" }] as const) : []),
     // 研发效能沿用项目模式的可见性：两者统计范围同源（项目模式 + 精益项目）。
     ...(projectModeAllowed ? ([{ id: "efficiency", label: "研发效能" }] as const) : []),
     // 评奖辅助看板仅对管理员名单可见。
@@ -2277,6 +2127,10 @@ function DashboardContent({
   const [productModeData, setProductModeData] = useState<ProductOperationsData | null>(null)
   const [productModeLoading, setProductModeLoading] = useState(false)
   const [productModeError, setProductModeError] = useState<string | null>(null)
+  const [designModeRefreshKey, setDesignModeRefreshKey] = useState(0)
+  const [designModeData, setDesignModeData] = useState<DesignOperationsData | null>(null)
+  const [designModeLoading, setDesignModeLoading] = useState(false)
+  const [designModeError, setDesignModeError] = useState<string | null>(null)
   const [knowledgeCreatedInRangeOnly, setKnowledgeCreatedInRangeOnly] = useState(false)
   const knowledgeOverview = useKnowledgeOverview(
     activeMainTab === "knowledge" && projectModeAllowed,
@@ -2303,6 +2157,21 @@ function DashboardContent({
       .finally(() => { if (!cancelled) setProductModeLoading(false) })
     return () => { cancelled = true }
   }, [activeMainTab, projectModeAllowed, range.from, range.to, selectedOrgLv1List, productModeRefreshKey])
+  useEffect(() => {
+    if (activeMainTab !== "design-mode" || !projectModeAllowed) return
+    let cancelled = false
+    setDesignModeLoading(true)
+    setDesignModeError(null)
+    void window.api.dashboard.designModeOperations(range, { upperOrgLv1: selectedOrgLv1List })
+      .then((result) => {
+        if (cancelled) return
+        if (!result.success || !result.data) throw new Error(result.error || "加载设计模式数据失败")
+        setDesignModeData(result.data)
+      })
+      .catch((error: unknown) => { if (!cancelled) setDesignModeError(error instanceof Error ? error.message : String(error)) })
+      .finally(() => { if (!cancelled) setDesignModeLoading(false) })
+    return () => { cancelled = true }
+  }, [activeMainTab, projectModeAllowed, range.from, range.to, selectedOrgLv1List, designModeRefreshKey])
   const [traceEvolverReviewAdmin, setTraceEvolverReviewAdmin] = useState(false)
   // 「生成但未提交分析」下钻权限：已登录可见；主进程按身份限制为全量 / 本室 / 本人数据。
   const [uncommittedAnalysisAllowed, setUncommittedAnalysisAllowed] = useState(false)
@@ -2310,17 +2179,6 @@ function DashboardContent({
   const [awardsAdmin, setAwardsAdmin] = useState(false)
   // 技能评估 tab 访问门禁（仅 DASHBOARD_SKILL_EVAL 白名单）。
   const [skillEvalAllowed, setSkillEvalAllowed] = useState(false)
-  const [awardSkillContribs, setAwardSkillContribs] = useState<
-    DashboardAwardSkillContribution[] | null
-  >(null)
-  const [awardSkillsLoading, setAwardSkillsLoading] = useState(false)
-  const [awardSkillsError, setAwardSkillsError] = useState<string | null>(null)
-  const [awardUserApps, setAwardUserApps] = useState<DashboardAwardUserApplication[] | null>(null)
-  const [awardUsersLoading, setAwardUsersLoading] = useState(false)
-  const [awardUsersError, setAwardUsersError] = useState<string | null>(null)
-  const [awardTeamRows, setAwardTeamRows] = useState<TeamBenchmarkRow[] | null>(null)
-  const [awardTeamLoading, setAwardTeamLoading] = useState(false)
-  const [awardTeamError, setAwardTeamError] = useState<string | null>(null)
   const [skillDialogOpen, setSkillDialogOpen] = useState(false)
   const [selectedSkill, setSelectedSkill] = useState<string | null>(null)
   const [skillDetail, setSkillDetail] = useState<DashboardSkillDetail | null>(null)
@@ -2348,6 +2206,8 @@ function DashboardContent({
     null
   )
   const [projectTracePage, setProjectTracePage] = useState(1)
+  const [projectTraceRetry, setProjectTraceRetry] = useState(0)
+  const [projectTraceTriggerScope, setProjectTraceTriggerScope] = useState<DashboardTraceTriggerScope>("all")
   const [projectTraceViewMode, setProjectTraceViewMode] = useState<DashboardTraceViewMode>("thread")
   const [projectTracesLoading, setProjectTracesLoading] = useState(false)
   const [projectTracesError, setProjectTracesError] = useState<string | null>(null)
@@ -2373,7 +2233,7 @@ function DashboardContent({
     // 否则停在已经不再渲染的 tab 上会看到一片空白。
     const leaveProjectModeGatedTabs = (): void => {
       setActiveMainTab((current) =>
-        current === "project-mode" || current === "knowledge" || current === "product-mode" || current === "efficiency"
+        current === "project-mode" || current === "knowledge" || current === "product-mode" || current === "design-mode" || current === "efficiency"
           ? "overview"
           : current
       )
@@ -2499,8 +2359,6 @@ function DashboardContent({
     useState<DashboardTraceTriggerScope>("active")
   const [userDetailTraceExporting, setUserDetailTraceExporting] = useState(false)
   const [marketSkillKeys, setMarketSkillKeys] = useState<Set<string>>(new Set())
-  const [marketSkillItems, setMarketSkillItems] = useState<MarketItem[]>([])
-  const [marketSkillsError, setMarketSkillsError] = useState<string | null>(null)
   const [marketSkillMap, setMarketSkillMap] = useState<Map<string, MarketItem>>(new Map())
   const [skillUploaderProfiles, setSkillUploaderProfiles] = useState<
     Record<string, SkillUploaderProfile>
@@ -2682,193 +2540,6 @@ function DashboardContent({
     projectMetricRefreshKey
   ])
 
-  // 评奖辅助看板懒加载：进入 tab + 名单可见时拉取；时间范围变化重拉。
-  // 技能贡献奖需待应用市场技能（个人构建）加载完成后再查。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-
-    // 个人构建技能名集：取应用市场（marketApi.getSkills）条目名，后端按名聚合并按名回传。
-    const personalSkillNames = Array.from(
-      new Set(
-        marketSkillItems
-          .map((item) => item.name?.trim() || item.filename?.trim() || "")
-          .filter(Boolean)
-      )
-    )
-
-    async function loadSkillContribs(): Promise<void> {
-      if (marketSkillsLoading) return
-      if (marketSkillsError) {
-        if (!cancelled) {
-          setAwardSkillsError(marketSkillsError)
-          setAwardSkillsLoading(false)
-        }
-        return
-      }
-      if (personalSkillNames.length === 0) {
-        if (!cancelled) {
-          setAwardSkillContribs([])
-          setAwardSkillsError(null)
-          setAwardSkillsLoading(false)
-        }
-        return
-      }
-      if (!cancelled) {
-        setAwardSkillsLoading(true)
-        setAwardSkillsError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsSkillContributions(
-          range,
-          personalSkillNames
-        )
-        if (cancelled) return
-        if (result.success) {
-          setAwardSkillContribs((result.data as DashboardAwardSkillContribution[]) ?? [])
-        } else {
-          setAwardSkillsError(result.error || "获取技能贡献数据失败")
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setAwardSkillsError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardSkillsLoading(false)
-      }
-    }
-
-    void loadSkillContribs()
-
-    return () => {
-      cancelled = true
-    }
-  }, [activeMainTab, awardsAdmin, range, marketSkillItems, marketSkillsLoading, marketSkillsError])
-
-  // 应用奖不依赖市场列表，避免市场加载期间重复触发全量查询。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-    async function loadUserApps(): Promise<void> {
-      if (!cancelled) {
-        setAwardUsersLoading(true)
-        setAwardUsersError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsUserApplications(range)
-        if (cancelled) return
-        if (result.success) {
-          setAwardUserApps((result.data as DashboardAwardUserApplication[]) ?? [])
-        } else {
-          setAwardUsersError(result.error || "获取技能应用榜数据失败")
-        }
-      } catch (error) {
-        if (!cancelled) {
-          setAwardUsersError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardUsersLoading(false)
-      }
-    }
-
-    void loadUserApps()
-    return () => {
-      cancelled = true
-    }
-  }, [activeMainTab, awardsAdmin, range])
-
-  // 团队标杆奖懒加载：拉取室/组指标后，按上传时间过滤市场技能，再按作者归属补「贡献技能数 / 覆盖数」。
-  useEffect(() => {
-    if (activeMainTab !== "awards" || !awardsAdmin) return
-    let cancelled = false
-
-    async function loadTeam(): Promise<void> {
-      if (marketSkillsLoading) return
-      if (marketSkillsError) {
-        if (!cancelled) {
-          setAwardTeamError(marketSkillsError)
-          setAwardTeamLoading(false)
-        }
-        return
-      }
-      if (!cancelled) {
-        setAwardTeamLoading(true)
-        setAwardTeamError(null)
-      }
-      try {
-        const result = await window.api.dashboard.awardsTeamBenchmark(range)
-        if (cancelled) return
-        if (!result.success) {
-          setAwardTeamError(result.error || "获取团队标杆数据失败")
-          return
-        }
-        const rawRows = (result.data as DashboardAwardTeamBenchmarkRow[]) ?? []
-        const knownShiList = rawRows.map((row) => row.shi).filter(Boolean)
-        const knownGroupsByShi = buildKnownTeamGroupsByShi(rawRows)
-        const uploadedInRangeSkills = marketSkillItems.filter((item) =>
-          isMarketSkillUploadedInRange(item, range)
-        )
-        const skillContribs = buildTeamSkillContributions(
-          uploadedInRangeSkills,
-          skillUploaderProfiles,
-          knownShiList,
-          knownGroupsByShi
-        )
-
-        // 覆盖室数：把每个室/组的贡献技能集传给后端，单次查询得技能被多少去重室试用过。
-        const coverageGroups = [
-          ...Array.from(skillContribs.byShi.entries()),
-          ...Array.from(skillContribs.byOrg.entries())
-        ].map(([key, entry]) => ({
-          shi: key,
-          skillNames: Array.from(entry.coverageSkillNames)
-        }))
-        let coverageByOrg: Record<string, number> = {}
-        if (coverageGroups.length > 0) {
-          const cov = await window.api.dashboard.awardsTeamSkillCoverage(range, coverageGroups)
-          if (cancelled) return
-          if (!cov.success) throw new Error(cov.error || "获取技能覆盖数据失败")
-          coverageByOrg = (cov.data as Record<string, number>) ?? {}
-        }
-
-        const enriched: TeamBenchmarkRow[] = rawRows.map((row) => ({
-          ...row,
-          contributedSkillCount: skillContribs.byShi.get(row.shi)?.contributedSkillKeys.size ?? 0,
-          skillCoverageShiCount: coverageByOrg[row.shi] ?? 0,
-          children: (row.children ?? []).map((child) => {
-            const key = child.group ? teamOrgContributionKey(row.shi, child.group) : ""
-            return {
-              ...child,
-              contributedSkillCount: skillContribs.byOrg.get(key)?.contributedSkillKeys.size ?? 0,
-              skillCoverageShiCount: coverageByOrg[key] ?? 0,
-              children: undefined
-            }
-          })
-        }))
-        if (!cancelled) setAwardTeamRows(enriched)
-      } catch (error) {
-        if (!cancelled) {
-          setAwardTeamError(error instanceof Error ? error.message : String(error))
-        }
-      } finally {
-        if (!cancelled) setAwardTeamLoading(false)
-      }
-    }
-
-    void loadTeam()
-    return () => {
-      cancelled = true
-    }
-  }, [
-    activeMainTab,
-    awardsAdmin,
-    range,
-    marketSkillItems,
-    marketSkillsLoading,
-    marketSkillsError,
-    skillUploaderProfiles
-  ])
-
   useEffect(() => {
     if (
       activeMainTab !== "skill-eval" ||
@@ -2880,152 +2551,6 @@ function DashboardContent({
     }
     setSkillEvalSelectedSkillKey(effectiveSkillEvalSelectedSkillKey)
   }, [activeMainTab, effectiveSkillEvalSelectedSkillKey, skillEval, skillEvalSelectedSkillKey])
-
-  // 技能贡献奖行：聚合结果 join 应用市场展示字段（中文名 / 构建者 / 组织）。
-  const awardSkillRows = useMemo<AwardSkillRow[]>(() => {
-    if (!awardSkillContribs) return []
-    return awardSkillContribs.map((contrib) => {
-      const marketItem = getMarketSkillItem(marketSkillMap, contrib.skillKey)
-      const builder = resolveSkillUploaderExportInfo(marketItem, skillUploaderProfiles)
-      const displayName =
-        marketItem?.chinese_name?.trim() || marketItem?.name?.trim() || contrib.skillKey
-      return {
-        ...contrib,
-        displayName,
-        builderName: builder.userName,
-        builderOrg: builder.orgName,
-        builderSapId: builder.sapId,
-        featured: marketItem?.featured?.trim() || undefined
-      }
-    })
-  }, [awardSkillContribs, marketSkillMap, skillUploaderProfiles])
-
-  // 评奖辅助看板导出：三个奖项，四个入库率及分子分母同界面。
-  const handleAwardsExport = useCallback(async () => {
-    setExporting(true)
-    try {
-      const sheets: DashboardExcelSheet[] = []
-
-      const contribRows = [...awardSkillRows].sort((a, b) => {
-        const ar = a.codeStats?.pushedAdoptionRate ?? -1
-        const br = b.codeStats?.pushedAdoptionRate ?? -1
-        if (ar !== br) return br - ar
-        if (a.crossOrgCount !== b.crossOrgCount) return b.crossOrgCount - a.crossOrgCount
-        return b.callCount - a.callCount
-      })
-      sheets.push({
-        name: "技能贡献奖",
-        header: [
-          "技能",
-          "构建者",
-          "构建者组织",
-          "跨室数",
-          "是否跨≥2室",
-          "使用人数",
-          "调用数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: contribRows.map((r) => [
-          r.displayName,
-          r.builderName || "",
-          r.builderOrg || "",
-          r.crossOrgCount,
-          r.crossOrgCount >= 2 ? "是" : "否",
-          r.userCount,
-          r.callCount,
-          ...formatAwardAdoptionExportValues(r.codeStats)
-        ])
-      })
-
-      const appRows = [...(awardUserApps ?? [])].sort((a, b) => b.callCount - a.callCount)
-      sheets.push({
-        name: "技能应用奖",
-        header: [
-          "排名",
-          "用户",
-          "SAP",
-          "室/组",
-          "调用数",
-          "技能种类数",
-          "用技能总次数",
-          "工具调用",
-          "会话数",
-          "特性数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: appRows.map((r, i) => [
-          i + 1,
-          r.userName || "",
-          r.sapId || "",
-          formatTopUserOrgName(r.orgName ?? "", r.upperOrgLv1 ?? "", r.upperOrgLv0 ?? ""),
-          r.callCount,
-          r.skillCount,
-          r.skillUsageCount,
-          r.toolCallCount,
-          r.threadCount,
-          r.featureCount,
-          ...formatAwardAdoptionExportValues(r.codeStats)
-        ])
-      })
-
-      // 团队标杆奖：室级 + 缩进组级行平铺为一张表。
-      const teamSheetRows: (string | number)[][] = []
-      for (const shiRow of awardTeamRows ?? []) {
-        const emit = (row: TeamBenchmarkRow, isGroup: boolean): void => {
-          teamSheetRows.push([
-            isGroup ? `    ${formatTopUserOrgName("", row.shi, row.group ?? "")}` : row.shi,
-            row.usageCount,
-            row.userCount,
-            Number(row.perCapitaUsage.toFixed(1)),
-            row.aboveAvgUserCount,
-            row.contributedSkillCount === null ? "" : row.contributedSkillCount,
-            row.skillCoverageShiCount === null ? "" : row.skillCoverageShiCount,
-            row.skillUsageCount,
-            row.codeStats?.adoptedLines ?? 0,
-            ...formatAwardAdoptionExportValues(row.codeStats)
-          ])
-        }
-        emit(shiRow, false)
-        for (const child of shiRow.children ?? []) emit(child, true)
-      }
-      sheets.push({
-        name: "团队标杆奖",
-        header: [
-          "室/组",
-          "使用次数",
-          "使用人数",
-          "人均使用次数",
-          "超过人均人数",
-          "贡献技能数",
-          "技能覆盖室数",
-          "技能使用次数",
-          "代码提交行数",
-          "提交口径·提交",
-          "提交口径·入库",
-          "总量口径·提交",
-          "总量口径·入库"
-        ],
-        rows: teamSheetRows
-      })
-
-      const result = await window.api.dashboard.exportExcel(sheets, {
-        fileName: "评奖辅助看板数据"
-      })
-      if (result.success) {
-        console.log("[Dashboard] Awards exported to:", result.filePath)
-      } else if (!result.canceled && result.error) {
-        console.error("[Dashboard] Awards export failed:", result.error)
-      }
-    } finally {
-      setExporting(false)
-    }
-  }, [awardSkillRows, awardUserApps, awardTeamRows])
 
   useEffect(() => {
     let cancelled = false
@@ -3104,20 +2629,14 @@ function DashboardContent({
         const result = await marketApi.getSkills()
         if (cancelled) return
         if (result.success && result.data) {
-          setMarketSkillsError(
-            result.hasNextPage ? "技能市场列表未完整返回，无法生成完整评奖结果" : null
-          )
-          setMarketSkillItems(result.data)
           setMarketSkillKeys(buildMarketSkillKeySet(result.data))
           setMarketSkillMap(buildMarketSkillMap(result.data))
           void loadUploaderProfiles(result.data)
           return
         }
-        setMarketSkillsError(result.error || "获取技能市场数据失败")
         console.warn("[Dashboard] Failed to load marketplace skills:", result.error)
       } catch (error) {
         if (!cancelled) {
-          setMarketSkillsError(error instanceof Error ? error.message : String(error))
           console.warn("[Dashboard] Failed to load marketplace skills:", error)
         }
       } finally {
@@ -3132,6 +2651,7 @@ function DashboardContent({
     }
   }, [])
 
+  const skillDetailRequest = useRef(0)
   const loadSkillDetailPage = useCallback(
     async (
       skill: string,
@@ -3139,6 +2659,7 @@ function DashboardContent({
       traceViewMode = skillTraceViewMode,
       triggerScope = skillTraceTriggerScope
     ) => {
+      const request = ++skillDetailRequest.current
       setSelectedSkill(skill)
       setSkillDialogOpen(true)
       setSkillTracePage(page)
@@ -3157,12 +2678,13 @@ function DashboardContent({
           mode: traceViewMode,
           triggerScope
         })
+        if (request !== skillDetailRequest.current) return
         if (!result.success) throw new Error(result.error ?? "获取 Skill 详情失败")
         setSkillDetail(result.data ?? EMPTY_SKILL_DETAIL)
       } catch (e) {
-        setSkillTracesError(e instanceof Error ? e.message : String(e))
+        if (request === skillDetailRequest.current) setSkillTracesError(e instanceof Error ? e.message : String(e))
       } finally {
-        setSkillTracesLoading(false)
+        if (request === skillDetailRequest.current) setSkillTracesLoading(false)
       }
     },
     [
@@ -3274,10 +2796,12 @@ function DashboardContent({
     setSkillEvalSearch(value)
   }, [])
 
+  const [awardsRefreshKey, setAwardsRefreshKey] = useState(0)
   const [runAnalysisRefreshKey, setRunAnalysisRefreshKey] = useState(0)
   const handleRefresh = useCallback(() => {
     const refreshedRange = refresh(activeMainTab !== "knowledge")
     setBotRefreshKey((current) => current + 1)
+    if (activeMainTab === "awards") setAwardsRefreshKey((current) => current + 1)
     if (activeMainTab === "skill-eval") {
       setSkillEvalSelectedSkillKey(undefined)
       clearSkillEval()
@@ -3300,6 +2824,7 @@ function DashboardContent({
       }
     }
     if (activeMainTab === "product-mode") setProductModeRefreshKey((current) => current + 1)
+    if (activeMainTab === "design-mode") setDesignModeRefreshKey((current) => current + 1)
     if (activeMainTab === "efficiency") {
       const refreshTime = Date.now()
       setProjectMetricRefreshKey((current) => Math.max(current + 1, refreshTime))
@@ -3326,6 +2851,7 @@ function DashboardContent({
       status?: string,
       stageBucket?: StageBucket
     ) => {
+      setProjectTraceTriggerScope("all")
       setProjectTraceProject(project)
       setProjectTraceFeature(feature ?? null)
       setProjectTraceNode(node ?? null)
@@ -3388,18 +2914,25 @@ function DashboardContent({
     [selectedOrgLv1List, selectedGroups]
   )
 
-  // 插件聚合的按阶段细分，跟随面板当前时间范围（range 变化即得到新回调，展开中的细分会重拉）。
+  // 阶段细分与插件汇总共用时间、组织及项目范围。按版本展开时再限定当前版本。
   const loadPluginAggregateNodes = useCallback(
-    async (adapterName: string): Promise<DashboardProjectModeFeatureNode[]> => {
+    async (
+      adapterName: string,
+      adapterVersion?: string
+    ): Promise<DashboardProjectModeFeatureNode[]> => {
       const res = await window.api.dashboard.pluginAggregate(adapterName, range, {
         upperOrgLv1: selectedOrgLv1List,
-        selectedGroups
+        selectedGroups,
+        fromLeanOnly: fromLeanProjectsOnly,
+        createdInRangeOnly: createdInRangeProjectsOnly,
+        adapterVersion
       })
       if (!res.success) throw new Error(res.error ?? "获取阶段数据失败")
       const data = res.data as DashboardPluginAggregate | undefined
-      return Array.isArray(data?.byNode) ? data.byNode : []
+      if (!Array.isArray(data?.byNode)) throw new Error("阶段数据未完整返回，请重试")
+      return data.byNode
     },
-    [range, selectedOrgLv1List, selectedGroups]
+    [range, selectedOrgLv1List, selectedGroups, fromLeanProjectsOnly, createdInRangeProjectsOnly]
   )
 
   // 插件「项目数」点击弹窗复用「项目列表」组件，需一个按当前时间范围的分页拉取器（返回整页数据）。
@@ -3438,7 +2971,7 @@ function DashboardContent({
           tracePage: projectTracePage,
           tracePageSize: PROJECT_TRACE_PAGE_SIZE,
           mode: projectTraceViewMode,
-          triggerScope: PROJECT_TRACE_TRIGGER_SCOPE,
+          triggerScope: projectTraceTriggerScope,
           ...(currentFeature?.slug ? { featureSlug: currentFeature.slug } : {}),
           ...(currentNode?.nodeName ? { nodeName: currentNode.nodeName } : {}),
           ...(currentStatus ? { nodeStatus: currentStatus } : {}),
@@ -3453,7 +2986,7 @@ function DashboardContent({
               tracePageSize: PROJECT_TRACE_PAGE_SIZE,
               total: rawData.length,
               traceViewMode: projectTraceViewMode,
-              traceTriggerScope: PROJECT_TRACE_TRIGGER_SCOPE
+              traceTriggerScope: projectTraceTriggerScope
             }
           : (rawData ?? {
               traces: [],
@@ -3461,7 +2994,7 @@ function DashboardContent({
               tracePageSize: PROJECT_TRACE_PAGE_SIZE,
               total: 0,
               traceViewMode: projectTraceViewMode,
-              traceTriggerScope: PROJECT_TRACE_TRIGGER_SCOPE
+              traceTriggerScope: projectTraceTriggerScope
             })
         if (!cancelled) setProjectTraceData(data)
       } catch (e) {
@@ -3483,8 +3016,10 @@ function DashboardContent({
     selectedGroups,
     selectedOrgLv1List,
     projectTracePage,
+    projectTraceRetry,
     projectTraceProject,
-    projectTraceViewMode
+    projectTraceViewMode,
+    projectTraceTriggerScope
   ])
 
   useEffect(() => {
@@ -3626,6 +3161,7 @@ function DashboardContent({
     [range, userListDepartmentFilter, selectedGroups]
   )
 
+  const userDetailRequest = useRef(0)
   const loadUserDetail = useCallback(
     async (
       sapId: string,
@@ -3634,6 +3170,7 @@ function DashboardContent({
       triggerScope: DashboardTraceTriggerScope = "active",
       projectMode = false
     ) => {
+      const request = ++userDetailRequest.current
       setUserDetailLoading(true)
       setUserDetailError(null)
       try {
@@ -3644,12 +3181,13 @@ function DashboardContent({
           triggerScope,
           projectMode
         })
+        if (request !== userDetailRequest.current) return
         if (!result.success) throw new Error(result.error ?? "获取用户详情失败")
         setUserDetail(result.data ?? null)
       } catch (e) {
-        setUserDetailError(e instanceof Error ? e.message : String(e))
+        if (request === userDetailRequest.current) setUserDetailError(e instanceof Error ? e.message : String(e))
       } finally {
-        setUserDetailLoading(false)
+        if (request === userDetailRequest.current) setUserDetailLoading(false)
       }
     },
     [range]
@@ -3805,11 +3343,13 @@ function DashboardContent({
   }, [userDetail])
 
   const handleUserTraceViewModeChange = useCallback((mode: DashboardTraceViewMode) => {
+    setUserDetailLoading(true)
     setUserDetailTraceViewMode(mode)
     setUserDetailTracePage(1)
   }, [])
 
   const handleUserTraceTriggerScopeChange = useCallback((scope: DashboardTraceTriggerScope) => {
+    setUserDetailLoading(true)
     setUserDetailTraceTriggerScope(scope)
     setUserDetailTracePage(1)
   }, [])
@@ -3859,55 +3399,19 @@ function DashboardContent({
     setProjectTracePage(1)
   }, [])
 
-  const loadProjectUserThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> =>
-      unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          range,
-          triggerScope: userDetailTraceTriggerScope
-        })
-      ),
-    [range, userDetailTraceTriggerScope]
-  )
-  const loadProjectSkillThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> =>
-      unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          range,
-          triggerScope: skillTraceTriggerScope
-        })
-      ),
-    [range, skillTraceTriggerScope]
-  )
-  const loadProjectThreadTraces = useCallback(
-    async (threadId: string): Promise<DashboardTraceDetail[]> => {
-      if (!projectTraceProject) return []
-      return unwrapThreadTracesResponse(
-        await window.api.dashboard.threadTraces(threadId, {
-          scope: "project",
-          projectId: projectTraceProject.projectId,
-          featureSlug: projectTraceFeature?.slug,
-          nodeName: projectTraceNode?.nodeName,
-          nodeStatus: projectTraceStatus ?? undefined,
-          stageBucket: projectTraceStageBucket ?? undefined,
-          triggerScope: PROJECT_TRACE_TRIGGER_SCOPE
-        })
-      )
-    },
-    [
-      projectTraceProject,
-      projectTraceFeature,
-      projectTraceNode,
-      projectTraceStatus,
-      projectTraceStageBucket
-    ]
-  )
-
-  const subPageDetailSapId = subPage.kind === "user-detail" ? subPage.sapId : null
-  const subPageDetailProjectMode =
-    subPage.kind === "user-detail" ? Boolean(subPage.projectMode) : false
+  const detailSapId = subPage.kind === "user-detail" ? subPage.sapId : undefined
+  const userProjectMode = subPage.kind === "user-detail" && subPage.projectMode
+  const userTraceScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: userProjectMode ? "project" : "platform", range, sapId: detailSapId, triggerScope: userDetailTraceTriggerScope
+  }), [userProjectMode, range, detailSapId, userDetailTraceTriggerScope])
+  const skillTraceScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: activeMainTab === "project-mode" ? "project" : "platform", range, skill: selectedSkill || undefined, triggerScope: skillTraceTriggerScope
+  }), [activeMainTab, range, selectedSkill, skillTraceTriggerScope])
+  const projectScope = useMemo<DashboardThreadTraceScope>(() => ({
+    scope: "project", projectId: projectTraceProject?.projectId, featureSlug: projectTraceFeature?.slug,
+    nodeName: projectTraceNode?.nodeName, nodeStatus: projectTraceStatus ?? undefined,
+    stageBucket: projectTraceStageBucket ?? undefined, triggerScope: projectTraceTriggerScope
+  }), [projectTraceProject, projectTraceFeature, projectTraceNode, projectTraceStatus, projectTraceStageBucket, projectTraceTriggerScope])
 
   useEffect(() => {
     if (subPage.kind === "user-list") {
@@ -3915,20 +3419,20 @@ function DashboardContent({
       if (!userList || userListScopeRef.current !== currentScope) {
         void loadUserList(undefined, [], userListSearchKeyword, userListDepartmentFilter)
       }
-    } else if (subPageDetailSapId) {
+    } else if (detailSapId) {
       void loadUserDetail(
-        subPageDetailSapId,
+        detailSapId,
         userDetailTracePage,
         userDetailTraceViewMode,
         userDetailTraceTriggerScope,
-        subPageDetailProjectMode
+        userProjectMode
       )
     }
   }, [
     range,
     subPage.kind,
-    subPageDetailSapId,
-    subPageDetailProjectMode,
+    detailSapId,
+    userProjectMode,
     loadUserList,
     loadUserDetail,
     userList,
@@ -4207,6 +3711,15 @@ function DashboardContent({
           header: ["指标", "值"],
           rows: [
             ["调用总次数", overview.totalCalls],
+            ...(overview.conversationRounds ? [
+              ["对话总轮次", overview.conversationRounds.total],
+              ["普通对话", overview.conversationRounds.ordinary],
+              ["项目模式", overview.conversationRounds.project],
+              ["非项目 Bot 对话", overview.conversationRounds.botChat],
+              ["其中 Bot 处理", overview.conversationRounds.bot],
+              ["其中项目 Feature", overview.conversationRounds.feature],
+              ["其中 Bot 处理的项目 Feature", overview.conversationRounds.botFeature]
+            ] : []),
             ["活跃用户数", overview.activeUsers],
             ["平均耗时", formatDuration(overview.avgDurationMs)],
             ["输入 Token", overview.inputTokens],
@@ -4857,35 +4370,28 @@ function DashboardContent({
             loading={userDetailLoading}
             error={userDetailError}
             tracePage={userDetailTracePage}
-            traceViewMode={userDetail?.traceViewMode ?? userDetailTraceViewMode}
-            traceTriggerScope={userDetail?.traceTriggerScope ?? userDetailTraceTriggerScope}
+            traceViewMode={userDetailTraceViewMode}
+            traceTriggerScope={userDetailTraceTriggerScope}
             projectMode={subPage.kind === "user-detail" ? Boolean(subPage.projectMode) : false}
             onBack={handleUserDetailBack}
+            onRetry={() => void loadUserDetail(subPage.sapId, userDetailTracePage, userDetailTraceViewMode, userDetailTraceTriggerScope, Boolean(subPage.projectMode))}
             onTracePrevious={handleUserTracePrevious}
             onTraceNext={handleUserTraceNext}
             onTraceViewModeChange={handleUserTraceViewModeChange}
             onTraceTriggerScopeChange={handleUserTraceTriggerScopeChange}
             onExportPage={handleUserTraceExport}
             exporting={userDetailTraceExporting}
-            loadThreadTraces={subPage.projectMode ? loadProjectUserThreadTraces : undefined}
+            queryScope={userTraceScope}
           />
         </ScrollArea>
       ) : (
         <ScrollArea className="flex-1">
           {activeMainTab === "awards" && awardsAdmin ? (
-            <div className="space-y-6 p-6">
+            <div className="w-0 min-w-full p-6">
               <AwardsPanel
-                skillRows={awardSkillRows}
-                skillsLoading={awardSkillsLoading || marketSkillsLoading}
-                skillsError={awardSkillsError}
-                userApps={awardUserApps ?? []}
-                usersLoading={awardUsersLoading}
-                usersError={awardUsersError}
-                teamRows={awardTeamRows ?? []}
-                teamLoading={awardTeamLoading || marketSkillsLoading}
-                teamError={awardTeamError}
-                onExport={handleAwardsExport}
-                exporting={exporting}
+                range={range}
+                rooms={selectedOrgLv1List}
+                refreshKey={awardsRefreshKey}
               />
             </div>
           ) : activeMainTab === "skill-eval" && skillEvalAllowed ? (
@@ -4908,7 +4414,9 @@ function DashboardContent({
               />
             </div>
           ) : activeMainTab === "product-mode" && projectModeAllowed ? (
-            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} /></div>
+            <div className="p-6"><ProductModeOperationsPanel data={productModeData} loading={productModeLoading} error={productModeError} onUserClick={(sapId) => openUserDetail(sapId, "main")} /></div>
+          ) : activeMainTab === "design-mode" && projectModeAllowed ? (
+            <div className="p-6"><Suspense fallback={<div className="p-4 text-sm text-muted-foreground">正在加载设计模式面板…</div>}><DesignModeOperationsPanel data={designModeData} loading={designModeLoading} error={designModeError} openUserDetail={(sapId) => openUserDetail(sapId, "main")} /></Suspense></div>
           ) : activeMainTab === "knowledge" && projectModeAllowed ? (
             <div className="p-6">
               <KnowledgeOverviewPanel
@@ -5121,7 +4629,14 @@ function DashboardContent({
                     organizations={selectedOrgLv1List}
                     refreshKey={botRefreshKey}
                   />
-                  <AdvancedFeaturesPanel data={advancedFeatures} loading={loading} />
+                  <AdvancedFeaturesPanel
+                    key={JSON.stringify([range, selectedOrgLv1List, selectedGroups])}
+                    data={advancedFeatures}
+                    loading={loading}
+                    range={range}
+                    organizations={selectedOrgLv1List}
+                    selectedGroups={selectedGroups}
+                  />
                 </div>
               </section>
 
@@ -5141,16 +4656,14 @@ function DashboardContent({
           if (!open) setSkillTracePage(1)
         }}
         skill={selectedSkill}
-        loadThreadTraces={
-          activeMainTab === "project-mode" ? loadProjectSkillThreadTraces : undefined
-        }
+        queryScope={skillTraceScope}
         traces={skillDetail?.traces ?? []}
         codeStats={skillDetail?.stats ?? null}
         tracePage={skillTracePage}
         tracePageSize={skillDetail?.tracePageSize ?? SKILL_TRACE_PAGE_SIZE}
         totalTraces={skillDetail?.totalTraces ?? skillDetail?.traces.length}
-        traceViewMode={skillDetail?.traceViewMode ?? skillTraceViewMode}
-        traceTriggerScope={skillDetail?.traceTriggerScope ?? skillTraceTriggerScope}
+        traceViewMode={skillTraceViewMode}
+        traceTriggerScope={skillTraceTriggerScope}
         onTraceViewModeChange={handleSkillTraceViewModeChange}
         onTraceTriggerScopeChange={handleSkillTraceTriggerScopeChange}
         onTracePrevious={handleSkillTracePrevious}
@@ -5160,6 +4673,7 @@ function DashboardContent({
         loading={skillTracesLoading}
         error={skillTracesError}
         onPageChange={handleSkillTracePageChange}
+        onRetry={() => selectedSkill && void loadSkillDetailPage(selectedSkill, skillTracePage, skillTraceViewMode, skillTraceTriggerScope)}
       />
       <Dialog
         open={Boolean(skillEvalTraceRun)}
@@ -5226,13 +4740,19 @@ function DashboardContent({
               traces={projectTraces}
               loading={projectTracesLoading}
               error={projectTracesError}
+              onRetry={() => setProjectTraceRetry(value => value + 1)}
               title={projectTraceTitle}
               subtitle={projectTraceSubtitle}
               viewMode={projectTraceViewMode}
               onViewModeChange={handleProjectTraceViewModeChange}
-              loadThreadTraces={loadProjectThreadTraces}
+              queryScope={projectScope}
               headerRight={
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <TraceTriggerScopeToggle value={projectTraceTriggerScope} onChange={(scope) => {
+                    setProjectTracePage(1)
+                    setProjectTraceData(null)
+                    setProjectTraceTriggerScope(scope)
+                  }} />
                   <Button
                     type="button"
                     variant="outline"

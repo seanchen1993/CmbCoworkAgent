@@ -1,3 +1,4 @@
+import { create } from "zustand"
 import type { OpenResourcePreviewRequest } from "./resource-preview-events"
 
 export type ResourcePanelOverlayMode = "preview" | "git" | "browser"
@@ -25,6 +26,20 @@ export interface ResourcePanelOverlayOpenDetail {
   browserUrl?: string
   inlinePreview?: ResourcePanelInlinePreview
   filePreview?: OpenResourcePreviewRequest
+}
+
+let browserNavigationSequence = 0
+type BrowserNavigation = { id: number; threadId: string; url: string }
+export const useStandardBrowserNavigation = create<{ pending: BrowserNavigation | null }>(() => ({ pending: null }))
+
+export function requestStandardBrowserNavigation(threadId: string, url: string): void {
+  useStandardBrowserNavigation.setState({ pending: { id: ++browserNavigationSequence, threadId, url } })
+}
+
+export function consumeStandardBrowserNavigation(id: number): void {
+  if (useStandardBrowserNavigation.getState().pending?.id === id) {
+    useStandardBrowserNavigation.setState({ pending: null })
+  }
 }
 
 const RESOURCE_PANEL_OVERLAY_OPEN_EVENT = "resource-panel-overlay:open"
@@ -61,7 +76,7 @@ export function onDestroyOpenBrowserResourcePanel(callback: () => void): () => v
 export function openResourcePanelOverlay(
   mode: ResourcePanelOverlayMode,
   options?: ResourcePanelOverlayOpenOptions
-): void {
+): boolean {
   const detail: ResourcePanelOverlayOpenDetail = {
     mode,
     ...(options?.ownerThreadId ? { ownerThreadId: options.ownerThreadId } : {}),
@@ -69,21 +84,22 @@ export function openResourcePanelOverlay(
     ...(options?.inlinePreview ? { inlinePreview: options.inlinePreview } : {}),
     ...(options?.filePreview ? { filePreview: options.filePreview } : {})
   }
-  window.dispatchEvent(
+  return !window.dispatchEvent(
     new CustomEvent<ResourcePanelOverlayOpenDetail>(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, {
-      detail
+      detail,
+      cancelable: true
     })
   )
 }
 
 export function onOpenResourcePanelOverlay(
-  callback: (detail: ResourcePanelOverlayOpenDetail) => void
+  callback: (detail: ResourcePanelOverlayOpenDetail) => boolean | void
 ): () => void {
   const handleOpen = (event: Event): void => {
     const detail = (event as CustomEvent<ResourcePanelOverlayOpenDetail>).detail
     if (!detail) return
     const mode = detail.mode
-    if (mode === "preview" || mode === "git" || mode === "browser") callback(detail)
+    if ((mode === "preview" || mode === "git" || mode === "browser") && callback(detail) === true) event.preventDefault()
   }
   window.addEventListener(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, handleOpen)
   return () => window.removeEventListener(RESOURCE_PANEL_OVERLAY_OPEN_EVENT, handleOpen)

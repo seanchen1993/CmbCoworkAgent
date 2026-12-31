@@ -1,7 +1,8 @@
 import type {
   RunAnalysisCodeStats,
   RunAnalysisData,
-  RunAnalysisFeature
+  RunAnalysisFeature,
+  RunAnalysisMetrics
 } from "./project-run-analysis"
 import { RUN_ANALYSIS_MEMBERSHIP_LABELS } from "./project-run-analysis"
 
@@ -297,6 +298,23 @@ export const RUN_ANALYSIS_SORT_LABELS = {
   models: "模型调用"
 } as const
 export type RunAnalysisSort = keyof typeof RUN_ANALYSIS_SORT_LABELS
+export interface RunAnalysisExportRequest {
+  filters: RunAnalysisFilters
+  sort: RunAnalysisSort
+  desc: boolean
+  mode: "feature" | "project"
+}
+
+export interface RunAnalysisExportResult {
+  success: boolean
+  canceled?: boolean
+  cancelled?: boolean
+  filePath?: string
+  error?: string
+  matchedCount?: number
+  pluginCount?: number
+}
+
 export function runAnalysisSortValue(
   row: RunAnalysisFeature,
   key: RunAnalysisSort,
@@ -397,6 +415,64 @@ export const sumRunAnalysisCode = (rows: RunAnalysisFeature[]): RunAnalysisCodeS
         : null
   }
 }
+// A project's features and a feature's start stages use the same time and coverage rules.
+// Distinct subagent counts are assigned separately from the thread inventory.
+export function sumRunAnalysisMetrics(
+  rows: RunAnalysisMetrics[]
+): Omit<RunAnalysisMetrics, "subagentCount"> {
+  const sum = (key: keyof RunAnalysisMetrics): number =>
+    rows.reduce((n, r) => n + (typeof r[key] === "number" ? (r[key] as number) : 0), 0)
+  const sumNullable = (key: keyof RunAnalysisMetrics): number | null =>
+    rows.some((r) => typeof r[key] === "number") ? sum(key) : null
+  const observedTurnSum = (
+    key: "completedNodeConversationCount" | "unattributedSkillConversationCount"
+  ) =>
+    rows.some((r) => r.conversationCount > 0) &&
+    !rows.some((r) => r.conversationCount > 0 && r[key] != null)
+      ? null
+      : sum(key)
+  const first =
+    rows.flatMap((r) => (r.firstExecutedAt ? [r.firstExecutedAt] : [])).sort()[0] ?? null
+  const last =
+    rows
+      .flatMap((r) => (r.lastExecutedAt ? [r.lastExecutedAt] : []))
+      .sort()
+      .at(-1) ?? null
+  const end =
+    rows
+      .flatMap((r) => (r.lastEndedAt ? [r.lastEndedAt] : []))
+      .sort()
+      .at(-1) ?? null
+  return {
+    firstExecutedAt: first,
+    lastExecutedAt: last,
+    lastEndedAt: end,
+    executionSpanMs:
+      first && end && Date.parse(end) >= Date.parse(first)
+        ? Date.parse(end) - Date.parse(first)
+        : null,
+    traceCount: sum("traceCount"),
+    conversationCount: sum("conversationCount"),
+    noSkillConversationCount: sum("noSkillConversationCount"),
+    completedNodeConversationCount: observedTurnSum("completedNodeConversationCount"),
+    unattributedSkillConversationCount: observedTurnSum("unattributedSkillConversationCount"),
+    totalDurationMs: sumNullable("totalDurationMs"),
+    toolCalls: sumNullable("toolCalls"),
+    modelCalls: sumNullable("modelCalls"),
+    toolReportedTraceCount: sum("toolReportedTraceCount"),
+    modelReportedTraceCount: sum("modelReportedTraceCount"),
+    subagentKinds: rows.reduce<Record<string, number>>((kinds, r) => {
+      for (const [kind, turns] of Object.entries(r.subagentKinds))
+        kinds[kind] = (kinds[kind] ?? 0) + turns
+      return kinds
+    }, {}),
+    subagentTurns: sum("subagentTurns"),
+    subagentIdentifiedTraceCount: sum("subagentIdentifiedTraceCount"),
+    subagentClassifiedTraceCount: sum("subagentClassifiedTraceCount"),
+    executedInRange: rows.some((row) => row.executedInRange)
+  }
+}
+
 export interface RunAnalysisProjectMatch extends RunAnalysisMatch {
   features: RunAnalysisMatch[]
   totalFeatures: number
@@ -423,31 +499,8 @@ export function groupRunAnalysis(
     .map(([projectId, features]) => {
       const rows = all.get(projectId)!,
         head = rows[0]
-      const sum = (key: keyof RunAnalysisFeature): number =>
-        rows.reduce((n, r) => n + (typeof r[key] === "number" ? (r[key] as number) : 0), 0)
-      const sumNullable = (key: keyof RunAnalysisFeature): number | null =>
-        rows.some((r) => typeof r[key] === "number") ? sum(key) : null
-      const observedTurnSum = (
-        key: "completedNodeConversationCount" | "unattributedSkillConversationCount"
-      ) =>
-        rows.some((r) => r.conversationCount > 0) &&
-        !rows.some((r) => r.conversationCount > 0 && r[key] != null)
-          ? null
-          : sum(key)
-      const first =
-        rows.flatMap((r) => (r.firstExecutedAt ? [r.firstExecutedAt] : [])).sort()[0] ?? null
-      const last =
-        rows
-          .flatMap((r) => (r.lastExecutedAt ? [r.lastExecutedAt] : []))
-          .sort()
-          .at(-1) ?? null
-      const end =
-        rows
-          .flatMap((r) => (r.lastEndedAt ? [r.lastEndedAt] : []))
-          .sort()
-          .at(-1) ?? null
-      const harness = sum("harnessAdoptedLines"),
-        vibe = sum("vibeAdoptedLines")
+      const harness = rows.reduce((total, row) => total + row.harnessAdoptedLines, 0)
+      const vibe = rows.reduce((total, row) => total + row.vibeAdoptedLines, 0)
       const row: RunAnalysisFeature = {
         ...head,
         featureSlug: null,
@@ -455,32 +508,8 @@ export function groupRunAnalysis(
         currentStage: null,
         currentStatus: null,
         featureStatus: null,
-        firstExecutedAt: first,
-        lastExecutedAt: last,
-        lastEndedAt: end,
-        executionSpanMs:
-          first && end && Date.parse(end) >= Date.parse(first)
-            ? Date.parse(end) - Date.parse(first)
-            : null,
-        traceCount: sum("traceCount"),
-        conversationCount: sum("conversationCount"),
-        noSkillConversationCount: sum("noSkillConversationCount"),
-        completedNodeConversationCount: observedTurnSum("completedNodeConversationCount"),
-        unattributedSkillConversationCount: observedTurnSum("unattributedSkillConversationCount"),
-        totalDurationMs: sumNullable("totalDurationMs"),
-        toolCalls: sumNullable("toolCalls"),
-        modelCalls: sumNullable("modelCalls"),
-        toolReportedTraceCount: sum("toolReportedTraceCount"),
-        modelReportedTraceCount: sum("modelReportedTraceCount"),
-        subagentKinds: rows.reduce<Record<string, number>>((kinds, r) => {
-          for (const [kind, turns] of Object.entries(r.subagentKinds))
-            kinds[kind] = (kinds[kind] ?? 0) + turns
-          return kinds
-        }, {}),
+        ...sumRunAnalysisMetrics(rows),
         subagentCount: head.projectSubagentCount,
-        subagentTurns: sum("subagentTurns"),
-        subagentIdentifiedTraceCount: sum("subagentIdentifiedTraceCount"),
-        subagentClassifiedTraceCount: sum("subagentClassifiedTraceCount"),
         codeStats: sumRunAnalysisCode(rows),
         harnessAdoptedLines: harness,
         vibeAdoptedLines: vibe,

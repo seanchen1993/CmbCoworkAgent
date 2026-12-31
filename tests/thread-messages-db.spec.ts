@@ -685,6 +685,18 @@ async function testDurableTailFeedsRuntimeContext(): Promise<void> {
     const approved = await getDurableRuntimeTail(threadId)
     assertEqual(approved.messages[0].content, approvedText, "empty image manifests preserve Hook-approved text")
   }
+  const frozen = { version: 1, mode: "text", modelId: "text", capability: "text", omittedImages: 1 }
+  for (const deliveryStatus of [undefined, "pending", "rejected", "confirmed"]) {
+    imageDatabase.run("INSERT OR REPLACE INTO chat_image_messages VALUES (?, ?, ?, ?)",
+      [threadId, "user-2", "v4:scope", JSON.stringify({ images: [], phase: "running", scope: imageScope,
+        preparedText: "frozen document", submissionId: "user-2", attachmentDelivery: frozen, deliveryStatus })])
+    const history = await getDurableRuntimeTail(threadId)
+    assertEqual(history.messages.some(message => message.id === "user-2"), deliveryStatus === "confirmed",
+      "later model history includes only provider-confirmed ordinary input")
+    const active = await getDurableRuntimeTail(threadId, { activeAttachmentMessageId: "user-2" })
+    assertEqual(active.messages.some(message => message.id === "user-2"), deliveryStatus !== "rejected",
+      "a live frozen turn can use its authorized input but cannot resurrect an explicit provider rejection")
+  }
   for (const phase of ["reserved", "rejected"]) {
     imageDatabase.run("UPDATE chat_image_messages SET images_json=? WHERE thread_id=? AND message_id=?",
       [JSON.stringify({ images: [], phase }), threadId, "user-2"])

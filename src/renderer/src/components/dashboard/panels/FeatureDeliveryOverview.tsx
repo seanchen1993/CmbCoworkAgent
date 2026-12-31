@@ -5,6 +5,7 @@ import { MetricHint } from "./MetricHint"
 import {
   FEATURE_DELIVERY_COUNT_RULE,
   FEATURE_DELIVERY_PHASES,
+  FEATURE_DELIVERY_SAME_DAY_TEST_NOTE,
   FEATURE_DELIVERY_STATES,
   type FeatureDeliveryPhase,
   type FeatureDeliveryState,
@@ -13,9 +14,9 @@ import {
 
 const PHASE_HINTS = {
   pendingDays: {
-    range: "特性审批通过 → 项目立项",
-    completed: "仅统计已完成立项的特性，按「特性审批通过 → 项目立项」计算工作日。",
-    all: "除已完成该阶段外，额外纳入当前「待立项」特性，按「特性审批通过 → 本次统计时间」计算。"
+    range: "实施组收到特性 → 项目立项",
+    completed: "仅统计已完成立项的特性，按「实施组收到特性 → 项目立项」计算工作日。",
+    all: "除已完成该阶段外，额外纳入当前「待立项」特性，按「实施组收到特性 → 本次统计时间」计算。"
   },
   developmentDays: {
     range: "项目立项 → 首次发起测试",
@@ -212,6 +213,7 @@ export function FeatureDeliveryOverview({
                           </dl>
                           <p className="border-t border-border pt-2 text-muted-foreground">
                             耗时按工作日计算，仅统计有效记录。
+                            {phase === "testingDays" && FEATURE_DELIVERY_SAME_DAY_TEST_NOTE}
                           </p>
                         </div>
                       </MetricHint>

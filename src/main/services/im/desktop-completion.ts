@@ -1,3 +1,7 @@
+import type { StandardTurnSource } from "../../agent/standard-thread-turn"
+import type { ApiErrorSummary } from "../../agent/failover"
+import { findBotWorkThreadOwner } from "../../bots/conversation-link-authority"
+import { parseThreadMetadata } from "../thread-metadata"
 import { imConversationStateStore, type ImConversationStateStore } from "./conversation-state"
 import { imEventStore, type ImEventStore } from "./event-store"
 import { imRemoteAccessService, type ImRemoteAccessService } from "./remote-access-service"
@@ -11,6 +15,7 @@ import type { ImReplyClient } from "./reply-client"
 import { resolveImProjectModeReplyContext } from "./project-reply-context"
 import { projectThreadAliasParts } from "./thread-alias"
 import { prepareImSessionLink } from "./session-link-store"
+import { formatImExecutionFailure } from "./execution-failure-reply"
 
 export interface DesktopTurnCompletion {
   source: "desktop"
@@ -18,6 +23,16 @@ export interface DesktopTurnCompletion {
   finalAssistantMessageId: string
   finalText: string
 }
+
+interface DesktopTurnFailure {
+  source: StandardTurnSource
+  threadId: string
+  failedRunId: string
+  retryable: boolean
+  detail: ApiErrorSummary
+}
+
+type DesktopTurnNotice = DesktopTurnCompletion | DesktopTurnFailure
 
 export type DesktopTurnCompletionResult =
   | { status: "enqueued"; deliveryId: string }
@@ -63,30 +78,29 @@ export class ImDesktopCompletionObserver {
   }
 
   /**
-   * Best-effort side channel for a completed desktop turn. Every failure is
-   * contained here so Gateway/outbox availability can never change the desktop
-   * turn's successful outcome.
+   * Best-effort delivery of a desktop turn's result or failure notice.
+   * Gateway and outbox availability never affect the desktop turn.
    */
-  async observe(input: DesktopTurnCompletion): Promise<DesktopTurnCompletionResult> {
+  async observe(input: DesktopTurnNotice): Promise<DesktopTurnCompletionResult> {
     try {
       return await this.observeUnsafe(input)
     } catch (error) {
-      this.dependencies.warn("Failed to enqueue desktop completion for IM delivery.", error)
+      this.dependencies.warn("Failed to enqueue desktop turn notice for IM delivery.", error)
       return { status: "failed", reasonCode: "DESKTOP_COMPLETION_OBSERVER_FAILED" }
     }
   }
 
-  private async observeUnsafe(input: DesktopTurnCompletion): Promise<DesktopTurnCompletionResult> {
+  private async observeUnsafe(input: DesktopTurnNotice): Promise<DesktopTurnCompletionResult> {
     if (input.source !== "desktop") {
       return { status: "skipped", reasonCode: "SOURCE_NOT_DESKTOP" }
     }
     const threadId = required(input.threadId, "threadId")
-    const finalAssistantMessageId = required(
-      input.finalAssistantMessageId,
-      "finalAssistantMessageId"
-    )
-    const finalText = input.finalText.trim()
-    if (!finalText) return { status: "skipped", reasonCode: "FINAL_TEXT_EMPTY" }
+    const failure = "failedRunId" in input
+    const deliveryId = failure
+      ? `desktop-turn-failed:${threadId}:${required(input.failedRunId, "failedRunId")}`
+      : `desktop-turn:${threadId}:${required(input.finalAssistantMessageId, "finalAssistantMessageId")}`
+    const finalText = failure ? "" : input.finalText.trim()
+    if (!failure && !finalText) return { status: "skipped", reasonCode: "FINAL_TEXT_EMPTY" }
 
     const grant = this.dependencies.access.getThreadGrant(threadId)
     if (!grant || grant.state !== "active") {
@@ -102,24 +116,32 @@ export class ImDesktopCompletionObserver {
     }
 
     let threadTitle = grant.titleSnapshot
-    let threadMetadata: Record<string, unknown> = {}
+    let threadMetadata: Record<string, unknown>
+    let workspacePath: string
     let requiresSelection = false
     try {
       const validated = this.dependencies.access.validateThreadForCompletionDelivery(threadId)
-      threadTitle = validated.thread.title?.trim() || threadTitle
-      requiresSelection = Boolean(projectThreadAliasParts(validated.thread))
-      try {
-        threadMetadata = validated.thread.metadata
-          ? (JSON.parse(validated.thread.metadata) as Record<string, unknown>)
-          : {}
-      } catch {
-        threadMetadata = {}
-      }
+      const { thread } = validated
+      threadTitle = thread.title?.trim() || threadTitle
+      threadMetadata = parseThreadMetadata(thread.metadata)
+      workspacePath = validated.workspacePath
+      if (!failure) requiresSelection = Boolean(projectThreadAliasParts(thread))
     } catch {
       return { status: "skipped", reasonCode: "THREAD_STRUCTURE_INVALID" }
     }
+    // Bot conversations have their own delivery audience, including tasks opened in the workbench.
+    if (
+      failure &&
+      (threadMetadata.botId != null ||
+        threadMetadata.botHostId != null ||
+        findBotWorkThreadOwner(threadId))
+    ) {
+      return { status: "skipped", reasonCode: "BOT_THREAD_OWNS_DELIVERY" }
+    }
 
-    const projectContext = await resolveImProjectModeReplyContext({ metadata: threadMetadata })
+    const projectContext = failure
+      ? null
+      : await resolveImProjectModeReplyContext({ metadata: threadMetadata })
     // 桌面发起的结果同样要标出它不是当前绑定的会话。IM 发起的走 remote-runner，模式
     // 通知走 notification-pump，那两条都算了这个标志，只有这条漏了——于是从桌面发起的
     // 任何结果推到招乎都不带提示。而这条路恰恰最需要它:读者根本没在招乎里发起过这一
@@ -143,42 +165,51 @@ export class ImDesktopCompletionObserver {
       // 只兜数据库读失败。这行提示是附加信息，不该因为它把一条真实的结果拦在外面。
       this.dependencies.warn("Desktop completion could not read the bound target.", error)
     }
-    const deliveryId = `desktop-turn:${threadId}:${finalAssistantMessageId}`
-    const sessionCode = switched
-      ? prepareImSessionLink(this.dependencies.events.sessionLinks, {
-          principalId: grant.principalId,
-          conversationKey: grant.conversationKey,
-          threadId,
+    const sessionCode =
+      !failure && switched
+        ? prepareImSessionLink(this.dependencies.events.sessionLinks, {
+            principalId: grant.principalId,
+            conversationKey: grant.conversationKey,
+            threadId,
+            kind: "thread",
+            label: threadTitle,
+            deliveryId
+          })
+        : undefined
+    const continuationHint = failure
+      ? undefined
+      : buildImReplyContinuationHint({
+          switched,
           kind: "thread",
-          label: threadTitle,
-          deliveryId
+          threadTitle,
+          requiresSelection: requiresSelection || !sessionCode,
+          sessionCode
         })
-      : undefined
-    const continuationHint = buildImReplyContinuationHint({
-      switched,
-      kind: "thread",
-      threadTitle,
-      requiresSelection: requiresSelection || !sessionCode,
-      sessionCode
-    })
     const prefix = projectContext
       ? imProjectModeReplyPrefix({ ...projectContext, switched, continuationHint })
       : imThreadReplyPrefix(threadTitle, switched, continuationHint)
+    const text = failure
+      ? formatImExecutionFailure(
+          input.detail,
+          input.retryable ? "可以在 App 查看详情并重试。" : undefined,
+          workspacePath
+        )
+      : finalText
 
     await this.dependencies.events.enqueueProactiveReplies(
       buildImProactiveReplies({
         deliveryId,
         conversationKey: grant.conversationKey,
-        text: finalText,
+        text,
         prefix,
-        format: "markdown"
+        format: failure ? "text" : "markdown"
       })
     )
 
     const drainer = this.dependencies.getReplyDrainer()
     if (drainer) {
       void drainer.sendPending().catch((error) => {
-        this.dependencies.warn("Desktop completion remains queued after IM send failure.", error)
+        this.dependencies.warn("Desktop turn notice remains queued after IM send failure.", error)
       })
     }
     return { status: "enqueued", deliveryId }

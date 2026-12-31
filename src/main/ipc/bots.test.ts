@@ -5,12 +5,15 @@ import { mkdtempSync, renameSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { IpcMain } from "electron"
+import { BotError } from "../../shared/bots/contracts"
 import { botContinuationMessageId } from "../bots/continuation"
 import { parseGroup, parseSendBotMessage } from "../../shared/bots/validation"
 import { formatBotMessageReply } from "../../shared/bots/message-reply"
+import { botProjectBrowserScope, botWorkBrowserScope } from "../../shared/bots/work"
 import { NativeSqliteAdapter } from "../db/native-sqlite-adapter"
 import { BotStore } from "../bots/store"
 import { LocalBotHost } from "../bots/host"
+import { BotWorkBoardLifecycle } from "../bots/work-board-lifecycle"
 import { deleteBotThreadHistory, setBotHistoryInputSource } from "../bots/history-input-projection"
 import { localBotWorkspaces } from "../bots/workspace"
 import { BotMemoryService } from "../bots/memory"
@@ -21,9 +24,17 @@ import {
   assertBotImEvent,
   type BotImBinding
 } from "../../shared/bots/im-channel"
+vi.mock("../harness-board/catalog-client", async importOriginal => ({
+  ...await importOriginal<typeof import("../harness-board/catalog-client")>(),
+  findBotProjectDirectoryInWorker: vi.fn(async () => undefined)
+}))
+
 const fixture = vi.hoisted(() => ({
   getHost: vi.fn(),
-  featureStore: { unfinished: () => [], followedProjects: () => [] },
+  listProjectConfigs: () => [],
+  getImNotificationSettings: vi.fn(),
+  setImNotification: vi.fn(),
+  featureStore: { unfinished: () => [], activeFeatureProjects: () => [] },
   conversationLinks: { forBot: () => [], forThread: () => null },
   introduce: vi.fn(),
   getThread: vi.fn(),
@@ -31,12 +42,12 @@ const fixture = vi.hoisted(() => ({
   removeBot: vi.fn(),
   removeGroup: vi.fn(),
   removeBrowserGroup: vi.fn(),
-  getBot: vi.fn((id: string) => ({ id, archived: id === "archived" })),
+  getBot: vi.fn((id: string) => ({ id, threadId: `bot-${id}`, archived: id === "archived" })),
   subscribe: vi.fn(),
   share: vi.fn(),
   remove: vi.fn(),
   write: vi.fn(),
-  listMemory: vi.fn(),
+  listMemory: vi.fn<BotMemoryService["list"]>(() => []),
   create: vi.fn(),
   preview: vi.fn(),
   hasOpenPages: vi.fn(),
@@ -53,6 +64,7 @@ const fixture = vi.hoisted(() => ({
   exchange: vi.fn(),
   exchangeHistory: vi.fn(),
   messageOrigins: vi.fn(),
+  projectMessageOrigins: vi.fn(),
   messageReply: vi.fn(),
   messageReactions: vi.fn(),
   setMessageReaction: vi.fn(),
@@ -65,7 +77,24 @@ const fixture = vi.hoisted(() => ({
   markRead: vi.fn(),
   groupMessages: vi.fn(),
   listWorks: vi.fn(),
+  workActivityPage: vi.fn(),
   workSummaries: vi.fn(),
+  batchComplete: vi.fn(),
+  boardDeleteWork: vi.fn(),
+  boardTimeline: vi.fn(),
+  markBoardRead: vi.fn(),
+  correctBoardStatus: vi.fn(),
+  commentBoardWork: vi.fn(),
+  controlFeatureWork: vi.fn(),
+  listBoardWorkWakeups: vi.fn(),
+  getBoardWorkFeatureDetail: vi.fn(),
+  saveBoardWorkWakeup: vi.fn(),
+  deleteBoardWorkWakeup: vi.fn(),
+  checkBoardWorkNow: vi.fn(),
+  boardPendingQuestion: vi.fn(),
+  boardAnswerQuestion: vi.fn(),
+  boardPendingApproval: vi.fn(),
+  boardDecideApproval: vi.fn(),
   pendingWorkQuestions: vi.fn(),
   answerWorkQuestion: vi.fn(),
   getWork: vi.fn(),
@@ -75,15 +104,17 @@ const fixture = vi.hoisted(() => ({
   sendDesktopMessage: vi.fn(),
   changeWork: vi.fn(),
   changeWorkControl: vi.fn(),
+  findSchedule: vi.fn(),
   saveSchedule: vi.fn(),
   removeSchedule: vi.fn(),
   markWorksRead: vi.fn(),
   listenConversationTransitions: vi.fn(),
   finishConversationTransition: vi.fn(),
-  windowFor: vi.fn((): object | null => ({}))
+  windowFor: vi.fn((): object | null => ({})),
+  allWindows: [] as Array<{ isDestroyed: () => boolean; webContents: { isDestroyed: () => boolean; send: ReturnType<typeof vi.fn> } }>
 }))
 vi.mock("electron", () => ({
-  BrowserWindow: { getAllWindows: () => [], fromWebContents: fixture.windowFor },
+  BrowserWindow: { getAllWindows: () => fixture.allWindows, fromWebContents: fixture.windowFor },
   powerMonitor: { on: vi.fn() }
 }))
 vi.mock("../bots/local-service", () => ({
@@ -122,6 +153,7 @@ vi.mock("../bots/conversation-transition", () => ({
 vi.mock("../services/im/withheld-text-notices", () => ({ conversationSwitchedToText: () => false }))
 vi.mock("../db", () => ({
   getThreadCore: fixture.getThread,
+  getThreadHydrationCore: fixture.getThread,
   getThreadMessagesByIds: fixture.getThreadMessagesByIds,
   getDb: vi.fn(),
   saveToDisk: vi.fn(),
@@ -152,6 +184,221 @@ beforeEach(() => {
   vi.clearAllMocks()
   fixture.getHost.mockImplementation(() => fixture)
 })
+it("仅本机桌面可配置招乎通知，人工介入节点不接受配置", () => {
+  const frame = {}
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame })
+  const channel = "bots:im:set-notification"
+  expect(() => register()(channel, "local", "taskProgress", "dm", false)).toThrow("本机桌面")
+  expect(() => call(channel, "local", "attention", "group", false)).toThrow("招乎通知选项无效")
+  expect(() => call(channel, "local", "featureReply", "all", true)).toThrow("招乎通知选项无效")
+  for (const retired of ["appChat", "taskProgress"])
+    expect(() => call(channel, "local", retired, "dm", true)).toThrow("招乎通知选项无效")
+  expect(() => call(channel, "local", "featureProgress", "dm", "true")).toThrow("招乎通知选项无效")
+  call(channel, "local", "featureReply", "dm", true)
+  expect(fixture.setImNotification).toHaveBeenCalledExactlyOnceWith("featureReply", "dm", true)
+  call(channel, "local", "attention", "dm", true)
+  expect(fixture.setImNotification).toHaveBeenLastCalledWith("attention", "dm", true)
+  call("bots:im:notifications", "local")
+  expect(fixture.getImNotificationSettings).toHaveBeenCalledTimes(1)
+})
+
+it("allows directory search without a Bot socket, only from the current main document", async () => {
+  const frame = {}
+  const sender = { mainFrame: frame, isDestroyed: () => false }
+  const getWindow = () => ({ webContents: sender, isDestroyed: () => false } as unknown as import("electron").BrowserWindow)
+  const searchUsers = vi.fn(async () => ({ users: [], hasMore: false, scope: "directory" }))
+  const im = {
+    searchUsers, setBotHostResolver: vi.fn(), requireBotChannel: vi.fn(),
+    botChannelStatus: () => ({ connected: false, available: false })
+  }
+  await expect(register(undefined, { sender, senderFrame: {} }, im, getWindow)(
+    "userDirectory:search", "测试")).rejects.toThrow()
+  expect(searchUsers).not.toHaveBeenCalled()
+  const call = register(undefined, { sender, senderFrame: frame }, im, getWindow)
+  await expect(call("userDirectory:search", "测试")).resolves.toMatchObject({ users: [] })
+  expect(searchUsers).toHaveBeenCalledExactlyOnceWith("测试")
+  expect(im.requireBotChannel).not.toHaveBeenCalled()
+})
+
+it("returns only definite DM binding conflicts as a reselect result across IPC", async () => {
+  const frame = {}
+  const create = vi.fn().mockRejectedValueOnce(new BotError("DM_BINDING_CHANGED", "changed"))
+    .mockRejectedValueOnce(new Error("timeout"))
+    .mockRejectedValueOnce(new BotError("CONFLICT", "other"))
+  const im = { setBotHostResolver: vi.fn(), requireBotChannel: vi.fn().mockReturnValue({ create }),
+    botChannelStatus: () => ({ connected: true, available: true }) }
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame }, im)
+  const bind = () => call("bots:im:create", "local", "bot", "dm", "attempt", null)
+  await expect(bind()).resolves.toEqual({ kind: "dm_conflict", message: "changed" })
+  await expect(bind()).rejects.toThrow("timeout")
+  await expect(bind()).rejects.toThrow("other")
+})
+
+it("does not reserve a group with members picked under a different login", () => {
+  const frame = {}
+  const im = {
+    setBotHostResolver: vi.fn(), requireBotChannel: vi.fn(), directoryScope: () => "im-" + "b".repeat(64),
+    botChannelStatus: () => ({ connected: true, available: true, scope: "current" })
+  }
+  const call = register(undefined, { sender: { mainFrame: frame }, senderFrame: frame }, im)
+  expect(() => call("bots:im:create-group", "local", {
+    operationId: "new", botId: "bot", expectedScope: "current", directoryScope: "im-" + "a".repeat(64),
+    groupName: "测试群", members: [{ openId: "member", name: "成员" }], selection: { mode: "independent" }
+  })).toThrow("重新选择群成员")
+  expect(im.requireBotChannel).not.toHaveBeenCalled()
+})
+
+it("forwards batch completion only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workIds: ["work-a", "work-b"], operationId: "batch-completion" }
+  const result = { completedIds: ["work-a"], skippedIds: ["work-b"] }
+  fixture.batchComplete.mockReturnValue(result)
+  expect(() => register()("bots:board:batchComplete", "local", input)).toThrow("本机桌面")
+  expect(call("bots:board:batchComplete", "local", input)).toEqual(result)
+  expect(fixture.batchComplete).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("restricts timeline, read acknowledgements and status changes to the local desktop", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  for (const [key, handler, args] of [
+    ["timeline", fixture.boardTimeline, ["w", 45]],
+    ["markRead", fixture.markBoardRead, ["w", 22]],
+    ["correctStatus", fixture.correctBoardStatus, [{ workId: "w", status: "in_review" }]]
+  ] as const) {
+    const channel = "bots:board:" + key
+    expect(() => register()(channel, "local", ...args)).toThrow("本机桌面")
+    expect(handler).not.toHaveBeenCalled()
+    call(channel, "local", ...args)
+    expect(handler).toHaveBeenCalledExactlyOnceWith(...args)
+  }
+})
+it("forwards board comments only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work-a", operationId: "comment", expectedVersion: 3, message: "补充审批单号" }
+  const result = { id: "work-a", threadId: "work-thread", version: 4 }
+  fixture.commentBoardWork.mockReturnValue(result)
+  expect(() => register()("bots:board:comment", "local", input)).toThrow("本机桌面")
+  expect(fixture.commentBoardWork).not.toHaveBeenCalled()
+  expect(call("bots:board:comment", "local", input)).toEqual(result)
+  expect(fixture.commentBoardWork).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("forwards board deletion only from the local desktop frame and broadcasts threads:changed after deleting thread", async () => {
+  const frame = {}
+  const send = vi.fn()
+  fixture.allWindows = [{ isDestroyed: () => false, webContents: { isDestroyed: () => false, send } }]
+  const deleteThread = vi.fn(async () => {})
+  const call = register(deleteThread, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work-a", operationId: "delete-1", expectedVersion: 3 }
+  fixture.boardDeleteWork.mockReturnValue(undefined)
+  try {
+    expect(() => register(deleteThread)("bots:board:delete", "local", input)).toThrow("本机桌面")
+    expect(fixture.boardDeleteWork).not.toHaveBeenCalled()
+    call("bots:board:delete", "local", input)
+    expect(fixture.boardDeleteWork).toHaveBeenCalledExactlyOnceWith(input, expect.any(Function))
+    const deleteThreadCallback = fixture.boardDeleteWork.mock.calls[0]?.[1] as (threadId: string) => Promise<void>
+    await deleteThreadCallback("thread-a")
+    expect(deleteThread).toHaveBeenCalledWith(expect.anything(), "thread-a", { requireIdle: true })
+    expect(send).toHaveBeenCalledWith("threads:changed", undefined)
+  } finally {
+    fixture.allWindows = []
+  }
+})
+it("routes task wakeup reads and writes only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const save = { mode: "check_in", frequency: "weekdays", runAtTime: "09:00", workId: "work-a", enabled: true }
+  const schedule = { ...save, id: "wakeup-a" }
+  const drop = { workId: "work-a", scheduleId: schedule.id }
+  const check = { workId: "work-a", operationId: "check-now", expectedVersion: 2 }
+  fixture.listBoardWorkWakeups.mockReturnValue([schedule])
+  fixture.saveBoardWorkWakeup.mockReturnValue(schedule)
+  fixture.checkBoardWorkNow.mockReturnValue({ id: check.workId })
+  const requests = [
+    { channel: "bots:board:wakeups:list", input: save.workId, handler: fixture.listBoardWorkWakeups, result: [schedule] },
+    { channel: "bots:board:wakeups:save", input: save, handler: fixture.saveBoardWorkWakeup, result: schedule },
+    { channel: "bots:board:wakeups:delete", input: drop, handler: fixture.deleteBoardWorkWakeup, result: undefined },
+    { channel: "bots:board:checkNow", input: check, handler: fixture.checkBoardWorkNow, result: { id: check.workId } }
+  ]
+  for (const { channel, input, handler, result } of requests) {
+    expect(() => register()(channel, "local", input)).toThrow("本机桌面")
+    expect(handler).not.toHaveBeenCalled()
+    expect(call(channel, "local", input)).toEqual(result)
+    expect(handler).toHaveBeenCalledExactlyOnceWith(input)
+  }
+})
+it("exposes Feature board reads only to a local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const channel = "bots:board:features:detail"
+  expect(() => register()(channel, "local", "work")).toThrow("本机桌面")
+  expect(fixture.getBoardWorkFeatureDetail).not.toHaveBeenCalled()
+  call(channel, "local", "work")
+  expect(fixture.getBoardWorkFeatureDetail).toHaveBeenCalledExactlyOnceWith("work")
+})
+
+it("validates board question identifiers and replies in the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const response = { requestId: "question", answers: { target: { type: "other", questionId: "target", text: "全部" } } }
+  const pending = { kind: "question", workId: "work", taskId: "task" }
+  fixture.boardPendingQuestion.mockReturnValue(pending)
+  expect(() => register()("bots:board:pendingQuestion", "local", "work")).toThrow("本机桌面")
+  expect(() => register()("bots:board:answerQuestion", "local", "work", "task", response)).toThrow("本机桌面")
+  expect(() => call("bots:board:pendingQuestion", "local", "../work")).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "../work", "task", response)).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "../task", response)).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "task", { ...response, requestId: "../question" })).toThrow("标识")
+  expect(() => call("bots:board:answerQuestion", "local", "work", "task", { ...response, answers: null })).toThrow("答复无效")
+  expect(fixture.boardPendingQuestion).not.toHaveBeenCalled()
+  expect(fixture.boardAnswerQuestion).not.toHaveBeenCalled()
+  expect(call("bots:board:pendingQuestion", "local", "work")).toEqual(pending)
+  call("bots:board:answerQuestion", "local", "work", "task", response)
+  expect(fixture.boardPendingQuestion).toHaveBeenCalledExactlyOnceWith("work")
+  expect(fixture.boardAnswerQuestion).toHaveBeenCalledExactlyOnceWith("work", "task", response)
+
+  // Native Feature session question pass-through uses feature-thread:<threadId>
+  expect(() => call("bots:board:answerQuestion", "local", "work", "feature-thread:../bad", response)).toThrow("标识")
+  call("bots:board:answerQuestion", "local", "work", "feature-thread:native-thread-1", response)
+  expect(fixture.boardAnswerQuestion).toHaveBeenLastCalledWith("work", "feature-thread:native-thread-1", response)
+})
+it("routes bots:board:controlFeature only from the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { workId: "work", operationId: "op-1", expectedVersion: 2, action: "manage", modelSelection: "ultra" }
+  const result = { id: "work", boardStatus: "in_progress" }
+  fixture.controlFeatureWork.mockReturnValue(result)
+  expect(() => register()("bots:board:controlFeature", "local", input)).toThrow("本机桌面")
+  expect(fixture.controlFeatureWork).not.toHaveBeenCalled()
+  expect(call("bots:board:controlFeature", "local", input)).toEqual(result)
+  expect(fixture.controlFeatureWork).toHaveBeenCalledExactlyOnceWith(input)
+})
+it("validates board approval reads and decisions in the local desktop frame", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame, id: 77 } })
+  const pending = {
+    requestId: "approval-1",
+    workId: "work",
+    threadId: "thread-1",
+    kind: "tool",
+    toolName: "execute",
+    summary: "npm test"
+  }
+  fixture.boardPendingApproval.mockReturnValue(pending)
+  expect(() => register()("bots:board:pendingApproval", "local", "work")).toThrow("本机桌面")
+  expect(() => register()("bots:board:decideApproval", "local", "work", "approval-1", "approve")).toThrow("本机桌面")
+  expect(() => call("bots:board:pendingApproval", "local", "../work")).toThrow("标识")
+  expect(() => call("bots:board:decideApproval", "local", "../work", "approval-1", "approve")).toThrow("标识")
+  expect(() => call("bots:board:decideApproval", "local", "work", "../bad", "approve")).toThrow("审批请求标识无效")
+  expect(() => call("bots:board:decideApproval", "local", "work", "approval-1", "approve_permanent")).toThrow("审批决策无效")
+  expect(fixture.boardPendingApproval).not.toHaveBeenCalled()
+  expect(fixture.boardDecideApproval).not.toHaveBeenCalled()
+  expect(call("bots:board:pendingApproval", "local", "work")).toEqual(pending)
+  call("bots:board:decideApproval", "local", "work", "approval-1", "approve")
+  expect(fixture.boardPendingApproval).toHaveBeenCalledExactlyOnceWith("work")
+  expect(fixture.boardDecideApproval).toHaveBeenCalledExactlyOnceWith("work", "approval-1", "approve", 77)
+})
 it("withdraws visual requests only from the desktop frame with a canonical request receipt", () => {
   const frame = {}
   const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
@@ -162,6 +409,28 @@ it("withdraws visual requests only from the desktop frame with a canonical reque
   call("bots:cancel-queued-image-input", "local", "bot-1", check, "work-1")
   expect(fixture.cancelQueuedImageInput).toHaveBeenCalledExactlyOnceWith("bot-1", check, "work-1")
 })
+it("requires the desktop frame and forwards the project thread for sidebar requests", () => {
+  const frame = {}
+  const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+  const input = { botId: "bot", operationId: "assignment", projectMainThreadId: "project-chat", title: "核对", goal: "核对" }
+  for (const [channel, args] of [
+    ["bots:work:list", ["bot", undefined, "关键词", "project-chat"]],
+    ["bots:work:get", ["bot", "work", "project-chat"]],
+    ["bots:work:activity-page", ["bot", undefined, undefined, "project-chat"]],
+    ["bots:work:summaries", ["bot", ["work"], true, "project-chat"]],
+    ["bots:work:create", [input]]
+  ] as const) {
+    expect(() => register()(channel, "local", ...args)).toThrow("本机桌面")
+    call(channel, "local", ...args)
+  }
+  expect(fixture.listWorks).toHaveBeenCalledExactlyOnceWith("bot", undefined, "关键词", "project-chat")
+  expect(fixture.getWork).toHaveBeenCalledExactlyOnceWith("bot", "work", "project-chat")
+  expect(fixture.workActivityPage).toHaveBeenCalledExactlyOnceWith("bot", undefined, undefined, "project-chat")
+  expect(fixture.workSummaries).toHaveBeenCalledExactlyOnceWith("bot", ["work"], true, "project-chat")
+  expect(fixture.createWork).toHaveBeenCalledExactlyOnceWith(input)
+  expect(() => call("bots:work:get", "local", "bot", "work", "../foreign")).toThrow()
+})
+
 it("keeps surviving historical card summaries when an unlinked work's native conversation is deleted", async () => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(db)
@@ -220,7 +489,7 @@ it("validates a selected skill workspace without creating work, only from the de
       goal: "Check the sample", explicitSkill: { name: "review", path: "/skills/review/SKILL.md" },
       workspace: target }
     const original = await call("bots:work:create", "local", input) as Awaited<ReturnType<LocalBotHost["createWork"]>>
-    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill)
+    expect(validateSkillSelection).toHaveBeenCalledExactlyOnceWith(input.explicitSkill, expect.objectContaining({ id: bot.id }))
     validateSkillSelection.mockRejectedValue(new Error("原技能已不可用"))
     await expect(call("bots:work:create", "local", input)).resolves.toEqual(original)
     expect(validateSkillSelection).toHaveBeenCalledTimes(1)
@@ -385,8 +654,14 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.answerWorkQuestion).not.toHaveBeenCalled()
     call("bots:work:pending-questions", "local", "bot")
     call("bots:work:answer-question", "local", "bot", "task", response)
-    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot")
-    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response)
+    expect(fixture.pendingWorkQuestions).toHaveBeenCalledExactlyOnceWith("bot", undefined, undefined)
+    expect(() => call("bots:work:pending-questions", "local", "bot", "group", "../other")).toThrow("标识")
+    call("bots:work:pending-questions", "local", "bot", "group", "work")
+    expect(fixture.pendingWorkQuestions).toHaveBeenLastCalledWith("bot", "group", "work")
+    expect(fixture.answerWorkQuestion).toHaveBeenCalledExactlyOnceWith("bot", "task", response, undefined)
+    call("bots:work:answer-question", "local", "bot", "task", response, "group")
+    expect(fixture.answerWorkQuestion).toHaveBeenLastCalledWith("bot", "task", response, "group")
+    expect(() => call("bots:work:pending-questions", "local", "bot", "../group")).toThrow("标识")
   })
   it("accepts typed Bot skill selection only from the desktop frame", () => {
     const frame = {}
@@ -412,7 +687,7 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.sendDesktopMessage).toHaveBeenCalledExactlyOnceWith(input)
     expect(fixture.createWork).toHaveBeenCalledExactlyOnceWith(create)
   })
-  it("requires completed takeover for direct desktop work sends, including skill and retry requests", async () => {
+  it("keeps desktop follow-ups and skill retries scoped to their work across changes of control", async () => {
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
     const store = new BotStore(db)
     const bot = store.create({ name: "Desk", instructions: "", color: "#abcdef", modelRef: null })
@@ -428,12 +703,14 @@ describe("Bot IPC boundaries", () => {
       const skill = { ...input, requestId: "manual-skill", explicitSkill: { name: "review", path: "/registered/review/SKILL.md" } }
       const queued = () => store.recentTasks().map(task => task.id)
       expect(() => foreign("bots:send", "local", input)).toThrow("本机桌面")
-      expect(() => call("bots:send", "local", input)).toThrow("先获取控制权")
-      expect(() => call("bots:send", "local", skill)).toThrow("先获取控制权")
       expect(() => call("bots:send", "local", { ...skill, skillDraftFromMain: true })).toThrow("技能草稿")
       expect(() => call("bots:send", "local", { ...skill, skillDraftFromMain: true,
         skillDraftSourceThreadId: work.threadId })).toThrow("主对话来源或任务目标已变化")
       expect(queued()).toEqual([start.id])
+      expect(call("bots:send", "local", { ...input, requestId: "shared-input" }))
+        .toMatchObject({ workId: work.id, threadId: work.threadId })
+      expect(await call("bots:send", "local", { ...skill, requestId: "shared-skill" }))
+        .toMatchObject({ workId: work.id, origin: { explicitSkill: skill.explicitSkill } })
       expect(call("bots:send", "local", { botId: bot.id, requestId: "main-user", message: "Continue the review" }))
         .toMatchObject({ botId: bot.id, threadId: bot.threadId })
       const mainSkill = { ...skill, requestId: "main-selected-skill", skillDraftFromMain: true,
@@ -460,8 +737,8 @@ describe("Bot IPC boundaries", () => {
       host.changeWorkControl({ botId: bot.id, workId: work.id, expectedVersion: held.version,
         operationId: "return", action: "return", confirmedTaskIds: held.items.map(item => item.taskId) })
       const beforeRetry = queued()
-      expect(() => call("bots:send", "local", input)).toThrow("先获取控制权")
-      expect(() => call("bots:send", "local", skill)).toThrow("先获取控制权")
+      expect(call("bots:send", "local", input)).toEqual(accepted)
+      expect(await call("bots:send", "local", skill)).toMatchObject({ requestId: skill.requestId, workId: work.id })
       expect(queued()).toEqual(beforeRetry)
       expect(host.requestReceipts(bot.id, [{ requestId: input.requestId,
         messageHash: createHash("sha256").update(input.message).digest("hex") }], work.id))
@@ -490,9 +767,9 @@ describe("Bot IPC boundaries", () => {
       { workMonitor: { workId: "work", mode: "new_result", generation: 1 } },
       { fixedReminder: { kind: "fixed_reminder" } }
     ]) {
-      fixture.snapshot.mockImplementationOnce(() => ({ revision: 1, schedules: [{ id: "routine", ...protection }] }))
+      fixture.findSchedule.mockReturnValueOnce({ id: "routine", ...protection })
       expect(() => foreign("bots:schedule:save", "local", "bot", input, { id: "routine", version: 1 })).toThrow("本机桌面")
-      fixture.snapshot.mockImplementationOnce(() => ({ revision: 1, schedules: [{ id: "routine", ...protection }] }))
+      fixture.findSchedule.mockReturnValueOnce({ id: "routine", ...protection })
       expect(() => foreign("bots:schedule:remove", "local", "routine", 1)).toThrow("本机桌面")
     }
     expect(fixture.saveSchedule).not.toHaveBeenCalled()
@@ -589,6 +866,106 @@ describe("Bot IPC boundaries", () => {
     expect(() => register()("bots:conversation:owners", "local", ["thread-one"])).toThrow("本机桌面")
     expect(fixture.workOwnerCandidates).not.toHaveBeenCalled()
   })
+  it("manages only the current project memories and explicitly shared entries, including legacy files", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cmb-memory-project-"))
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")), store = new BotStore(db)
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    const memory = new BotMemoryService(root)
+    const profile = { name: "Owner", instructions: "", color: "#123456", modelRef: null }
+    const bot = host.create(profile), other = host.create({ ...profile, name: "Other" })
+    const [a, b] = ["alpha", "beta"].map(id => {
+      store.setProjectConfig(id, bot.id)
+      return store.ensureProjectMainThread(id, () => {})
+    })
+    const frame = {}
+    fixture.getHost.mockReturnValue(host)
+    fixture.listMemory.mockImplementation(memory.list.bind(memory))
+    fixture.write.mockImplementation(memory.write.bind(memory))
+    fixture.remove.mockImplementation(memory.remove.bind(memory))
+    const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const scope = { kind: "group" as const, groupId: `space:${a.spaceId}` }
+    const input = { name: "Project", content: "Only in alpha" }
+    try {
+      const original = memory.write(bot.id, { ...input, scope })
+      const shared = memory.write(bot.id, { ...input, name: "Bot", scope: { kind: "shared" } })
+      const personal = memory.write(bot.id, { ...input, name: "Personal" })
+      const list = (thread?: string) => (call("bots:memory:list", "local", bot.id, undefined, thread) as ReturnType<BotMemoryService["list"]>).map(entry => entry.id).sort()
+      expect(list(a.mainThreadId!)).toEqual([original.id, shared.id].sort())
+      expect(list(b.mainThreadId!)).toEqual([shared.id])
+      expect(list()).toEqual([shared.id, personal.id].sort())
+      expect(() => call("bots:memory:list", "local", bot.id, scope.groupId, b.mainThreadId)).toThrow("当前项目")
+      expect(() => call("bots:memory:list", "local", other.id, scope.groupId, a.mainThreadId)).toThrow("归属")
+      const write = (entry: object, thread?: string) => call("bots:memory:write", "local", bot.id, entry, thread)
+      const update = { ...input, id: original.id, expectedVersion: original.version, content: "Updated" }
+      for (const thread of [undefined, b.mainThreadId!]) {
+        expect(() => write(update, thread)).toThrow("当前会话")
+        expect(() => write({ ...input, scope }, thread)).toThrow()
+        expect(() => call("bots:memory:remove", "local", bot.id, original.id, original.version, thread)).toThrow("当前会话")
+      }
+      expect(() => call("bots:memory:share", "local", bot.id, original.id, original.version, other.id)).toThrow("当前会话")
+      expect(() => write({ ...input, scope: { kind: "private" } }, a.mainThreadId!)).toThrow("当前项目")
+      expect(write(input, a.mainThreadId!)).toMatchObject({ scope })
+      const updated = write(update, a.mainThreadId!) as ReturnType<BotMemoryService["write"]>
+      expect(updated.scope).toEqual(scope)
+      call("bots:memory:remove", "local", bot.id, updated.id, updated.version, a.mainThreadId)
+      store.setProjectConfig("alpha", null)
+      expect(() => list(a.mainThreadId!)).toThrow("归属")
+      expect(memory.list(bot.id, scope)).toHaveLength(2)
+    } finally {
+      fixture.listMemory.mockReset(); fixture.write.mockReset(); fixture.remove.mockReset()
+      await host.stop(); await memory.close(); db.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("binds project routine creation, edits and removal to the original desktop project", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:")), store = new BotStore(db)
+    const host = new LocalBotHost(store, {
+      acquire: () => null, onAvailable: () => () => {},
+      workspaces: {
+        resolve: async (_botId, request) => {
+          if (request?.kind !== "project") throw new Error("Expected a project")
+          return { ...request, path: "/workspace/" + request.projectId, projectName: request.projectId }
+        },
+        projects: async () => ({ items: [], nextCursor: null })
+      }
+    }, 2, vi.fn(), () => new Date(Date.now() + 3600000).toISOString())
+    const bot = host.create({ name: "A", instructions: "", color: "#123456", modelRef: null })
+    const [a, b] = ["alpha", "beta"].map(id => {
+      store.setProjectConfig(id, bot.id)
+      return store.ensureProjectMainThread(id, () => {})
+    })
+    const frame = {}
+    fixture.getHost.mockReturnValue(host)
+    const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const input = { name: "Progress", message: "Report", enabled: true, frequency: "daily", runAtTime: "10:20" }
+    const binding = { projectMainThreadId: a.mainThreadId!, operationId: "project-routine" }
+    const create = (target: object) => call("bots:schedule:save", "local", bot.id, input, undefined, target)
+    try {
+      expect(() => create({ ...binding, imConversationId: "group" })).toThrow("参数")
+      const schedule = await create(binding) as ReturnType<LocalBotHost["saveSchedule"]>
+      expect(schedule).toMatchObject({ audienceKey: `space:${a.spaceId}`, dedicatedWork: true })
+      const work = store.getWork(bot.id, schedule.workId!)
+      expect(work).toMatchObject({ spaceId: a.spaceId, parentThreadId: a.mainThreadId,
+        workspace: { kind: "project", projectId: "alpha", path: "/workspace/alpha" } })
+      expect(work.source).toBeUndefined()
+      expect(await create(binding)).toMatchObject({ id: schedule.id })
+      await expect(create({ ...binding, projectMainThreadId: b.mainThreadId })).rejects.toThrow()
+      await expect(create({ operationId: "bad", projectMainThreadId: b.mainThreadId, workId: work.id })).rejects.toThrow()
+      const edit = (projectMainThreadId?: string) => call("bots:schedule:save", "local", bot.id,
+        { ...input, name: "Edited" }, { id: schedule.id, version: schedule.version, projectMainThreadId })
+      for (const thread of [undefined, b.mainThreadId!]) {
+        expect(() => edit(thread)).toThrow("当前项目")
+        expect(() => call("bots:schedule:remove", "local", schedule.id, schedule.version, thread)).toThrow("当前项目")
+      }
+      expect(edit(a.mainThreadId!)).toMatchObject({ name: "Edited", audienceKey: schedule.audienceKey })
+      call("bots:schedule:remove", "local", schedule.id, schedule.version + 1, a.mainThreadId)
+      expect(store.schedules()).toHaveLength(0)
+    } finally {
+      await host.stop(); db.close()
+    }
+  })
+
   it.each(["deleted", "left"])("keeps retained group memories manageable after the group is %s", async (action) => {
     const root = mkdtempSync(join(tmpdir(), "cmb-memory-management-"))
     const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
@@ -719,6 +1096,10 @@ describe("Bot IPC boundaries", () => {
         })
         expect(() => call("bots:im:history", "local", other.id, bindingId)).toThrow("不属于")
         const localId = host.snapshot().imConversations![0].id
+        expect(await call("bots:im:conversation-binding", "local", bot.id, localId)).toMatchObject({ id: bindingId, state: "active" })
+        expect(await call("bots:im:conversation-binding", "local", other.id, localId)).toBeNull()
+        expect(() => call("bots:im:conversation-binding", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-binding", "local", bot.id, localId, "../invalid")).toThrow("标识")
         call("bots:memory:list", "local", bot.id, localId)
         expect(fixture.listMemory).toHaveBeenLastCalledWith(bot.id, { groupId: localId })
         call("bots:memory:list", "local", bot.id)
@@ -751,6 +1132,14 @@ describe("Bot IPC boundaries", () => {
           "不存在"
         )
         expect(() => call("bots:im:conversation-works", "remote", bot.id, localId)).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "remote", bot.id, localId, "post", "hello")).toThrow("本机")
+        expect(() => call("bots:im:conversation-send", "local", other.id, localId, "post", "hello")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad:id", "hello")).toThrow("标识")
+        expect(() => call("bots:im:message-reply", "remote", bot.id, localId, "msg")).toThrow("本机")
+        expect(() => call("bots:im:message-reply", "local", bot.id, localId, "")).toThrow("消息标识")
+        expect(() => call("bots:im:message-reply", "local", other.id, localId, "msg")).toThrow("不存在")
+        expect(() => call("bots:im:conversation-send", "local", bot.id, localId, "bad-quote", "hello",
+          "group", undefined, undefined, { bindingId: localId, reply: { id: "x" } })).toThrow("引用的消息")
         expect(() => call("bots:im:conversation-stop", "remote", bot.id, localId)).toThrow("本机")
         expect(() => call("bots:im:conversation-stop", "local", other.id, localId)).toThrow(
           "不存在"
@@ -782,6 +1171,21 @@ describe("Bot IPC boundaries", () => {
         expect(() => call("bots:im:create", "local", bot.id, "group", "operation:invalid")).toThrow(
           "标识"
         )
+        for (const invalid of [
+          { mode: "independent", includeWorkspaceFiles: "/arbitrary" },
+          { mode: "copy_private_history", workIds: [], includeWorkspaceFiles: null },
+          { mode: "copy_private_history", workIds: [], includeTaskWorkspaces: true },
+          { mode: "copy_private_history", workIds: ["work"], includeTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], useOriginalTaskWorkspaces: "/arbitrary" },
+          { mode: "copy_tasks", workIds: ["work"], includeTaskWorkspaces: true, useOriginalTaskWorkspaces: true },
+          { mode: "independent", includeTaskWorkspaces: true },
+          { mode: "independent", includeWorkspaceFiles: true, sourcePath: "/arbitrary" },
+          { mode: "reconnect", previousBindingId: bindingId, includeWorkspaceFiles: true }
+        ]) {
+          expect(() => call("bots:im:create", "local", bot.id, "group", "files", undefined, invalid)).toThrow(/选项无效|选择无效/)
+        }
+        expect(() => call("bots:im:create", "local", bot.id, "dm", "files", undefined,
+          { mode: "independent", includeWorkspaceFiles: true })).toThrow(/选择无效/)
         for (const replace of [
           null,
           {},
@@ -980,6 +1384,42 @@ describe("Bot IPC boundaries", () => {
     )
     expect(fixture.setMessageReaction).not.toHaveBeenCalled()
   })
+
+  it("reads reactions and quotes from the Space work transcript through IPC", async () => {
+    const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+    const message = { id: "native:assistant.1", role: "assistant" as const, ordinal: 1, text: "已核对报表" }
+    const readReply = vi.fn((_threadId: string, id: string) => id === message.id ? message : null)
+    const store = new BotStore(db, Date.now, undefined, readReply)
+    const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+    try {
+      const bot = store.create({ name: "Space Bot", instructions: "", color: "#123456", modelRef: null })
+      const config = store.setProjectConfig("project", bot.id)!
+      store.ensureProjectMainThread("project", () => {})
+      const draft = store.insertBoardDraft({ requestKey: "space-work", projectId: "project",
+        title: "检查报告", goal: "核对报表" })
+      const work = new BotWorkBoardLifecycle(store).startWork({ workId: draft.id,
+        expectedVersion: draft.version, operationId: "space-start" })
+      expect(work.audienceKey).toBe(`space:${config.spaceId}`)
+      fixture.getHost.mockReturnValue(host)
+      const call = register(), target = { kind: "bot", botId: bot.id, workId: work.id }
+      expect(call("bots:message-reactions", "local", target, [message.id])).toMatchObject({
+        items: [{ messageId: message.id, canReact: true, reactions: [] }]
+      })
+      expect(readReply).toHaveBeenLastCalledWith(work.threadId, message.id)
+      store.changeWorkControl({ botId: bot.id, workId: work.id, expectedVersion: work.version,
+        action: "take", operationId: "space-take" })
+      call("bots:set-message-reaction", "local", target, message.id, "👍", true)
+      expect(call("bots:message-reactions", "local", target, [message.id])).toMatchObject({
+        items: [{ messageId: message.id, canReact: true, reactions: [{ emoji: "👍", count: 1, mine: true }] }]
+      })
+      expect(call("bots:message-reply", "local", bot.id, message.id, work.id)).toEqual(message)
+      expect(readReply).toHaveBeenLastCalledWith(work.threadId, message.id, true)
+    } finally {
+      await host.stop()
+      db.close()
+    }
+  })
+
   it("keeps IM access in the top-level local desktop window", () => {
     const frame = {},
       event = { senderFrame: frame, sender: { mainFrame: frame } }
@@ -1072,6 +1512,20 @@ describe("Bot IPC boundaries", () => {
     call("bots:message-reply", "local", "bot", providerId, "work")
     expect(fixture.messageReply).toHaveBeenLastCalledWith("bot", providerId, "work")
   })
+  it("keeps desktop project replies and origins scoped to the same main thread", () => {
+    const frame = {}
+    const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const thread = "bot-space-alpha"
+    expect(() => call("bots:message-reply", "local", "bot", "m", "work", thread)).toThrow("范围冲突")
+    expect(() => call("bots:message-reply", "local", "bot", "m", undefined, "../bad")).toThrow()
+    expect(() => call("bots:message-origins", "local", "bot", ["m"], undefined, undefined, "group", thread)).toThrow("范围冲突")
+    expect(() => call("bots:message-origins", "remote", "bot", ["m"], undefined, undefined, undefined, thread)).toThrow()
+    call("bots:message-reply", "local", "bot", "m", undefined, thread)
+    call("bots:message-origins", "local", "bot", ["m"], undefined, undefined, undefined, thread)
+    expect(fixture.messageReply).toHaveBeenCalledExactlyOnceWith("bot", "m", undefined, thread)
+    expect(fixture.projectMessageOrigins).toHaveBeenCalledExactlyOnceWith("bot", ["m"], thread)
+    expect(fixture.messageOrigins).not.toHaveBeenCalled()
+  })
 
   it("validates exact same-group history targets and retains numeric backward cursors", () => {
     const call = register()
@@ -1108,7 +1562,15 @@ describe("Bot IPC boundaries", () => {
     expect(() => call("bots:open", "remote", "a")).toThrow()
     expect(() => call("bots:open", "local", "../a")).toThrow()
     expect(fixture.introduce).not.toHaveBeenCalled()
-    call("bots:open", "local", "a")
+    fixture.getThread.mockReturnValueOnce({
+      thread_id: "bot-a", created_at: 1, updated_at: 2, status: "idle",
+      title: "Bot", metadata: JSON.stringify({ botId: "a", unused: "x".repeat(4000) })
+    })
+    const receipt = call("bots:open", "local", "a")
+    expect(receipt).toMatchObject({ threadId: "bot-a", threadSummary: {
+      thread_id: "bot-a", status: "idle", metadata: { botId: "a", unused: "x".repeat(512) }
+    } })
+    expect(receipt).not.toHaveProperty("threadSummary.thread_values")
     expect(fixture.introduce).toHaveBeenCalledExactlyOnceWith("a")
   })
   it("validates the host and private conversation identity before stopping work", () => {
@@ -1281,6 +1743,15 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.exchangeHistory).toHaveBeenCalledWith("a", "task", "group", "cursor", undefined, undefined)
     call("bots:exchange-history", "local", "a", "task", undefined, "cursor", undefined, "im-one")
     expect(fixture.exchangeHistory).toHaveBeenLastCalledWith("a", "task", undefined, "cursor", undefined, "im-one")
+    const frame = {}
+    const desktop = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const project = ["local", "a", "task", undefined, undefined, undefined, "bot-space-alpha"]
+    expect(() => call("bots:exchange", ...project)).toThrow("本机桌面")
+    desktop("bots:exchange", ...project)
+    expect(fixture.exchange).toHaveBeenLastCalledWith("a", "task", undefined, undefined, undefined, "bot-space-alpha")
+    desktop("bots:exchange-history", "local", "a", "task", undefined, "cursor", undefined, undefined, "bot-space-alpha")
+    expect(fixture.exchangeHistory).toHaveBeenLastCalledWith("a", "task", undefined, "cursor", undefined, undefined, "bot-space-alpha")
+    expect(() => desktop("bots:exchange-history", "local", "a", "task", undefined, undefined, undefined, undefined, "../thread")).toThrow()
   })
 
   it("returns a local unread boolean from existing activity without loading or marking conversations", () => {
@@ -1352,6 +1823,7 @@ describe("Bot IPC boundaries", () => {
     expect(fixture.write).not.toHaveBeenCalled()
     expect(fixture.create).not.toHaveBeenCalled()
     expect(fixture.preview).not.toHaveBeenCalled()
+    fixture.listMemory.mockReturnValueOnce([{ id: "fact", name: "N", content: "C", version: "a".repeat(64) }])
     call("bots:memory:share", "local", "a", "fact", "a".repeat(64), "b")
     expect(fixture.share).toHaveBeenCalledWith("a", "fact", "a".repeat(64), "b")
   })
@@ -1417,6 +1889,51 @@ describe("Bot IPC boundaries", () => {
   })
 })
 
+it("checks the active project binding and keeps existing task browser ownership across every IPC", async () => {
+  const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
+  const store = new BotStore(db)
+  const bot = store.create({ name: "Owner", instructions: "", color: "#123456", modelRef: null })
+  const bind = (name: string) => {
+    store.setProjectConfig(name, bot.id)
+    return store.ensureProjectMainThread(name, () => {}).mainThreadId!
+  }
+  const a = bind("alpha"), b = bind("beta")
+  const work = store.insertBoardDraft({ requestKey: "init", projectId: "alpha", title: "Notes", goal: "Read notes" })
+  const host = new LocalBotHost(store, { acquire: () => null, onAvailable: () => () => {} })
+  try {
+    fixture.getHost.mockReturnValue(host)
+    const frame = {}
+    const call = register(undefined, { senderFrame: frame, sender: { mainFrame: frame } })
+    const main = botProjectBrowserScope(a, bot.id)
+    const task = botProjectBrowserScope(a, bot.id, work.id)
+    const owner = botWorkBrowserScope(work.id, bot.id)
+    fixture.preview.mockResolvedValue({ pages: [] })
+    await call("bots:browser:preview", "local", main, undefined, "list")
+    expect(fixture.preview).toHaveBeenLastCalledWith(main, undefined, "list")
+    await call("bots:browser:preview", "local", task, "page")
+    expect(fixture.preview).toHaveBeenLastCalledWith(owner, "page")
+    call("bots:browser:takeover", "local", task, "page")
+    expect(fixture.takeOver).toHaveBeenLastCalledWith(owner, "page")
+    call("bots:browser:navigate", "local", task, "page", "https://example.invalid")
+    expect(fixture.navigate).toHaveBeenLastCalledWith(owner, "page", "https://example.invalid")
+    call("bots:browser:operate", "local", task, { action: "reload", pageId: "page" }, 1)
+    expect(fixture.operateBrowser).toHaveBeenLastCalledWith(owner, { action: "reload", pageId: "page" }, 1)
+    call("bots:browser:give-back", "local", task, 1)
+    expect(fixture.giveBack).toHaveBeenLastCalledWith(owner, 1)
+    expect(() => register()("bots:browser:preview", "local", main)).toThrow("本机桌面")
+    for (const scope of [botProjectBrowserScope(b, bot.id, work.id), botProjectBrowserScope(bot.threadId, bot.id),
+      botProjectBrowserScope(a, "foreign"), task + "--extra"]) {
+      expect(() => call("bots:browser:takeover", "local", scope)).toThrow()
+    }
+    const other = botProjectBrowserScope(b, bot.id)
+    const pending = call("bots:browser:preview", "local", other)
+    store.setProjectConfig("beta", null)
+    await expect(pending).rejects.toThrow("项目")
+    expect(() => call("bots:browser:preview", "local", other)).toThrow("项目")
+    await expect(call("bots:browser:preview", "local", task)).resolves.toEqual({ pages: [] })
+  } finally { await host.stop(); db.close() }
+})
+
 it.each([false, true])("accepts real IM browser scopes through every IPC (tool-created=%s)", async (toolCreated) => {
   const db = new NativeSqliteAdapter(new DatabaseSync(":memory:"))
   const store = new BotStore(db)
@@ -1445,6 +1962,8 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
     for (const scope of scopes) {
       invoke("bots:browser:preview", "local", scope, "page")
       expect(fixture.preview).toHaveBeenLastCalledWith(scope, "page")
+      invoke("bots:browser:preview", "local", scope, undefined, "list")
+      expect(fixture.preview).toHaveBeenLastCalledWith(scope, undefined, "list")
       invoke("bots:browser:takeover", "local", scope, "page")
       expect(fixture.takeOver).toHaveBeenLastCalledWith(scope, "page")
       invoke("bots:browser:give-back", "local", scope, 2)
@@ -1463,6 +1982,7 @@ it.each([false, true])("accepts real IM browser scopes through every IPC (tool-c
       `${scopes[0]}--${owner.id}--im-peer-root-${owner.id}--extra`
     ]) expect(() => invoke("bots:browser:preview", "local", invalid)).toThrow()
     expect(() => invoke("bots:browser:preview", "local", scopes[0], "p".repeat(129))).toThrow()
+    expect(() => invoke("bots:browser:preview", "local", scopes[0], "page", "list")).toThrow()
     expect(fixture.preview).toHaveBeenCalledTimes(calls)
   } finally { await host.stop(); db.close() }
 })

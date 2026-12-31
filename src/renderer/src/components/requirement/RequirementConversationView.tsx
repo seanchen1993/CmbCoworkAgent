@@ -1,13 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { Bot, PanelRightOpen } from "lucide-react"
+import type { RequirementConversationIntent } from "@/lib/requirement-product-store"
+import type {
+  RefreshRequirementDesignSourceRequest,
+  RequirementDesignPageRecord,
+  RequirementDesignSourceStatusResult
+} from "../../../../shared/requirement-design-source"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { Bot, Check, Code2, Eye, EyeOff, FileText, FolderOpen, Palette, PanelRightOpen, Pencil, Upload, X } from "lucide-react"
+import { getDisplayThreadTitle } from "../../../../shared/thread-search-scope"
 import { toast } from "sonner"
 import { ChatContainer } from "@/components/chat/ChatContainer"
-import {
-  RequirementThreadSidebar,
-  type RequirementSidebarMode
-} from "@/components/sidebar/RequirementThreadSidebar"
+import { FilesContent } from "@/components/panels/RightPanel"
+import { closeDraftResourcePanel } from "./useProductModeController"
+import { reportRequirementNameUpdate } from "./requirement-name-telemetry"
+import { NewRequirementChatWelcome } from "./NewRequirementChatWelcome"
 import { Button } from "@/components/ui/button"
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { Input } from "@/components/ui/input"
+import { IconPopoverButton } from "@/components/ui/icon-popover-button"
+import { invalidateSidebarRow } from "@/lib/chat-sidebar-events"
 import { useAppStore } from "@/lib/store"
 import {
   projectChatSkillCatalog,
@@ -17,11 +26,13 @@ import {
 import { readRequirementWorkspaceTextFile } from "@/lib/requirement-workspace-text"
 import {
   useThreadActions,
+  useThreadContext,
   useThreadStateSelector,
   useThreadStreamLoading,
   type ThreadState
 } from "@/lib/thread-context"
 import { cn } from "@/lib/utils"
+import { loadWorkspaceFilesDeduped, markWorkspaceFilesStale, normalizeWorkspaceFileKey } from "@/lib/workspace-file-load"
 import { formatSkillUseBlock } from "@/features/slash-commands/skill-marker"
 import { selectSkillForSlashName } from "@/features/slash-commands/skill-merge"
 import type { SkillMetadata } from "@/types"
@@ -31,6 +42,10 @@ import {
 } from "@/lib/resource-preview-events"
 import {
   fromPersistedRequirement,
+  getAssignedRequirementSystem,
+  deleteOwnedRequirementDesignSessions,
+  getRequirementSourceDocumentFiles,
+  normalizeRequirementSpaceManifest,
   getRequirementPrototypeFunctionKey,
   isRequirementSpacePublished,
   normalizeRequirementHtmlFilePath,
@@ -50,57 +65,54 @@ import {
   isRequirementPrototypeComplete,
   openRequirementDesign,
   openRequirementDesignBatch,
+  preserveRequirementDesignWorkspace,
   removeRequirementDesignAssociations,
   type RequirementDesignEntry
 } from "@/lib/requirement-design-entry"
 import {
-  ensureRequirementSessionCapabilities,
   REQUIREMENT_WORKBENCH_SKILL_ID
 } from "./requirement-session-capabilities"
+import { DraftRequirementMoreActions, type DraftRequirementAction } from "./DraftRequirementMoreActions"
 import { RequirementDetailsPanel } from "./RequirementDetailsPanel"
 import { getSelectedRequirementSystem } from "./requirement-store"
-import { LeanstarTokenDialog } from "./LeanstarTokenDialog"
 import {
   buildRequirementDevelopmentPrompt,
-  getRequirementDevelopmentMetadata,
+  findRequirementDevelopmentThreads,
+  findRequirementDevelopmentAssociation,
   isMissingRequirementThreadError,
+  getRequirementDevelopmentMetadata,
+  resolveRequirementDevelopmentThreadId,
   normalizeRequirementPrdFilePath,
   resolveRequirementDevelopmentFiles,
+  resolveRequirementPrdFilePath,
   writeRequirementDevelopmentIntent
 } from "@/lib/requirement-development"
 
 const REQUIREMENT_SPACE_PUBLISH_MESSAGE = "发布到需求空间"
-const LEANSTAR_TOKEN_MESSAGE_PREFIX = "精益之星身份令牌-Token："
 const LEGACY_REQUIREMENT_WORKBENCH_SKILL_INSTRUCTION =
   "请使用 `requirement-workbench` 技能处理上述需求。"
-// RequirementConversationView is keyed by the selected thread and remounts when a
-// new conversation opens. Keep the one-shot draft outside the component so it
-// survives that remount, then delete it as soon as the target thread consumes it.
-const pendingNewConversationPrompts = new Map<string, string>()
-type PreviewTab = "expert-process" | "source" | "prd"
+type DraftPrefill = { threadId: string; prompt: string }
+type PreviewTab = "source" | "prd"
 type PrototypeRoute = "design" | "skip" | null
-const EMPTY_SUBAGENTS: ThreadState["subagents"] = []
 const EMPTY_QUEUED_MESSAGES: ThreadState["queuedMessages"] = []
 const EMPTY_WORKSPACE_FILES: ThreadState["workspaceFiles"] = []
 const selectWorkspacePath = (state: ThreadState): ThreadState["workspacePath"] =>
   state.workspacePath
 const selectWorkspaceFiles = (state: ThreadState): ThreadState["workspaceFiles"] =>
   state.workspaceFiles
-const selectSubagents = (state: ThreadState): ThreadState["subagents"] => state.subagents
 const selectScheduledTaskLoading = (state: ThreadState): boolean => state.scheduledTaskLoading
 const selectQueueAutoDrainSuppressed = (state: ThreadState): boolean =>
   state.queueAutoDrainSuppressed
-const selectGoalStatus = (state: ThreadState): string | undefined => state.goalUi.goal?.status
 const selectHistoryLoading = (state: ThreadState): boolean => state.historyLoading
 const selectQueuedMessages = (state: ThreadState): ThreadState["queuedMessages"] =>
   state.queuedMessages
 const selectMessageCount = (state: ThreadState): number => state.messages.length
 
-async function resolveRequirementWorkbenchSlashSkill(): Promise<SkillMetadata> {
+async function resolveRequirementWorkbenchSlashSkill(skillName = REQUIREMENT_WORKBENCH_SKILL_ID): Promise<SkillMetadata> {
   const select = (catalog: NonNullable<ReturnType<typeof readSkillCatalogCache>>) =>
     selectSkillForSlashName(
       projectChatSkillCatalog(catalog).skills,
-      REQUIREMENT_WORKBENCH_SKILL_ID
+      skillName
     )
   const cached = readSkillCatalogCache()
   const cachedSkill = cached ? select(cached) : null
@@ -132,66 +144,6 @@ function formatRequirementWorkbenchSlashSkill(skill: SkillMetadata): string {
   })
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null
-}
-
-function normalizeNeedDesign(value: unknown): NeedDesignChoice {
-  if (value === "1" || value === "0") return value
-  return ""
-}
-
-function asText(value: unknown): string {
-  return typeof value === "string" ? value : ""
-}
-
-function normalizePrdStatus(value: unknown): RequirementPrdManifest["prd"]["status"] {
-  const status = asText(value).trim().toLowerCase()
-  return status === "init" || status === "draft" || status === "generated" || status === "published"
-    ? status
-    : ""
-}
-
-function normalizeRequirementSpaceManifest(value: unknown): RequirementPrdManifest {
-  const parsed = asRecord(value) ?? {}
-  const prd = asRecord(parsed.prd) ?? {}
-  const functions = Array.isArray(parsed.functions) ? parsed.functions : []
-  const status = normalizePrdStatus(prd.status)
-  return {
-    prd: {
-      name: asText(prd.name),
-      status,
-      description: asText(prd.description),
-      file: asText(prd.file),
-      needDesign: normalizeNeedDesign(prd.needDesign),
-      htmlFile: asText(prd.htmlFile),
-      htmlId: asText(prd.htmlId),
-      ...(asText(prd.prDetailUrl) ? { prDetailUrl: asText(prd.prDetailUrl) } : {})
-    },
-    functions: functions.map((item) => {
-      const functionInfo = asRecord(item) ?? {}
-      const id = asText(functionInfo.id)
-      return {
-        ...(id ? { id } : {}),
-        fr: asText(functionInfo.fr),
-        name: asText(functionInfo.name),
-        description: asText(functionInfo.description),
-        file: asText(functionInfo.file),
-        htmlFile: asText(functionInfo.htmlFile),
-        htmlId: asText(functionInfo.htmlId),
-        needDesign: normalizeNeedDesign(functionInfo.needDesign),
-        keywords:
-          Array.isArray(functionInfo.keywords) &&
-          functionInfo.keywords.every((keyword) => typeof keyword === "string")
-            ? [...functionInfo.keywords]
-            : []
-      }
-    })
-  }
-}
-
 function isRequirementPrdGenerationCompleted(
   manifest: RequirementPrdManifest | null | undefined
 ): boolean {
@@ -201,85 +153,128 @@ function isRequirementPrdGenerationCompleted(
   )
 }
 
-function buildRequirementInitializationMessage(requirement: RequirementRecord): string {
+function buildRequirementInitializationMessage(
+  requirement: RequirementRecord,
+  decideWithoutQuestions: boolean
+): string {
   const source =
     requirement.sourceType === "text"
-      ? `文本需求\n需求信息：${requirement.initialDescription.trim() || "未提供"}`
+      ? `文本需求`
       : requirement.sourceType === "link"
-        ? `链接需求\n需求链接：${requirement.link}`
-        : `文件需求\n需求文件：${requirement.sourceName || "未命名文件"}`
+        ? `链接需求`
+        : `文件需求`
 
-  return `需求名称：${requirement.title}\n需求来源：${source}`
+  const sourceDetail =
+    requirement.sourceType === "text"
+      ? `需求信息：${requirement.initialDescription.trim() || "未提供"}`
+      : requirement.sourceType === "link"
+        ? `需求链接：${requirement.link}`
+        : `需求文件：${requirement.sourceName || "未命名文件"}`
+
+  const decisionInstruction = decideWithoutQuestions
+    ? "\n决策方式：请由 AI 帮我做决定"
+    : ""
+  const skillInstructions = requirement.skillInstructions?.trim()
+    ? `\n额外技能使用说明：\n${requirement.skillInstructions.trim()}`
+    : ""
+  return `需求名称：${requirement.title}\n需求来源：${source}${decisionInstruction}\n${sourceDetail}${skillInstructions}`
 }
 
 function RequirementConversationSession({
   requirement,
   selectedThreadId: activeThreadId,
-  requirements,
-  sidebarQuery,
-  onSidebarQueryChange,
   onSelectRequirement,
   onRequirementUpdated,
-  onDeleteRequirement,
+  onChangeRequirementSystem,
   onBack,
-  onNew,
-  autoGeneratePrd
+  draftPrefill,
+  onConsumeDraftPrefill,
+  autoGeneratePrd,
+  decideWithoutQuestions,
 }: {
   requirement: RequirementRecord
   selectedThreadId: string | null
-  requirements: RequirementRecord[]
-  sidebarQuery: string
-  onSidebarQueryChange: (query: string) => void
-  onSelectRequirement: (requirement: RequirementRecord, threadId?: string) => Promise<void>
+  onSelectRequirement: (requirement: RequirementRecord, threadId?: string, intent?: RequirementConversationIntent) => Promise<void>
   onRequirementUpdated: (requirement: RequirementRecord) => void
-  onDeleteRequirement: (requirement: RequirementRecord) => Promise<void>
+  onChangeRequirementSystem: (requirement: RequirementRecord) => void
   onBack: () => void
-  onNew: () => void
+  draftPrefill?: DraftPrefill | null
+  onConsumeDraftPrefill?: () => void
   autoGeneratePrd: boolean
+  decideWithoutQuestions: boolean
 }): React.JSX.Element {
-  const selectThread = useAppStore((state) => state.selectThread)
-  const createThread = useAppStore((state) => state.createThread)
-  const deleteThread = useAppStore((state) => state.deleteThread)
   const setShowHarnessBoardView = useAppStore((state) => state.setShowHarnessBoardView)
-  const openSubagentFocusView = useAppStore((state) => state.openSubagentFocusView)
-  const subagentFocusView = useAppStore((state) => state.subagentFocusView)
-  const productModeActive = useAppStore((state) => state.mainView === "design")
   const patchThreadMetadata = useAppStore((state) => state.patchThreadMetadata)
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(
-    activeThreadId && requirement.threadIds.includes(activeThreadId)
-      ? activeThreadId
-      : (requirement.threadIds[0] ?? null)
-  )
   const threadId =
     activeThreadId && requirement.threadIds.includes(activeThreadId)
       ? activeThreadId
-      : selectedThreadId && requirement.threadIds.includes(selectedThreadId)
-        ? selectedThreadId
-        : (requirement.threadIds[0] ?? null)
-  const currentThreadIdRef = useRef(threadId)
-  currentThreadIdRef.current = threadId
+      : (requirement.threadIds[0] ?? null)
+  const isUnrestrictedDraftChat = useAppStore((state) =>
+    state.threads.some((thread) => thread.thread_id === threadId && thread.metadata?.requirementSkillPolicy === "all")
+  )
+  const hasDevelopmentSession = useAppStore((state) =>
+    resolveRequirementDevelopmentThreadId(
+      requirement,
+      findRequirementDevelopmentThreads(requirement.id, state.threads)
+    ) !== null
+  )
+  const assignedSystem = getAssignedRequirementSystem(requirement)
+  const threadHeaderTitle = useAppStore(state => {
+    const thread = state.threads.find(item => item.thread_id === threadId)
+    return thread ? getDisplayThreadTitle(thread) : requirement.title
+  })
+  const currentThreadIdRef = useRef<string | null>(threadId)
+  useEffect(() => {
+    currentThreadIdRef.current = threadId
+    return () => { currentThreadIdRef.current = null }
+  }, [threadId])
+  const [titleEdit, setTitleEdit] = useState<{ threadId: string; value: string } | null>(null)
+  const [titleSaving, setTitleSaving] = useState(false)
+  const titleSavingRef = useRef(false)
+  useEffect(() => { setTitleEdit(null) }, [threadId])
+  const saveHeaderTitle = async (): Promise<void> => {
+    const title = titleEdit?.value.trim()
+    if (!title || !threadId || titleEdit?.threadId !== threadId || titleSavingRef.current) return
+    titleSavingRef.current = true
+    setTitleSaving(true)
+    try {
+      const result = await window.api.requirements.rename({ reqId: requirement.id, title, threadId })
+      if (!result.success || !result.requirement || result.threadUpdatedAt === undefined) throw new Error(result.error || "修改需求名称失败")
+      const store = useAppStore.getState()
+      const resident = store.threads.find(item => item.thread_id === threadId)
+      if (resident?.metadata?.requirementId === requirement.id) {
+        store.addThreadSummary({ ...resident, title, updated_at: new Date(Math.max(+new Date(resident.updated_at), result.threadUpdatedAt)), metadata: { ...resident.metadata, requirementTitle: title } })
+      }
+      invalidateSidebarRow(threadId)
+      // Draft conversation title changes are observed by ProductModeView.
+      if (requirement.creationEntry !== "draft" && title !== requirement.title) {
+        reportRequirementNameUpdate(requirement.id, title, "local")
+      }
+      onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
+      setTitleEdit(current => current?.threadId === threadId ? null : current)
+    } catch (error) {
+      if (currentThreadIdRef.current === threadId) toast.error(error instanceof Error ? error.message : "修改需求名称失败")
+    } finally {
+      titleSavingRef.current = false
+      setTitleSaving(false)
+    }
+  }
   const [previewTab, setPreviewTab] = useState<PreviewTab>("source")
-  const previewTabRef = useRef(previewTab)
-  previewTabRef.current = previewTab
   const threadActions = useThreadActions(threadId)
-  const threadActionsRef = useRef(threadActions)
-  threadActionsRef.current = threadActions
+  const { getThreadState, getStreamData } = useThreadContext()
   const threadWorkspacePath = useThreadStateSelector(threadId, selectWorkspacePath)
   const workspaceFiles =
     useThreadStateSelector(threadId, selectWorkspaceFiles) ?? EMPTY_WORKSPACE_FILES
-  const subagents = useThreadStateSelector(threadId, selectSubagents) ?? EMPTY_SUBAGENTS
   const scheduledTaskLoading =
     useThreadStateSelector(threadId, selectScheduledTaskLoading) ?? false
   const queueAutoDrainSuppressed =
     useThreadStateSelector(threadId, selectQueueAutoDrainSuppressed) ?? false
-  const goalStatus = useThreadStateSelector(threadId, selectGoalStatus)
+  const draftInput = useThreadStateSelector(threadId, state => state.draftInput)
   const historyLoading = useThreadStateSelector(threadId, selectHistoryLoading) ?? false
   const queuedMessages =
     useThreadStateSelector(threadId, selectQueuedMessages) ?? EMPTY_QUEUED_MESSAGES
   const messageCount = useThreadStateSelector(threadId, selectMessageCount) ?? 0
   const setWorkspaceFiles = threadActions?.setWorkspaceFiles
-  const expertProcessThreadId = threadId
-  const observedSubagentStatesRef = useRef(new Map<string, string>())
   // ChatContainer treats this stream state as the source of truth for an active turn.
   const streamLoading = useThreadStreamLoading(threadId ?? "")
   const conversationLoading = streamLoading || scheduledTaskLoading
@@ -293,6 +288,9 @@ function RequirementConversationSession({
   // flip the PRD tabs without switching the conversation away and back.
   const reloadRequirementManifestRef = useRef<(() => Promise<RequirementPrdManifest | null>) | null>(null)
   const publishRequestQueuedRef = useRef(false)
+  const prdGenerationPendingRef = useRef(false)
+  const statusRefreshingRef = useRef(false)
+  const workspaceScanControllerRef = useRef<AbortController | null>(null)
   // A requirement can own multiple conversations. Do not render a requirement-level PRD
   // cache before the selected conversation's manifest has been read and validated.
   const [prototypeRoute, setPrototypeRoute] = useState<PrototypeRoute>(null)
@@ -305,35 +303,103 @@ function RequirementConversationSession({
   const [manifestThreadId, setManifestThreadId] = useState<string | null>(null)
   const [manifestLoading, setManifestLoading] = useState(false)
   const [manifestError, setManifestError] = useState<string | null>(null)
-  const [publishRequestQueued, setPublishRequestQueued] = useState(false)
-  const [tokenDialogOpen, setTokenDialogOpen] = useState(false)
-  const [tokenDraft, setTokenDraft] = useState("")
-  const [tokenSaving, setTokenSaving] = useState(false)
   const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false)
+  const showPrdPanel = requirement.creationEntry !== "draft"
+  const [draftArtifactsOpen, setDraftArtifactsOpen] = useState(false)
+  const hasArtifacts = workspaceFiles.some(file => !file.is_dir)
+  const showDraftArtifacts = !showPrdPanel && draftArtifactsOpen
+  const showRightPanel = showPrdPanel ? !rightPanelCollapsed : showDraftArtifacts
+  const closeDraftArtifacts = useCallback(() => setDraftArtifactsOpen(false), [])
+  const draftResourceVisible = useAppStore(state => !showPrdPanel && state.currentThreadId === threadId &&
+    (state.rightModule === "browser" || state.rightModule === "preview"))
+  useLayoutEffect(() => { if (draftResourceVisible) closeDraftArtifacts() }, [draftResourceVisible, closeDraftArtifacts])
   const [functionWorkspaceOpen, setFunctionWorkspaceOpen] = useState(false)
   const [statusRefreshing, setStatusRefreshing] = useState(false)
-  const startRequirementDevelopment = useCallback((): void => {
-    const files = resolveRequirementDevelopmentFiles(
-      requirement,
-      requirementSpaceManifest,
-      threadWorkspacePath ?? requirement.requirementPath
-    )
-    const prompt = buildRequirementDevelopmentPrompt({
-      title: requirement.title,
-      ...files
+  const [designStatus, setDesignStatus] = useState<RequirementDesignSourceStatusResult | null>(null)
+  const [manifestHash, setManifestHash] = useState<string>()
+  const designStatusRequest = useRef(0)
+  const refreshingDesign = useRef(false)
+  const [designRefreshing, setDesignRefreshing] = useState(false)
+  const hasDesignSource = Boolean(requirement.designSource)
+  const loadDesignSourceStatus = useCallback(async () => {
+    if (!hasDesignSource) return
+    const request = ++designStatusRequest.current
+    try {
+      const result = await window.api.requirements.getDesignSourceStatus({ reqId: requirement.id })
+      if (request === designStatusRequest.current) setDesignStatus(result)
+    } catch (error) {
+      if (request === designStatusRequest.current) {
+        setDesignStatus({ success: false, code: "UNAVAILABLE", error: String(error) })
+      }
+    }
+  }, [hasDesignSource, requirement.id])
+  const generationId = requirement.designSource?.pendingGeneration?.generationId ??
+    requirement.designSource?.lastAppliedGenerationId
+  useEffect(() => {
+    void loadDesignSourceStatus()
+    const refresh = () => void loadDesignSourceStatus()
+    window.addEventListener("focus", refresh)
+    return () => {
+      designStatusRequest.current++
+      window.removeEventListener("focus", refresh)
+    }
+  }, [generationId, loadDesignSourceStatus])
+
+  const refreshDesignSource = async (replacements?: RefreshRequirementDesignSourceRequest["replacements"]) => {
+    if (refreshingDesign.current) return
+    refreshingDesign.current = true
+    setDesignRefreshing(true)
+    try {
+      const result = await window.api.requirements.refreshDesignSource({
+        reqId: requirement.id, commandId: crypto.randomUUID(), expectedGenerationId: generationId, replacements
+      })
+      if (result.code === "NO_CHANGES") {
+        toast.info("当前没有可生成的变更，已保留上次同步的需求")
+        return
+      }
+      if (result.code === "BUSY") {
+        toast.info(result.error || "当前生成仍在进行，请稍后重试")
+        return
+      }
+      if (result.code === "STALE_SNAPSHOT") {
+        toast.error(result.error || "设计页面已变更，请重新检查来源")
+        return
+      }
+      if (!result.success || !result.requirement || !result.generationId) {
+        throw new Error(result.error || "重新生成需求失败")
+      }
+      const updated = fromPersistedRequirement(result.requirement, requirement.system)
+      onRequirementUpdated(updated)
+      await onSelectRequirement(updated, undefined, {
+        bindDesignGenerationId: result.generationId,
+        draftPrompt: result.draft
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      refreshingDesign.current = false
+      setDesignRefreshing(false)
+      void loadDesignSourceStatus()
+    }
+  }
+
+  const bindDesignPage = async (functionInfo: RequirementPrdManifest["functions"][number], designPageKey: string) => {
+    if (!manifestHash) throw new Error("请先重新读取需求文档")
+    const result = await window.api.requirements.updateFunctionHtml({
+      reqId: requirement.id, workspacePath: requirement.requirementPath,
+      requirementFilePath: functionInfo.file, designPageKey, expectedManifestHash: manifestHash
     })
-    const developmentManifest = requirementSpaceManifest ?? requirement.prdManifest
-    writeRequirementDevelopmentIntent({
-      action: "create-development",
-      requirementId: requirement.id,
-      requirementTitle: requirement.title,
-      prompt,
-      functionCount: developmentManifest.functions.length,
-      hasPrototype: files.prototypeFilePaths.length > 0,
-      ...files
-    })
-    setShowHarnessBoardView(true)
-  }, [requirement, requirementSpaceManifest, setShowHarnessBoardView, threadWorkspacePath])
+    if (result.code === "STALE_MANIFEST") {
+      await reloadRequirementManifestRef.current?.()
+      await loadDesignSourceStatus()
+      throw new Error("需求文档已更新，请确认后重新关联")
+    }
+    if (!result.success || !result.requirement || !result.manifest) throw new Error(result.error || "关联设计页面失败")
+    setManifestHash(result.manifestHash)
+    setRequirementSpaceManifest(normalizeRequirementSpaceManifest(result.manifest))
+    onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
+    await loadDesignSourceStatus()
+  }
   const continueRequirementDevelopment = useCallback(
     (developmentThreadId: string): void => {
       writeRequirementDevelopmentIntent({
@@ -345,6 +411,35 @@ function RequirementConversationSession({
     },
     [requirement.title, setShowHarnessBoardView]
   )
+  const startRequirementDevelopment = useCallback((): void => {
+    const existingThreadId = resolveRequirementDevelopmentThreadId(
+      requirement, findRequirementDevelopmentThreads(requirement.id, useAppStore.getState().threads)
+    )
+    if (existingThreadId) {
+      continueRequirementDevelopment(existingThreadId)
+      return
+    }
+    const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+    const isDraft = requirement.creationEntry === "draft"
+    const files = isDraft
+      ? { requirementFilePath: "", prototypeFilePaths: [] }
+      : resolveRequirementDevelopmentFiles(requirement, requirementSpaceManifest, workspacePath)
+    const prompt = isDraft
+      ? `请基于需求文件夹「${workspacePath}」中的需求和相关文件开始开发。`
+      : buildRequirementDevelopmentPrompt({ title: requirement.title, ...files })
+    const developmentManifest = requirementSpaceManifest ?? requirement.prdManifest
+    writeRequirementDevelopmentIntent({
+      action: "create-development",
+      resolveDesignPrototypes: !isDraft && Boolean(requirement.designSource),
+      requirementId: requirement.id,
+      requirementTitle: requirement.title,
+      prompt,
+      functionCount: developmentManifest.functions.length,
+      hasPrototype: files.prototypeFilePaths.length > 0,
+      ...files
+    })
+    setShowHarnessBoardView(true)
+  }, [continueRequirementDevelopment, requirement, requirementSpaceManifest, setShowHarnessBoardView, threadWorkspacePath])
   const resetRequirementDevelopment = useCallback(async (): Promise<void> => {
     const threadIds = new Set(requirement.developmentThreadIds)
     useAppStore.getState().threads.forEach((thread) => {
@@ -357,14 +452,16 @@ function RequirementConversationSession({
       throw new Error(result.error || "重置需求开发失败")
     }
     onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-    const linkedThreads = useAppStore
-      .getState()
-      .threads.filter((thread) => threadIds.has(thread.thread_id))
-    await Promise.all(
-      linkedThreads.map((thread) =>
-        patchThreadMetadata(thread.thread_id, { remove: ["requirementDevelopment"] })
-      )
-    )
+    for (const id of result.threadIds ?? []) threadIds.add(id)
+    const storedThreadId = findRequirementDevelopmentAssociation(requirement.id)?.threadId
+    if (storedThreadId) threadIds.add(storedThreadId)
+    await Promise.all([...threadIds].map(async (id) => {
+      try {
+        await patchThreadMetadata(id, { remove: ["requirementDevelopment"] })
+      } catch (error) {
+        if (!isMissingRequirementThreadError(error)) throw error
+      }
+    }))
   }, [
     onRequirementUpdated,
     requirement.developmentThreadIds,
@@ -376,77 +473,47 @@ function RequirementConversationSession({
     setFunctionWorkspaceOpen(open)
     if (open) setRightPanelCollapsed(false)
   }, [])
-  const focusExpertProcess = useCallback((): boolean => {
-    if (!expertProcessThreadId || subagents.length === 0) return false
-    const isAnalyst = (item: (typeof subagents)[number]): boolean => {
-      const identity = `${item.subagentType ?? ""} ${item.name}`.toLowerCase()
-      return identity.includes("analyst")
-    }
-    const runningSubagents = subagents.filter((item) => item.status === "running")
-    const subagent =
-      runningSubagents.find(isAnalyst) ??
-      runningSubagents[0] ??
-      [...subagents].reverse().find(isAnalyst) ??
-      subagents[subagents.length - 1]
-
-    openSubagentFocusView({
-      threadId: expertProcessThreadId,
-      subagentId: subagent.id,
-      name: subagent.name,
-      description: subagent.description,
-      status: subagent.status
-    })
-    return true
-  }, [expertProcessThreadId, openSubagentFocusView, subagents])
-  useEffect(() => {
-    if (!productModeActive) return
-    const previous = observedSubagentStatesRef.current
-    const runningSubagents = subagents.filter((item) => item.status === "running")
-    const started =
-      runningSubagents.find((item) => {
-        const identity = `${item.subagentType ?? ""} ${item.name}`.toLowerCase()
-        return identity.includes("analyst")
-      }) ?? runningSubagents[0]
-
-    if (started && previous.get(started.id) !== "running" && focusExpertProcess()) {
-      setPreviewTab("expert-process")
-    }
-
-    observedSubagentStatesRef.current = new Map(
-      subagents.map((subagent) => [subagent.id, subagent.status])
-    )
-  }, [focusExpertProcess, productModeActive, subagents])
-  useEffect(() => {
-    if (
-      !productModeActive ||
-      previewTab !== "expert-process" ||
-      subagentFocusView?.threadId === expertProcessThreadId
-    )
-      return
-    focusExpertProcess()
-  }, [
-    expertProcessThreadId,
-    focusExpertProcess,
-    previewTab,
-    productModeActive,
-    subagentFocusView?.threadId
-  ])
-  const sourceFiles = useMemo(
-    () =>
-      workspaceFiles.filter(
-        (file) => file.path === "/source" || file.path.startsWith("/source/")
-      ),
-    [workspaceFiles]
-  )
   const sourceDocumentFiles = useMemo(
-    () => sourceFiles.filter((file) => !file.is_dir),
-    [sourceFiles]
+    () => getRequirementSourceDocumentFiles(workspaceFiles),
+    [workspaceFiles]
   )
   const manifestBelongsToCurrentThread = manifestThreadId === threadId
   const prdGenerationCompleted =
     manifestBelongsToCurrentThread && isRequirementPrdGenerationCompleted(requirementSpaceManifest)
   const requirementSpacePublished =
     manifestBelongsToCurrentThread && isRequirementSpacePublished(requirementSpaceManifest)
+  const hasDraftMarkdown = workspaceFiles.some((file) => !file.is_dir && /\.md$/i.test(file.path))
+  const hasManifest = workspaceFiles.some((file) => !file.is_dir && /(?:^|\/)prd-manifest\.json$/i.test(file.path))
+  const productStatus = prdGenerationCompleted ? "已规范" : conversationLoading ? "整理中" : hasDraftMarkdown && !hasManifest ? "草稿" : "草稿中"
+  const queuePrdGeneration = async (): Promise<void> => {
+    if (!threadId || !threadActions || prdGenerationPendingRef.current || conversationLoading) return
+    const isQueued = () => getThreadState(threadId).queuedMessages.some(
+      message => message.skillName === "requirement-to-prd"
+    )
+    if (isQueued()) {
+      threadActions.setQueueAutoDrainSuppressed(false)
+      return
+    }
+    prdGenerationPendingRef.current = true
+    try {
+      const skill = await resolveRequirementWorkbenchSlashSkill("requirement-to-prd")
+      if (currentThreadIdRef.current !== threadId || isQueued() ||
+        getStreamData(threadId).isLoading || getThreadState(threadId).scheduledTaskLoading) return
+      const now = new Date()
+      threadActions.addQueuedMessage({
+        id: crypto.randomUUID(),
+        text: "请基于当前工作区中的需求草稿生成规范 PRD。",
+        skillBlock: formatRequirementWorkbenchSlashSkill(skill),
+        skillName: skill.name,
+        skillDescription: skill.description,
+        created_at: now,
+        updated_at: now
+      })
+      threadActions.setQueueAutoDrainSuppressed(false)
+    } finally {
+      prdGenerationPendingRef.current = false
+    }
+  }
   const prototypeFunctions = useMemo(
     () => requirementSpaceManifest?.functions ?? [],
     [requirementSpaceManifest?.functions]
@@ -477,7 +544,7 @@ function RequirementConversationSession({
   const fullPrdDesignEntry = useMemo((): RequirementDesignEntry | null => {
     const prd = requirementSpaceManifest?.prd
     if (!prd?.htmlId) return null
-    const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+    const workspacePath = requirement.requirementPath
     const relativePrdFile = normalizeRequirementPrdFilePath(prd.file).replace(/^\/+/, "")
     const separator = workspacePath.includes("\\") ? "\\" : "/"
     const requirementFilePath = `${workspacePath.replace(/[\\/]+$/, "")}${separator}${relativePrdFile.replace(/\//g, separator)}`
@@ -564,8 +631,10 @@ function RequirementConversationSession({
       file: string
       htmlId?: string
       htmlFile?: string
+      prototypeDesignPageKey?: string
     }): RequirementDesignEntry => {
-      const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+      const page = requirement.designSource?.pages.find(item => item.pageKey === functionInfo.prototypeDesignPageKey)
+      const workspacePath = requirement.requirementPath
       const workspaceRoot = workspacePath.replace(/[\\/]+$/, "")
       const relativeFile = normalizeRequirementPrdFilePath(functionInfo.file).replace(/^\/+/, "")
       const relativeOverviewFile = normalizeRequirementPrdFilePath(
@@ -574,7 +643,7 @@ function RequirementConversationSession({
       const separator = workspacePath.includes("\\") ? "\\" : "/"
       const requirementFilePath = `${workspaceRoot}${separator}${relativeFile.replace(/\//g, separator)}`
       const designSystem = getSelectedRequirementSystem(requirement.systemId)
-      return {
+      const entry: RequirementDesignEntry = {
         requirementId: requirement.id,
         requirementName: requirement.title,
         functionName: `${functionInfo.fr} ${functionInfo.name}`.trim(),
@@ -592,8 +661,10 @@ function RequirementConversationSession({
         htmlId: functionInfo.htmlId?.trim() || "",
         htmlFile: functionInfo.htmlFile?.trim() || undefined
       }
+      return page ? preserveRequirementDesignWorkspace(entry, page) : entry
     },
     [
+      requirement.designSource,
       requirement.id,
       requirement.requirementPath,
       requirement.systemId,
@@ -610,14 +681,47 @@ function RequirementConversationSession({
       file: string
       htmlId?: string
       htmlFile?: string
+      prototypeDesignPageKey?: string
     }): void => {
       const designEntry = buildPrototypeDesignEntry(functionInfo)
+      if (designEntry.preserveDesignWorkspace) {
+        openRequirementDesign(designEntry)
+        return
+      }
       const existingEntry = listRequirementDesignEntries(requirement.id).find((entry) =>
         getRequirementDesignFilePaths(entry).includes(designEntry.requirementFilePath)
       )
-      openRequirementDesign(existingEntry ?? designEntry)
+      openRequirementDesign(existingEntry ? {
+        ...existingEntry, workspacePath: designEntry.workspacePath, previewThreadId: designEntry.previewThreadId
+      } : designEntry)
     },
     [buildPrototypeDesignEntry, requirement.id]
+  )
+  const startDraftRequirementDesign = (): void => {
+    const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+    const existing = listAllRequirementDesignEntries(requirement.id).find(
+      entry => entry.noSyncToRequirement && !entry.requirementFilePath &&
+        entry.workspacePath === workspacePath && entry.previewThreadId === (threadId ?? undefined)
+    )
+    openRequirementDesign({
+      scope: "full-prd",
+      noSyncToRequirement: true,
+      requirementId: requirement.id,
+      requirementName: threadHeaderTitle,
+      functionName: `${threadHeaderTitle} · 原型设计`,
+      workspacePath,
+      previewThreadId: threadId ?? undefined,
+      requirementFilePath: "",
+      designSystemId: getSelectedRequirementSystem(requirement.systemId)?.id,
+      prompt: `请基于需求文件夹「${workspacePath}」中的需求和相关文件开始原型设计。`,
+      htmlId: existing?.htmlId || "",
+      htmlFile: existing?.htmlFile
+    })
+  }
+  const draftWorkspacePath = threadWorkspacePath ?? requirement.requirementPath
+  const hasDraftDesignSession = listAllRequirementDesignEntries(requirement.id).some(
+    entry => entry.noSyncToRequirement && !entry.requirementFilePath &&
+      entry.workspacePath === draftWorkspacePath && entry.previewThreadId === (threadId ?? undefined)
   )
   const startBatchPrototypeDesign = useCallback(
     async (
@@ -638,7 +742,8 @@ function RequirementConversationSession({
         const groupedFunctions = functionInfos.filter((functionInfo) =>
           keys.has(getRequirementPrototypeFunctionKey(functionInfo))
         )
-        const entries = groupedFunctions.map(buildPrototypeDesignEntry)
+        const entries = groupedFunctions.map((functionInfo) =>
+          buildPrototypeDesignEntry({ ...functionInfo, prototypeDesignPageKey: undefined }))
         const firstEntry = entries[0]
         if (!firstEntry || entries.length < 2) {
           throw new Error("请至少选择两个需要合并设计的功能")
@@ -648,7 +753,7 @@ function RequirementConversationSession({
           .map((entry) => existingEntries.get(entry.requirementFilePath))
           .find(
             (entry) =>
-              entry?.requirementFiles &&
+              !entry?.preserveDesignWorkspace && entry?.requirementFiles &&
               entry.requirementFiles.length === filePaths.length &&
               filePaths.every((filePath) =>
                 entry.requirementFiles?.some((file) => file.filePath === filePath)
@@ -671,7 +776,7 @@ function RequirementConversationSession({
       }
       const groupedEntries = groupedFunctionGroups.map(buildGroupedEntry)
       if (mode === "full-prd") {
-        const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+        const workspacePath = requirement.requirementPath
         const workspaceRoot = workspacePath.replace(/[\\/]+$/, "")
         if (!requirementSpaceManifest?.prd.file?.trim()) throw new Error("未找到完整 PRD 文档")
         const relativePrdFile = normalizeRequirementPrdFilePath(
@@ -708,7 +813,10 @@ function RequirementConversationSession({
             )
             .map((functionInfo) => {
               const designEntry = buildPrototypeDesignEntry(functionInfo)
-              return existingEntries.get(designEntry.requirementFilePath) ?? designEntry
+              const existing = existingEntries.get(designEntry.requirementFilePath)
+              return existing && !designEntry.preserveDesignWorkspace
+                ? { ...existing, workspacePath: designEntry.workspacePath, previewThreadId: designEntry.previewThreadId }
+                : designEntry
             })
         ].filter(
           (entry, index, entries) =>
@@ -776,27 +884,21 @@ function RequirementConversationSession({
       ...prototypeFunctions.map((functionInfo) => functionInfo.htmlId)
     ])
     sessionIds.delete("")
-    for (const sessionId of sessionIds) {
-      try {
-        await window.api.design.sessions.delete(sessionId)
-      } catch (error) {
-        if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
-      }
-    }
+    await deleteOwnedRequirementDesignSessions(requirement, sessionIds, id => window.api.design.sessions.delete(id))
     const result = await window.api.requirements.clearDesign({ reqId: requirement.id })
     if (!result.success || !result.requirement || !result.manifest) {
       throw new Error(result.error || "重置设计失败")
     }
+    setManifestHash(result.manifestHash)
     setRequirementSpaceManifest(normalizeRequirementSpaceManifest(result.manifest))
     onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-    removeRequirementDesignAssociations(sessionIds)
+    await removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
     setPrototypeRoute(null)
     setPreviewTab("prd")
   }, [
     onRequirementUpdated,
     prototypeFunctions,
-    requirement.id,
-    requirement.system,
+    requirement,
     requirementSpaceManifest?.prd.htmlId
   ])
   const clearPrototypeFunction = useCallback(
@@ -810,14 +912,8 @@ function RequirementConversationSession({
         ...mappedEntries.map((entry) => entry.htmlId)
       ])
       sessionIds.delete("")
-      for (const sessionId of sessionIds) {
-        try {
-          await window.api.design.sessions.delete(sessionId)
-        } catch (error) {
-          if (!(error instanceof Error) || !error.message.includes("设计会话不存在")) throw error
-        }
-      }
-      const groupedFilePaths = new Set(mappedEntries.flatMap(getRequirementDesignFilePaths))
+      await deleteOwnedRequirementDesignSessions(requirement, sessionIds, id => window.api.design.sessions.delete(id))
+      const groupedFilePaths = new Set(requirement.designSource ? [] : mappedEntries.flatMap(getRequirementDesignFilePaths))
       const functionsToClear =
         groupedFilePaths.size > 1
           ? prototypeFunctions.filter((candidate) =>
@@ -831,16 +927,16 @@ function RequirementConversationSession({
       if (!result || !result.success || !result.requirement || !result.manifest) {
         throw new Error(result?.error || "重置功能设计失败")
       }
+      setManifestHash(result.manifestHash)
       setRequirementSpaceManifest(normalizeRequirementSpaceManifest(result.manifest))
       onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-      removeRequirementDesignAssociations(sessionIds)
+      await removeRequirementDesignAssociations(sessionIds, undefined, requirement.designSource ? requirement.id : undefined)
     },
     [
       buildPrototypeDesignEntry,
       onRequirementUpdated,
       prototypeFunctions,
-      requirement.id,
-      requirement.system
+      requirement
     ]
   )
   const revealRequirementFile = useCallback(
@@ -879,14 +975,13 @@ function RequirementConversationSession({
     manifestRequestRef.current += 1
     setManifestLoading(false)
     setManifestError(null)
+    setManifestHash(undefined)
     setRequirementSpaceManifest(null)
     setManifestThreadId(null)
     setPrototypeRoute(null)
     setPreviewTab("source")
     restoredManifestThreadRef.current = null
     publishRequestQueuedRef.current = false
-    setPublishRequestQueued(false)
-    observedSubagentStatesRef.current.clear()
   }, [requirement.id, threadId])
 
   useEffect(() => {
@@ -900,205 +995,55 @@ function RequirementConversationSession({
           ? "skip"
           : null
     setPrototypeRoute(route)
-    const restoredTab: PreviewTab = prdGenerationCompleted
-      ? "prd"
-      : subagents.length > 0
-        ? "expert-process"
-        : "source"
+    const restoredTab: PreviewTab = prdGenerationCompleted ? "prd" : "source"
     setPreviewTab(restoredTab)
   }, [
     manifestBelongsToCurrentThread,
     manifestThreadId,
     prdGenerationCompleted,
     requirementSpaceManifest,
-    subagents.length
   ])
 
   useEffect(() => {
-    setSelectedThreadId(
-      activeThreadId && requirement.threadIds.includes(activeThreadId)
-        ? activeThreadId
-        : (requirement.threadIds[0] ?? null)
-    )
-  }, [activeThreadId, requirement.id, requirement.threadIds])
-
-  useEffect(() => {
-    const sessionPaused =
-      queueAutoDrainSuppressed || goalStatus === "paused"
-    if (!sessionPaused || !publishRequestQueuedRef.current) return
+    if (!queueAutoDrainSuppressed || !publishRequestQueuedRef.current) return
     publishRequestQueuedRef.current = false
-    setPublishRequestQueued(false)
-  }, [goalStatus, queueAutoDrainSuppressed])
+  }, [queueAutoDrainSuppressed])
 
-  const attachConversation = useCallback(
-    async (
-      nextRequirement: RequirementRecord,
-      nextThreadId: string
-    ): Promise<RequirementRecord> => {
-      const result = await window.api.requirements.attachThread({
-        reqId: nextRequirement.id,
-        threadId: nextThreadId
-      })
-      if (!result.success || !result.requirement)
-        throw new Error(result.error || "保存需求会话失败")
-      const updated = fromPersistedRequirement(result.requirement, requirement.system)
-      onRequirementUpdated(updated)
-      return updated
-    },
-    [onRequirementUpdated, requirement.system]
-  )
+  const workspacePath = threadWorkspacePath ?? requirement.requirementPath
+  const refreshWorkspaceFiles = useCallback(async (invalidate = true): Promise<boolean> => {
+    const signal = workspaceScanControllerRef.current?.signal
+    if (!threadId || !workspacePath || !signal || signal.aborted) return false
+    if (invalidate) markWorkspaceFilesStale(threadId, workspacePath)
+    const result = await loadWorkspaceFilesDeduped(threadId, workspacePath, { signal })
+    if (signal.aborted || !result.success || !result.workspacePath ||
+      normalizeWorkspaceFileKey(result.workspacePath) !== normalizeWorkspaceFileKey(workspacePath)) return false
+    setWorkspaceFiles?.(result.files)
+    return true
+  }, [setWorkspaceFiles, threadId, workspacePath])
 
-  const modeDetachConversation = useCallback(
-    async (item: RequirementRecord, deletedThreadId: string): Promise<void> => {
-      const result = await window.api.requirements.detachThread({
-        reqId: item.id,
-        threadId: deletedThreadId
-      })
-      if (!result.success || !result.requirement)
-        throw new Error(result.error || "更新需求会话失败")
-      const updated = fromPersistedRequirement(result.requirement, requirement.system)
-      onRequirementUpdated(updated)
-      if (deletedThreadId === threadId) {
-        const nextThreadId = updated.threadIds[0] ?? null
-        setSelectedThreadId(nextThreadId)
-        if (nextThreadId) await onSelectRequirement(updated, nextThreadId)
-      }
-    },
-    [onRequirementUpdated, onSelectRequirement, requirement.system, threadId]
-  )
-
-  const refreshRequirementStatus = useCallback(
-    async (item: RequirementRecord): Promise<boolean> => {
-      const manifestThreadId = item.threadIds[0]
-      if (!manifestThreadId) return false
-      const readResult = await readRequirementWorkspaceTextFile(
-        manifestThreadId,
-        "/prd/prd-manifest.json",
-        { lanePrefix: "requirement-status" }
-      )
-      if (!readResult.success || readResult.content === undefined) {
-        if (readResult.notFound) return false
-        throw new Error(readResult.error || "未找到 prd-manifest.json")
-      }
-      let manifest: unknown
-      try {
-        manifest = JSON.parse(readResult.content)
-      } catch {
-        throw new Error("prd-manifest.json 格式无效")
-      }
-      const syncResult = await window.api.requirements.syncManifest({
-        reqId: item.id,
-        manifest
-      })
-      if (!syncResult.success || !syncResult.requirement) {
-        throw new Error(syncResult.error || "同步 prd-manifest.json 失败")
-      }
-      onRequirementUpdated(fromPersistedRequirement(syncResult.requirement, item.system))
-      // The list status comes from the requirement record, but the open
-      // conversation renders its own manifest snapshot. Re-read it here so the
-      // PRD tabs (生成中/生成完成) update immediately instead of only after a
-      // conversation switch.
-      if (item.id === requirement.id) reloadRequirementManifestRef.current?.()
-      return true
-    },
-    [onRequirementUpdated, requirement.id]
-  )
-
-  // Same effect as the sidebar's "刷新状态": re-read and re-sync prd-manifest.json.
+  // Refresh both inputs of the active conversation's status, not the first linked thread.
   const handleRefreshStatus = useCallback(async (): Promise<void> => {
-    if (statusRefreshing) return
+    if (!threadId || statusRefreshingRef.current || manifestLoading) return
+    statusRefreshingRef.current = true
     setStatusRefreshing(true)
     try {
-      if (await refreshRequirementStatus(requirement)) {
-        toast.success("需求状态已刷新")
-      }
+      const [manifest, workspace] = await Promise.all([
+        reloadRequirementManifestRef.current?.(),
+        refreshWorkspaceFiles()
+      ])
+      if (currentThreadIdRef.current !== threadId) return
+      if (!manifest || !workspace) throw new Error("刷新需求状态失败")
+      toast.success("需求状态已刷新")
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "刷新需求状态失败")
+      if (currentThreadIdRef.current === threadId) {
+        toast.error(error instanceof Error ? error.message : "刷新需求状态失败")
+      }
     } finally {
+      statusRefreshingRef.current = false
       setStatusRefreshing(false)
     }
-  }, [refreshRequirementStatus, requirement, statusRefreshing])
+  }, [threadId, manifestLoading, refreshWorkspaceFiles])
 
-  const requirementSidebarMode = useMemo<RequirementSidebarMode>(
-    () => ({
-      requirements: requirements.filter((item) => item.origin === "local"),
-      onSelectRequirement: async (item, nextThreadId) => {
-        if (nextThreadId && item.id === requirement.id) {
-          setSelectedThreadId(nextThreadId)
-          await onSelectRequirement(item, nextThreadId)
-        } else {
-          // Preserve the clicked conversation when switching requirements. Without
-          // this, the parent opens the target requirement's default (first) thread.
-          await onSelectRequirement(item, nextThreadId)
-        }
-      },
-      onCreateConversation: async (item, initialPrompt) => {
-        await ensureRequirementSessionCapabilities()
-        const conversationNumber = String(item.threadIds.length + 1).padStart(3, "0")
-        const thread = await createThread(
-          {
-            title: `${conversationNumber}-PRD-${item.title}`,
-            requirementId: item.id,
-            requirementTitle: item.title,
-            requirementSystem: item.system,
-            requirementSourceType: item.sourceType,
-            requirementSourceName: item.sourceName,
-            workspacePath: item.requirementPath
-          },
-          { preserveView: true }
-        )
-        const updated = await attachConversation(item, thread.thread_id)
-        pendingNewConversationPrompts.set(thread.thread_id, initialPrompt)
-        setSelectedThreadId(thread.thread_id)
-        await onSelectRequirement(updated, thread.thread_id)
-      },
-      onAttachConversation: attachConversation,
-      onDeleteConversation: modeDetachConversation,
-      onDeleteRequirement,
-      onDeleteAllConversations: async (item, threadIds) => {
-        for (const id of threadIds) {
-          const result = await window.api.requirements.detachThread({
-            reqId: item.id,
-            threadId: id
-          })
-          if (!result.success) throw new Error(result.error || "更新需求会话失败")
-          if (result.requirement)
-            onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-          try {
-            await deleteThread(id)
-          } catch (error) {
-            if (!isMissingRequirementThreadError(error)) throw error
-          }
-        }
-        if (threadId && threadIds.includes(threadId)) setSelectedThreadId(null)
-      },
-      onRenameRequirement: async (item, title) => {
-        const result = await window.api.requirements.rename({ reqId: item.id, title })
-        if (!result.success || !result.requirement)
-          throw new Error(result.error || "重命名需求失败")
-        onRequirementUpdated(fromPersistedRequirement(result.requirement, requirement.system))
-      },
-      onRefreshRequirementStatus: refreshRequirementStatus,
-      onNewRequirement: onNew,
-      onBackToHistory: onBack
-    }),
-    [
-      attachConversation,
-      createThread,
-      deleteThread,
-      modeDetachConversation,
-      onBack,
-      onDeleteRequirement,
-      onNew,
-      onRequirementUpdated,
-      onSelectRequirement,
-      refreshRequirementStatus,
-      requirements,
-      threadId,
-      requirement.id,
-      requirement.system
-    ]
-  )
   const loadSourcePreview = useCallback(async (): Promise<void> => {
     setSourcePreviewLoading(true)
     setSourcePreviewError(null)
@@ -1117,8 +1062,8 @@ function RequirementConversationSession({
   }, [requirement.id])
 
   useEffect(() => {
-    void loadSourcePreview()
-  }, [loadSourcePreview])
+    if (showPrdPanel) void loadSourcePreview()
+  }, [loadSourcePreview, showPrdPanel])
 
   const loadRequirementSpaceManifest =
     useCallback(async (): Promise<RequirementPrdManifest | null> => {
@@ -1148,12 +1093,13 @@ function RequirementConversationSession({
 
         let rawManifest: unknown = {}
         let manifestCanSync = false
+        let nextManifestHash: string | undefined
         if (result.content !== undefined) {
           try {
             rawManifest = JSON.parse(result.content)
             manifestCanSync = true
           } catch {
-            // Invalid JSON cannot safely update the requirement-level index.
+            throw new Error("prd-manifest.json 格式无效")
           }
         }
         // Do not let a read from a previous session overwrite the active UI state.
@@ -1174,17 +1120,19 @@ function RequirementConversationSession({
             )
           }
           if (syncResult.manifest) rawManifest = syncResult.manifest
+          nextManifestHash = syncResult.manifestHash
         }
         const syncedManifest = normalizeRequirementSpaceManifest(rawManifest)
+        setManifestHash(nextManifestHash)
         setRequirementSpaceManifest(syncedManifest)
         setManifestThreadId(requestThreadId)
-        if (isRequirementSpacePublished(syncedManifest)) {
+        if (syncedManifest.prd.prDetailUrl?.trim()) {
           publishRequestQueuedRef.current = false
-          setPublishRequestQueued(false)
         }
         return syncedManifest
       } catch (error) {
         if (!isCurrentRequest()) return null
+        setManifestHash(undefined)
         setRequirementSpaceManifest(null)
         setManifestThreadId(null)
         setManifestError(error instanceof Error ? error.message : "读取需求空间数据失败")
@@ -1199,106 +1147,69 @@ function RequirementConversationSession({
   useEffect(() => {
     if (!threadId) return
     void loadRequirementSpaceManifest()
+    return () => { manifestRequestRef.current++ }
   }, [loadRequirementSpaceManifest, threadId])
 
   const queuePublishToRequirementSpace = useCallback(
-    (token: string): void => {
-      const normalizedToken = token.trim()
+    (): void => {
       if (
         !threadActions ||
-        !normalizedToken ||
-        isRequirementSpacePublished(requirementSpaceManifest) ||
+        requirementSpaceManifest?.prd.prDetailUrl?.trim() ||
         publishRequestQueuedRef.current
       ) {
         return
       }
 
       publishRequestQueuedRef.current = true
-      setPublishRequestQueued(true)
       threadActions.addQueuedMessage({
         id: crypto.randomUUID(),
-        text: `${REQUIREMENT_SPACE_PUBLISH_MESSAGE}\n\n${LEANSTAR_TOKEN_MESSAGE_PREFIX}${normalizedToken}`,
+        text: REQUIREMENT_SPACE_PUBLISH_MESSAGE,
         created_at: new Date(),
         updated_at: new Date()
       })
+      threadActions.setQueueAutoDrainSuppressed(false)
       toast.success("已向对话发送发布到需求空间请求")
     },
     [requirementSpaceManifest, threadActions]
   )
 
   const handlePublishToRequirementSpace = useCallback(async (): Promise<void> => {
+    if (!threadActions || requirementSpaceManifest?.prd.prDetailUrl?.trim()) {
+      return
+    }
+
     if (
-      !threadActions ||
-      isRequirementSpacePublished(requirementSpaceManifest) ||
-      publishRequestQueuedRef.current
+      queuedMessages.some((message) => message.text.startsWith(REQUIREMENT_SPACE_PUBLISH_MESSAGE))
     ) {
+      publishRequestQueuedRef.current = true
+      threadActions.setQueueAutoDrainSuppressed(false)
+      toast.info("发布请求已在对话队列中，正在继续发送")
       return
     }
 
-    setTokenSaving(true)
-    try {
-      const tokenResult = await window.api.requirements.getToken()
-      if (!tokenResult.success) throw new Error(tokenResult.error || "读取 Token 失败")
-      const token = tokenResult.token.trim()
-      if (token) {
-        queuePublishToRequirementSpace(token)
-        return
-      }
-      setTokenDraft("")
-      setTokenDialogOpen(true)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "读取 Token 失败")
-    } finally {
-      setTokenSaving(false)
-    }
-  }, [queuePublishToRequirementSpace, requirementSpaceManifest, threadActions])
-
-  const handleConfirmLeanstarToken = useCallback(async (): Promise<void> => {
-    const token = tokenDraft.trim()
-    if (!token) {
-      toast.error("请填写精益之星身份令牌-Token")
+    if (publishRequestQueuedRef.current) {
+      toast.info("发布请求已发送，请在对话中查看进度")
       return
     }
-    setTokenSaving(true)
-    try {
-      const result = await window.api.requirements.saveToken(token)
-      if (!result.success) throw new Error(result.error || "保存 Token 失败")
-      setTokenDialogOpen(false)
-      queuePublishToRequirementSpace(token)
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存 Token 失败")
-    } finally {
-      setTokenSaving(false)
-    }
-  }, [queuePublishToRequirementSpace, tokenDraft])
+
+    queuePublishToRequirementSpace()
+  }, [queuePublishToRequirementSpace, queuedMessages, requirementSpaceManifest, threadActions])
 
   useEffect(() => {
-    if ((previewTab !== "prd" && previewTab !== "source") || !threadId) return
-    void window.api.workspace.loadFromDisk(threadId).then((result) => {
-      if (result.success) setWorkspaceFiles?.(result.files)
+    if (!threadId || !workspacePath) return
+    const controller = new AbortController()
+    workspaceScanControllerRef.current = controller
+    void refreshWorkspaceFiles(false).catch(error => {
+      if (!controller.signal.aborted) console.warn("[RequirementConversationView] Failed to load workspace files:", error)
     })
-  }, [previewTab, setWorkspaceFiles, threadId])
+    return () => { controller.abort() }
+  }, [refreshWorkspaceFiles, threadId, workspacePath])
 
   useEffect(() => {
-    if (threadId) {
-      void selectThread(threadId, { preserveView: true })
-    }
-  }, [selectThread, threadId])
-
-  useEffect(() => {
-    if (
-      !threadId ||
-      !pendingNewConversationPrompts.has(threadId) ||
-      !threadActions ||
-      historyLoading
-    ) {
-      return
-    }
-
-    const initialPrompt = pendingNewConversationPrompts.get(threadId)
-    pendingNewConversationPrompts.delete(threadId)
-    if (initialPrompt) threadActions.setDraftInput(initialPrompt)
-  }, [historyLoading, threadActions, threadId])
+    if (!draftPrefill || draftPrefill.threadId !== threadId || !threadActions || historyLoading) return
+    if (!draftInput) threadActions.setDraftInput(draftPrefill.prompt)
+    onConsumeDraftPrefill?.()
+  }, [draftInput, draftPrefill, historyLoading, onConsumeDraftPrefill, threadActions, threadId])
 
   useEffect(() => {
     if (!threadActions) return
@@ -1347,7 +1258,7 @@ function RequirementConversationSession({
         const now = new Date()
         threadActions.addQueuedMessage({
           id: crypto.randomUUID(),
-          text: buildRequirementInitializationMessage(requirement),
+          text: buildRequirementInitializationMessage(requirement, decideWithoutQuestions),
           contextLabel: "requirement-workbench",
           skillBlock: formatRequirementWorkbenchSlashSkill(skill),
           skillName: skill.name,
@@ -1363,6 +1274,7 @@ function RequirementConversationSession({
       })
   }, [
     autoGeneratePrd,
+    decideWithoutQuestions,
     requirement,
     threadId,
     messageCount,
@@ -1393,7 +1305,7 @@ function RequirementConversationSession({
 
     const checkPrdCompletion = async (): Promise<void> => {
       const manifest = await reloadRequirementManifestRef.current?.()
-      if (cancelled || !manifest || currentThreadIdRef.current !== threadId) return
+      if (cancelled || currentThreadIdRef.current !== threadId) return
       // Only consume the loading -> idle transition after the manifest for the
       // active conversation has been handled. This effect can be cleaned up by
       // ordinary thread-state updates while the manifest read is in flight; if
@@ -1401,22 +1313,12 @@ function RequirementConversationSession({
       // retried and the UI can remain stale even though the manifest has
       // already advanced to generated.
       conversationLoadingObservedRef.current = false
-      const refreshesWorkspaceOnTabChange =
-        isRequirementPrdGenerationCompleted(manifest) && previewTabRef.current !== "prd"
-      if (refreshesWorkspaceOnTabChange) {
+      if (manifest && isRequirementPrdGenerationCompleted(manifest)) {
         setPreviewTab("prd")
       }
-      if (!refreshesWorkspaceOnTabChange) {
-        const workspaceResult = await window.api.workspace.loadFromDisk(threadId)
-        if (!cancelled && workspaceResult.success) {
-          threadActionsRef.current?.setWorkspaceFiles(workspaceResult.files)
-        }
-      }
-      // Reset publish queue when the conversation ended without a successful publish
-      if (!isRequirementSpacePublished(manifest)) {
-        publishRequestQueuedRef.current = false
-        setPublishRequestQueued(false)
-      }
+      // Draft artifacts may exist even when the manifest is missing or invalid.
+      if (!manifest?.prd.prDetailUrl?.trim()) publishRequestQueuedRef.current = false
+      await refreshWorkspaceFiles()
     }
 
     void checkPrdCompletion().catch((error) => {
@@ -1431,74 +1333,121 @@ function RequirementConversationSession({
     hasThreadState,
     requirement.coreFilesMissing,
     requirement.workspaceMissing,
+    refreshWorkspaceFiles,
     threadId
   ])
 
+  const draftActions: DraftRequirementAction[] = []
+  if (!showPrdPanel) {
+    if (hasArtifacts) draftActions.push({
+      id: "artifacts", label: draftArtifactsOpen ? "隐藏产物" : "查看产物", icon: draftArtifactsOpen ? EyeOff : Eye, expanded: draftArtifactsOpen,
+      onSelect: () => {
+        if (!draftArtifactsOpen && threadId) closeDraftResourcePanel(threadId)
+        setDraftArtifactsOpen(!draftArtifactsOpen)
+      }
+    })
+    if (!conversationLoading && productStatus === "草稿") draftActions.push({
+      id: "generate", label: "生成规范 PRD", icon: FileText,
+      onSelect: () => void queuePrdGeneration().catch(error => toast.error(error instanceof Error ? error.message : "生成规范 PRD 失败"))
+    })
+    if (!conversationLoading && prdGenerationCompleted) {
+      draftActions.push(requirementSpacePublished ? {
+        id: "detail", label: "查看需求详情", icon: Eye, disabled: !requirementSpaceManifest?.prd.prDetailUrl?.trim(),
+        onSelect: () => {
+          const url = requirementSpaceManifest?.prd.prDetailUrl?.trim()
+          if (url) void window.electron.openExternal(url)
+        }
+      } : { id: "publish", label: "发布到需求空间 3.0", icon: Upload, onSelect: handlePublishToRequirementSpace },
+      { id: "develop", label: hasDevelopmentSession ? "继续开发" : "去开发", icon: Code2, onSelect: startRequirementDevelopment },
+      { id: "design", label: hasDraftDesignSession ? "继续设计" : "去设计", icon: Palette, onSelect: startDraftRequirementDesign })
+    }
+  }
+  const headerRef = useRef<HTMLDivElement>(null)
+  const [compactHeader, setCompactHeader] = useState(false)
+  const requiredHeaderWidth = 280 + draftActions.reduce((width, action) => width + action.label.length * 14 + 40, 0)
+  useLayoutEffect(() => {
+    if (showPrdPanel || !headerRef.current) return
+    const header = headerRef.current
+    let compact = header.clientWidth < requiredHeaderWidth
+    setCompactHeader(compact)
+    const observer = new ResizeObserver(() => {
+      const next = header.clientWidth < requiredHeaderWidth
+      if (next !== compact) {
+        compact = next
+        setCompactHeader(next)
+      }
+    })
+    observer.observe(header)
+    return () => observer.disconnect()
+  }, [showPrdPanel, requiredHeaderWidth])
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-grid-subtle">
-      <div className="min-h-0 flex-1 overflow-x-auto overflow-y-hidden bg-grid-subtle">
+      <div className="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-hidden bg-grid-subtle">
         <div
-          className={cn(
-            "grid h-full min-h-0 gap-x-[0.5px]",
-            // The requirement list column is a fixed width so collapsing the right
-            // panel keeps the list (and chat) from being stretched.
-            functionWorkspaceOpen
-              ? "min-w-[900px] grid-cols-[240px_minmax(660px,1fr)]"
-              : rightPanelCollapsed
-                ? "min-w-[620px] grid-cols-[240px_minmax(380px,1fr)]"
-                : "min-w-[1242px] grid-cols-[240px_minmax(380px,1fr)_minmax(560px,1.3fr)]"
-          )}
+          className="grid h-full min-h-0"
+          style={{
+            gridTemplateColumns: `minmax(380px, 1fr)${functionWorkspaceOpen || !showRightPanel ? "" : showPrdPanel ? " minmax(560px, 1.3fr)" : " 320px"}`,
+            minWidth: (functionWorkspaceOpen ? 660 : !showRightPanel ? 380 : showPrdPanel ? 1000 : 700)
+          }}
         >
-          <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden">
-            <RequirementThreadSidebar
-              mode={requirementSidebarMode}
-              query={sidebarQuery}
-              onQueryChange={onSidebarQueryChange}
-            />
-          </aside>
-
           <main
             className={cn(
               "min-h-0 min-w-0 flex-col border-x border-border/60 bg-grid-subtle",
               functionWorkspaceOpen ? "hidden" : "flex"
             )}
           >
-            <div className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-elevated px-4">
-              <div className="flex min-w-0 items-center gap-2.5 text-sm font-semibold text-foreground">
+            <div ref={headerRef} className="flex h-[37px] shrink-0 items-center justify-between gap-3 border-b border-border/80 bg-background-elevated px-4">
+              <div className={cn("flex min-w-0 items-center gap-2.5 text-sm font-semibold text-foreground", !showPrdPanel && "flex-1")}>
                 <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
                   <Bot className="size-3.5" />
                 </span>
-                <span className="truncate">{requirement.title}</span>
-                <span
-                  className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-info/20 bg-status-info/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-status-info"
-                  aria-live="polite"
-                >
-                  需求工作台
-                </span>
+                {requirement.origin !== "space" && (<>
+                  <Button type="button" variant="link" size="sm" disabled={requirement.readOnly}
+                    className={cn("h-6 shrink-0 px-0 text-xs font-medium", assignedSystem ? "max-w-[140px]" : "max-w-[180px] text-destructive hover:text-destructive")}
+                    title={assignedSystem ?? "暂未绑定系统，点我去绑定"} aria-label={assignedSystem ? `更换系统：${assignedSystem}` : "暂未绑定系统，点我去绑定"}
+                    onClick={() => onChangeRequirementSystem(requirement)}>
+                    <span className="truncate">{assignedSystem ?? "暂未绑定系统，点我去绑定"}</span>
+                  </Button>
+                  <span className="shrink-0 text-muted-foreground" aria-hidden>/</span>
+                </>)}
+                {titleEdit?.threadId === threadId && threadId ? <>
+                  <Input autoFocus aria-label="需求名称" value={titleEdit.value} disabled={titleSaving}
+                    className="h-7 min-w-0 flex-1 text-sm" onChange={event => setTitleEdit({ threadId, value: event.target.value })}
+                    onKeyDown={event => {
+                      if (event.nativeEvent.isComposing) return
+                      if (event.key === "Enter") { event.preventDefault(); void saveHeaderTitle() }
+                      if (event.key === "Escape" && !titleSaving) setTitleEdit(null)
+                    }} />
+                  <Button type="button" size="icon-sm" variant="ghost" className="size-6" aria-label="保存需求名称" disabled={titleSaving || !titleEdit.value.trim()} onClick={() => void saveHeaderTitle()}><Check className="size-3.5" /></Button>
+                  <Button type="button" size="icon-sm" variant="ghost" className="size-6" aria-label="取消编辑" disabled={titleSaving} onClick={() => setTitleEdit(null)}><X className="size-3.5" /></Button>
+                </> : <>
+                  <span className="truncate">{showPrdPanel ? requirement.title : threadHeaderTitle}</span>
+                  {threadId && <IconPopoverButton icon={<Pencil className="size-3.5" />} aria-label="编辑需求名称" popoverContent="编辑需求名称"
+                    className="size-6 shrink-0 rounded-sm p-0" disabled={titleSaving} onClick={() => setTitleEdit({ threadId, value: showPrdPanel ? requirement.title : threadHeaderTitle })} />}
+                </>}
               </div>
-              {rightPanelCollapsed ? (
-                <TooltipProvider delayDuration={180}>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        onClick={() => setRightPanelCollapsed(false)}
-                        className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background-interactive hover:text-foreground"
-                        aria-label="展开右侧面板"
-                      >
-                        <PanelRightOpen className="size-3.5" />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom" className="text-xs">
-                      展开右侧面板
-                    </TooltipContent>
-                  </Tooltip>
-                </TooltipProvider>
-              ) : null}
+              {showPrdPanel && rightPanelCollapsed && <Button type="button" size="icon-sm" variant="ghost" title="展开右侧面板" aria-label="展开右侧面板" onClick={() => setRightPanelCollapsed(false)}>
+                <PanelRightOpen className="size-3.5" />
+              </Button>}
+              {requirement.creationEntry === "draft" && <div className="ml-auto flex shrink-0 items-center gap-4">
+                {!compactHeader && draftActions.map(({ id, label, icon: Icon, onSelect, disabled, expanded }) =>
+                  <Button key={id} type="button" size="sm" variant={id === "artifacts" ? "outline" : "link"}
+                    className={id === "artifacts" ? "h-7 gap-1 px-2 text-muted-foreground hover:text-foreground" : "h-7 gap-1 px-0"}
+                    aria-expanded={expanded} disabled={disabled} onClick={onSelect}><Icon className="size-3.5" />{label}</Button>
+                )}
+                <DraftRequirementMoreActions requirement={requirement} manifest={requirementSpaceManifest}
+                  refreshing={statusRefreshing || manifestLoading} canRefresh={Boolean(threadId)}
+                  actions={compactHeader ? draftActions : undefined}
+                  onRefresh={handleRefreshStatus} onResetDevelopment={resetRequirementDevelopment} onResetDesign={clearPrototypeDesign} />
+              </div>}
             </div>
             {threadId ? (
               <div className="relative flex min-h-0 flex-1 flex-col">
-                <ChatContainer key={threadId} threadId={threadId} surface="requirement-session" />
+                {messageCount === 0 && !historyLoading && !conversationLoading && <NewRequirementChatWelcome />}
+                <ChatContainer key={threadId} threadId={threadId}
+                  surface={isUnrestrictedDraftChat ? "default" : "requirement-session"}
+                />
               </div>
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
@@ -1510,7 +1459,27 @@ function RequirementConversationSession({
             )}
           </main>
 
-          <RequirementDetailsPanel
+          {showDraftArtifacts && <aside className="flex min-h-0 min-w-0 flex-col border-l border-border/60 bg-white dark:bg-background">
+            <div className="flex h-[37px] shrink-0 items-center justify-between border-b border-border/80 bg-white px-3 dark:bg-background">
+              <div className="flex min-w-0 items-center gap-1">
+                <span className="text-sm font-medium">产物文件</span>
+                <Button type="button" size="icon" variant="ghost" className="size-7" title="打开当前文件夹" aria-label="打开当前文件夹"
+                  disabled={!workspacePath} onClick={() => {
+                    if (!workspacePath) return
+                    void window.electron.ipcRenderer.invoke("open-folder", workspacePath)
+                      .then((value: unknown) => {
+                        const result = value as { success?: boolean; error?: string }
+                        if (!result?.success) toast.error(result?.error || "打开当前文件夹失败")
+                      })
+                      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : "打开当前文件夹失败"))
+                  }}><FolderOpen className="size-4" /></Button>
+              </div>
+              <Button type="button" size="icon" variant="ghost" className="size-7" aria-label="关闭产物面板" onClick={closeDraftArtifacts}><X className="size-4" /></Button>
+            </div>
+            <div className="min-h-0 flex-1"><FilesContent threadId={threadId} visible onFileSelect={openWorkspaceFilePreview} defaultExpandAll /></div>
+          </aside>}
+
+          {showPrdPanel && <RequirementDetailsPanel
             requirement={requirement}
             manifest={requirementSpaceManifest}
             prototypeStatuses={prototypeStatuses}
@@ -1522,12 +1491,26 @@ function RequirementConversationSession({
             sourcePreviewLoading={sourcePreviewLoading}
             sourcePreviewError={sourcePreviewError}
             sourceDocumentFiles={sourceDocumentFiles}
+            designStatus={designStatus}
+            designRefreshing={designRefreshing}
+            manifestHash={manifestHash}
+            onLoadDesignStatus={loadDesignSourceStatus}
+            onRefreshDesignSource={refreshDesignSource}
+            onBindDesignPage={bindDesignPage}
+            onOpenDesignSource={(page: RequirementDesignPageRecord) => openRequirementDesign(
+              preserveRequirementDesignWorkspace({
+                requirementId: requirement.id, requirementName: requirement.title,
+                workspacePath: requirement.requirementPath, previewThreadId: threadId ?? undefined,
+                scope: "full-prd",
+                requirementFilePath: resolveRequirementPrdFilePath(requirement.requirementPath,
+                  requirementSpaceManifest?.prd.file || "prd.md"),
+                prompt: "", htmlId: page.sessionId, sourcePageOnly: true
+              }, page)
+            )}
             manifestLoading={manifestLoading}
             manifestError={manifestError}
             statusRefreshing={statusRefreshing}
             conversationLoading={conversationLoading}
-            tokenSaving={tokenSaving}
-            publishRequestQueued={publishRequestQueued}
             prdGenerationCompleted={prdGenerationCompleted}
             prototypeCompleted={prototypeCompleted}
             fullPrdDesignEntry={fullPrdDesignEntry}
@@ -1537,14 +1520,8 @@ function RequirementConversationSession({
             generatedPrototypeCount={generatedPrototypeCount}
             skippedPrototypeCount={skippedPrototypeCount}
             prdPreviewReloadToken={prdPreviewReloadToken}
-            showExpertProcess={
-              subagents.length > 0 && subagentFocusView?.threadId === expertProcessThreadId
-            }
             onPreviewTabChange={setPreviewTab}
             onFunctionWorkspaceChange={handleFunctionWorkspaceChange}
-            onFocusExpertProcess={() => {
-              focusExpertProcess()
-            }}
             onRefreshStatus={handleRefreshStatus}
             onCollapse={() => setRightPanelCollapsed(true)}
             onReloadSource={loadSourcePreview}
@@ -1560,19 +1537,9 @@ function RequirementConversationSession({
             onStartDevelopment={startRequirementDevelopment}
             onContinueDevelopment={continueRequirementDevelopment}
             onResetDevelopment={resetRequirementDevelopment}
-          />
+          />}
         </div>
       </div>
-      <LeanstarTokenDialog
-        open={tokenDialogOpen}
-        onOpenChange={setTokenDialogOpen}
-        value={tokenDraft}
-        onValueChange={setTokenDraft}
-        saving={tokenSaving}
-        onConfirm={handleConfirmLeanstarToken}
-        description="发布到需求空间3.0需要身份令牌。Token 将保存在本地，并用于本次发布。"
-        confirmLabel="保存并发布"
-      />
     </div>
   )
 }
@@ -1580,42 +1547,41 @@ function RequirementConversationSession({
 export function RequirementConversationView({
   requirement,
   selectedThreadId,
-  requirements,
   onSelectRequirement,
   onRequirementUpdated,
-  onDeleteRequirement,
+  onChangeRequirementSystem,
   onBack,
-  onNew,
-  autoGeneratePrd = false
+  draftPrefill,
+  onConsumeDraftPrefill,
+  autoGeneratePrd = false,
+  decideWithoutQuestions = false,
 }: {
   requirement: RequirementRecord
   selectedThreadId: string | null
-  requirements: RequirementRecord[]
-  onSelectRequirement: (requirement: RequirementRecord, threadId?: string) => Promise<void>
+  onSelectRequirement: (requirement: RequirementRecord, threadId?: string, intent?: RequirementConversationIntent) => Promise<void>
   onRequirementUpdated: (requirement: RequirementRecord) => void
-  onDeleteRequirement: (requirement: RequirementRecord) => Promise<void>
+  onChangeRequirementSystem: (requirement: RequirementRecord) => void
   onBack: () => void
-  onNew: () => void
+  draftPrefill?: DraftPrefill | null
+  onConsumeDraftPrefill?: () => void
   autoGeneratePrd?: boolean
+  decideWithoutQuestions?: boolean
 }): React.JSX.Element {
   // The session is intentionally keyed by thread so its thread-specific workspace state resets.
-  // Keep list filtering one level above it so selecting a conversation does not clear the search.
-  const [sidebarQuery, setSidebarQuery] = useState("")
 
   return (
     <RequirementConversationSession
       key={`${requirement.id}:${selectedThreadId ?? requirement.threadIds[0] ?? ""}`}
       requirement={requirement}
       selectedThreadId={selectedThreadId}
-      requirements={requirements}
-      sidebarQuery={sidebarQuery}
-      onSidebarQueryChange={setSidebarQuery}
       onSelectRequirement={onSelectRequirement}
       onRequirementUpdated={onRequirementUpdated}
-      onDeleteRequirement={onDeleteRequirement}
+      onChangeRequirementSystem={onChangeRequirementSystem}
       onBack={onBack}
-      onNew={onNew}
+      draftPrefill={draftPrefill}
+      onConsumeDraftPrefill={onConsumeDraftPrefill}
       autoGeneratePrd={autoGeneratePrd}
+      decideWithoutQuestions={decideWithoutQuestions}
     />
   )
 }

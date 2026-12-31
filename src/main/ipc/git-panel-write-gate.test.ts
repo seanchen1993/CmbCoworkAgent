@@ -298,6 +298,14 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     await expect(
       invoke("workspace:commitWorktree", {
         ...payload,
+        options: { ...payload.options, agentInitiated: true, approvalRequestId: "task-approval" },
+        message,
+        filePaths: ["tracked.txt"]
+      })
+    ).resolves.toMatchObject({ success: false, error: expect.stringContaining("任务的提交预览") })
+    await expect(
+      invoke("workspace:commitWorktree", {
+        ...payload,
         message,
         filePaths: ["tracked.txt"]
       })
@@ -407,7 +415,13 @@ describe.skipIf(process.platform === "win32")("Git panel and checkout write excl
     thread.metadata = JSON.stringify({ workspacePath: repoA, worktreeBranch: "main" })
     const result = await whileGitRuns(repoA, "push", () => panel("pushWorktree"), async () => {
       const args = readFileSync(join(harness, "args"), "utf8").trimEnd().split("\n")
-      expect(args.slice(2)).toEqual(["push", "--recurse-submodules=no", "origin", selectedTip + ":refs/heads/topic"])
+      expect(args.slice(2)).toEqual([
+        "push",
+        "--recurse-submodules=no",
+        "--no-follow-tags",
+        "origin",
+        selectedTip + ":refs/heads/topic"
+      ])
     }, true)
     expect(result).toMatchObject({ success: false, kind: "failed" })
     expect(JSON.stringify(result)).not.toContain("deliberate Git error")

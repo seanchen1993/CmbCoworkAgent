@@ -1,3 +1,5 @@
+import { retainIdleWorkspaceThreadReader } from "../services/workspace-thread-readers"
+import { WorkerIdleRetirement } from "../services/worker-idle-retirement"
 import type { ResourceLimits, Worker } from "node:worker_threads"
 import { getDbPath, peekThreadCheckpointDir } from "../storage"
 import type { ThreadMessagesPage } from "../types"
@@ -76,6 +78,7 @@ async function createBundledWorker(): Promise<Worker> {
 }
 
 export class ThreadMessageHydrationClient {
+  private readonly idle = new WorkerIdleRetirement()
   private worker: Worker | null = null
   private workerPromise: Promise<Worker> | null = null
   private nextRequestId = 1
@@ -95,7 +98,8 @@ export class ThreadMessageHydrationClient {
   constructor(
     private readonly workerFactory: HydrationWorkerFactory = createBundledWorker,
     private readonly databasePath: () => string = getDbPath,
-    private readonly checkpointDirectory?: () => string
+    private readonly checkpointDirectory?: () => string,
+    private readonly retainWhenIdle?: (worker: Worker) => boolean
   ) {}
 
   private handleResponse = (response: ThreadMessageHydrationWorkerResponse): void => {
@@ -157,14 +161,22 @@ export class ThreadMessageHydrationClient {
     this.foregroundRequests.clear()
   }
 
-  private attachWorker(worker: Worker): Worker {
+  private async attachWorker(worker: Worker): Promise<Worker> {
     if (this.closing) {
-      void worker.terminate()
+      await worker.terminate()
       throw new ThreadMessageHydrationWorkerUnavailableError(
         "Thread message hydration client is closing"
       )
     }
     this.worker = worker
+    this.idle.watch(worker, () => {
+      if (this.worker !== worker || this.closing || this.activeRequestCount > 0 || this.retainWhenIdle?.(worker)) {
+        return false
+      }
+      this.worker = null
+      this.workerPromise = null
+      return true
+    })
     worker.on("message", this.handleResponse)
     worker.on("error", (error) => this.handleWorkerFailure(worker, error))
     worker.on("exit", (code) => {
@@ -179,7 +191,7 @@ export class ThreadMessageHydrationClient {
   private getWorker(): Promise<Worker> {
     if (this.worker) return Promise.resolve(this.worker)
     if (this.workerPromise) return this.workerPromise
-    this.workerPromise = this.workerFactory()
+    this.workerPromise = this.idle.open(this.workerFactory)
       .then((worker) => this.attachWorker(worker))
       .catch((error) => {
         this.workerPromise = null
@@ -320,6 +332,7 @@ export class ThreadMessageHydrationClient {
   async close(): Promise<void> {
     if (this.closing) return
     this.closing = true
+    this.idle.stop()
     for (const request of this.pending.values()) {
       Atomics.store(request.cancellation, 0, 1)
       request.reject(
@@ -330,10 +343,10 @@ export class ThreadMessageHydrationClient {
     }
     this.pending.clear()
     this.foregroundRequests.clear()
-    const worker = this.worker
+    const worker = this.worker ?? (await this.workerPromise?.catch(() => null))
     this.worker = null
     this.workerPromise = null
-    if (!worker) return
+    if (!worker) return this.idle.waitForRetirement()
     await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {
@@ -366,7 +379,9 @@ function closeDefaultClientAtProcessExit(): void {
 }
 
 function getDefaultClient(): ThreadMessageHydrationClient {
-  defaultClient ??= new ThreadMessageHydrationClient(createBundledWorker, getDbPath, peekThreadCheckpointDir)
+  defaultClient ??= new ThreadMessageHydrationClient(
+    createBundledWorker, getDbPath, peekThreadCheckpointDir, retainIdleWorkspaceThreadReader
+  )
   if (!defaultShutdownHookRegistered) {
     defaultShutdownHookRegistered = true
     process.once("beforeExit", closeDefaultClientAtProcessExit)

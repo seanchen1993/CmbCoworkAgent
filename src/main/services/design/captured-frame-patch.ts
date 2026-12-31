@@ -2,9 +2,13 @@ import type { DesignPatchMetrics, DesignPatchTarget } from "../../../shared/desi
 import { decorateDesignNodes } from "../../../shared/design-node-ids"
 import { frameNodeId, splitFrameNodeId } from "../../../shared/design-captured-frame"
 import { readCapturedFrames, updateCapturedFrames } from "./captured-frame-source"
-import { sourceHash } from "./document-index"
+import { sourceHash } from "./document-source"
 import { DesignPatchTargetError } from "./patch-context"
-import { executeDesignPatch, type PatchExecutorOptions } from "./patch-executor"
+import {
+  executeDesignPatch,
+  type DesignPatchExecutionResult,
+  type PatchExecutorOptions
+} from "./patch-executor"
 import type { AppliedDesignCandidate } from "./patch-applier"
 
 type DocumentScope = Pick<PatchExecutorOptions, "html" | "artifactPath" | "request" | "tweaks"> & {
@@ -16,7 +20,9 @@ interface Options extends Omit<PatchExecutorOptions, "validate" | "scopedFrame">
 }
 
 /** Reuse document-local validation and publish all annotated documents as one revision. */
-export async function executeDesignArtifactPatch(options: Options): Promise<AppliedDesignCandidate> {
+export async function executeDesignArtifactPatch(
+  options: Options
+): Promise<DesignPatchExecutionResult> {
   const groups = new Map<string | undefined, DesignPatchTarget[]>()
   for (const target of options.request.targets) {
     const scoped = splitFrameNodeId(target.nodeId)
@@ -25,10 +31,10 @@ export async function executeDesignArtifactPatch(options: Options): Promise<Appl
     groups.set(scoped?.frameId, group)
   }
   if (![...groups.keys()].some(Boolean)) {
-    const { candidate } = await executeDesignPatch({
+    const result = await executeDesignPatch({
       ...options, validate: (candidate) => options.validate(candidate, options)
     })
-    return candidate
+    return result
   }
 
   const frames = readCapturedFrames(options.html, options.capturePath)
@@ -63,13 +69,15 @@ export async function executeDesignArtifactPatch(options: Options): Promise<Appl
       validationMs: (cumulative?.validationMs ?? 0) + metrics.validationMs,
       usageReported: cumulative?.usageReported || metrics.usageReported
     })
-    const { candidate, metrics } = await executeDesignPatch({
+    const result = await executeDesignPatch({
       ...options,
       ...scope,
       scopedFrame: !!frame,
       metrics: (result) => options.metrics?.(report(result)),
       validate: (candidate) => options.validate(candidate, scope)
     })
+    if (result.kind === "answer") return result
+    const { candidate, metrics } = result
     cumulative = report(metrics)
     if (id) {
       changes.set(id, candidate.html)
@@ -80,20 +88,32 @@ export async function executeDesignArtifactPatch(options: Options): Promise<Appl
   options.signal.throwIfAborted()
   const first = root ?? candidates[0]
   return {
-    ...first,
-    html: updateCapturedFrames(root?.html ?? options.html, frames.roots, changes),
-    tweaks: root?.tweaks ?? options.tweaks,
-    patch: {
-      ...first.patch,
-      mode: "reload",
-      targetIds: candidates.flatMap(({ patch }) => patch.targetIds),
-      summary: candidates.map(({ patch }) => patch.summary).join("；")
+    kind: "patch",
+    candidate: {
+      ...first,
+      html: updateCapturedFrames(root?.html ?? options.html, frames.roots, changes),
+      tweaks: root?.tweaks ?? options.tweaks,
+      patch: {
+        ...first.patch,
+        mode: "reload",
+        targetIds: candidates.flatMap(({ patch }) => patch.targetIds),
+        summary: candidates.map(({ patch }) => patch.summary).join("；")
+      },
+      baseSourceHash: sourceHash(options.html),
+      baseTweakRevision: options.tweaks?.revision ?? 0,
+      tweakReads: root?.tweakReads ?? {},
+      tweakUpdates: root?.tweakUpdates ?? {},
+      externalFiles: Object.assign({}, ...candidates.map((candidate) => candidate.externalFiles),
+        Object.fromEntries([...frames.sources].map(([file, source]) => [file, sourceHash(source)])))
     },
-    baseSourceHash: sourceHash(options.html),
-    baseTweakRevision: options.tweaks?.revision ?? 0,
-    tweakReads: root?.tweakReads ?? {},
-    tweakUpdates: root?.tweakUpdates ?? {},
-    externalFiles: Object.assign({}, ...candidates.map((candidate) => candidate.externalFiles),
-      Object.fromEntries([...frames.sources].map(([file, source]) => [file, sourceHash(source)])))
+    metrics: cumulative ?? {
+      modelCalls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      contextBytes: 0,
+      expansions: 0,
+      repairs: 0,
+      validationMs: 0
+    }
   }
 }
