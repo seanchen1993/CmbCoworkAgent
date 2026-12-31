@@ -1,3 +1,4 @@
+import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 import type {
   McpCapabilityTool,
   McpInvocationResult
@@ -84,6 +85,8 @@ export async function preparePlaywrightInAppBrowser(options: {
 
   let timeout: ReturnType<typeof setTimeout> | undefined
   let onAbort: (() => void) | undefined
+  const started = Date.now()
+  console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] preparing page target`, { toolName: options.toolName })
   try {
     await Promise.race([
       service.prepareTarget(targetOptions),
@@ -99,6 +102,16 @@ export async function preparePlaywrightInAppBrowser(options: {
       })
     ])
     signal?.throwIfAborted()
+    console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] page target ready`, {
+      toolName: options.toolName,
+      elapsedMs: Date.now() - started
+    })
+  } catch (error) {
+    console.warn(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] page target preparation failed`, {
+      toolName: options.toolName,
+      elapsedMs: Date.now() - started
+    })
+    throw error
   } finally {
     clearTimeout(timeout)
     if (onAbort) signal?.removeEventListener("abort", onAbort)

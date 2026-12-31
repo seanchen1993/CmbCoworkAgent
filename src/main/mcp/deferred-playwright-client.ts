@@ -1,3 +1,4 @@
+import { BUILTIN_BROWSER_LOG_PREFIX } from "../../shared/browser-types"
 import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
 import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
 
@@ -17,12 +18,33 @@ export class DeferredPlaywrightClient {
   ) {}
 
   /** Includes startup, retries and cancellations. Never retire the transport mid-call. */
-  async use<T>(invoke: () => Promise<T>): Promise<T> {
+  async use<T>(invoke: () => Promise<T>, toolName?: string): Promise<T> {
+    const started = Date.now()
+    const coldStart = !this.session
     clearTimeout(this.timer)
     this.users++
+    console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] tool started`, {
+      toolName,
+      coldStart,
+      activeCalls: this.users
+    })
     const finish = getGlobalBrowserService()?.beginAutomation?.()
     try {
-      return await invoke()
+      const result = await invoke()
+      console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] tool completed`, {
+        toolName,
+        coldStart,
+        elapsedMs: Date.now() - started
+      })
+      return result
+    } catch (error) {
+      console.warn(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] tool failed`, {
+        toolName,
+        coldStart,
+        elapsedMs: Date.now() - started,
+        code: error && typeof error === "object" && "code" in error ? error.code : undefined
+      })
+      throw error
     } finally {
       finish?.()
       this.users--
@@ -67,6 +89,8 @@ export class DeferredPlaywrightClient {
   }
 
   private async connect(disconnected: () => void) {
+    const started = Date.now()
+    console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] connecting stdio client`)
     const adapter = new MultiServerMCPClient({
       onConnectionError: "throw",
       throwOnLoadError: false,
@@ -76,13 +100,20 @@ export class DeferredPlaywrightClient {
     try {
       const client = await adapter.getClient(this.providerKey)
       if (!client) throw new Error("Browser MCP client is unavailable")
+      console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] stdio client ready`, { elapsedMs: Date.now() - started })
       const previousOnClose = client.onclose
       client.onclose = () => {
+        console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] stdio client closed`, {
+          elapsedMs: Date.now() - started
+        })
         disconnected()
         previousOnClose?.()
       }
       return { adapter, client }
     } catch (error) {
+      console.warn(`${BUILTIN_BROWSER_LOG_PREFIX}[MCP] stdio connection failed`, {
+        elapsedMs: Date.now() - started
+      })
       await adapter.close()
       throw error
     }

@@ -273,7 +273,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
     const browser = cache.browserClients.get(tool.providerKey)
     const dispatch = () => this.dispatch(cache, tool, args, signal, options)
-    return browser ? browser.use(dispatch) : dispatch()
+    return browser ? browser.use(dispatch, tool.toolName) : dispatch()
   }
 
   private async dispatch(

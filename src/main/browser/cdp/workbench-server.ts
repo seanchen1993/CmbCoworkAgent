@@ -1,3 +1,4 @@
+import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 import type { Server } from "node:http"
 import type { BrowserService } from "../core/browser-service"
 import { workbenchCdpUrl } from "./browser-cdp"
@@ -31,6 +32,8 @@ export async function listenWorkbenchBrowser(
       return
     }
     sockets.handleUpgrade(request, socket, head, (ws) => {
+      const started = Date.now()
+      console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[CDP] workbench connection opened`)
       const connection = service.getAutomationScope().connect()
       connection.onmessage = (message) => {
         if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message))
@@ -47,7 +50,12 @@ export async function listenWorkbenchBrowser(
         }
       })
       ws.on("error", () => connection.close())
-      ws.on("close", () => connection.close())
+      ws.on("close", () => {
+        console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[CDP] workbench connection closed`, {
+          elapsedMs: Date.now() - started
+        })
+        connection.close()
+      })
     })
   })
   await new Promise<void>((resolve, reject) => {

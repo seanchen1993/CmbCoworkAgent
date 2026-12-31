@@ -1,3 +1,4 @@
+import { BUILTIN_BROWSER_LOG_PREFIX } from "../../../shared/browser-types"
 import { randomUUID } from "node:crypto"
 import { copyFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -223,6 +224,7 @@ export class ElectronPageConnection implements ConnectOverCDPTransport {
   private readonly profiles = new Map<string, { session: Session; release: () => void }>()
   private autoAttach = false
   private closed = false
+  private readonly commandTimers = new Set<ReturnType<typeof setTimeout>>()
 
   constructor(private readonly scope: ElectronPageScope) {}
 
@@ -263,6 +265,8 @@ export class ElectronPageConnection implements ConnectOverCDPTransport {
   close(): void {
     if (this.closed) return
     this.closed = true
+    for (const timer of this.commandTimers) clearTimeout(timer)
+    this.commandTimers.clear()
     this.scope.disconnect(this)
     for (const item of [...this.attached.values()]) this.remove(item.tab)
     for (const group of this.profiles.keys()) this.disposeProfile(group)
@@ -273,12 +277,40 @@ export class ElectronPageConnection implements ConnectOverCDPTransport {
   }
 
   send(value: object): void {
+    if (this.closed) return
     const { id, method, params = {}, sessionId } = value as Command
+    const started = Date.now()
+    // Log protocol names only: arguments and responses may contain page data,
+    // credentials or scripts. This also covers commands blocked during attachment.
+    const timer = setTimeout(() => {
+      this.commandTimers.delete(timer)
+      console.warn(`${BUILTIN_BROWSER_LOG_PREFIX}[CDP] command still pending`, {
+        method,
+        pageSession: !!sessionId,
+        elapsedMs: Date.now() - started
+      })
+    }, 10_000)
+    timer.unref?.()
+    this.commandTimers.add(timer)
+    const settled = (outcome: "completed" | "failed") => {
+      clearTimeout(timer)
+      this.commandTimers.delete(timer)
+      if (Date.now() - started >= 10_000 && !this.closed) {
+        console.info(`${BUILTIN_BROWSER_LOG_PREFIX}[CDP] slow command settled`, {
+          method,
+          pageSession: !!sessionId,
+          elapsedMs: Date.now() - started,
+          outcome
+        })
+      }
+    }
     void this.command(method, params, sessionId).then(
       (result) => {
+        settled("completed")
         if (!this.closed) this.onmessage?.({ id, result: result ?? {}, sessionId })
       },
       (error) => {
+        settled("failed")
         if (!this.closed)
           this.onmessage?.({
             id,
