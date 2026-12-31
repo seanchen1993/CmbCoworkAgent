@@ -211,6 +211,26 @@ export async function authorizeAttachmentDelivery(check: DeliveryCheck,
     recipients: outcome.recipients.map(({ botId, scope }) => ({ botId, scope: deliveryScope(scope) })) }
 }
 
+/** A deferred draft has no recipient plan until the actual send. Compare what
+ * each member receives, ignoring model keys and route-specific receipt IDs. */
+export async function reviewBotDocumentDelivery(
+  recipients: BotAttachmentRecipient[], name?: (id: string) => string, firstSend = false
+) {
+  const plans = new Set(recipients.map(({ fileSummaries }) => JSON.stringify(
+    fileSummaries?.map(file => [file.mode, file.textCoverage, file.selectionLocation, file.imageCount])
+  )))
+  const partial = recipients.some(item => hasTextGap(item.scope, item.fileSummaries))
+  const info = firstSend && recipients.some(item => item.fileSummaries?.some(file => file.mode === "info"))
+  if (plans.size <= 1 && !partial && !info) return
+  const accepted = await askAboutAttachments({
+    title: plans.size > 1 ? "群成员收到的附件内容不同" : "请确认附件发送范围",
+    description: "请核对本次发送的内容。返回修改可保留草稿。",
+    action: "确认发送",
+    groups: recipients.map(item => describeRecipientDelivery(item, name))
+  })
+  if (!accepted) throw new AttachmentSendCancelled()
+}
+
 export function confirmTextDelivery(recipients: BotAttachmentRecipient[], name?: (botId: string) => string) {
   const mixed = recipients.some(item => item.scope.mode === "images")
   return askAboutAttachments({

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import type { FileAttachment } from "../../../shared/file-attachment"
 import { attachmentSelectionEntrySchema, type AttachmentSelection } from "../../../shared/attachment-selection"
+import { botDraftContentSchema } from "./bot-draft-storage"
 import { describeRecipientDelivery, ordinarySubmissionFile } from "./attachment-preflight"
 import { findPreviewText } from "./file-preview-search"
 import {
@@ -19,31 +20,38 @@ const file: FileAttachment = {
 
 describe("automatic document delivery and old saved drafts", () => {
   it("starts deferred documents automatically, even when metadata mentions embedded images", () => {
-    const scope = { kind: "thread", threadId: "t", workspacePath: null, entry: "project", fairText: true } as const
+    const scope = { kind: "bot", botId: "b", entry: "bot-private", fairText: true } as const
     const doc = { ...file, selectionEntry: scope.entry, deferredDocument: true as const }
     expect(initializeDraftSelection(doc, scope).selection).toEqual({ entry: scope.entry, text: "auto", figures: [] })
   })
 
-  it("never initializes desktop selections on Bot inputs", () => {
-    const scope = { kind: "bot", botId: "b", entry: "bot-private", fairText: true } as const
-    const legacy = { ...file, selectionEntry: scope.entry }
-    expect(initializeDraftSelection(legacy, scope)).toBe(legacy)
-    expect(needsTypedSelectionReview(legacy)).toBe(false)
+  it("defers typed Bot text previews to recipient preflight but keeps image and ordinary review", () => {
+    const scope = { kind: "bot" as const, botId: "b", entry: "bot-private" as const, fairText: true as const }
+    const preview = initializeDraftSelection({
+      ...file, filename: "first.txt", mimeType: "text/plain", embeddedImageCount: 0,
+      selectionEntry: scope.entry, truncated: true
+    }, scope)
+    expect(needsTypedSelectionReview(preview)).toBe(false)
+    expect(needsTypedSelectionReview({ ...preview, botInputId: undefined })).toBe(true)
+    expect(needsTypedSelectionReview({ ...preview, fairText: undefined })).toBe(true)
+    expect(needsTypedSelectionReview({ ...preview, embeddedImageCount: 1 })).toBe(true)
+    expect(needsTypedSelectionReview({ ...preview, selection: undefined })).toBe(false)
   })
 
-  it.each(attachmentSelectionEntrySchema.options.filter(entry => !entry.startsWith("bot-")))("starts %s in text-only auto mode and restores the exact choice", entry => {
-    const scope = { kind: "thread" as const, threadId: "t", workspacePath: null, fairText: true as const, entry }
+  it.each(attachmentSelectionEntrySchema.options)("starts %s in text-only auto mode and restores the exact choice", entry => {
+    const scope = { kind: "bot" as const, botId: "a", fairText: true as const, entry }
     const selected = initializeDraftSelection({ ...file, selectionEntry: entry }, scope)
     expect(selected.selection).toEqual({ entry, text: "auto", figures: [] })
     expect(draftSelectionLabel(selected)).toBeUndefined()
     const next = { ...selected, selection: { entry, text: "none" as const, figures: [12] } }
     expect(next.selection).toEqual({ entry, text: "none", figures: [12] })
+    expect(botDraftContentSchema.parse({ text: "", attachments: [next] }).attachments).toEqual([next])
     expect(() => ordinarySubmissionFile(next)).toThrow(/无法核实/)
     expect(initializeDraftSelection(next, scope)).toBe(next)
   })
 
   it("does not add capabilities to legacy, mismatched, detached or standalone images", () => {
-    const scope = { kind: "thread" as const, threadId: "t", workspacePath: null, fairText: true as const, entry: "project" as const }
+    const scope = { kind: "bot" as const, botId: "b", fairText: true as const, entry: "bot-private" as const }
     const receipt = { ...file, selectionEntry: scope.entry }
     for (const item of [file, { ...receipt, fileInfoOnly: true as const }, { ...receipt, fairText: undefined },
       { ...receipt, mimeType: "image/webp" }, { ...receipt, selectionEntry: "bot-group" as const }])
@@ -52,7 +60,7 @@ describe("automatic document delivery and old saved drafts", () => {
   })
 
   it("keeps all verified pure document images on import without upgrading clipped documents", () => {
-    const scope = { kind: "thread" as const, threadId: "t", workspacePath: null, entry: "project" as const, fairText: true as const }
+    const scope = { kind: "bot" as const, botId: "b", entry: "bot-private" as const, fairText: true as const }
     const pure = { ...file, selectionEntry: scope.entry, content: "", embeddedImageCount: 2,
       textSource: { firstAuthorOffset: null } }
     const selected = initializeDraftSelection(pure, scope)
@@ -63,23 +71,33 @@ describe("automatic document delivery and old saved drafts", () => {
   })
 
   it("preserves a proven clipped scan and the exact manual subset across a draft reload", () => {
-    const scope = { kind: "thread", threadId: "t", workspacePath: null, entry: "project", fairText: true } as const
+    const scope = { kind: "bot", botId: "b", entry: "bot-private", fairText: true } as const
     const preview = { ...file, selectionEntry: scope.entry, draftImageOnly: true as const,
       content: "", truncated: true, textSource: { firstAuthorOffset: null }, embeddedImageCount: 2 }
     const initial = initializeDraftSelection(preview, scope)
     expect(initial.selection?.figures).toEqual([1, 2])
     const selection = { entry: scope.entry, text: "none" as const, figures: [2] }
-    const saved = structuredClone({ ...preview, selection })
+    const [saved] = botDraftContentSchema.parse({
+      text: "", attachments: [{ ...preview, selection }]
+    }).attachments
     expect(initializeDraftSelection(saved, scope).selection?.figures).toEqual([2])
     expect(automaticDraftSelection(saved, scope.entry)).toEqual(initial.selection)
   })
 
   it("keeps original Word numbers in the restored card summary", () => {
-    const scope = { kind: "thread", threadId: "t", workspacePath: null, entry: "project", fairText: true } as const
+    const scope = { kind: "bot", botId: "b", entry: "bot-private", fairText: true } as const
     const selection: AttachmentSelection = { entry: scope.entry, text: "none", figures: [2] }
-    const draft: FileAttachment = { ...file, selection, selectionEntry: scope.entry, embeddedImageCount: 2,
+    const draft = { ...file, selection, selectionEntry: scope.entry, embeddedImageCount: 2,
       wordDrawingOrder: [null, "EMF", "尺寸超限", null] }
-    expect(draftSelectionLabel(structuredClone(draft))).toBe("仅发第 4 张")
+    const [saved] = botDraftContentSchema.parse({ text: "", attachments: [draft] }).attachments
+    expect(saved.selection?.figures).toEqual([2])
+    expect(draftSelectionLabel(saved)).toBe("仅发第 4 张")
+    expect(botDraftContentSchema.safeParse({
+      text: "", attachments: [{ ...draft, wordDrawingOrder: [null, "unknown", null] }]
+    }).success).toBe(false)
+    expect(botDraftContentSchema.safeParse({
+      text: "", attachments: [{ ...draft, wordDrawingOrder: [null, "EMF"] }]
+    }).success).toBe(false)
   })
 
   it("wraps literal search in the read-only preview", () => {

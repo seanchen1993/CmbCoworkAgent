@@ -369,6 +369,7 @@ export class BotDraftSender {
           return this.client.preflightAttachments({ botId: this.botId, workId: this.target?.workId,
             ...(this.projectMainThreadId ? { projectMainThreadId: this.projectMainThreadId } : {}),
             inputIds, userText: previous.userText, allowTextOnly,
+            ...(previous.selections ? { selections: previous.selections } : {}),
             ...(previous.excerpts ? { excerpts: previous.excerpts } : {}) })
         }, recipients => {
           if (!current()) return false

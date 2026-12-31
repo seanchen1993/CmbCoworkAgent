@@ -1,4 +1,5 @@
 import type { AttachmentQaApi, AttachmentQaTarget } from "../../../shared/attachment-qa"
+import { botOnDemandEnabled } from "./attachment-write-rollout"
 import { useLayoutEffect, useRef } from "react"
 import {
   automaticFigureCount,
@@ -26,8 +27,10 @@ export function rememberQaImport(file: FileAttachment, ticket: FileJobTicket, sc
   if (
     window.api.file?.attachmentQa &&
     scope.entry &&
-    scope.kind === "thread" && scope.fairText &&
-    (file.inlineAvailable || file.deferredDocument) &&
+    (scope.entry !== "bot-new" || (scope.kind === "bot" && scope.botId &&
+      file.botDocumentVersion === 2 && file.deferredDocument && file.botInlineReader)) &&
+    scope.fairText &&
+    (scope.kind === "bot" || file.inlineAvailable || file.deferredDocument) &&
     !file.fileInfoOnly
   )
     proofs.set(file, ticket)
@@ -81,7 +84,7 @@ function eligibleDocumentTickets(files: readonly FileAttachment[], shown = files
       !ticket ||
       !submitted.has(file) ||
       file.attachmentId !== ticket.attachmentId ||
-      file.botInputId ||
+      (file.botInputId && (!file.botInlineReader || file.filePath)) ||
       file.fileInfoOnly ||
       file.originalUnavailable ||
       file.draftImageOnly ||
@@ -105,6 +108,36 @@ export function documentTickets(files: readonly FileAttachment[], shown = files)
 }
 
 /** Check the live import before projecting any selections onto the real send. */
+export function assertBotDocumentSubmission(
+  files: readonly FileAttachment[], entry: "bot-new" | "bot-group" | "bot-private"
+) {
+  assertLiveDeferredImports(files)
+  for (const file of files) {
+    if (!file.deferredDocument && file.botDocumentVersion !== 2) continue
+    const original = file.selectionEntry
+    if (!file.deferredDocument || file.botDocumentVersion !== 2 || !file.botInlineReader ||
+        !file.botInputId || file.filePath || !file.selection || file.selection.entry !== original ||
+        (original !== entry && original !== "bot-new") ||
+        !botOnDemandEnabled(entry) || !botOnDemandEnabled(original))
+      throw new Error("当前聊天无法核实按需文档的发送范围，草稿已保留。请移除后重新添加。")
+  }
+}
+
+export function withBotDocumentScope(
+  files: FileAttachment[],
+  shown: readonly FileAttachment[] = files
+): FileAttachment[] {
+  const allowed = new Set(documentTickets(files, shown))
+  return files.map((file) => {
+    if (!file.selection) return file
+    const { inline, ...selection } = file.selection
+    const ticket = proofs.get(file)
+    if (ticket && allowed.has(ticket) && file.botInputId)
+      return { ...file, selection: { ...selection, inline: true as const } }
+    return inline ? { ...file, selection } : file
+  })
+}
+
 export function documentBatchWarning(files: readonly FileAttachment[]) {
   if (files.some(file => file.deferredDocument)) return
   const overflow = eligibleDocumentTickets(files).slice(maxAutomaticDocuments)

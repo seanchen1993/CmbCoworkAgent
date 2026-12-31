@@ -44,7 +44,27 @@ function fixture(source: FileTurn["source"] = "desktop") {
   const scope = { listed: new Set([1, 2]) }
   return { turn, check, original, docs, scope }
 }
-it.each(["desktop"] as const)("binds %s prior versions to the listed positions, rejects an empty or hidden batch", async source => {
+it("keeps a ninth lazy Bot copy usable without extending indexed or desktop batches", async () => {
+  const { turn, check, original } = fixture("bot")
+  const batch = {
+    submission: "worker", threadId: "t", modelId: "m", source: "bot" as const,
+    routeFingerprint: "r", vision: false, assertCurrent: check,
+    files: Array.from({ length: 9 }, (_, i) => ({
+      position: i + 1, name: i + ".txt", size: 5, imageCount: 0, load: original, unscanned: true as const
+    }))
+  }
+  const docs = createSessionDocuments([batch])!
+  expect(docs.files).toHaveLength(9)
+  expect(original).not.toHaveBeenCalled()
+  const inputs = planMaterials(turn, docs, { listed: new Set([9]) }, [9])
+  expect(await inputs.load(signal)).toHaveLength(1)
+  expect(original).toHaveBeenCalledTimes(1)
+  expect(() => createSessionDocuments([{ ...batch, source: "desktop" }])).toThrow()
+  const files = batch.files.map((file, i) => i ? file : { ...file, unscanned: undefined })
+  expect(() => createSessionDocuments([{ ...batch, files }])).toThrow()
+})
+
+it.each(["bot", "desktop"] as const)("binds %s prior versions to the listed positions, rejects an empty or hidden batch", async source => {
   const { turn, docs, scope, original, check } = fixture(source)
   for (const positions of [[], [3], [1, 1]])
     expect(() => planMaterials(turn, docs, scope, positions)).toThrow()
@@ -62,14 +82,14 @@ it.each(["desktop"] as const)("binds %s prior versions to the listed positions, 
   await expect(inputs.load(signal)).rejects.toThrow()
   expect(original).toHaveBeenCalledTimes(2)
 })
-it.each(["desktop"] as const)("rejects %s legacy selections or missing original grants", source => {
+it.each(["bot", "desktop"] as const)("rejects %s legacy selections or missing original grants", source => {
   const { turn, docs, scope, original } = fixture(source)
   for (const invalid of [{ ...docs, authorizedOriginal: undefined }, { ...docs, incompleteBatch: true },
     { ...docs, files: docs.files.map(f => ({ ...f, unscanned: undefined })) }])
     expect(() => planMaterials(turn, invalid, scope, [1])).toThrow()
   expect(original).not.toHaveBeenCalled()
 })
-it.each(["desktop"] as const)("only checks the %s file grant when used and reports revocation", async source => {
+it.each(["desktop", "bot"] as const)("only checks the %s file grant when used and reports revocation", async source => {
   const { turn, docs, scope, check } = fixture(source)
   const middleware = fileProgramMiddleware({
     turn, docs, scope: () => scope, check: vi.fn(), approve: vi.fn(), model: { ref: "m" } as never
@@ -159,7 +179,7 @@ it("issues a single root grant bound to returned arguments, never exposes privat
   expect(approve).toHaveBeenCalledTimes(1)
   expect(execute).toHaveBeenCalledTimes(1)
 })
-it.each(["desktop"] as const)("removes a broken launcher from this %s turn only", async source => {
+it.each(["desktop", "bot"] as const)("removes a broken launcher from this %s turn only", async source => {
   const { turn, docs, scope } = fixture(source)
   const middleware = fileProgramMiddleware({
     turn, docs, scope: () => scope, check: turn.check, approve: vi.fn(), model: { ref: "m" } as never

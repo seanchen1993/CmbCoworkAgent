@@ -309,18 +309,27 @@ it("accepts only the compiled dev stage in an unpackaged app and ignores it in r
 })
 
 it.each([
-  ["desktop", true, "none", true],
+  ["desktop", true, "none", true, false],
   ["desktop", false, "none", false],
   ["desktop", true, "unelevated", false],
   ["desktop", true, "elevated", false],
+  ["bot", true, "none", true, false],
+  ["bot", false, "none", false, false],
+  ["bot", true, "unelevated", false, false],
+  ["bot", true, "elevated", false, false],
+  ["bot", true, "none", true, true],
+  ["bot", false, "none", false, true],
+  ["bot", true, "unelevated", false, true],
+  ["bot", true, "elevated", false, true]
 ] as const)(
-  "checks execution approval for %s yolo=%s sandbox=%s auto=%s",
-  async (source, yolo, mode, auto) => {
+  "checks execution approval for %s yolo=%s sandbox=%s auto=%s group=%s",
+  async (source, yolo, mode, auto, group = false) => {
     vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
     const { sender } = setup()
     Object.defineProperty(process, "platform", { value: "win32" })
     f.yolo = yolo
     f.mode = mode
+    if (group && !auto) f.confirm.mockResolvedValueOnce({ response: 0 })
     const confirm = vi.fn(async () => false)
     const inputs = vi.fn(async () => [])
     f.send.mockResolvedValue({
@@ -341,6 +350,7 @@ it.each([
           budget: { count: 0, bytes: 0 }
         },
         source,
+        groupRecipient: group ? "同事" : undefined,
         confirm,
         scope: "test",
         signal: new AbortController().signal,
@@ -348,15 +358,21 @@ it.each([
         check: vi.fn()
       }
     )
-    expect(confirm).toHaveBeenCalledTimes(auto ? 0 : 1)
+    expect(confirm).toHaveBeenCalledTimes(auto || group ? 0 : 1)
     expect(inputs).toHaveBeenCalledTimes(auto ? 1 : 0)
     expect(f.send).not.toHaveBeenCalled()
     expect(report).toHaveBeenCalledTimes(auto ? 1 : 0)
-    expect(f.confirm).not.toHaveBeenCalled()
+    expect(f.confirm).toHaveBeenCalledTimes(group && !auto ? 1 : 0)
+    if (group && !auto)
+      expect(f.confirm.mock.calls[0][1]).toMatchObject({
+        message: expect.stringContaining("同事"),
+        defaultId: 0
+      })
     expect(status).toContain(auto ? "已执行 Python" : "已取消")
   }
 )
-it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slots while waiting for approval (%s)", async reason => {
+for (const source of ["desktop", "bot"] as const)
+it.each(["revoked", "cancelled"])("releases the " + source + " tool permit and file slots during approval (%s)", async reason => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { sender } = setup()
   f.yolo = false
@@ -364,8 +380,7 @@ it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slo
   const inputs = vi.fn(async () => [])
   let valid = true
   const controller = new AbortController()
-  const confirm = () => waitForToolApproval({ operation: "code_exec" }, async () => {
-    // Both runtime slots must still be available to other tasks.
+  const approve = async () => {
     expect(enterFileTask()).toBe(true)
     expect(enterFileTask()).toBe(true)
     leaveFileTask()
@@ -375,7 +390,12 @@ it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slo
     if (reason === "cancelled") controller.abort()
     release()
     return true
+  }
+  if (source === "bot") f.confirm.mockImplementationOnce(async () => {
+    await approve()
+    return { response: 1 }
   })
+  const confirm = () => waitForToolApproval({ operation: "code_exec" }, approve)
   const status = await runAdmittedTool(gate, "write", () => executeTask(
     { webContents: sender } as unknown as BrowserWindow,
     { id: randomUUID(), model: "ref", op: "generate", prompt: "test" },
@@ -385,7 +405,7 @@ it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slo
         program: { title: "check", positions: [1], source: "pass" },
         report: vi.fn(), progress: vi.fn(), snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
       },
-      source: "desktop", confirm, scope: "test",
+      source, groupRecipient: source === "bot" ? "member" : undefined, confirm, scope: "test",
       signal: controller.signal, inputs, check: vi.fn()
     }
   ), undefined, true)
@@ -394,7 +414,8 @@ it.each(["revoked", "cancelled"])("releases the desktop tool permit and file slo
   expect(inputs).not.toHaveBeenCalled()
   expect(f.run).not.toHaveBeenCalled()
 })
-it.each(["yolo", "sandbox"])("revokes queued desktop execution on %s change", async (setting) => {
+for (const source of ["desktop", "bot"] as const)
+it.each(["yolo", "sandbox"])("revokes queued " + source + " execution on %s change", async (setting) => {
   vi.stubEnv("CMB_ATTACHMENT_ON_DEMAND", "1")
   const { sender } = setup()
   Object.defineProperty(process, "platform", { value: "win32" })
@@ -415,7 +436,7 @@ it.each(["yolo", "sandbox"])("revokes queued desktop execution on %s change", as
           program: { title: "check", positions: [1], source: "pass" },
           report: vi.fn(), progress, snapshots: new TurnSnapshots(), budget: { count: 0, bytes: 0 }
         },
-        source: "desktop", confirm, scope: "test", signal: new AbortController().signal,
+        source, confirm, scope: "test", signal: new AbortController().signal,
         inputs, check: vi.fn()
       }
     )

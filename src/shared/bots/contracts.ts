@@ -228,6 +228,7 @@ export interface BotAttachmentRecipient {
 }
 
 export interface BotAttachmentSubmission {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   parts?: import("../attachment-message-v2").AttachmentPartV2[]
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
   userText: string
@@ -236,6 +237,7 @@ export interface BotAttachmentSubmission {
 }
 
 export interface BotAttachmentPreflight {
+  selections?: import("../attachment-selection").BotAttachmentSelections
   projectMainThreadId?: string
   displayOnly?: boolean
   excerpts?: import("./attachment-excerpts").BotAttachmentExcerpt[]
@@ -311,6 +313,8 @@ export type BotTaskOrigin = {
       /** The admitted body exactly matches the compiled attachment layout. */
       attachmentDisplayAdmitted?: true
       attachmentDeliveryConfirmed?: true
+      /** Host-only upper bound on the document batches available at resume. */
+      documentBatchIds?: string[]
       attachmentTargetTaskId?: string
       attachmentTransport?: "started" | "unknown" | "rejected"
       explicitSkill?: import("./skill-selection").BotSkillSelection
@@ -318,6 +322,7 @@ export type BotTaskOrigin = {
   | { kind: "introduction" }
   | {
       kind: "work"
+      attachmentLayoutVersion?: 2
       attachmentDisplayAdmitted?: true
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       sourceTaskId: string
@@ -425,6 +430,9 @@ export type BotTaskOrigin = {
   | { kind: "group"; groupId: string; messageId: string
       attachmentLayoutVersion?: 2
       groupInputFiles?: true; allowedInputFileIds?: string[]; attachmentAccessRevoked?: true
+      attachmentDisplayAdmitted?: boolean
+      /** Host-only upper bound on the document batches available at resume. */
+      documentBatchIds?: string[]
       attachmentParts?: import("../attachment-message-v2").AttachmentPartV2[]
       attachmentDelivery?: import("../attachment-delivery").AttachmentDeliveryScope; attachmentDeliveryConfirmed?: true }
 )
@@ -432,7 +440,7 @@ export type BotTaskOrigin = {
 export function usesBotAttachmentLayout(origin: BotTaskOrigin | undefined): boolean {
   if (origin?.kind === "user") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentSubmission?.parts)
   if (origin?.kind === "group") return origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts)
-  return origin?.kind === "work" && Boolean(origin.attachmentParts)
+  return origin?.kind === "work" && (origin.attachmentLayoutVersion === 2 || Boolean(origin.attachmentParts))
 }
 
 export function botTaskWorkFamily(task: Pick<BotTask, "workId" | "origin">): string | undefined {
@@ -517,6 +525,8 @@ export interface BotGroupMessage {
   hasInputImages?: true
   /** Display labels only. A local message receipt is still required to load a preview. */
   inputFileNames?: string[]
+  /** UTF-16 offsets of generated labels, in card order. Absent on older hosts. */
+  inputLabelStarts?: number[]
   inputFileInfoPositions?: number[]
   attachmentDeliveries?: BotAttachmentDelivery[]
   /** A group transcript entry; answers are read from the exact original Runtime receipt. */

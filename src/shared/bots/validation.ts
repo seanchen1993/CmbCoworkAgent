@@ -23,6 +23,7 @@ import { parseBotMessageMentions } from "./message-mentions"
 import { parseBotInputFileIds } from "./input-files"
 import { MAX_ATTACHMENT_PICKER_FILES, MAX_ATTACHMENT_TOTAL_CHARS } from "../file-attachment"
 import { parseBotExcerpts } from "./attachment-excerpts"
+import { botAttachmentSelectionsSchema } from "../attachment-selection"
 import { BOT_WORK_MONITOR_MODES, type BotFixedReminderInput, type BotWorkScheduleMonitorInput } from "./schedule-observation"
 
 function record(input: unknown): Record<string, unknown> {
@@ -46,9 +47,15 @@ function attachmentUserText(value: unknown): string {
   return value.trim()
 }
 
+function parseSelections(value: unknown) {
+  if (value === undefined) return {}
+  const result = botAttachmentSelectionsSchema.safeParse(value)
+  if (!result.success) throw new BotError("INVALID_INPUT", "附件选区无效，请重新选择")
+  return { selections: result.data }
+}
+
 function parseBotAttachmentSubmission(value: unknown): import("./contracts").BotAttachmentSubmission {
   const input = record(value)
-  if (input.selections !== undefined) throw new BotError("INVALID_INPUT", "旧版附件选区不能直接发送，请重新选择文件")
   if (!Array.isArray(input.recipients) || input.recipients.length < 1 || input.recipients.length > 8 ||
       (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
     throw new BotError("INVALID_INPUT", "附件投递范围无效")
@@ -100,20 +107,23 @@ function parseBotAttachmentSubmission(value: unknown): import("./contracts").Bot
     if (parts.map(p => p.type === "text" ? p.text : "").join("").trim() !== userText)
       throw new BotError("INVALID_INPUT", "附件问题与草稿不一致")
   }
+  if (input.selections !== undefined && !parts) throw new BotError("INVALID_INPUT", "旧版消息不支持选区")
   return { userText, ...(parts ? { parts } : {}), ...parseBotExcerpts(input.excerpts),
+    ...parseSelections(input.selections),
     ...(input.allowTextOnly ? { allowTextOnly: true } : {}), recipients }
 }
 
 export function parseBotAttachmentPreflight(value: unknown): import("./contracts").BotAttachmentPreflight {
   const input = record(value)
-  if (input.selections !== undefined) throw new BotError("INVALID_INPUT", "旧版附件选区不能直接发送，请重新选择文件")
   const inputIds = parseBotInputFileIds(input.inputIds)
   if ((!inputIds.length && !(Array.isArray(input.excerpts) && input.excerpts.length)) || Boolean(input.botId) === Boolean(input.groupId) ||
       (input.allowTextOnly !== undefined && typeof input.allowTextOnly !== "boolean"))
     throw new BotError("INVALID_INPUT", "附件预检目标无效")
   const userText = attachmentUserText(input.userText)
   if (input.excerpts && (!input.workId || input.groupId)) throw new BotError("INVALID_INPUT", "附件摘要不属于目标工作")
-  const common = { inputIds, userText, ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts), ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
+  const common = { inputIds, userText, ...parseSelections(input.selections),
+    ...(input.displayOnly === true ? { displayOnly: true } : {}), ...parseBotExcerpts(input.excerpts),
+    ...(input.allowTextOnly ? { allowTextOnly: true } : {}) }
   if (!input.groupId) return { ...common, botId: botIdentifier(input.botId),
     ...(input.projectMainThreadId !== undefined ? { projectMainThreadId: botIdentifier(input.projectMainThreadId) } : {}),
     ...(input.workId ? { workId: botIdentifier(input.workId) } : {}) }

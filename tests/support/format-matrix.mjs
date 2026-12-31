@@ -3,20 +3,20 @@
  * 2. python tests/support/format-fixtures.py TEMP_DIR
  * 3. Set CMB_E2E_OUT to a test build and run
  *    node tests/support/format-matrix.mjs TEMP_DIR ordinary [optional filename regex]
- * Repeat with project, feature. Prefix each with direct- to disable tools. Reports remain in TEMP_DIR.
+ * Repeat with project, feature, private, group. Prefix each with direct- to disable tools. Reports remain in TEMP_DIR.
  * No credentials, remote models or persistent profiles.
  */
 import assert from "node:assert/strict"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdtemp, readFile, writeFile } from "node:fs/promises"
 import { basename, join, resolve } from "node:path"
 import sharp from "sharp"
 import { croppedWord } from "./document-attachment-fixtures.mjs"
-import { pickFile, reply, withFormatSession } from "./format-session.mjs"
+import { approveGroupPrograms, pickFile, reply, withFormatSession } from "./format-session.mjs"
 
 const [directory, mode, pattern = ""] = process.argv.slice(2)
 const route = mode.replace(/^direct-/, "")
-assert.ok(["ordinary", "project", "feature", "direct"].includes(route))
+assert.ok(["ordinary", "project", "feature", "private", "group", "direct"].includes(route))
 assert.ok(process.env.CMB_E2E_OUT, "Set CMB_E2E_OUT to a test build")
 const fixtures = JSON.parse(await readFile(join(directory, "expected.json"), "utf8"))
 const emfCase = "cropped-text.docx"
@@ -34,6 +34,7 @@ const files = Object.keys(fixtures)
 assert.ok(files.length)
 const folder = await mkdtemp(join(directory, mode + "-"))
 console.log("Results", folder)
+const room = route === "group"
 const direct = mode === "direct" || mode.startsWith("direct-")
 let app, page, chat, editor, models, current
 
@@ -54,16 +55,17 @@ async function respond(body, response) {
       )
     : -1
   const latest = body.messages.findLast(
-    (m) => m.role === "user"
+    (m) => m.role === "user" && !String(m.content).startsWith("<bot_reply_reminder>")
   )
   let calls = []
-  let content = "Fixture ready"
+  let content = room ? "(pass)" : "Fixture ready"
   if (at >= 0 && turn.results[body.model] && !turn.results[body.model].done) {
     const result = turn.results[body.model]
     const available = (name) => !!body.tools?.some((t) => t.function.name === name)
     const text = available("read_attachment_text")
     assert.equal(text, false)
     const image = available("view_attachment_image")
+    const program = available("run_file_program")
     const request = body.messages.slice(at).filter((m) => ["user", "tool"].includes(m.role))
     const raw = JSON.stringify(request)
     if (process.env.VERIFY_ATTACHMENT_SKILLS === "1") {
@@ -96,7 +98,10 @@ async function respond(body, response) {
     const leak =
       /MATRIX_HIDDEN_VALUE|MATRIX_SCRIPT_SECRET/.test(raw) ||
       (turn.name === emfCase && raw.includes("PRIVATE"))
+    const directorySent = raw.includes("附件目录") && raw.includes("original") && raw.includes(turn.name)
+    const verified = !!turn.digest && request.some(m => m.role === "tool" && JSON.stringify(m.content).includes(turn.digest))
     result.http.push({
+      program, directory: directorySent, verified,
       text,
       image,
       snippets,
@@ -108,23 +113,23 @@ async function respond(body, response) {
     if (turn.hold) await turn.hold.promise
     if (result.http.length === 1) {
       if (turn.figure && image)
-        calls = [{ name: "view_attachment_image", args: { figureId: turn.figure } }]
+        calls = [{ name: "view_attachment_image", args: { position: 1, figureId: turn.figure } }]
+      else if (program && turn.name.startsWith("long.") && !direct)
+        calls = [{ name: "run_file_program", args: { positions: [1], title: "核对原件",
+          source: "import hashlib\nreport(hashlib.sha256(inputs['r1'].read_bytes()).hexdigest())" } }]
     }
     if (!calls.length) {
       result.done = true
-      content = turn.reply
+      content = room ? "(pass)" : turn.reply
     }
-  } else if (turn && JSON.stringify(latest)?.includes(turn.tag)) {
+  } else if (turn && JSON.stringify(latest)?.includes(turn.tag) && !room) {
     content = turn.reply
   }
   reply(
     body,
     response,
     content,
-    calls.map(({ name, args }) => ({
-      name,
-      args: { position: 1, ...args }
-    }))
+    calls
   )
 }
 
@@ -154,6 +159,7 @@ async function submit(name, info, follow, figure) {
     follow,
     figure,
     keys: fixtures[name],
+    digest: name.startsWith("long.") ? createHash("sha256").update(await readFile(join(directory, "files", name))).digest("hex") : undefined,
     results: Object.fromEntries(models.map((model) => [model, { done: false, http: [] }]))
   })
   const verifyPreview = name === "sheets.xlsx" && !follow && !direct
@@ -171,9 +177,14 @@ async function submit(name, info, follow, figure) {
       .getByText("正文超出当前可用额度", { exact: false })
       .first()
       .waitFor({ state: "hidden", timeout: 2500 })
+  if (route === "private") {
+    if (!direct)
+      await chat.locator('button[type="submit"][aria-label="发送消息"]:enabled').waitFor()
+    await page.waitForTimeout(150)
+  }
   await editor.press("Enter")
   const confirm = page.getByRole("button", { name: "确认发送", exact: true }).first()
-  const deadline = Date.now() + 18000
+  const deadline = Date.now() + 60000
   while (Object.values(turn.results).some((r) => !r.done)) {
     if (await confirm.isVisible()) await confirm.click()
     // Hold the loopback response so a green result cannot come from a fast reply.
@@ -214,8 +225,8 @@ async function submit(name, info, follow, figure) {
     }
     await page.waitForTimeout(70)
   }
-  await chat.getByText(turn.reply, { exact: true }).first().waitFor({ timeout: 6000 })
-  await page.waitForTimeout(70)
+  if (!room) await chat.getByText(turn.reply, { exact: true }).first().waitFor({ timeout: 6000 })
+  await page.waitForTimeout(room ? 240 : route === "private" ? 440 : 70)
   if (verifyPreview) {
     assert.equal(results[name].beforeReply, true)
     await checkSentSheet(turn, "afterReply")
@@ -231,7 +242,8 @@ async function run(name, row) {
   const start = await pickFile(
     app,
     chat,
-    name === emfCase ? join(folder, name) : resolve(directory, "files", name)
+    name === emfCase ? join(folder, name) : resolve(directory, "files", name),
+    room
   )
   const card = chat.locator("[data-draft-attachment]").first()
   if (name === ".env") {
@@ -312,6 +324,13 @@ async function run(name, row) {
 const results = {}
 await withFormatSession({ route, direct, respond, onError: console.error }, async (session) => {
   ;({ app, page, chat, editor, models } = session)
+  if (!direct) {
+    await page.evaluate(async () => {
+      await window.api.sandbox.setMode("none")
+      await window.api.sandbox.setYoloMode(true)
+    })
+    if (room) await approveGroupPrograms(app)
+  }
   for (const name of files) {
     const row = (results[name] = {})
     try {

@@ -1297,7 +1297,7 @@ it("keeps a pending Bot draft for manual submission without scheduling a desktop
   expect(setWaitingForFiles).not.toHaveBeenCalled()
 })
 
-it.each(["ready", "edit", "hidden", "stop", "new-model", "switch-to-bot"])(
+it.each(["ready", "edit", "hidden", "stop", "new-model", "switch-to-bot", "bot", "bot-edit", "bot-composing"])(
   "only resubmits the unchanged visible draft after a pending file handoff (%s)", async change => {
     const row = { id: "a", attempt: 1, filename: "report.pdf", state: "reading" as const }
     const setWaitingForFiles = vi.fn()
@@ -1314,10 +1314,12 @@ it.each(["ready", "edit", "hidden", "stop", "new-model", "switch-to-bot"])(
     const attachments = [{ draftJobId: "a", draftJobAttempt: 1 }]
     const bindings = {
       waitingForFiles, setWaitingForFiles, mayWaitForFiles: change !== "hidden", threadId: "t",
-      inputRef: { current: change === "switch-to-bot" ? null :
+      surface: change.startsWith("bot") ? "bot" : "ordinary",
+      inputRef: { current: change.startsWith("bot") || change === "switch-to-bot" ? null :
         { form: { requestSubmit }, value: change === "edit" ? "新草稿" : "检查" } },
       // A pending desktop submit must not move to the newly visible Bot editor.
-      botInputRef: { current: { form: { requestSubmit }, composing: false, value: "检查" } },
+      botInputRef: { current: { form: { requestSubmit }, composing: change === "bot-composing",
+        value: change === "bot-edit" ? "新草稿" : "检查" } },
       compositionDraft: { current: null }, input: "检查", attachments,
       threadContext: { getThreadState: () => ({ draftAttachments: attachments }) },
       fileJobs: { controller: { snapshot: () => [{ ...row, state: "ready" }] } },
@@ -1327,7 +1329,7 @@ it.each(["ready", "edit", "hidden", "stop", "new-model", "switch-to-bot"])(
       `return ${findLayoutEffectContaining("waitingForFiles.check")}`)(...Object.values(bindings))
     effect()
     effect()
-    expect(requestSubmit).toHaveBeenCalledTimes(change === "ready" ? 1 : 0)
+    expect(requestSubmit).toHaveBeenCalledTimes(change === "ready" || change === "bot" ? 1 : 0)
     expect(setWaitingForFiles).toHaveBeenLastCalledWith(undefined)
   }
 )

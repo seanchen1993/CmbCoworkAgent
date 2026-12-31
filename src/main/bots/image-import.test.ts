@@ -78,6 +78,41 @@ it("preserves the old embedded byte limit even when the receipt includes image s
     1, expect.any(String), { indices: [0], count: 1, sources: [2] }, undefined)
 })
 
+it("reuses the selected workbook's signed parser policy and image positions on all pixel reads", async () => {
+  const root = mkdtempSync(join(tmpdir(), "bot-replay-figures-"))
+  fixture.path = join(root, "original")
+  try {
+    writeFileSync(fixture.path, Buffer.from([1]))
+    const file = { id: "sheet", blockHash: "selected", file: { filename: "report.xlsx", size: 1 },
+      attachment: { filename: "report.xlsx", fairText: true, selectionEntry: "bot-new",
+        botDocumentVersion: 1, embeddedImageCount: 1, embeddedImageSources: [2] }
+    } as BotInputFile
+    const lookup = () => [file]
+    const remember = vi.fn()
+    fixture.decode.mockResolvedValue({ data: Uint8Array.of(1) })
+    const image = { index: 0, sourceIndex: 2, extension: ".png", bytes: new ArrayBuffer(1) }
+    fixture.parse.mockResolvedValue({ documentImages: [image] })
+    const [item] = await previewBotFigures(lookup, { kind: "manifest" }, remember)
+    const thumbnail = () => previewBotFigures(lookup, { kind: "thumbnail", ids: [item.id] }, remember)
+    expect((await thumbnail())[0].available).toBe(true)
+    await measureBotDraftImages([file.id], () => file, remember)
+    expect(await readBotMessageImages([file])).toHaveLength(1)
+    expect(fixture.parse).toHaveBeenCalledTimes(3)
+    for (const [source, , , page] of fixture.parse.mock.calls) {
+      expect(source).toMatchObject({ chatFile: true, fairText: true, localExcerpt: true })
+      expect(page).toEqual({ count: 1, indices: [0], sources: [2] })
+    }
+    fixture.parse.mockResolvedValue({ documentImages: [{ ...image, sourceIndex: 0 }] })
+    expect((await thumbnail())[0].available).toBe(false)
+    await expect(readBotMessageImages([file])).rejects.toThrow("读取不完整")
+    expect(fixture.decode).toHaveBeenCalledTimes(3)
+    Object.assign(file.attachment!, { botDocumentVersion: 2 })
+    await expect(readBotMessageImages([file])).rejects.toThrow("解析版本")
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 it("measures twenty small older figures once during concurrent uploads and rejects revoked originals", async () => {
   const file = { id: "older", blockHash: "selected", file: { filename: "report.docx", size: 1 },
     attachment: { embeddedImageCount: 20 } } as BotInputFile

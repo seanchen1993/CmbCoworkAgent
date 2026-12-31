@@ -6,6 +6,7 @@ import { readTable, type TableRequest } from "./table"
 import type { FigureRecord } from "./index-projection"
 import {
   isWordDrawingOrder,
+  MAX_ATTACHMENT_PICKER_FILES,
   MAX_CHAT_IMAGE_REFERENCES,
   type FileAttachment
 } from "../../shared/file-attachment"
@@ -38,6 +39,7 @@ type InlineSource = {
 type Input = {
   threadId: string
   source: "desktop" | "bot"
+  groupRecipient?: string
   modelId: string
   routeFingerprint: string
   vision: boolean
@@ -155,7 +157,10 @@ export function createSessionDocuments(batches: readonly SessionBatch[]) {
     if (!batch.submission || seen.has(batch.submission) ||
         batch.threadId !== latest.threadId || batch.source !== latest.source ||
         batch.modelId !== latest.modelId || batch.routeFingerprint !== latest.routeFingerprint ||
-        !batch.files.length || batch.files.length > 8 ||
+        !batch.files.length || batch.files.length > MAX_ATTACHMENT_PICKER_FILES ||
+        // A delegated Bot can combine originals and directly sent text files.
+        // These are lazy references. Keep the eight-file limit for indexed inputs.
+        (batch.files.length > 8 && (batch.source !== "bot" || batch.files.some(file => !file.unscanned))) ||
         new Set(batch.files.map(file => file.position)).size !== batch.files.length)
       throw new Error(invalid)
     seen.add(batch.submission)
@@ -750,6 +755,7 @@ function openDirectory(input: Input): InlineDocuments {
     review,
     incompleteBatch: input.incompleteBatch,
     hasDirectText: input.hasDirectText,
+    groupRecipient: input.groupRecipient,
     assertCurrent
   }
 }

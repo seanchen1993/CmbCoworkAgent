@@ -3,7 +3,7 @@ import { dispatchFiles, waitForPreflight } from "./file-jobs-e2e.mjs"
 
 const start = "START_QA_"
 const source = start + "K572\n" + "x".repeat(79500) + "\nMID_QA_H838\n" + "y".repeat(81500) + "END_QA_B924"
-const mixed = process.argv.includes("--demand")
+const mixed = process.argv.includes("--demand") || process.argv.includes("--bot-demand")
 const review = mixed ? "请逐段核对所有附件，按顺序列出所有编号，不要解释。"
   : "请逐段核对全文，按顺序列出所有编号，不要解释。"
 const tail = "请查阅刚才文件末尾，最终编号是什么？仅回复编号。"
@@ -63,7 +63,7 @@ export async function verifyLongReview(page, root, editor, surface) {
     ...(mixed ? [["tiny.txt", "FULL_DIRECT_TOKEN"]] : [])])
   if (mixed) await root.getByRole("button", { name: "移除附件 tiny.txt" }).waitFor()
   await root.getByRole("button", { name: "移除附件 " + filename }).waitFor()
-  if (process.argv.includes("--demand")) {
+  if (mixed) {
     await root.getByRole("button", { name: "预览文档 " + filename, exact: true }).waitFor()
   } else await waitForPreflight(root)
   assert.doesNotMatch(await root.innerText(), /仅发送部分正文|部分正文不会随消息发送/)

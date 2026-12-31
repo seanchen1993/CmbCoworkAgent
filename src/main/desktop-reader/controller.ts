@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron"
 import { z } from "zod"
+import type { AttachmentQaTarget } from "../../shared/attachment-qa"
 import type { DraftExcerpt, FileJobScope, FileJobTicket } from "../../shared/file-jobs"
 import type { FileAttachment } from "../../shared/file-attachment"
 import type { PreviewPixels } from "../../shared/attachment-preview"
@@ -44,14 +45,18 @@ const id = z
   .regex(/^[^\0]+$/)
 const ticket = z.strictObject({ token: id, attachmentId: id, attempt: z.int().positive() })
 const target = z.strictObject({
+  recipient: id.optional(),
   scope: z.object({
-    kind: z.literal("thread"),
-    entry: z.enum(["ordinary", "project", "feature"]),
+    kind: z.enum(["thread", "bot"]),
+    entry: z.enum(["ordinary", "project", "feature", "bot-private", "bot-group"]),
     fairText: z.literal(true),
     modelId: id.optional(),
-    workspacePath: z.string().max(32768).nullable(),
-    threadId: id,
-    previewOnly: z.never().optional()
+    workspacePath: z.string().max(32768).nullable().optional(),
+    threadId: id.optional(),
+    botId: id.optional(),
+    workId: id.optional(),
+    groupId: id.optional(),
+    previewOnly: z.literal(false).optional()
   })
 })
 export function proof(scope: FileJobScope, adapter: Pick<FileJobAdapter, "receiptOwner">) {
@@ -529,17 +534,65 @@ export class DesktopQuestions {
   }
 
   context(event: IpcMainInvokeEvent, raw: unknown) {
-    const { scope } = target.parse(raw)
-    if (!enabled(scope)) throw new Error(denied)
+    const { scope, recipient } = target.parse(raw) as AttachmentQaTarget
+    if (
+      !enabled(scope) ||
+      (scope.kind === "thread"
+        ? !scope.threadId || recipient !== undefined
+        : scope.kind !== "bot" || !scope.botId || (scope.groupId && !recipient))
+    )
+      throw new Error(denied)
     const window = () => assertChatAttachmentWindow(event, this.getWindow)
     const adapter = this.capture(scope, event, window)
     const stamp = proof(scope, adapter)
-    window()
-    adapter.assertCurrent()
+    const bot = scope.kind === "bot" ? scope : undefined
+    const targetId = recipient ?? bot?.botId
+    const who = () => {
+      if (!bot) return
+      const value = adapter.qaRecipient?.(targetId)
+      if (!value) throw new Error(denied)
+      return value
+    }
+    const label = who()?.name ?? "当前会话"
+    const check = () => {
+      window()
+      adapter.assertCurrent()
+      if (
+        !enabled(scope) ||
+        proof(scope, adapter) !== stamp ||
+        (who()?.name ?? "当前会话") !== label
+      )
+        throw new Error(denied)
+    }
+    check()
+    // A group's first visible member may change on reorder. Bind durable history
+    // to the actual recipient's thread, while the import proof stays with the picker.
+    const receiver =
+      bot?.groupId && targetId && targetId !== bot.botId
+        ? { ...bot, botId: targetId, threadId: undefined }
+        : scope
+    const receiverAdapter = receiver === scope ? adapter : this.capture(receiver, event, window)
+    receiverAdapter.assertCurrent()
+    const domain = checksum(JSON.stringify([proof(receiver, receiverAdapter), targetId]))
     const history = new QaHistory(getDb(), {
-      domain: checksum(JSON.stringify([stamp, undefined])),
-      thread: adapter.receiptOwner.threadId,
-      project: projectIdentity(captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, window))
+      domain,
+      thread: receiverAdapter.receiptOwner.threadId,
+      project: scope.kind === "thread"
+        ? projectIdentity(captureOrdinaryImageDraft(scope.threadId, scope.workspacePath, window))
+        : undefined,
+      bot: bot?.botId,
+      group: bot?.groupId,
+      work: bot?.workId,
+      recipient: targetId,
+      importerAllowed: bot?.groupId
+        ? (id) => {
+            try {
+              return !!adapter.qaRecipient?.(id)
+            } catch {
+              return false
+            }
+          }
+        : undefined
     })
     return { history }
   }

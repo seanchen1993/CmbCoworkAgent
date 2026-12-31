@@ -20,7 +20,6 @@ export function createFileJobsBridge(): FileJobsApi {
       remove: (target,id) => ipcRenderer.invoke("file-jobs:qa-remove", target, id),
       release: ticket => ipcRenderer.invoke("file-jobs:qa-release", ticket)
     },
-    readBotDraftDocument: (ticket, inputId) => ipcRenderer.invoke("file-jobs:read-bot-document", ticket, inputId),
     previewOriginal: (ticket, scope, file) => ipcRenderer.invoke("file-jobs:preview-original", ticket, scope, file),
     closeDraftPreview: ticket => ipcRenderer.invoke("file-jobs:close-preview", ticket),
     releaseDraftDocument: ticket => ipcRenderer.invoke("file-jobs:release-document", ticket),

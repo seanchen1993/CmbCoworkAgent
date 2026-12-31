@@ -7,6 +7,7 @@ import { z } from "zod"
 import { ToolMessage } from "@langchain/core/messages"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import type { LocalBotHost } from "./host"
+import { WorkOriginalDeclined } from "./input-files"
 import { BOT_WORK_FOLLOWUP_MAX_SECONDS } from "./task-wakeup"
 import { COMPATIBILITY_TOOL_METADATA_KEY, MAIN_TURN_ONLY_TOOL_METADATA_KEY } from "../agent/runtime-tool-catalog"
 import { WorkInputChanged, WorkUpdateUnavailable } from "./work-update-policy"
@@ -15,6 +16,7 @@ import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import type { BotToolReferences } from "./input-images"
 import { getHookAgentIdFromRequest } from "../hooks/execution-context"
 import type { BotTask } from "../../shared/bots/contracts"
+import type { BotWorkReceipt } from "../../shared/bots/work"
 import { BOT_SKILL_DISPATCH_TOOL } from "../agent/bot-skill-dispatch"
 import { botWorkOperationQuery } from "./desktop-operation"
 import { parseSchedule } from "../../shared/bots/validation"
@@ -22,6 +24,22 @@ import { BotToolRetries, botToolControlMessage } from "./tool-feedback"
 import { WorkImageSelectionRequired } from "./work-input"
 import { acceptedBotDispatch } from "../agent/bot-dispatch-feedback"
 import { isBotHandoffCall } from "../../shared/bots/turn-feedback"
+
+// The worker owns the file message and replay scope. A dispatch acknowledgement
+// may itself become a tool message in the caller's next model request.
+function taskForCaller(task: BotTask) {
+  const { origin } = task
+  if (origin?.kind !== "work" || !(origin.inputFileIds?.length || origin.attachmentDelivery)) return task
+  const { id, botId, threadId, workId, state } = task
+  return { id, botId, threadId, workId, state, message: "", origin: { kind: origin.kind, dispatch: origin.dispatch } }
+}
+
+function workForCaller(receipt: BotWorkReceipt) {
+  const task = taskForCaller(receipt.task)
+  if (task === receipt.task) return receipt
+  const { id, title, threadId, botId } = receipt.work
+  return { work: { id, title, threadId, botId }, task }
+}
 
 const workQueries = new Set([
   "bot_work_input", "bot_work_list", "bot_work_projects", "bot_work_read", "bot_work_search",
@@ -112,7 +130,9 @@ export function createBotWorkTools(
   }).strict()
   const inputFiles = z.array(id).max(MAX_ATTACHMENT_PICKER_FILES).optional().describe(
     (references?.description ?? "Selected input_id values from the current user's attachment blocks.") +
-    " Choose only the attachments this assignment needs. The host transfers their retained bytes. Do not substitute source paths. If images are present, explicitly select the required IDs or pass [] for no attachments."
+    " Request originals needed for analysis or editing. A directory entry alone does not give the task file access. " +
+    "Omit when the provided text suffices. The host asks the user before transfer. " +
+    "For images select the required IDs or pass [] for no attachments. Never substitute paths or retry a denied transfer."
   )
   const invoke = async (
     name: string,
@@ -154,6 +174,8 @@ export function createBotWorkTools(
       return JSON.stringify(envelope)
     } catch (cause) {
       signal.throwIfAborted()
+      if (cause instanceof WorkOriginalDeclined)
+        return JSON.stringify({ kind: "original-transfer-declined", dispatched: false, reason: cause.message })
       if (cause instanceof WorkImageSelectionRequired && callId)
         return botToolControlMessage("work_image_selection_required", { id: callId, name }, cause.attachments)
       if (cause instanceof WorkInputChanged) {
@@ -516,13 +538,33 @@ export function createBotWorkTools(
       }
     ),
     ...(!task.workId ? [tool(
-      async ({ skillName, workId, workQuery, title, goal, workspace, projectQuery, contextMessageIds, schedule, delivery: requirements }, config) =>
+      async ({ skillName, inputFileIds: selected, workId, workQuery, title, goal, workspace, projectQuery, contextMessageIds, schedule, delivery: requirements }, config) =>
         invoke(BOT_SKILL_DISPATCH_TOOL, config, async host => {
           const command = await host.skillDispatchSource(taskId, config.toolCall!.id!, skillName)
           command.delivery = requirements
           signal.throwIfAborted()
           const admitted = host.workToolSource(taskId)
-          const inputFileIds = admitted.origin.kind === "user" ? admitted.origin.allowedInputFileIds ?? [] : []
+          const origin = admitted.origin
+          let inputFileIds = origin.kind === "user" ? origin.allowedInputFileIds ?? [] : []
+          // A typed skill request can name an on-demand document. Its ID only
+          // requests the usual per-target confirmation, never an original grant.
+          if (command.namedSkill && origin.kind === "user") {
+            if (origin.inputFileIds?.length && command.namedSkill.requestId !== admitted.requestId)
+              throw new Error("技能请求已更新，请在当前消息中重新指定附件。")
+            if (origin.attachmentSubmission?.parts && origin.inputFileIds?.length) {
+              if (!origin.attachmentDisplayAdmitted && selected?.length !== 0)
+                throw new Error("当前附件未完整投递，无法转交给技能。")
+              inputFileIds = references?.originalIds ?? []
+              if (!inputFileIds.length && selected === undefined)
+                throw new Error("本轮没有可转交的原件。无需附件时请指定空列表。")
+            }
+            if (selected !== undefined) {
+              const ids = resolveFiles(selected)
+              if (ids.some(id => !inputFileIds.includes(id)))
+                throw new Error("只能选择本条消息中可转交的附件。")
+              inputFileIds = ids
+            }
+          }
           const ref = admitted.origin.kind === "user" ? admitted.origin.workReference : undefined
           if (ref) {
             if (workId && workId !== ref.workId) throw new Error("技能目标与引用的任务不一致。")
@@ -540,8 +582,9 @@ export function createBotWorkTools(
           if (workId && (workspace || projectQuery)) throw new Error("继续已有任务会沿用原工作目录，请勿重新指定目录")
           if (workId && !schedule) {
             const message = goal || "按本次原始请求和所选技能继续处理。"
-            return inputFileIds.length ? host.continueSkillWorkWithFiles(command, workId, message, inputFileIds)
-              : host.continueSkillWork(command, workId, message)
+            return workForCaller(inputFileIds.length
+              ? await host.continueSkillWorkWithFiles(command, workId, message, inputFileIds)
+              : host.continueSkillWork(command, workId, message))
           }
           if (!title) throw new Error(schedule ? "缺少例行名称，尚未保存日程" : "新任务缺少名称，尚未启动")
           if (projectQuery) {
@@ -556,7 +599,8 @@ export function createBotWorkTools(
           }
           signal.throwIfAborted()
           if (schedule) {
-            if (inputFileIds.length || contextMessageIds.length || (admitted.origin.kind === "user" && admitted.origin.attachmentDelivery))
+            if (inputFileIds.length || contextMessageIds.length || (origin.kind === "user" &&
+                (origin.attachmentDelivery || origin.allowedInputFileIds?.length)))
               throw new Error("定时执行需要可重复读取的输入，请提供工作目录中的文件或长期有效的链接。尚未保存日程。")
             const { afterSeconds, ...timing } = schedule
             if (afterSeconds !== undefined && (timing.frequency !== "once" || timing.runAt !== undefined ||
@@ -568,8 +612,8 @@ export function createBotWorkTools(
             return { schedule: { id: saved.id, name: saved.name, enabled: saved.enabled, nextRunAt: saved.nextRunAt,
               timezone: saved.timezone, workId: saved.workId, skillName: saved.explicitSkill?.name } }
           }
-          return host.createWork({ botId: admitted.botId, operationId: command.callId,
-            title, goal: goal || title, contextMessageIds, workspace, inputFileIds }, command)
+          return workForCaller(await host.createWork({ botId: admitted.botId, operationId: command.callId,
+            title, goal: goal || title, contextMessageIds, workspace, inputFileIds }, command))
         }),
       {
         name: BOT_SKILL_DISPATCH_TOOL,
@@ -577,6 +621,8 @@ export function createBotWorkTools(
         description: "Delegate work when the user selected a / skill or explicitly asked to use a named installed skill. For typed requests supply skillName only when the user asks to run it. A mention, quote or exclusion is not a request to run it. Answer questions about a skill in chat. For ordinary assignments use the usual task tools. For future or recurring work supply schedule and title; otherwise dispatch now. For revisions reuse workId or workQuery. Supply the requested workspace or projectQuery directly: the host resolves it and the executor inspects inputs and reads the skill. The host acknowledges acceptance once.",
         schema: z.object({
           skillName: z.string().trim().min(1).max(256).optional().describe("Exact skill name the user asked to run. Omit for a desktop / selection."),
+          inputFileIds: inputFiles.describe((references?.description ?? "Current input_id values.") +
+            " Typed skill requests only. Select needed originals or [] for none. Omission requests confirmation for all transferable files. Desktop / selections stay frozen."),
           remainingRequest,
           finding,
           confirmation,
@@ -618,13 +664,13 @@ export function createBotWorkTools(
           )
           const work = host.projectWorkForModel(receipt.work)
           // A replay may return the original admission after the target rejected or rewrote it.
-          return { work, task: work.goal ? receipt.task : { ...receipt.task, message: "" } }
+          return workForCaller({ work, task: work.goal ? receipt.task : { ...receipt.task, message: "" } })
         }),
       {
         name: "bot_work_create",
         metadata: { [MAIN_TURN_ONLY_TOOL_METADATA_KEY]: true },
         description:
-          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host forwards the original request and selected inputs and validates the workspace. Reuse requestKey after a lost reply.',
+          'Start one independent task for a substantive outcome. Use a project workspace from bot_work_projects when the request identifies a project. Dispatch related parallel assignments together with delivery.review="combine" on each. Set delivery.waitForAll=true for a single joint answer. Use bot_skill_dispatch for a skill explicitly chosen by the user. Otherwise the executor can select matching skills. The host validates the workspace and asks before transferring requested original files. Reuse requestKey after a lost reply.',
         schema: z.object({
           requestKey: key,
           remainingRequest,
@@ -654,11 +700,11 @@ export function createBotWorkTools(
     ),
     tool(
       async ({ requestKey, workId, message, expectedVersion, inputFileIds, delivery: requirements }, config) =>
-        invoke("bot_work_send", config, (host) => {
+        invoke("bot_work_send", config, async (host) => {
           const source = { taskId, callId: config.toolCall!.id!, key: requestKey, delivery: requirements }
-          return inputFileIds?.length
-            ? host.sendWorkWithFiles(source, workId, message, expectedVersion, resolveFiles(inputFileIds))
-            : host.sendWork(source, workId, message, expectedVersion, inputFileIds)
+          return taskForCaller(inputFileIds?.length
+            ? await host.sendWorkWithFiles(source, workId, message, expectedVersion, resolveFiles(inputFileIds))
+            : host.sendWork(source, workId, message, expectedVersion, inputFileIds))
         }),
       {
         name: "bot_work_send",

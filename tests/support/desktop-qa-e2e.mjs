@@ -46,7 +46,8 @@ export async function verifyWordSelection(context, word, add, send, capture) {
   const before = requests.length
   const start = performance.now()
   await add(editor, chat, "mixed.docx", word)
-  if (!process.argv.includes("--demand")) await waitForPreflight(chat)
+  const demand = process.argv.includes("--demand") || process.argv.includes("--bot-demand")
+  if (!demand) await waitForPreflight(chat)
   const ready = performance.now()
   await chat.getByRole("button", { name: "预览文档 mixed.docx", exact: true }).click()
   const draft = page.locator("[data-attachment-preview]")
@@ -81,7 +82,7 @@ export async function verifyWordSelection(context, word, add, send, capture) {
   assert.doesNotMatch(raw, /data:image/)
   assert.equal(calls[0].tools.some(t => t.function.name === "read_attachment_text"), false)
   assert.ok(calls[0].tools.some(t => t.function.name === "view_attachment_image"))
-  if (process.argv.includes("--demand")) assert.doesNotMatch(raw, /Row [1-4]/)
+  if (demand) assert.doesNotMatch(raw, /Row [1-4]/)
   else assert.match(raw, /originalImageCount\\?":4/)
 
   const opening = performance.now()

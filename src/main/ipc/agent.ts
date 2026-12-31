@@ -6558,7 +6558,7 @@ export function registerAgentHandlers(
     const service = incarnation && getDesignCapabilities?.()
     return service && incarnation ? { service, caller: { threadId, incarnation } } : undefined
   }
-  async function desktopFileTurn(
+  async function localFileTurn(
     window: BrowserWindow, threadId: string, modelId: string,
     docs: import("../desktop-reader/inline").InlineDocuments | undefined, validate: () => void
   ): Promise<import("../file-runtime/graph").FileTurn | undefined> {
@@ -6567,7 +6567,7 @@ export function registerAgentHandlers(
     const runtime = await import("../file-runtime/ipc")
     if (!runtime.runtimeAvailable()) return
     const checkWindow = runtime.bindFileWindow(window, getChatWindow)
-    return { owner: window, threadId, modelId, source: "desktop", hasInputs: !!docs,
+    return { owner: window, threadId, modelId, source: docs?.source ?? "desktop", hasInputs: !!docs,
       check() {
         validate()
         checkWindow()
@@ -6590,7 +6590,7 @@ export function registerAgentHandlers(
     check()
     if (key === "generate") {
       if (hasDelivery) return
-      return { fileTurn: await desktopFileTurn(window, threadId, modelId, undefined, check) }
+      return { fileTurn: await localFileTurn(window, threadId, modelId, undefined, check) }
     }
     // A checkpoint identifies a directory, never grants access. Re-open only
     // a live, confirmed receipt under the current thread, project and model.
@@ -6603,7 +6603,7 @@ export function registerAgentHandlers(
     })
     check()
     if (!inlineDocuments) return
-    return { inlineDocuments, fileTurn: await desktopFileTurn(window, threadId, modelId, inlineDocuments, check) }
+    return { inlineDocuments, fileTurn: await localFileTurn(window, threadId, modelId, inlineDocuments, check) }
   }
   currentChatWindow = getChatWindow
   console.log("[Agent] Registering agent handlers...")
@@ -7490,8 +7490,9 @@ export function registerAgentHandlers(
             messageControlsEnabled && allowsForcedCoordinatorRequests(initialInvokeMetadata)
         }
       )
-      const selectedTurn = runExecutionContext.source !== "bot" &&
-        hasNarrowedAttachmentSelection(request.attachmentInputs?.files ?? [])
+      const selectedTurn = runExecutionContext.source === "bot"
+        ? runExecutionContext.botSelectedInput === true
+        : hasNarrowedAttachmentSelection(request.attachmentInputs?.files ?? [])
       // Reject before persisting a prefix mode change or claiming worker notifications.
       if (selectedTurn && initialInvokeCoordinatorRequest.enabled) {
         safeSendToWindow(window, channel, { type: "error", error: COORDINATOR_SELECTION_ERROR })
@@ -10058,8 +10059,27 @@ export function registerAgentHandlers(
             }
           }
           let inlineDocuments: import("../desktop-reader/inline").InlineDocuments | undefined
-          // Bot dispatch and checkpoint recovery use their own frozen delivery, not desktop document grants.
-          if (runExecutionContext.source !== "bot") {
+          if (runExecutionContext.source === "bot") {
+            // A checkpoint is an internal invocation, but the host can still bind the
+            // original admitted turn. Never interpret a continuation cue as new input.
+            const resume = !!(resumeCheckpointId || continueBotTaskCheckpointId)
+            if (!selectedTurn && !runGoalId && (!isInternalNotificationTurn || resume) &&
+                effectiveAgentMode !== "coordinator") {
+              inlineDocuments = runExecutionContext.botInlineDocuments?.()
+            }
+            const expected = frozenAttachment?.textPlan?.selections?.filter(item => item.deferredProjection?.onDemand)
+            if (expected?.length && (!inlineDocuments ||
+                inlineDocuments.files.filter(file => !file.batch && file.unscanned).length !== expected.length))
+              throw new Error("无法核对这批文档的读取权限，请重新添加后再试。")
+            if (inlineDocuments) {
+              inlineDocuments.notice = sendHookNotice
+              // The Bot streams via a shim. Bind execution to the real local chat window.
+              const owner = getChatWindow()
+              if (owner && effectiveModelId && !isActiveManagedRunSession(threadId)) {
+                fileTurn = await localFileTurn(owner, threadId, effectiveModelId, inlineDocuments, throwIfInvokeAborted)
+              }
+            }
+          } else {
             if (!selectedTurn && !runGoalId && !isInternalNotificationTurn && !resumeCheckpointId &&
                 !continueBotTaskCheckpointId && effectiveAgentMode !== "coordinator") {
               if (allowDesktopImages && originalUserRequest && !managedExecution &&
@@ -10108,7 +10128,7 @@ export function registerAgentHandlers(
                   !frozenAttachment && !expectedReader && !getDb().exec(
                     "SELECT 1 FROM thread_messages WHERE thread_id=? AND role='user' AND desktop_attachment_preview IS NOT NULL LIMIT 1",
                     [threadId])[0]?.values.length)) {
-                fileTurn = await desktopFileTurn(window, threadId, effectiveModelId, inlineDocuments, () => {
+                fileTurn = await localFileTurn(window, threadId, effectiveModelId, inlineDocuments, () => {
                   throwIfInvokeAborted()
                   runExecutionContext.validateChatDocument?.()
                 })

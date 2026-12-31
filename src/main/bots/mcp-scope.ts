@@ -7,8 +7,8 @@ type BotMcpRole = "communication" | "execution"
 function isWorkbenchComputer(
   tool: Pick<McpCapabilityTool, "providerKey" | "providerDisplayName" | "toolName">
 ): boolean {
-  return /browser|playwright|puppeteer|selenium|computer/i.test(
-    `${tool.providerKey} ${tool.providerDisplayName} ${tool.toolName}`
+  return [tool.providerKey, tool.providerDisplayName, tool.toolName].some(name =>
+    /browser|playwright|puppeteer|selenium|computer|chrome[-_ ]?devtools/i.test(name)
   )
 }
 

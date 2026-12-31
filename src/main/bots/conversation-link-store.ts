@@ -297,6 +297,7 @@ export class BotWorkConversationJournal {
       if (record.state !== "detached") {
         this.assertIdle(botId, workId)
         this.save(workId, { ...record, state: "detached" }, !retainThreadClaim)
+        this.owner.revokeAttachmentQa({ work: workId })
         this.db.run("UPDATE bot_work_items SET state='completed' WHERE id=?", [workId])
       }
       return this.owner.getWork(botId, workId)

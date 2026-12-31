@@ -746,8 +746,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await privateEditor.press("Enter")
   const privateTurn = await waitForCall(requests, privateQuestion, "image-history")
   if (formats) {
-    assert.equal(privateTurn.filter(part => part.type === "image_url").length, 4)
-    await checkPagedFigures(privateTurn.filter(part => part.type === "image_url").slice(0, 2))
+    assert.equal(privateTurn.filter(part => part.type === "image_url").length, 2)
     await checkPagedFigures(privateTurn)
     await privateChat.getByRole("button", { name: "查看文件信息 payload.bin · 仅发文件名和大小" }).first().waitFor()
   }
@@ -820,7 +819,7 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   await consent.getByText("部分成员收不到图片", { exact: true }).waitFor()
   await consent.getByRole("button", { name: "确认发送", exact: true }).click()
   const visual = await waitForCall(requests, groupQuestion, "image-history")
-  assert.equal(visual.filter(part => part.type === "image_url").length, formats ? 6 : 2)
+  assert.equal(visual.filter(part => part.type === "image_url").length, formats ? 3 : 1)
   assert.match(JSON.stringify(visual.filter(part => part.type === "text")), /Row 1/)
   const v = visual.findIndex(part => part.type === "image_url")
   assert.match(JSON.stringify(visual.slice(0, v)), /B mixed file job report/)
@@ -831,16 +830,15 @@ export async function verifyBotJobs({ page, png, requests, baseUrl, large = fals
   assert.doesNotMatch(JSON.stringify(text), /image_url|data:image/)
   if (formats) {
     for (const body of [visual, text]) checkFormats(body, "D2_GROUP_SOURCE")
-    await checkPagedFigures(visual.filter(part => part.type === "image_url").slice(2, 4))
     await checkPagedFigures(visual)
     await page.locator(".bot-group-message").getByRole("button", { name: "查看文件信息 payload.bin · 仅发文件名和大小" }).first().waitFor()
   }
   if (large) {
     // Both models reserve output, safety, history and the minimum question allowance.
-    // The vision recipient receives both the embedded and standalone images.
+    // Only the vision recipient pays for the independent image.
     const available = Math.floor((64_000 - 2048 - 1000) * 0.8) - 2048
     const length = body => JSON.stringify(body).match(/D1_GROUPx+D1_LONG_BODYz+/)?.[0].length
-    assert.equal(length(visual), available - 2 * 128 - "Row 1【图 1】".length)
+    assert.equal(length(visual), available - 128 - "Row 1".length)
     assert.equal(length(text), available - "Row 1".length)
     console.log("Large group HTTP text units", length(visual), length(text))
   }
@@ -1015,12 +1013,7 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await editor.press("Control+z")
     await preview.click({ timeout: 10000 })
-    const article = region.locator("article")
-    await article.getByText(/^1234567890/).first().waitFor({ timeout: 8000 })
-    assert.ok(await article.evaluate(node => {
-      node.scrollTop = node.scrollHeight
-      return node.scrollTop > 0 && node.textContent.endsWith("UNDO_TAIL")
-    }))
+    await scrollTextPreviewToEnd(region, "1234567890")
     await region.getByText(/UNDO_TAIL/).first().waitFor({ timeout: 8000 })
     await composer.getByRole("button", { name: "移除附件 " + longName }).click()
     await region.waitFor({ state: "hidden" })
@@ -1072,7 +1065,7 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   assert.equal(await prompt(), "none")
   assert.equal(await editor.locator("[data-bot-attachment]").count(), 3)
   if (kind === "group") {
-    await composer.getByRole("status").filter({ hasText: "省略 3 张图" }).waitFor()
+    await composer.getByRole("status").filter({ hasText: "省略 1 张图" }).waitFor()
   } else {
     await waitForPreflight(composer)
   }
@@ -1097,12 +1090,12 @@ async function verifyBotCardInput(page, composer, png, requests, kind, releasePr
   await page.keyboard.press("Enter")
   if (kind === "group") {
     await confirmation.waitFor({ timeout: 10000 })
-    assert.match(await confirmation.innerText(), /省略 3 张图/)
+    assert.match(await confirmation.innerText(), /省略 1 张图/)
     await confirmation.getByRole("button", { name: /确认发送|不带图片发送/ }).click()
   }
   const body = await waitForCall(requests, question, "image-history")
-  assert.equal(body.filter(part => part.type === "image_url").length, 3)
-  const image = body.findLastIndex(part => part.type === "image_url")
+  assert.equal(body.filter(part => part.type === "image_url").length, 1)
+  const image = body.findIndex(part => part.type === "image_url")
   assert.match(JSON.stringify(body.slice(0, image)), /Row 1[\s\S]*Row 1/)
   assert.ok(body.slice(image + 1).some(part => part.text?.includes(question)),
     "typed question must follow the independent picture, before any tool hints")

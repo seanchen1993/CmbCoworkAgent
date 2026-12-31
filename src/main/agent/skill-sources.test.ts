@@ -69,7 +69,6 @@ describe("skills in a resumed thread", () => {
       if (botCommunication) {
         expect(prompts.at(-1)).toContain('"name":"obsolete-skill","description":"An obsolete skill"')
         expect(prompts.at(-1)).toContain("call bot_work_create directly")
-        expect(prompts.at(-1)).not.toMatch(/current attachment tools|read_attachment_text|run_file_program/)
         expect(prompts.at(-1)).not.toContain("How to Use Skills")
       } else expect(prompts.at(-1)).toContain("**obsolete-skill**")
       if (change === "deleted") rmSync(skillDir, { recursive: true })

@@ -107,6 +107,36 @@ describe("Bot connector scope", () => {
 })
 
 describe("Bot application grants", () => {
+  it.each(["communication", "execution"] as const)(
+    "keeps Chrome DevTools out of the picker and rejects old grants in %s", async role => {
+      const connectors = ["Chrome DevTools", "chrome-devtools-mcp", "Chrome_DevTools", "ChromeDevTools",
+        "Internal", "Chrome Reports", "DevTools Notes"].map((name, i) => ({
+        id: i === 4 ? "chrome-devtools" : "id-" + i, name, enabled: true, kind: "stdio" as const,
+        createdAt: "", updatedAt: "", command: "unused"
+      }))
+      const tools: McpCapabilityTool[] = connectors.map(({ id, name }) => ({
+        capabilityId: "list:" + id, toolId: "old_" + id, providerKey: id, providerDisplayName: name,
+        providerAlias: id, toolName: "list_pages", visibility: "lazy"
+      }))
+      const invoke = vi.fn()
+      const scope = createBotMcpScope({
+        listTools: async () => tools,
+        getSnapshot: async () => ({ fingerprint: "test", tools }),
+        getTool: async id => tools.find(t => t.toolId === id || t.capabilityId === id) ?? null,
+        invoke, invalidate: vi.fn(), close: vi.fn()
+      }, role, () => connectors.map(c => c.id))
+      const allowed = tools.slice(5)
+      expect(botConnectorChoices(connectors).map(c => c.id)).toEqual(allowed.map(t => t.providerKey))
+      expect(await scope.listTools()).toEqual(allowed)
+      expect((await scope.getSnapshot!()).tools).toEqual(allowed)
+      for (const tool of tools.slice(0, 5)) {
+        expect(await scope.getTool(tool.capabilityId)).toBeNull()
+        await expect(scope.invoke(tool.toolId, {})).rejects.toThrow("共享电脑")
+      }
+      expect(invoke).not.toHaveBeenCalled()
+    }
+  )
+
   it("returns only picker metadata and leaves workbench services out", () => {
     const remote = {
       id: "remote", kind: "remote" as const, name: "Docs", enabled: true, createdAt: "", updatedAt: "",

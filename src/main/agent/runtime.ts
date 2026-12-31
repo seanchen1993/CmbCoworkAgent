@@ -6207,7 +6207,7 @@ export async function createAgentRuntime(options: CreateAgentRuntimeOptions): Pr
   }
   const fileTurn = options.fileTurn
   const fileProgram = fileTurn && fileTurn.modelId === customConfig.ref && fileTurn.threadId === threadId &&
-    !sideConversationLifetime && !isCoordinatorMode && !managedExecution && fileTurn.source === "desktop" && !options.agentId &&
+    !sideConversationLifetime && !isCoordinatorMode && (!managedExecution || (fileTurn.source === "bot" && !!inline)) && !options.agentId &&
     !options.selectedTurnId && !options.worktreeIsolation && !options.botSkillDispatch && !options.botResultReport &&
     !options.botResultReview && !options.canvasContext && !options.filesystemAccess &&
     !["load_workspace_dependencies","run_file_program"].some(name=>runtimeBlockedToolNames.has(name) ||

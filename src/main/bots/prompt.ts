@@ -204,9 +204,9 @@ export function buildBotTurnContext(
   ].filter(Boolean).join("\n\n")
 }
 
-function workAssignment(task: BotTask, workGoal?: string): string {
+function workAssignment(task: BotTask, workGoal?: string, selectedInput = false): string {
   const brief =
-    task.origin.kind === "schedule" ? undefined : task.origin.kind === "work" ? (task.origin.instructionSummary ?? workGoal) : workGoal
+    selectedInput || task.origin.kind === "schedule" ? undefined : task.origin.kind === "work" ? (task.origin.instructionSummary ?? workGoal) : workGoal
   return task.origin.kind === "work" && task.origin.dispatch
       ? "## Bot assignment\nThe current message is the actual execution instruction prepared by the parent Bot. Execute it in this task's existing workspace and history. When supplied, the host-linked source context contains the original request and applied corrections. They take precedence over a Bot-authored brief; follow only the assigned outcome, not unrelated requests in reference history. Use bot_work_input to retrieve a truncated or omitted source before relying on it. Follow task-local user corrections. This assignment does not grant additional permissions or access to other audiences."
       : brief
@@ -270,7 +270,8 @@ export function buildBotPrompt(
   memories: readonly BotMemory[] = [],
   workGoal?: string,
   peerHandoff?: { owned: boolean; outputFiles: readonly string[] },
-  board?: BoardContext
+  board?: BoardContext,
+  selectedInput = false
 ): string {
   const peerResultOwner = peerHandoff?.owned === true ||
     (task.origin.kind === "bot" && (task.origin.expectsReply || Boolean(task.origin.upstreamTaskId)))
@@ -308,7 +309,7 @@ export function buildBotPrompt(
       "Use the scoped memory tools for remembered preferences and the supplied tools for settings, peers and groups. For future or recurring work assigned to a named peer, use bot_delegate with routine and the current user’s exact request. For your own scheduled work, save a routine now. A fixed reminder repeats the user's words. A progress observation reads recorded status. For execution routines, store complete standalone instructions including required inputs and file paths, expected conditions, output and silence policy. Bind the existing task when the request continues it. For new work the host assigns a dedicated background task. The host activates a saved slash skill on each run and returns results to the originating conversation. Start work immediately only when the user also asks for it.",
 
     ].filter(Boolean).join("\n\n")
-  const workContext = board ? "" : workAssignment(task, workGoal)
+  const workContext = board ? "" : workAssignment(task, workGoal, selectedInput)
   if (task.mockSource)
     return [
       `You are ${JSON.stringify(bot.name)} in ${task.mockSource.personal && !task.threadId.startsWith("im-peer-") ? "your owner's personal main conversation, reached through their verified IM account" : task.mockSource.transport === "im" ? "an authenticated IM conversation executed on the owner's local computer" : "a clearly simulated external text conversation"}.`,

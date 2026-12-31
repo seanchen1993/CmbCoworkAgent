@@ -25,6 +25,7 @@ type Grant = {
 export function desktopAttachmentEnabled(scope: FileJobScope) {
   return (
     process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" &&
+    scope.entry !== "bot-new" &&
     !scope.previewOnly &&
     !!enabledSelectionEntry(scope)
   )
@@ -39,13 +40,27 @@ export function isDeferredDocumentEnabled(scope: FileJobScope): boolean {
   )
 }
 
+/** A new Bot's private snapshot may be prepared before the first message.
+ * Only a bound task may later obtain model access to it. */
+export function isDeferredBotEnabled(scope: FileJobScope): boolean {
+  return scope.kind === "bot" && process.env.CMB_ATTACHMENT_ON_DEMAND === "1" &&
+    process.env.CMB_DESKTOP_ATTACHMENT_QA_DISABLED !== "1" && !scope.previewOnly &&
+    scope.fairText === true && !!enabledSelectionEntry(scope) &&
+    (scope.entry !== "bot-new" || !!enabledSelectionEntry({
+      ...scope, entry: scope.groupId ? "bot-group" : "bot-private"
+    }))
+}
+
 export function enabledSelectionEntry(scope: FileJobScope) {
   const entry = scope.entry
   if (!entry || !scope.fairText || process.env.CMB_ATTACHMENT_D41_DISABLED === "1") return
   const disabled = process.env.CMB_ATTACHMENT_V2_DISABLED?.split(",").map((name) => name.trim())
   if (disabled?.includes("all") || disabled?.includes(entry)) return
-  if (scope.kind !== "thread") return
-  return entry === "ordinary" || entry === "project" || entry === "feature" ? entry : undefined
+  if (scope.kind === "thread")
+    return entry === "ordinary" || entry === "project" || entry === "feature" ? entry : undefined
+  if (scope.kind !== "bot") return
+  if (entry === "bot-new" && !scope.workId) return entry
+  return entry === (scope.groupId ? "bot-group" : "bot-private") ? entry : undefined
 }
 
 /** Separate from D4.1 so a large draft or PDF preview cannot displace its text candidates.

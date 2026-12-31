@@ -4,7 +4,7 @@ import { continuesRecord, type GrantedDocument } from "../attachment-reader/roun
 export const unavailableText = "无法继续读取原件。如需核对全文，请重新添加文件或按章节发送。"
 
 export function completeDirectText(file: FileAttachment) {
-  return !!file.deferredDelivery && !file.fileInfoOnly &&
+  return !!(file.deferredDelivery || file.botDocumentVersion === 2) && !file.fileInfoOnly &&
     !file.onDemand && !file.inlineKey && !file.truncated &&
     !!file.content.trim() && (file.selection?.text === "auto" || file.selection?.text === "all")
 }

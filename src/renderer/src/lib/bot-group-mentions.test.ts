@@ -8,8 +8,25 @@ import {
   groupMessageRecipients,
   validGroupMentions
 } from "./bot-group-mentions"
-import { displayedGroupMentions } from "./bot-group-mentions"
+import { displayedGroupMentions, groupCardBody } from "./bot-group-mentions"
 import { cleanUserAttachmentContentForDisplay } from "../../../shared/user-attachment-display"
+
+it("removes only generated group labels, keeping literal filenames, duplicate cards and mentions", () => {
+  const label = "📎 甲.txt"
+  const raw = label.repeat(3) + "@乙"
+  const message = {
+    text: raw, authorBotId: null, attachmentLayoutVersion: 2 as const,
+    inputFileNames: ["甲.txt", "甲.txt"], inputLabelStarts: [0, label.length * 2],
+    mentions: [{ botId: "b", label: "乙", start: raw.length - 2, end: raw.length }]
+  }
+  const body = groupCardBody(message)
+  expect(body.text).toBe(label + "@乙")
+  expect(body.mentions[0].start).toBe(label.length)
+  expect(message.mentions[0].start).toBe(raw.length - 2)
+  expect(groupCardBody({ ...message, inputLabelStarts: [0, 1] }).text).toBe(raw)
+  expect(groupCardBody({ ...message, inputLabelStarts: undefined }).text).toBe(raw)
+  expect(groupCardBody({ ...message, authorBotId: "bot" }).text).toBe(raw)
+})
 
 it("projects mention offsets past attachment labels without binding mentions inside attachment contents", () => {
   const raw = '@甲 请核对\n\n<attachment filename="原件.csv">@甲,42</attachment>'

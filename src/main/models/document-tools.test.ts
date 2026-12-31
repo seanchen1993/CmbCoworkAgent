@@ -73,6 +73,18 @@ describe("document routes", () => {
     expect(documentToolsFor(config.ref)).toBe("none")
   })
 
+  it("uses direct text for new uploads while retaining the independent viewer without a runner", () => {
+    lookup.mockReturnValue({ ...config, documentTools: "image", inputModalities: ["text", "image"] })
+    available.mockReturnValue(false)
+    try {
+      expect(documentToolsFor(config.ref, "program")).toBe("none")
+      expect(documentToolsFor(config.ref)).toBe("image")
+    } finally {
+      available.mockReturnValue(true)
+    }
+    expect(documentToolsFor(config.ref, "program")).toBe("image")
+  })
+
   it("preserves verified image capability without giving it to proxies or lookalikes", () => {
     const deep = { ...config, model: "deepseek-v4-flash", baseUrl: "https://api.deepseek.com" }
     lookup.mockReturnValue(deep)

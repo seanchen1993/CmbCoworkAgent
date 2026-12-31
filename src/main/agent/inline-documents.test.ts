@@ -126,7 +126,7 @@ function graph(fixture: ReturnType<typeof setup>, budget = 16000, skills: Attach
   })
 }
 
-it.each(["desktop"] as const)(
+it.each(["bot", "desktop"] as const)(
   "bounds a 64-batch %s directory and grants only visible positions", async source => {
     const fixture = setup(source)
     fixture.options.attachmentDelivery = undefined
@@ -139,6 +139,8 @@ it.each(["desktop"] as const)(
     const requests = mockResponses({ name: viewImage, args: { position: 512, figureId: 1 } })
     await graph(fixture, 3000).invoke({ messages: [new HumanMessage("你好")] })
     const initial = JSON.stringify(requests[0].messages)
+    expect(initial).not.toContain("不要交办后台任务")
+    expect(initial.includes("inputFileIds")).toBe(source === "bot")
     expect(initial).toContain("audit-1.xlsx")
     expect(initial).toContain("未列出")
     expect(initial).not.toContain("audit-512.xlsx")
@@ -153,7 +155,7 @@ it.each(["desktop"] as const)(
 
 it("keeps the active guide in a long conversation when it still fits", async () => {
   const requests = mockResponses()
-  const fixture = setup()
+  const fixture = setup("bot")
   const state = await graph(fixture, 16000, "# ACTIVE_GUIDE").invoke({
     messages: [new HumanMessage("A".repeat(52000)), new HumanMessage("check the file")]
   })
@@ -166,7 +168,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-it.each(["desktop"] as const)(
+it.each(["desktop", "bot"] as const)(
   "activates only the requested historical %s format before reading, including parallel calls",
   async (source) => {
     const fixture = setup(source)
@@ -211,14 +213,13 @@ it.each(["desktop", "bot"] as const)(
   "keeps %s grants on their originating root and thread",
   (source) => {
     const { options, documents } = setup(source)
-    if (source === "bot") expect(setup(source).bind()).toBeUndefined()
     const resolve = (transport: "desktop" | "bot" | "im" | "scheduler" | "heartbeat") =>
       prepareStandardThreadRuntimeFactory({
         source: transport,
         runLease: { owner: "desktop", runId: "run" },
         baseOptions: options
       }).optionsForModel().inlineDocuments
-    expect(resolve(source)).toBe(source === "desktop" ? documents : undefined)
+    expect(resolve(source)).toBe(documents)
     for (const other of ["desktop", "bot", "im", "scheduler", "heartbeat"] as const)
       if (source !== other) expect(resolve(other)).toBeUndefined()
     options.threadId = "other"
@@ -229,8 +230,8 @@ it.each(["desktop", "bot"] as const)(
   }
 )
 
-it("keeps desktop attachment context on the user turn after an internal reminder", async () => {
-  const f = setup()
+it.each(["desktop", "bot"] as const)("keeps %s attachment context on the user turn after an internal reminder", async source => {
+  const f = setup(source)
   const requests = mockResponses(
     { name: viewImage, args: { position: 2, figureId: 2 } },
     { name: viewImage, args: { position: 2, figureId: 1 } }
@@ -280,7 +281,7 @@ it("rejects changed routes, revoked grants and excluded execution contexts", () 
   expect(() => bound.check()).toThrow("revoked")
 })
 
-it.each(["desktop"] as const)("distinguishes %s document figures from a separate PNG", async source => {
+it.each(["desktop", "bot"] as const)("distinguishes %s document figures from a separate PNG", async source => {
   const f = setup(source)
   f.documents.files = [{ name: "report.docx", position: 1, imageCount: 14 }]
   f.options.attachmentDelivery!.mode = "images"
@@ -289,7 +290,7 @@ it.each(["desktop"] as const)("distinguishes %s document figures from a separate
   const ref = { id: "image", filename: "chart.png", slot: 0, layoutVersion: 2 as const }
   f.options.chatImageMessageScope = { source, messageId: "mixed" }
   vi.spyOn(chatImages, "boundChatImageReceipt").mockReturnValue({
-    images: [ref]
+    images: [ref], source: source === "bot" ? source : undefined
   })
   vi.spyOn(chatImages, "getChatImageSize").mockReturnValue(3)
   vi.spyOn(chatImages, "readChatImage").mockResolvedValue({ type: "image_url", image_url: { url: direct } })
@@ -380,7 +381,7 @@ it.each([
   { vision: true, budget: 3000 },
   { vision: true, budget: 32000 }
 ])("projects only the requested figure (vision $vision, window $budget)", async ({ vision, budget }) => {
-  const f = setup()
+  const f = setup("bot")
   if (budget === 3000) f.config.imageInputLimits = { estimatedTokensPerImage: 128 }
   if (budget === 32000) f.config.imageInputLimits = { estimatedTokensPerImage: 17000 }
   const png = (background: string) =>
@@ -464,9 +465,9 @@ it("reports insufficient room for parallel figures without invalidating the gran
 
 it.each([
   ["desktop", true, "能看到这个pdf的内容"],
-  ["desktop", true, "请核对 PDF 最后一页"],
+  ["bot", true, "请核对 PDF 最后一页"],
   ["desktop", false, "PDF 第 7 页写了什么？"],
-  ["desktop", true, "不要读取 PDF 最后一页"],
+  ["bot", true, "不要读取 PDF 最后一页"],
   ["desktop", true, "PDF 第 2 页和第 3 页"]
 ] as const)("never speculatively reads %s PDF pages from question text (vision %s, %s)", async (route, vision, question) => {
   const f = setup(route)
@@ -533,7 +534,7 @@ it("keeps the actual PDF image tool available when a whole-file request has no t
 }, 15000)
 
 it("describes an actual PDF page render without claiming an embedded picture count", async () => {
-  const f = setup()
+  const f = setup("bot")
   const bytes = visualPdf(2)
   f.options.inlineDocuments = createInlineDocuments({
     ...f.documents,
@@ -566,7 +567,7 @@ it.each(["budget", "textOnly"] as const)("does not suggest unavailable PDF page 
   expect(raw).not.toContain(viewImage)
 })
 
-for (const source of ["desktop"] as const) it.each(["docx", "xlsx", "csv", "pdf", "pptx", "svg", "txt", "zip", "bin"])(
+for (const source of ["desktop", "bot"] as const) it.each(["docx", "xlsx", "csv", "pdf", "pptx", "svg", "txt", "zip", "bin"])(
   "offers the " + source + " original directly without text tools or a hidden sweep (%s)", async ext => {
     const f = setup(source)
     const review = vi.fn()
@@ -589,7 +590,7 @@ for (const source of ["desktop"] as const) it.each(["docx", "xlsx", "csv", "pdf"
   }
 )
 
-it.each(["desktop"] as const)("does not grant a stale %s text call or sweep when programming is unavailable", async source => {
+it.each(["desktop", "bot"] as const)("does not grant a stale %s text call or sweep when programming is unavailable", async source => {
   const f = setup(source)
   const review = vi.fn()
   f.documents.review = review

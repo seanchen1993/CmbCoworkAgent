@@ -18,10 +18,10 @@ import { visualDocx, visualXlsx, visualPdf, visualPptx } from "./support/documen
 import { useDiskAttachments, diskTransfer, waitForPreflight, previewDocumentImages, scrollTextPreviewToEnd, verifyBotJobs, verifyFileJobs, verifyInlineAttachment, verifyProjectJobs } from "./support/file-jobs-e2e.mjs"
 import { openBotChats } from "./support/open-bot-chats.cjs"
 const root = resolve(import.meta.dirname, "..")
-const demand = process.argv.includes("--demand")
+const demand = process.argv.includes("--demand") || process.argv.includes("--bot-demand")
 const viewerPerf = process.argv.includes("--viewer-perf")
 const xlsxHidden = process.argv.includes("--xlsx-hidden")
-const deferred = demand || viewerPerf || process.argv.includes("--bot-demand") || process.argv.includes("--deferred")
+const deferred = demand || viewerPerf || process.argv.includes("--deferred")
 const desktopQa = deferred || process.argv.includes("--desktop-qa")
 const botStopEarly = process.argv.includes("--bot-stop-early")
 const botLibrary = process.argv.includes("--bot-library")
@@ -42,7 +42,7 @@ const baseline = process.argv.includes("--fair-baseline")
 const fairFiles = baseline || process.argv.includes("--fair-files")
 const onlyFileJobs = process.argv.includes("--file-jobs")
 const matrixOnly = process.argv.includes("--attachment-matrix")
-const botMatrixOnly = process.argv.includes("--bot-matrix") || process.argv.includes("--bot-demand")
+const botMatrixOnly = process.argv.includes("--bot-matrix")
 const profile = await mkdtemp(join(tmpdir(), "chat-attachment-e2e-"))
 useDiskAttachments(profile)
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -322,6 +322,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
   let finishPrivate
   const privateReplyGate = new Promise(resolve => { finishPrivate = resolve })
   const skillWorkerGate = new Promise(resolve => { releaseSkillWorker = resolve })
+  const dispatchedTransfers = new Set()
   const serve = tls ? handler => httpsServer({ key: tls.key, cert: tls.cert }, handler) : createServer
   const server = serve(async (request, response) => {
     try {
@@ -378,11 +379,21 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         message.content.some(part => part.type === "image_url" &&
           part.image_url.url.startsWith("data:image/webp;base64,")))
       const skillTurn = request.url?.startsWith("/routed/v1/") && body.model === "routed-attachment"
+      const transfer = (botMatrixOnly || process.argv.includes("--bot-transfer")) && JSON.stringify(latest ?? "").match(/TRANSFER_(DENY|ALLOW)/)?.[0]
+      const original = transfer && !dispatchedTransfers.has(transfer) &&
+        body.tools?.some(t => t.function?.name === "bot_work_create")
+      if (original) dispatchedTransfers.add(transfer)
+      if (botMatrixOnly && transfer) {
+        const visible = await app.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows().some(win => win.isVisible()))
+        console.log("Fixture transfer", transfer, { visible, dispatched: !!original,
+          available: !!body.tools?.some(t => t.function?.name === "bot_work_create") })
+      }
       const revisit = typeof latest === "string" && latest.includes(revisitQuestion) &&
         body.messages.at(-1)?.role === "user" && body.tools?.some(tool => tool.function?.name === "bot_work_input")
       const view = typeof latest === "string" && latest.includes(viewQuestion) &&
         body.messages.at(-1)?.role === "user" && body.tools?.some(tool => tool.function?.name === "view_image")
-      const dispatch = view || revisit || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
+      const dispatch = original || view || revisit || (skillTurn && body.tool_choice?.function?.name === "bot_skill_dispatch")
       if (skillTurn && !dispatch && body.messages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === "image_url")))
         await skillWorkerGate
       // A group participant may end its task with (pass); this fixture asks for no public artifact.
@@ -396,14 +407,19 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const content = livePrivate ? "Private card reply completed." : noPublicReply ? "(pass)" : answer
       // Reusing a provider message ID replaces an earlier turn in the tool loop.
       const base = { id: `inline-image-reply-${requestId}`, created: 1, model: body.model }
-      const toolCall = view
+      const toolCall = original ? { id: "call-" + transfer, type: "function", function: {
+        name: "bot_work_create", arguments: JSON.stringify({ title: "Edit " + transfer,
+          goal: "WORK_ONLY_" + transfer, requestKey: "edit-" + transfer, inputFileIds: ["document-1"] })
+      } } : view
         ? { id: "call-view", type: "function", function: {
             name: "view_image", arguments: JSON.stringify({ source: "previous" }) } }
         : revisit
         ? { id: "call-revisit", type: "function", function: {
             name: "bot_work_input", arguments: JSON.stringify({ previousImages: true }) } }
         : { id: "call-attachment-dispatch", type: "function", function: {
-            name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection", confirmation: {
+            name: "bot_skill_dispatch", arguments: JSON.stringify({ title: "A2 fixture inspection",
+              ...(raw.includes("D42_WORK_REQUEST") ? { remainingRequest: { kind: "answer", quote: "顺便回答1+1" } } : {}),
+              confirmation: {
               kind: "new", text: "I will inspect the selected report." } }) } }
       const message = dispatch ? { role: "assistant", content: null, tool_calls: [toolCall] } : { role: "assistant", content }
       const finishReason = dispatch ? "tool_calls" : "stop"
@@ -454,7 +470,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
       const { verifyHiddenWorkbook } = await import("./support/xlsx-hidden-e2e.mjs")
       return await verifyHiddenWorkbook({ app, page, workspacePath, requests: modelRequests, deferred })
     }
-    if (desktopQa && !botMatrixOnly) {
+    if (desktopQa) {
       const { verifyDesktopQa } = viewerPerf
         ? { verifyDesktopQa: (await import("./support/viewer-performance-e2e.mjs")).verifyViewerPerformance }
         : deferred
@@ -516,12 +532,11 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     }, { title, workspacePath })
     if (botMatrixOnly) {
       await configureTextEndpoint(page, server.address().port)
-      await verifyBotTextDelivery(page, bytes, modelRequests)
-      // A deferred desktop draft may never be linked as a Bot excerpt.
-      if (!deferred) await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
-      for (const request of modelRequests)
-        assert.ok(!request.tools?.some(t => ["run_file_program", "read_attachment_text", "view_attachment_image"]
-          .includes(t.function?.name)), "Bot must use its original delivery path")
+      const { withTransferProbe } = await import("./support/bot-transfer-probe.mjs")
+      await withTransferProbe(app, page, async () => {
+        await verifyBotTextDelivery(page, bytes, modelRequests)
+        await verifyLinkedExcerptDelivery(page, workspacePath, bytes, modelRequests)
+      })
       return
     }
     if (botLibrary) {
@@ -614,7 +629,7 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
         const meta = await sharp(Buffer.from(part.image_url.url.split(",")[1], "base64")).metadata()
         return [meta.width, meta.height]
       }))
-      // Desktop reads figures on demand. Bot delivery and direct API include the original sequence.
+      // Composer reads mixed documents on demand; legacy direct API sends all figures.
       assert.deepEqual(dimensions, direct
         ? [[5, 8], [12, 6], ...Array.from({ length: 20 }, (_, i) => i % 2 ? [5, 8] : [12, 6])]
         : [[12, 6]], question)
@@ -687,18 +702,18 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     assert.deepEqual(botImages(lookup()), botImages(original))
     await bot.getByText(answer, { exact: true }).last().waitFor()
     async function verifyBotDocuments(drop, input, row, question) {
-      await submitDocuments(page, drop, input, files, question, true)
+      await submitDocuments(page, drop, input, files, question)
       const reports = row.getByRole("button", { name: "预览文档 " + docName })
       const first = reports.first()
       const second = reports.nth(1)
       await second.waitFor()
       assert.equal(await first.getAttribute("aria-pressed"), "false")
       await second.click()
-      await verifyBotSentBody(page, 20)
+      await verifySentBody(page, 20)
       // Legacy Bot receipts can retain a selection label without a source position map.
       await verifySentFigure(page, docName, 5, undefined, true)
       await first.click()
-      await verifyBotSentBody(page, 1)
+      await verifySentBody(page, 1)
       await verifySentFigure(page, docName, 1, [5, 8], true)
       await closeSentDocument(page)
     }
@@ -721,8 +736,8 @@ async function verifySentImageHistory(page, workspacePath, bytes) {
     await verifyBotDocuments(groupComposer, groupComposer.getByRole("textbox"),
       page.locator('.bot-group-message[data-user="true"]').filter({ hasText: groupDocs }), groupDocs)
     console.log("Mixed same-name documents, ordered sidebar and full images passed in ordinary, private Bot and group chats")
-    await expectMixedRequest(botDocs, true)
-    await expectMixedRequest(groupDocs, true)
+    await expectMixedRequest(botDocs)
+    await expectMixedRequest(groupDocs)
     await verifyProjectImageAttachments(page, workspacePath, bytes, modelRequests)
     await verifyMixedProjectMessages(page, workspacePath, files, expectMixedRequest)
     await verifyBotTextDelivery(page, bytes, modelRequests)
@@ -784,22 +799,23 @@ async function verifySelectedSkillHandoff(page, requests) {
   const state = await page.evaluate(async () => {
     const { bots, file, skills } = window.api
     const bot = await bots.create({ name: "D42 selected work", modelRef: "custom:routed-attachment",
-      instructions: "Inspect the document", color: "#168bea", memoryMode: "disabled" })
+      instructions: "Inspect the selected passage", color: "#168bea", memoryMode: "disabled" })
     const { name, path } = (await skills.list()).find(s => s.name === "attachment-report")
-    const bytes = new TextEncoder().encode("D42_WORK_HEAD\nD42_PRIVATE_WORK_TAIL").buffer
-    const [ticket] = await file.reserveJobs({ kind: "bot", botId: bot.id, fairText: true },
+    const bytes = new TextEncoder().encode("D42_EXCLUDED_WORK_HEAD\nD42_PRIVATE_WORK_TAIL").buffer
+    const [ticket] = await file.reserveJobs({ kind: "bot", botId: bot.id, fairText: true, entry: "bot-private" },
       [{ attachmentId: crypto.randomUUID(), attempt: 1, source: { kind: "bytes", filename: "work.txt", size: bytes.byteLength } }],
       { bytes: 0, count: 0, images: 0, chars: 0 })
     try {
       await file.activateJob(ticket)
       const document = await file.runJob(ticket, bytes, 96000)
       await file.acceptJob(ticket)
-      const inputId = document.botInputId, requestId = crypto.randomUUID(), userText = "D42_WORK_REQUEST"
-      const recipients = (await bots.preflightAttachments({ botId: bot.id, inputIds: [inputId], userText }))
+      const inputId = document.botInputId, requestId = crypto.randomUUID(), userText = "D42_WORK_REQUEST 顺便回答1+1"
+      const selections = [{ inputId, selection: { entry: "bot-private", text: "tail", figures: [] } }]
+      const recipients = (await bots.preflightAttachments({ botId: bot.id, inputIds: [inputId], userText, selections }))
         .map(({ botId, scope }) => ({ botId, scope }))
       const parts = [{ type: "attachment", attachmentId: inputId }, { type: "text", text: userText }]
       await bots.send({ botId: bot.id, requestId, message: userText, inputFileIds: [inputId],
-        explicitSkill: { name, path }, attachmentSubmission: { userText, recipients, parts } })
+        explicitSkill: { name, path }, attachmentSubmission: { userText, recipients, parts, selections } })
       return { botId: bot.id, requestId }
     } finally { await file.releaseDraftDocument(ticket) }
   })
@@ -809,17 +825,39 @@ async function verifySelectedSkillHandoff(page, requests) {
     const child = tasks.find(task => task.id === parent?.origin.attachmentTargetTaskId)
     return child?.origin.attachmentDeliveryConfirmed && parent?.origin.attachmentDeliveryConfirmed && tasks
   }, state, { timeout: 30000 })
-  assert.doesNotMatch(JSON.stringify(await snapshot.jsonValue()), /D42_PRIVATE_WORK_TAIL|D42_WORK_HEAD/)
+  assert.doesNotMatch(JSON.stringify(await snapshot.jsonValue()), /D42_PRIVATE_WORK_TAIL|D42_EXCLUDED_WORK_HEAD/)
   const bodies = requests.filter(body => body.model === "routed-attachment")
   const router = bodies.filter(body => body.tool_choice?.function?.name === "bot_skill_dispatch")
   assert.equal(router.length, 1)
-  assert.doesNotMatch(JSON.stringify(router), /D42_PRIVATE_WORK_TAIL|D42_WORK_HEAD/)
-  assert.equal(bodies.filter(body => JSON.stringify(body).includes("D42_PRIVATE_WORK_TAIL")).length, 1)
-  assert.equal(bodies.filter(body => JSON.stringify(body).includes("D42_WORK_HEAD")).length, 1)
-  console.log("Selected skill handoff: complete text only in worker HTTP, absent from dispatcher and task views")
+  const hasFeedback = () => requests.some(body => body.model === "routed-attachment" &&
+    body.tool_choice === "none" && body.messages.some(m => m.role === "tool"))
+  for (let i = 0; i < 100 && !hasFeedback(); i++) await page.waitForTimeout(100)
+  assert.ok(hasFeedback(), "Missing dispatcher follow-up")
+  const caller = requests.filter(body => body.model === "routed-attachment" && body.tool_choice === "none")
+  assert.doesNotMatch(JSON.stringify([...router, ...caller]), /D42_PRIVATE_WORK_TAIL|D42_EXCLUDED_WORK_HEAD|\.bot-deliveries|deferredProjection/)
+  // The worker can request a second model step to update the task status.
+  // Only its original, identical user message may contain the selected tail.
+  const workerInputs = bodies.filter(body => JSON.stringify(body).includes("D42_PRIVATE_WORK_TAIL")).map(body => {
+    assert.ok(body.tools?.some(tool => tool.function?.name === "bot_work_update"))
+    const matches = body.messages.filter(m => JSON.stringify(m).includes("D42_PRIVATE_WORK_TAIL"))
+    assert.equal(matches.length, 1)
+    assert.equal(matches[0].role, "user")
+    return JSON.stringify(matches[0])
+  })
+  assert.equal(new Set(workerInputs).size, 1)
+  assert.doesNotMatch(JSON.stringify(bodies), /D42_EXCLUDED_WORK_HEAD/)
+  console.log("Selected skill handoff: private tail only in worker HTTP, absent from dispatcher and task views")
 }
 
 async function verifyRoutedBotAttachment(page, png, requests, question, releaseWorker) {
+  await app.evaluate(({ dialog }) => {
+    const previous = dialog.showMessageBox
+    dialog.showMessageBox = async (owner, options) => {
+      if (options?.title !== "转交原文件") return previous.call(dialog, owner, options)
+      dialog.showMessageBox = previous
+      return { response: options.detail.includes("routed.png") ? 1 : 0 }
+    }
+  })
   const state = await page.evaluate(async photo => {
     const api = window.api.bots
     const bot = await api.create({ name: "A2 skill routing", modelRef: "custom:routed-attachment",
@@ -1015,7 +1053,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.doesNotMatch(await editor.innerText(), /@budget-mention/)
   // This legacy fixture disables on-demand access. The saved excerpt uses the entire text budget.
   const lines = ["附件 1 · archived.txt — 仅发送已保存的文字摘要（无原件）", "附件 2 · new.png — 不发送这张图片",
-    "附件 3 · budget-mention.docx — 不发送正文，省略 1 张图"]
+    "附件 3 · budget-mention.docx — 未发送附件正文"]
   for (const line of lines) await chat.getByRole("status").filter({ hasText: line }).first().waitFor()
   await checkDeliveryConfirmation(page, editor, lines, true)
   const request = () => requests.find(body => body.model === "attachment-text" && body.messages.some(m =>
@@ -1024,7 +1062,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
   assert.ok(request(), "The text endpoint must receive the declared excerpt")
   const users = JSON.stringify(request().messages.filter(m => m.role === "user"))
   assert.match(users, /Only extracted text is available/)
-  assert.ok(!users.includes(docName), "The omitted Bot document must stay out of the request")
+  assert.ok(users.includes(docName), "The workspace document must still be identified")
   assert.doesNotMatch(users, /Row [12]/, "No document body fits alongside the saved excerpt")
   assert.doesNotMatch(users, /data:image\/|image_url|input_id=|path=\\"/)
   await chat.locator('[data-chat-message-row][data-message-role="user"]').filter({ hasText: "archived.txt" })
@@ -1037,7 +1075,7 @@ async function verifyLinkedExcerptDelivery(page, workspacePath, png, requests) {
     "Read the typed work references.",
     true
   )
-  console.log("Linked work: the excerpt and typed workspace file reached HTTP, the omitted document stayed local")
+  console.log("Linked work: the full excerpt, selected document name and exact typed workspace file reached HTTP")
 }
 
 async function configureTextEndpoint(page, port) {
@@ -1168,9 +1206,9 @@ async function verifyBotTextDelivery(page, png, requests) {
   const reports = composer.getByRole("button", { name: "预览文档 report.docx", exact: true })
   await reports.nth(1).waitFor()
   await previewDocumentImages(page, composer, "report.docx", 2)
-  const textLines = ["A2 text：", "附件 1 · report.docx — 仅发送正文和表格，省略 2 张图",
+  const textLines = ["A2 text：", "附件 1 · report.docx — 发送文字和可读附件内容",
     "附件 2 · direct.png — 不发送这张图片", "附件 3 · report.docx — 文档只有图片，不发送（共 1 张）"]
-  const visualLines = ["A2 visual：", "附件 1 · report.docx — 发送文档内容和 2 张图",
+  const visualLines = ["A2 visual：", "附件 1 · report.docx — 发送文字和可读附件内容",
     "附件 2 · direct.png — 发送独立图片", "附件 3 · report.docx — 发送文档内容和 1 张图"]
   // The compact notice lists affected images only. Confirmation lists every file.
   for (const line of [...textLines, ...visualLines].filter(line => !line.startsWith("附件 1 ·")))
@@ -1242,6 +1280,7 @@ async function verifyBotTextDelivery(page, png, requests) {
     await pick("replacement.txt", "FRESH_REPLACEMENT")
     await privateChat.getByRole("button", { name: "重新选择原文件 legacy.txt" }).click()
     await privateChat.getByRole("button", { name: "移除附件 replacement.txt" }).waitFor()
+    await waitForPreflight(privateChat)
     await privateChat.getByRole("button", { name: "发送消息", exact: true }).click()
     const replaced = () => requests.map(r => JSON.stringify(r.messages?.filter(m => m.role === "user").at(-1)?.content))
       .find(t => t?.includes("FRESH_REPLACEMENT"))
@@ -1291,6 +1330,37 @@ async function verifyBotTextDelivery(page, png, requests) {
     .getByText(/已发送/).waitFor({ timeout: 90_000 })
   if (botMatrixOnly) await checkPrivatePrompt("sent")
   await verifyTypedBotWorkspaceFiles(privateEditor, requests, "image-history", typedPrivate, "Read the typed private references.")
+  if (botMatrixOnly) {
+    const { verifyTransfer } = await import("./support/bot-transfer-probe.mjs")
+    const waitIdle = async marker => {
+      for (let i = 0; i < 200; i++) {
+        const tasks = await page.evaluate(async id => (await window.api.bots.snapshot()).tasks
+          .filter(t => t.botId === id && !t.workId).map(t => [t.message, t.state]), state.a)
+        if (tasks.some(([message, status]) => message.includes(marker) && status === "completed") &&
+            !tasks.some(([, status]) => ["running", "queued", "waiting_user"].includes(status))) return
+        await page.waitForTimeout(300)
+      }
+      throw new Error("Bot did not finish " + marker)
+    }
+    await waitIdle("Read the typed private references.")
+    for (const [index, marker] of ["TRANSFER_DENY", "TRANSFER_ALLOW"].entries()) {
+      await privateEditor.waitFor()
+      await dropDeliveryFiles(page, add, [
+        { filename: "sample.txt", bytes: Array.from(Buffer.from("SELECTED_" + marker)) },
+        { filename: "other.txt", bytes: Array.from(Buffer.from("CONTROL_" + marker)) }
+      ])
+      for (const name of ["sample.txt", "other.txt"])
+        await privateChat.getByRole("button", { name: "移除附件 " + name }).waitFor()
+      await typeWithFiles(page, privateEditor, "Create a task to edit the first original " + marker, true)
+      await waitForPreflight(privateChat)
+      await verifyTransfer({
+        app, home: env.CMB_COWORK_AGENT_HOME, botId: state.a, marker, index, requests,
+        send: () => privateChat.getByRole("button", { name: "发送消息", exact: true }).click(),
+        idle: waitIdle
+      })
+      assert.doesNotMatch(await privateChat.innerText(), /任务交办遇到问题/)
+    }
+  }
   await verifyNewChatDeliveryReview(page, png, requests)
   console.log("A2 private and mixed group HTTP scopes, itemized confirmation, failed-recipient retry and durable receipts passed")
 }
@@ -1345,7 +1415,7 @@ async function verifyNewChatDeliveryReview(page, png, requests) {
   await checkDeliveryConfirmation(page, input, [skipped], true)
   const privateBody = await waitForCall(question, "attachment-text")
   assert.match(privateBody, /Row 2/)
-  assert.match(privateBody, /4 张图片未发送/)
+  assert.match(privateBody, /2 张图片未发送/)
 
   const groupQuestion = "First group report has two delivery scopes."
   await prepare(groupQuestion)
@@ -1355,9 +1425,9 @@ async function verifyNewChatDeliveryReview(page, png, requests) {
   await group.getByRole("status").filter({ hasText: "附件 2 · first-images.docx — 发送文档内容和 2 张图" }).first().waitFor()
   assert.equal(calls(groupQuestion).length, 0, "the group must show both scopes before dispatch")
   await checkDeliveryConfirmation(page, group.getByRole("textbox"), [skipped], true)
-  assert.match(await waitForCall(groupQuestion, "attachment-text"), /4 张图片未发送/)
+  assert.match(await waitForCall(groupQuestion, "attachment-text"), /2 张图片未发送/)
   const visual = await waitForCall(groupQuestion, "image-history")
-  assert.equal(visual.filter(part => part.type === "image_url").length, 4)
+  assert.equal(visual.filter(part => part.type === "image_url").length, 2)
 }
 
 async function verifyTextAttachmentDelivery(page, workspacePath, png, requests, port, visionThread) {
@@ -2302,7 +2372,7 @@ async function submitImage(page, drop, composer, filename, bytes, question, prev
   }
 }
 
-async function submitDocuments(page, drop, composer, files, question, bot = false) {
+async function submitDocuments(page, drop, composer, files, question) {
   const dataTransfer = await diskTransfer(page, files.map(file => [file.name, file.data]))
   try {
     await drop.dispatchEvent("drop", { dataTransfer })
@@ -2311,9 +2381,9 @@ async function submitDocuments(page, drop, composer, files, question, bot = fals
     await documents.nth(1).click()
     const preview = page.getByRole("region", { name: "illustrated-report.docx", exact: true })
     await preview.getByText(/Row 20/).waitFor()
-    await verifyDocumentOrder(preview.locator("article"), 20, bot)
+    await verifyDocumentOrder(preview.locator("article"), 20)
     await preview.locator('[data-draft-figure="4"]').scrollIntoViewIfNeeded()
-    await preview.getByRole("button", { name: bot ? /预览图片.*(?:图片|图) 5$/ : /预览图片.* · 第 5 张$/ }).waitFor()
+    await preview.getByRole("button", { name: /预览图片.* · 第 5 张$/ }).waitFor()
     await page.keyboard.press("Escape")
     await preview.waitFor({ state: "hidden" })
     await typeWithFiles(page, composer, question)
@@ -2327,16 +2397,14 @@ async function submitDocuments(page, drop, composer, files, question, bot = fals
   }
 }
 
-async function verifyDocumentOrder(article, count, bot = false) {
+async function verifyDocumentOrder(article, count) {
   const { text, order } = await article.evaluate(el => {
     const copy = el.cloneNode(true)
     for (const figure of copy.querySelectorAll("[data-draft-figure]"))
       figure.replaceWith("[image " + figure.dataset.draftFigure + "]")
     return { text: el.textContent, order: copy.textContent }
   })
-  if (bot) assert.deepEqual(await article.locator("figcaption").allTextContents(),
-    Array.from({ length: count }, (_, i) => "图 " + (i + 1)))
-  else assert.doesNotMatch(text, /图\s*\d/)
+  assert.doesNotMatch(text, /图\s*\d/)
   assert.equal(await article.locator("[data-draft-figure]").count(), count)
   let cursor = 0
   for (let index = 0; index < count; index++) {
@@ -2346,17 +2414,6 @@ async function verifyDocumentOrder(article, count, bot = false) {
     cursor = image + 1
   }
   if (count === 1) assert.doesNotMatch(text, /Row 2/)
-}
-
-// Bot history displays extracted text and the retained image gallery separately.
-async function verifyBotSentBody(page, count) {
-  const panel = page.locator("[data-sent-document]")
-  await panel.getByText(new RegExp("Row " + count + "\\b")).first().waitFor({ timeout: 15000 })
-  assert.deepEqual((await panel.innerText()).match(/Row \d+/g), Array.from({ length: count }, (_, i) => "Row " + (i + 1)))
-  const figures = panel.locator("[data-draft-figure]")
-  await figures.last().waitFor({ state: "attached" })
-  assert.deepEqual(await figures.evaluateAll(items => items.map(item => Number(item.dataset.draftFigure))),
-    Array.from({ length: count }, (_, i) => i))
 }
 
 async function verifySentBody(page, count) {

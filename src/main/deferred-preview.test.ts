@@ -12,7 +12,14 @@ import {
   visualPptx,
   visualXlsx
 } from "../../tests/support/document-attachment-fixtures.mjs"
+import { resolve } from "node:path"
+import { inputAttachmentHash } from "./bots/input-files"
+import { prepareBotProjection } from "./bots/deferred-projection"
+import type { AttachmentSelection } from "../shared/attachment-selection"
+import type { FileAttachment } from "../shared/file-attachment"
 import type { DraftExcerpt } from "../shared/file-jobs"
+import { compileAttachmentMessageV2 } from "../shared/attachment-message-v2"
+import { projection } from "./deferred-projection"
 import { draftDocumentParts } from "../shared/draft-document-parts"
 import { withPreviewRead } from "./attachment-preview"
 import { parseFileBytes } from "./file-parser"
@@ -69,6 +76,112 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 afterAll(closeFileAttachmentParserWorker)
+
+describe("Bot delivery from a verified private input", () => {
+  function draft(filename: string, bytes: Buffer) {
+    const id = "input-" + crypto.randomUUID()
+    const file = { filename, size: bytes.length, mimeType: "application/octet-stream",
+      filePath: resolve(".bot-deliveries", "b".repeat(64), filename) }
+    const attachment: FileAttachment = {
+      ...file, content: "", filePath: "", truncated: false, botDocumentVersion: 2, botInputId: id,
+      fairText: true, botInlineReader: "owner", deferredDocument: true, selectionEntry: "bot-group"
+    }
+    readInput.mockImplementation(async () => Uint8Array.from(bytes).buffer)
+    const input = { id, botId: "group", file, attachment, blockHash: inputAttachmentHash(attachment) }
+    const automatic = { text: "auto", inline: true, entry: "bot-group", figures: [] } as const
+    const run = (direct = false, selection: AttachmentSelection = { ...automatic, figures: [] },
+      signal = new AbortController().signal) =>
+      prepareBotProjection(input, selection, direct, signal, () => {})
+    return { run, input }
+  }
+
+  it.each(["notes.docx", "notes.html"])("keeps text separated across omitted images in %s", async name => {
+    const image = await png("red")
+    const zip = new AdmZip(visualDocx([image]))
+    const body = "word/document.xml"
+    zip.updateFile(body, Buffer.from(zip.readAsText(body).replace("Row 1", "图 3")
+      .replace("</w:drawing>", "</w:drawing><w:t>2 个样本</w:t>")))
+    const bytes = name.endsWith(".docx") ? zip.toBuffer() : Buffer.from(
+      '<meta charset="utf-8"><p>图 3<img src="data:image/png;base64,' +
+      image.toString("base64") + '">2 个样本</p>')
+    const capture = vi.fn<(excerpt: DraftExcerpt) => void>()
+    const preview = await open(name, bytes).read(capture)
+    expect(preview.content).toContain("图 3【图 1】2 个样本")
+    const expected = "图 3\n2 个样本"
+    const [excerpt] = capture.mock.calls[0]
+    // HTML is line-based. Word retains both sides within one paragraph.
+    expect(excerpt.head?.text).toBe(name.endsWith(".html") ? "图 3" : expected)
+    expect(excerpt.tail?.text).toBe(name.endsWith(".html") ? "2 个样本" : expected)
+    expect(excerpt.search?.text).toContain(expected)
+    const { run, input } = draft(name, bytes)
+    const source = { bytes, signal: new AbortController().signal, check: vi.fn() }
+    const selection: AttachmentSelection = { entry: "ordinary", text: "auto", figures: [] }
+    const card = { ...input.attachment!, attachmentId: "test", selection, selectionEntry: selection.entry }
+    const auto = await projection(card, source)
+    const range = await projection({ ...card, selection: { ...selection,
+      text: { start: 0, end: preview.content.length } } }, source)
+    for (const file of [auto.file, range.file, await run(true)]) {
+      const compiled = compileAttachmentMessageV2([{ type: "attachment", attachmentId: "test" }],
+        [{ ...file, attachmentId: "test" }])
+      expect(compiled.message).toContain(expected)
+      expect(compiled.chatImages).toHaveLength(0)
+    }
+  })
+
+  it("delivers a directory, direct text or selected pixels without exposing neighbouring content", async () => {
+    const word = mixedWordDrawings(await png("red"), await png("blue"), "small")
+    const { run, input } = draft("mixed.docx", word)
+    const minimal = await run()
+    expect(minimal).toMatchObject({ onDemand: true, content: "", filePath: "", selection: { inline: true } })
+    expect(launchParser).not.toHaveBeenCalled()
+    const direct = await run(true)
+    expect(direct.content).toContain("Row 1")
+    expect(direct.selection?.inline).toBeUndefined()
+    expect(launchImage).not.toHaveBeenCalled()
+    const pick = (n: number) => run(false, { entry: "bot-group", text: "none", figures: [n] })
+    // After the EMF, candidate 2 is an oversized image and 3 is the original fourth.
+    await expect(pick(2)).rejects.toThrow()
+    const selected = await pick(3)
+    expect(selected).toMatchObject({
+      content: "", embeddedImageSources: [2], documentFigureNumbers: [4], botDocumentVersion: 2,
+      embeddedImageCount: 1, botInputId: input.id, selection: { figures: [3] }
+    })
+    expect(selected.previewImageBytes?.[0]).toBeGreaterThan(0)
+    expect(selected.onDemand).toBeUndefined()
+    expect(selected.deferredDocument).toBeUndefined()
+    expect(input.attachment.deferredDocument).toBe(true)
+    expect(input.blockHash).toBe(inputAttachmentHash(input.attachment))
+  }, 20000)
+
+  it.each(["csv", "tsv"])("uses local table tools for small %s only when available", async ext => {
+    const body = "A,B\n1,2".replaceAll(",", ext === "csv" ? "," : "\t")
+    const { run } = draft("small." + ext, Buffer.from(body))
+    expect(await run()).toMatchObject({ onDemand: true, content: "" })
+    expect((await run(true)).content).toBe(body)
+    expect(launchParser).not.toHaveBeenCalled()
+  })
+
+  it("keeps small complete text direct and checks receipt, selection, and cancellation before reading", async () => {
+    const { run, input } = draft("small.txt", Buffer.from("hello"))
+    expect((await run()).content).toBe("hello")
+    expect((await run()).selection?.inline).toBeUndefined()
+    expect(launchParser).not.toHaveBeenCalled()
+    readInput.mockClear()
+    await expect(run(false, { entry: "bot-private", text: "auto", figures: [] })).rejects.toThrow()
+    await expect(run(false, undefined, AbortSignal.abort())).rejects.toThrow()
+    input.blockHash = "wrong"
+    await expect(run()).rejects.toThrow()
+    expect(readInput).not.toHaveBeenCalled()
+  })
+
+  it("refuses oversized direct text and keeps an explicit info choice empty", async () => {
+    const { run } = draft("huge.txt", Buffer.from("a".repeat(1200000)))
+    expect((await run()).onDemand).toBe(true)
+    await expect(run(true)).rejects.toThrow()
+    expect(await run(false, { entry: "bot-group", text: "none", figures: [] }))
+      .toMatchObject({ content: "", fileInfoOnly: true })
+  })
+})
 
 describe("deferred draft preview", () => {
   it("cleans the figure label without changing its original group", async () => {

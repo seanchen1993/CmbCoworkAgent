@@ -154,6 +154,10 @@ export async function verifyDesktopQa(context) {
     return profileHistory(context)
   }
   const { small, big } = await paddedWord(png)
+  if (process.argv.includes("--bot-demand")) {
+    const { verifyBotDemand } = await import("./bot-demand-e2e.mjs")
+    return verifyBotDemand(context, { small, big }, observeParses, measurePicker)
+  }
   if (process.argv.includes("--demand") && process.argv.includes("--stress")) {
     const { verifyDemandStress } = await import("./demand-stress-e2e.mjs")
     return verifyDemandStress(context)

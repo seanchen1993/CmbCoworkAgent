@@ -1,6 +1,8 @@
 import { useRef, type ReactNode, type Ref } from "react"
 import { Brain, Settings2, X } from "lucide-react"
 import { Tabs, TabsContent } from "@/components/ui/tabs"
+import { AttachmentArchive } from "@/components/chat/AttachmentQa"
+import { fairTextEnabled } from "@/lib/attachment-write-rollout"
 import { botFileRefreshKey } from "@/lib/bot-task-view"
 import type { BotClient, BotDefinition, BotSnapshot, BotTask } from "../../../../shared/bots/contracts"
 import type { BotWorkItem, BotWorkSummary } from "../../../../shared/bots/work"
@@ -187,6 +189,18 @@ export function BotConversationDetails({
             ) : (
               <div className="bot-detail-cards">
                 <BotDetailCard label="Bot 设置">
+                  {personal && client.hostId === "local" && !selected.archived && !selected.deleting &&
+                    fairTextEnabled("bot-private") && (!activeWorkId || (
+                      selectedWork?.userControl && !selectedWork.userControl.stopping &&
+                      !selectedWork.source && selectedWork.audienceKey === "desktop" &&
+                      !selectedWork.deletionPending && !selectedWork.deletionCommitted
+                    )) && (
+                    <AttachmentArchive scope={{
+                      kind: "bot", botId: selected.id, threadId: selectedThreadId,
+                      ...(activeWorkId ? { workId: activeWorkId } : {}),
+                      entry: "bot-private", fairText: true
+                    }} />
+                  )}
                   <BotDetailRow label="职责与设置" icon={<Settings2 size={16} aria-hidden="true" />}
                     description={selected.instructions?.trim()} onClick={event => onEdit(event.currentTarget)} />
                   <BotDetailRow ref={memoryTriggerRef} label="管理记忆" icon={<Brain size={16} aria-hidden="true" />}

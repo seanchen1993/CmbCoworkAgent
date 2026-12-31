@@ -2,7 +2,8 @@ import { MAX_ATTACHMENT_PICKER_FILES } from "../../../shared/file-attachment"
 import { describe, expect, it, vi } from "vitest"
 import type { BotClient } from "../../../shared/bots/contracts"
 import type { FileAttachment } from "../../../shared/file-attachment"
-import { newChatInfoNotice, addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
+import { assertBotDocumentSubmission, withBotDocumentScope } from "./attachment-qa"
+import { needsNewChatReview, newChatInfoNotice, addNewChatPaste, BotDraftFileTransfer, isNewChatVisualFile, labelId, validateNewChatFiles, newChatFileLabels,
   newChatFileText, rollbackRecordedNewChatHandoff, type EditNewChatFiles, type NewChatFile } from "./bot-new-chat-files"
 import type { FileJobItem, FileJobTicket } from "../../../shared/file-jobs"
 
@@ -91,6 +92,64 @@ describe("new Bot chat attachment handoff", () => {
       expect(newChatFileText("local")).toBe("revised")
       newChatFileText("local", "")
       expect(values.size).toBe(0)
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it("opens visual documents for direct first send only with the full local policy", () => {
+    const files = [new File(["test"], "report.DOCX. ")]
+    const review = (hostId: string, files: NewChatFile[]) => needsNewChatReview(hostId, files, "bot-private")
+    const api = { attachmentOnDemand: true, disabledAttachmentD41: false,
+      disabledAttachmentV2Writes: "", file: { attachmentQa: {} } }
+    vi.stubGlobal("window", { api })
+    try {
+      expect(review("local", files)).toBe(false)
+      expect(review("remote", files)).toBe(true)
+      expect(review("local", [...files, new File(["img"], "photo.JPG")])).toBe(true)
+      vi.stubGlobal("window", { api: { ...api, disabledAttachmentV2Writes: "bot-group" } })
+      expect(needsNewChatReview("local", files, "bot-group")).toBe(true)
+      expect(review("local", files)).toBe(false)
+      for (const policy of [{ disabledAttachmentD41: true }, { attachmentOnDemand: false },
+        { disabledAttachmentV2Writes: "bot-new" }, { disabledAttachmentV2Writes: "bot-private" }, { file: {} }]) {
+        vi.stubGlobal("window", { api: { ...api, ...policy } })
+        expect(review("local", files)).toBe(true)
+      }
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it.each([undefined, "group"])("stops the first handoff without discarding the pending input (%s)", async groupId => {
+    const file = new File(["x"], "first.docx")
+    const active = Promise.withResolvers<void>()
+    const api = {
+      attachmentQa: {},
+      reserveJobs: vi.fn(async (_scope, [item]: FileJobItem[]) =>
+        [{ token: crypto.randomUUID(), attachmentId: item.attachmentId, attempt: 1 }]),
+      activateJob: vi.fn(() => active.promise),
+      runJob: vi.fn(async () => ({ ...retained(file.name), content: "", filePath: "",
+        botInputId: "input-" + crypto.randomUUID(), botInlineReader: "owner", fairText: true,
+        selectionEntry: "bot-new", botDocumentVersion: 2, deferredDocument: true })),
+      acceptJobs: vi.fn(), cancelJob: vi.fn(async () => {})
+    }
+    vi.stubGlobal("window", { api: { file: api, attachmentOnDemand: true, disabledAttachmentD41: false } })
+    try {
+      const transfer = new BotDraftFileTransfer()
+      const retain = () => transfer.retain({ hostId: "local" } as BotClient, "bot", groupId, [file], [], () => true)
+      const first = retain()
+      expect(transfer.waitingForFiles).toBe(true)
+      transfer.stopWaiting()
+      await expect(first).rejects.toThrow("未发送")
+      active.resolve()
+      await vi.waitFor(() => expect(transfer.state(file)?.phase).toBe("ready"))
+      expect(api.acceptJobs).not.toHaveBeenCalled()
+      expect(transfer.waitingForFiles).toBe(false)
+      const ready = await retain()
+      expect(api.reserveJobs).toHaveBeenCalledTimes(1)
+      expect(api.reserveJobs.mock.calls[0][0]).toMatchObject({ botId: "bot", groupId, entry: "bot-new" })
+      expect(api.reserveJobs).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.anything(), [file])
+      expect(ready[0].selection).toEqual({ entry: "bot-new", text: "auto", figures: [] })
+      expect(() => assertBotDocumentSubmission(ready, "bot-new")).not.toThrow()
+      expect(withBotDocumentScope(ready)[0].selection?.inline).toBe(true)
+      await transfer.accept()
+      expect(api.acceptJobs).toHaveBeenCalledTimes(1)
     } finally { vi.unstubAllGlobals() }
   })
 

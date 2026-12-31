@@ -18,8 +18,10 @@ import {
   groupEditorLineBoundary,
   groupEditorMotionPlugin,
   groupEditorClipboardPlugin,
+  restoreEmptyBotCards,
   pasteBotEditorFiles
 } from "./bot-group-editor"
+import { botPreflightFiles, botSubmissionParts, saveBotEditorLayout } from "./bot-editor-layout"
 import { groupMessageRecipients, groupMentionQuery } from "./bot-group-mentions"
 import { InlineComposerSession } from "./inline-composer-session"
 
@@ -34,6 +36,40 @@ describe("card-only Bot attachments", () => {
   ])])
   const parts = (state: EditorState) => botEditorParts(state.doc.toJSON()).map(part =>
     part.type === "text" ? part.text : part.attachmentId)
+
+  it("restores a pre-mount drop before Ctrl+End and a workspace image in preflight and send", () => {
+    const storage = new Map<string, string>()
+    vi.stubGlobal("localStorage", { setItem: storage.set.bind(storage), getItem: storage.get.bind(storage) })
+    let state = EditorState.create({ schema, plugins: [botAttachmentPlugin(), history()] })
+    const drop = state.tr
+    restoreEmptyBotCards(drop, ["text"])
+    state = state.apply(drop.setMeta("addToHistory", false))
+    expect(state.selection.head).toBe(2)
+    state = state.apply(state.tr.setSelection(TextSelection.atEnd(state.doc)).insertText(" @quota-photo"))
+    const end = state.selection.head
+    state = state.apply(state.tr.replaceWith(end - "@quota-photo".length, end, file("photo")))
+    expect(parts(state)).toEqual(["text", " ", "photo"])
+    const doc = state.doc.toJSON()
+    const key = "private:delayed"
+    saveBotEditorLayout(key, { doc, parts: botEditorParts(doc), ...privateEditorDraft(doc),
+      from: state.selection.from, to: state.selection.to })
+    const files = ["text", "photo"].map(attachmentId => ({
+      attachmentId, botInputId: "input-" + attachmentId, filePath: "", filename: attachmentId,
+      size: 1, content: "", truncated: false, mimeType: attachmentId === "text" ? "text/plain" : "image/png"
+    }))
+    const submission = botSubmissionParts(key, " ", files)!
+    expect(submission.flatMap(p => p.type === "attachment" ? [p.attachmentId] : []))
+      .toEqual(["input-text", "input-photo"])
+    expect(botPreflightFiles(files, submission)).toEqual(files)
+  })
+
+  it("never invents anchors in a typed message or reorders a saved layout", () => {
+    for (const existing of [doc, schema.nodeFromJSON(privateEditorContent("@file.txt", []))]) {
+      const tr = EditorState.create({ schema, doc: existing }).tr
+      restoreEmptyBotCards(tr, ["other"])
+      expect(tr.docChanged).toBe(false)
+    }
+  })
 
   it("keeps the first keystroke after a card-only row even before selectionchange", () => {
     const cards = schema.node("doc", null, [schema.node("paragraph", null, [file("a"), file("b")])])

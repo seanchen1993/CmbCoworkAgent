@@ -160,6 +160,7 @@ const fixture = vi.hoisted(() => ({
   profileContinuation: vi.fn<() => string | null>(() => null),
   commandUserRequest: vi.fn<() => BotTask | null>(() => null),
   groupCheckpoint: vi.fn<() => string | undefined>(() => undefined),
+  inlineDocuments: vi.fn(),
   continuationFiles: vi.fn<() => BotDeliveredFile[]>(() => []),
   commandResults: vi.fn<() => Record<string, unknown>[]>(() => []),
   workInputContext: vi.fn(() => ({ messages: [{ index: 0, id: "original", role: "user", text: "Only inspect; never modify files.", offset: 0, length: 33 }], totalMessages: 1 })),
@@ -451,6 +452,7 @@ function port(
         needsWorkUpdate: fixture.needsWorkUpdate,
         listBoardWorkWakeups: fixture.listWakeups,
         verifyInputFilesForRun: async () => {},
+        validateFrozenAttachmentAccess: () => [],
         recordPreparedInput: fixture.preparedInput,
         acceptedHistoricalWorkDelivery: fixture.historicalWorkDelivery,
         acceptedBrowserInputPath: fixture.browserInputPath,
@@ -487,6 +489,7 @@ function port(
         profileContinuationRequest: fixture.profileContinuation,
         commandUserRequest: fixture.commandUserRequest,
         taskCheckpoint: fixture.groupCheckpoint,
+        inlineDocuments: fixture.inlineDocuments,
         continuationFiles: fixture.continuationFiles,
         continuationCommandResults: fixture.commandResults,
         continuationCommandIds: fixture.commandIds,
@@ -980,10 +983,18 @@ describe("Bot Runtime integration", () => {
     })
     expect(() => prepareBotThread(bot, current)).toThrow(/目录/)
   })
-  it("activates only the host-resolved work skill in the worker's own runtime", async () => {
+  it.each([false, true])("activates only the host-resolved work skill in the worker's own runtime (selected %s)", async selected => {
     const skill = { name: "review", path: "/synthetic/skills/review/SKILL.md" }
-    fixture.workInputContext.mockReturnValueOnce({ messages: [], totalMessages: 1, explicitSkill: skill } as any)
+    const source = { messages: [{ index: 0, id: "old", role: "user", text: "OLD_WORK_INPUT",
+      offset: 0, length: 14 }], totalMessages: 1, explicitSkill: skill }
+    fixture.workInputContext.mockReturnValueOnce(source)
     const worker: BotTask = { ...task, workId: "work", origin: { kind: "work", sourceTaskId: "main",
+      attachmentDelivery: selected ? {
+        version: 1, mode: "text", capability: "text", modelId: "fixture", omittedImages: 0,
+        textPlan: { chars: 4, partial: true, digest: "a".repeat(64), selections: [{
+          inputId: "file", selection: { entry: "bot-private", text: "tail", figures: [] }
+        }] }
+      } : undefined,
       sourceContext: { version: 1, references: [] } } }
     await port().acquire({ ...bot, allowedSkillNames: ["review"] }, worker)!
       .execute(new AbortController().signal, vi.fn())
@@ -991,6 +1002,8 @@ describe("Bot Runtime integration", () => {
     expect(context.trustedExplicitSkill).toEqual(skill)
     expect(context.allowTrustedTransportSkillMarker).toBe(false)
     expect(context.remotePolicy?.allowedSkillNames).toEqual(["review"])
+    const prompt = (context.extraSystemPrompt ?? "") + (context.botTurnContext?.text ?? "")
+    expect(prompt.includes("OLD_WORK_INPUT")).toBe(!selected)
   })
 
   it.each([undefined, null, [], ["review", "template-skill"]])(
@@ -1289,6 +1302,68 @@ describe("Bot Runtime integration", () => {
     } finally {
       lease.release()
     }
+  })
+
+  it.each(["upload", "follow-up", "no-proof"])("binds a resumed work reader only for an admitted turn (%s)", async mode => {
+    const admitted = mode !== "no-proof"
+    const work: BotWorkItem = {
+      spaceId: null, projectId: null,
+      id: "work-file", botId: bot.id, threadId: "work-file-thread", parentThreadId: bot.threadId,
+      title: "Report", goal: "Read", audienceKey: "desktop", state: "active", version: 1,
+      threadInitialized: true, createdAt: 1, updatedAt: 1, executionState: null, pendingPeers: 0,
+      backgroundBusy: false, workspace: { kind: "default", path: "/synthetic/workspaces/a" }
+    }
+    const source: BotTask = { ...task, threadId: work.threadId, workId: work.id,
+      origin: { kind: "user", controlMode: "takeover", allowedInputFileIds: [],
+        attachmentDisplayAdmitted: mode === "upload" || undefined,
+        documentBatchIds: mode === "follow-up" ? ["prior"] : undefined } }
+    fixture.thread.mockReturnValue({ thread_id: work.threadId, created_at: 1,
+      metadata: JSON.stringify({ ...metadata(), agentMode: "normal", botWorkId: work.id,
+        botAudienceKey: "desktop", cmb_thread_incarnation: "work-file-incarnation" }) })
+    fixture.groupCheckpoint.mockReturnValue("after-input")
+    const documents = { source: "bot", threadId: work.threadId }
+    fixture.inlineDocuments.mockReturnValue(documents)
+    const images = vi.spyOn(chatImages, "boundChatImageReceipt").mockReturnValue(undefined)
+    let checked = false
+    fixture.start.mockImplementationOnce(async (_request, _delivery, context: AgentRunExecutionContext) => {
+      expect(context.resumeCheckpointId).toBe("after-input")
+      expect(context.botInlineDocuments?.()).toBe(admitted ? documents : undefined)
+      expect(fixture.inlineDocuments).toHaveBeenCalledTimes(Number(admitted))
+      if (admitted) expect(fixture.inlineDocuments).toHaveBeenCalledWith(source.id)
+      expect(fixture.preparedInput).not.toHaveBeenCalled()
+      checked = true
+      return { completion: Promise.resolve() }
+    })
+    const lease = port(work).acquire(bot, source, work)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      expect(checked).toBe(true)
+    } finally { images.mockRestore(); lease.release() }
+  })
+
+  it.each(["original", "rewritten", "resume", "no-proof"])("checks group follow-up admission (%s)", async mode => {
+    const resume = mode === "resume" || mode === "no-proof"
+    if (resume) fixture.groupCheckpoint.mockReturnValue("after-group")
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata("g")) })
+    const current: BotTask = { ...task, threadId: "group-g-a",
+      origin: { kind: "group", groupId: "g", messageId: "current",
+        documentBatchIds: mode === "resume" ? ["previous"] : undefined } }
+    const docs = { source: "bot", threadId: current.threadId }
+    fixture.inlineDocuments.mockReturnValue(docs)
+    let checked = false
+    fixture.start.mockImplementationOnce(async (request, _delivery, context: AgentRunExecutionContext) => {
+      if (!resume) context.onUserPromptPrepared!(mode === "original" ? request.message : "Hook rewrite")
+      const allowed = mode === "original" || mode === "resume"
+      expect(context.botInlineDocuments?.()).toBe(allowed ? docs : undefined)
+      expect(fixture.inlineDocuments).toHaveBeenCalledTimes(Number(allowed))
+      checked = true
+      return { completion: Promise.resolve() }
+    })
+    const lease = port().acquire(bot, current)!
+    try {
+      await lease.execute(new AbortController().signal, vi.fn())
+      expect(checked).toBe(true)
+    } finally { lease.release() }
   })
 
   it("resumes the same group image task with the original admitted message and a live access check", async () => {
@@ -2955,6 +3030,7 @@ describe("Bot Runtime integration", () => {
         await vi.waitFor(
           () => {
             expect(vi.mocked(client.botFileCommand!).mock.calls.filter(([request]) => request.action === "finish")).toHaveLength(16)
+            // The reply is a separate async step after the final file acknowledgement.
             expect(client.submitReply).toHaveBeenCalledWith(
               expect.objectContaining({ conversationKey: binding.conversationKey })
             )
@@ -5733,6 +5809,28 @@ describe("Bot Runtime integration", () => {
       expect(fixture.summary).not.toHaveBeenCalled()
     }
   )
+  it.each(["text", "images"] as const)("excludes workspace images, stopped task previews, commands and memories from a narrowed Bot turn (%s)", async mode => {
+    fixture.stoppedTasks.mockReturnValue([
+      { taskId: "old", state: "cancelled", source: "user", messagePreview: "PRIVATE_PREVIOUS" },
+      { commandId: "old-cmd", state: "cancelled", source: "background_command",
+        sourceTaskId: "old", commandPreview: "PRIVATE_COMMAND" }
+    ])
+    fixture.thread.mockReturnValue({ metadata: JSON.stringify(metadata()) })
+    await port().acquire(bot, { ...task, origin: { kind: "user", attachmentDelivery: {
+      version: 1, mode, capability: mode === "text" ? "text" : "vision", modelId: "fixture", omittedImages: 0,
+      textPlan: { chars: 4, partial: true, digest: "a".repeat(64), selections: [{
+        inputId: "file", selection: { entry: "bot-private", text: "tail", figures: [] }
+      }] }
+    } } })!.execute(new AbortController().signal, vi.fn())
+    const run = fixture.start.mock.calls[0][2]
+    expect(run.botSelectedInput).toBe(true)
+    expect(run.botImageViewer).toBeUndefined()
+    expect(fixture.stoppedTasks).not.toHaveBeenCalled()
+    expect(fixture.memorySnapshot).not.toHaveBeenCalled()
+    expect((run.extraSystemPrompt ?? "") + (run.botTurnContext?.text ?? ""))
+      .not.toMatch(/PRIVATE_PREVIOUS|PRIVATE_COMMAND|Recent links:/)
+  })
+
   it.each<[BotTask["origin"], string]>([
     [{ kind: "introduction" }, "first conversation after the user created you"],
     [{ kind: "user" }, "Event: user_request"],

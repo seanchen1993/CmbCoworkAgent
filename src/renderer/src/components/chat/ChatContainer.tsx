@@ -3,7 +3,7 @@ import { releaseDraftDocuments, useDraftDocumentLifetime } from "@/lib/draft-doc
 import { detachFileDraft } from "@/lib/submitting-file-draft"
 import { AttachmentArchive } from "./AttachmentQa"
 import { cleanIpcError } from "@/lib/harness-ipc-error"
-import { assertLiveDeferredImports, documentTickets, useDocumentImports } from "@/lib/attachment-qa"
+import { assertBotDocumentSubmission, assertLiveDeferredImports, documentTickets, useDocumentImports, withBotDocumentScope } from "@/lib/attachment-qa"
 import { appendDesignPrompt, editDesignDraftText, findDesignHandoffSkill, referencedDesignSnapshots, withoutDesignDirectives,
   validateDesignDraft, type DesignComposerHandoff } from "@/lib/design-attachment-handoff"
 import { addBtwReference, clearBtwReferences, useBtwReferences, type BtwReference } from "@/lib/btw-references"
@@ -23,6 +23,7 @@ import { attachmentV2WriteEnabled, botPreviewFallbackError, fairTextEnabled, leg
 import { releaseDraftText, useDraftTextPreview } from "@/lib/draft-text"
 import { needsTypedSelectionReview } from "@/lib/draft-selection"
 import {
+  botAttachmentSelections,
   COORDINATOR_SELECTION_ERROR,
   hasNarrowedAttachmentSelection
 } from "../../../../shared/attachment-selection"
@@ -321,7 +322,7 @@ import type { BotAttachmentRecipient } from "../../../../shared/bots/contracts"
 import { requireAttachmentRouteFingerprint, type AttachmentPreflightResult } from "../../../../shared/ordinary-attachment-delivery"
 import { readAttachmentModelPolicy, subscribeModelCatalog } from "@/lib/model-catalog-cache"
 import { AttachmentSendCancelled } from "@/lib/attachment-confirmation"
-import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, hasPartialDirectText, reviewAttachmentChange, presentDraftDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
+import { assertStableAttachmentRoute, attachmentModelName, ordinarySubmissionFile, hasPartialDirectText, reviewAttachmentChange, presentDraftDelivery, reviewBotDocumentDelivery, attachmentUserText, authorizeAttachmentDelivery, confirmTextDelivery, deliveryScope, sameDeliveryScope } from "@/lib/attachment-preflight"
 import { AttachmentDeliveryNotice } from "./AttachmentDeliveryNotice"
 import { botInputFileIds } from "../../../../shared/bots/input-files"
 import { botDraftExcerpts } from "../../../../shared/bots/attachment-excerpts"
@@ -3024,7 +3025,7 @@ export function ChatContainer({
     surface === "harness-project" ? "feature" : surface === "harness-feature-session" ? "project" : "ordinary"
   const v2WriteEnabled = attachmentV2WriteEnabled(writeEntry)
   const fairText = (desktopImageSurface || surface === "bot") && fairTextEnabled(writeEntry)
-  const selectionEntry = fairText && surface !== "bot" && surface !== "requirement-session" ? writeEntry : undefined
+  const selectionEntry = fairText && surface !== "requirement-session" ? writeEntry : undefined
   const inlineKey = JSON.stringify([surface, threadId, workspacePath, currentThread && threadDraftIncarnation(currentThread)])
   const inline = useMemo(() => new InlineComposerSession(), [inlineKey])
   const manualCompactionRunning = !!contextCompaction?.manualThreadId && contextCompaction.phase === "started"
@@ -3279,8 +3280,15 @@ export function ChatContainer({
   const handleAttachClick = async (replacement?: FileAttachment, jobId?: string) => {
     if (managedTurnRef.current?.composerReadOnlyReason) return
     if (managedTurn?.textOnlyReason) { setError(managedTurn.textOnlyReason); return }
-    if (managedTurn?.attachFiles && (replacement || !fileJobScope)) {
-      await addManagedAttachments(managedTurn.attachFiles, replacement)
+    if (replacement) {
+      await addManagedAttachments((_count, chars) => fileJobs.controller.pickBotReplacement(
+        replacement, chars, () => chatViewMountedRef.current && uploadDraftRef.current === uploadDraft &&
+          threadContext.getThreadState(threadId).draftAttachments.includes(replacement)
+      ), replacement)
+      return
+    }
+    if (managedTurn?.attachFiles && !fileJobScope) {
+      await addManagedAttachments(managedTurn.attachFiles)
       return
     }
     if (!importScope) return
@@ -6764,12 +6772,15 @@ export function ChatContainer({
   const recipientId = managedTurn?.attachmentRecipient?.id ?? ""
   const documentAccess = visible && !deferWorkflowCardReads && !showCustomizeView && !readOnly && !composerReadOnly &&
     selectionEntry && !scheduledTaskLoading && !scheduledTaskId && threadId !== "heartbeat" &&
-    importScope?.kind === "thread" && desktopImageSurface && !managedTurn &&
-    !currentThread?.metadata?.botLocalConversation && !currentThread?.metadata?.botId && !currentThread?.metadata?.botWorkId
+    (importScope?.kind === "bot"
+      ? surface === "bot" && (!importScope.workId ||
+          (managedTurn?.userOwnsComposer && importScope.workId === desktopWorkId))
+      : desktopImageSurface && !managedTurn && !currentThread?.metadata?.botLocalConversation &&
+        !currentThread?.metadata?.botId && !currentThread?.metadata?.botWorkId)
   useDocumentImports(inlineKey, attachments)
   const canUseReader = documentAccess && agentMode !== "coordinator"
-  const documentScope = documentAccess && importScope?.kind === "thread"
-    ? { ...importScope, modelId: currentModel || undefined } : null
+  const documentScope = !documentAccess ? null : importScope?.kind === "thread"
+    ? { ...importScope, modelId: currentModel || undefined } : importScope
   const botPreflight = managedTurn?.preflightAttachments
   const anchorParts = !v2WriteEnabled ? undefined : inlineEnabled ? inline.parts(input) :
     botPreflight ? loadBotEditorLayout("private:" + threadId, input)?.parts : undefined
@@ -6821,7 +6832,9 @@ export function ChatContainer({
   const hasDeferredDraft = attachments.some(file => file.deferredDocument)
   const textPreview = useDraftTextPreview(inlineEnabled && !hasDeferredDraft, attachments, threadId, workspacePath ?? null,
     currentModel, tokenUsage?.inputTokens, Math.max(2048, previewUserText.length), draftEndpointPolicy, selectionEntry)
-  const previewAttachments = textPreview?.result ?? attachments
+  const previewAttachments = useMemo(() => botPreflight && !hasDeferredDraft
+    ? withBotDocumentScope(attachments, documentAccess ? attachments : [])
+    : textPreview?.result ?? attachments, [botPreflight, hasDeferredDraft, documentAccess, attachments, textPreview])
   const previewQuestion = attachments.some(file => file.fairText && file.botInputId)
     ? previewUserText : previewUserText ? "?" : ""
   const mentionOwner = currentThread && threadDraftIncarnation(currentThread)
@@ -7707,7 +7720,7 @@ export function ChatContainer({
   const [waitingForMention, setWaitingForMention] = useState<AbortController>()
   const [waitingForFiles, setWaitingForFiles] = useState<ReturnType<typeof waitForComposerFiles>>()
   const mayWaitForFiles = window.api.attachmentOnDemand && window.api.file.attachmentQa &&
-    documentAccess && inlineEnabled && !effectiveInputDisabled && !!stream
+    documentAccess && (inlineEnabled || importScope?.kind === "bot") && !effectiveInputDisabled && !!stream
   const fileSubmitVersion = () => JSON.stringify([
     inlineKey, currentModel, draftEndpointPolicy, agentMode,
     inlineEnabled ? inline.parts(input) : [input, anchorParts, importScope], mentionedFiles,
@@ -7718,8 +7731,9 @@ export function ChatContainer({
   // normal submit guards. A cancelled wait leaves the files in the composer.
   useLayoutEffect(() => {
     if (!waitingForFiles) return
-    const editor = inputRef.current
-    if (!mayWaitForFiles || !editor || editor.value !== input || compositionDraft.current) {
+    const editor = surface === "bot" ? botInputRef.current : inputRef.current
+    if (!mayWaitForFiles || !editor || editor.value !== input || compositionDraft.current ||
+        ("composing" in editor && editor.composing)) {
       waitingForFiles.cancel()
       setWaitingForFiles(undefined)
       return
@@ -7746,7 +7760,7 @@ export function ChatContainer({
     const shownAtSubmit = presentedDelivery.current
     if (attachments.some(file => file.selection &&
       (!selectionEntry || !fairTextEnabled(file.selection.entry) ||
-        file.selection.entry !== selectionEntry))) {
+        (file.selection.entry !== selectionEntry && !(selectionEntry === "bot-private" && file.selection.entry === "bot-new"))))) {
       setError("当前入口无法核实附件发送范围，草稿已保留。请移除后重新添加。")
       return
     }
@@ -8371,7 +8385,19 @@ export function ChatContainer({
         mentionAttachmentLimitHit,
         warningMessage: atFileWarningMessage
       } = atFileResolution
-      let parsedAttachments = selectedFiles
+      if (surface === "bot" && selectedFiles.some(file => file.deferredDocument)) {
+        if (!documentAccess) {
+          setError("当前聊天无法核实附件发送范围，草稿已保留。")
+          return
+        }
+        try { assertBotDocumentSubmission(selectedFiles, "bot-private") }
+        catch (error) {
+          setError(error instanceof Error ? error.message : "文档原件已失效，请重新添加。")
+          return
+        }
+      }
+      let parsedAttachments = surface === "bot"
+        ? withBotDocumentScope(selectedFiles, documentAccess ? attachments : []) : selectedFiles
       if (surface !== "bot" && selectedFiles.some(file => file.botInputId)) {
         try {
           parsedAttachments = selectedFiles.map(ordinarySubmissionFile)
@@ -8552,7 +8578,9 @@ export function ChatContainer({
                 latestModelSelection.current === currentModel &&
                 confirmTextDelivery(recipients, () => attachmentModelName(recipients[0].scope.modelId, models))
             },
-            recipients => presentDraftDelivery(shownAtSubmit, recipients, toast.warning)
+            recipients => botParts && resolvedAttachments.some(file => file.deferredDocument)
+              ? reviewBotDocumentDelivery(recipients, () => attachmentModelName(recipients[0].scope.modelId, models))
+              : presentDraftDelivery(shownAtSubmit, recipients, toast.warning)
           )
         } catch (error) {
           if (error instanceof AttachmentSendCancelled) return
@@ -8576,7 +8604,7 @@ export function ChatContainer({
         attachmentModelBlocks,
         ...(deliveryPlan ? surface === "bot"
           ? { botAttachmentSubmission: { userText: authoredInput, ...(botParts ? { parts: botParts } : {}),
-              ...deliveryPlan, ...botDraftExcerpts(resolvedAttachments) } }
+              ...deliveryPlan, ...botDraftExcerpts(resolvedAttachments), ...botAttachmentSelections(resolvedAttachments) } }
           : { attachmentInputs: { files: resolvedAttachments, userText: authoredInput, allowTextOnly: deliveryPlan.allowTextOnly,
                 ...(ordered ? { partsV2: ordered } : {}) },
               attachmentConsent: deliveryScope(deliveryPlan.recipients[0].scope) }
@@ -13059,7 +13087,7 @@ export function ChatContainer({
                         openingCommitSettingsRef={openingCommitSettingsRef}
                         yolo={yolo}
                         sessionControls={<>
-                                {documentScope && (
+                                {documentScope && (documentScope.kind === "thread" || showBotTaskComposerControls) && (
                                   <AttachmentArchive scope={documentScope} />
                                 )}
                                 <MemorySessionSwitcher

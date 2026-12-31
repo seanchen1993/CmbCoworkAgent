@@ -1063,10 +1063,10 @@ export function prepareStandardThreadRuntimeFactory(
       ...(botContextBudget !== undefined ? { contextBudgetTokens: botContextBudget } : {}),
       botTaskRunId: input.source === "bot" ? input.runLease.runId : undefined,
       designAccess: input.source === "desktop" ? input.designAccess : undefined,
-      fileTurn: input.source === "desktop" && callerOptions.fileTurn?.source === input.source && callerOptions.fileTurn.threadId === callerOptions.threadId &&
+      fileTurn: callerOptions.fileTurn?.source === input.source && callerOptions.fileTurn.threadId === callerOptions.threadId &&
         !callerOptions.selectedTurnId && callerOptions.fileTurn.modelId === modelId ? callerOptions.fileTurn : undefined,
       // A host-provided document grant cannot cross transport or thread boundaries.
-      inlineDocuments: input.source === "desktop" && callerOptions.inlineDocuments?.source === input.source &&
+      inlineDocuments: callerOptions.inlineDocuments?.source === input.source &&
         callerOptions.inlineDocuments.threadId === callerOptions.threadId &&
         !callerOptions.selectedTurnId ? callerOptions.inlineDocuments : undefined,
       // Only the foreground desktop caller or the Bot Host can grant media access.

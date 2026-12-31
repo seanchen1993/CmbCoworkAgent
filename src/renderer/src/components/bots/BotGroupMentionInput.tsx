@@ -39,6 +39,7 @@ import {
   pasteBotEditorFiles,
   privateEditorContent,
   privateEditorDraft,
+  restoreEmptyBotCards,
   skipBotAttachmentKey
 } from "@/lib/bot-group-editor"
 import type { AtFileSuggestion } from "@/features/mentions/useAtFileMentions"
@@ -54,6 +55,9 @@ export interface BotGroupInputControl {
   removeAttachment?(id: string): boolean
   focus(): void
   readonly selectionStart: number
+  readonly composing?: boolean
+  readonly form?: HTMLFormElement | null
+  readonly value?: string
   setSelectionRange(start: number, end: number): void
 }
 const MentionMembers = createContext<readonly BotDefinition[]>([])
@@ -267,8 +271,14 @@ function BotMentionInput<M extends Mention>({
       for (const id of before.filter(id => !now.includes(id))) {
         const file = attached.find(f => f.attachmentId === id)
         if (file) {
-          retained.current.remember(id, file, Math.max(file.size, file.content.length * 2),
-            retainDocumentForUndo(file))
+          // Removing a deferred card releases its original. Undo may restore
+          // the position and filename but must obtain a fresh file grant.
+          if (file.deferredDocument) {
+            retained.current.remember(id, file.filename, file.filename.length * 2)
+          } else {
+            retained.current.remember(id, file, Math.max(file.size, file.content.length * 2),
+              retainDocumentForUndo(file))
+          }
           next = next.filter(f => f !== file)
         }
         else {
@@ -420,6 +430,9 @@ function BotMentionInput<M extends Mention>({
       focus: () => {
         if (!editor.isDestroyed) editor.commands.focus()
       },
+      get form() { return editor.isDestroyed ? null : editor.view.dom.closest("form") },
+      get value() { return editor.isDestroyed ? undefined : current.current.draft(editor.getJSON()).text },
+      get composing() { return editor.isDestroyed || editor.view.composing },
       get selectionStart() { return groupEditorOffset(editor.state.doc, editor.state.selection.from) },
       setSelectionRange: (start: number, end: number) => {
         if (!editor.isDestroyed) editor.commands.setTextSelection({
@@ -518,6 +531,11 @@ function BotMentionInput<M extends Mention>({
           clean.delete(at, at + node.nodeSize)
         }
       })
+      // Pending jobs normally get their atom from the synchronous admission callback.
+      // Include them here only on late mount, when that callback had no editor to target.
+      const ready = files.current.attachments ?? []
+      restoreEmptyBotCards(clean, !inputRef.current ? [...authorized] :
+        ready.flatMap(file => file.attachmentId ? [file.attachmentId] : []))
       if (clean.docChanged) editor.view.dispatch(clean.setMeta("removeBotAttachments", true)
         .setMeta("preventUpdate", true).setMeta("addToHistory", false))
       if (changed || clean.docChanged) {

@@ -1,4 +1,4 @@
-import { ToolQueueBusy } from "../agent/tool-admission"
+import { ToolQueueBusy, waitForToolApproval } from "../agent/tool-admission"
 import { FileAccessError, RuntimeFailure } from "./failure"
 import { resolveSidebarSession } from "../services/sidebar-session"
 import { runtimeCache, TurnSnapshots } from "./trust"
@@ -201,7 +201,8 @@ export async function runtimeGuide() {
 
 export interface BoundTask {
   direct: DirectRun
-  source: "desktop"
+  source: "desktop" | "bot"
+  groupRecipient?: string
   scope: string
   signal: AbortSignal
   check(headers?: Headers): void
@@ -238,17 +239,29 @@ export async function executeTask(
   let stage = "验证任务授权"
   try {
     const checkSession = bindFileSession()
-    // A later preference
+    // Local desktop and Bot turns share YOLO. A later preference
     // change can revoke this grant, but never elevate a task already in flight.
     const canAutoApprove = () =>
       getYoloMode() === true &&
       (process.platform !== "win32" || getWindowsSandboxMode() === "none")
     const autoApproved = canAutoApprove()
     const confirm = async (message: string, detail: string) => {
-      if (turn) return turn.confirm(message, detail, signal)
-      return (await dialog.showMessageBox(win, {
-        type: "question", message, detail, buttons: ["取消", "允许"], defaultId: 0, cancelId: 0, signal
-      })).response === 1
+      // Group rooms have no per-member ChatContainer to render a thread approval.
+      if (turn && turn.groupRecipient === undefined) return turn.confirm(message, detail, signal)
+      const ask = () => dialog.showMessageBox(win, {
+        type: "question",
+        message: turn ? "群聊 Bot " + JSON.stringify(turn.groupRecipient) + " 申请处理附件" : message,
+        detail: turn ? message + "\n" + detail : detail,
+        buttons: ["取消", "允许"],
+        defaultId: 0,
+        cancelId: 0,
+        signal
+      })
+      if (!turn) return (await ask()).response === 1
+      const decision = await waitForToolApproval({ operation: "code_exec" }, async () => ({
+        type: (await ask()).response === 1 ? "approve" : "reject"
+      }))
+      return decision.type === "approve"
     }
     const model = getModelConfigByRef(request.model)
     if (
@@ -364,6 +377,8 @@ export async function executeTask(
       await turn.loadInputSkills?.()
       check()
       turn.direct.progress("校验运行库签名")
+      if (turn.source !== "desktop")
+        return await runDirect(root, turn.direct, inputs, signal, check, deliver)
       const pending: { name: string; item: Material }[] = []
       const status = await runDirect(
         root,

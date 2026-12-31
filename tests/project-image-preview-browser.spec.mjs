@@ -136,7 +136,7 @@ try {
       { filename: "scan.pdf", sourceSeal: "scan-proof", attachmentId: "scan", content: "", embeddedImageCount: 1 },
       { filename: "short.txt", content: "", attachmentId: "a", draftTextToken: "t", truncated: true }
     ]
-    const botScan = { filename: "bot-scan.pdf", botInputId: "retained-scan", attachmentId: "scan-label",
+    const botScan = { filename: "bot-scan.pdf", botInputId: "retained-scan", attachmentId: "scan-job",
       content: "", truncated: false, embeddedImageCount: 1 }
     const scoped = ["left", "right"].map(id => ({
       filename: "same.txt", attachmentId: id, draftTextToken: "proof-" + id,
@@ -261,12 +261,10 @@ try {
       window.api = {
         disabledAttachmentD41: false,
         file: {
-          readBotDraftDocument: async (ticket, inputId) => {
-            window.botSnapshot = [ticket.token, ticket.attachmentId, inputId]
-            return { content: "扫描报告的已授权文字", truncated: false, pdf: Uint8Array.from(pdf).buffer }
-          },
           previewOriginal: async (ticket, scope, file) => {
             window.originalReads.push({ token: ticket?.token, scope, id: file.attachmentId })
+            if (file.filename === "bot-scan.pdf" && ticket?.attachmentId === file.attachmentId &&
+                file.botInputId === "retained-scan") return { pdf: Uint8Array.from(pdf).buffer }
             if (ticket?.token === "left") return new Promise(resolve => {
               window.finishSnapshot = () => resolve({ text: "late snapshot" })
             })
@@ -390,10 +388,10 @@ try {
   await page.getByRole("button", { name: "预览文档 bot-scan.pdf", exact: true }).click()
   const botScan = page.getByRole("region", { name: "bot-scan.pdf", exact: true })
   await botScan.locator('object[type="application/pdf"][data^="blob:"]').waitFor()
-  assert.deepEqual(await page.evaluate(() => window.botSnapshot), ["scan-ticket", "scan-job", "retained-scan"])
-  assert.equal(await page.evaluate(() => window.originalReads.some(row => row.scope.kind === "bot")), false)
-  await botScan.getByRole("button", { name: "查看提取内容" }).click()
-  await botScan.getByText("扫描报告的已授权文字").waitFor()
+  assert.deepEqual(await page.evaluate(() => window.originalReads.filter(row => row.scope?.kind === "bot")), [{
+    token: "scan-ticket", id: "scan-job",
+    scope: { kind: "bot", botId: "bot", threadId: "private", workId: "private-work" }
+  }])
   await close()
   await page.getByRole("button", { name: "预览文档 short.txt" }).click()
   const short = page.getByRole("region", { name: "short.txt" })

@@ -87,8 +87,8 @@ export function summarizeAttachmentFiles(files: readonly PlannableFile[], scope:
         (mode === "omitted" ? file.truncated : scope.textPlan?.partial)) {
       // Detached excerpts are sent even if they cannot establish A2 authorship.
       const sendsText = imageCount ? hasAuthoredAttachmentText(file) : file.content.length > 0
-      textCoverage = file.truncated && file.selection?.inline && !file.originalUnavailable &&
-        scope.routeFingerprint ? "on-demand" : !sendsText ? "none" : file.truncated ? "partial" : "full"
+      // Legacy inline receipts may only authorize figures. Only onDemand above grants the remaining text.
+      textCoverage = !sendsText ? "none" : file.truncated ? "partial" : "full"
     }
     return { position: index + 1, filename: file.filename, kind: directImage ? "image" : "document", mode, imageCount,
       ...("selectionLocation" in file && file.selectionLocation && file.selection?.text !== "auto" &&
