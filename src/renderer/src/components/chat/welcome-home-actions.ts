@@ -1,13 +1,10 @@
 import { useAppStore } from "@/lib/store"
-import {
-  initializeRequirementProductState,
-  setRequirementNavigation
-} from "@/lib/requirement-product-store"
+import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
 
-export function openWelcomeMode(mode: "harness" | "design" | "bots"): void {
-  if (mode === "design") {
-    initializeRequirementProductState()
-    setRequirementNavigation(null)
+export function openWelcomeMode(mode: "harness" | "product" | "design" | "bots"): void {
+  if (mode === "product") {
+    void openProductRequirementHistory()
+    return
   }
   useAppStore.getState().setMainView(mode)
 }

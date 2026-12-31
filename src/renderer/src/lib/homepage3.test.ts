@@ -13,15 +13,17 @@ vi.mock("@/lib/store", () => ({
 const composer = createElement("form", { "data-original-composer": true })
 
 describe("Homepage3", () => {
-  it("renders the slogan above the composer and three ordered navigation buttons below it, with no greeting or skill strip", () => {
+  it("renders the slogan above the composer and four ordered navigation buttons below it, with no greeting or skill strip", () => {
     const html = renderToStaticMarkup(
       createElement(Homepage3, { active: true, hasMessages: false, threadId: "test", children: composer })
     )
     expect(html).not.toContain("欢迎你")
     expect(html.replace(/<[^>]+>/g, "")).toContain("让想法启动，让成果发生")
     expect(html).toMatch(/让想法<img[^>]+think\.webp[^>]*\/>启动/)
-    expect(html.indexOf("项目模式")).toBeLessThan(html.indexOf("产品模式"))
-    expect(html.indexOf("产品模式")).toBeLessThan(html.indexOf("Bots"))
+    expect(html.indexOf("Bots")).toBeLessThan(html.indexOf("产品模式"))
+    expect(html).toContain("设计模式")
+    expect(html.indexOf("产品模式")).toBeLessThan(html.indexOf("设计模式"))
+    expect(html.indexOf("设计模式")).toBeLessThan(html.indexOf("项目模式"))
     expect(html.indexOf("data-homepage3-header")).toBeLessThan(html.indexOf("data-original-composer"))
     expect(html.indexOf("data-homepage3-modes")).toBeGreaterThan(
       html.indexOf("data-original-composer")

@@ -91,7 +91,7 @@ export function WelcomePage({ skills, onUseSkill, onViewMoreSkills }: WelcomePag
         {(
           [
             { mode: "harness", title: "项目模式", Icon: Boxes },
-            { mode: "design", title: "产品模式", Icon: ClipboardList },
+            { mode: "product", title: "产品模式", Icon: ClipboardList },
             { mode: "bots", title: "Bots", Icon: Bot }
           ] as const
         ).map(({ mode, title, Icon }) => (

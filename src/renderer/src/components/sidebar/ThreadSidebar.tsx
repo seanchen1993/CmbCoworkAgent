@@ -1,5 +1,6 @@
 import { useSidebarPosition } from "./use-sidebar-position"
 import { useThreadRowActions } from "./use-thread-row-actions"
+import { ModeSelect } from "./ModeSelect"
 import { collapseSection, useCollapsedSections } from "./sidebar-sections"
 import { SectionHeading, WorkspaceRunningIndicator } from "./SectionHeading"
 import { useWorkspacePins } from "./use-workspace-pins"
@@ -17,7 +18,6 @@ import type { SidebarGuard, SidebarPreferences, SidebarChange } from "../../../.
 import { chatGenerationMode, readChatProject, type ChatProject } from "../../../../shared/chat-project"
 import { normalizeWorkspacePathKey } from "../../../../shared/workspace-path"
 import { WorkspaceProjectButton } from "./WorkspaceProjectButton"
-import { ModeSelect } from "./ModeSelect"
 import { ChatProjectDialog, type ChatProjectTarget } from "./ChatProjectDialog"
 import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, memo, lazy, Suspense, Fragment } from "react"
 import { useShallow } from "zustand/react/shallow"
@@ -2237,12 +2237,12 @@ export const ThreadSidebar = memo(function ThreadSidebar({
 
   return (
     <aside className="flex h-full w-full flex-col border-r border-border bg-sidebar overflow-hidden">
+      <ModeSelect />
       {/* New Thread Button - with dynamic safe area padding when zoomed out */}
       <div
         className="p-1 pb-0.5 space-y-1.5"
         style={{ paddingTop: "max(4px, var(--sidebar-safe-padding, 0px))" }}
       >
-        <ModeSelect />
         {activeSidebarTab === "chat" ? (
           <>
             <Button

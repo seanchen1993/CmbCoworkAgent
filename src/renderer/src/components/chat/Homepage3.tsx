@@ -5,9 +5,10 @@ import thinkImage from "@/assets/think.webp"
 import { openWelcomeMode } from "./welcome-home-actions"
 
 const modes = [
-  { mode: "harness", title: "项目模式" },
-  { mode: "design", title: "产品模式" },
-  { mode: "bots", title: "Bots" }
+  { mode: "bots", title: "Bots" },
+  { mode: "product", title: "产品模式" },
+  { mode: "design", title: "设计模式" },
+  { mode: "harness", title: "项目模式" }
 ] as const
 
 function Homepage3ModeActions() {
