@@ -22,7 +22,7 @@ export function BotGroupPublicationNotice({
   }, [client, group.botId, group.id, open])
   return open && (group.publicationMode ?? "key_updates") === "key_updates" ? (
     <p role="status" className="bot-notice">
-      已改为「关键更新」。{group.contextMode === "connect_current" ? "群内交办的" : ""}任务结果和交付文件会发到群里。可在「招乎群设置」中调整。
+      已改为「关键更新」。新任务的结果和交付文件会发到群里。可在「招乎群设置」中调整。
       <button type="button" onClick={() => setOpen(false)}>
         知道了
       </button>

@@ -52,7 +52,7 @@ function groupNotice({ group, linkedMain, independent, toGroup, toDm, unavailabl
   if (legacy) return "此对话沿用旧版群接入，解除后可以恢复私聊。"
   if (unavailable) return "招乎群的接入状态正在更新，请确认连接后再发送。"
   if (toGroup && group) return `App 和接入本会话的招乎私聊消息、附件及 Bot 回复都会同步到「${group.name}」，群成员可见。`
-  if (linkedMain) return "群里 @Bot 时，回复可能参考接群前的私聊记录。"
+  if (linkedMain) return "群里 @Bot 时，回复可能参考主对话中的私聊记录。"
   if (independent.length) return "各群独立对话，主对话的新消息不会发到这些群。"
   if (toDm) return "Bot 回复和交付的文件会同步到本人私聊。你在 App 发送的文字和附件不会转发到私聊。"
   return "当前 App 对话不会逐条同步到招乎。"
@@ -186,8 +186,8 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
               <span className="bot-channel-local">始终可用</span>
             </ChannelRow>
             {dm ? row(dm) : <ChannelRow icon={<MessageCircle />} name="招乎私聊"
-              note={linkedMain || legacy ? "主对话已接群，解除群接入后可绑定私聊" : "未接入"}>
-              {!linkedMain && !legacy && <button className="bot-channel-button" disabled={disabled}
+              note={legacy ? "主对话已接群，解除群接入后可绑定私聊" : "未接入"}>
+              {!legacy && <button className="bot-channel-button" disabled={disabled}
                 aria-label="接入招乎私聊" onClick={() => onSetup("dm")}>接入</button>}
             </ChannelRow>}
             {group ? row(group) : (project || linkedMain || legacy) && (
@@ -221,7 +221,7 @@ export function BotMessageChannelsDialog({ client, bot, channels, project, onClo
               <summary>同步说明 <ChevronDown size={14} /></summary>
               <p className="bot-channel-note">
                 {project ? "招乎群里的消息在原群回复。本人私聊与 App 共用本项目会话，是否发群取决于招乎群的同步方式。" :
-                  linkedMain ? "接群前的私聊记录可能用于群内回复。解除当前群接入后，可重新绑定招乎私聊。" :
+                  linkedMain ? "招乎私聊和群聊共用主对话。解除群接入不影响招乎私聊。" :
                     "招乎私聊一次只接入一个会话。可在各群的招乎群设置中切换。"}
               </p>
             </details>
