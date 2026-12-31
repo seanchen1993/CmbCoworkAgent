@@ -213,6 +213,8 @@ describe("partial historical child observability", () => {
         {
           key: { project: "p", feature: "f" },
           doc_count: 5,
+          execution_days: { buckets: [] },
+          writes: { days: { buckets: [] } },
           children: { doc_count: 4, identified: { doc_count: 3 } }
         }
       ])

@@ -1,5 +1,6 @@
 import type {
   RunAnalysisData,
+  RunDayCounts,
   RunAnalysisOptions,
   RunAnalysisRange,
   RunAnalysisStage,
@@ -7,6 +8,7 @@ import type {
 } from "../../shared/project-run-analysis"
 import { emptyRunAnalysisMetrics } from "./project-run-analysis"
 import { makeDashboardCodeStats } from "./dashboard-code-stats"
+import { RunDayCollector } from "./project-run-days"
 
 const businessStages = ["design-方案设计", "dev-编码实现", "test-测试"]
 const dataStages = ["取数", "校验"]
@@ -59,6 +61,9 @@ export function makeMockRunAnalysis(
           })
     return {
       ...emptyRunAnalysisMetrics(),
+      activeDays: 0,
+      effectiveDays: 0,
+      projectRunDays: { activeDays: 0, effectiveDays: 0 },
       projectId,
       projectCode:
         projectIndex % 4 === 0 ? null : `LEAN-${String(projectIndex + 1).padStart(6, "0")}`,
@@ -120,6 +125,20 @@ export function makeMockRunAnalysis(
         (Date.parse(r.projectCreatedAt) >= Date.parse(range.from) &&
           Date.parse(r.projectCreatedAt) <= Date.parse(range.to)))
   )
+  const collector = new RunDayCollector()
+  const projectDays = new Map<string, RunDayCounts>()
+  for (const row of rows) {
+    if (!row.lastExecutedAt) continue
+    const offset = 8 * 3600000
+    const last = Math.floor((Date.parse(row.lastExecutedAt) + offset) / day) * day - offset
+    collector.observe(row, last, true)
+    collector.observe(row, last - 2 * day, false)
+    // The second feature also writes on the third feature's last day.
+    if (row.featureSlug !== "feature-0")
+      collector.observe(row, last - day, row.featureSlug === "feature-1")
+  }
+  collector.finish(projectDays, false)
+  for (const row of rows) row.projectRunDays = projectDays.get(row.projectId) ?? row.projectRunDays
   return {
     rows,
     workflowStageNamesByProject: Object.fromEntries(
