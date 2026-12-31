@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { setImmediate as waitForImmediate } from "node:timers/promises"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../shared/browser-types"
 import { createEagerMcpTools, createScopedMcpCapabilityService } from "../agent/runtime"
-import { configureBrowserCdpEndpoint } from "../browser/cdp/browser-cdp"
+import { initializeBrowserControl } from "../browser/core/browser-control"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import type { BrowserService } from "../browser/core/browser-service"
 import {
@@ -24,8 +24,8 @@ const { getClient, providers, executeHttpHook, resolveStage } = vi.hoisted(() =>
 vi.mock("@langchain/mcp-adapters", () => ({
   MultiServerMCPClient: class {
     getClient = getClient
-    async initializeConnections(): Promise<void> {}
-    async close(): Promise<void> {}
+    initializeConnections = vi.fn(async () => undefined)
+    close = vi.fn(async () => undefined)
   }
 }))
 
@@ -91,7 +91,7 @@ function scopeService(abortSignal?: AbortSignal) {
 }
 
 async function loadTools(callTool: ReturnType<typeof vi.fn>, withTabs = true) {
-  configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
+  initializeBrowserControl(true)
   const toolNames = withTabs
     ? ["browser_navigate", "browser_tabs", "browser_close"]
     : ["browser_navigate", "browser_close"]
@@ -119,7 +119,7 @@ async function loadFallbackTools(
 ) {
   providers.plugin = browserProvider === "primary" ? "In-app-browser" : "BrowserProxy"
   providers.connector = browserProvider === "fallback" ? "In-app-browser" : "BrowserProxy"
-  configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
+  initializeBrowserControl(true)
   setGlobalBrowserService(browserService() as unknown as BrowserService)
   // browser_tabs is dispatched directly without tab auto-selection.
   const listTools = async () => ({ tools: [{ name: "browser_tabs" }] })

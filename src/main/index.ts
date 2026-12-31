@@ -25,19 +25,10 @@ import {
   isBrowserNativeMessagingHostLaunch,
   runBrowserNativeMessagingHost
 } from "./browser/chrome/browser-native-messaging-host"
-import { configureBrowserCdpEndpoint } from "./browser/cdp/browser-cdp"
 import { BUILTIN_BROWSER_LOG_PREFIX } from "../shared/browser-types"
 
-const MAIN_BROWSER_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[Main]`
 const RENDERER_BROWSER_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[RendererBrowser]`
 const browserNativeMessagingHostLaunch = isBrowserNativeMessagingHostLaunch()
-
-const browserCdpPort = configureBrowserCdpEndpoint(app.commandLine)
-if (browserCdpPort !== null) {
-  console.info(
-    `${MAIN_BROWSER_LOG_PREFIX} Workbench browser automation configured on loopback port ${browserCdpPort}.`
-  )
-}
 
 import { join } from "path"
 import { pathToFileURL } from "url"
@@ -1379,7 +1370,7 @@ if (browserNativeMessagingHostLaunch) {
     registerPetHandlers(ipcMain)
     registerUserInputHandlers(ipcMain)
     registerBuiltinRobotHandlers(ipcMain, trustedTaskRenderer)
-    browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow, browserCdpPort)
+    browserService = registerBuiltinBrowserIpc(ipcMain, () => mainWindow)
 
     ipcMain.on(APP_ATTENTION_CHANNEL, (event, payload: unknown) => {
       if (!mainWindow || mainWindow.isDestroyed()) return
@@ -1989,8 +1980,7 @@ if (browserNativeMessagingHostLaunch) {
     if (quitCleanupDone) {
       cleanupMarketRuntimeContent()
       // Cleanup already finished during a previous will-quit cycle.
-      // Let Electron quit naturally — this gives Chromium time to properly
-      // release the CDP debug socket, preventing zombie sockets on Windows.
+      // Give Chromium time to dispose its pages before process exit.
       return
     }
     if (quitting) {
@@ -2125,8 +2115,7 @@ if (browserNativeMessagingHostLaunch) {
 
     const gracefulExit = (): void => {
       quitCleanupDone = true
-      // Give Electron/Chromium a short bounded window to quit naturally so the
-      // CDP socket can be released cleanly, but never wait forever here.
+      // Give Electron a bounded window to finish closing its resources.
       armHardExitDeadline(NATURAL_EXIT_TIMEOUT_MS, "[Main] Natural quit deadline reached")
       app.quit()
     }

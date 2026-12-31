@@ -412,7 +412,7 @@ app.whenReady().then(async () => {
       assert.ok(output.includes("LAZY_PLAYWRIGHT_PASS"), output)
       assert.ok(output.includes("WORKBENCH_IDLE_PASS"), output)
       console.log("PASS: deferred welcome, incremental console, hidden page release, history restore, replay and draft protection")
-      console.log("PASS: catalog discovery spawned 0 browser MCP processes, concurrent first calls shared 1, and disabling closed it")
+      console.log("PASS: no browser MCP process, concurrent first calls shared one direct connection and disabling closed it")
       assert.ok(output.includes("DELIVERED_BROWSER_PASS"), output)
       assert.ok(output.includes("SAVED_TAB_CAPACITY_PASS"), output)
       console.log("PASS: six released report tabs leave room for new work; selecting an old report only opens that page")

@@ -2,8 +2,10 @@ import { createHash } from "crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { join } from "path"
 import { MultiServerMCPClient, type Connection } from "@langchain/mcp-adapters"
-import { usesBundledPlaywrightCatalog } from "../browser/cdp/browser-playwright-mcp-connector"
-import playwrightCatalog from "../browser/cdp/playwright-mcp-catalog.generated.json"
+import { workbenchProvider, workbenchName, workbenchTools } from "../browser/automation/workbench-tools"
+import { isBrowserControlEnabled } from "../browser/core/browser-control"
+import { getGlobalBrowserService } from "../browser/core/browser-service-registry"
+import { WorkbenchAutomation } from "../browser/automation/workbench-automation"
 import { shouldSuppressInAppBrowserMcpTool } from "../browser/cdp/in-app-browser-mcp-tools"
 import { buildMcpServerConfig } from "../ipc/mcp"
 import { getEnabledMcpConnectors, getPlugins, getUserInfo, parseMcpJsonFile } from "../storage"
@@ -11,7 +13,6 @@ import type { PluginMcpServerConfig } from "../types"
 import { waitForAbort } from "../utils/wait-for-abort"
 import { buildAliasMaps, buildCapabilityAliases, type McpCapabilitySeed } from "./aliasing"
 import { resolveMcpConnectorKind } from "./connector-kind"
-import { DeferredPlaywrightClient } from "./deferred-playwright-client"
 import type {
   McpCapabilityAliasMaps,
   McpFallbackPolicy,
@@ -35,13 +36,12 @@ interface CapabilitySource {
   pluginId?: string
   fallback?: McpFallbackPolicy
   serverConfig: Record<string, unknown>
-  bundledPlaywright?: boolean
 }
 
 interface CapabilityCache {
   fingerprint: string
   client: MultiServerMCPClient | null
-  browserClients: Map<string, DeferredPlaywrightClient>
+  browser?: WorkbenchAutomation
   tools: McpCapabilityTool[]
   aliasMaps: McpCapabilityAliasMaps
 }
@@ -120,7 +120,7 @@ function buildPluginServerConfig(
 function toConnectorSources(): CapabilitySource[] {
   const userInfo = getUserInfo()
 
-  return getEnabledMcpConnectors().map((connector) => {
+  return getEnabledMcpConnectors().filter(c => c.id !== workbenchProvider).map((connector) => {
     const isStdio = resolveMcpConnectorKind(connector) === "stdio"
 
     return {
@@ -130,7 +130,6 @@ function toConnectorSources(): CapabilitySource[] {
       visibility: connector.lazyLoad ? "lazy" : "eager",
       priority: 100,
       scope: "global" as const,
-      bundledPlaywright: usesBundledPlaywrightCatalog(connector),
       serverConfig: isStdio
         ? buildMcpServerConfig({
             kind: "stdio",
@@ -166,7 +165,6 @@ function buildFingerprint(sources: CapabilitySource[]): string {
         scope: source.scope,
         pluginId: source.pluginId,
         fallback: source.fallback,
-        bundledPlaywrightVersion: source.bundledPlaywright ? playwrightCatalog.version : undefined,
         serverConfig: source.serverConfig
       }))
   )
@@ -271,9 +269,16 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       throw new Error(`MCP tool not found: ${idOrAlias}`)
     }
 
-    const browser = cache.browserClients.get(tool.providerKey)
-    const dispatch = () => this.dispatch(cache, tool, args, signal, options)
-    return browser ? browser.use(dispatch) : dispatch()
+    if (cache.browser && tool.providerKey === workbenchProvider) {
+      // Never replay a page action on a connection error. Only the initial
+      // connection is shared, and every caller is authorized again after it.
+      const text = await cache.browser.invoke(tool.toolName, args, signal, options?.workspacePath, () => {
+        if (this.cache !== cache) throw new Error("Browser control changed before invocation")
+        options?.beforeCall?.(tool)
+      })
+      return normalizeMcpInvocationResult(tool.capabilityId, { content: [{ type: "text", text }] })
+    }
+    return this.dispatch(cache, tool, args, signal, options)
   }
 
   private async dispatch(
@@ -283,7 +288,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     signal?: AbortSignal,
     options?: McpInvocationOptions
   ): Promise<McpInvocationResult> {
-    const client = cache.browserClients.get(tool.providerKey) ?? cache.client
+    const client = cache.client
     if (!client) {
       throw new Error("MCP runtime is not initialized")
     }
@@ -365,7 +370,14 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   }
 
   private readSources(): CapabilitySource[] {
-    return [...toConnectorSources(), ...toPluginSources()]
+    const sources = [...toConnectorSources(), ...toPluginSources()]
+    if (isBrowserControlEnabled() && getGlobalBrowserService()?.getAutomationScope) {
+      sources.push({
+        kind: "connector", providerKey: workbenchProvider, providerDisplayName: workbenchName,
+        visibility: "eager", priority: 100, scope: "global", serverConfig: {}
+      })
+    }
+    return sources
   }
 
   private resolveTool(idOrAlias: string): McpCapabilityTool | null {
@@ -382,11 +394,11 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
   }
 
   private async closeClients(
-    cache: Pick<CapabilityCache, "client" | "browserClients">
+    cache: Pick<CapabilityCache, "client" | "browser">
   ): Promise<void> {
     const results = await Promise.allSettled([
       cache.client?.close(),
-      ...Array.from(cache.browserClients.values(), (browser) => browser.close())
+      cache.browser?.close()
     ])
     for (const result of results) {
       if (result.status === "rejected") console.warn("[MCP] failed to close client:", result.reason)
@@ -404,17 +416,10 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
     )
 
     const mcpServers: Record<string, Connection> = {}
-    const browserClients = new Map<string, DeferredPlaywrightClient>()
+    let browser: WorkbenchAutomation | undefined
     for (const source of sources) {
-      const config = source.serverConfig as Connection
-      if (source.bundledPlaywright) {
-        browserClients.set(
-          source.providerKey,
-          new DeferredPlaywrightClient(source.providerKey, config)
-        )
-      } else {
-        mcpServers[source.providerKey] = config
-      }
+      if (source.providerKey === workbenchProvider) browser = new WorkbenchAutomation()
+      else mcpServers[source.providerKey] = source.serverConfig as Connection
     }
 
     const client = Object.keys(mcpServers).length
@@ -433,8 +438,8 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       const seeds: McpCapabilitySeed[] = []
 
       for (const source of sources) {
-        const serverTools: Array<Record<string, unknown>> = source.bundledPlaywright
-          ? playwrightCatalog.tools
+        const serverTools: Array<Record<string, unknown>> = source.providerKey === workbenchProvider
+          ? workbenchTools
           : await listServerTools(client!, source.providerKey)
         console.log(`[MCP] "${source.providerDisplayName}" returned ${serverTools.length} tools`)
         for (const rawTool of serverTools) {
@@ -484,13 +489,13 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
 
       const previous = this.cache
       if (generation !== this.generation) {
-        await this.closeClients({ client, browserClients })
+        await this.closeClients({ client, browser })
         return
       }
       this.cache = {
         fingerprint,
         client,
-        browserClients,
+        browser,
         tools,
         aliasMaps: buildAliasMaps(tools)
       }
@@ -500,7 +505,7 @@ class ManagedMcpCapabilityService implements McpCapabilityService {
       console.log(`[MCP] capability service ready with ${tools.length} tools`)
     } catch (error) {
       console.error("[MCP] capability rebuild failed:", error)
-      await this.closeClients({ client, browserClients })
+      await this.closeClients({ client, browser })
       throw error
     }
   }

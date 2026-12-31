@@ -4,7 +4,7 @@ import type {
   McpInvocationResult
 } from "../../../src/main/mcp/capability-types"
 import { BROWSER_SESSION_ID, type BrowserState } from "../../../src/shared/browser-types"
-import { configureBrowserCdpEndpoint } from "../../../src/main/browser/cdp/browser-cdp"
+import { initializeBrowserControl } from "../../../src/main/browser/core/browser-control"
 import {
   invokeMcpToolWithPlaywrightInAppBrowserSupport,
   preparePlaywrightInAppBrowser,
@@ -70,9 +70,9 @@ function mcpResult(text: string, isError = false): McpInvocationResult {
   }
 }
 
-describe("Playwright MCP in-app browser bridge", () => {
+describe("in-app browser tool bridge", () => {
   beforeEach(() => {
-    configureBrowserCdpEndpoint({ appendSwitch: vi.fn() }, { enabled: true })
+    initializeBrowserControl(true)
   })
 
   it("matches in-app browser tools by default (CDP enabled)", () => {
@@ -168,16 +168,16 @@ describe("Playwright MCP in-app browser bridge", () => {
     expect(requestPanel).not.toHaveBeenCalled()
   })
 
-  it("matches in-app browser tools with custom CDP port", () => {
-    expect(shouldPreparePlaywrightInAppBrowser(inAppBrowserTool, 9222)).toBe(true)
+  it("matches in-app browser tools when control is enabled", () => {
+    expect(shouldPreparePlaywrightInAppBrowser(inAppBrowserTool, true)).toBe(true)
   })
 
-  it("ignores in-app browser tools when CDP is disabled", () => {
-    expect(shouldPreparePlaywrightInAppBrowser(inAppBrowserTool, null)).toBe(false)
+  it("ignores in-app browser tools when control is disabled", () => {
+    expect(shouldPreparePlaywrightInAppBrowser(inAppBrowserTool, false)).toBe(false)
   })
 
   it("ignores external Playwright connectors", () => {
-    expect(shouldPreparePlaywrightInAppBrowser(playwrightTool, 9222)).toBe(false)
+    expect(shouldPreparePlaywrightInAppBrowser(playwrightTool, true)).toBe(false)
   })
 
   it("ignores other browser providers", () => {
@@ -190,7 +190,7 @@ describe("Playwright MCP in-app browser bridge", () => {
           providerDisplayName: "Browser Use",
           toolName: "go_to_url"
         },
-        9222
+        true
       )
     ).toBe(false)
   })

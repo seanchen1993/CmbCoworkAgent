@@ -39,8 +39,8 @@ it("does not cache a snapshot that changed during capture or lost its revision p
   expect(page.ariaSnapshot).toHaveBeenCalledTimes(3)
 })
 
-it("defers loading playwright-core/lib/coreBundle until a supported tool runs", () => {
-  // Other tests use the real handlers. A fresh Node process gives this check a cold module cache.
+it("never loads the private Playwright tool bundle, even for supported actions", () => {
+  // A fresh Node process gives this check a cold module cache.
   const probe = `
     import assert from "node:assert/strict"
     import { createRequire } from "node:module"
@@ -59,7 +59,7 @@ it("defers loading playwright-core/lib/coreBundle until a supported tool runs", 
     }), /control changed/)
     assert.ok(!require.cache[bundle], "observation and rejected actions must keep the bundle unloaded")
     await automation.run("browser_press_key", { key: "Enter" }, () => {})
-    assert.ok(require.cache[bundle], "an allowed action must load the real handlers")
+    assert.ok(!require.cache[bundle], "an allowed action must only use the public SDK")
   `
   execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", probe], {
     cwd: new URL(".", import.meta.url),
@@ -69,7 +69,7 @@ it("defers loading playwright-core/lib/coreBundle until a supported tool runs", 
 })
 
 it.each(["takeover", "navigation"])(
-  "stops the MCP handler's second input when %s happens during the first input",
+  "stops the second input when %s happens during the first input",
   async (transition) => {
     let entered!: () => void
     let resume!: () => void
@@ -136,7 +136,7 @@ function pageFixture() {
   return { page, automation, first, second }
 }
 
-it("keeps the nine real upstream handlers behind owned refs and preserves evaluation results", async () => {
+it("keeps all nine shared actions behind owned refs and preserves evaluation results", async () => {
   const { page, automation, first } = pageFixture()
   const snapshot = await automation.observe()
   const refs = [...snapshot.content.matchAll(/\[ref=([^\]]+)\]/g)].map((m) => m[1])

@@ -1,9 +1,15 @@
-const browserConfig = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), port: vi.fn() }))
+const browserConfig = vi.hoisted(() => ({ config: vi.fn(), save: vi.fn(), active: vi.fn() }))
 vi.mock("../../storage", () => ({
   getBrowserCdpConfigAsync: browserConfig.config,
   saveBrowserCdpConfigAsync: browserConfig.save
 }))
-vi.mock("../../browser/cdp/browser-cdp", () => ({ getCurrentBrowserCdpPort: browserConfig.port }))
+vi.mock("../../browser/core/browser-control", async importOriginal => ({
+  ...await importOriginal<typeof import("../../browser/core/browser-control")>(),
+  isBrowserControlEnabled: browserConfig.active,
+  requireBrowserControl: () => {
+    if (!browserConfig.active()) throw new Error("请先开启内置浏览器控制并重启应用")
+  }
+}))
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { McpCapabilityTool } from "../../mcp/capability-types"
 const mocks = vi.hoisted(() => ({
@@ -54,7 +60,7 @@ beforeEach(() => {
     enabled: updates.enabled ?? false,
     profileImportEnabled: false
   }))
-  browserConfig.port.mockReturnValue(9222)
+  browserConfig.active.mockReturnValue(true)
   mocks.list.mockResolvedValue([
     { fileName: input.fileName, displayName: "市场系统查询企业管户信息", description: "按企业查询" }
   ])
@@ -72,7 +78,6 @@ describe("in-app browser agent tools", () => {
     expect(
       (await createInAppBrowserAgentTools(capabilities, context)).map((tool) => tool.name)
     ).toEqual([
-      "inAppBrowser_enable_control",
       "inAppBrowser_list_recordings",
       "inAppBrowser_execute_recording",
       "inAppBrowser_extract_iframes",
@@ -80,7 +85,7 @@ describe("in-app browser agent tools", () => {
     ])
 
     browserConfig.config.mockReturnValue({ enabled: false })
-    browserConfig.port.mockReturnValue(null)
+    browserConfig.active.mockReturnValue(false)
     expect(
       (await createInAppBrowserAgentTools(capabilities, context)).map((tool) => tool.name)
     ).toEqual(["inAppBrowser_enable_control"])
@@ -88,7 +93,7 @@ describe("in-app browser agent tools", () => {
 
   it("exposes an idempotent bootstrap tool while browser control is disabled", async () => {
     browserConfig.config.mockResolvedValue({ enabled: false, profileImportEnabled: false })
-    browserConfig.port.mockReturnValue(null)
+    browserConfig.active.mockReturnValue(false)
 
     const [enable] = createInAppBrowserBootstrapTools()
     const result = JSON.parse((await enable.invoke({ userConfirmed: true })) as string)
@@ -105,7 +110,7 @@ describe("in-app browser agent tools", () => {
 
   it("does not alter profile import or rewrite an already enabled config", async () => {
     browserConfig.config.mockResolvedValue({ enabled: true, profileImportEnabled: true })
-    browserConfig.port.mockReturnValue(9222)
+    browserConfig.active.mockReturnValue(true)
 
     const result = JSON.parse(
       (await createInAppBrowserBootstrapTools()[0].invoke({ userConfirmed: true })) as string
@@ -131,11 +136,25 @@ describe("in-app browser agent tools", () => {
     "does not inject without explicit browser opt-in: %s",
     async (enabled) => {
       browserConfig.config.mockReturnValue({ enabled })
+      browserConfig.active.mockReturnValue(enabled === true)
       expect(await createInAppBrowserTools(capabilities, context)).toEqual([])
     }
   )
+  it("never prompts for consent again during warmup or when the settings file becomes unreadable", async () => {
+    browserConfig.config.mockRejectedValueOnce(new Error("busy"))
+    const tools = await createInAppBrowserAgentTools(capabilities, context)
+    expect(tools.map(t => t.name)).not.toContain("inAppBrowser_enable_control")
+    expect(await tools[0].invoke({})).toBeDefined()
+    expect(browserConfig.config).not.toHaveBeenCalled()
+    browserConfig.config.mockReset().mockResolvedValue({ enabled: true })
+    browserConfig.active.mockReturnValue(false)
+    const waiting = await createInAppBrowserAgentTools(capabilities, context)
+    expect(waiting.map(t => t.name)).toEqual(["inAppBrowser_control_status"])
+    expect(await waiting[0].invoke({})).toContain("重启")
+  })
+
   it("does not inject before the browser endpoint is running", async () => {
-    browserConfig.port.mockReturnValue(null)
+    browserConfig.active.mockReturnValue(false)
     expect(await createInAppBrowserTools(capabilities, context)).toEqual([])
   })
   it("injects browser helper tools when enabled and ready", async () => {
@@ -224,6 +243,7 @@ describe("in-app browser agent tools", () => {
   it("rejects existing tools after browser control is disabled", async () => {
     const tools = await createInAppBrowserTools(capabilities, context)
     browserConfig.config.mockReturnValue({ enabled: false })
+    browserConfig.active.mockReturnValue(false)
     await expect(tools[0].invoke({})).rejects.toThrow("开启内置浏览器")
     await expect(tools[1].invoke(input)).rejects.toThrow("开启内置浏览器")
     await expect(tools[3].invoke({})).rejects.toThrow("开启内置浏览器")

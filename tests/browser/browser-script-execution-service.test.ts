@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 
-const cdpMocks = vi.hoisted(() => ({
-  getCurrentBrowserCdpPort: vi.fn(),
-  workbenchCdpUrl: (port: number) => `ws://127.0.0.1:${port}/workbench`
-}))
+const cdpMocks = vi.hoisted(() => ({ requireBrowserControl: vi.fn() }))
+const transport = { close: vi.fn() }
+const getAutomationScope = () => ({ connect: () => transport })
 
 const registryMocks = vi.hoisted(() => ({
   getGlobalBrowserService: vi.fn()
@@ -13,7 +12,7 @@ const playwrightMocks = vi.hoisted(() => ({
   connectOverCDP: vi.fn()
 }))
 
-vi.mock("../../src/main/browser/cdp/browser-cdp", () => cdpMocks)
+vi.mock("../../src/main/browser/core/browser-control", () => cdpMocks)
 vi.mock("../../src/main/browser/core/browser-service-registry", () => registryMocks)
 vi.mock("playwright", () => ({
   chromium: {
@@ -46,14 +45,10 @@ function mockConnection<T extends { contexts(): Array<{ pages(): object[] }> }>(
 }
 
 describe("browser script execution service", () => {
-  let nextCdpPort = 38127
-  let currentCdpPort = nextCdpPort
-
   beforeEach(() => {
     vi.clearAllMocks()
-    currentCdpPort = nextCdpPort++
-    cdpMocks.getCurrentBrowserCdpPort.mockReturnValue(currentCdpPort)
     registryMocks.getGlobalBrowserService.mockReturnValue({
+      getAutomationScope,
       getAutomationTargetId: async () => "panel",
       requestPanel: vi.fn(),
       waitForDeviceViewport: vi.fn(async () => undefined),
@@ -75,6 +70,7 @@ describe("browser script execution service", () => {
   it("does not connect if playback stops while Playwright loads", async () => {
     const ready = Promise.withResolvers<{ url: string; title: string }>()
     registryMocks.getGlobalBrowserService.mockReturnValue({
+      getAutomationScope,
       getAutomationTargetId: async () => "panel",
       requestPanel: vi.fn(),
       prepareTarget: () => ready.promise
@@ -243,13 +239,13 @@ test("recorded script flow", async ({ page }) => {
       workspacePath: "/tmp/workspace"
     })
 
-    expect(registryMocks.getGlobalBrowserService).toHaveBeenCalledOnce()
+    expect(registryMocks.getGlobalBrowserService.mock.results[0]?.value.requestPanel).toHaveBeenCalledOnce()
     expect(
       registryMocks.getGlobalBrowserService.mock.results[0]?.value.requestPanel
     ).toHaveBeenCalledWith("thread-1", undefined, true, { width: 390, height: 844 })
-    expect(cdpMocks.getCurrentBrowserCdpPort).toHaveBeenCalledOnce()
+    expect(cdpMocks.requireBrowserControl).toHaveBeenCalled()
     expect(playwrightMocks.connectOverCDP).toHaveBeenCalledWith(
-      `ws://127.0.0.1:${currentCdpPort}/workbench`
+      transport, { isLocal: true, timeout: 15_000 }
     )
     expect(goto).toHaveBeenCalledWith("https://example.com")
     expect(getByRole).toHaveBeenCalledWith("button", { name: "Save" })

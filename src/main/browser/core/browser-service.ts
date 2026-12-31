@@ -199,6 +199,7 @@ interface BrowserSession {
   isAttached: boolean
   view: WebContentsView
   targetReady: Promise<void>
+  viewportSource: "unmeasured" | "automation" | "panel"
   workspacePath: string | null
   consoleEntries: BrowserConsoleEntry[]
   nextConsoleEntryId: number
@@ -853,6 +854,22 @@ export class BrowserService {
     this.attach({ ...options, deferBlank: false })
     const session = this.requireSession()
     await session.targetReady
+    if (session !== this.getActiveSession()) throw new Error("内置浏览器页面已切换，请重新操作。")
+    // A hidden WebContentsView can have nonzero bounds but no Chromium
+    // viewport before the drawer first lays out. Give automation a viewport
+    // without showing or focusing the view. The real panel takes over below.
+    if (session.viewportSource === "unmeasured") {
+      const [width, height] = this.getUsableWindow().getContentSize()
+      session.view.webContents.enableDeviceEmulation({
+        screenPosition: "desktop",
+        viewPosition: { x: 0, y: 0 },
+        screenSize: { width, height },
+        viewSize: { width, height },
+        deviceScaleFactor: 0,
+        scale: 1
+      })
+      session.viewportSource = "automation"
+    }
     return this.getState()
   }
 
@@ -960,6 +977,10 @@ export class BrowserService {
 
     const nextBounds = normalizeBounds(bounds)
     const nextVisible = visible && nextBounds.width > 0 && nextBounds.height > 0
+    if (nextVisible && session.viewportSource !== "panel") {
+      if (session.viewportSource === "automation") session.view.webContents.disableDeviceEmulation()
+      session.viewportSource = "panel"
+    }
     if (nextVisible) this.cancelIdle(session)
     const currentBounds = session.view.getBounds()
     const currentVisible = session.view.getVisible()
@@ -1496,6 +1517,7 @@ export class BrowserService {
       isAttached: false,
       view,
       targetReady: Promise.resolve(),
+      viewportSource: "unmeasured",
       workspacePath: workspacePath ?? null,
       consoleEntries: [],
       nextConsoleEntryId: 1,

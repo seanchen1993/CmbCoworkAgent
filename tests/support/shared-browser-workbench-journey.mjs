@@ -6,60 +6,86 @@ import { workbenchIdleJourney } from "./workbench-idle-journey.mjs"
 const require = createRequire(import.meta.url)
 const { BrowserWindow } = require("electron")
 
-/** Exercise the existing MCP and old recorded-script format against a real ordinary panel. */
+/** Exercise the native browser tools and old recorded-script format against a real ordinary panel. */
 export default async function workbenchJourney(api, service, engine, url, workspace) {
   const win = new BrowserWindow({ show: false, focusable: false })
   const panel = new api.BrowserService(() => win)
-  const port = api.configureBrowserCdpEndpoint(null, { enabled: true })
-  const stop = await api.listenWorkbenchBrowser(port, panel)
+  api.initializeBrowserControl(true)
   const capabilities = api.getGlobalMcpCapabilityService()
   const spawned = []
   const onSpawn = ({ process: child }) => spawned.push(child)
-  const children = () => spawned.filter(child => child.spawnargs?.includes("--cdp-endpoint=" + api.workbenchCdpUrl(port)))
+  const children = () => spawned.filter(child => child.spawnargs?.some(arg =>
+    arg.startsWith("--cdp-endpoint=") || /@playwright[\\/]mcp/.test(arg)))
   const processEvents = channel("child_process")
   processEvents.subscribe(onSpawn)
   const act = (scope, input) => service.act(scope, input, new AbortController().signal)
   api.setGlobalBrowserService(panel)
   try {
     await win.loadURL("about:blank")
-    await panel.prepareTarget()
-    await panel.navigate(url)
-    const contents = panel.getWebContents()
+    assert.equal(panel.getWebContents(), null)
     const tasks = ["same-url-first", "same-url-second"]
     const ids = await Promise.all(
       tasks.map(async (scope) => JSON.parse(await act(scope, { action: "navigate", url })).pageId)
     )
-    api.upsertMcpConnector({
-      name: "In-app-browser", kind: "stdio", enabled: false,
-      env: { PLAYWRIGHT_MCP_OUTPUT_DIR: workspace("mcp") }
-    })
-    await api.autoRegisterPlaywrightMcpConnector(port)
+    const scope = panel.getAutomationScope()
+    assert.equal(scope.clients.size, 0)
     const { tools } = await capabilities.getSnapshot()
     const browserTools = tools.filter(tool => tool.providerDisplayName === "In-app-browser")
     const idsByName = new Map(browserTools.map(tool => [tool.toolName, tool.toolId]))
     assert.ok(idsByName.has("browser_tabs"))
     assert.ok(browserTools.every(tool => tool.visibility === "eager"))
     assert.ok(!idsByName.has("browser_take_screenshot"))
+    assert.ok(!idsByName.has("browser_run_code_unsafe"))
+    assert.equal(scope.clients.size, 0, "tool discovery must not attach to a page")
     for (const role of ["communication", "execution"]) {
-      const scoped = api.createBotMcpScope(capabilities, role)
+      const scoped = api.createBotMcpScope(capabilities, role, () => null)
       assert.equal((await scoped.listTools()).length, 0)
       await assert.rejects(scoped.invoke(idsByName.get("browser_tabs"), { action: "list" }), /Bot 无权/)
     }
     assert.equal(children().length, 0, "discovery must not spawn Playwright MCP")
     const call = async (name, args) => {
-      const result = await capabilities.invoke(idsByName.get(name), args)
+      const tool = await capabilities.getTool(idsByName.get(name))
+      const workspacePath = workspace("a")
+      const result = await api.invokeBrowser({
+        tool, args, workspacePath, threadId: "ordinary",
+        invoke: signal => capabilities.invoke(tool.capabilityId, args, signal, { workspacePath })
+      })
       assert.ok(!result.isError, result.text)
       return result.text
     }
+    assert.equal(panel.getWebContents(), null, "discovery must not create a blank page")
     const [list, secondList] = await Promise.all([
       call("browser_tabs", { action: "list" }), call("browser_tabs", { action: "list" })
     ])
     const tabLines = response => response.split("\n").filter(line => /^- \d+:/.test(line))
     assert.deepEqual(tabLines(list), tabLines(secondList))
-    assert.equal(children().length, 1, "concurrent first calls must share one MCP process")
+    assert.equal(children().length, 0, "first use must not launch Playwright MCP")
+    assert.equal(scope.clients.size, 1, "concurrent first calls share one direct connection")
     assert.equal(tabLines(list).length, 1, list)
+    const contents = panel.getWebContents()
+    await call("browser_navigate", { url })
+    const size = await contents.executeJavaScript("[innerWidth, innerHeight]")
+    assert.ok(size.every(value => value > 0), "first action needs a nonempty viewport: " + size)
+    const snapshot = await call("browser_snapshot", {})
+    const ref = snapshot.match(/textbox [^\n]*?\[ref=([^\]]+)\]/)?.[1]
+    assert.ok(ref, snapshot)
+    await call("browser_type", { target: ref, text: "direct input" })
+    assert.match(await call("browser_evaluate", { function: "() => document.querySelector('input').value" }), /direct input/)
+    assert.match(await call("browser_find", { text: "Confirm" }), /Confirm/)
+    assert.match(await call("browser_click", { target: "input[type=file]" }), /File chooser/)
+    await assert.rejects(call("browser_file_upload", { paths: ["../other/upload.txt"] }))
+    await call("browser_file_upload", { paths: ["upload.txt"] })
+    assert.equal(await contents.executeJavaScript("document.querySelector('input[type=file]').files[0].name"), "upload.txt")
+    panel.setBounds({ x: 0, y: 0, width: 532, height: 386 }, true)
+    for (let i = 0; i < 50 && await contents.executeJavaScript("innerWidth") !== 532; i++)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    assert.deepEqual(await contents.executeJavaScript("[innerWidth, innerHeight]"), [532, 386])
     await call("browser_tabs", { action: "new" })
     await call("browser_navigate", { url })
+    await assert.rejects(call("browser_type", { target: ref, text: "out of scope" }), /元素引用/)
+    assert.match(await call("browser_click", { target: "button" }), /Synthetic confirmation/)
+    await call("browser_handle_dialog", { accept: true })
+    assert.match(await call("browser_evaluate", { function: "() => document.querySelector('#answer').textContent" }), /accepted/)
     await call("browser_evaluate", { function: "() => document.body.dataset.owner = 'manual-tab'" })
     await Promise.all([
       ...tasks.map((scope, index) =>
@@ -170,27 +196,44 @@ export default async function workbenchJourney(api, service, engine, url, worksp
     for (const [index, scope] of tasks.entries())
       await act(scope, { action: "close", pageId: ids[index] })
     console.log(
-      "SHARED_WORKBENCH_PASS: MCP tab selection, replay, 2 workbench and 2 Bot pages at the same URL"
+      "SHARED_WORKBENCH_PASS: chat tab selection, replay, 2 workbench and 2 Bot pages at the same URL"
     )
-    const { invalidateCapabilities } = await api.syncPlaywrightMcpConnectorForBrowserCdpConfig({ enabled: false })
-    assert.ok(invalidateCapabilities)
+    api.disableBrowserControl()
     await capabilities.invalidate("browser disabled")
     await assert.rejects(capabilities.invoke(idsByName.get("browser_tabs"), { action: "list" }), /not found/)
-    assert.equal(children().length, 1)
-    assert.ok(children()[0].exitCode !== null || children()[0].signalCode !== null)
-    await api.autoRegisterPlaywrightMcpConnector(port)
+    await api.disposeSharedBrowserScriptExecutionConnection()
+    assert.equal(scope.clients.size, 0)
+    api.initializeBrowserControl(true)
     assert.ok(await capabilities.getTool(idsByName.get("browser_tabs")))
-    assert.equal(children().length, 1, "re-enabling must wait for another invocation")
+    assert.equal(scope.clients.size, 0, "discovery after restart must remain lazy")
     await call("browser_tabs", { action: "list" })
-    assert.equal(children().length, 2)
+    assert.equal(scope.clients.size, 1)
+    const closedPanels = []
+    const requestClose = panel.requestPanelClose.bind(panel)
+    panel.requestPanelClose = id => { closedPanels.push(id); requestClose(id) }
+    await call("browser_close", {})
+    assert.deepEqual(closedPanels, ["ordinary"])
+    assert.equal(scope.clients.size, 0)
+    await call("browser_tabs", { action: "list" })
+    assert.equal(scope.clients.size, 1)
     await api.closeGlobalMcpCapabilityService()
-    assert.ok(children().every(child => child.exitCode !== null || child.signalCode !== null))
-    console.log("LAZY_PLAYWRIGHT_PASS: " + browserTools.length + " tools, zero processes on discovery, one concurrent startup, released on disable and shutdown")
+    assert.equal(scope.clients.size, 0)
+    assert.equal(children().length, 0)
+    // An early, hidden layout may have supplied bounds before Chromium has
+    // ever rendered a visible frame. This must not produce a zero-size page.
+    panel.disposeAll()
+    panel.attach({ visible: false })
+    panel.setBounds({ x: 0, y: 0, width: 478, height: 369 }, false)
+    await panel.prepareTarget({ visible: false })
+    const hiddenSize = await panel.getWebContents().executeJavaScript("[innerWidth,innerHeight]")
+    assert.ok(hiddenSize.every(v => v > 0), "hidden layout before the first frame: " + hiddenSize)
+    assert.equal(panel.getState().visible, false)
+    console.log("LAZY_PLAYWRIGHT_PASS: " + browserTools.length + " tools, no MCP process, one direct connection, released on disable and shutdown")
   } finally {
     processEvents.unsubscribe(onSpawn)
     await api.closeGlobalMcpCapabilityService()
     await api.disposeSharedBrowserScriptExecutionConnection()
-    stop()
+    api.disableBrowserControl()
     api.setGlobalBrowserService(null)
     panel.disposeAll()
     win.destroy()

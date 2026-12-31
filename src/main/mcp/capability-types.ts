@@ -51,6 +51,8 @@ export interface McpCapabilityService {
 
 export interface McpInvocationOptions {
   requireBrowserTarget?: true
+  /** Trusted runtime context for built-in browser file operations, never model input. */
+  workspacePath?: string
   /** Recheck after connecting, and before each transport retry. */
   beforeCall?(tool: McpCapabilityTool): void
 }

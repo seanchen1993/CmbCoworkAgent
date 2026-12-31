@@ -5,7 +5,6 @@ import { defineConfig } from "electron-vite"
 import react from "@vitejs/plugin-react"
 import tailwindcss from "@tailwindcss/vite"
 import { mirrorRequiredDirectorySync } from "./src/main/build/directory-mirror"
-import { generatePlaywrightMcpCatalog } from "./src/main/build/playwright-mcp-catalog"
 import { collectMarkdownHighlightGrammars } from "./src/renderer/src/lib/markdown-highlight"
 import { virtuosoResizeAnchor } from "./scripts/vite-virtuoso-resize-anchor"
 import { createDesignVectorPreviewVitePlugin } from "./scripts/design-vector-preview-runtime-plugin"
@@ -135,7 +134,6 @@ export default defineConfig(({ command }) => ({
       rollupOptions: {
         external: ["electron", "node-pty"],
         plugins: [
-          { name: "bundled-playwright-mcp-catalog", buildStart: generatePlaywrightMcpCatalog },
           copyResources()
         ]
       }

@@ -1,6 +1,8 @@
 import { parse, type Node } from "acorn"
 import path from "node:path"
-import { getCurrentBrowserCdpPort, workbenchCdpUrl } from "../../cdp/browser-cdp"
+import { requireBrowserControl } from "../../core/browser-control"
+import { connectWorkbenchBrowser } from "../../automation/workbench-connection"
+import type { BrowserService } from "../../core/browser-service"
 import { getGlobalBrowserService } from "../../core/browser-service-registry"
 import {
   applyScriptRecordingVariableValues,
@@ -59,7 +61,7 @@ const browserScriptExecutionStateListeners = new Set<(state: BrowserScriptExecut
 
 let browserScriptExecutionState: BrowserScriptExecutionState = EMPTY_BROWSER_SCRIPT_EXECUTION_STATE
 let activeBrowserScriptExecution: ActiveBrowserScriptExecution | null = null
-let sharedBrowserConnection: { cdpPort: number; browser: PlaywrightBrowser } | null = null
+let sharedBrowserConnection: { owner: BrowserService; browser: PlaywrightBrowser } | null = null
 let sharedBrowserConnectionDisposal: Promise<void> = Promise.resolve()
 
 function formatError(error: unknown): string {
@@ -290,10 +292,7 @@ async function connectInAppBrowser(options: {
     throw new Error("In-app browser service is unavailable")
   }
 
-  const cdpPort = getCurrentBrowserCdpPort()
-  if (cdpPort === null) {
-    throw new Error("Browser CDP endpoint is not configured")
-  }
+  requireBrowserControl()
 
   browserService.requestPanel(
     options.threadId ?? undefined,
@@ -311,7 +310,7 @@ async function connectInAppBrowser(options: {
   }
 
   const targetId = await browserService.getAutomationTargetId()
-  const browser = await getSharedBrowserConnection(cdpPort, options.isCancelled)
+  const browser = await getSharedBrowserConnection(browserService, options.isCancelled)
   try {
     const { context, page } = await waitForBrowserPanelPage(
       browser,
@@ -326,7 +325,7 @@ async function connectInAppBrowser(options: {
 }
 
 async function getSharedBrowserConnection(
-  cdpPort: number,
+  owner: BrowserService,
   isCancelled?: () => boolean
 ): Promise<PlaywrightBrowser> {
   await sharedBrowserConnectionDisposal
@@ -335,7 +334,7 @@ async function getSharedBrowserConnection(
   }
   const current = sharedBrowserConnection
   if (
-    current?.cdpPort === cdpPort &&
+    current?.owner === owner &&
     typeof current.browser.isConnected === "function" &&
     current.browser.isConnected()
   ) {
@@ -350,16 +349,10 @@ async function getSharedBrowserConnection(
     }
   }
 
-  const { chromium } = await import("playwright")
-  if (isCancelled?.()) {
-    throw new BrowserScriptExecutionCancelledError()
-  }
-  const browser = await chromium.connectOverCDP(workbenchCdpUrl(cdpPort))
-  if (isCancelled?.()) {
-    await closeBrowserConnection(browser)
-    throw new BrowserScriptExecutionCancelledError()
-  }
-  sharedBrowserConnection = { cdpPort, browser }
+  const browser = await connectWorkbenchBrowser(owner, () => {
+    if (isCancelled?.()) throw new BrowserScriptExecutionCancelledError()
+  })
+  sharedBrowserConnection = { owner, browser }
   if (typeof browser.once === "function") {
     browser.once("disconnected", () => {
       if (sharedBrowserConnection?.browser === browser) {

@@ -2,7 +2,7 @@ import { tool } from "langchain"
 import type { DynamicStructuredTool } from "@langchain/core/tools"
 import { z } from "zod"
 import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../../storage"
-import { getCurrentBrowserCdpPort } from "../../browser/cdp/browser-cdp"
+import { isBrowserControlEnabled, requireBrowserControl } from "../../browser/core/browser-control"
 import { preparePlaywrightInAppBrowser } from "../../browser/cdp/playwright-mcp-bridge"
 import { getGlobalBrowserService } from "../../browser/core/browser-service-registry"
 import type { McpCapabilityTool } from "../../mcp/capability-types"
@@ -21,9 +21,7 @@ import { extractScriptRecordingVariables } from "../../../shared/browser-script-
 type BrowserScriptLibraryEntry = Awaited<ReturnType<typeof listBrowserScriptLibraryEntries>>[number]
 
 /**
- * This bootstrap tool must remain available while browser control is disabled.
- * Enabling the persisted setting cannot start Chromium's CDP endpoint in the
- * current process, so callers are told explicitly when a restart is required.
+ * Expose the enablement action only when the user has not enabled browser control.
  */
 export function createInAppBrowserBootstrapTools(): DynamicStructuredTool[] {
   return [
@@ -33,7 +31,7 @@ export function createInAppBrowserBootstrapTools(): DynamicStructuredTool[] {
         void userConfirmed
         const current = await getBrowserCdpConfigAsync()
         const saved = current.enabled ? current : await saveBrowserCdpConfigAsync({ enabled: true })
-        const runtimeReady = getCurrentBrowserCdpPort() !== null
+        const runtimeReady = isBrowserControlEnabled()
         return JSON.stringify({
           enabled: saved.enabled,
           profileImportEnabled: saved.profileImportEnabled,
@@ -65,10 +63,14 @@ export async function createInAppBrowserAgentTools(
   capabilities: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; abortSignal?: AbortSignal }
 ): Promise<DynamicStructuredTool[]> {
-  return [
-    ...createInAppBrowserBootstrapTools(),
-    ...(await createInAppBrowserTools(capabilities, context))
-  ]
+  if (isBrowserControlEnabled()) return createInAppBrowserTools(capabilities, context)
+  if (!(await getBrowserCdpConfigAsync()).enabled) return createInAppBrowserBootstrapTools()
+  // Consent has already been given. Do not ask for it again while awaiting restart.
+  return [tool(async () => "内置浏览器控制已开启，请重启应用后再操作网页。", {
+    name: "inAppBrowser_control_status",
+    description: "内置浏览器控制已开启，重启应用后生效。",
+    schema: z.object({}).strict()
+  })]
 }
 
 function resolveRecordingEntry(
@@ -93,16 +95,12 @@ function resolveRecordingEntry(
   return displayNameMatches.length === 1 ? displayNameMatches[0] : undefined
 }
 
-async function isInAppBrowserEnabled(): Promise<boolean> {
-  return (await getBrowserCdpConfigAsync()).enabled === true && getCurrentBrowserCdpPort() !== null
-}
-
 /** Require explicit opt-in, a running browser endpoint, and snapshot support. */
 export async function createInAppBrowserTools(
   capabilities: McpCapabilityTool[],
   context: { workspacePath: string; threadId?: string; abortSignal?: AbortSignal }
 ): Promise<DynamicStructuredTool[]> {
-  if (!(await isInAppBrowserEnabled())) return []
+  if (!isBrowserControlEnabled()) return []
 
   const snapshot = capabilities.find(
     (entry) =>
@@ -114,7 +112,7 @@ export async function createInAppBrowserTools(
   return [
     tool(
       async () => {
-        if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
+        requireBrowserControl()
         const entries = await listBrowserScriptLibraryEntries({ includeVariableInfo: false })
         const recordings = await Promise.all(
           entries.map(async (entry) => {
@@ -142,7 +140,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async ({ fileName, variableValues }) => {
-        if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
+        requireBrowserControl()
         context.abortSignal?.throwIfAborted()
         const entries = await listBrowserScriptLibraryEntries({ includeVariableInfo: false })
         const entry = resolveRecordingEntry(entries, fileName)
@@ -210,7 +208,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async ({ maxTextCharsPerFrame, textOffset, linkOffset, frameIndex }) => {
-        if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
+        requireBrowserControl()
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()
         if (!service) throw new Error("内置浏览器服务不可用")
@@ -264,7 +262,7 @@ export async function createInAppBrowserTools(
     ),
     tool(
       async () => {
-        if (!(await isInAppBrowserEnabled())) throw new Error("请先开启内置浏览器控制并重启应用")
+        requireBrowserControl()
         context.abortSignal?.throwIfAborted()
         const service = getGlobalBrowserService()
         if (!service) throw new Error("内置浏览器服务不可用")

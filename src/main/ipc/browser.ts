@@ -1,6 +1,5 @@
-import { disableWorkbenchCdp } from "../browser/cdp/browser-cdp"
-import { listenWorkbenchBrowser } from "../browser/cdp/workbench-server"
-import { app, type BrowserWindow, type IpcMain } from "electron"
+import { initializeBrowserControl, disableBrowserControl } from "../browser/core/browser-control"
+import { type BrowserWindow, type IpcMain } from "electron"
 import {
   BROWSER_SCRIPT_EXECUTION_STATE_CHANNEL,
   BROWSER_SCRIPT_RECORDING_STATE_CHANNEL,
@@ -22,15 +21,12 @@ import {
   type BrowserViewportUpdate,
   type ScriptRecordingStartOptions
 } from "../../shared/browser-types"
-import {
-  autoRegisterPlaywrightMcpConnector,
-  syncPlaywrightMcpConnectorForBrowserCdpConfig
-} from "../browser/cdp/browser-playwright-mcp-connector"
 import { BrowserService } from "../browser/core/browser-service"
 import { setGlobalBrowserService } from "../browser/core/browser-service-registry"
 import { registerBrowserProfileImportHandlers } from "./browser-profile-import"
 import {
   cancelRecordingScriptExecutionInBuiltinBrowser,
+  disposeSharedBrowserScriptExecutionConnection,
   executeRecordingScriptInBuiltinBrowser,
   getBrowserScriptExecutionState,
   isBrowserScriptExecutionCancelledError,
@@ -54,7 +50,7 @@ import {
   updateScriptRecordingDraft
 } from "../browser/record/script-record/script-recording-service"
 import { invalidateGlobalMcpCapabilityService } from "../mcp/capability-service"
-import { getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../storage"
+import { getBrowserCdpConfig, getBrowserCdpConfigAsync, saveBrowserCdpConfigAsync } from "../storage"
 
 const BROWSER_SERVICE_LOG_PREFIX = `${BUILTIN_BROWSER_LOG_PREFIX}[BrowserService]`
 
@@ -64,7 +60,6 @@ export interface BrowserIpcContext {
   browserService: BrowserService
   getMainWindow: GetMainWindow
   ipcMain: IpcMain
-  disableAutomation?: () => void
 }
 
 function registerBrowserStateForwarding(getMainWindow: GetMainWindow): void {
@@ -263,7 +258,7 @@ function sanitizeBrowserCdpConfigUpdates(
   return sanitized
 }
 
-function registerBrowserCdpIpc({ ipcMain, disableAutomation }: BrowserIpcContext): void {
+function registerBrowserCdpIpc({ ipcMain }: BrowserIpcContext): void {
   ipcMain.handle(
     "browser:getCdpConfig",
     (): Promise<BrowserCdpConfig> => getBrowserCdpConfigAsync()
@@ -273,10 +268,13 @@ function registerBrowserCdpIpc({ ipcMain, disableAutomation }: BrowserIpcContext
     "browser:saveCdpConfig",
     async (_event, updates?: Partial<BrowserCdpConfig>): Promise<BrowserCdpConfig> => {
       const saved = await saveBrowserCdpConfigAsync(sanitizeBrowserCdpConfigUpdates(updates))
-      if (!saved.enabled) disableAutomation?.()
-      const { invalidateCapabilities } = await syncPlaywrightMcpConnectorForBrowserCdpConfig(saved)
-      if (invalidateCapabilities) {
-        await invalidateGlobalMcpCapabilityService("browser:saveCdpConfig")
+      if (!saved.enabled) {
+        disableBrowserControl()
+        await Promise.all([
+          cancelRecordingScriptExecutionInBuiltinBrowser(),
+          disposeSharedBrowserScriptExecutionConnection(),
+          invalidateGlobalMcpCapabilityService("browser:disabled")
+        ])
       }
       return saved
     }
@@ -302,44 +300,20 @@ export function registerBrowserIpcHandlers(context: BrowserIpcContext): void {
 
 export function registerBrowserHandlers(
   ipcMain: IpcMain,
-  getMainWindow: GetMainWindow,
-  disableAutomation?: () => void
+  getMainWindow: GetMainWindow
 ): BrowserService {
   const browserService = new BrowserService(getMainWindow, () => getBrowserScriptExecutionState().status === "running")
   setGlobalBrowserService(browserService)
-  registerBrowserIpcHandlers({ browserService, getMainWindow, ipcMain, disableAutomation })
+  registerBrowserIpcHandlers({ browserService, getMainWindow, ipcMain })
   return browserService
 }
 
 export function registerBuiltinBrowserIpc(
   ipcMain: IpcMain,
-  getMainWindow: GetMainWindow,
-  browserCdpPort: number | null
+  getMainWindow: GetMainWindow
 ): BrowserService {
-  let enabled = browserCdpPort !== null
-  let stop: (() => void) | undefined
-  const disable = () => {
-    enabled = false
-    disableWorkbenchCdp()
-    stop?.()
-    stop = undefined
-  }
-  const browserService = registerBrowserHandlers(ipcMain, getMainWindow, disable)
-  registerBrowserProfileImportHandlers(ipcMain, getMainWindow, browserService)
-  void (async () => {
-    if (browserCdpPort !== null) {
-      try {
-        stop = await listenWorkbenchBrowser(browserCdpPort, browserService)
-        if (enabled) app.once("will-quit", disable)
-        else disable()
-      } catch (error) {
-        disable()
-        console.error(`${BUILTIN_BROWSER_LOG_PREFIX}[Main] Workbench automation unavailable`, error)
-      }
-    }
-    await autoRegisterPlaywrightMcpConnector(enabled ? browserCdpPort : null)
-  })().catch((error) =>
-    console.error(`${BUILTIN_BROWSER_LOG_PREFIX}[Main] Failed to register Playwright MCP`, error)
-  )
-  return browserService
+  const service = registerBrowserHandlers(ipcMain, getMainWindow)
+  initializeBrowserControl(getBrowserCdpConfig().enabled)
+  registerBrowserProfileImportHandlers(ipcMain, getMainWindow, service)
+  return service
 }

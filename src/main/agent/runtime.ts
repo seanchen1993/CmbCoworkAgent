@@ -503,6 +503,7 @@ import {
   type RepeatedToolResults
 } from "./action-stationarity"
 import { createLspTool } from "./tools/lsp-tool"
+import { workbenchProvider } from "../browser/automation/workbench-tools"
 import { createInAppBrowserAgentTools } from "./tools/in-app-browser-tools"
 import { createDesignCapabilityTools, DESIGN_CAPABILITY_TOOL_NAMES } from "./tools/design-capability-tools"
 import type { DesignCapabilityCaller } from "../services/design/capabilities/grant-store"
@@ -1944,6 +1945,10 @@ export function createScopedMcpCapabilityService(
           ? AbortSignal.any([scopeSignal, callerSignal])
           : scopeSignal ?? callerSignal
       const invokeTool = (targetId: string, input: Record<string, unknown>) => {
+        if (targetId.startsWith("connector:" + workbenchProvider + ":")) {
+          signal?.throwIfAborted()
+          return waitForAbort(service.invoke(targetId, input, signal, { workspacePath: baseContext.workspacePath }), signal)
+        }
         if (!signal) return service.invoke(targetId, input)
         signal.throwIfAborted()
         return waitForAbort(service.invoke(targetId, input, signal), signal)

@@ -74,7 +74,7 @@ import {
 } from "../shared/agent-runtime-limits"
 import { app } from "electron"
 import { getCmbCoworkAgentDataRoot } from "./app-data-root"
-import { resolveMcpConnectorKind } from "./mcp/connector-kind"
+import { isLegacyWorkbenchConnector, resolveMcpConnectorKind } from "./mcp/connector-kind"
 import type {
   PluginHookMetadata,
   PluginMetadata,
@@ -3043,7 +3043,7 @@ export function getMcpConnectors(): import("./types").McpConnectorConfig[] {
     }
     return parsed
       .map((item) => normalizeMcpConnector(item))
-      .filter((item): item is import("./types").McpConnectorConfig => item !== null)
+      .filter((item): item is import("./types").McpConnectorConfig => item !== null && !isLegacyWorkbenchConnector(item))
   } catch (error) {
     console.error(`[MCP] Failed to read connector config: ${MCP_CONNECTORS_FILE}`, error)
     return []

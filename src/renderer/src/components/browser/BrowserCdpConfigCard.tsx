@@ -362,8 +362,7 @@ export function BrowserCdpConfigCard({
             <DialogDescription>
               {pendingSwitchConfirmation === "agent" ? (
                 <>
-                  开启后会启动一个 MCP
-                  服务，该服务会额外占用系统资源、内存和上下文；如果不使用，建议不要开启。
+                  开启后，Agent 可以在内置浏览器中查看和操作网页。此设置不会导入 Chrome 登录数据，重启应用后生效。
                 </>
               ) : (
                 <>

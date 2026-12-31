@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { McpCapabilityTool } from "../../mcp/capability-types"
 import { invokeMcpToolWithPlaywrightInAppBrowserSupport } from "./playwright-mcp-bridge"
 
-vi.mock("./browser-cdp", () => ({ getCurrentBrowserCdpPort: () => 50000 }))
+vi.mock("../core/browser-control", () => ({ isBrowserControlEnabled: () => true }))
 
 const tool = {
   toolName: "browser_resize",
@@ -56,29 +56,13 @@ describe("Playwright browser_resize panel sync", () => {
     expect(service.requestPanel).not.toHaveBeenCalled()
   })
 
-  it("identifies a refused stale connector port", async () => {
+  it("keeps the actual page failure instead of suggesting enabling control", async () => {
     const otherTool = { ...tool, toolName: "browser_snapshot" }
     await expect(invokeMcpToolWithPlaywrightInAppBrowserSupport({
       tool: otherTool,
       workspacePath: "/workspace",
       prepareBeforeInvoke: false,
-      invoke: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:60698") }
-    })).rejects.toThrow("连接器使用了旧 CDP 端口 60698；当前 App 的端口是 50000")
-  })
-
-  it("identifies a missing listener on the current CDP port", async () => {
-    const result = await invokeMcpToolWithPlaywrightInAppBrowserSupport({
-      tool: { ...tool, toolName: "browser_snapshot" },
-      workspacePath: "/workspace",
-      prepareBeforeInvoke: false,
-      invoke: async () => ({
-        capabilityId: tool.capabilityId,
-        raw: null,
-        text: "connect ECONNREFUSED 127.0.0.1:50000",
-        isError: true
-      })
-    })
-    expect(result.text).toContain("CDP 端口 50000 当前没有监听进程")
-    expect(result.text).toContain("请先重启 App；如果仍无法恢复，可重启电脑后再试。")
+      invoke: async () => { throw new Error("page closed") }
+    })).rejects.toThrow("page closed")
   })
 })

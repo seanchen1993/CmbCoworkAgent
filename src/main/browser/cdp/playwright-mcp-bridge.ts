@@ -2,7 +2,7 @@ import type {
   McpCapabilityTool,
   McpInvocationResult
 } from "../../mcp/capability-types"
-import { getCurrentBrowserCdpPort } from "./browser-cdp"
+import { isBrowserControlEnabled, requireBrowserControl } from "../core/browser-control"
 import { getGlobalBrowserService } from "../core/browser-service-registry"
 import {
   type BrowserAttachOptions,
@@ -23,15 +23,6 @@ interface PlaywrightBrowserTargetService {
 }
 
 const BROWSER_TARGET_READY_TIMEOUT_MS = 5_000
-function explainCdpConnectionRefused(message: string): string {
-  if (!/ECONNREFUSED\s+127\.0\.0\.1:(\d+)/u.test(message)) return message
-  const failedPort = Number(/ECONNREFUSED\s+127\.0\.0\.1:(\d+)/u.exec(message)?.[1])
-  const currentPort = getCurrentBrowserCdpPort()
-  const reason = currentPort !== null && failedPort !== currentPort
-    ? `连接器使用了旧 CDP 端口 ${failedPort}；当前 App 的端口是 ${currentPort}。`
-    : `CDP 端口 ${failedPort} 当前没有监听进程，可能是调试端点未启动或已退出。`
-  return `${reason} 请先重启 App；如果仍无法恢复，可重启电脑后再试。 ${message}`
-}
 
 function normalizeProviderName(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, "")
@@ -39,9 +30,9 @@ function normalizeProviderName(value: string): string {
 
 export function shouldPreparePlaywrightInAppBrowser(
   tool: McpCapabilityTool,
-  cdpPort: number | null = getCurrentBrowserCdpPort()
+  enabled = isBrowserControlEnabled()
 ): boolean {
-  if (cdpPort === null) return false
+  if (!enabled) return false
   if (!tool.toolName.startsWith("browser_")) return false
 
   const providerNames = [tool.providerAlias, tool.providerDisplayName].map(normalizeProviderName)
@@ -53,9 +44,9 @@ export function shouldPreparePlaywrightInAppBrowser(
 
 function shouldRevealWorkbenchPanel(
   tool: McpCapabilityTool,
-  cdpPort: number | null = getCurrentBrowserCdpPort()
+  enabled = isBrowserControlEnabled()
 ): boolean {
-  return shouldPreparePlaywrightInAppBrowser(tool, cdpPort) && tool.toolName !== "browser_tabs"
+  return shouldPreparePlaywrightInAppBrowser(tool, enabled) && tool.toolName !== "browser_tabs"
 }
 
 export async function preparePlaywrightInAppBrowser(options: {
@@ -70,10 +61,7 @@ export async function preparePlaywrightInAppBrowser(options: {
   const service = options.service === undefined ? getGlobalBrowserService() : options.service
   if (!service) throw new Error("In-app browser service is unavailable")
 
-  const cdpPort = getCurrentBrowserCdpPort()
-  if (cdpPort === null) {
-    throw new Error("Browser CDP endpoint is not configured")
-  }
+  requireBrowserControl()
 
   const targetOptions: BrowserAttachOptions = { visible: false }
   // Closing uses the current target and leaves its workspace and panel owner intact.
@@ -173,19 +161,7 @@ export async function invokeMcpToolWithPlaywrightInAppBrowserSupport(options: {
       isError: false
     }
   }
-  let result: McpInvocationResult
-  try {
-    result = await options.invoke(signal)
-  } catch (error) {
-    if (error instanceof Error) {
-      const explanation = explainCdpConnectionRefused(error.message)
-      if (explanation !== error.message) throw new Error(explanation, { cause: error })
-    }
-    throw error
-  }
-  if (inAppBrowser && result.isError) {
-    result = { ...result, text: explainCdpConnectionRefused(result.text) }
-  }
+  const result = await options.invoke(signal)
   signal?.throwIfAborted()
   if (inAppBrowser && options.tool.toolName === "browser_close") {
     if (!result.isError && !result.fallbackCapabilityId) {
