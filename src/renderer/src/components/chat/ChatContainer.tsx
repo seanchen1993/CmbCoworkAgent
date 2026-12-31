@@ -224,7 +224,7 @@ import {
 import { getChatScrollSessionStore, type ChatScrollSessionAnchor } from "./chat-scroll-session-store"
 import { captureReadingAnchor, trackChatWidthAnchor } from "./chat-scroll-width-anchor"
 import { WelcomeSkills } from "./WelcomeSkills"
-import { Homepage3 } from "./Homepage3"
+import { Homepage } from "./Homepage"
 import { SkillCreateConfirmDialog, type SkillConfirmRequest } from "./SkillCreateConfirmDialog"
 import { UserInputRequestDialog, type UserInputRequestDialogLayout } from "./UserInputRequestDialog"
 import { AgentGitCommitDialog } from "./AgentGitCommitDialog"
@@ -11597,7 +11597,7 @@ export function ChatContainer({
       setMenuTokenCaret(current => current === token ? null : current)
     })
   }
-  const showHomepage3 = surface === "default" && !sideComposer && !managedTurn && !isDraftCreation &&
+  const showHomepage = surface === "default" && !sideComposer && !managedTurn && !isDraftCreation &&
     visible && !showCustomizeView && !deferWorkflowCardReads &&
     !restoredBotDraft && !restoredBotDraftError &&
     !currentThread?.metadata?.botId && !currentThread?.metadata?.requirementId &&
@@ -11612,7 +11612,7 @@ export function ChatContainer({
       ref={chatRootRef}
       data-chat-thread-id={threadId}
       data-chat-surface={surface}
-      data-homepage3={showHomepage3 ? "true" : undefined}
+      data-homepage={showHomepage ? "true" : undefined}
       data-work-results={managedTurn?.independentWork && !showExecutionDetails || undefined}
       data-chat-workspace-read-preview={(surface === "default" || surface === "harness-project" ||
         surface === "harness-feature-session") && !readOnly && !managedTurn &&
@@ -11931,7 +11931,7 @@ export function ChatContainer({
                       </div>
                     </div>
                   )}
-                  {!showHomepage3 && welcomePane}
+                  {!showHomepage && welcomePane}
                   {surface !== "default" && !sideComposer && displayMessages.length === 0 && !isLoading && !historyLoading && !composerReadOnly && (
                     <WelcomeSkills
                       skills={skills}
@@ -12440,13 +12440,13 @@ export function ChatContainer({
                 sideComposer ? "px-[22px] pb-4" : "px-4 pb-4",
                 goalUi.goal ? "pt-1" : "pt-0",
                 reserveLeftSpace && "md:pl-[20px]",
-                showHomepage3 && "my-auto w-full pt-4",
+                showHomepage && "my-auto w-full pt-4",
                 isDraftCreation && "absolute inset-0 flex flex-col overflow-y-auto py-6"
               )}
             >
               <ComposerFrame {...(isDraftCreation ? { className: "my-auto w-full" } : {})}>
               {draftCreation?.header}
-              <Homepage3 active={showHomepage3 && !isDraftCreation} hasMessages={threadMessages.length > 0} threadId={threadId}>
+              <Homepage active={showHomepage && !isDraftCreation} hasMessages={threadMessages.length > 0} threadId={threadId}>
               {!historyOnly && <GitChangeNotice threadId={threadId} />}
               {composerReadOnly ? (
                 <div className="bot-task-readonly-footer max-w-3xl mx-auto relative">
@@ -12460,7 +12460,7 @@ export function ChatContainer({
                   ) : managedTurn?.composerHeader}
                 </div>
               ) : (
-              <form onSubmit={handleSubmit} className={cn("mx-auto relative", showHomepage3 ? "max-w-4xl" : "max-w-3xl")}>
+              <form onSubmit={handleSubmit} className={cn("mx-auto relative", showHomepage ? "max-w-4xl" : "max-w-3xl")}>
                 <SlashCommandPopover
                   mode={slash.mode}
                   selectedIdx={slash.selectedIdx}
@@ -13351,7 +13351,7 @@ export function ChatContainer({
                           composerRightClearanceClass
                         )}
                         rows={managedTurn && !showBotTaskComposerControls ? 1 : 2}
-                        style={{ minHeight: isDraftCreation ? "120px" : "var(--homepage3-textarea-min-height, 44px)", maxHeight: "200px" }}
+                        style={{ minHeight: isDraftCreation ? "120px" : "var(--homepage-textarea-min-height, 44px)", maxHeight: "200px" }}
                       />
                       )}
                       {/* Bottom bar: primary execution controls left, send button right */}
@@ -13508,7 +13508,7 @@ export function ChatContainer({
                 </div>
               </form>
               )}
-              </Homepage3>
+              </Homepage>
               {draftCreation?.footer}
               </ComposerFrame>
             </div>
