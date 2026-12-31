@@ -22,6 +22,7 @@ import { cancelThreadSearchNavigation, isOwnedThreadSearchTransition, useThreadS
 import { THREAD_LIST_PRIORITY_KEYS } from "../../../shared/thread-directory-metadata"
 import { THREAD_INCARNATION_METADATA_KEY, matchesThreadIncarnationSnapshot, type ThreadIncarnationSnapshot } from "../../../shared/thread-incarnation"
 import { create } from "zustand"
+import { readPreferredMode } from "./preferred-mode"
 import type { EvolutionCandidate } from "@/api/evolution"
 // Relative, not "@/": store.ts is loaded by tsx-run specs (via electron-transport)
 // where the "@/" alias isn't resolvable, and this is a runtime (non-type) import.
@@ -1533,6 +1534,8 @@ interface AppState {
   ) => void
 }
 
+const initialMode = readPreferredMode() ?? "thread"
+
 export const useAppStore = create<AppState>((set, get) => ({
   // Initial state
   threads: [],
@@ -1564,12 +1567,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   mountedWorkflowGitReviewThreadId: null,
   workflowInspectorTabs: null,
   workflowAgentFocusSnapshot: null,
-  mainView: "thread",
+  mainView: initialMode,
   showKanbanView: false,
   showSubagentsInKanban: true,
   designMarketCreateNonce: 0,
   designMarketPendingCreate: null,
-  showHarnessBoardView: false,
+  showHarnessBoardView: initialMode === "harness",
   showClaudeCodeView: false,
   showDashboardView: false,
   dashboardAllowed: null,
@@ -3592,7 +3595,7 @@ export async function initializeStartupWorkspace(isCurrent: () => boolean): Prom
     const navigation = window.performance?.getEntriesByType("navigation")[0] as
       | PerformanceNavigationTiming
       | undefined
-    if (canSelect() && (!navigation || navigation.type === "navigate")) {
+    if (readPreferredMode() === null && canSelect() && (!navigation || navigation.type === "navigate")) {
       try {
         view = await window.electron.getStartupView()
       } catch (error) {

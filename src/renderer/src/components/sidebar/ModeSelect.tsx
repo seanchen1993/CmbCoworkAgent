@@ -7,6 +7,7 @@ import {
   SelectValue
 } from "@/components/ui/select"
 import { openConversationMode } from "@/lib/conversation-mode-navigation"
+import { savePreferredMode } from "@/lib/preferred-mode"
 import { guardDesignNavigation } from "@/components/design/use-design-workspace-controller"
 import { useAppStore } from "@/lib/store"
 import { openProductRequirementHistory } from "@/components/requirement/useProductModeController"
@@ -27,10 +28,17 @@ export function ModeSelect(): React.JSX.Element {
               action()
             }
           }
-          if (value === "thread") leaveDesign(openConversationMode)
-          else if (value === "harness") leaveDesign(() => useAppStore.getState().setMainView("harness"))
-          else if (value === "product") void openProductRequirementHistory()
-          else leaveDesign(() => useAppStore.getState().setMainView("design"))
+          if (value === "product") {
+            void openProductRequirementHistory().then((switched) => {
+              if (switched) savePreferredMode("product")
+            })
+          } else if (value === "thread" || value === "harness" || value === "design") {
+            leaveDesign(() => {
+              if (value === "thread") openConversationMode()
+              else useAppStore.getState().setMainView(value)
+              savePreferredMode(value)
+            })
+          }
         }}
       >
         <SelectTrigger
