@@ -16,7 +16,9 @@ import { botInteractionRoutes } from "./bot-interaction-route"
 import { submitFormattedImReply } from "./submit-formatted-reply"
 import { conversationSwitchedToText } from "./withheld-text-notices"
 import type { LocalBotHost } from "../../bots/host"
-import { botImScopeId, GROUP_MEMBER_FRESHNESS_MS, type StoredBotImBinding, type StoredBotImEvent } from "../../bots/im-gateway-store"
+import {
+  botImScopeId, GROUP_MEMBER_FRESHNESS_MS, type BotDmGroupSnapshot, type StoredBotImBinding, type StoredBotImEvent
+} from "../../bots/im-gateway-store"
 import type {
   BotImBinding,
   BotImBindingPage,
@@ -365,23 +367,6 @@ export class BotImChannelService {
     this.recoveringCommands.set(key, run)
     return run
   }
-  private readonly revokingPersonal = new Map<string, Promise<BotImBinding>>()
-  private retirePersonal(route: StoredBotImBinding): Promise<BotImBinding> {
-    const { binding, principal } = route
-    const key = JSON.stringify([this.epoch, route.id, binding.version])
-    const current = this.revokingPersonal.get(key)
-    if (current) return current
-    const epoch = this.epoch
-    const operation = this.client.botBindingCommand({ action: "revoke", bindingId: binding.id, expectedVersion: binding.version })
-      .then(value => {
-        if ("items" in value || epoch !== this.epoch || principal !== this.identity() || value.kind !== "dm" ||
-            value.id !== binding.id || value.botId !== binding.botId || value.state !== "revoked")
-          throw new BotError("CONFLICT", "未能确认原招乎私聊已解除，请刷新连接。")
-        return this.register(value, principal)
-      }).finally(() => this.revokingPersonal.delete(key))
-    this.revokingPersonal.set(key, operation)
-    return operation
-  }
   private async register(binding: BotImBinding, principal: string): Promise<BotImBinding> {
     const host = this.getHost(), epoch = this.epoch
     host.getBot(binding.botId)
@@ -464,16 +449,6 @@ export class BotImChannelService {
             ? group?.peerLabel || "群专属会话" : host.getBot(binding.botId).name }
       } else {
         install()
-      }
-      // The group only replaces this Bot's personal channel after local activation.
-      // Reconciliation repeats cleanup on retry, including a DM proof consumed out of order.
-      if ((binding.kind === "dm" || intention?.target.mode === "connect_current") &&
-          host.getBot(binding.botId).threadContext?.mode === "connect_current") {
-        const dm = binding.kind === "dm" ? route : host.imGateway.personalGrant(binding.botId)
-        if (dm && dm.realm === this.realm && dm.principal === principal) {
-          const result = await this.retirePersonal(dm)
-          if (binding.kind === "dm") return result
-        }
       }
       assertCurrent()
       host.setImOnline(binding.botId, route.id, true)
@@ -835,8 +810,6 @@ export class BotImChannelService {
         throw new Error("连接已变化，请刷新绑定")
     }
     const host = this.getHost()
-    if (kind === "dm" && bot.threadContext?.mode === "connect_current")
-      throw new BotError("CONFLICT", "当前对话已接到招乎群，请先解除本群接入。")
     const key = botImScopeId(this.realm, principal, operationId)
     let commandLabel = bot.name.slice(0, 100)
     if (dmGroup) host.requireDmGroup(bot.id, dmGroup, this.realm, principal)
@@ -1038,12 +1011,15 @@ export class BotImChannelService {
   receive(payload: BotImEvent): Promise<void> {
     const epoch = this.epoch
     const interaction = !!parseBotInteractionCommand(payload.event.message.text)
+    // The previous message may still be waiting for its permit when this one arrives.
+    const dmGroup = !interaction && payload.route.kind === "dm"
+      ? this.getHost().imGateway.personalGroupSnapshot(this.realm, payload) : undefined
     const key = JSON.stringify([payload.event.conversationKey, interaction])
     const entry = { id: botImScopeId(this.realm, payload.event.principalId, payload.event.eventId), revoked: false }
     this.incoming.add(entry)
     const previous = this.receiving.get(key) ?? Promise.resolve()
     const run = previous.catch(() => {}).then(() =>
-      !entry.revoked && epoch === this.epoch ? this.receiveNow(payload, epoch, interaction) : undefined
+      !entry.revoked && epoch === this.epoch ? this.receiveNow(payload, epoch, interaction, dmGroup) : undefined
     ).finally(() => {
       this.incoming.delete(entry)
       if (this.receiving.get(key) === run) this.receiving.delete(key)
@@ -1051,7 +1027,7 @@ export class BotImChannelService {
     this.receiving.set(key, run)
     return run
   }
-  private async receiveNow(payload: BotImEvent, epoch: number, interactionReply: boolean): Promise<void> {
+  private async receiveNow(payload: BotImEvent, epoch: number, interactionReply: boolean, dmGroup?: BotDmGroupSnapshot): Promise<void> {
     const principal = this.identity(),
       host = this.getHost(),
       wire = payload.event
@@ -1068,7 +1044,7 @@ export class BotImChannelService {
     }
     if (needsPermit) lane.add(id)
     try {
-      await this.admit(payload, epoch, principal, old, interactionReply)
+      await this.admit(payload, epoch, principal, old, interactionReply, dmGroup)
     } finally {
       if (needsPermit && epoch === this.epoch) lane.delete(id)
     }
@@ -1078,7 +1054,8 @@ export class BotImChannelService {
       this.client.getStatus().principalId === principal
   }
   private async admit(
-    payload: BotImEvent, epoch: number, principal: string, old: StoredBotImEvent | null, interactionReply: boolean
+    payload: BotImEvent, epoch: number, principal: string, old: StoredBotImEvent | null, interactionReply: boolean,
+    dmGroup?: BotDmGroupSnapshot
   ): Promise<void> {
     const host = this.getHost(), wire = payload.event
     if (
@@ -1097,7 +1074,7 @@ export class BotImChannelService {
     }
     let receipt: StoredBotImEvent
     try {
-      receipt = host.imGateway.receive(this.realm, principal, payload)
+      receipt = host.imGateway.receive(this.realm, principal, payload, dmGroup)
     } catch {
       await this.client.sendAcknowledgement({
         type: "failed",
@@ -1134,10 +1111,6 @@ export class BotImChannelService {
         })
         return
       }
-    }
-    if (payload.route.kind === "dm" && host.getBot(payload.route.botId).threadContext?.mode === "connect_current") {
-      await this.client.sendAcknowledgement({ type: "busy", eventId: wire.eventId, leaseId: wire.lease.id })
-      return
     }
     const valid = (installed: boolean) => {
       if (!this.currentSession(epoch, principal)) return false

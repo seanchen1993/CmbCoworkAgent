@@ -10,7 +10,7 @@ import {
   type BotWorkFollowupResult
 } from "./task-wakeup"
 import { computeNextTaskWakeupAt } from "../../shared/gmt8-time"
-import { usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
+import { supportsGroupPersonalChannel, usesBotMainThread, type BotGroupPublicationMode, type BotGroupDeliveryState } from "../../shared/bots/im-channel"
 import { BOT_SCHEDULE_LIMIT, botTaskAudience, isSpaceGroupRequest } from "../../shared/bots/contracts"
 import { dispatchedWorkDelivery, mergeWorkDelivery, groupAttachmentLabels, isBoardCommentTurn } from "./work-result-settlement"
 import { isWorkQuestion, WorkInputChanged } from "./work-update-policy"
@@ -1540,14 +1540,22 @@ export class BotStore {
     return this.currentGroupTarget(task)
   }
 
-  /** Only a validated assignment in this dedicated conversation may opt into
-   * automatic reports. Do not derive a destination from the Bot's other groups. */
+  /** Recheck the assignment's original group grant and the live publication mode. */
   workSyncTarget(task: BotTask, stage: "progress" | "results" = "results") {
     if (!isOwnerGroupAssignment(task)) return
     const target = this.currentGroupTarget(task)
     if (!target) return
     const policy = botChannelPolicy(this.imGateway.publicationMode(target.bindingId))
-    return policy[stage] ? target : undefined
+    if (!policy[stage]) return
+    // A delegated task cannot widen the automatic sharing scope of its DM.
+    // Explicit mentions and answers to group requests have their own grants.
+    if (task.mockSource?.personal) {
+      const received = this.imGateway.receivedGroupMode(task.mockSource, {
+        id: target.bindingId, version: target.grantVersion
+      })
+      if (!botChannelPolicy(received)[stage]) return
+    }
+    return target
   }
 
   /** Resolve the owner's local working entrance separately from an IM execution permit. */
@@ -2041,12 +2049,15 @@ export class BotStore {
   }
 
   private personalDestination(bindingId: string, botId: string) {
-    const group = this.imGateway.dmGroup(bindingId)
+    const channel = this.imGateway.personalChannel(botId, Number.MAX_SAFE_INTEGER)
     const project = this.spaceImProject(bindingId, botId)
-    const grant = this.imGateway.personalBinding(botId, Number.MAX_SAFE_INTEGER, project?.spaceId, group?.id)
-    if (grant?.id !== bindingId || (project && !project.mainThreadId))
+    if (channel?.route.id !== bindingId || channel.spaceId !== project?.spaceId || (project && !project.mainThreadId))
       throw new BotError("CONFLICT", "私聊接入已变化，请在 App 中重新选择会话。")
-    const target = group && this.requireDmGroup(botId, group, grant.realm, grant.principal)
+    const { route: grant, group, dedicated } = channel
+    const target = dedicated ? this.requireDmGroup(botId, dedicated, grant.realm, grant.principal)
+      : group && this.appGroup(botId, group.id)
+    if (target && target.scope.grantVersion !== group?.version)
+      throw new BotError("CONFLICT", "群接入已变化，请在 App 中重新选择私聊会话。")
     return { group, target, project, grant, threadId: target?.threadId ?? project?.mainThreadId ?? this.getBot(botId).threadId }
   }
 
@@ -2060,10 +2071,16 @@ export class BotStore {
     const { group, project, target, grant, threadId } = this.personalDestination(source.bindingId, botId)
     const groupId = group?.id ?? project?.imChannels?.find(channel =>
       channel.channelType === "group" && channel.syncEnabled && channel.state === "active")?.bindingId
-    const scoped = group ? { ...origin, appGroupBindingId: group.id, appGroupGrantVersion: group.version } : origin
-    if (!groupId || !botChannelPolicy(this.imGateway.publicationMode(groupId)).conversation) return scoped
+    if (!groupId) return origin
     const destination = this.imGateway.binding(groupId)
-    if (!destination || destination.realm !== grant.realm || destination.principal !== grant.principal) return scoped
+    if (!destination || destination.realm !== grant.realm || destination.principal !== grant.principal) return origin
+    const received = this.imGateway.receivedGroupMode(source, { id: groupId, version: destination.binding.version })
+    // Keep the working entrance for private replies. Only a matching receipt
+    // grants a public audience to this turn or its delegated work.
+    const scoped = group ? { ...origin, appGroupBindingId: group.id,
+      appGroupGrantVersion: received ? group.version : undefined } : origin
+    if (!botChannelPolicy(received).conversation ||
+        !botChannelPolicy(this.imGateway.publicationMode(groupId)).conversation) return scoped
     const delivery = target ?? this.desktopWorkGroup(botId, groupId)
     if (delivery.threadId !== threadId || !source.eventId) throw new BotError("CONFLICT", "招乎群与私聊会话不一致。")
     const proof = this.reserveGroupPost(delivery.scope, `dm-sync:${source.bindingId}`, source.eventId,
@@ -6113,11 +6130,20 @@ export class BotStore {
 
   // Disk-local settlement may finish a previously authorized request after connect_current
   // releases the work to the desktop. Execution, repair and new requests use the live audience.
-  private matchesWorkResultAudience(work: BotWorkItem, task: BotTask): boolean {
+  private matchesWorkResultAudience(work: BotWorkItem, task: BotTask, publishing = false): boolean {
     if (this.matchesTaskWorkAudience(work, task)) return true
     const source = task.mockSource ?? task.origin.groupReplySource
-    if (work.spaceId || task.spaceId || work.botId !== task.botId || source?.transport !== "im" || source.personal)
-      return false
+    if (work.spaceId || task.spaceId || work.botId !== task.botId) return false
+    if (!source || source.personal) {
+      // The approved result stays with its owner across the single transition
+      // back to the desktop. A later group never inherits this permission.
+      const context = task.threadContext
+      return publishing && context?.mode === "connect_current" && !!context.groupScopeId &&
+        work.audienceKey === "desktop" && !work.source &&
+        work.threadContext?.nativeWorkAudience === `im:${context.groupScopeId}` &&
+        work.threadContext.revision === context.revision + 1
+    }
+    if (source.transport !== "im") return false
     try {
       this.im.validateSource(source, work.botId, false)
       const binding = this.im.get(work.botId, source.bindingId)
@@ -7863,10 +7889,12 @@ export class BotStore {
           groupReplySource: this.pendingGroupReply(targetWork) }
       }
       if (mockSource?.personal && targetWork?.threadContext?.groupScopeId && origin.kind === "work") {
-        const group = this.imGateway.dmGroup(mockSource.bindingId)
-        if (!group || this.personalThread(mockSource.bindingId, input.botId) !== targetWork.parentThreadId)
+        const { group, threadId } = this.personalDestination(mockSource.bindingId, input.botId)
+        if (!group || threadId !== targetWork.parentThreadId ||
+            this.contexts.forBinding(input.botId, group.id)?.groupScopeId !== targetWork.threadContext.groupScopeId)
           throw new BotError("CONFLICT", "私聊与原任务不在同一群会话。")
-        origin = { ...origin, appGroupBindingId: group.id, appGroupGrantVersion: group.version }
+        origin = { ...origin, appGroupBindingId: group.id,
+          appGroupGrantVersion: this.imGateway.receivedGroupMode(mockSource, group) ? group.version : undefined }
       }
       let appPeerParent: BotTask | undefined
       let roomThread: string | undefined
@@ -7904,7 +7932,7 @@ export class BotStore {
           const repairing = origin.kind === "work" && origin.dispatch === "repair" &&
             parent.origin.kind === "work_result" && parent.origin.workId === targetWork?.id
           const version = parent.origin.appGroupGrantVersion ??
-            (origin.kind === "work" && targetWork?.threadContext?.mode === "independent" &&
+            (origin.kind === "work" && supportsGroupPersonalChannel(targetWork?.threadContext?.mode) &&
              parent.origin.groupReplySource?.bindingId === parent.origin.appGroupBindingId
               ? parent.origin.groupReplySource.grantVersion : undefined)
           origin = { ...origin, appGroupBindingId: parent.origin.appGroupBindingId, appGroupGrantVersion: version,
@@ -8172,7 +8200,8 @@ export class BotStore {
       if (mentionSpace && (!mockSource || mockSource.personal) && !origin.groupReplySource &&
           (origin.kind === "user" || origin.kind === "mock" || origin.kind === "work")) {
         const group = this.spaceImTargets(mentionSpace, bot.id).find(t => t.binding.kind === "group")
-        if (group) {
+        if (group && (!mockSource?.personal ||
+            this.imGateway.receivedGroupMode(mockSource, { id: group.id, version: group.binding.version }))) {
           const parent = origin.kind === "work" && this.rows("SELECT * FROM bot_tasks WHERE id=? AND bot_id=? AND space_id=?",
             [origin.sourceTaskId, bot.id, mentionSpace])[0]
           const scope = parent && mentionScope(this.task(parent))
@@ -8227,10 +8256,12 @@ export class BotStore {
         ? { threadId, revision: peerScope.revision, groupScopeId: peerScope.groupScopeId,
             nativeConversationId: peerScope.nativeConversationId, mode: "independent" as const }
         : this.contexts.forNewTask(bot.id, threadId, threadId)
-      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock") &&
-          (mockSource?.transport !== "im" || mockSource.personal ||
-            this.contexts.forBinding(bot.id, mockSource.bindingId)?.groupScopeId !== context.groupScopeId))
-        throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
+      if (!work && !localGroupThread && context?.mode === "connect_current" && (origin.kind === "user" || origin.kind === "mock")) {
+        const bindingId = mockSource?.personal ? origin.appGroupBindingId : mockSource?.bindingId
+        if (mockSource?.transport !== "im" || !bindingId ||
+            this.contexts.forBinding(bot.id, bindingId)?.groupScopeId !== context.groupScopeId)
+          throw new BotError("CONFLICT", "这段对话已接到招乎群，请从群消息输入框发送。")
+      }
       if (!work && context?.mode === "reuse_bot_thread" && (origin.kind === "user" || origin.kind === "mock"))
         throw new BotError("CONFLICT", "请先在招乎接入中解除本群接入，再继续私聊。")
       if (
@@ -13303,7 +13334,7 @@ export class BotStore {
     if (task.origin.kind !== "work_result" || task.origin.review?.phase !== "publish" || task.state !== "running")
       return undefined
     const work = this.workForThread(task.botId, task.origin.workThreadId)
-    if (!work || work.id !== task.origin.workId || !this.matchesWorkResultAudience(work, task) || work.dispatchStopped ||
+    if (!work || work.id !== task.origin.workId || !this.matchesWorkResultAudience(work, task, true) || work.dispatchStopped ||
         work.boardStatus === "cancelled" || (task.claimedBoardEpoch != null && work.boardEpoch !== task.claimedBoardEpoch) ||
         this.workDeletionRecord(task.botId, work.id) || work.parentThreadId !== task.threadId ||
         (work.conversation && work.conversation.state !== "bound")) return undefined
@@ -13471,11 +13502,14 @@ export class BotStore {
     if (changedOutbox || this.db.getRowsModified()) this.changed()
   }
 
-  private workResultFileExecution(work: BotWorkItem, item: BotWorkResultAttachment) {
+  private workResultFileExecution(work: BotWorkItem, item: BotWorkResultAttachment, recipient?: BotMockSource) {
     const execution = this.getTask(item.sourceTaskId)
+    const originalDm = recipient?.personal && execution.mockSource?.personal &&
+      execution.mockSource.bindingId === recipient.bindingId && execution.mockSource.grantVersion === recipient.grantVersion
     if (execution.botId !== work.botId || execution.workId !== (item.owner?.workId ?? work.id) ||
         execution.threadId !== (item.owner?.threadId ?? work.threadId) ||
-        !matchesBotWorkAudience(work, execution.mockSource, execution.threadContext, execution.spaceId))
+        !(originalDm ? this.matchesWorkResultAudience(work, execution, true)
+          : matchesBotWorkAudience(work, execution.mockSource, execution.threadContext, execution.spaceId)))
       throw new BotError("CONFLICT", "成果附件与原群不一致。")
     return execution
   }
@@ -13698,7 +13732,7 @@ export class BotStore {
           this.im.validateSource(task.mockSource, task.botId)
           this.im.settle(task, "completed", mirroredText, undefined, false, notice?.receipts)
           for (const item of publication.attachments) {
-            const execution = this.workResultFileExecution(this.getWork(task.botId, publication.workId), item)
+            const execution = this.workResultFileExecution(this.getWork(task.botId, publication.workId), item, task.mockSource)
             this.im.publishFiles(execution, item.callId, [item.file], item.fileIndex, notice?.receipts)
           }
           if (!task.mockSource.personal) this.noteActivity("im", task.mockSource.bindingId, summary, true)
@@ -14317,7 +14351,7 @@ export class BotStore {
       ? projectedWorkTitle(work.title, flags) : "原任务"
     const origin: BotWorkResultOrigin = {
       kind: "work_result",
-      ...(task.origin.appGroupBindingId && task.threadContext?.mode === "independent" ? {
+      ...(task.origin.appGroupBindingId && supportsGroupPersonalChannel(task.threadContext?.mode) ? {
         appGroupBindingId: task.origin.appGroupBindingId, appGroupGrantVersion: task.origin.appGroupGrantVersion
       } : {}),
       workId: work.id,
@@ -14451,7 +14485,7 @@ export class BotStore {
     if (binding) {
       const owner = this.getWork(String(row.target_bot_id), origin.workId)
       if (execution?.botId !== owner.botId || execution.workId !== owner.id || execution.threadId !== owner.threadId ||
-          !this.matchesWorkResultAudience(owner, execution)) {
+          !this.matchesWorkResultAudience(owner, execution, binding.phase === "publish")) {
         return discard()
       }
       if (source) {

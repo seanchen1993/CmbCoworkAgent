@@ -17,7 +17,7 @@ import "./bot-im-channel-dialog.css"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { BotImGroupMembers } from "./BotImGroupMembers"
 import type { BotClient, BotDefinition } from "../../../../shared/bots/contracts"
-import { usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
+import { supportsGroupPersonalChannel, usesBotMainThread, type BotGroupContextSelection, type BotImBinding, type BotImConversation, type BotImReplacement } from "../../../../shared/bots/im-channel"
 import type { BotMockFeedEntry } from "../../../../shared/bots/mock-channel"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import {
@@ -139,12 +139,12 @@ export interface SpaceImDialogTarget {
 export function BotImChannelDialog(props: Parameters<typeof ChannelSetup>[0]) {
   const [personal, setPersonal] = useState(false)
   const group = props.group
-  const dedicated = group && !group.spaceProjectId && group.state === "active" &&
-    group.bindingVersion && group.threadId && !usesBotMainThread(group.contextMode)
-  if (personal && dedicated) return <ChannelSetup {...props} key={group.id + ":" + group.bindingVersion}
+  const canManagePersonal = group && !group.spaceProjectId && group.state === "active" &&
+    group.bindingVersion && group.threadId && supportsGroupPersonalChannel(group.contextMode ?? "independent")
+  if (personal && canManagePersonal) return <ChannelSetup {...props} key={group.id + ":" + group.bindingVersion}
     group={undefined} dmConversation={group} initialKind="dm" onOpenMain={undefined}
     onClose={() => setPersonal(false)} />
-  return <ChannelSetup {...props} onPersonal={dedicated ? () => setPersonal(true) : undefined} />
+  return <ChannelSetup {...props} onPersonal={canManagePersonal ? () => setPersonal(true) : undefined} />
 }
 
 function ChannelSetup({
@@ -156,6 +156,7 @@ function ChannelSetup({
   onOpenConversation,
   onOpenSettings,
   group,
+  mainGroup,
   dmConversation,
   onPersonal,
   initialKind,
@@ -169,14 +170,18 @@ function ChannelSetup({
   onOpenConversation?(bindingId: string): void | Promise<void>
   onOpenSettings?(): void
   group?: BotImConversation
+  mainGroup?: BotImConversation
   dmConversation?: BotImConversation
   onPersonal?(): void
   initialKind?: "group" | "dm"
   spaceProject?: SpaceImDialogTarget
 }) {
   const api = client.im!
-  const dmGroup = dmConversation && { id: dmConversation.id, version: dmConversation.bindingVersion! }
-  const syncGroup = dmConversation && botChannelPolicy(dmConversation.publicationMode).conversation ? dmConversation.title : spaceProject?.syncedGroupName
+  // A linked main chat keeps the ordinary DM destination across group changes.
+  const dmGroup = dmConversation && dmConversation.contextMode !== "connect_current"
+    ? { id: dmConversation.id, version: dmConversation.bindingVersion! } : undefined
+  const relatedGroup = dmConversation ?? mainGroup
+  const syncGroup = relatedGroup && botChannelPolicy(relatedGroup.publicationMode).conversation ? relatedGroup.title : spaceProject?.syncedGroupName
   const dmNote = syncGroup
     ? `App 和招乎私聊中的新消息、附件及 Bot 回复都会同步到「${syncGroup}」，群成员可见。`
     : "招乎私聊和 App 共用本群的记录与任务。日常对话不会自动发群，群内回复可能参考这里的讨论。"
@@ -205,7 +210,7 @@ function ChannelSetup({
   const [bindings, setBindings] = useState<BotImBinding[]>([])
   const [cursor, setCursor] = useState<string | null>(null)
   const [kind, setKind] = useState<"dm" | "group">(
-    dmGroup ? "dm" : spaceProject ? spaceProject.initialKind ?? "group" : group || bot.threadContext?.mode === "connect_current" ? "group" : initialKind ?? "dm"
+    dmConversation ? "dm" : spaceProject ? spaceProject.initialKind ?? "group" : group ? "group" : initialKind ?? "dm"
   )
   const [groupStart, setGroupStart] = useState(() => groupStartDraft())
   const [newGroup, setNewGroup] = useState(projectCreation?.initialCreate ?? false)
@@ -363,7 +368,7 @@ function ChannelSetup({
   }, [refresh])
   const visibleBindings = spaceProject ? bindings.filter(binding =>
     binding.kind === (spaceGroup ? "group" : "dm") && binding.spaceProjectId === spaceProject.projectId
-  ) : bindings.filter(binding => !binding.spaceProjectId && binding.dmGroup?.id === dmGroup?.id &&
+  ) : bindings.filter(binding => (!dmConversation || binding.kind === "dm") && !binding.spaceProjectId && binding.dmGroup?.id === dmGroup?.id &&
     binding.dmGroup?.version === dmGroup?.version)
   const chosen = visibleBindings.find(binding => binding.id === selected)
   const chosenSection = chosen && bindingSection(chosen)
@@ -612,7 +617,7 @@ function ChannelSetup({
     ? bot.threadContext.groupLabel || "原招乎群"
     : null
   const preparesFiles = kind === "group" && (includeWorkspaceFiles || legacyTaskRetry)
-  const sharingNote = !sharedGroup ? "" : bot.threadContext?.connected
+  const sharingNote = mainGroup ? dmNote : !sharedGroup ? "" : bot.threadContext?.connected
     ? `主对话也与「${sharedGroup}」共享。`
     : `主对话保留了与「${sharedGroup}」共享过的记录。`
   const canReplaceGroup = chooseMethod && !creating && targets.length > 0 && !retryOperation && !receipt
@@ -629,7 +634,7 @@ function ChannelSetup({
   const switchLocal = !!switchProject || switchGroup
   const switchFrom = switchLocal ? personal?.label
     : replacingDm ? (retryOperation ? retryOperation.label : target?.label) || "原 Bot" : undefined
-  const switchTo = dmConversation?.title ?? (spaceProject ? `${spaceProject.projectName} · ${bot.name}` : bot.name)
+  const switchTo = dmGroup && dmConversation ? dmConversation.title : spaceProject ? `${spaceProject.projectName} · ${bot.name}` : bot.name
   let createLabel = retryOperation ? "重试复制接入指令" : target ? "换绑并复制指令" : "复制接入指令"
   if (kind === "group") {
     if (retryOperation?.selection?.mode === "reconnect") createLabel = "重试接入原群"
@@ -994,7 +999,7 @@ function ChannelSetup({
                         name={`${formId}-kind`}
                         value={value}
                         checked={kind === value}
-                        disabled={busy || (value === "dm" && bot.threadContext?.mode === "connect_current")}
+                        disabled={busy}
                         onChange={() => {
                           closePreviousInstruction()
                           setGroupStart(groupStartDraft())
@@ -1009,7 +1014,7 @@ function ChannelSetup({
                 </div>
                 {kind === "dm" && (
                   <p className="bot-im-connect-channel-note">
-                    招乎私聊与 App 主对话共用聊天记录和任务。{sharingNote}
+                    {!mainGroup && "招乎私聊与 App 主对话共用聊天记录和任务。"}{sharingNote}
                   </p>
                 )}
               </fieldset>

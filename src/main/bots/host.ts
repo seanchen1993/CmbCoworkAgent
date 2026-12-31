@@ -590,11 +590,14 @@ export class LocalBotHost {
     if (this.stopping) throw new BotError("STOPPING", "应用正在退出，请稍后重试")
     const { attention } = this.getImNotificationSettings()
     const personalIm = this.store.imGateway.personalStatuses()
-    const linked = new Map(personalIm.filter(dm => dm.dmGroup).map(dm => [dm.dmGroup!.id, dm]))
+    const linked = new Map(personalIm.map(dm => [dm.botId, dm]))
     const imConversations = this.store.imGateway.groupConversations()
     for (const group of imConversations) {
-      const dm = linked.get(group.id)
-      if (dm && dm.botId === group.botId && group.state === "active" && dm.dmGroup?.version === group.bindingVersion)
+      const dm = linked.get(group.botId)
+      if (!dm || group.state !== "active") continue
+      if (dm.dmGroup ? dm.dmGroup.id === group.id && dm.dmGroup.version === group.bindingVersion
+        : dm.projectId ? dm.projectId === group.spaceProjectId
+        : !group.spaceProjectId && group.contextMode === "connect_current")
         group.ownerDm = { connected: dm.connected }
     }
     return {
