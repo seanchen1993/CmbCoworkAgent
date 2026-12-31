@@ -84,7 +84,7 @@ export function BotImGroupConnection({
     {!revoked && mode &&
       <BotGroupSyncOptions group={group} mode={mode} busy={busy} saveMode={saveMode} />}
     {!revoked && !group.spaceProjectId && group.contextMode === "connect_current" && <p>
-      群里可以接着当前对话聊。开启同步前的聊天记录不会补发。
+      App 和关联的招乎私聊共用以上设置。开启同步前的聊天记录不会补发。
       有人在群里提问时，Bot 可能提到你们在 App 聊过的事。
     </p>}
     {!revoked && legacy && <p>这个群仍与 App 主对话共享聊天记录。</p>}
