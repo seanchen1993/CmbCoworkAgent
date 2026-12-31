@@ -17,13 +17,11 @@ export function groupPublicationOptions(group: BotImConversation): ReadonlyArray
       ["manual", "由你选择发群内容，群内交办仍会回复"]
     ]
   }
-  const source = group.contextMode === "connect_current" && !group.spaceProjectId
-    ? "App 主对话" : "App 和关联的招乎私聊"
   return [
     ["key_updates", group.spaceProjectId
       ? "允许发群的任务有重要进展时，Bot 会通知大家。日常对话不自动发群。"
       : "同步群内交办的任务结果和交付文件"],
-    ["sync_conversation", `也同步 ${source}的消息、附件和回复`],
+    ["sync_conversation", "也同步 App 和关联的招乎私聊的消息、附件和回复"],
     ["manual", "手动分享进展，群内任务仍自动汇报结果"]
   ]
 }

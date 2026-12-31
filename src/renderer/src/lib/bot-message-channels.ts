@@ -42,7 +42,7 @@ export function botMessageChannels(
   const current = project
     ? active.find(c => c.id === groupLink?.bindingId && c.threadId === project.mainThreadId)
     : linkedMain ? active.find(c => c.contextMode === "connect_current" && c.threadId === bot.threadId) : undefined
-  const personal = !linkedMain && !legacy ? snapshot.personalIm?.find(item =>
+  const personal = !legacy ? snapshot.personalIm?.find(item =>
     item.botId === bot.id && !item.dmGroup && item.projectId === project?.projectId &&
     (!project || (dmLink && item.bindingId === dmLink.externalBindingId))) : undefined
   const dm: MessageChannel | undefined = dmLink || personal ? {

@@ -1,5 +1,5 @@
 import { isMemberRef, MAX_GROUP_MENTIONS, type BotGroupMention } from "../../shared/bots/im-mentions"
-import { APP_GROUP_MESSAGE_PREFIX, DM_GROUP_MESSAGE_PREFIX, appGroupMessageBody, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
+import { APP_GROUP_MESSAGE_PREFIX, DM_GROUP_MESSAGE_PREFIX, appGroupMessageBody, supportsGroupPersonalChannel, type BotGroupPublicationMode, type BotGroupDeliveryState, type BotImFileScope } from "../../shared/bots/im-channel"
 import { BOT_IM_FILE_MAX_BYTES } from "../../shared/bots/im-file"
 import { botChannelPolicy } from "../../shared/bots/channel-policy"
 import { canAddressWorkResult, type BotWorkResultPublication } from "./work-result-settlement"
@@ -33,6 +33,12 @@ import {
 
 const desktopInputCall = "desktop-input"
 const desktopInputKey = createHash("sha256").update(desktopInputCall).digest("hex")
+
+// A direct group is part of the main conversation. Capture and recheck the
+// same private destination even if the group has changed while waiting.
+function dedicatedDmGroup(mode: unknown, bindingId: unknown): string | undefined {
+  return mode === "connect_current" || bindingId == null ? undefined : String(bindingId)
+}
 
 function validateDeliveryFiles(files: BotDeliveredFile[]) {
   if (!parseBotFileDelivery(JSON.stringify({ kind: "bot-file-delivery", files })))
@@ -1193,7 +1199,8 @@ export class BotMockChannelStore {
       if (!execution) return
       acceptedAt = Math.min(acceptedAt, Number(execution.created_at))
     }
-    return this.owner.imGateway.personalBinding(task.botId, acceptedAt, task.spaceId, group)
+    return this.owner.imGateway.personalBinding(task.botId, acceptedAt, task.spaceId,
+      dedicatedDmGroup(task.threadContext?.mode, group))
   }
 
   captureAppReplyTarget(task: BotTask): void {
@@ -1227,7 +1234,7 @@ export class BotMockChannelStore {
     const appChat = task.origin.kind === "user" && !task.workId
     const scopedChat = appChat && !!(task.spaceId || task.threadContext?.groupScopeId)
     const scopedReport = task.origin.kind === "work_result" && task.origin.appGroupBindingId &&
-      !task.origin.groupReplySource && task.threadContext?.mode === "independent"
+      !task.origin.groupReplySource && supportsGroupPersonalChannel(task.threadContext?.mode)
     if (
       this.transport !== "im" ||
       (task.mockSource && !(scopedChat && task.mockSource.desktopMessageId)) ||
@@ -2202,6 +2209,7 @@ ${help.instruction.slice(0, 500)}
     if (kind === "dm_input" || row.call_key === desktopInputKey) return false
     const source = String(row.source_task_id)
     const related = this.rows(`SELECT o.state,t.bot_id,t.created_at,t.space_id,
+      json_extract(t.thread_context_json,'$.mode') AS mode,
       CASE WHEN t.space_id IS NULL THEN COALESCE(json_extract(t.origin_json,'$.appGroupBindingId'),
         json_extract(t.mock_source_json,'$.bindingId')) END AS group_id
       FROM bot_tasks t LEFT JOIN bot_im_outbox o ON o.id='im-personal-'||t.id
@@ -2216,6 +2224,7 @@ ${help.instruction.slice(0, 500)}
       // original ingress, not the executor, identifies the DM owner.
       const [owner] = this.rows(`SELECT COALESCE(c.owner_bot_id,t.bot_id) AS bot_id,
           COALESCE(root.created_at,t.created_at) AS created_at,COALESCE(root.space_id,t.space_id) AS space_id,
+          json_extract(COALESCE(root.thread_context_json,t.thread_context_json),'$.mode') AS mode,
           json_extract(COALESCE(root.origin_json,t.origin_json),'$.appGroupBindingId') AS group_id
         FROM bot_tasks t LEFT JOIN bot_im_continuations c ON c.task_id=t.id AND c.thread_id=t.thread_id
         LEFT JOIN bot_im_ingress e ON e.id=json_extract(t.mock_source_json,'$.eventId') AND e.binding_id=?
@@ -2224,12 +2233,12 @@ ${help.instruction.slice(0, 500)}
           AND json_extract(t.mock_source_json,'$.bindingId')=?`, [bindingId, source, bindingId])
       return !owner || this.owner.imGateway.personalBinding(String(owner.bot_id), Number(owner.created_at),
         owner.space_id == null ? undefined : String(owner.space_id),
-        owner.group_id == null ? undefined : String(owner.group_id))?.id === bindingId
+        dedicatedDmGroup(owner.mode, owner.group_id))?.id === bindingId
     }
     if (related.state === "blocked") return false
     const spaceId = related.space_id == null ? undefined : String(related.space_id)
     const route = this.owner.imGateway.personalBinding(String(related.bot_id), Number(related.created_at), spaceId,
-      related.group_id == null ? undefined : String(related.group_id))
+      dedicatedDmGroup(related.mode, related.group_id))
     return route?.id === bindingId
   }
   mayDeliver(id: string, stage: "start" | "continuation" = "start"): boolean {
