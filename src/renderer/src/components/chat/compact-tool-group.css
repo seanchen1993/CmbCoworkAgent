@@ -184,6 +184,8 @@
 }
 .compact-item-list {
   --compact-list-maximum: calc(16lh + 7.5rem);
+  /* Keep absolutely positioned call-record buttons inside this scroller. */
+  position: relative;
   max-height: var(--compact-list-maximum);
   overflow-y: auto;
   scrollbar-width: thin;

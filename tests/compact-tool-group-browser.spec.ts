@@ -574,6 +574,12 @@ async function main() {
         .text-status-nominal-foreground { color: var(--status-nominal-foreground); }
         .text-status-critical-foreground { color: var(--status-critical-foreground); }
         .mb-2 { margin-bottom: 0.5rem; }
+        /* Model the positioned chat viewport and Tailwind's hidden call-record buttons. */
+        #root { position: relative; }
+        .compact-item-list .sr-only:not(:focus) {
+          position: absolute; width: 1px; height: 1px; margin: -1px;
+          overflow: hidden; white-space: nowrap; clip-path: inset(50%);
+        }
       `
     })
     await page.addScriptTag({ content: result.outputFiles[0].text })
@@ -713,6 +719,10 @@ async function main() {
     await summary.press("Enter")
     await entry(62).waitFor()
     const shortViewport = page.locator(".compact-item-list:not(.compact-virtual-items)")
+    assert.ok(
+      await page.locator("#root").evaluate(el => el.scrollHeight <= el.clientHeight + 1),
+      "Expanded tool rows must not add blank scroll space below the transcript"
+    )
     assert.equal(await entry(0).locator(".compact-entry-toggle").getAttribute("aria-expanded"), "true")
     await entry(0).getByLabel("命令输出").waitFor()
     await shortViewport.evaluate((el) => (el.scrollTop = 340))
